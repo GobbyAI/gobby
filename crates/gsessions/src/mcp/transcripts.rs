@@ -22,6 +22,7 @@ use crate::model::SessionRow;
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::store::session_row;
 use crate::transcript_service::TranscriptHost;
+use crate::transcripts::raw_read::regular_file_metadata;
 
 const GET_TRANSCRIPT_STATUS: &str =
     "Check if a transcript archive exists for a session and get file stats.";
@@ -146,18 +147,11 @@ async fn get_transcript_status(
         return Ok(json!({"error": FOREIGN, "session_id": session_id}));
     };
     let archived = host
-        .blocking(move || -> std::io::Result<Option<(PathBuf, u64)>> {
-            owned.create_root()?;
-            let Some(path) = owned.archive_file() else {
-                return Ok(None);
-            };
-            Ok(std::fs::metadata(&path)
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map(|metadata| (path, metadata.len())))
+        .blocking(move || {
+            let path = owned.archive_file()?;
+            regular_file_metadata(&path).map(|metadata| (path, metadata.len()))
         })
         .await
-        .and_then(|archived| archived)
         .map_err(failed)?;
     Ok(match archived {
         Some((path, size)) => json!({

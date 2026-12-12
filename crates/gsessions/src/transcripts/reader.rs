@@ -8,13 +8,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::gzip_seek::{
-    DEFAULT_BLOCK_SIZE, GzipBlockIndex, GzipReader, PositionedLine, ensure_gzip_block_index,
-    load_gzip_block_index, visit_gzip_block_lines,
+    GzipBlockIndex, GzipReader, PositionedLine, load_gzip_block_index_for, visit_gzip_lines,
 };
 use super::index::build_index;
 use super::normalize::normalize_transcript_records;
 use super::parser::{CliFormat, TranscriptParser};
 use super::protocol::{ParsedMessage, TranscriptRecord};
+use super::raw_read::open_regular_io;
 use super::render_blocks::skip_render;
 use super::source::resolve_effective_source;
 
@@ -43,7 +43,7 @@ pub fn strict_live_counts(
     session_id: &str,
 ) -> TranscriptCounts {
     let read = || -> io::Result<TranscriptCounts> {
-        let mut file = BufReader::new(File::open(path)?);
+        let mut file = BufReader::new(open_regular_io(path)?);
         let mut sample = Vec::new();
         let mut bytes = Vec::new();
         for _ in 0..64 {
@@ -79,7 +79,7 @@ pub fn read_flat(
     if limit == 0 {
         return Ok(rows);
     }
-    let file = File::open(path)?;
+    let file = open_regular_io(path)?;
     let archived = is_archive(path);
     let mut input: Box<dyn BufRead> = if archived {
         Box::new(BufReader::new(GzipReader::new(BufReader::new(file))))
@@ -159,28 +159,16 @@ pub(super) fn is_archive(path: &Path) -> bool {
 
 pub(super) enum LineSource {
     Live { size: u64 },
-    Archive(GzipBlockIndex),
+    Archive(Option<GzipBlockIndex>),
 }
 
 impl LineSource {
     pub(super) fn open(path: &Path) -> io::Result<(Self, Metadata)> {
+        let metadata = open_regular_io(path)?.metadata()?;
         if is_archive(path) {
-            let index = match load_gzip_block_index(path)? {
-                Some(index) => index,
-                None => ensure_gzip_block_index(path, DEFAULT_BLOCK_SIZE)?,
-            };
-            let metadata = path.metadata()?;
-            if index.size != metadata.len()
-                || i128::from(index.mtime_ns) != i128::from(super::index::mtime_ns(&metadata)?)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "gzip transcript changed before reading",
-                ));
-            }
+            let index = load_gzip_block_index_for(path, &metadata)?;
             Ok((Self::Archive(index), metadata))
         } else {
-            let metadata = path.metadata()?;
             Ok((
                 Self::Live {
                     size: metadata.len(),
@@ -196,14 +184,14 @@ impl LineSource {
         start_byte: u64,
         start_line: usize,
         mut visit: impl FnMut(PositionedLine) -> bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         let size = match self {
             Self::Archive(index) => {
-                return visit_gzip_block_lines(path, index, start_byte, start_line, visit);
+                return visit_gzip_lines(path, index.as_ref(), start_byte, start_line, visit);
             }
             Self::Live { size } => *size,
         };
-        let mut file = File::open(path)?;
+        let mut file = open_regular_io(path)?;
         file.seek(SeekFrom::Start(start_byte))?;
         let mut reader = BufReader::new(file.take(size.saturating_sub(start_byte)));
         let mut offset = start_byte;
@@ -221,7 +209,7 @@ impl LineSource {
             line += 1;
             bytes.clear();
         }
-        Ok(())
+        Ok(offset)
     }
 }
 
@@ -233,7 +221,7 @@ pub struct SummaryRecords {
 }
 
 pub fn read_summary(path: &Path, max_records: usize) -> io::Result<SummaryRecords> {
-    let mut file = File::open(path)?;
+    let mut file = open_regular_io(path)?;
     let (lines, truncated) = if is_archive(path) {
         archive_tail(GzipReader::new(BufReader::new(file)), max_records)?
     } else {

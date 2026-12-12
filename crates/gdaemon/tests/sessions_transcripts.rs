@@ -932,3 +932,92 @@ fn compare_archive_status_matches_and_writes_nothing() -> Result<()> {
     assert_eq!(after, before);
     Ok(())
 }
+
+/// Presence does not depend on read permission: an unreadable live transcript stays live and
+/// unparseable even when it has a readable archive.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_live_transcript_still_counts_as_live() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let text = small_transcript()?;
+    let status = row_fixture(&text, async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let archives = home.join("session_transcripts");
+        fs::create_dir_all(&archives)?;
+        write_blocked_gzip(
+            &mut Cursor::new(text.as_bytes()),
+            &archives.join("synthetic-session.jsonl.gz"),
+            65536,
+        )?;
+        fs::set_permissions(primary, fs::Permissions::from_mode(0o000))?;
+        let door = front_door(home, pool, RouteBackend::Native)?;
+        let (_, status) =
+            response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+        Ok(status)
+    })?;
+    assert_eq!(
+        (
+            &status["live_exists"],
+            &status["availability"],
+            &status["content_state"],
+        ),
+        (&json!(true), &json!("live"), &json!("unparseable"))
+    );
+    Ok(())
+}
+
+/// The Compare log confirms the native leg ran against the missing archive directory.
+#[test]
+fn reads_without_an_archive_directory_create_nothing() -> Result<()> {
+    use axum::http::header::CONTENT_TYPE;
+    use gobby_daemon::front_door::compare::{Record, log_path};
+
+    let text = small_transcript()?;
+    let (status, raw, tool, log, created) =
+        row_fixture(&text, async |home, pool, primary, url| {
+            without_disk_discovery(url)?;
+            fs::remove_file(primary)?;
+            let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+            let (_, status) =
+                response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+            let raw = request(&door, "GET", SESSION, "transcript").await?.0;
+            let tool = local_tools(home, &pool)?
+                .call(
+                    "gobby-sessions",
+                    "get_transcript_status",
+                    operator(),
+                    json!({"session_id": SESSION}),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let target = listener.local_addr()?;
+            let stub = axum::Router::new()
+                .fallback(|| async { ([(CONTENT_TYPE, "application/json")], "{}") });
+            tokio::spawn(async move { axum::serve(listener, stub).await });
+            let log = Arc::new(CompareLog::open(home)?);
+            let compare = front_door_to(home, pool, RouteBackend::Compare, target, Some(log))?;
+            request(&compare, "GET", SESSION, "transcript/status").await?;
+            let created = home.join("session_transcripts").try_exists()?;
+            Ok((
+                status,
+                raw,
+                tool,
+                fs::read_to_string(log_path(home))?,
+                created,
+            ))
+        })?;
+    assert_eq!(
+        (&status["availability"], raw, &tool["exists"]),
+        (&json!("missing"), 404, &json!(false))
+    );
+    let record: Record = serde_json::from_str(log.trim())?;
+    assert_eq!(
+        (record.native_status, record.proxied_status),
+        (Some(200), Some(200))
+    );
+    assert!(!created, "a read created the archive directory");
+    Ok(())
+}

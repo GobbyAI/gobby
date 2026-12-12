@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -9,6 +9,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::parser::truthy;
+use super::raw_read::{open_regular_io, regular_file_metadata};
 
 const MAX_DROID_PARENTS: usize = 256;
 const MAX_DROID_START_BYTES: usize = 1024 * 1024;
@@ -68,11 +69,10 @@ pub fn find_transcript_on_disk(
     let max_age = Duration::from_secs(u64::from(days) * 86_400);
     let now = SystemTime::now();
     let recent = |path: &Path| {
-        path.metadata().is_ok_and(|metadata| {
-            metadata.is_file()
-                && metadata
-                    .modified()
-                    .is_ok_and(|time| now.duration_since(time).map_or(true, |age| age <= max_age))
+        regular_file_metadata(path).is_some_and(|metadata| {
+            metadata
+                .modified()
+                .is_ok_and(|time| now.duration_since(time).map_or(true, |age| age <= max_age))
         })
     };
     let filename = format!("{external_id}.jsonl");
@@ -187,7 +187,7 @@ fn newest_codex_days(sessions: &Path) -> impl Iterator<Item = PathBuf> {
 }
 
 fn readable_file(path: &Path) -> bool {
-    path.is_file() && File::open(path).is_ok()
+    open_regular_io(path).is_ok()
 }
 
 pub fn find_supplemental_transcripts(source: &str, path: &Path) -> Vec<PathBuf> {
@@ -252,10 +252,7 @@ fn droid_parents(path: &Path) -> Option<Vec<PathBuf>> {
 }
 
 fn droid_start(path: &Path) -> Option<Value> {
-    if !path.is_file() {
-        return None;
-    }
-    let file = File::open(path).ok()?;
+    let file = open_regular_io(path).ok()?;
     let mut line = Vec::new();
     BufReader::new(file)
         .take((MAX_DROID_START_BYTES + 1) as u64)

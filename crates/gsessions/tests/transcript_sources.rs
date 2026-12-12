@@ -560,6 +560,32 @@ fn archives_are_published_readable_only_by_their_owner() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn a_linked_seek_index_is_ignored() -> Result<()> {
+    use gobby_sessions::transcripts::index::build_index;
+    use gobby_sessions::transcripts::parser::CliFormat;
+
+    let home = TestHome::new()?;
+    let path = home.0.join("archive.jsonl.gz");
+    let mut lines = Cursor::new("{\"type\":\"user\"}\n".repeat(2).into_bytes());
+    gzip_seek::write_blocked_gzip(&mut lines, &path, 65536)?;
+    assert!(gzip_seek::load_gzip_block_index(&path)?.is_some());
+
+    let sidecar = home.0.join("archive.jsonl.gz.gobby-gzip-index.json");
+    let target = home.0.join("elsewhere.json");
+    fs::rename(&sidecar, &target)?;
+    std::os::unix::fs::symlink(&target, &sidecar)?;
+    assert!(gzip_seek::load_gzip_block_index(&path)?.is_none());
+
+    let counted = build_index(&path, CliFormat::Claude, "synthetic-session")
+        .map(|index| index.raw_record_count)
+        .map_err(|error| error.kind());
+    assert_eq!(counted, Ok(2));
+    assert!(fs::symlink_metadata(&sidecar)?.is_symlink());
+    Ok(())
+}
+
 const PYTHON_ARCHIVES: &str = r#"
 {
   "by_fixture": {
