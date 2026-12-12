@@ -194,7 +194,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
-        ("requires_task_for_any_touched_file", Claims),
         ("schema_lease_key", Unwired),
         ("skill_fetch_batch_directive", Claims),
         ("skill_fetch_directive", Claims),
@@ -475,6 +474,9 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
                     .map(Value::Bool)
             },
         ),
+        "requires_task_for_any_touched_file" => {
+            paths::task_requirement::requires_task_for_any_touched_file(reads, host, compiler, args)
+        }
         "agent_workspace_write_dirs" => bind(args, &["variables"])
             .and_then(|[variables]| paths::agent_workspace_write_dirs(&variables))
             .map(directories),
