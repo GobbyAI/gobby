@@ -137,6 +137,9 @@ pub mod session_ref;
 #[cfg(any(test, feature = "vite-process"))]
 pub mod vite_process;
 
+#[cfg(feature = "webhook-transport")]
+pub mod webhook_transport;
+
 #[cfg(test)]
 pub(crate) mod test_http;
 #[cfg(test)]

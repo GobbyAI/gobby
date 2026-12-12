@@ -245,7 +245,8 @@ pub(super) fn claimed_outcomes(
                 "input_data": payload,
             });
             let envelope = Envelope::parse(&wire).expect("a recorded hook is admitted");
-            let event = translate(&envelope.delivery(None, None)).expect("a recorded tool event");
+            let event =
+                translate(&envelope.delivery(None, None, None)).expect("a recorded tool event");
             let label = format!("{} locked={locked}", row.id);
             observed.push((label.clone(), outcome_fields(&Value::Object(event.data))));
             expected.push((label, recorded.clone()));

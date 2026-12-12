@@ -2608,8 +2608,16 @@ dependencies = [
 name = "gobby-agents"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "axum",
+ "chrono",
  "gobby-core",
+ "gobby-sessions",
+ "gobby-test-support",
+ "gobby-workflows",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
  "uuid",
 ]
 
@@ -2772,6 +2780,7 @@ dependencies = [
  "deadpool-postgres",
  "dirs",
  "fernet",
+ "flate2",
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",
@@ -2856,6 +2865,7 @@ dependencies = [
  "gobby-codeindex",
  "gobby-core",
  "gobby-cron",
+ "gobby-ingress",
  "gobby-obs",
  "gobby-projects",
  "gobby-runtime",
@@ -2924,14 +2934,21 @@ dependencies = [
 name = "gobby-ingress"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
+ "axum",
  "chrono",
+ "gobby-agents",
  "gobby-core",
  "gobby-sessions",
+ "gobby-test-support",
  "gobby-workflows",
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
+ "tokio",
+ "tracing",
  "unicase",
  "uuid",
  "winapi-util",

@@ -2226,6 +2226,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 16777216,
+      "description": "Maximum complete rollout size for pending shell workdir evidence",
+      "key": "codex_hook_observations.pending_bytes",
+      "machineExport": false,
+      "namespace": "codex_hook_observations",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 1048576,
+      "description": "Maximum rollout tail size for completed commands and reasoning effort",
+      "key": "codex_hook_observations.tail_bytes",
+      "machineExport": false,
+      "namespace": "codex_hook_observations",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": true,
       "key": "communications.auto_create_sessions",
       "machineExport": false,

@@ -15,7 +15,7 @@ use gobby_workflows::definitions::{
 use gobby_workflows::engine::compiled::{
     CompiledRule, CompiledRuleSource, CompiledRules, FunctionNames, RevisionVector, rule_functions,
 };
-use gobby_workflows::engine::pass::{HelperHost, PassDriver, PassInput};
+use gobby_workflows::engine::pass::{HelperContext, HelperHost, PassDriver, PassInput};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::matching::selectors::Selection;
 use gobby_workflows::seams::memory::ScriptedCheckout;
@@ -215,6 +215,7 @@ pub async fn applied_notes(
     let input = PassInput {
         event: RuleTriggerEvent::TurnEnd,
         project_id,
+        project_path: None,
         data: &empty,
         metadata: &empty,
         variables: &variables,
@@ -239,7 +240,12 @@ impl HelperHost for NoHelpers {
         false
     }
 
-    fn call<'a>(&'a self, _name: &'a str, _args: Args) -> HelperFuture<'a> {
+    fn call<'a>(
+        &'a self,
+        _context: HelperContext<'a>,
+        _name: &'a str,
+        _args: Args,
+    ) -> HelperFuture<'a> {
         Box::pin(async { Err(HelperError::Exception) })
     }
 }

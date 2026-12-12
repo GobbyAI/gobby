@@ -11,6 +11,7 @@
 //!
 //! Every seam is constructor-injected; none has a production default.
 
+mod current_step;
 mod recovery;
 mod response;
 mod rewrite;
@@ -20,7 +21,9 @@ mod triggers;
 use std::sync::Arc;
 
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::step_instances::ActiveStepInstance;
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookEventType, HookResponse};
@@ -29,6 +32,7 @@ use super::driver::{DriverError, DriverOutcome};
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{DeferredProxyHook, Outcome};
+pub use current_step::HubActiveStepRead;
 pub(super) use recovery::tool_identity;
 use response::Assembly;
 use rewrite::{Recheck, Rewrite};
@@ -36,6 +40,15 @@ use state::State;
 
 /// The variable the terminal observer refreshes (observer_terminal_hosting.py:10, :18).
 const TERMINAL_HOSTED: &str = "native_terminal_hosted";
+
+/// Load the active step. When supplied, session variables enable a projected binding check.
+pub trait ActiveStepRead: Send + Sync {
+    fn read<'a>(
+        &'a self,
+        session_id: Uuid,
+        session_variables: Option<&'a Map<String, Value>>,
+    ) -> BoxFut<'a, Result<Option<ActiveStepInstance>, DriverError>>;
+}
 
 /// Agent then step tool enforcement on the current input (core.py:541-602, :746-781).
 pub trait ToolEnforcement: Send + Sync {
@@ -83,9 +96,16 @@ pub struct NativeLifecycle {
     enforcement: Arc<dyn ToolEnforcement>,
     proxies: Arc<dyn ProxyHooks>,
     process: Arc<dyn ProcessIdentity>,
+    active_step: Option<Arc<dyn ActiveStepRead>>,
 }
 
 impl NativeLifecycle {
+    /// Attach the active-step owner to this lifecycle.
+    pub fn with_active_step_read(mut self, reader: Arc<dyn ActiveStepRead>) -> Self {
+        self.active_step = Some(reader);
+        self
+    }
+
     pub fn new(
         observers: Arc<dyn Observers>,
         enforcement: Arc<dyn ToolEnforcement>,
@@ -97,6 +117,7 @@ impl NativeLifecycle {
             enforcement,
             proxies,
             process,
+            active_step: None,
         }
     }
 
@@ -108,6 +129,9 @@ impl NativeLifecycle {
         let event = context.event;
         let mut data = event.data.clone();
         let mut state = State::new(context.variables.clone(), &data);
+        if let Some(reader) = self.active_step.as_deref() {
+            current_step::inject(reader, &context, &mut state).await?;
+        }
 
         // Observers run first, each over the variables the previous one left
         // (observer_dispatch.py:74-191). An ordinary failure is recorded and skipped; a
@@ -275,7 +299,10 @@ impl DriverLifecycle for NativeLifecycle {
     }
 }
 
-fn outcome(response: HookResponse, state: State, outcome: Outcome) -> DriverOutcome {
+fn outcome(response: HookResponse, mut state: State, outcome: Outcome) -> DriverOutcome {
+    state
+        .eager
+        .retain(|key, value| state.step_baseline.get(key) != Some(value));
     DriverOutcome {
         response,
         eager_changes: state.eager,

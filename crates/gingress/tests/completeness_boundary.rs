@@ -90,7 +90,7 @@ fn envelope_delivery_strips_provider_completeness() {
     });
     let wire = envelope("grok", "post_tool_use", input);
     for header in [None, Some("header-id")] {
-        let delivery = wire.delivery(header, None);
+        let delivery = wire.delivery(header, None, None);
         let data = delivery.input_data.as_object().unwrap();
         assert!(!data.contains_key(COMPLETENESS), "{header:?}");
         assert!(!data.contains_key(REFERENCE), "{header:?}");
@@ -102,14 +102,17 @@ fn envelope_delivery_strips_provider_completeness() {
         );
     }
     let list = envelope("grok", "post_tool_use", json!([COMPLETENESS]));
-    assert_eq!(list.delivery(None, None).input_data, json!([COMPLETENESS]));
+    assert_eq!(
+        list.delivery(None, None, None).input_data,
+        json!([COMPLETENESS])
+    );
 }
 
 #[test]
 fn claude_event_drops_provider_completeness() {
     let input = recorded_with_provider_keys("claude.json", "claude-in-post-tool-use");
     let wire = envelope("claude", "post-tool-use", input);
-    let delivery = wire.delivery(None, None);
+    let delivery = wire.delivery(None, None, None);
     let local = LocalCheckout::default();
     let mut backend = ScriptedCheckout::default();
     let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
@@ -124,7 +127,7 @@ fn claude_event_drops_provider_completeness() {
 fn codex_event_drops_provider_completeness() {
     let input = recorded_with_provider_keys("codex.json", "codex-in-PostToolUse");
     let wire = envelope("codex", "PostToolUse", input);
-    let delivery = wire.delivery(None, None);
+    let delivery = wire.delivery(None, None, None);
     let local = LocalCheckout::default();
     let mut backend = ScriptedCheckout::default();
     let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
@@ -151,7 +154,7 @@ fn git_event_drops_provider_completeness() {
     });
     let wire = envelope("git", "PreToolUse", input);
     let event = GitAdapter
-        .translate_to_hook_event(&wire.delivery(None, None))
+        .translate_to_hook_event(&wire.delivery(None, None, None))
         .unwrap()
         .expect("Git guard input becomes an event");
     assert_no_provider_keys(&event);
@@ -159,7 +162,7 @@ fn git_event_drops_provider_completeness() {
 
 fn grok_event(input: Value) -> HookEvent {
     let wire = envelope("grok", "post_tool_use", input);
-    let delivery = wire.delivery(None, None);
+    let delivery = wire.delivery(None, None, None);
     let local = LocalCheckout::default();
     let mut backend = ScriptedCheckout::new([]);
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut backend);
