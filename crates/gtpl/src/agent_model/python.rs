@@ -125,7 +125,7 @@ fn number_bool(number: &Number) -> Result<bool, String> {
 }
 
 /// pydantic lax `float`, dumped in JSON mode (non-finite values dump as null).
-pub(super) fn lax_float(value: &Value) -> Result<Value, String> {
+pub(crate) fn lax_float(value: &Value) -> Result<Value, String> {
     let float = match value {
         Value::Bool(flag) => f64::from(u8::from(*flag)),
         Value::Number(number) => number.as_f64().ok_or_else(|| NOT_NUMBER.to_owned())?,

@@ -79,17 +79,7 @@ struct Existing {
 
 impl Existing {
     fn from_row(row: Row) -> Result<Self, StoreError> {
-        let mut parent: Map<String, Value> = serde_json::from_str(row.get("body"))?;
-        for field in CHILD_FIELDS {
-            parent.shift_remove(*field);
-        }
-        if parent
-            .get("skills")
-            .and_then(Value::as_object)
-            .is_some_and(Map::is_empty)
-        {
-            parent.shift_remove("skills");
-        }
+        let parent = stored_parent(serde_json::from_str(row.get("body"))?);
         let tags = decode_tags(row.get("tags"))?;
         Ok(Self {
             id: row.get("id"),
@@ -124,7 +114,25 @@ fn has_tag(tags: &Value, tag: &str) -> bool {
         .is_some_and(|tags| tags.iter().any(|value| value.as_str() == Some(tag)))
 }
 
-fn decode_tags(raw: Option<&str>) -> Result<Value, serde_json::Error> {
+/// Python's `_stored_parent_body` on a decoded body (`storage/definitions/agents.py:124-138`):
+/// the step-workflow fields belong to the child row, and a retired empty `skills` map is
+/// dropped.
+pub(crate) fn stored_parent(mut parent: Map<String, Value>) -> Map<String, Value> {
+    for field in CHILD_FIELDS {
+        parent.shift_remove(*field);
+    }
+    if parent
+        .get("skills")
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty)
+    {
+        parent.shift_remove("skills");
+    }
+    parent
+}
+
+/// Python's `decode_json_list`: a JSON array's items, each a string or its Python text.
+pub(crate) fn decode_tags(raw: Option<&str>) -> Result<Value, serde_json::Error> {
     let Some(raw) = raw else {
         return Ok(Value::Null);
     };
@@ -273,7 +281,8 @@ async fn reconcile(
     Ok(publication)
 }
 
-async fn write_child(
+/// Writes, replaces or removes a definition's step-workflow child; true when it changed.
+pub(crate) async fn write_child(
     txn: &Transaction<'_>,
     parent_id: &str,
     workflow: Option<&Value>,

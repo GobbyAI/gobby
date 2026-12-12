@@ -9,7 +9,7 @@
 //! only on request. A row whose stored body fails validation is left out of a list, reads as
 //! a `null` definition by name and fails an export with Python's 500. A project row shadows
 //! the global row of its name, and with no project only global rows are found by name. A
-//! stored step workflow is read back into the body. The write and edit routes keep the typed
+//! stored step workflow is read back into the body. The edit routes keep the typed
 //! unavailable, and the family's gate still refuses an agent before any read.
 //!
 //! Each expected definition is the validated stored body's `exclude_none` projection, which
@@ -57,8 +57,8 @@ const NOT_OBJECT: &str = "71000000-0000-4000-8000-000000000007";
 /// The deletion time of [`GONE`] and its Python ISO presentation.
 const GONE_AT: &str = "2026-01-02T03:04:05.123456+00:00";
 /// Python's catch-all answer (`agents.py:211-213,252-254,277-279`).
-const INTERNAL: &str = "Internal server error";
-const QUIET: Duration = Duration::from_millis(200);
+pub(super) const INTERNAL: &str = "Internal server error";
+pub(super) const QUIET: Duration = Duration::from_millis(200);
 
 /// The synthetic bundled templates the family is started with (approved ruling 1 on
 /// `has_template_update`, coordinator message `127311b5`). Python keys a template by its
@@ -68,7 +68,8 @@ const QUIET: Duration = Duration::from_millis(200);
 ///   project alpha row;
 /// - a file under another stem declares the elsewhere row's name and differs from it;
 /// - gone's template fails validation, so the gone row has none;
-/// - a nested file and a `.yml` file name beta, which therefore has no template.
+/// - a nested file and a `.yml` file name beta, which therefore has no template;
+/// - the widened, scalar and stepped files name no stored row; the write routes import them.
 static TEMPLATES: AssetTree = AssetTree::new(&[
     (
         "workflows/agents/synthetic-alpha.yaml",
@@ -93,6 +94,19 @@ static TEMPLATES: AssetTree = AssetTree::new(&[
         "workflows/agents/synthetic-beta.yml",
         b"name: synthetic-beta\ndescription: not yaml\n\
           prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n",
+    ),
+    (
+        "workflows/agents/synthetic-widened.yaml",
+        b"name: synthetic-widened\nnetwork: trusted\n\
+          prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n",
+    ),
+    ("workflows/agents/synthetic-scalar.yaml", b"a scalar\n"),
+    (
+        "workflows/agents/synthetic-stepped.yaml",
+        b"name: synthetic-stepped\ndescription: stepped\n\
+          prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n\
+          step_workflow: {exit_condition: \"current_step == 'finish'\", steps: [{name: begin, \
+          transitions: [{to: finish, when: \"variables.get('ready')\"}]}, {name: finish}]}\n",
     ),
 ]);
 
@@ -167,6 +181,17 @@ fn elsewhere() -> Value {
     body("synthetic-elsewhere", json!({}))
 }
 
+/// A seeded definition row: id, project, name, body, source, tags and deletion time.
+type SeedRow<'a> = (
+    &'a str,
+    Option<&'a str>,
+    &'a str,
+    String,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
 /// Seeds the two projects and the definition rows every case reads.
 async fn seed(client: &Client) {
     client
@@ -177,15 +202,7 @@ async fn seed(client: &Client) {
         )
         .await
         .expect("seed the projects");
-    let rows: [(
-        &str,
-        Option<&str>,
-        &str,
-        String,
-        &str,
-        Option<&str>,
-        Option<&str>,
-    ); 7] = [
+    let rows: [SeedRow<'_>; 7] = [
         (
             GLOBAL_ALPHA,
             None,
@@ -393,7 +410,10 @@ fn missing(name: &str) -> (u16, Value) {
 
 /// A templates family over [`TEMPLATES`], started over `pool` as the daemon starts it. The
 /// family is fresh, so the registered one stays unstarted for the other cases in this binary.
-async fn started(pool: Option<Arc<Pool>>, home: &std::path::Path) -> &'static TemplatesFamily {
+pub(super) async fn started(
+    pool: Option<Arc<Pool>>,
+    home: &std::path::Path,
+) -> &'static TemplatesFamily {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let context = FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
@@ -417,7 +437,7 @@ async fn started(pool: Option<Arc<Pool>>, home: &std::path::Path) -> &'static Te
 }
 
 /// A front door with `family` on Native over `backend`.
-fn door(
+pub(super) fn door(
     backend: SocketAddr,
     home: &CredentialHome,
     family: &'static TemplatesFamily,
@@ -446,15 +466,15 @@ fn operator(method: &Method, uri: &str) -> Request<Body> {
 }
 
 /// The status, content type, content disposition and body bytes of an answer.
-struct Answer {
-    status: u16,
-    content_type: Option<String>,
+pub(super) struct Answer {
+    pub(super) status: u16,
+    pub(super) content_type: Option<String>,
     disposition: Option<String>,
     bytes: Vec<u8>,
 }
 
 impl Answer {
-    async fn of(response: Response<Body>) -> Self {
+    pub(super) async fn of(response: Response<Body>) -> Self {
         let header = |name: &str| {
             response
                 .headers()
@@ -480,7 +500,7 @@ impl Answer {
     }
 
     /// The status and body; a body that is not JSON reads as a string.
-    fn json(&self) -> (u16, Value) {
+    pub(super) fn json(&self) -> (u16, Value) {
         let body = serde_json::from_slice(&self.bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&self.bytes).into_owned()));
         (self.status, body)
@@ -795,14 +815,9 @@ async fn started_definition_family_keeps_unserved_routes_unwired_and_refuses_age
     let Some(reads) = Reads::open().await else {
         return;
     };
+    // The edit routes; the write routes are served (`writes.rs`).
     let unserved = [
-        (Method::POST, "/api/agents/definitions".to_owned()),
         (Method::PUT, format!("/api/agents/definitions/{BETA}")),
-        (Method::DELETE, format!("/api/agents/definitions/{BETA}")),
-        (
-            Method::POST,
-            format!("/api/agents/definitions/{GONE}/restore"),
-        ),
         (
             Method::PATCH,
             format!("/api/agents/definitions/{BETA}/rules"),
@@ -814,10 +829,6 @@ async fn started_definition_family_keeps_unserved_routes_unwired_and_refuses_age
         (
             Method::PATCH,
             format!("/api/agents/definitions/{BETA}/variables"),
-        ),
-        (
-            Method::POST,
-            "/api/agents/definitions/import/synthetic-alpha".to_owned(),
         ),
     ];
     for (method, uri) in &unserved {

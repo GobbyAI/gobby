@@ -5,12 +5,15 @@
 //! decoded path match one of Python's definition routes, so the front door answers a refused
 //! admission on those routes and nowhere else. Before any route runs, the gate refuses every
 //! caller that is not the operator, as Python's `_require_definition_operator` does
-//! (`agents.py:138-144`). A route no handler serves yet answers a typed unavailable, so no
-//! claimed request ever reaches Python while the family is Native. A request no definition
-//! route matches, including a definition path under another method, goes on to Python
-//! unchanged.
+//! (`agents.py:138-144`). A family started over a serve pool answers the read routes
+//! ([`crate::definition_reads`]) and the create, delete, restore and import routes
+//! ([`crate::definition_writes`]); a route no handler serves yet, and every route of a family
+//! with no pool, answers a typed unavailable, so no claimed request ever reaches Python while
+//! the family is Native. A request no definition route matches, including a definition path
+//! under another method, goes on to Python unchanged.
 
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 
 use axum::Router;
 use axum::body::Body;
@@ -19,7 +22,12 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
 use axum::routing::any;
 use gobby_core::admission::{self, Admission, CallerClass, Refusal};
+use gobby_core::family::FamilyContext;
+use gobby_core::family::lifecycle::HookError;
 use gobby_core::route_family::{BoxFut, RouteFamily};
+
+use crate::definition_reads::{self, Read, Services};
+use crate::definition_writes;
 
 /// The asset tree a family reads its bundled templates from.
 pub use gobby_assets::AssetTree;
@@ -143,23 +151,50 @@ fn unwired() -> Response<Body> {
     Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(UNWIRED)).into_response()
 }
 
-/// The answer to a claimed definition request: the gate's refusal, or else the route's. A
-/// claimed request is never handed on, so it fails closed.
-fn answer(parts: &Parts) -> Response<Body> {
-    refuse(parts).unwrap_or_else(unwired)
+/// The path parameter at `index` under [`DEFINITIONS`]: a get or export path's definition
+/// name and a delete or restore path's id at 0, an import path's name at 1.
+fn segment(path: &str, index: usize) -> &str {
+    path.strip_prefix(DEFINITIONS)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|rest| rest.split('/').nth(index))
+        .unwrap_or_default()
 }
 
-/// The router's one handler, for every claimed definition request.
-async fn serve(request: Request<Body>) -> Response<Body> {
-    let (parts, _body) = request.into_parts();
-    answer(&parts)
+/// The answer to a claimed definition request: the gate's refusal, or else the route's. A
+/// claimed request is never handed on, so it fails closed, and its body is read only after
+/// the gate.
+async fn answer(services: Option<&Services>, request: Request<Body>) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    if let Some(refusal) = refuse(&parts) {
+        return refusal;
+    }
+    let Some(services) = services else {
+        return unwired();
+    };
+    let path = parts.uri.path();
+    let query = parts.uri.query();
+    let name = segment(path, 0);
+    match route(&parts.method, path) {
+        Some(Route::List) => definition_reads::serve(services, Read::List, query).await,
+        Some(Route::Get) => definition_reads::serve(services, Read::Get(name), query).await,
+        Some(Route::Export) => definition_reads::serve(services, Read::Export(name), query).await,
+        Some(Route::Create) => definition_writes::create(services, &parts.headers, body).await,
+        Some(Route::Delete) => definition_writes::delete(services, name).await,
+        Some(Route::Restore) => definition_writes::restore(services, name).await,
+        Some(Route::Import) => definition_writes::import(services, segment(path, 1), query).await,
+        Some(Route::Update | Route::Rules | Route::RuleSelectors | Route::Variables) | None => {
+            unwired()
+        }
+    }
 }
 
 /// The templates family. It owns the [`DEFINITIONS`] prefix and claims only Python's
 /// definition routes there, and only while it is Native. Its default backend is Proxy.
 pub struct TemplatesFamily {
     /// The bundled templates the family reads.
-    _assets: &'static AssetTree,
+    assets: &'static AssetTree,
+    /// What the start hook built: the read services, or `None` with no serve pool.
+    services: OnceLock<Option<Services>>,
 }
 
 /// The one templates family the daemon registers.
@@ -180,7 +215,15 @@ impl TemplatesFamily {
 
     /// A family over `assets` in place of the embedded bundled templates.
     pub const fn with_assets(assets: &'static AssetTree) -> Self {
-        Self { _assets: assets }
+        Self {
+            assets,
+            services: OnceLock::new(),
+        }
+    }
+
+    /// The read services, once the start hook has built them over a serve pool.
+    fn services(&self) -> Option<&Services> {
+        self.services.get().and_then(Option::as_ref)
     }
 }
 
@@ -193,9 +236,17 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TemplatesFamily {
         &[DEFINITIONS]
     }
 
+    /// The router serves the services the start hook built. Each family starts once per
+    /// process before admission (gcore `family/lifecycle.rs` `start_families`), ahead of the
+    /// door's table; a router built before its start stays unwired.
     fn router(&self) -> Router<S> {
+        let services = self.services().cloned();
+        let serve = move |request: Request<Body>| {
+            let services = services.clone();
+            async move { answer(services.as_ref(), request).await }
+        };
         Router::new()
-            .route(DEFINITIONS, any(serve))
+            .route(DEFINITIONS, any(serve.clone()))
             .route(UNDER_DEFINITIONS, any(serve))
     }
 
@@ -217,8 +268,19 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TemplatesFamily {
             if route(request.method(), request.uri().path()).is_none() {
                 return Ok(request);
             }
-            let (parts, _body) = request.into_parts();
-            Err(answer(&parts))
+            Err(answer(self.services(), request).await)
+        })
+    }
+
+    /// Builds the read services over the context's serve pool. The hook runs only for a
+    /// Native or Compare entry; a later start keeps the first state.
+    fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            self.services.get_or_init(|| {
+                ctx.serve_pool()
+                    .map(|pool| Services::new(pool, self.assets))
+            });
+            Ok(())
         })
     }
 }
