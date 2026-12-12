@@ -551,3 +551,31 @@ fn agy_inbound_hook_names_match_exact_provider_spelling() {
         assert_eq!(event.metadata.get("_native_hook_type"), Some(&json!(hook)));
     }
 }
+
+#[test]
+fn agy_without_context_channel_keeps_pending() {
+    use gobby_ingress::adapters::degradation::ContextPiece;
+
+    let pending = vec![ContextPiece {
+        part: "note".into(),
+        body: "A pending note.".into(),
+        number: 0,
+        total: 0,
+    }];
+    let mut effects = Vec::new();
+    let result = AgyAdapter::new(EpochScope::Local, admission(), &NoHelp)
+        .render_with_context(
+            "PostToolUse",
+            &HookResponse::default(),
+            Some(pending),
+            96,
+            |effect| {
+                effects.push(effect);
+                Ok(())
+            },
+        )
+        .expect("render post-tool observation");
+
+    assert!(result.is_empty());
+    assert!(effects.is_empty(), "unexpected paging effects: {effects:?}");
+}

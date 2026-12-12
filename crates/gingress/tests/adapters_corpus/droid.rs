@@ -329,3 +329,32 @@ fn droid_unqueued_overflow_returns_typed_error() {
         "context without a queue must not be silently shortened"
     );
 }
+
+#[test]
+fn droid_without_context_channel_keeps_pending() {
+    use gobby_ingress::adapters::degradation::ContextPiece;
+    use gobby_workflows::event::HookResponse;
+
+    let pending = vec![ContextPiece {
+        part: "note".into(),
+        body: "A pending note.".into(),
+        number: 0,
+        total: 0,
+    }];
+    let mut effects = Vec::new();
+    let result = DroidAdapter::new(EpochScope::Local, &NoHelp)
+        .render_with_context(
+            "Notification",
+            &HookResponse::default(),
+            Some(pending),
+            96,
+            |effect| {
+                effects.push(effect);
+                Ok(())
+            },
+        )
+        .expect("render notification");
+
+    assert_eq!(Value::Object(result), json!({"continue": true}));
+    assert!(effects.is_empty(), "unexpected paging effects: {effects:?}");
+}

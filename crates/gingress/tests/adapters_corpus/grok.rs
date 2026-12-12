@@ -419,3 +419,49 @@ fn grok_unqueued_overflow_returns_typed_error() {
         "context without a queue must not be silently shortened"
     );
 }
+
+#[test]
+fn grok_refusal_without_context_channel_keeps_pending() {
+    use gobby_ingress::adapters::degradation::ContextPiece;
+
+    let responses = [
+        HookResponse {
+            decision: HookDecision::Block,
+            reason: Some("Fixture policy refused this tool.".into()),
+            ..HookResponse::default()
+        },
+        HookResponse {
+            permission_decision: Some(PermissionDecision::Deny),
+            ..HookResponse::default()
+        },
+    ];
+    let adapter = GrokAdapter::new(EpochScope::Local);
+    let effects = responses.map(|response| {
+        let pending = vec![ContextPiece {
+            part: "note".into(),
+            body: "A pending note.".into(),
+            number: 0,
+            total: 0,
+        }];
+        let mut effects = Vec::new();
+        let result = adapter
+            .render_with_context("pre_tool_use", &response, Some(pending), 96, |effect| {
+                effects.push(effect);
+                Ok(())
+            })
+            .expect("render pre-tool refusal");
+        assert_eq!(result.get("decision"), Some(&json!("deny")));
+        assert!(
+            result
+                .get("hookSpecificOutput")
+                .and_then(|output| output.get("additionalContext"))
+                .is_none()
+        );
+        effects
+    });
+
+    assert!(
+        effects.iter().all(Vec::is_empty),
+        "unexpected paging effects for block and permission deny: {effects:?}"
+    );
+}
