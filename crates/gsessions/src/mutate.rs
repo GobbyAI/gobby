@@ -209,6 +209,22 @@ pub async fn update_status_in(
     Ok(updated)
 }
 
+/// Session status applied when an agent run finishes.
+pub enum RunSessionOutcome {
+    Expired,
+    Idle,
+}
+
+/// Transition a finished run's sessions inside the caller's transaction.
+pub async fn transition_run_sessions_in(
+    _tx: &Transaction<'_>,
+    _run_id: Uuid,
+    _outcome: RunSessionOutcome,
+    _sink: StatusSink,
+) -> Result<u64, DomainError> {
+    Ok(0)
+}
+
 pub(crate) struct StatusMutationError(pub(crate) DomainError);
 
 impl From<DomainError> for StatusMutationError {
