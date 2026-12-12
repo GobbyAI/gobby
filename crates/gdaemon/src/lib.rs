@@ -1,5 +1,6 @@
 //! Library surface of `gdaemon`, shared by the binary and its integration tests.
 #![deny(clippy::print_stderr)]
+#![recursion_limit = "256"]
 
 pub mod admin_lifecycle;
 pub mod auth_family;

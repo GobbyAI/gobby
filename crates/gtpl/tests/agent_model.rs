@@ -5,11 +5,74 @@ use gobby_core::capabilities::{
     ALL_CAPABILITIES, MERGE_BASE_COMMITS, capabilities_contain, holds_capability,
 };
 use gobby_templates::agent_model::{
-    AgentDefinitionBody, FileCheckError, InputMode, ValidationIssue, check_file,
+    AgentDefinitionBody, AgentRowMetadata, EmbeddedDocumentError, FileCheckError, InputMode,
+    ValidationIssue, check_file, embedded_document, format_deleted_at,
 };
 use serde_json::{Value, json};
 
 const BEHAVIOR_FLAG: &str = "synthetic_behavior";
+
+#[test]
+fn deleted_at_uses_python_utc_isoformat_microseconds() {
+    for (input, expected) in [
+        ("2026-01-02T03:04:05Z", "2026-01-02T03:04:05+00:00"),
+        (
+            "2024-02-29T23:59:59.12Z",
+            "2024-02-29T23:59:59.120000+00:00",
+        ),
+        (
+            "1969-12-31T23:59:59.000001Z",
+            "1969-12-31T23:59:59.000001+00:00",
+        ),
+        ("2026-01-02T03:04:05.000000Z", "2026-01-02T03:04:05+00:00"),
+    ] {
+        let timestamp = chrono::DateTime::parse_from_rfc3339(input)
+            .unwrap()
+            .to_utc();
+        assert_eq!(format_deleted_at(&timestamp), expected);
+    }
+}
+
+#[test]
+fn ordinary_row_metadata_preserves_nullable_fields() {
+    let tags = ["sample".to_owned()];
+    let sources: [String; 0] = [];
+    let metadata = AgentRowMetadata {
+        source: "installed",
+        enabled: true,
+        db_id: "synthetic-row",
+        deleted_at: None,
+        tags: Some(&tags),
+        sources: Some(&sources),
+        has_template_update: false,
+    };
+    assert_eq!(
+        metadata.document(),
+        json!({
+            "source": "installed", "enabled": true, "db_id": "synthetic-row",
+            "deleted_at": null, "tags": ["sample"], "sources": [], "has_template_update": false,
+        })
+    );
+    assert_eq!(
+        metadata.document().to_string(),
+        r#"{"source":"installed","enabled":true,"db_id":"synthetic-row","deleted_at":null,"tags":["sample"],"sources":[],"has_template_update":false}"#,
+    );
+    let deleted = AgentRowMetadata {
+        deleted_at: Some("2026-01-02T03:04:05.123456+00:00"),
+        tags: None,
+        sources: None,
+        enabled: false,
+        has_template_update: true,
+        ..metadata
+    };
+    assert_eq!(
+        deleted.document(),
+        json!({
+            "source": "installed", "enabled": false, "db_id": "synthetic-row",
+            "deleted_at": "2026-01-02T03:04:05.123456+00:00", "tags": null, "sources": null, "has_template_update": true,
+        })
+    );
+}
 
 fn definition(fields: Value) -> Value {
     let mut raw = json!({
@@ -110,6 +173,189 @@ fn normalizes_defaults_and_aliases_and_preserves_declared_collection_shapes() {
         json["workflows"]["variables"],
         json!({"synthetic_value": [null, true, {"weight": 2}]}),
     );
+}
+
+#[test]
+fn document_body_matches_python_order_and_optional_field_projection() {
+    let body = AgentDefinitionBody::validate(
+        json!({
+            "name": "synthetic-document",
+            "description": "Example",
+            "prompts": {"agent": "Synthetic instructions"},
+            "workflows": {
+                "rule_selectors": {},
+                "variables": {"keep_null": null, "nested": {"x": null}, "list": [null, 1]},
+            },
+        }),
+        InputMode::IgnoreExtras,
+    )
+    .unwrap();
+    // Python model_dump(mode="json", exclude_none=True), in model declaration order.
+    let expected = json!({
+        "name": "synthetic-document",
+        "description": "Example",
+        "surfaces": ["spawn"],
+        "prompts": {"agent": "Synthetic instructions"},
+        "execution_mode": "one_shot",
+        "provider": "inherit",
+        "fallbacks": [],
+        "network": "none",
+        "prewarm_pre_commit_store": true,
+        "checkout_mode": "inherit",
+        "base_branch": "inherit",
+        "timeout": 0.0,
+        "persistent_workspace": false,
+        "read_all_agent_workspaces": false,
+        "workflows": {
+            "rules": [],
+            "rule_selectors": {"include": ["*"], "exclude": []},
+            "variables": {"keep_null": null, "nested": {"x": null}, "list": [null, 1]},
+        },
+        "enabled": true,
+        "spawnable_agents": [],
+        "resumable_team_agents": [],
+        "reviews": [],
+        "blocked_tools": [],
+        "blocked_mcp_tools": [],
+        "send_message_targets": ["parent"],
+        "operator_messaging": false,
+        "communications_admin": false,
+        "capabilities": [],
+        "direct_integration_commit_paths": [],
+        "task_categories": [],
+        "implementation_domains": [],
+        "message_sender_capabilities": [],
+        "spawner_capabilities": [],
+        "monitor_report_recipients": [],
+        "task_attestation_writes": [],
+        "task_attestation_scope": {"own_claim_only": false, "assigned_only": false},
+        "task_attestation_kinds": {},
+        "task_close_scope": {"own_claim_only": false, "assigned_only": false},
+        "task_land_scope": {"own_claim_only": false, "assigned_only": false},
+        "task_claim_scope": {"own_claim_only": false, "assigned_only": false},
+        "respect_task_protections": false,
+        "supplemental_review": false,
+    });
+    let actual = body.document_body();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        serde_json::to_string(&actual).unwrap(),
+        serde_json::to_string(&expected).unwrap(),
+    );
+    assert!(body.normalized()["version"].is_null());
+    assert!(body.normalized()["prompts"].get("persona").is_some());
+}
+
+#[test]
+fn document_body_projects_nested_typed_models_without_mutating_storage() {
+    let body = AgentDefinitionBody::validate(
+        definition(json!({
+            "fallbacks": [{"provider": "synthetic-provider", "model": "synthetic-model"}],
+            "step_workflow": {
+                "variables": {"keep_null": null},
+                "steps": [{"name": "synthetic-step", "description": "Example"}],
+            },
+        })),
+        InputMode::IgnoreExtras,
+    )
+    .unwrap();
+    let original = body.normalized().clone();
+    let actual = body.document_body();
+    assert_eq!(
+        actual["fallbacks"],
+        json!([{"provider": "synthetic-provider", "model": "synthetic-model"}]),
+    );
+    let expected = json!({
+        "variables": {"keep_null": null},
+        "steps": [{
+            "name": "synthetic-step", "description": "Example", "idle": false,
+            "on_enter": [], "allowed_tools": "all", "blocked_tools": [],
+            "allowed_mcp_tools": "all", "blocked_mcp_tools": [], "transitions": [],
+            "on_exit": [], "on_mcp_before": [], "on_mcp_success": [], "on_mcp_error": [],
+        }],
+    });
+    assert_eq!(actual["step_workflow"], expected);
+    assert_eq!(
+        serde_json::to_string(&actual["step_workflow"]).unwrap(),
+        serde_json::to_string(&expected).unwrap(),
+    );
+    assert_eq!(body.normalized(), &original);
+}
+
+#[test]
+fn agent_export_yaml_preserves_document_type_values_and_key_order() {
+    let body = AgentDefinitionBody::validate(
+        definition(json!({
+            "description": "Café — example\nsecond line",
+            "workflows": {
+                "rule_selectors": {},
+                "variables": {"word": "yes", "number": "0123", "empty": null},
+            },
+        })),
+        InputMode::IgnoreExtras,
+    )
+    .unwrap();
+    let mut expected = json!({"type": "agent"});
+    expected
+        .as_object_mut()
+        .unwrap()
+        .extend(body.document_body().as_object().unwrap().clone());
+    let yaml = body.export_yaml().unwrap();
+    assert!(yaml.starts_with("type: agent\n"));
+    assert!(yaml.contains("word: 'yes'"));
+    assert!(yaml.contains("number: '0123'"));
+    let actual: Value = serde_yaml::from_str(&yaml).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        serde_json::to_string(&actual).unwrap(),
+        serde_json::to_string(&expected).unwrap(),
+    );
+}
+
+#[test]
+fn embedded_agent_document_matches_asset_and_defaults_missing_name() {
+    let assets = gobby_assets::AssetTree::new(&[
+        ("workflows/agents/synthetic-one.yaml", b"description: embedded example\nprompts: {agent: Synthetic example}\nworkflows: {rule_selectors: {}}\n"),
+        ("workflows/agents/synthetic-two.yaml", b"name: synthetic-alias\ndescription: second example\nprompts: {agent: Synthetic example}\nworkflows: {rule_selectors: {}}\n"),
+    ]);
+    let first = embedded_document(&assets, "synthetic-one").unwrap();
+    assert_eq!(first.normalized()["name"], "synthetic-one");
+    assert_eq!(first.normalized()["description"], "embedded example");
+    let second = embedded_document(&assets, "synthetic-two").unwrap();
+    assert_eq!(second.normalized()["name"], "synthetic-alias");
+    assert_eq!(second.normalized()["description"], "second example");
+    assert!(matches!(
+        embedded_document(&assets, "synthetic-missing"),
+        Err(EmbeddedDocumentError::Missing)
+    ));
+}
+
+#[test]
+fn embedded_agent_document_reports_invalid_names_and_documents() {
+    let assets = gobby_assets::AssetTree::new(&[
+        (
+            "workflows/agents/synthetic-null.yaml",
+            b"name: null\nprompts: {agent: Synthetic example}\nworkflows: {rule_selectors: {}}\n",
+        ),
+        ("workflows/agents/synthetic-sequence.yaml", b"[one, two]\n"),
+        ("workflows/agents/synthetic-invalid.yaml", b"name: [\n"),
+    ]);
+    assert!(matches!(
+        embedded_document(&assets, ""),
+        Err(EmbeddedDocumentError::InvalidName)
+    ));
+    assert!(matches!(
+        embedded_document(&assets, "synthetic-null"),
+        Err(EmbeddedDocumentError::Invalid(FileCheckError::Invalid(_)))
+    ));
+    assert!(matches!(
+        embedded_document(&assets, "synthetic-sequence"),
+        Err(EmbeddedDocumentError::Invalid(FileCheckError::Invalid(_)))
+    ));
+    assert!(matches!(
+        embedded_document(&assets, "synthetic-invalid"),
+        Err(EmbeddedDocumentError::Invalid(FileCheckError::Decode(_)))
+    ));
 }
 
 #[test]

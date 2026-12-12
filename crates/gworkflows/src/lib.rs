@@ -2,11 +2,13 @@
 
 pub mod condition;
 pub mod definitions;
+pub mod engine;
 pub mod event;
 pub mod evidence;
 pub mod family;
 pub mod matching;
 pub mod normalize;
 pub mod seams;
+pub mod templates;
 
 pub use family::RULES;

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use serde_json::Value;
 
 use crate::agent_model::python::strip;
@@ -35,6 +35,13 @@ pub struct AgentSyncReport {
 /// Startup must leave this publisher dormant until the registry's configured
 /// regex validation covers both parent and child writes.
 pub async fn sync_bundled_agents(pool: &Pool, files: &[AgentFile<'_>]) -> AgentSyncReport {
+    FenceCapture::current()
+        .unwrap_or_else(|| pool.capture_fence())
+        .scope(sync_agents(pool, files))
+        .await
+}
+
+async fn sync_agents(pool: &Pool, files: &[AgentFile<'_>]) -> AgentSyncReport {
     let mut report = AgentSyncReport::default();
     let mut candidates: Vec<_> = files
         .iter()
@@ -47,18 +54,9 @@ pub async fn sync_bundled_agents(pool: &Pool, files: &[AgentFile<'_>]) -> AgentS
         })
         .collect();
     candidates.sort_by_key(|file| file.relative_path);
-    let mut client = match pool.get().await {
-        Ok(client) => client,
-        Err(error) => {
-            report
-                .errors
-                .push(format!("Failed to open agent registry: {error}"));
-            return report;
-        }
-    };
     let mut on_disk = HashSet::new();
     for file in candidates {
-        match sync_file(&mut client, file, &mut on_disk).await {
+        match sync_file(pool, file, &mut on_disk).await {
             Ok(Some(Publication::Created)) => report.synced += 1,
             Ok(Some(Publication::Updated)) => report.updated += 1,
             Ok(Some(Publication::Skipped)) => report.skipped += 1,
@@ -75,7 +73,7 @@ pub async fn sync_bundled_agents(pool: &Pool, files: &[AgentFile<'_>]) -> AgentS
         }
     }
     if report.errors.is_empty() {
-        match agent_store::retire_missing(&mut client, &on_disk).await {
+        match agent_store::retire_missing(pool, &on_disk).await {
             Ok(orphaned) => report.orphaned = orphaned,
             Err(error) => report
                 .errors
@@ -86,7 +84,7 @@ pub async fn sync_bundled_agents(pool: &Pool, files: &[AgentFile<'_>]) -> AgentS
 }
 
 async fn sync_file(
-    client: &mut tokio_postgres::Client,
+    pool: &Pool,
     file: &AgentFile<'_>,
     on_disk: &mut HashSet<String>,
 ) -> Result<Option<Publication>, String> {
@@ -128,7 +126,7 @@ async fn sync_file(
         parent,
         step_workflow,
     };
-    agent_store::publish(client, template)
+    agent_store::publish(pool, template)
         .await
         .map(Some)
         .map_err(|error| error.to_string())

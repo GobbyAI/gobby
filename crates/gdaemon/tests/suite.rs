@@ -361,6 +361,15 @@ mod terminal_family_tools;
 mod terminal_family_writes;
 mod terminal_family_ws;
 
+#[path = "tpl_agent_http.rs"]
+mod tpl_agent_http;
+
+#[path = "tpl_retention.rs"]
+mod tpl_retention;
+
+#[path = "tpl_startup.rs"]
+mod tpl_startup;
+
 #[path = "ui_dispatch.rs"]
 mod ui_dispatch;
 

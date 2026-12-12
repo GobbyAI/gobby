@@ -2110,6 +2110,46 @@ fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
     }
 }
 
+#[tokio::test]
+async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
+    use gobby_core::bootstrap::RouteBackend;
+
+    let home = tempfile::tempdir().expect("a temporary bootstrap directory");
+    for (mode, backend, expected) in [
+        ("node", RouteBackend::Native, false),
+        ("hub", RouteBackend::Proxy, false),
+        ("hub", RouteBackend::Compare, false),
+        ("hub", RouteBackend::Native, true),
+    ] {
+        let mode_fields = if mode == "node" {
+            "datastore_mode: remote\nhub_daemon_url: https://example.invalid"
+        } else {
+            "datastore_mode: local\nhub: true"
+        };
+        std::fs::write(
+            home.path().join("bootstrap.yaml"),
+            format!("{mode_fields}\ndatabase_url: postgresql://127.0.0.1:1/retention_test\n"),
+        )
+        .expect("write the isolated bootstrap");
+        let families = if backend == RouteBackend::Native {
+            BTreeSet::from(["templates"])
+        } else {
+            BTreeSet::new()
+        };
+        let (registry, deps) =
+            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, false, None);
+        assert_eq!(deps.hub, mode == "hub", "read the bootstrap mode");
+        assert_eq!(
+            registry
+                .bound_natives()
+                .iter()
+                .any(|step| step == "soft-deleted-definition-purge"),
+            expected,
+            "unexpected purge availability in {mode} {backend:?}",
+        );
+    }
+}
+
 static RUNTIME_FAMILY: NamedFamily = NamedFamily("runtime");
 const LEASE_DATABASE_URL: &str = "postgresql://lease-test@127.0.0.1:1/lease_test";
 const HUB_BOOTSTRAP: &str = "";
