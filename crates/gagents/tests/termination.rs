@@ -2,11 +2,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use gobby_agents::runs::{
-    RunReadError, RunStatus,
+    RunReadError, RunStatus, TerminalAction,
     completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult},
 };
 use gobby_agents::termination::{
-    EndedRunAction, EndedRunOutcome, EndedSessionRun, terminate_ended_session_run,
+    CaptureState, EndedRunAction, EndedRunOutcome, EndedSessionRun, IntentOutcome,
+    TerminationIntent, record_termination_intent, terminate_ended_session_run,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
@@ -835,4 +836,275 @@ fn waits_for_the_exclusive_fence_holder_before_ending_the_run() {
         }
     );
     assert_eq!(deliveries, [expected_delivery(RUN, "success")]);
+}
+
+/// Columns a recorded intent may change; every other column must stay as it was.
+const INTENT_COLUMNS: [&str; 5] = [
+    "pending_terminal_action",
+    "pending_terminal_reason",
+    "termination_requested_at",
+    "result",
+    "updated_at",
+];
+
+fn without_intent_columns(row: &Value) -> Value {
+    let mut row = row.clone();
+    let columns = row.as_object_mut().expect("stored run object");
+    for column in INTENT_COLUMNS {
+        assert!(columns.remove(column).is_some(), "run row has {column}");
+    }
+    row
+}
+
+fn cancel_intent(run_id: Uuid) -> TerminationIntent<'static> {
+    TerminationIntent {
+        run_id,
+        action: TerminalAction::Cancel,
+        reason: Some("synthetic reason"),
+        result_prefix: None,
+    }
+}
+
+/// Records `intent` on `pool` and returns the outcome with the row before and after. The
+/// runtime ends with the call, so a pool serves one call.
+fn record(
+    fixture: &Fixture,
+    pool: &Pool,
+    intent: &TerminationIntent<'_>,
+) -> (Result<IntentOutcome, RunReadError>, [Option<Value>; 2]) {
+    runtime().block_on(async {
+        let observer = fixture.pool("gobby-gdaemon-intent-observer");
+        let before = read_row(&observer, intent.run_id).await;
+        let outcome = record_termination_intent(pool, intent).await;
+        let after = read_row(&observer, intent.run_id).await;
+        (outcome, [before, after])
+    })
+}
+
+/// `src/gobby/storage/agents/_termination.py:43-58`.
+#[test]
+fn intent_is_stored_on_pending_and_running_runs() {
+    let fixture = Fixture::new();
+    let cases = [
+        (501, "pending", TerminalAction::Complete, "complete"),
+        (502, "running", TerminalAction::Fail, "fail"),
+        (503, "pending", TerminalAction::Timeout, "timeout"),
+        (504, "running", TerminalAction::Cancel, "cancel"),
+    ];
+    let mut actual = Vec::new();
+    for (id, status, action, stored_action) in cases {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, status, None);
+        let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+        let intent = TerminationIntent {
+            action,
+            ..cancel_intent(run_id)
+        };
+        actual.push((status, stored_action, record(&fixture, &pool, &intent)));
+    }
+    fixture.teardown();
+    for (status, stored_action, (outcome, [before, after])) in actual {
+        let (before, after) = (before.expect("seeded run"), after.expect("stored run"));
+        assert_eq!(
+            outcome.expect("record intent"),
+            IntentOutcome::Recorded(CaptureState {
+                result: Some(STORED_RESULT.into()),
+                capture_id: None,
+                capture_revision: 0,
+            }),
+            "{status}"
+        );
+        assert_eq!(
+            after["pending_terminal_action"],
+            json!(stored_action),
+            "{status}"
+        );
+        assert_eq!(
+            after["pending_terminal_reason"],
+            json!("synthetic reason"),
+            "{status}"
+        );
+        assert!(after["termination_requested_at"].is_string(), "{status}");
+        assert_eq!(after["result"], json!(STORED_RESULT), "{status}");
+        assert_ne!(after["updated_at"], before["updated_at"], "{status}");
+        assert_eq!(after["status"], json!(status));
+        assert_eq!(
+            without_intent_columns(&after),
+            without_intent_columns(&before),
+            "{status}"
+        );
+    }
+}
+
+/// The first request time stays (`_termination.py:48`); action and reason are overwritten
+/// (`:46-47`), so a retry without a reason clears the stored one. A capture already stored is
+/// reported as it stands, for the next capture write to check against.
+#[test]
+fn a_second_intent_keeps_the_first_request_time() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", Some("fail"));
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET termination_requested_at = to_timestamp(42),
+           pending_terminal_reason = 'first synthetic reason',
+           capture_id = 'synthetic-capture', capture_revision = 3 WHERE id = '{RUN}'"
+    ));
+    let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+    let intent = TerminationIntent {
+        reason: None,
+        ..cancel_intent(RUN)
+    };
+    let (outcome, [before, after]) = record(&fixture, &pool, &intent);
+    drop(pool);
+    fixture.teardown();
+    let (before, after) = (before.expect("seeded run"), after.expect("stored run"));
+    assert_eq!(
+        outcome.expect("record intent"),
+        IntentOutcome::Recorded(CaptureState {
+            result: Some(STORED_RESULT.into()),
+            capture_id: Some("synthetic-capture".into()),
+            capture_revision: 3,
+        })
+    );
+    assert_eq!(after["pending_terminal_action"], json!("cancel"));
+    assert_eq!(after["pending_terminal_reason"], Value::Null);
+    assert!(before["termination_requested_at"].is_string());
+    assert_eq!(
+        after["termination_requested_at"],
+        before["termination_requested_at"]
+    );
+}
+
+/// `_termination.py:49-52`: an empty prefix, or a stored result, leaves the result alone.
+#[test]
+fn the_result_prefix_fills_only_an_empty_result() {
+    let fixture = Fixture::new();
+    let cases = [
+        (Uuid::from_u128(511), "NULL", Some(SUMMARY), Some(SUMMARY)),
+        (Uuid::from_u128(512), "''", Some(SUMMARY), Some(SUMMARY)),
+        (
+            Uuid::from_u128(513),
+            "result",
+            Some(SUMMARY),
+            Some(STORED_RESULT),
+        ),
+        (Uuid::from_u128(514), "NULL", Some(""), None),
+        (Uuid::from_u128(515), "''", None, Some("")),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, stored, result_prefix, expected) in cases {
+        fixture.seed_run(run_id, "running", None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET result = {stored} WHERE id = '{run_id}'"
+        ));
+        let intent = TerminationIntent {
+            result_prefix,
+            ..cancel_intent(run_id)
+        };
+        let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+        actual.push((run_id, expected, record(&fixture, &pool, &intent)));
+    }
+    fixture.teardown();
+    for (run_id, expected, (outcome, [_, after])) in actual {
+        assert_eq!(
+            outcome.expect("record intent"),
+            IntentOutcome::Recorded(CaptureState {
+                result: expected.map(str::to_owned),
+                capture_id: None,
+                capture_revision: 0,
+            }),
+            "{run_id}"
+        );
+        assert_eq!(
+            after.expect("stored run")["result"],
+            json!(expected),
+            "{run_id}"
+        );
+    }
+}
+
+/// `_termination.py:56` writes nothing, and `_intent_rejected`
+/// (`src/gobby/agents/capture.py:269-282`) reports the status. A queued run is rejected too.
+#[test]
+fn a_run_that_is_not_active_keeps_its_row() {
+    let fixture = Fixture::new();
+    let cases = [
+        (Uuid::from_u128(521), "success", RunStatus::Success),
+        (Uuid::from_u128(522), "error", RunStatus::Error),
+        (Uuid::from_u128(523), "timeout", RunStatus::Timeout),
+        (Uuid::from_u128(524), "cancelled", RunStatus::Cancelled),
+        (Uuid::from_u128(525), "queued", RunStatus::Queued),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, label, status) in cases {
+        fixture.seed_run(run_id, label, None);
+        let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+        actual.push((status, record(&fixture, &pool, &cancel_intent(run_id))));
+    }
+    fixture.teardown();
+    for (status, (outcome, [before, after])) in actual {
+        assert_eq!(
+            outcome.expect("judge inactive run"),
+            IntentOutcome::NotActive { status }
+        );
+        assert!(before.is_some());
+        assert_eq!(after, before);
+    }
+}
+
+/// `capture.py:271-272`.
+#[test]
+fn missing_run_records_no_intent() {
+    let fixture = Fixture::new();
+    let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+    let (outcome, rows) = record(&fixture, &pool, &cancel_intent(RUN));
+    drop(pool);
+    fixture.teardown();
+    assert_eq!(outcome.expect("judge missing run"), IntentOutcome::NotFound);
+    assert_eq!(rows, [None, None]);
+}
+
+#[test]
+fn intent_is_refused_without_live_fence_authority() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let unarmed = fixture.pool("gobby-gdaemon-intent-unarmed");
+    let stale = fixture
+        .pool("gobby-gdaemon-intent-stale")
+        .with_fence(WriteFence::new(DEPLOYMENT, 2));
+    let revoked = fixture.armed_pool("gobby-gdaemon-intent-revoked");
+    revoked.revoke_fence();
+    let [from_unarmed, from_stale, from_revoked] =
+        [&unarmed, &stale, &revoked].map(|pool| record(&fixture, pool, &cancel_intent(RUN)));
+    drop((unarmed, stale, revoked));
+    fixture.teardown();
+    assert!(
+        matches!(
+            from_unarmed.0,
+            Err(RunReadError::Transaction(TransactionError::Unfenced))
+        ),
+        "{:?}",
+        from_unarmed.0
+    );
+    for (outcome, expected) in [
+        (
+            &from_stale.0,
+            StaleAuthority {
+                expected: Some(2),
+                found: Some(1),
+            },
+        ),
+        (&from_revoked.0, StaleAuthority::revoked()),
+    ] {
+        assert!(
+            matches!(
+                outcome,
+                Err(RunReadError::Transaction(TransactionError::Stale(found))) if *found == expected
+            ),
+            "expected {expected:?}: {outcome:?}"
+        );
+    }
+    for (_, [before, after]) in [from_unarmed, from_stale, from_revoked] {
+        assert!(before.is_some());
+        assert_eq!(after, before);
+    }
 }
