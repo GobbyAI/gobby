@@ -24,8 +24,8 @@ use crate::{
         compaction::{BoundaryQuery, BoundaryScan, CompactionReader},
         health::{HealthMonitor, HealthStatus},
         ordering::{
-            AdmittedDelivery, DispatchPorts, HookManager, ResponseObservers, SessionPreparation,
-            Webhooks,
+            AdmittedDelivery, DispatchPorts, HookCallerScope, HookManager, ResponseObservers,
+            SessionPreparation, Webhooks,
         },
         project::{ProjectCheckout, ProjectReads, ProjectSession},
     },
@@ -520,6 +520,7 @@ fn dispatch(script: &Script, event: &mut HookEvent) -> Result<HookResponse, Disp
         AdmittedDelivery {
             event,
             scope: EpochScope::Local,
+            caller: Some(HookCallerScope::Operator),
             received_at: OffsetDateTime::UNIX_EPOCH,
             deadline: script.deadline,
             admission: &mut release,
@@ -1257,6 +1258,7 @@ fn unbound_rule_driver_refuses_at_real_dispatch_boundary() {
             AdmittedDelivery {
                 event: &mut delivery,
                 scope: EpochScope::Local,
+                caller: Some(HookCallerScope::Operator),
                 received_at: OffsetDateTime::UNIX_EPOCH,
                 deadline: script.deadline,
                 admission: &mut release,

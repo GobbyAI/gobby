@@ -14,6 +14,7 @@ use gobby_workflows::{
     },
 };
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use super::{
     DispatchError,
@@ -89,9 +90,20 @@ pub struct DispatchPorts<'a> {
     pub webhooks: &'a dyn Webhooks,
 }
 
+/// Caller authority supplied by the admission owner before entering the manager.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HookCallerScope {
+    Operator,
+    Project {
+        caller_project: Uuid,
+        admitted_project: Option<Uuid>,
+    },
+}
+
 pub struct AdmittedDelivery<'a> {
     pub event: &'a mut HookEvent,
     pub scope: EpochScope,
+    pub caller: Option<HookCallerScope>,
     pub received_at: OffsetDateTime,
     pub deadline: Instant,
     pub admission: &'a mut dyn AdmissionRelease,
@@ -112,6 +124,7 @@ impl HookManager {
             let AdmittedDelivery {
                 event,
                 scope,
+                caller: _,
                 received_at,
                 deadline,
                 admission,
