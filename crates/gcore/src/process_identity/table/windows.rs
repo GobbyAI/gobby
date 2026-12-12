@@ -62,6 +62,14 @@ fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+pub(super) fn process_facts(_pid: u32) -> Option<super::ProcessFacts> {
+    None
+}
+
+pub(super) fn process_ids() -> Option<Vec<u32>> {
+    None
+}
+
 pub(super) fn start_time(pid: u32) -> Option<f64> {
     let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
     let mut created = FILETIME::default();
