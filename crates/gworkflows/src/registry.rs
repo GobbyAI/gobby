@@ -11,6 +11,7 @@ use gobby_sessions::ports::DefinitionCapabilities;
 use gobby_templates::rule_digest::compute_definition_hash;
 use gobby_templates::sync::rules::bundled_rule_template_hash;
 
+mod agent_evaluation;
 mod rule_store;
 pub(crate) mod rules;
 mod session_tools;

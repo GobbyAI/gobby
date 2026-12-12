@@ -1,4 +1,4 @@
-//! The native read-only rule listing tool.
+//! Native read-only rule and workflow tools.
 
 use std::sync::Arc;
 
@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::RuleServices;
+use super::agent_evaluation::{self, EvaluateAgent};
 use super::rule_store::{self, BodyFilter};
 use super::views;
 
@@ -28,7 +29,7 @@ struct ListRules {
 
 /// A failure Python raises: the gateway's raised-exception envelope, with the code its
 /// classification gives a database error.
-fn raised() -> ToolError {
+pub(super) fn raised() -> ToolError {
     ToolError::Failed {
         code: "EXECUTION_ERROR".into(),
         message: "Internal server error".into(),
@@ -48,10 +49,20 @@ impl ToolFamily for RuleTools {
             },
         )
         .read_only(true);
+        let evaluate = Arc::clone(&self.0);
+        let evaluate = ToolDefinition::new(
+            "evaluate_agent",
+            "Validate an agent definition — tool gates plus inline step workflow, without executing.",
+            move |ctx: ToolContext, request: EvaluateAgent| {
+                let services = Arc::clone(&evaluate);
+                async move { agent_evaluation::evaluate(&services, ctx, request).await }
+            },
+        )
+        .read_only(true);
         ToolServer::new(
             "gobby-workflows",
             "Workflow management - list, activate, status, transition, end",
-            vec![tool],
+            vec![evaluate, tool],
         )
     }
 }

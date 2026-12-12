@@ -3,8 +3,10 @@
 use anyhow::{Context, Result};
 use axum::http::Method;
 use gobby_core::mcp::{ToolCaller, ToolContext};
+use gobby_core::route_family::BoxFut;
+use gobby_workflows::registry::{AgentMcpInventory, AgentMcpInventoryReader};
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tracing::instrument::WithSubscriber;
 
 use super::rule2_support::Fixture;
@@ -29,13 +31,50 @@ fn operator() -> ToolContext {
     }
 }
 
+#[derive(Clone, Default)]
+struct ProjectQueries(Arc<Mutex<Vec<String>>>);
+
+impl ProjectQueries {
+    fn lock(&self) -> std::sync::LockResult<MutexGuard<'_, Vec<String>>> {
+        self.0.lock()
+    }
+
+    fn into_inner(self) -> Result<Vec<String>> {
+        Ok(self
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned inventory fixture"))?
+            .clone())
+    }
+}
+
+struct CountingInventory {
+    failure: Option<String>,
+    project_queries: ProjectQueries,
+}
+
+impl AgentMcpInventoryReader for CountingInventory {
+    fn read<'a>(&'a self, project_id: &'a str) -> BoxFut<'a, Result<AgentMcpInventory, String>> {
+        Box::pin(async move {
+            self.project_queries
+                .lock()
+                .expect("project inventory queries")
+                .push(project_id.into());
+            self.failure
+                .clone()
+                .map_or_else(|| Ok(AgentMcpInventory::default()), Err)
+        })
+    }
+}
+
 async fn open_inventory_fixture(
-    _failure: Option<&str>,
-    _project_queries: &Mutex<Vec<String>>,
+    failure: Option<&str>,
+    project_queries: &ProjectQueries,
 ) -> Result<Fixture> {
-    // The dormant registry has no inventory binding. Green binds a read-only
-    // counting inventory for the selected project through its typed services bag.
-    Fixture::open().await
+    Fixture::open_with_agent_inventory(Some(Arc::new(CountingInventory {
+        failure: failure.map(str::to_owned),
+        project_queries: project_queries.clone(),
+    })))
+    .await
 }
 
 async fn seed_agent(fixture: &Fixture, name: &str, definition: &Value) -> Result<()> {
@@ -46,6 +85,9 @@ async fn seed_agent(fixture: &Fixture, name: &str, definition: &Value) -> Result
         .context("agent fixture object")?
         .clone();
     let workflow = parent.remove("step_workflow");
+    parent
+        .entry("workflows")
+        .or_insert_with(|| json!({"rule_selectors": {}}));
     let parent = Value::Object(parent);
     let row = transaction
         .query_one(
@@ -106,7 +148,7 @@ fn empty_evaluation(name: &str, valid: bool, item: Value) -> Value {
 
 #[tokio::test]
 async fn evaluate_agent_missing_and_no_step_envelopes() -> Result<()> {
-    let project_queries = Mutex::new(Vec::new());
+    let project_queries = ProjectQueries::default();
     let fixture = open_inventory_fixture(None, &project_queries).await?;
     seed_agent(
         &fixture,
@@ -173,7 +215,7 @@ async fn evaluate_agent_missing_and_no_step_envelopes() -> Result<()> {
 
 #[tokio::test]
 async fn evaluate_agent_lints_top_level_inline_and_handlers_without_execution() -> Result<()> {
-    let project_queries = Mutex::new(Vec::new());
+    let project_queries = ProjectQueries::default();
     let fixture = open_inventory_fixture(None, &project_queries).await?;
     let mut revisions = fixture.watch_revisions().await?;
     let definition = json!({
@@ -317,7 +359,7 @@ async fn evaluate_agent_lints_top_level_inline_and_handlers_without_execution() 
 
 #[tokio::test]
 async fn inventory_degradation_preserves_findings_without_leaking() -> Result<()> {
-    let project_queries = Mutex::new(Vec::new());
+    let project_queries = ProjectQueries::default();
     let fixture = open_inventory_fixture(Some(INVENTORY_SENTINEL), &project_queries).await?;
     for (name, blocked_tools) in [
         (NO_STEPS, json!([])),
@@ -390,7 +432,7 @@ async fn inventory_degradation_preserves_findings_without_leaking() -> Result<()
 
 #[tokio::test]
 async fn evaluate_agent_confined_browser_stops_at_door() -> Result<()> {
-    let project_queries = Mutex::new(Vec::new());
+    let project_queries = ProjectQueries::default();
     let fixture = open_inventory_fixture(Some(INVENTORY_SENTINEL), &project_queries).await?;
     let cookie = fixture.confined_cookie("2a400000-0000-4000-8000-000000000101");
     let mut revisions = fixture.watch_revisions().await?;
@@ -424,7 +466,7 @@ async fn evaluate_agent_confined_browser_stops_at_door() -> Result<()> {
 
 #[tokio::test]
 async fn evaluate_agent_refuses_missing_verified_caller() -> Result<()> {
-    let project_queries = Mutex::new(Vec::new());
+    let project_queries = ProjectQueries::default();
     let fixture = open_inventory_fixture(Some(INVENTORY_SENTINEL), &project_queries).await?;
     let before = persisted_state(&fixture).await?;
     let mut revisions = fixture.watch_revisions().await?;
@@ -456,7 +498,7 @@ async fn evaluate_agent_refuses_missing_verified_caller() -> Result<()> {
 
 #[tokio::test]
 async fn evaluate_agent_normalizes_multiline_condition_for_lint_only() -> Result<()> {
-    let project_queries = Mutex::new(Vec::new());
+    let project_queries = ProjectQueries::default();
     let fixture = open_inventory_fixture(None, &project_queries).await?;
     let condition = "unknown_context\nand True";
     seed_agent(
@@ -507,7 +549,7 @@ async fn evaluate_agent_normalizes_multiline_condition_for_lint_only() -> Result
 
 #[tokio::test]
 async fn evaluate_agent_hydrates_disabled_project_override_instead_of_global() -> Result<()> {
-    let project_queries = Mutex::new(Vec::new());
+    let project_queries = ProjectQueries::default();
     let fixture = open_inventory_fixture(None, &project_queries).await?;
     let name = "synthetic-eval-project-override";
     seed_agent(

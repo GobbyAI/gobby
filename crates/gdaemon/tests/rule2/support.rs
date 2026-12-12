@@ -27,6 +27,7 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_test_support::credentials::write_capability_signing_key;
 use gobby_test_support::database::RunDatabase;
+use gobby_workflows::registry::{AgentMcpInventoryReader, contribute_with_agent_inventory};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_postgres::{AsyncMessage, Client, NoTls};
@@ -129,6 +130,12 @@ pub struct Fixture {
 
 impl Fixture {
     pub async fn open() -> Result<Self> {
+        Self::open_with_agent_inventory(None).await
+    }
+
+    pub async fn open_with_agent_inventory(
+        inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
+    ) -> Result<Self> {
         let run = tokio::task::spawn_blocking(fixture_database::ready_database)
             .await?
             .context("RULE-2 replay requires the isolated PostgreSQL test hub")?;
@@ -189,7 +196,7 @@ impl Fixture {
         });
         let frames = Arc::new(PublishedFrames::default());
         let mut services = Extensions::new();
-        let registry = production_registry(&mut ServeDeps {
+        let mut deps = ServeDeps {
             composer_release: None,
             pool: pool.clone(),
             services: &mut services,
@@ -197,7 +204,16 @@ impl Fixture {
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
-        })?;
+        };
+        let registry = if let Some(inventory) = inventory {
+            ToolRegistry::new(vec![contribute_with_agent_inventory(
+                pool.clone(),
+                deps.services,
+                Some(inventory),
+            )])?
+        } else {
+            production_registry(&mut deps)?
+        };
         let context = Arc::new(FamilyContext::new(ContextParts {
             publisher: frames.clone(),
             backend: None,
