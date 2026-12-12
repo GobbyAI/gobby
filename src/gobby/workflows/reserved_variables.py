@@ -66,6 +66,12 @@ RESERVED_WORKFLOW_VARIABLES = frozenset(
         "tool_block_pending",
         "turn_interrupt_initiated",
         "unlocked_tools",
+        # What the agent tool checks and safety rules trust; set_variable cannot change them.
+        "_agent_blocked_tools",
+        "_agent_blocked_mcp_tools",
+        "is_subagent",
+        "subagent_count",
+        "is_spawned_agent",
     }
 )
 

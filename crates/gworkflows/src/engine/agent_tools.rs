@@ -51,7 +51,7 @@ const WORKSPACE_VARIABLES: &[&str] = &[
     "_agent_workspace_persistent",
     "_agent_workspace_definition",
 ];
-// reserved_variables.py:26-84. Workspace names also match the reserved prefix.
+// reserved_variables.py:26-90. Workspace names also match the reserved prefix.
 const RESERVED_VARIABLES: &[&str] = &[
     "_agent_type",
     "project_policy",
@@ -86,6 +86,11 @@ const RESERVED_VARIABLES: &[&str] = &[
     "tool_block_pending",
     "turn_interrupt_initiated",
     "unlocked_tools",
+    "_agent_blocked_tools",
+    "_agent_blocked_mcp_tools",
+    "is_subagent",
+    "subagent_count",
+    "is_spawned_agent",
 ];
 const RESERVED_PREFIXES: &[&str] = &[
     "_agent_workspace_",
