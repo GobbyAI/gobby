@@ -41,7 +41,7 @@ type DefinitionAnswer = Result<Option<Result<DefinitionRecord, InvalidDefinition
 pub struct Probe {
     pub seen: Mutex<Vec<Seen>>,
     pub loads: AtomicUsize,
-    pub block_audit: Mutex<Vec<String>>,
+    pub block_audit: Mutex<Vec<(String, String)>>,
     // Green binds subject() to a single in-memory implementation of the native
     // session-variable and audit store seam, reading and writing this map.
     pub persisted: Mutex<Map<String, Value>>,
@@ -249,7 +249,7 @@ impl DriverStore for ProbeStore {
     fn audit<'a>(
         &'a self,
         _session_id: Uuid,
-        _step: &'a str,
+        step: &'a str,
         _tool_name: &'a str,
         rows: &'a [BlockAuditRow<'a>],
     ) -> BoxFut<'a, ()> {
@@ -257,7 +257,10 @@ impl DriverStore for ProbeStore {
             .block_audit
             .lock()
             .expect("fixture block audit")
-            .extend(rows.iter().map(|row| row.rule_name.to_owned()));
+            .extend(
+                rows.iter()
+                    .map(|row| (row.rule_name.to_owned(), step.to_owned())),
+            );
         Box::pin(ready(()))
     }
 }

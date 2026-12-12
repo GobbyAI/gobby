@@ -11,7 +11,7 @@ use gobby_workflows::{
     definitions::{RuleTriggerEvent, StoredRule},
     engine::{
         allow_audit,
-        driver::{DriverError, DriverInput, PassProject, RuleDriver},
+        driver::{DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver},
         tool_class::ToolClassPolicy,
     },
     event::{HookDecision, HookEventType, SessionSource},
@@ -445,7 +445,7 @@ async fn block_only_replay_keeps_the_gate_without_persisting_nonblock_effects() 
     assert_eq!(outcome.response.decision, HookDecision::Block);
     assert_eq!(
         probe.block_audit.lock().expect("audit rows").as_slice(),
-        ["fixture-block"]
+        [("fixture-block".to_owned(), "-".to_owned())]
     );
     assert_eq!(admission.0, 1);
     assert!(
@@ -455,6 +455,103 @@ async fn block_only_replay_keeps_the_gate_without_persisting_nonblock_effects() 
     assert!(
         probe.variables().is_empty(),
         "replay persisted no variables"
+    );
+}
+
+struct ProjectedStepReplay;
+
+impl DriverLifecycle for ProjectedStepReplay {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let triggers = [RuleTriggerEvent::BeforeTool];
+            let facts = Map::new();
+            let mut variables = context.variables.clone();
+            variables.insert("current_step".into(), json!("  fixture-projected  "));
+            let full = pass
+                .evaluate(
+                    &triggers,
+                    &context.event.data,
+                    &variables,
+                    &facts,
+                    PassMode::Full,
+                )
+                .await?;
+            assert!(full.gates.is_empty());
+            let mut replay_data = context.event.data.clone();
+            replay_data.insert("fixture_replay".into(), json!(true));
+            variables.insert("current_step".into(), json!("fixture-replay"));
+            let replay = pass
+                .evaluate(
+                    &triggers,
+                    &replay_data,
+                    &variables,
+                    &facts,
+                    PassMode::BlockEffectsOnly,
+                )
+                .await?;
+            Ok(DriverOutcome {
+                response: replay.response,
+                eager_changes: full.eager_changes,
+                staged_effects: Default::default(),
+                outcome: replay.outcome,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn replay_block_audit_uses_the_projected_full_pass_step_without_persisting_it() {
+    let probe = Arc::new(Probe::default());
+    probe
+        .persisted
+        .lock()
+        .expect("fixture variables")
+        .insert("current_step".into(), json!("fixture-stored"));
+    let driver = subject(
+        vec![StoredRule {
+            name: "fixture-block".into(),
+            definition: Some(json!({
+                "event": "before_tool", "mandatory": true,
+                "when": "event.data.fixture_replay == true",
+                "effects": [{"type": "block", "reason": "Synthetic replay declined"}],
+            })),
+            ..note_row()
+        }],
+        probe.clone(),
+        Arc::new(ProjectedStepReplay),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data.insert("tool_name".into(), json!("Read"));
+    hook.data.insert("fixture_replay".into(), json!(false));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(504)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("completed replay");
+
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    assert_eq!(admission.0, 1);
+    assert!(outcome.eager_changes.is_empty());
+    assert_eq!(
+        probe.variables().get("current_step"),
+        Some(&json!("fixture-stored"))
+    );
+    assert_eq!(
+        probe.block_audit.lock().expect("audit rows").as_slice(),
+        [("fixture-block".to_owned(), "fixture-projected".to_owned())]
     );
 }
 
