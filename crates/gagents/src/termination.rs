@@ -23,9 +23,15 @@ pub struct EndedSessionRun<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndedRunOutcome {
-    Terminated { status: RunStatus },
-    AlreadyTerminal { status: RunStatus },
+    Terminated {
+        status: RunStatus,
+    },
+    AlreadyTerminal {
+        status: RunStatus,
+    },
     OwnedByTerminator,
+    /// The session is not the run's current session, so neither row nor waiter is touched.
+    SessionNotBound,
     NotFound,
 }
 

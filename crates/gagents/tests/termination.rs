@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 const PARENT: Uuid = Uuid::from_u128(301);
-const SESSION: Uuid = Uuid::from_u128(302);
 const RUN: Uuid = Uuid::from_u128(401);
 const SUMMARY: &str = "synthetic summary";
 const STORED_RESULT: &str = "prior synthetic result";
@@ -61,9 +60,7 @@ impl Fixture {
                  INSERT INTO sessions
                    (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
                    ('{PARENT}', 'ended-run-parent', '60000000-0000-0000-0000-000000000001',
-                    'codex', '10000000-0000-0000-0000-000000000001', 1, 'active'),
-                   ('{SESSION}', 'ended-run-child', '60000000-0000-0000-0000-000000000001',
-                    'codex', '10000000-0000-0000-0000-000000000001', 2, 'active');"
+                    'codex', '10000000-0000-0000-0000-000000000001', 1, 'active');"
             ))
             .expect("ordinary fixture rows");
         Self {
@@ -72,9 +69,20 @@ impl Fixture {
         }
     }
 
+    /// Seed a run and its own session, each naming the other.
     fn seed_run(&self, run_id: Uuid, status: &str, pending_action: Option<&str>) {
+        let session = session_for(run_id);
         let mut client =
             connect_readwrite_without_grant(self.database.url()).expect("seed run connection");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sessions
+                   (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+                   ('{session}', 'ended-run-{run_id}', '60000000-0000-0000-0000-000000000001',
+                    'codex', '10000000-0000-0000-0000-000000000001', {}, 'active');",
+                run_id.as_u128()
+            ))
+            .expect("seed the run's session");
         client
             .execute(
                 "INSERT INTO agent_runs
@@ -88,13 +96,26 @@ impl Fixture {
                 &[
                     &run_id,
                     &PARENT,
-                    &SESSION,
+                    &session,
                     &status,
                     &STORED_RESULT,
                     &pending_action,
                 ],
             )
             .expect("seed synthetic run");
+        self.change_binding(&format!(
+            "UPDATE sessions SET agent_run_id = '{run_id}' WHERE id = '{session}'"
+        ));
+    }
+
+    fn change_binding(&self, statement: &str) {
+        let mut client =
+            connect_readwrite_without_grant(self.database.url()).expect("binding connection");
+        assert_eq!(
+            client.execute(statement, &[]).expect("change binding"),
+            1,
+            "{statement}"
+        );
     }
 
     fn pool(&self, application_name: &str) -> Pool {
@@ -112,6 +133,10 @@ impl Fixture {
     fn teardown(self) {
         self.database.teardown().expect("remove isolated fixture");
     }
+}
+
+fn session_for(run_id: Uuid) -> Uuid {
+    Uuid::from_u128(run_id.as_u128() + 1000)
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -210,7 +235,7 @@ fn expected_delivery(run_id: Uuid, status: &str) -> Delivery {
 fn complete_request(run_id: Uuid) -> EndedSessionRun<'static> {
     EndedSessionRun {
         run_id,
-        session_id: SESSION,
+        session_id: session_for(run_id),
         action: EndedRunAction::Complete,
         result: Some(SUMMARY),
         tool_calls_count: 7,
@@ -516,4 +541,104 @@ fn missing_run_has_no_delivery() {
     assert_eq!(outcome, EndedRunOutcome::NotFound);
     assert_eq!(row, None);
     assert!(deliveries.is_empty());
+}
+
+#[test]
+fn unbound_sessions_leave_the_run_and_its_delivery_untouched() {
+    let fixture = Fixture::new();
+    let successor = Uuid::from_u128(420);
+    fixture.seed_run(successor, "running", None);
+    let moved_to = session_for(successor);
+    let mut cases = Vec::new();
+    for (base, status) in [(430, "running"), (440, "success")] {
+        let [cleared, rebound, replaced, unknown] =
+            [base, base + 1, base + 2, base + 3].map(Uuid::from_u128);
+        for run_id in [cleared, rebound, replaced, unknown] {
+            fixture.seed_run(run_id, status, None);
+        }
+        fixture.change_binding(&format!(
+            "UPDATE sessions SET agent_run_id = NULL WHERE id = '{}'",
+            session_for(cleared)
+        ));
+        fixture.change_binding(&format!(
+            "UPDATE sessions SET agent_run_id = '{successor}' WHERE id = '{}'",
+            session_for(rebound)
+        ));
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET child_session_id = '{moved_to}' WHERE id = '{replaced}'"
+        ));
+        cases.extend([
+            (cleared, session_for(cleared), "session names no run"),
+            (
+                rebound,
+                session_for(rebound),
+                "session moved to a successor",
+            ),
+            (
+                replaced,
+                session_for(replaced),
+                "run moved to another session",
+            ),
+            (unknown, Uuid::from_u128(999), "session does not exist"),
+        ]);
+    }
+    let actual = runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let mut actual = Vec::new();
+        for &(run_id, session_id, _) in &cases {
+            let before = read_row(&pool, run_id)
+                .await
+                .expect("stored run before entry");
+            let recorder = Recorder::new(&fixture, run_id, false);
+            let request = EndedSessionRun {
+                session_id,
+                ..complete_request(run_id)
+            };
+            let outcome = terminate_ended_session_run(&pool, &recorder, &request)
+                .await
+                .expect("inspect the session binding");
+            let after = read_row(&pool, run_id)
+                .await
+                .expect("stored run after entry");
+            actual.push((outcome, before, after, recorder.finish()));
+        }
+        actual
+    });
+    fixture.teardown();
+    for ((outcome, before, after, deliveries), (run_id, _, label)) in actual.iter().zip(&cases) {
+        assert_eq!(
+            *outcome,
+            EndedRunOutcome::SessionNotBound,
+            "{label}: {run_id}"
+        );
+        assert_eq!(after, before, "{label}: {run_id}");
+        assert!(deliveries.is_empty(), "{label}: {run_id}");
+    }
+}
+
+#[test]
+fn run_without_a_recorded_child_ends_with_the_session_that_names_it() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET child_session_id = NULL WHERE id = '{RUN}'"
+    ));
+    let (outcome, row, deliveries) = runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let recorder = Recorder::new(&fixture, RUN, false);
+        let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(RUN))
+            .await
+            .expect("end run without a recorded child");
+        let row = read_row(&pool, RUN).await.expect("stored run");
+        (outcome, row, recorder.finish())
+    });
+    fixture.teardown();
+    assert_eq!(
+        outcome,
+        EndedRunOutcome::Terminated {
+            status: RunStatus::Success
+        }
+    );
+    assert_completed_row(&row);
+    assert_eq!(deliveries, [expected_delivery(RUN, "success")]);
 }
