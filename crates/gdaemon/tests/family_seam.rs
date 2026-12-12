@@ -674,6 +674,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         [
             "ai",
             "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
             "checkouts",
             "cron",
@@ -684,9 +685,12 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "providers",
             "rules",
             "runtime_signed",
+            "sessions",
             "source_control",
             "startup_progress",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "ui",
         ]
     );
 
@@ -765,7 +769,7 @@ fn no_registered_family_owns_its_route_table_preflights() {
             | PathMatch::Segment(path)
             | PathMatch::RawPrefix(path)
             | PathMatch::Template(path) => path,
-            PathMatch::Any => "/",
+            PathMatch::Any | PathMatch::AnyExcept(_) => "/",
         });
         for path in family.prefixes().iter().copied().chain(claimed) {
             for method in &methods {
@@ -794,11 +798,13 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
     assert_eq!(
         scoped,
         [
+            "auth",
             "cron",
             "code_index",
             "health",
             "projects",
             "source_control",
+            "ui",
             "ws_native"
         ]
     );
@@ -812,6 +818,7 @@ fn families_list_holds_no_surface() {
         [
             "ai",
             "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
             "checkouts",
             "cron",
@@ -822,9 +829,12 @@ fn families_list_holds_no_surface() {
             "providers",
             "rules",
             "runtime_signed",
+            "sessions",
             "source_control",
             "startup_progress",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "ui",
         ]
     );
 }
@@ -1314,6 +1324,7 @@ fn activation_plan_excludes_surfaces() {
         [
             "ai",
             "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
             "checkouts",
             "cron",
@@ -1324,9 +1335,12 @@ fn activation_plan_excludes_surfaces() {
             "providers",
             "rules",
             "runtime_signed",
+            "sessions",
             "source_control",
             "startup_progress",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "ui",
         ],
         "no surface is activated"
     );
@@ -1364,6 +1378,7 @@ async fn composition_preserves_startup() {
         [
             "ai",
             "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
             "checkouts",
             "cron",
@@ -1374,9 +1389,12 @@ async fn composition_preserves_startup() {
             "providers",
             "rules",
             "runtime_signed",
+            "sessions",
             "source_control",
             "startup_progress",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "ui",
         ],
         "projects sits at its sorted place without a pool"
     );
@@ -1399,6 +1417,7 @@ async fn composition_preserves_startup() {
             [
                 "ai",
                 "ai-embedding-switch",
+                "auth",
                 "admin_lifecycle",
                 "checkouts",
                 "cron",
@@ -1409,10 +1428,14 @@ async fn composition_preserves_startup() {
                 "providers",
                 "rules",
                 "runtime_signed",
+                "sessions",
                 "source_control",
                 "startup_progress",
+                "templates",
                 "terminal_ws",
-                "runtime"
+                "runtime",
+                // G3 gives UiFamily the maximum start_rank.
+                "ui",
             ],
             "projects sits at its sorted place with a pool"
         );

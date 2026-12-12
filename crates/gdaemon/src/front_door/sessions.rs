@@ -1,26 +1,34 @@
 //! Shared Sessions service binding for the daemon's transport adapters.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::http::request::Parts;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
+use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
+use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
+use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
 use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::admission::local::{BreakGlassRequest, break_glass_admits};
 use super::browser_testing::ObservedPeer;
 use super::{FrontDoorState, ws};
-use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DEADLINE, Request};
+use crate::lifecycle::worker_ops::WorkerOps;
 use crate::periodic::driver::Backoff;
 
 pub fn services() -> Option<&'static SessionServices> {
@@ -137,7 +145,56 @@ pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
     let tasks = Arc::new(PoolTaskRead {
         pool: Arc::clone(pool),
     });
-    SessionsTools::new(Arc::clone(pool), tasks)
+    let checkouts = Arc::new(PoolCheckoutRead {
+        pool: Arc::clone(pool),
+    });
+    SessionsTools::new(Arc::clone(pool), tasks, checkouts, read_local_machine_id)
+}
+
+/// The Sessions tool of the hub server over the serve pool.
+pub fn hub_tools(pool: &Arc<Pool>) -> HubSessions {
+    HubSessions::new(Arc::clone(pool))
+}
+
+/// Interim checkout reads over the serve pool. Only the primary checkout is bound, the
+/// one the commits tool reads; the dormant changes routes wait for the isolated one.
+struct PoolCheckoutRead {
+    pool: Arc<Pool>,
+}
+
+impl CheckoutRead for PoolCheckoutRead {
+    fn isolated_workspace(
+        &self,
+        _session: CheckoutSession,
+        _scope: ProjectScope,
+    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>> {
+        unbound()
+    }
+
+    fn primary_checkout(
+        &self,
+        project_id: Uuid,
+        machine_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<PathBuf>, DomainError>> {
+        Box::pin(async move {
+            let root: Option<String> = self
+                .pool
+                .transaction(None, async |tx| {
+                    let row = tx
+                        .query_opt(
+                            "SELECT root_path FROM project_checkouts
+                             WHERE machine_id = $1 AND project_id = $2",
+                            &[&machine_id, &project_id],
+                        )
+                        .await?;
+                    let root = row.map(|row| row.try_get(0)).transpose();
+                    root.map_err(|error| TransactionError::from(RowError::from(error)))
+                })
+                .await
+                .map_err(DomainError::internal)?;
+            Ok(root.map(PathBuf::from))
+        })
+    }
 }
 
 /// One row per (session, role), as Python's `fetch_task_refs_by_session`. A null
@@ -167,7 +224,7 @@ fn unbound<'a, T: Send + 'a>() -> BoxFut<'a, Result<T, DomainError>> {
     Box::pin(async {
         Err(DomainError::new(
             DomainErrorClass::Unavailable,
-            "this task read is not bound yet",
+            "this session owner read is not bound yet",
         ))
     })
 }
@@ -248,4 +305,52 @@ impl TaskRead for PoolTaskRead {
     ) -> BoxFut<'_, Result<Option<Worktree>, DomainError>> {
         unbound()
     }
+}
+
+struct WorkerComposer(WorkerOps);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkerComposerResult {
+    Released(String),
+    Refused { error_code: String, error: String },
+}
+
+impl ComposerRelease for WorkerComposer {
+    fn release<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller_session_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String, DomainError>> {
+        Box::pin(async move {
+            let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
+            let reply = self
+                .0
+                .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        DomainErrorClass::Unavailable,
+                        "Terminal manager not available",
+                    )
+                })?;
+            match serde_json::from_value(reply).map_err(DomainError::internal)? {
+                WorkerComposerResult::Released(terminal) => Ok(terminal),
+                WorkerComposerResult::Refused { error_code, error } => {
+                    let class = match error_code.as_str() {
+                        "self_release" => DomainErrorClass::Forbidden,
+                        "no_live_terminal" => DomainErrorClass::Missing,
+                        "ledger_unavailable" => DomainErrorClass::Unavailable,
+                        _ => DomainErrorClass::Internal,
+                    };
+                    Err(DomainError::new(class, error)
+                        .with_detail(json!({"error_code": error_code})))
+                }
+            }
+        })
+    }
+}
+
+pub(crate) fn composer_worker(worker: WorkerOps) -> ComposerReleasePort {
+    ComposerReleasePort(Arc::new(WorkerComposer(worker)))
 }

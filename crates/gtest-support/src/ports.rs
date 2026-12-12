@@ -1,8 +1,8 @@
 //! Free loopback ports for a full-daemon launch.
 //!
 //! The front door and the Python backend listen on a pair (`port` and `port + 100`), and the
-//! WebSocket listener uses the same layout. Ports the shared stack owns and the isolated test hub
-//! (60891, 60892) are never handed out.
+//! WebSocket listener uses the same layout. Ports the shared stack owns, the live hub (60891) and
+//! the two isolated test hubs (60892, 60893) are never handed out.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::TcpListener;
@@ -20,8 +20,8 @@ const LAUNCH_PORTS: Range<u16> = 20_000..32_000;
 /// The ports of one nextest slot's slice, backends included: 40 slices in `LAUNCH_PORTS`.
 const SLICE_PORTS: u16 = 300;
 
-/// The live hub's and the test hub's ports, which no launch may use.
-pub const HUB_PORTS: [u16; 2] = [60891, 60892];
+/// The live hub's and both test hubs' ports, which no launch may use.
+pub const HUB_PORTS: [u16; 3] = [60891, 60892, 60893];
 
 /// The offset between a public port and its backend port (tests/e2e/conftest.py:1106-1117).
 pub const BACKEND_OFFSET: u16 = 100;
@@ -124,6 +124,14 @@ mod tests {
 
     /// Linux's default ephemeral range starts at 32768 and macOS's at 49152.
     const FIRST_EPHEMERAL: u16 = 32768;
+
+    /// The live hub and both isolated test hubs are never handed out.
+    #[test]
+    fn every_hub_port_is_excluded() {
+        for port in [60891, 60892, 60893] {
+            assert!(is_excluded(port), "hub port {port} can be handed out");
+        }
+    }
 
     #[test]
     fn a_layout_sits_below_every_ephemeral_range() {

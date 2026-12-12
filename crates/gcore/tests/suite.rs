@@ -10,6 +10,9 @@ mod bootstrap_mode;
 #[path = "bootstrap_run_modes.rs"]
 mod bootstrap_run_modes;
 
+#[path = "child_layout.rs"]
+mod child_layout;
+
 #[path = "domain_error.rs"]
 mod domain_error;
 

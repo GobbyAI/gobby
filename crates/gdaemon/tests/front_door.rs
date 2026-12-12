@@ -1669,20 +1669,24 @@ async fn concrete_bind_adds_loopback_listener() {
         );
     }
 
-    let wildcard = bind("0.0.0.0", 0, 1, false).await.expect("wildcard bind");
+    let wildcard = bind("0.0.0.0", 0, TlsMode::SelfSigned, 1, false)
+        .await
+        .expect("wildcard bind");
     assert_eq!(wildcard.len(), 1, "a wildcard bind gets no companion");
     let port = wildcard[0].listener.local_addr().expect("addr").port();
     TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("a wildcard listener accepts loopback");
-    let loopback = bind("127.0.0.1", 0, 1, false).await.expect("loopback bind");
+    let loopback = bind("127.0.0.1", 0, TlsMode::Off, 1, false)
+        .await
+        .expect("loopback bind");
     assert_eq!(loopback.len(), 1, "a loopback bind gets no companion");
 
     let Some(ip) = local_non_loopback_ipv4() else {
         eprintln!("no non-loopback IPv4 address; the live companion check is skipped");
         return;
     };
-    let listeners = bind(&ip.to_string(), 0, 1, false)
+    let listeners = bind(&ip.to_string(), 0, TlsMode::SelfSigned, 1, false)
         .await
         .expect("concrete bind");
     assert_eq!(listeners.len(), 2, "a concrete bind adds a companion");
@@ -2081,8 +2085,8 @@ async fn self_signed_generated_once_and_reused() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
         let port = probe.local_addr().expect("probe addr").port();
         if port > 65435
-            || [60891, 60892].contains(&port)
-            || [60791, 60792].contains(&port)
+            || gobby_test_support::ports::is_excluded(port)
+            || gobby_test_support::ports::is_excluded(port + 100)
             || ports.contains(&port)
             || ports.contains(&(port + 100))
         {

@@ -1,0 +1,42 @@
+use std::process::Command;
+
+use super::exit_observed;
+
+/// Block until `pid` is reported stopped, leaving that report in place.
+fn await_stop(pid: i32) {
+    let id = libc::id_t::try_from(pid).expect("pid");
+    // SAFETY: `info` is a valid out-parameter and WNOWAIT leaves the child waitable.
+    let observed = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, id, &mut info, libc::WSTOPPED | libc::WNOWAIT)
+    };
+    assert_eq!(observed, 0, "the stop was never reported");
+}
+
+#[test]
+fn a_stopped_leader_is_not_an_exit() {
+    let mut child = Command::new("sleep").arg("30").spawn().expect("sleep");
+    let pid = i32::try_from(child.id()).expect("pid");
+    // SAFETY: `pid` is this test's own unreaped child.
+    unsafe {
+        libc::kill(pid, libc::SIGSTOP);
+    }
+    await_stop(pid);
+    let stopped = exit_observed(pid, libc::WNOHANG);
+    // SAFETY: as above.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    assert!(
+        matches!(stopped, Ok(false)),
+        "a stopped leader was reported as exited"
+    );
+    assert!(
+        matches!(exit_observed(pid, 0), Ok(true)),
+        "a killed leader was not reported as exited"
+    );
+    assert!(
+        child.wait().is_ok(),
+        "the leader was reaped by the observation"
+    );
+}

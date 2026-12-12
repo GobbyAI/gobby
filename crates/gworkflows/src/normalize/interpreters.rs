@@ -6,6 +6,7 @@
 
 mod inline;
 mod python_ast;
+mod python_launch;
 mod python_mutation;
 mod python_pipeline;
 mod python_safety;
@@ -18,6 +19,7 @@ use super::segments::{Confidence, SegmentKind, ShellSegmentMetadata};
 pub(crate) use inline::classify_interpreter_source;
 #[cfg(feature = "test-support")]
 pub(in crate::normalize) use inline::fixed_regex as inline_fixed_regex;
+pub(in crate::normalize) use python_launch::process_commands;
 pub(in crate::normalize) use python_pipeline::inline_interpreter_parts;
 
 /// The interpreter classifiers behind [`InterpreterSource`]. They read nothing but the

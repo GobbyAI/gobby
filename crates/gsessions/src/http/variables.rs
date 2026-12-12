@@ -16,7 +16,7 @@ use super::mutations::{
     PREFIX, body_fields, body_value, bool_error, error, lax_bool, resolve, text_error, unavailable,
     unprocessable,
 };
-use super::{admit, detail, internal_error, json_response};
+use super::{Stopped, admit, detail, internal_error, json_response};
 use crate::family::SessionsHost;
 use crate::refs::{python_uuid, resolve_project, resolve_session_ref};
 use crate::variables::{VariableScope, VariableWrite, layered, set_variable, step_variables};
@@ -67,7 +67,7 @@ async fn decoded(
     body: Body,
     check: impl FnOnce(&Map<String, Value>) -> Option<Value>,
     last: impl FnOnce(&Map<String, Value>) -> Option<Value>,
-) -> Result<(Map<String, Value>, VariableScope), Box<Response<Body>>> {
+) -> Result<(Map<String, Value>, VariableScope), Stopped> {
     let bytes = to_bytes(body, usize::MAX)
         .await
         .map_err(|_| internal_error())?;
@@ -99,22 +99,18 @@ async fn decoded(
 
 /// The session an agent reaches now: the one its live run is mutually bound to in the claimed
 /// project, or else the claimed session. A reference to any other session is refused.
-async fn bound(
-    pool: &Pool,
-    claims: &AgentClaims,
-    reference: &str,
-) -> Result<Uuid, Box<Response<Body>>> {
+async fn bound(pool: &Pool, claims: &AgentClaims, reference: &str) -> Result<Uuid, Stopped> {
     let refused = || {
-        detail(
+        Box::new(detail(
             StatusCode::FORBIDDEN,
             "Session does not match agent capability",
-        )
+        ))
     };
     let (Some(claimed), Some(project)) = (
         python_uuid(&claims.session_id),
         python_uuid(&claims.project_id),
     ) else {
-        return Err(Box::new(refused()));
+        return Err(refused());
     };
     let run = claims.agent_run_id.as_deref().and_then(python_uuid);
     let child = pool
@@ -139,17 +135,13 @@ async fn bound(
     }
     match resolve(pool, reference, Some(project)).await {
         Ok(Some(id)) if id == claimed || id == bound => Ok(bound),
-        _ => Err(Box::new(refused())),
+        _ => Err(refused()),
     }
 }
 
 /// The run an agent names must be live and its caller's own. An agent that names none must
 /// have no active run.
-async fn check_run(
-    pool: &Pool,
-    claims: &AgentClaims,
-    caller: Uuid,
-) -> Result<(), Box<Response<Body>>> {
+async fn check_run(pool: &Pool, claims: &AgentClaims, caller: Uuid) -> Result<(), Stopped> {
     let named = claims.agent_run_id.is_some();
     let run = claims.agent_run_id.as_deref().and_then(python_uuid);
     let active: bool = pool
@@ -179,11 +171,7 @@ async fn check_run(
 }
 
 /// The target session, or the resolver's refusal as the route's answer.
-async fn target(
-    pool: &Pool,
-    headers: &HeaderMap,
-    reference: &str,
-) -> Result<Uuid, Box<Response<Body>>> {
+async fn target(pool: &Pool, headers: &HeaderMap, reference: &str) -> Result<Uuid, Stopped> {
     // The project a bare `#N` is read in, by ID or name.
     let project = ["x-gobby-project-id", "x-gobby-caller-project-id"]
         .iter()
@@ -227,7 +215,7 @@ async fn get_answer<S: SessionsHost>(
     reference: &str,
     parts: &Parts,
     body: Body,
-) -> Result<Response<Body>, Box<Response<Body>>> {
+) -> Result<Response<Body>, Stopped> {
     let agent = agent(parts).map_err(Refusal::into_response)?;
     let (body, scope) = decoded(
         &parts.headers,
@@ -316,7 +304,7 @@ async fn set_answer<S: SessionsHost>(
     reference: &str,
     parts: &Parts,
     body: Body,
-) -> Result<Response<Body>, Box<Response<Body>>> {
+) -> Result<Response<Body>, Stopped> {
     let agent = agent(parts).map_err(Refusal::into_response)?;
     let (mut body, scope) = decoded(
         &parts.headers,

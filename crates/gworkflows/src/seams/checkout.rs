@@ -1,9 +1,10 @@
 //! The checkout-read facade: every read for one delivery goes through it, choosing the
 //! hub's disk or the delivery's node by origin (`src/gobby/hooks/checkout_reads.py`).
 
-use super::latch::{CheckoutReadCode, CheckoutReadError, LatchedReads};
+use super::latch::{CheckoutReadCode, CheckoutReadError, CheckoutReadUnavailable, LatchedReads};
 use super::local_checkout::{LocalCheckout, PrefixRead};
 use crate::normalize::pyre::py_strip;
+use gobby_core::deployment::LinkUnresolved;
 use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
 use std::ffi::OsString;
@@ -188,7 +189,7 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         cwd: Option<&Path>,
     ) -> Result<Option<PathBuf>, CheckoutReadError> {
         match &mut self.checkout {
-            Checkout::Local(local) => Ok(local.resolve_tool_path(path, cwd)),
+            Checkout::Local(local) => local.resolve_tool_path(path, cwd).map_err(unresolved_link),
             Checkout::Remote(node) => Ok(node_resolve(node, path, cwd)?.map(PathBuf::from)),
         }
     }
@@ -214,7 +215,7 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
     /// node's root for a node delivery, else the nearest hub `.gobby/project.json` directory.
     pub fn project_root(&mut self, cwd: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
         match &mut self.checkout {
-            Checkout::Local(local) => Ok(local.project_root(cwd)),
+            Checkout::Local(local) => local.project_root(cwd).map_err(unresolved_link),
             Checkout::Remote(node) => {
                 let cwd = node_path(node, cwd)?;
                 let facts = node.path_facts(Some(&cwd), &[], None)?;
@@ -226,7 +227,7 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
     /// The checkout's Git common dir (`_path_scope._git_common_dir`).
     pub fn git_common_dir(&mut self, path: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
         match &mut self.checkout {
-            Checkout::Local(local) => Ok(local.git_common_dir(path)),
+            Checkout::Local(local) => local.git_common_dir(path).map_err(unresolved_link),
             Checkout::Remote(node) => Ok(node_fact(node, path)?.git_common_dir.map(PathBuf::from)),
         }
     }
@@ -255,11 +256,12 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
     }
 
     /// `_checkout_probe` (`_normalization_git.py:338-340`): a hub-local Git cwd resolves
-    /// leniently; a node cwd stays as given, since the node resolves its own root.
-    pub fn checkout_probe(&self, git_cwd: &str) -> PathBuf {
+    /// leniently; a node cwd stays as given, since the node resolves its own root. A hub-local
+    /// link that loops or cannot be read refuses.
+    pub fn checkout_probe(&self, git_cwd: &str) -> Result<PathBuf, CheckoutReadError> {
         match &self.checkout {
-            Checkout::Local(local) => local.resolve(Path::new(git_cwd)),
-            Checkout::Remote(_) => PathBuf::from(git_cwd),
+            Checkout::Local(local) => local.resolve(Path::new(git_cwd)).map_err(unresolved_link),
+            Checkout::Remote(_) => Ok(PathBuf::from(git_cwd)),
         }
     }
 
@@ -270,6 +272,19 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
             Checkout::Remote(_) => LocalProof::Unproven,
         }
     }
+}
+
+/// A hub-local link the walk left unresolved, refused as an unanswered node read is. A
+/// hub-local read names no node, so the refusal carries the nil machine id.
+fn unresolved_link(unresolved: LinkUnresolved) -> CheckoutReadError {
+    let code = match unresolved {
+        LinkUnresolved::Loop => CheckoutReadCode::LinkLoop,
+        LinkUnresolved::Unreadable => CheckoutReadCode::LinkUnreadable,
+    };
+    CheckoutReadError::Unavailable(CheckoutReadUnavailable {
+        code,
+        machine_id: Uuid::nil(),
+    })
 }
 
 /// `resolve_tool_path` for a node delivery: the node expands `~` and resolves links.

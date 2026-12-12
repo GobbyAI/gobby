@@ -11,7 +11,7 @@ use axum::extract::{Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Response, StatusCode};
-use axum::routing::{any, post};
+use axum::routing::{get, post};
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::machine::read_machine_id_from_home;
@@ -20,8 +20,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
-    admit, admitted_body, detail, internal_error, json_response, project_from_cwd, session_reply,
-    truthy,
+    Stopped, admit, admitted_body, control, detail, internal_error, json_response,
+    project_from_cwd, session_reply, truthy,
 };
 use crate::events::StatusEffects;
 use crate::family::{SessionServices, SessionsHost};
@@ -37,16 +37,22 @@ pub(super) const PREFIX: &str = "/api/sessions/";
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn router<S: SessionsHost>() -> Router<S> {
-    // The last two are served here only to refuse a caller. Their other requests stay
-    // Python's until each route is ported.
     Router::new()
         .route("/api/sessions/register", post(register::<S>))
         .route("/api/sessions/update_status", post(update_status::<S>))
         .route("/api/sessions/bulk-move", post(bulk_move::<S>))
         .route("/api/sessions/statusline", post(retired_statusline))
         .route("/api/sessions/{session_id}/expire", post(expire::<S>))
-        .route("/api/sessions/{session_id}/stop", any(refuse))
-        .route("/api/sessions/{session_id}/release-composer", post(refuse))
+        .route(
+            "/api/sessions/{session_id}/stop",
+            get(control::get_stop::<S>)
+                .post(control::post_stop::<S>)
+                .delete(control::delete_stop::<S>),
+        )
+        .route(
+            "/api/sessions/{session_id}/release-composer",
+            post(control::release_composer::<S>),
+        )
 }
 
 pub(super) fn claims(parts: &Parts) -> bool {
@@ -68,28 +74,24 @@ pub(super) fn claims(parts: &Parts) -> bool {
         "expire" => parts.method == Method::POST,
         "stop" => {
             [Method::POST, Method::GET, Method::DELETE].contains(&parts.method)
-                && refusal(admission::of(parts)).is_some()
+                && claims_control(admission::of(parts))
         }
-        "release-composer" => {
-            parts.method == Method::POST && refusal(admission::of(parts)).is_some()
-        }
+        "release-composer" => parts.method == Method::POST && claims_control(admission::of(parts)),
         _ => false,
     }
 }
 
 /// The refusal a route not served here yet gives this caller, if any.
-fn refusal(admission: &Admission) -> Option<Response<Body>> {
+fn claims_control(admission: &Admission) -> bool {
+    refusal(admission).is_some() || matches!(admit(admission), Ok(None))
+}
+
+pub(super) fn refusal(admission: &Admission) -> Option<Response<Body>> {
     // Python admits a confined browser to reads only, through its own route list.
     if matches!(admission, Admission::Admitted(Caller::BrowserConfined(_))) {
         return None;
     }
     admit(admission).err().map(Refusal::into_response)
-}
-
-async fn refuse(request: Request) -> Response<Body> {
-    let (parts, _) = request.into_parts();
-    // `claims` admits only refused requests to this handler.
-    refusal(admission::of(&parts)).unwrap_or_else(internal_error)
 }
 
 async fn retired_statusline(request: Request) -> Response<Body> {
@@ -418,7 +420,7 @@ fn text<'a>(body: &'a Map<String, Value>, field: &str) -> Option<&'a str> {
 }
 
 /// The project whose `.gobby/project.json` covers `cwd`, or the daemon's own directory.
-async fn project_of_directory(cwd: Option<&str>) -> Result<String, Box<Response<Body>>> {
+async fn project_of_directory(cwd: Option<&str>) -> Result<String, Stopped> {
     let directory = match cwd {
         Some(cwd) => PathBuf::from(cwd),
         None => std::env::current_dir().map_err(|_| internal_error())?,

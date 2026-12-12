@@ -154,7 +154,7 @@ fn proven_root<B: NodeCheckoutBackend>(
 ) -> Result<Option<PathBuf>, CheckoutReadError> {
     match git_cwd {
         Some(git_cwd) if !git_cwd.is_empty() && !unknown => {
-            let probe = reads.checkout_probe(git_cwd);
+            let probe = reads.checkout_probe(git_cwd)?;
             reads.checkout_root(&probe)
         }
         _ => Ok(None),
