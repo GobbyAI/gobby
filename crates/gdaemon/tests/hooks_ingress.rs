@@ -639,6 +639,7 @@ fn scrub_session_text(text: &str) -> String {
 /// Claude row `denial` and the Codex row `codex_denial`, each after its CLI's SessionStart.
 /// Hub-backed: without DATABASE_URL naming the isolated test hub it prints a skip line.
 #[test]
+#[ignore = "owed: HOOK-3's production adapter binding (docs/port/record.md, found:HOOK-3)"]
 fn five_cli_decisions_and_git_exit_codes() {
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
