@@ -7,7 +7,7 @@ use gobby_core::{
         table::{ProcessFacts, process_facts},
     },
 };
-use gobby_workflows::event::HookEvent;
+use gobby_workflows::event::{HookEvent, SessionSource};
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
 
@@ -42,14 +42,13 @@ pub(super) async fn enrich_admitted_context(event: &mut HookEvent, scope: EpochS
         .cwd
         .as_deref()
         .or_else(|| event.data.get("cwd").and_then(Value::as_str));
-    let mut enriched = None;
-    if matches!(scope, EpochScope::Local)
+    let nominated_local_parent = matches!(scope, EpochScope::Local)
         && context
             .and_then(|context| context.get("parent_pid"))
             .and_then(positive_pid)
-            .is_some()
-        && let Ok(runtime) = Handle::try_current()
-    {
+            .is_some();
+    let mut enriched = None;
+    if nominated_local_parent && let Ok(runtime) = Handle::try_current() {
         let context = context.cloned();
         let cwd = cwd.map(str::to_owned);
         enriched = runtime
@@ -61,9 +60,15 @@ pub(super) async fn enrich_admitted_context(event: &mut HookEvent, scope: EpochS
             .flatten();
     }
     // Without a live probe, sanitize the input and record no local process identity.
-    if let Some(enriched) =
+    if let Some(mut enriched) =
         enriched.or_else(|| enrich_terminal_context(context, cwd, Some(scope), |_| None))
     {
+        if nominated_local_parent
+            && event.source == SessionSource::Codex
+            && !enriched.contains_key("parent_pid")
+        {
+            clear_process_identity(&mut enriched);
+        }
         event
             .data
             .insert("terminal_context".into(), Value::Object(enriched));
@@ -125,9 +130,7 @@ fn record_local_parent(
         parent: (facts.parent_pid != 0).then_some(facts.parent_pid),
     };
     if is_codex_shared_host(&sender) {
-        for key in PROCESS_IDENTITY_KEYS {
-            context.remove(*key);
-        }
+        clear_process_identity(context);
         return;
     }
     let mut name = None;
@@ -159,6 +162,12 @@ fn record_local_parent(
         "parent_name".into(),
         Value::String(name.unwrap_or(sender.name)),
     );
+}
+
+fn clear_process_identity(context: &mut Map<String, Value>) {
+    for key in PROCESS_IDENTITY_KEYS {
+        context.remove(*key);
+    }
 }
 
 fn positive_pid(value: &Value) -> Option<u32> {
