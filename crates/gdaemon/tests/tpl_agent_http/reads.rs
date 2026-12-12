@@ -69,7 +69,8 @@ pub(super) const QUIET: Duration = Duration::from_millis(200);
 /// - a file under another stem declares the elsewhere row's name and differs from it;
 /// - gone's template fails validation, so the gone row has none;
 /// - a nested file and a `.yml` file name beta, which therefore has no template;
-/// - the widened, scalar and stepped files name no stored row; the write routes import them.
+/// - the widened, scalar, stepped and patterned files name no stored row; the write routes
+///   import them.
 static TEMPLATES: AssetTree = AssetTree::new(&[
     (
         "workflows/agents/synthetic-alpha.yaml",
@@ -107,6 +108,17 @@ static TEMPLATES: AssetTree = AssetTree::new(&[
           prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n\
           step_workflow: {exit_condition: \"current_step == 'finish'\", steps: [{name: begin, \
           transitions: [{to: finish, when: \"variables.get('ready')\"}]}, {name: finish}]}\n",
+    ),
+    (
+        "workflows/agents/synthetic-patterned.yaml",
+        b"name: synthetic-patterned\nprompts:\n  agent: Synthetic agent prompt.\n\
+          workflows: {rule_selectors: {}, variables: {pattern: xxxxxxxxx}}\n",
+    ),
+    (
+        "workflows/agents/synthetic-patterned-steps.yaml",
+        b"name: synthetic-patterned-steps\nprompts:\n  agent: Synthetic agent prompt.\n\
+          workflows: {rule_selectors: {}}\n\
+          step_workflow: {variables: {pattern: xxxxxxxxx}, steps: [{name: begin}]}\n",
     ),
 ]);
 
