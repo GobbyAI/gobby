@@ -469,6 +469,7 @@ const MALFORMED_ID: &str = "4ba2a9d5-3496-56f2-a282-6aab728e0fa7";
 const SAME_ID: &str = "ec143495-dd3d-52c7-bc1f-6e0187d4b041";
 const FOREIGN_REMOTE_ID: &str = "58100000-0000-4000-9000-000000000021";
 const FOREIGN_PROJECT: &str = "58100000-0000-4000-9000-000000000022";
+const UNKNOWN_ID: &str = "58100000-0000-4000-9000-000000000023";
 
 /// A recorded case whose native answer differs from Python's on purpose (D84). The
 /// test reads the candidate answer from the record and checks Python's recorded status.
@@ -658,7 +659,7 @@ fn messages_confined_foreign_project_returns_not_found() -> Result<()> {
         run_id: None,
         expires_at: i64::MAX,
     });
-    let (foreign, foreign_remote, control) = with_session("active", async |pool| {
+    let (foreign, foreign_remote, control, unknown, open) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let live = readable(&home.0, "foreign.jsonl")?;
         let probe = unreadable(&home.0, "foreign-remote.jsonl")?;
@@ -696,8 +697,20 @@ fn messages_confined_foreign_project_returns_not_found() -> Result<()> {
         let foreign = rendered_as(&router, HTTP_ID, confined.clone()).await?;
         let foreign_remote = rendered_as(&router, FOREIGN_REMOTE_ID, confined.clone()).await?;
         let control = rendered_as(&router, SAME_ID, confined.clone()).await?;
-        Ok((foreign, foreign_remote, control))
+        let unknown = rendered_as(&router, UNKNOWN_ID, confined.clone()).await?;
+        let open = rendered_as(&router, UNKNOWN_ID, api_key()).await?;
+        Ok((foreign, foreign_remote, control, unknown, open))
     })?;
+    let empty = &corpus["messages.unknown_session"]["response"]["body"];
+    assert_eq!(
+        (open.0, &open.1["messages"], &open.1["total_count"]),
+        (200, &empty["messages"], &empty["total_count"]),
+        "control: any other caller reads an unknown session as Python's empty list"
+    );
+    assert_eq!(
+        unknown, not_found,
+        "unknown session: the same 404, so the answer never shows which sessions exist"
+    );
     assert_eq!(foreign, not_found, "foreign project: scoped 404");
     assert_eq!(
         foreign_remote, not_found,
