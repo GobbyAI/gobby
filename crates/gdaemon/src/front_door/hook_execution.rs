@@ -25,7 +25,9 @@ use gobby_ingress::cwd_marker_checkout::{
     CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort, register_marker,
 };
 use gobby_ingress::envelope::AdapterDelivery;
-use gobby_ingress::pipeline::receipt::ReceiptPreparation;
+use gobby_ingress::pipeline::receipt::{
+    ReceiptPreparation, ReceiptRequest, UnboundReceiptPreparation, prepare_delivery_receipt,
+};
 use gobby_ingress::project::{
     HookProjectReads, OwnedRow, ProjectError, Resolution, resolve_hook_project,
 };
@@ -34,13 +36,12 @@ use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
 use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
-use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookResponse};
 use gobby_workflows::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 /// The rule pass a delivery runs through. The driver owns audit records and session
@@ -198,17 +199,41 @@ impl HookExecution {
             })
             .await
             .map_err(|error| failed(format!("rule pass failed: {error:?}")))?;
-        if outcome.staged_effects != StagedEffects::default() {
-            return Err(failed(
-                "rule pass staged receipt effects with no receipt store bound",
-            ));
+        let tool_decision = is_tool_decision(&source, &delivery.envelope.hook_type);
+        let mut response = adapter.render(&delivery, outcome.response)?;
+        // The store picks receipts by session id alone, so only a bound session asks it.
+        let receipt_session = session_id.map(|id| id.to_string());
+        let request = receipt_session
+            .as_deref()
+            .zip(delivery.admitted_header.as_deref())
+            .map(|(session_id, envelope_id)| ReceiptRequest {
+                scope: delivery.scope,
+                session_id,
+                envelope_id,
+                execution_num: None,
+                staged_effects: &outcome.staged_effects,
+                skip_empty_receipt: tool_decision,
+            });
+        let store = self.context.extension::<ReceiptStore>();
+        let port = store.as_ref().map_or(
+            &UnboundReceiptPreparation as &dyn ReceiptPreparation,
+            |store| store.0.as_ref(),
+        );
+        // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
+        if let Some(receipt) = prepare_delivery_receipt(port, request).await {
+            response.insert(
+                "_gobby_delivery_receipt".to_owned(),
+                json!({
+                    "receipt_id": receipt.receipt_id,
+                    "original_envelope_id": receipt.original_envelope_id,
+                    "delivery_generation": receipt.delivery_generation,
+                }),
+            );
         }
         // hook_manager.py:759-760: a tool decision with a bound session is a verdict.
-        let evaluated =
-            is_tool_decision(&source, &delivery.envelope.hook_type) && session_id.is_some();
         Ok(AdapterOutcome {
-            response: adapter.render(&delivery, outcome.response)?,
-            evaluated,
+            response,
+            evaluated: tool_decision && session_id.is_some(),
         })
     }
 }
