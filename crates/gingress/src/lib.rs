@@ -4,6 +4,7 @@ pub mod cwd_marker_checkout;
 pub mod envelope;
 mod execute;
 pub mod family;
+pub mod handlers;
 mod hook_responses;
 pub mod inbox;
 pub mod integrations;
