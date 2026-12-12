@@ -14,7 +14,7 @@ use gobby_workflows::engine::step_tools::{
 };
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEventType, SessionSource};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use stored_seat::{CALLER, PROJECT, StoredSeat};
 use uuid::Uuid;
 
@@ -39,6 +39,8 @@ struct Call {
     session: Option<Uuid>,
     rules: StepRules,
     stored: StoredSeat,
+    /// The session's variables, then the step instance's.
+    variables: [Value; 2],
 }
 
 /// A call whose stored state cannot be read, so an answer comes from the call and the step alone.
@@ -49,6 +51,7 @@ fn call(tool: &str, input: Value, rules: StepRules) -> Call {
         session: Some(CALLER),
         rules,
         stored: StoredSeat::unreadable(),
+        variables: [json!({}), json!({})],
     }
 }
 
@@ -173,7 +176,6 @@ fn assert_answers(rows: Vec<(Call, Answer)>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("test runtime");
-    let variables = Map::new();
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for (mut call, answer) in rows {
@@ -181,9 +183,13 @@ fn assert_answers(rows: Vec<(Call, Answer)>) {
         let mut hook = event(SessionSource::Claude);
         hook.event_type = HookEventType::BeforeTool;
         hook.metadata = call.metadata.as_object().expect("metadata").clone();
+        let [session, instance] = call
+            .variables
+            .map(|variables| variables.as_object().expect("variables").clone());
         let active = ActiveStep {
             agent_name: "quartz".to_owned(),
             rules: call.rules,
+            variables: instance,
         };
         let input = EnforcementInput {
             event: &hook,
@@ -191,7 +197,7 @@ fn assert_answers(rows: Vec<(Call, Answer)>) {
             project: PassProject::Project(PROJECT),
             tool_classes: &classes,
             data: call.data.as_object().expect("fixture data"),
-            variables: &variables,
+            variables: &session,
         };
         let checked = runtime.block_on(check(&mut call.stored, input, &active));
         actual.push((case.clone(), checked));
@@ -745,6 +751,346 @@ fn pending_before_handler_has_no_answer() {
             unlisted_mcp("notes:erase", "maps:*"),
         ),
     ]);
+}
+
+/// A refusal in the step `name`. `note` follows the sentence that says how long it lasts.
+fn refused_in(name: &str, text: &str, note: &str) -> Answer {
+    Ok(StepOutcome::Deny(EnforcementDenial {
+        rule_name: "step-tool-enforcement",
+        reason: format!(
+            "Rule enforced by Gobby: [step-enforcement:quartz/{name}]\n{text}\n\
+             This capability is unavailable for the rest of the '{name}' step.{note} Abandon this \
+             call, continue with an allowed operation, and do not retry the same blocked tool in \
+             this step. Repeating an identical denial three times ends an autonomous run in a \
+             terminal blocked state."
+        ),
+    }))
+}
+
+fn renamed(name: &str, rules: StepRules) -> StepRules {
+    StepRules {
+        name: name.to_owned(),
+        ..rules
+    }
+}
+
+/// enforcement_guidance.py:14-21: a refusal in the step named `claim` names the call that leaves it.
+#[test]
+fn claim_step_refusal_names_the_way_out() {
+    let leave = " Call gobby-tasks:claim_task to leave claim.";
+    let erase = |rules: StepRules| proxied("notes:erase", json!({}), rules, plain());
+    assert_answers(vec![
+        (
+            call("Edit", json!({}), renamed("claim", native(&["Read"]))),
+            refused_in(
+                "claim",
+                "Tool 'Edit' is not allowed in the 'claim' step.\nAllowed tools: Read",
+                leave,
+            ),
+        ),
+        (
+            erase(renamed("claim", mcp_blocking(&["notes:*"]))),
+            refused_in(
+                "claim",
+                "MCP tool 'notes:erase' is blocked in the 'claim' step.",
+                leave,
+            ),
+        ),
+        (
+            erase(renamed("reclaim", mcp_blocking(&["notes:*"]))),
+            refused_in(
+                "reclaim",
+                "MCP tool 'notes:erase' is blocked in the 'reclaim' step.",
+                "",
+            ),
+        ),
+    ]);
+}
+
+const GET_SKILL: &str = "gobby-skills:get_skill";
+const ALL_LOADED: &str =
+    "All skills declared for this step are loaded. Continue after it advances.";
+
+fn load_one(skill: &str) -> String {
+    format!(
+        "Load and fully read the skill in its own outer tool result: \
+         call_tool(\"gobby-skills\", \"get_skill\", {{\"name\":\"{skill}\"}}). Then continue."
+    )
+}
+
+fn load_reference(identity: &str) -> String {
+    format!(
+        "Load and fully read the reference in its own outer tool result: \
+         call_tool(\"gobby-skills\", \"get_skill\", {{\"names\":[\"{identity}\"]}}). Follow \
+         page.next_cursor with only cursor until null; it is loaded once a page.completed lists \
+         it. Then continue."
+    )
+}
+
+/// `names` is the JSON list, without spaces.
+fn load_several(names: &str) -> String {
+    format!(
+        "Load and fully read these instructions with one call, in its own outer tool result: \
+         call_tool(\"gobby-skills\", \"get_skill\", {{\"names\":{names}}}). Follow \
+         page.next_cursor with only cursor until null; each is loaded once a page.completed lists \
+         it. Then continue."
+    )
+}
+
+fn invalid(problem: &str) -> String {
+    format!(
+        "Invalid instruction requirement: {problem}. Correct the requirement before continuing."
+    )
+}
+
+/// skill_load_guidance.py: a skill-loading step's allowlist refusal leads with the call that loads
+/// what is still missing, and repeats it as guidance. The targets come from the step's handlers and
+/// transitions, in the order the required list gives them.
+#[test]
+fn skill_step_refusal_names_the_missing_skills() {
+    let on = |tool: &str, when: &str| json!({"server": "gobby-skills", "tool": tool, "when": when});
+    let required = "all(skill_loaded(skill) for skill in vars.required_skills)";
+    let none = json!({});
+    let mut rows = Vec::new();
+    for (handlers, transition, session, instance, lead, directive) in [
+        // Literal targets. A required skill the step does not name stays out.
+        (
+            json!([
+                on("get_skill", "tool_input.name == 'sewing'"),
+                on("get_skill", "tool_input.name == \"quilting\""),
+            ]),
+            "true",
+            json!({"required_skills": ["quilting", "sewing", "weaving"]}),
+            none.clone(),
+            "get_skill(names=[\"quilting\", \"sewing\"])\n",
+            load_several(r#"["quilting","sewing"]"#),
+        ),
+        // A handler's value names the list; what is loaded stays out.
+        (
+            json!([{
+                "server": "gobby-skills",
+                "tool": "get_skill",
+                "value": "all(skill in vars.get('loaded_skills', []) for skill in \
+                          vars.required_skills)",
+            }]),
+            "true",
+            json!({"required_skills": ["sewing", "quilting"], "loaded_skills": ["sewing"]}),
+            none.clone(),
+            "get_skill(name=\"quilting\")\n",
+            load_one("quilting"),
+        ),
+        // The other list variable, with a repeated name and a value that is not text.
+        (
+            json!([]),
+            "len(vars.get(\"additional_skills\", [])) == 0",
+            json!({"additional_skills": ["weaving", 7, "weaving"]}),
+            none.clone(),
+            "get_skill(name=\"weaving\")\n",
+            load_one("weaving"),
+        ),
+        // A file handler pairs each name with the path in its own clause.
+        (
+            json!([on(
+                "get_skill_file",
+                "(tool_input.name == 'sewing' and tool_input.path == 'references/hems.md') or \
+                 (tool_input.name == 'quilting' and tool_input.path == 'references/blocks.md')",
+            )]),
+            "true",
+            json!({"loaded_skills": ["sewing"]}),
+            none.clone(),
+            "get_skill(names=[\"sewing:references/hems.md\", \"quilting:references/blocks.md\"])\n",
+            load_several(r#"["sewing:references/hems.md","quilting:references/blocks.md"]"#),
+        ),
+        // A reference counts as loaded in its own ledger alone.
+        (
+            json!([]),
+            "skill_loaded('sewing:references/hems.md')",
+            json!({"loaded_skills": ["sewing:references/hems.md"]}),
+            none.clone(),
+            "get_skill(names=[\"sewing:references/hems.md\"])\n",
+            load_reference("sewing:references/hems.md"),
+        ),
+        (
+            json!([]),
+            "skill_loaded('sewing:references/hems.md')",
+            json!({"loaded_skill_references": ["sewing:references/hems.md"]}),
+            none.clone(),
+            "",
+            ALL_LOADED.to_owned(),
+        ),
+        // A named list declares targets even when it is missing.
+        (
+            json!([]),
+            required,
+            none.clone(),
+            none.clone(),
+            "",
+            ALL_LOADED.to_owned(),
+        ),
+        // The instance's variables take precedence over the session's.
+        (
+            json!([]),
+            required,
+            json!({"required_skills": ["sewing"]}),
+            json!({"required_skills": ["quilting"]}),
+            "get_skill(name=\"quilting\")\n",
+            load_one("quilting"),
+        ),
+        // Nothing declared: another server's handler names no skill to load.
+        (
+            json!([{
+                "server": "notes",
+                "tool": "get_skill",
+                "when": "tool_input.name == 'sewing'",
+            }]),
+            "true",
+            none.clone(),
+            none.clone(),
+            "",
+            load_one("<skill-name>"),
+        ),
+        // The lead leaves out an identity that names nothing loadable; the guidance reports it.
+        (
+            json!([]),
+            required,
+            json!({"required_skills": ["sewing:hems.md"]}),
+            none.clone(),
+            "",
+            invalid("Invalid reference path in instruction requirement: 'sewing:hems.md'"),
+        ),
+        (
+            json!([]),
+            required,
+            json!({"required_skills": ["sewing:hems.md", "quilting"]}),
+            none.clone(),
+            "get_skill(name=\"quilting\")\n",
+            format!(
+                "{}\n{}",
+                load_several(r#"["quilting"]"#),
+                invalid("Invalid reference path in instruction requirement: 'sewing:hems.md'")
+            ),
+        ),
+        // A lone plain name is quoted unchecked.
+        (
+            json!([]),
+            required,
+            json!({"required_skills": ["Fine Sewing"]}),
+            none.clone(),
+            "get_skill(name=\"Fine Sewing\")\n",
+            load_one("Fine Sewing"),
+        ),
+        // Python's lead raises on this pair (instruction_requirements.py:117-120).
+        (
+            json!([]),
+            required,
+            json!({"required_skills": ["Fine Sewing", "quilting"]}),
+            none.clone(),
+            "get_skill(name=\"quilting\")\n",
+            format!(
+                "{}\n{}",
+                load_several(r#"["quilting"]"#),
+                invalid("Invalid skill name in instruction requirement: 'Fine Sewing'")
+            ),
+        ),
+        (
+            json!([]),
+            required,
+            json!({"required_skills": ["sewing:references/appliqué.md"]}),
+            none.clone(),
+            "get_skill(names=[\"sewing:references/appliqu\\u00e9.md\"])\n",
+            load_reference("sewing:references/appliqu\\u00e9.md"),
+        ),
+    ] {
+        let handlers = handlers.as_array().expect("handlers").iter();
+        let rules = StepRules {
+            on_mcp_success: handlers
+                .map(|handler| handler.as_object().expect("handler").clone())
+                .collect(),
+            transitions: names(&[transition]),
+            ..renamed("load_skill", mcp(&[GET_SKILL]))
+        };
+        rows.push((
+            Call {
+                variables: [session, instance],
+                ..proxied("notes:erase", json!({}), rules, plain())
+            },
+            refused_in(
+                "load_skill",
+                &format!(
+                    "{lead}MCP tool 'notes:erase' is not allowed in the 'load_skill' step.\n\
+                     Allowed MCP tools: {GET_SKILL}\n\
+                     During this skill-loading step:\n{directive}"
+                ),
+                "",
+            ),
+        ));
+    }
+    assert_answers(rows);
+}
+
+/// skill_load_guidance.py:70-81: the step's name and an allowed skill tool, by its exact name, make
+/// a skill-loading step. Its block list refuses without the guidance.
+#[test]
+fn skill_guidance_belongs_to_skill_loading_steps() {
+    let load_any = load_one("<skill-name>");
+    let mut rows = Vec::new();
+    for (name, allowed, guided) in [
+        ("load_skill", GET_SKILL, true),
+        ("load_required_skills", GET_SKILL, true),
+        ("load_sewing_skill", "gobby-skills:get_skill_file", true),
+        ("load_skill", "gobby-skills:*", false),
+        ("load_skill", "notes:scan", false),
+        ("load_notes", GET_SKILL, false),
+        ("reload_skill", GET_SKILL, false),
+    ] {
+        let guidance = if guided {
+            format!("\nDuring this skill-loading step:\n{load_any}")
+        } else {
+            String::new()
+        };
+        rows.push((
+            proxied(
+                "notes:erase",
+                json!({}),
+                renamed(name, mcp(&[allowed])),
+                plain(),
+            ),
+            refused_in(
+                name,
+                &format!(
+                    "MCP tool 'notes:erase' is not allowed in the '{name}' step.\n\
+                     Allowed MCP tools: {allowed}{guidance}"
+                ),
+                "",
+            ),
+        ));
+    }
+    // The native allowlist guides too, with every MCP tool allowed.
+    rows.push((
+        call("Edit", json!({}), renamed("load_skills", native(&["Read"]))),
+        refused_in(
+            "load_skills",
+            &format!(
+                "Tool 'Edit' is not allowed in the 'load_skills' step.\nAllowed tools: Read\n\
+                 During this skill-loading step:\n{load_any}"
+            ),
+            "",
+        ),
+    ));
+    rows.push((
+        proxied(
+            "notes:erase",
+            json!({}),
+            renamed("load_skills", mcp_blocking(&["notes:*"])),
+            plain(),
+        ),
+        refused_in(
+            "load_skills",
+            "MCP tool 'notes:erase' is blocked in the 'load_skills' step.",
+            "",
+        ),
+    ));
+    assert_answers(rows);
 }
 
 /// A failed read refuses the call; it is never a missing task, session or registration. An

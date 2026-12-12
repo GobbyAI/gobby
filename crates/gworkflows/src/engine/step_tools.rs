@@ -44,7 +44,7 @@ pub enum ToolList {
     Only(Vec<String>),
 }
 
-/// What a step declares about tool calls.
+/// What a step declares about tool calls, and what it needs before it advances.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StepRules {
     pub name: String,
@@ -54,6 +54,9 @@ pub struct StepRules {
     pub allowed_mcp_tools: ToolList,
     pub blocked_mcp_tools: Vec<String>,
     pub on_mcp_before: Vec<Map<String, Value>>,
+    pub on_mcp_success: Vec<Map<String, Value>>,
+    /// The `when` condition of each transition.
+    pub transitions: Vec<String>,
 }
 
 impl StepRules {
@@ -84,6 +87,9 @@ impl StepRules {
 pub struct ActiveStep {
     pub agent_name: String,
     pub rules: StepRules,
+    /// The instance's variables over its definition's defaults. They take precedence over the
+    /// session's.
+    pub variables: Map<String, Value>,
 }
 
 impl ActiveStep {
