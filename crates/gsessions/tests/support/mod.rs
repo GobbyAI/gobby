@@ -14,7 +14,7 @@ pub const USER: Uuid = Uuid::from_u128(0x32000000000040008000000000000003);
 pub const MACHINE: Uuid = Uuid::from_u128(0x32000000000040008000000000000004);
 pub const MARKER: &str = "contested_terminal_expiry";
 
-pub fn with_session(status: &str, test: impl AsyncFnOnce(Pool) -> Result<()>) -> Result<()> {
+pub fn with_session<T>(status: &str, test: impl AsyncFnOnce(Pool) -> Result<T>) -> Result<T> {
     with_fixture(status, async |pool, _| test(pool).await)
 }
 
