@@ -59,6 +59,8 @@ test-support = []
 
 [dev-dependencies]
 gobby-workflows = { path = ".", features = ["test-support"] }
+serde = "1"
+regex-syntax = "0.8"
 gobby-assets = { path = "../gassets" }
 gobby-templates = { path = "../gtpl" }
 gobby-test-support = { path = "../gtest-support" }

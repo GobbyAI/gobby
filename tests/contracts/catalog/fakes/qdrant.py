@@ -41,8 +41,8 @@ QDRANT_IMAGE = (
 )
 QDRANT_HTTP_PORT = 6333
 CONTAINER_PREFIX = "gobby-corpus-qdrant-"
-# Qdrant's default and alternate ports, and the live and isolated hub ports.
-FORBIDDEN_PORTS = frozenset({6333, 6334, 26333, 60891, 60892})
+# Qdrant's default and alternate ports, the live hub port and both isolated test hub ports.
+FORBIDDEN_PORTS = frozenset({6333, 6334, 26333, 60891, 60892, 60893})
 DOCKER_TIMEOUT_SECONDS = 60.0
 READY_TIMEOUT_SECONDS = 60.0
 PORT_ATTEMPTS = 5

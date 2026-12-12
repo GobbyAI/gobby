@@ -7,8 +7,9 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
+use gobby_core::family::Extensions;
 use gobby_core::json::{Json, RAW_CANONICAL, dumps};
-use gobby_core::mcp::ToolContext;
+use gobby_core::mcp::{ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::cors::CorsPolicy;
@@ -24,6 +25,8 @@ const PROJECT: &str = "51000000-0000-4000-8000-000000000001";
 const AWAY: &str = "51000000-0000-4000-8000-000000000002";
 const SESSION: &str = "52000000-0000-4000-8000-000000000001";
 const AWAY_SESSION: &str = "52000000-0000-4000-8000-000000000002";
+const HOME_PARENT: &str = "52000000-0000-4000-8000-000000000004";
+const HOME_CHILD: &str = "52000000-0000-4000-8000-000000000005";
 const USER: &str = "53000000-0000-4000-8000-000000000001";
 const MACHINE: &str = "54000000-0000-4000-8000-000000000001";
 const CURRENT: &str = "/api/sessions/find_current";
@@ -31,6 +34,19 @@ const TERMINAL: &str = "/api/sessions/find_by_terminal_context";
 const ORIGIN: &str = "http://localhost:5173";
 const MCP_SERVER: &str = "gobby-sessions";
 const RECORDINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3/");
+
+fn test_registry(pool: Arc<Pool>) -> ToolRegistry {
+    production_registry(&mut ServeDeps {
+        composer_release: None,
+        pool,
+        services: &mut Extensions::new(),
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    })
+    .expect("production MCP registry")
+}
 
 fn recording(name: &str) -> Value {
     let bytes = std::fs::read(format!("{RECORDINGS}{name}.json")).expect("Sessions recording");
@@ -69,6 +85,19 @@ fn agent() -> Caller {
 }
 
 fn fixture(duplicate: bool, test: impl AsyncFnOnce(Arc<Pool>)) {
+    let seed = if duplicate {
+        format!(
+            "DROP INDEX idx_sessions_unique;
+            INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+            VALUES ('52000000-0000-4000-8000-000000000003', 'lookup-twin', '{MACHINE}', 'claude', '{PROJECT}', 2);"
+        )
+    } else {
+        String::new()
+    };
+    seeded(&seed, test);
+}
+
+fn seeded(seed: &str, test: impl AsyncFnOnce(Arc<Pool>)) {
     let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated hub");
@@ -87,11 +116,10 @@ fn fixture(duplicate: bool, test: impl AsyncFnOnce(Arc<Pool>)) {
                    '{{"parent_pid":424242,"tmux_pane":"%synthetic"}}'::jsonb
             FROM (VALUES ('{SESSION}', '{PROJECT}'), ('{AWAY_SESSION}', '{AWAY}')) AS rows(row_id, project_id);
         "#)).expect("seed projects sharing external and terminal identities");
-        if duplicate {
-            client.batch_execute(&format!("DROP INDEX idx_sessions_unique;
-                INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
-                VALUES ('52000000-0000-4000-8000-000000000003', 'lookup-twin', '{MACHINE}', 'claude', '{PROJECT}', 2);"))
-                .expect("model duplicate canonical identity in the disposable database");
+        if !seed.is_empty() {
+            client
+                .batch_execute(seed)
+                .expect("apply the case seed in the disposable database");
         }
     }
     let pool = Arc::new(
@@ -333,6 +361,61 @@ fn confined_find_terminal_context_uses_verified_project() {
     });
 }
 
+/// The home row's parent is a foreign-project session; a second home row has a home parent.
+fn parent_seed() -> String {
+    format!(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+        VALUES ('{HOME_PARENT}', 'lookup-home-parent', '{MACHINE}', 'claude', '{PROJECT}', 3, 'active');
+        INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status, parent_session_id)
+        VALUES ('{HOME_CHILD}', 'lookup-home-child', '{MACHINE}', 'claude', '{PROJECT}', 4, 'active', '{HOME_PARENT}');
+        UPDATE sessions SET parent_session_id = '{AWAY_SESSION}' WHERE id = '{SESSION}';"
+    )
+}
+
+#[test]
+fn confined_lookup_hides_a_foreign_parent() {
+    seeded(&parent_seed(), async |pool| {
+        let router = native_router(&pool);
+        let confined = Admission::Admitted(confined());
+        let mut terminal =
+            recording("sessions_http_find_by_terminal_context")["request"]["body"].clone();
+        terminal
+            .as_object_mut()
+            .expect("terminal request object")
+            .remove("project_id");
+        // A confined reply names no parent outside the caller's project, as detail does.
+        for (path, body) in [
+            (CURRENT, current(None, "lookup-twin")),
+            (TERMINAL, terminal),
+        ] {
+            let (status, reply) = post(&router, path, confined.clone(), &body).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {reply}");
+            assert_eq!(reply["session"]["id"], SESSION, "{path}");
+            assert_eq!(reply["session"]["parent_session_id"], Value::Null, "{path}");
+        }
+        // A parent in the caller's project stays.
+        let (status, reply) = post(
+            &router,
+            CURRENT,
+            confined,
+            &current(None, "lookup-home-child"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["session"]["parent_session_id"], HOME_PARENT);
+        // An unconfined caller keeps Python's stored parent.
+        let (status, reply) = post(
+            &router,
+            CURRENT,
+            Admission::Admitted(key()),
+            &current(Some(PROJECT), "lookup-twin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["session"]["parent_session_id"], AWAY_SESSION);
+    });
+}
+
 #[test]
 fn agent_token_keeps_python_mcp_admission() {
     fixture(false, async |pool| {
@@ -343,12 +426,7 @@ fn agent_token_keeps_python_mcp_admission() {
             &current(Some(PROJECT), "lookup-twin"),
         )
         .await;
-        let registry = production_registry(&mut ServeDeps {
-            composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool,
-        })
-        .expect("production MCP registry");
+        let registry = test_registry(pool);
         let expected = recording("sessions_mcp_get_current_session");
         let mut args = expected["invocation"]["arguments"].clone();
         args["external_id"] = json!("lookup-twin");
@@ -379,12 +457,7 @@ fn agent_token_keeps_python_mcp_admission() {
 #[test]
 fn api_key_keeps_python_unconfined_project_lookup() {
     fixture(false, async |pool| {
-        let registry = production_registry(&mut ServeDeps {
-            composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool,
-        })
-        .expect("production MCP registry");
+        let registry = test_registry(pool);
         let expected = recording("sessions_mcp_get_session");
         let reply = registry
             .call(
@@ -421,12 +494,7 @@ fn get_session_lists_task_refs_by_role() {
             ))
             .await
             .expect("seed created tasks");
-        let registry = production_registry(&mut ServeDeps {
-            composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool,
-        })
-        .expect("production MCP registry");
+        let registry = test_registry(pool);
         let reply = registry
             .call(
                 MCP_SERVER,
@@ -442,6 +510,42 @@ fn get_session_lists_task_refs_by_role() {
     });
 }
 
+#[test]
+fn get_session_reads_python_digits_in_bare_and_hashed_sequences() {
+    fixture(false, async |pool| {
+        let registry = test_registry(pool);
+        let get = async |reference: &str| {
+            registry
+                .call(
+                    MCP_SERVER,
+                    "get_session",
+                    ToolContext {
+                        project_id: Some(PROJECT.into()),
+                        ..ToolContext::default()
+                    },
+                    json!({"session_id": reference}),
+                )
+                .await
+                .expect("get_session reply")
+        };
+        // Python's `isdigit` and `int` read ARABIC-INDIC DIGIT ONE as 1 (session_resolution.py).
+        let expected = get("#1").await;
+        assert_eq!(expected["id"], SESSION);
+        for reference in ["\u{661}", "#\u{661}"] {
+            assert_eq!(get(reference).await, expected, "{reference:?}");
+        }
+        // The qualified form is ASCII `[0-9]+`, and `int` refuses SUPERSCRIPT TWO, which
+        // `isdigit` accepts; get_session reports both as not found.
+        for reference in ["lookup-home#\u{661}", "#\u{b2}"] {
+            assert_eq!(
+                get(reference).await,
+                json!({"error": format!("Session {reference} not found"), "found": false}),
+                "{reference:?}"
+            );
+        }
+    });
+}
+
 #[tokio::test]
 async fn native_schemas_match_the_recorded_hashes() {
     let pool = Pool::build(
@@ -453,28 +557,30 @@ async fn native_schemas_match_the_recorded_hashes() {
         },
     )
     .expect("lazy pool");
-    let registry = production_registry(&mut ServeDeps {
-        composer_release: None,
-        services: &mut gobby_core::family::Extensions::new(),
-        pool: Arc::new(pool),
-    })
-    .expect("production MCP registry");
+    let registry = test_registry(Arc::new(pool));
     let recorded: Value = serde_json::from_slice(
         &std::fs::read(format!("{RECORDINGS}../sessions_mcp_schema_hashes.json"))
             .expect("recorded schema hashes"),
     )
     .expect("valid schema hashes");
-    for (name, read_only) in [
-        ("get_session", true),
-        ("get_current_session", true),
-        ("register_session", false),
-        ("hold_session_claims", false),
-        ("release_session_claims_hold", false),
-        ("feedback", false),
-        ("get_handoff", false),
-        ("set_handoff", false),
+    // Python marks the reads read-only, and the SQL query and the writes not.
+    for (server, name, read_only) in [
+        (MCP_SERVER, "get_session", true),
+        (MCP_SERVER, "get_current_session", true),
+        (MCP_SERVER, "list_sessions", true),
+        (MCP_SERVER, "session_stats", true),
+        (MCP_SERVER, "get_usage_breakdown", true),
+        (MCP_SERVER, "get_session_commits", true),
+        (MCP_SERVER, "query_readonly", false),
+        ("gobby-hub", "list_cross_project_sessions", true),
+        (MCP_SERVER, "register_session", false),
+        (MCP_SERVER, "hold_session_claims", false),
+        (MCP_SERVER, "release_session_claims_hold", false),
+        (MCP_SERVER, "feedback", false),
+        (MCP_SERVER, "get_handoff", false),
+        (MCP_SERVER, "set_handoff", false),
     ] {
-        let tool = registry.tool(MCP_SERVER, name).expect("registered tool");
+        let tool = registry.tool(server, name).expect("registered tool");
         let definition = json!({
             "name": tool.name(),
             "description": tool.description(),
@@ -482,7 +588,7 @@ async fn native_schemas_match_the_recorded_hashes() {
         });
         let text = dumps(&Json::from(&definition), RAW_CANONICAL).expect("canonical schema");
         let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
-        let key = format!("{MCP_SERVER}:{name}");
+        let key = format!("{server}:{name}");
         let expected = recorded
             .as_array()
             .expect("hash list")
@@ -662,12 +768,7 @@ mod gateway {
                 0,
                 "no native read was dispatched"
             );
-            let registry = production_registry(&mut ServeDeps {
-                composer_release: None,
-                services: &mut gobby_core::family::Extensions::new(),
-                pool,
-            })
-            .expect("production MCP registry");
+            let registry = test_registry(pool);
             assert!(
                 registry.tool(MCP_SERVER, TOOL).is_some(),
                 "production Sessions candidate is registered"

@@ -130,6 +130,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.3.0",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -340,6 +351,7 @@ dependencies = [
  "axum-core",
  "base64 0.22.1",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
@@ -353,6 +365,8 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_path_to_error",
+ "serde_urlencoded",
  "sha1",
  "sync_wrapper",
  "tokio",
@@ -459,6 +473,15 @@ name = "bitflags"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
+
+[[package]]
+name = "blake2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
+dependencies = [
+ "digest 0.11.3",
+]
 
 [[package]]
 name = "block-buffer"
@@ -2815,6 +2838,7 @@ name = "gobby-daemon"
 version = "0.4.181"
 dependencies = [
  "anyhow",
+ "argon2",
  "assert_cmd",
  "axum",
  "base64 0.22.1",
@@ -2836,6 +2860,7 @@ dependencies = [
  "gobby-runtime",
  "gobby-sessions",
  "gobby-source",
+ "gobby-tasks",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -2845,6 +2870,8 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "md-5",
+ "mime_guess",
  "nix 0.29.0",
  "num-bigint",
  "postgres",
@@ -2868,6 +2895,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-properties",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3011,6 +3039,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "chrono",
  "flate2",
  "gobby-core",
@@ -3024,6 +3053,7 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "shlex",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
@@ -3045,13 +3075,20 @@ name = "gobby-tasks"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.22.1",
  "chrono",
+ "deadpool-postgres",
  "gobby-core",
  "gobby-test-support",
+ "rustix",
+ "schemars",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "tracing",
  "uuid",
 ]
 
@@ -3165,6 +3202,7 @@ dependencies = [
  "num-traits",
  "rand 0.8.6",
  "regex",
+ "regex-syntax",
  "ruff_python_ast",
  "ruff_python_parser",
  "rustix",
@@ -5791,6 +5829,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

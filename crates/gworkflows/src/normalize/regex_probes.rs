@@ -17,7 +17,10 @@ use super::command_match::uv::TOOL_SPEC_SUFFIX;
 use super::command_match::variables::{ASSIGNMENT, DEFAULT, REFERENCE};
 use super::command_match::{ECHO_FLAGS, SU_COMMAND_OPTION};
 use super::git::rewrite::SIMPLE_WORD;
-use super::launch::{GROUP_MARKER, PROCESS_OUTPUT_MARKER, PYTHON_NAME};
+use super::launch::{
+    EXPANSION_REFERENCE, FD_ALIAS, GROUP_MARKER, INPUT_REDIRECT, OPAQUE_MARKER,
+    PROCESS_INPUT_MARKER, PROCESS_OUTPUT_MARKER, PYTHON_NAME,
+};
 use super::patch::HUNK;
 use super::paths::{APPLY_PATCH_FILE, APPLY_PATCH_MOVE};
 use crate::matching::navigation::{count_only_reader, metadata, recovery};
@@ -75,6 +78,12 @@ pub fn fixed_regex(probe: &Value) -> Result<Value, String> {
         "launch_python_name" => &PYTHON_NAME,
         "launch_group" => &GROUP_MARKER,
         "launch_process_output" => &PROCESS_OUTPUT_MARKER,
+        "launch_process_input" => &PROCESS_INPUT_MARKER,
+        "launch_input_redirect" => &INPUT_REDIRECT,
+        "launch_fd_alias" => &FD_ALIAS,
+        "launch_expansion_reference" => &EXPANSION_REFERENCE,
+        // A search: the marker may sit anywhere in a word.
+        "launch_opaque_marker" => &OPAQUE_MARKER,
         other => return Err(format!("no native owner for fixed pattern {other}")),
     };
     Ok(Value::Bool(owner.is_match(subject)))

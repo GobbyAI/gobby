@@ -23,7 +23,9 @@
     "admin_shutdown_backend_down.json",
     "admin_lease_handoff_backend_down.json",
     "runtime_signed_backend_down.json",
-    "code_index_backend_down.json"
+    "code_index_backend_down.json",
+    "sessions_list_missing_auth.json",
+    "sessions_stop_status_missing_auth.json"
   ],
   "families": {
     "cron": {
@@ -71,7 +73,7 @@
       "origin": "python"
     },
     "auth": {
-      "parity": "proxy",
+      "parity": "native",
       "origin": "python"
     },
     "front_door": {
@@ -107,7 +109,7 @@
       "origin": "python"
     },
     "sessions": {
-      "parity": "proxy",
+      "parity": "native",
       "origin": "python"
     },
     "source_control": {
@@ -116,6 +118,10 @@
     },
     "code_index": {
       "parity": "native",
+      "origin": "python"
+    },
+    "ui": {
+      "parity": "proxy",
       "origin": "python"
     }
   }
