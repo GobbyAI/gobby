@@ -96,6 +96,17 @@ pub struct BlockAuditRow<'a> {
 
 /// Session variables and audit rows for the driver.
 pub trait DriverStore: Send + Sync {
+    /// Supply the integration and landing branches only for a capable session and a
+    /// registered task checkout in its admitted project.
+    fn base_merge_branches<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _project_id: Uuid,
+        _checkout_root: &'a Path,
+    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
+        Box::pin(async { None })
+    }
+
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
     fn merge<'a>(
         &'a self,
@@ -115,6 +126,12 @@ pub trait DriverStore: Send + Sync {
 
 /// Opens a separate mutable definition reader for each pass.
 pub type DefinitionReads = Arc<dyn Fn() -> Box<dyn AgentDefinitions + Send> + Send + Sync>;
+
+/// The branches a trusted authority permits this session to merge into its task checkout.
+pub struct BaseMergeBranches {
+    pub integration: String,
+    pub landing: String,
+}
 
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
 
