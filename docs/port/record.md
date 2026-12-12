@@ -4044,11 +4044,11 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Session-end termination (`terminate_ended_session_run` in crates/gagents/src/termination.rs) is dormant. Each owed row below must be met before anything binds it.
   - Owed: take the shared terminal fence in the same transaction, before the run row is locked (src/gobby/storage/agents/_lifecycle.py:36-110).
   - Owed: mark the run's pending or live terminal exited in the same transaction, except a terminal held by an in-doubt spawn.
-  - Owed: freeze the sandbox violation count and its truncated flag into the run's resume metadata in the same transaction, when the run has a sandbox record. This chunk does it as its own tests-first pair.
   - Owed: expire the run's sessions in the same transaction, through a gsessions write selected by run (src/gobby/storage/agents/_lifecycle.py:346-380).
   - Owed: revoke the run's managed credentials after commit. A failed revocation does not undo the termination.
   - Owed: decide what a queued run answers. Today it is AlreadyTerminal and its completion is handed off, as Python does (src/gobby/hooks/session_coordinator.py:499), although the run has not ended.
   - Owed (caller): pass the exact run id admitted for the hook that ended the session, as src/gobby/hooks/agent_run_ingress.py:94-121 checks it. A run id looked up from the session afterwards is not a substitute.
+  - Owed (caller): count the run's sandbox violation log before the call and pass the count in, because the entry reads no file. Follow Python's choice of trusted live or retained log and its counting limit (src/gobby/storage/agents/_sandbox_records.py:72-159 and :237-282). Pass no count only when neither log is trusted.
   - Owed (releases): the entry releases nothing. One daemon-side session-end caller, owned by the lane that binds the entry (HOOK-2), runs the five releases below after the entry returns. Each is best-effort, in this order, on Terminated. On AlreadyTerminal only the worktree and sandbox releases run (src/gobby/hooks/session_coordinator.py:503-505). Every other outcome releases nothing.
     1. Return every worktree the ended session owns (src/gobby/hooks/session_coordinator.py:727-759). Owner: gobby-agents.
     2. Return the run's clone, when the run has a clone_id (src/gobby/agents/runtime_cleanup.py:113-134). Owner: gobby-agents.
@@ -4058,7 +4058,10 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Known difference (session-end termination): the native entry decides under the run's row lock; Python decides from an unlocked read (src/gobby/hooks/session_coordinator.py:493-520). A terminator that records its decision before the entry gets the lock keeps the run.
 - Known difference (session-end termination): the native entry locks the session after the run and answers SessionNotBound, with no write and no delivery, unless the session names the run and the run's child_session_id is NULL or that session. Python does not check child_session_id.
 - Known limitation (session-end termination): an unknown stored run status is a decode error. Python treats it as already terminal.
+- Known limitation (session-end termination): a sandbox violation logged after the caller counts and before the entry commits is missed. Python counts inside the transaction, after its status write (src/gobby/storage/agents/_lifecycle.py:79-98), so its window is shorter.
 - Follow-up: the private status mapping in crates/gagents/src/termination.rs folds into AG-1's run decode when AG-1 build 6 is merged here.
+- Owed by TERM-HOST (#26036): the native local binding of this chunk's run-scoped port for checking, capturing and stopping a run's terminal. This chunk defines the port, owns the order of its calls (src/gobby/agents/capture.py:435-574) and binds it to the daemon's existing worker effects (crates/gdaemon/src/state_services/terminal_effects.rs).
+- Owed by NODEHUB (#26033): the remote binding of the same port, for a run on another node.
 <!-- gport:end debt:AG-2 -->
 
 ### CP-WAVE2-REVIEW: Checkpoint review: Stage 2 wave 2 (sessions, agents, ACP clients)
