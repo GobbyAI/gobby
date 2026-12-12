@@ -15,7 +15,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::processor::{ProcessorEvent, ProcessorHost};
-use crate::tail_cursor::lifecycle_interrupt_from_lines;
+use crate::tail_cursor::latest_lifecycle_interrupt;
 use crate::transcripts::index::file_identity;
 use crate::transcripts::index_sidecar::{
     ResumePoint, discard_index_sidecar, load_resume_point, persist_index_at,
@@ -68,6 +68,9 @@ pub(crate) struct Progress {
     pub(crate) render: RenderState,
     pub(crate) restored_render: bool,
     pub(crate) completion: Option<Completion>,
+    /// The last turn marker read is an interrupt that a later record may still replace,
+    /// because the pass that read it stopped before the end of the transcript.
+    held_interrupt: bool,
 }
 
 impl Progress {
@@ -176,22 +179,28 @@ pub(crate) async fn run_pass(
         // A leftover index no longer matches the replaced file, so a failure is harmless.
         let _ = blocking(move || discard_index_sidecar(&path, &cache)).await?;
     }
+    let session_id = registration.session_id;
+    let interrupted_turn = |cursor| ProcessorEvent::EndInterruptedTurn {
+        session_id,
+        source: format!("{}.transcript", format.name()),
+        cursor,
+    };
+    let held_interrupt = registration.progress().held_interrupt;
     if batch.lines.is_empty() {
+        if held_interrupt {
+            host.observe(interrupted_turn(batch.end)).await?;
+            registration.progress().held_interrupt = false;
+        }
         return Ok(PassOutcome::IDLE);
     }
 
-    let session_id = registration.session_id;
     let _ = host.observe(ProcessorEvent::Revive(session_id)).await;
     let (end, caught_up, metadata) = (batch.end, batch.caught_up, batch.metadata);
     let parsing = registration.clone();
     let parsed = blocking(move || parse_batch(&parsing, format, &batch.lines)).await?;
-    if parsed.interrupted {
-        host.observe(ProcessorEvent::EndInterruptedTurn {
-            session_id,
-            source: format!("{}.transcript", format.name()),
-            cursor: end,
-        })
-        .await?;
+    let interrupted = parsed.interrupted.unwrap_or(held_interrupt);
+    if interrupted && caught_up {
+        host.observe(interrupted_turn(end)).await?;
     }
     if parsed.has_activity {
         host.observe(ProcessorEvent::Touch(session_id)).await?;
@@ -203,6 +212,7 @@ pub(crate) async fn run_pass(
         progress.message_index = parsed.last_message_index.or(progress.message_index);
         progress.parser_state = Some(parsed.parser_state);
         progress.render = parsed.render;
+        progress.held_interrupt = interrupted && !caught_up;
         let completed_turn = parsed.closed_assistant && progress.completion.take().is_some();
         if parsed.has_user_input {
             progress.completion = None;
@@ -289,7 +299,8 @@ struct ParsedBatch {
     has_activity: bool,
     has_user_input: bool,
     closed_assistant: bool,
-    interrupted: bool,
+    /// Whether the last turn marker is an interrupt; `None` without a marker.
+    interrupted: Option<bool>,
 }
 
 fn parse_batch(registration: &Registration, format: CliFormat, lines: &[String]) -> ParsedBatch {
@@ -337,7 +348,7 @@ fn parse_batch(registration: &Registration, format: CliFormat, lines: &[String])
                 )
         }),
         closed_assistant: closed.iter().any(|message| message.role == "assistant"),
-        interrupted: lifecycle_interrupt_from_lines(Some(format.name()), lines),
+        interrupted: latest_lifecycle_interrupt(Some(format.name()), lines),
         render,
     }
 }

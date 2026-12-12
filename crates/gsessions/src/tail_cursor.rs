@@ -282,18 +282,21 @@ impl TurnObserver {
 
 /// Reduces interruption evidence already present in a processor batch.
 pub fn lifecycle_interrupt_from_lines(source: Option<&str>, lines: &[String]) -> bool {
+    latest_lifecycle_interrupt(source, lines).unwrap_or(false)
+}
+
+/// Whether the last turn marker in `lines` is an interrupt, or `None` without a marker.
+pub(crate) fn latest_lifecycle_interrupt(source: Option<&str>, lines: &[String]) -> Option<bool> {
     let mut records = lines
         .iter()
         .rev()
         .filter_map(|line| object_record(line.as_bytes()));
     match source {
-        Some("claude") => records
-            .find_map(|record| claude_lifecycle_interrupt(&record))
-            .unwrap_or(false),
+        Some("claude") => records.find_map(|record| claude_lifecycle_interrupt(&record)),
         Some("codex") => records
             .find_map(|record| codex_marker(&record))
-            .is_some_and(|marker| marker == Marker::Interrupt),
-        _ => false,
+            .map(|marker| marker == Marker::Interrupt),
+        _ => None,
     }
 }
 

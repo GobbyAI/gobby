@@ -26,6 +26,11 @@ const COMPLETE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_TIME: Duration = Duration::from_millis(250);
 const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Where the processor keeps its indexes below the cache directory. The HTTP readers index
+/// the same transcripts directly in the cache directory, possibly past the records this
+/// processor has handled, so it never resumes from theirs.
+const INDEX_SUBDIRECTORY: &str = "processor";
+
 const STOPPED: &str = "processor is stopped";
 const NOT_REGISTERED: &str = "session is not registered";
 
@@ -167,7 +172,7 @@ impl Processor {
         Self {
             inner: Arc::new(Inner {
                 host,
-                cache_dir,
+                cache_dir: cache_dir.join(INDEX_SUBDIRECTORY),
                 state: Mutex::default(),
                 active: RwLock::default(),
             }),
