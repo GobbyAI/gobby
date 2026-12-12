@@ -389,17 +389,10 @@ impl<'s, 't> Eval<'s, 't> {
                 if !self.scope.has_function(name) {
                     return Err(deterministic(Cause::Subset, "function not allowed"));
                 }
-                let mut args = Args {
+                let args = Args {
                     positional: self.elements(&arguments.args).await?,
-                    keywords: Vec::with_capacity(arguments.keywords.len()),
+                    keywords: self.collect_keywords(arguments).await?,
                 };
-                for keyword in &arguments.keywords {
-                    let Some(arg) = &keyword.arg else {
-                        return Err(unadmitted());
-                    };
-                    let value = escape(self.eval(&keyword.value).await?)?;
-                    args.keywords.push((Arc::from(arg.as_str()), value));
-                }
                 // A helper whose owner is unbound fails closed, whatever the host answers.
                 if let Some(error) = super::helpers::unbound(name) {
                     return Err(error);
@@ -423,6 +416,27 @@ impl<'s, 't> Eval<'s, 't> {
         }
     }
 
+    async fn collect_keywords(
+        &mut self,
+        arguments: &'t ast::Arguments,
+    ) -> Result<Vec<(Arc<str>, Value)>, ConditionError> {
+        let mut keywords: Vec<(Arc<str>, Value)> = Vec::with_capacity(arguments.keywords.len());
+        for keyword in &arguments.keywords {
+            let Some(name) = &keyword.arg else {
+                return Err(unadmitted());
+            };
+            let value = escape(self.eval(&keyword.value).await?)?;
+            let name = name.as_str();
+            // Python's keyword dict keeps the first position and the last value.
+            if let Some((_, previous)) = keywords.iter_mut().find(|(key, _)| key.as_ref() == name) {
+                *previous = value;
+            } else {
+                keywords.push((Arc::from(name), value));
+            }
+        }
+        Ok(keywords)
+    }
+
     async fn call_builtin(
         &mut self,
         builtin: Builtin,
@@ -432,14 +446,7 @@ impl<'s, 't> Eval<'s, 't> {
         for arg in &arguments.args {
             positional.push(self.eval(arg).await?);
         }
-        let mut keywords = Vec::with_capacity(arguments.keywords.len());
-        for keyword in &arguments.keywords {
-            let Some(arg) = &keyword.arg else {
-                return Err(unadmitted());
-            };
-            let value = escape(self.eval(&keyword.value).await?)?;
-            keywords.push((Arc::<str>::from(arg.as_str()), value));
-        }
+        let keywords = self.collect_keywords(arguments).await?;
         let consumes = match builtin {
             Builtin::Any | Builtin::All => {
                 if positional.len() != 1 || !keywords.is_empty() {
