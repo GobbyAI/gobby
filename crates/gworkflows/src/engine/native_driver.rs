@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
@@ -18,13 +19,17 @@ use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
     RuleAuditRecord, RuleDriver, RuleResult,
 };
-use super::pass::{HelperHost, Outcome, PassDriver, PassInput, PassOutcome};
+use super::lifecycle::tool_identity;
+use super::pass::{
+    BlockGate, GATE_HEADER, HelperHost, Outcome, PassDriver, PassInput, PassOutcome,
+};
 use super::tool_class::ToolClassPolicy;
 use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
 use crate::definitions::RuleTriggerEvent;
-use crate::event::{HookEvent, HookEventType, SessionSource};
+use crate::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
+use crate::normalize::normalize_tool_fields;
 use crate::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
@@ -79,6 +84,13 @@ pub struct ClaimMerge {
     pub observed_claim_task_id: Option<String>,
 }
 
+/// One persisted rule block. The telemetry record carries only the verdict metadata.
+pub struct BlockAuditRow<'a> {
+    pub rule_name: &'a str,
+    pub condition: Option<&'a Value>,
+    pub reason: &'a str,
+}
+
 /// Session variables and audit rows for the driver.
 pub trait DriverStore: Send + Sync {
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
@@ -89,7 +101,13 @@ pub trait DriverStore: Send + Sync {
         claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>>;
     /// Never fails the pass: a failed write is the store's to report.
-    fn audit<'a>(&'a self, session_id: Uuid, records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()>;
+    fn audit<'a>(
+        &'a self,
+        session_id: Uuid,
+        step: &'a str,
+        tool_name: &'a str,
+        rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()>;
 }
 
 /// Opens a separate mutable definition reader for each pass.
@@ -191,9 +209,41 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             project,
             is_spawned_agent,
             can_rewrite_input,
-            gated: Vec::new(),
+            gates: Vec::new(),
+            blocked_tool: String::new(),
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
+        let wire = event.event_type.as_str();
+        let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+        outcome
+            .audit_records
+            .extend(runner.gates.iter().map(|gate| RuleAuditRecord {
+                rule_name: gate.rule_name.clone(),
+                result: RuleResult::Block,
+                event: wire.to_owned(),
+                session_id: session_id.map(|id| id.to_string()).unwrap_or_default(),
+                latency_ms,
+            }));
+        if let Some(id) = session_id
+            && outcome.response.decision == HookDecision::Block
+            && !runner.gates.is_empty()
+        {
+            let step = outcome
+                .eager_changes
+                .get("current_step")
+                .or_else(|| snapshot.get("current_step"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|step| !step.is_empty())
+                .unwrap_or("-");
+            let tool_name = if runner.blocked_tool.is_empty() {
+                "-"
+            } else {
+                runner.blocked_tool.as_str()
+            };
+            let rows = block_audit_rows(&runner.gates, outcome.response.reason.as_deref());
+            self.store.audit(id, step, tool_name, &rows).await;
+        }
         // hooks.py:827-843: persist keys new or changed against the snapshot, never staged ones.
         let staged: Vec<String> = match &outcome.staged_effects.session_variables {
             Some(Value::Object(updates)) => updates.keys().cloned().collect(),
@@ -203,35 +253,19 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         outcome.eager_changes.retain(|key, value| {
             loaded && !staged.contains(key) && snapshot.get(key) != Some(value)
         });
-        let wire = event.event_type.as_str();
-        let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-        // Minimal block row; condition, reason, tool name and step are owed by the audit
-        // completion pair (evaluation.py:363-383, block_audit.py:34-62).
-        outcome
-            .audit_records
-            .extend(runner.gated.iter().map(|name| RuleAuditRecord {
-                rule_name: name.clone(),
-                result: RuleResult::Block,
-                event: wire.to_owned(),
-                session_id: session_id.map(|id| id.to_string()).unwrap_or_default(),
-                latency_ms,
-            }));
-        if let Some(id) = session_id {
-            self.store.audit(id, &outcome.audit_records).await;
-            if !outcome.eager_changes.is_empty() {
-                let claims = ClaimMerge {
-                    reconcile: matches!(
-                        event.event_type,
-                        HookEventType::SessionStart
-                            | HookEventType::AfterAgent
-                            | HookEventType::Stop
-                    ),
-                    observed_claim_task_id: outcome.observed_claim_task_id.clone(),
-                };
-                self.store
-                    .merge(id, &outcome.eager_changes, &claims)
-                    .await?;
-            }
+        if let Some(id) = session_id
+            && !outcome.eager_changes.is_empty()
+        {
+            let claims = ClaimMerge {
+                reconcile: matches!(
+                    event.event_type,
+                    HookEventType::SessionStart | HookEventType::AfterAgent | HookEventType::Stop
+                ),
+                observed_claim_task_id: outcome.observed_claim_task_id.clone(),
+            };
+            self.store
+                .merge(id, &outcome.eager_changes, &claims)
+                .await?;
         }
         let mut counts = lock(&self.counts);
         let entry = counts.entry(wire.to_owned()).or_default();
@@ -290,7 +324,8 @@ struct Runner<'d, S, T> {
     project: PassProject,
     is_spawned_agent: bool,
     can_rewrite_input: bool,
-    gated: Vec<String>,
+    gates: Vec<BlockGate>,
+    blocked_tool: String,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
@@ -349,10 +384,13 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             let local = LocalCheckout::default();
             let mut node = NoNode;
             let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
+            let mut data = data.clone();
+            normalize_tool_fields(&mut reads, &mut data, self.can_rewrite_input)
+                .map_err(|_| DriverError::InputUnavailable)?;
             let input = PassInput {
                 event: *trigger,
                 project_id,
-                data,
+                data: &data,
                 metadata: self.metadata,
                 variables: &scope,
                 is_spawned_agent: self.is_spawned_agent,
@@ -363,26 +401,42 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             };
             let outcome = driver
                 .pass
-                .evaluate(&driver.source, &input, &mut reads)
+                .evaluate_normalized(&driver.source, &input)
                 .await
                 .map_err(pass_error)?;
-            if !outcome.gated.is_empty() {
-                // A cache hit at this revision: no row is read again.
-                let load = driver
-                    .pass
-                    .load(&driver.source, *trigger, project_id)
-                    .await
-                    .map_err(pass_error)?;
-                self.gated.extend(outcome.gated.iter().map(|id| {
-                    load.rules
-                        .iter()
-                        .find(|rule| rule.id == *id)
-                        .map_or_else(|| id.to_string(), |rule| rule.name.clone())
-                }));
+            if !outcome.gates.is_empty() {
+                self.blocked_tool = tool_identity(&data);
+                self.gates.extend(outcome.gates.iter().cloned());
             }
             Ok(outcome)
         })
     }
+}
+
+fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<BlockAuditRow<'a>> {
+    let mut rows: Vec<_> = gates
+        .iter()
+        .map(|gate| BlockAuditRow {
+            rule_name: &gate.rule_name,
+            condition: gate.condition.as_ref(),
+            reason: &gate.reason,
+        })
+        .collect();
+    if let Some(reason) = reason
+        && let Some((name, _)) = reason
+            .strip_prefix(GATE_HEADER)
+            .and_then(|text| text.strip_prefix('['))
+            .and_then(|text| text.split_once(']'))
+        && !name.is_empty()
+        && !gates.iter().any(|gate| gate.rule_name == name)
+    {
+        rows.push(BlockAuditRow {
+            rule_name: name,
+            condition: None,
+            reason,
+        });
+    }
+    rows
 }
 
 /// Answers no node read: the driver reads only the local checkout.
@@ -556,7 +610,8 @@ const LOCK_CLAIMS: &str = "SELECT id::text, seq_num, \
      FROM tasks WHERE id = ANY($1::text[]::uuid[]) OR claimed_by_session_id = $2::text::uuid \
      ORDER BY tasks.id FOR UPDATE";
 const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \
-     result) VALUES ($1::text::uuid, '-', 'rule_eval', $2, 'block')";
+     result, tool_name, condition, reason) \
+     VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'block', $4, $5, $6)";
 
 impl DriverStore for HubDriverStore<'_> {
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
@@ -608,13 +663,39 @@ impl DriverStore for HubDriverStore<'_> {
         })
     }
 
-    fn audit<'a>(&'a self, session_id: Uuid, records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()> {
+    fn audit<'a>(
+        &'a self,
+        session_id: Uuid,
+        step: &'a str,
+        tool_name: &'a str,
+        rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
         Box::pin(async move {
             let id = session_id.to_string();
-            for record in records.iter().filter(|r| r.result == RuleResult::Block) {
+            for row in rows {
+                let condition = match row.condition {
+                    None => "-".to_owned(),
+                    Some(value) => match dumps(&Json::from(value), CANONICAL) {
+                        Ok(encoded) => encoded,
+                        Err(error) => {
+                            tracing::warn!("Workflow audit condition encoding failed: {error:?}");
+                            continue;
+                        }
+                    },
+                };
                 let written = match self.pool.get().await {
                     Ok(client) => client
-                        .execute(INSERT_BLOCK, &[&id, &record.rule_name])
+                        .execute(
+                            INSERT_BLOCK,
+                            &[
+                                &id,
+                                &step,
+                                &row.rule_name,
+                                &tool_name,
+                                &condition,
+                                &row.reason,
+                            ],
+                        )
                         .await
                         .map(drop)
                         .map_err(|error| error.to_string()),

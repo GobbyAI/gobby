@@ -14,12 +14,11 @@ use gobby_workflows::condition::rule_queries::{
 use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::compiled::{CompiledRuleSource, RevisionVector};
 use gobby_workflows::engine::driver::{
-    AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject, RuleAuditRecord,
-    RuleDriver,
+    AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
 };
 use gobby_workflows::engine::native_driver::NativeRuleDriver;
 pub use gobby_workflows::engine::native_driver::{
-    ClaimMerge, DriverLifecycle, DriverStore, LifecycleContext, PassMode, PassRunner,
+    BlockAuditRow, ClaimMerge, DriverLifecycle, DriverStore, LifecycleContext, PassMode, PassRunner,
 };
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
@@ -243,7 +242,13 @@ impl DriverStore for ProbeStore {
         );
         Box::pin(ready(Ok(())))
     }
-    fn audit<'a>(&'a self, _session_id: Uuid, _records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()> {
+    fn audit<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _step: &'a str,
+        _tool_name: &'a str,
+        _rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
         Box::pin(ready(()))
     }
 }

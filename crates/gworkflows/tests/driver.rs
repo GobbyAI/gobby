@@ -10,7 +10,7 @@ use gobby_workflows::{
     },
     definitions::{RuleTriggerEvent, StoredRule},
     engine::{
-        driver::{DriverError, DriverInput, PassProject, RuleAuditRecord, RuleDriver},
+        driver::{DriverError, DriverInput, PassProject, RuleDriver},
         tool_class::ToolClassPolicy,
     },
     event::{HookEventType, SessionSource},
@@ -601,7 +601,13 @@ impl DriverStore for FailedLoad {
         persisted.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
         Box::pin(ready(Ok(())))
     }
-    fn audit<'a>(&'a self, _session_id: Uuid, _records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()> {
+    fn audit<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _step: &'a str,
+        _tool_name: &'a str,
+        _rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
         Box::pin(ready(()))
     }
 }
@@ -729,7 +735,13 @@ impl DriverStore for ClaimRecorder {
             .push(claims.clone());
         Box::pin(ready(Ok(())))
     }
-    fn audit<'a>(&'a self, _session_id: Uuid, _records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()> {
+    fn audit<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _step: &'a str,
+        _tool_name: &'a str,
+        _rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
         Box::pin(ready(()))
     }
 }

@@ -180,7 +180,7 @@ pub(super) fn after_tool(
 }
 
 /// `_get_tool_identity` (event_utils.py:29-54).
-pub(super) fn tool_identity(data: &Map<String, Value>) -> String {
+pub(in crate::engine) fn tool_identity(data: &Map<String, Value>) -> String {
     let name = match data.get("tool_name") {
         None => String::new(),
         Some(Value::String(name)) => name.clone(),
