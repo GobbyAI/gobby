@@ -8,13 +8,14 @@
 //! the filesystem does not support hard links.
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
 use crate::transcripts::archive::decompress_archive;
-use crate::transcripts::raw_read::open_regular_io;
+use crate::transcripts::gzip_seek::{DEFAULT_BLOCK_SIZE, write_blocked_gzip};
+use crate::transcripts::raw_read::{archive_file_name, open_regular_io};
 
 /// The two filesystem calls publication makes, so a test can inject a filesystem without
 /// hard links, a racing writer or a failing copy.
@@ -72,13 +73,39 @@ pub enum RestoreError {
     Io(#[source] io::Error),
 }
 
-/// Back up a transcript to an archive. This is not implemented yet.
+/// Publish a blocked gzip archive and its seek index for a regular transcript.
+/// Returns the archive path on success and `None` when the backup is skipped or fails.
 pub fn backup_transcript(
-    _external_id: &str,
-    _transcript_path: &Path,
-    _archive_dir: &Path,
+    external_id: &str,
+    transcript_path: &Path,
+    archive_dir: &Path,
 ) -> Option<PathBuf> {
-    None
+    let Some(name) = archive_file_name(external_id) else {
+        tracing::warn!("Transcript backup refused an invalid archive ID");
+        return None;
+    };
+    let source = match open_regular_io(transcript_path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            tracing::debug!(path = %transcript_path.display(), "Transcript backup source is missing");
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %transcript_path.display(), "Could not open transcript backup source");
+            return None;
+        }
+    };
+    let destination = archive_dir.join(name);
+    if let Err(error) = write_blocked_gzip(
+        &mut BufReader::new(source),
+        &destination,
+        DEFAULT_BLOCK_SIZE,
+    ) {
+        tracing::warn!(%error, path = %destination.display(), "Could not publish transcript backup");
+        return None;
+    }
+    tracing::debug!(path = %destination.display(), "Published transcript backup");
+    Some(destination)
 }
 
 /// Restore `archive` to `destination`, leaving no partial or staged file on any failure.
