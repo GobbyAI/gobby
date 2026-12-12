@@ -301,15 +301,20 @@ pub async fn validate_regex_cap_in_pool(
     .await
 }
 
-/// Enforce the regex cap on the regex fields of a definition's body ahead of its write
-/// (`storage/definition_validation.py:12-28`), in the write's own transaction. Regexes inside
-/// strings are not extracted.
+/// Reads the literal regexes a definition's string carries, in order. The daemon supplies it:
+/// the condition and template parsers are above this crate.
+pub type RegexExtractor = fn(&str) -> Vec<String>;
+
+/// Enforce the regex cap on a definition's body ahead of its write
+/// (`storage/definition_validation.py:12-28`), in the write's own transaction: its regex
+/// fields, and the regexes `extract` reads from its other strings.
 pub(crate) async fn validate_regex_cap(
     txn: &PoolTransaction<'_>,
     name: &str,
     body: &Value,
+    extract: RegexExtractor,
 ) -> Result<(), PublishError> {
-    validate_regex_cap_with(name, body, &|_| Vec::new(), async || {
+    validate_regex_cap_with(name, body, &extract, async || {
         Ok(txn
             .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &None::<&str>, &"null"])
             .await?)

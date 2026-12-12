@@ -18,6 +18,8 @@ use super::parse::parse_tokenized;
 use super::{ConditionError, ParseCause, Parser};
 use crate::matching::patterns;
 use crate::normalize::python_source::ast::Expr;
+use crate::normalize::python_source::parse_expression;
+use crate::templates::Templates;
 use jinja::TemplateRefusal;
 
 #[cfg(test)]
@@ -226,6 +228,27 @@ pub fn string_regex_specs(
         );
     }
     Ok(specs)
+}
+
+/// The regexes one definition string carries, for the length cap: the literal patterns of its
+/// condition helpers, then those of its template's regex filters.
+///
+/// The string is read as each on its own, and a reading that does not parse yields no pattern,
+/// as in Python (`regex_validation.py:36-103`). A condition with a tokenizer error is one such
+/// reading, although the evaluator retries it with its whitespace joined. [`string_regex_specs`]
+/// refuses such a string instead.
+pub fn cap_patterns(text: &str) -> Vec<String> {
+    let mut specs = Vec::new();
+    if condition_regexes(text, "", &parse_expression, &mut specs).is_err() {
+        specs.clear();
+    }
+    let mut patterns: Vec<String> = specs.into_iter().map(|spec| spec.pattern).collect();
+    if (text.contains("regex_search") || text.contains("regex_replace"))
+        && let Ok(literals) = Templates::literal_patterns(text)
+    {
+        patterns.extend(literals.into_iter().map(|literal| literal.pattern));
+    }
+    patterns
 }
 
 /// A value still to walk, and its path; a pattern key's value is terminal.

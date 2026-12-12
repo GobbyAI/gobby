@@ -61,7 +61,7 @@ pub(crate) async fn create(services: &Services, headers: &HeaderMap, body: Body)
         Err(issues) => return detail(StatusCode::BAD_REQUEST, &validation_text(BODY, &issues)),
     };
     let row = new_row(&body, project_id, tags);
-    created(definition_store::create_only(&services.pool, row).await)
+    created(definition_store::create_only(&services.pool, row, services.extract).await)
 }
 
 /// `PUT /definitions/{definition_id}`: the sent fields replace the stored body's, and the
@@ -93,7 +93,7 @@ pub(crate) async fn update(
     };
     let (name, description) = (text("name").flatten(), text("description"));
     let step_workflow = fields.get("step_workflow").cloned();
-    let result = definition_store::edit(&services.pool, id, move |row| {
+    let result = definition_store::edit(&services.pool, id, services.extract, move |row| {
         let mut body = row.body.clone();
         body.extend(fields);
         AgentDefinitionBody::validate_stored(&mut body)
@@ -229,7 +229,7 @@ async fn patched(
     key: &str,
     change: impl FnOnce(&mut Map<String, Value>) -> Result<Value, WriteFailed> + Send,
 ) -> Response<Body> {
-    let result = definition_store::edit(&services.pool, id, move |row| {
+    let result = definition_store::edit(&services.pool, id, services.extract, move |row| {
         let mut body = row.body.clone();
         let answer = change(&mut body)?;
         let edit = Edit {
@@ -351,7 +351,7 @@ pub(crate) async fn import(services: &Services, name: &str, query: Option<&str>)
         Err(issues) => return detail(StatusCode::BAD_REQUEST, &validation_text(BODY, &issues)),
     };
     let row = new_row(&body, project_id, None);
-    created(definition_store::create_only(&services.pool, row).await)
+    created(definition_store::create_only(&services.pool, row, services.extract).await)
 }
 
 /// The row a validated body writes, with the columns Python takes from it.

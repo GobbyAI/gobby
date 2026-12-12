@@ -31,6 +31,8 @@ use crate::definition_writes;
 /// The asset tree a family reads its bundled templates from.
 pub use gobby_assets::AssetTree;
 
+pub use crate::sync::rule_store::RegexExtractor;
+
 /// The path every definition route sits under, and the family's one prefix.
 const DEFINITIONS: &str = "/api/agents/definitions";
 
@@ -202,30 +204,24 @@ async fn answer(services: Option<&Services>, request: Request<Body>) -> Response
 pub struct TemplatesFamily {
     /// The bundled templates the family reads.
     assets: &'static AssetTree,
+    /// Reads the regexes a definition's strings carry, for the write routes' length cap.
+    extract: RegexExtractor,
     /// What the start hook built: the read services, or `None` with no serve pool.
     services: OnceLock<Option<Services>>,
-}
-
-/// The one templates family the daemon registers.
-pub static TEMPLATES: TemplatesFamily = TemplatesFamily::new();
-
-impl Default for TemplatesFamily {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl TemplatesFamily {
     /// A family over the embedded bundled templates. The daemon registers one static; a
     /// test may build a fresh family for each door it starts.
-    pub const fn new() -> Self {
-        Self::with_assets(&gobby_assets::BUNDLED)
+    pub const fn new(extract: RegexExtractor) -> Self {
+        Self::with_assets(&gobby_assets::BUNDLED, extract)
     }
 
     /// A family over `assets` in place of the embedded bundled templates.
-    pub const fn with_assets(assets: &'static AssetTree) -> Self {
+    pub const fn with_assets(assets: &'static AssetTree, extract: RegexExtractor) -> Self {
         Self {
             assets,
+            extract,
             services: OnceLock::new(),
         }
     }
@@ -287,7 +283,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TemplatesFamily {
         Box::pin(async move {
             self.services.get_or_init(|| {
                 ctx.serve_pool()
-                    .map(|pool| Services::new(pool, self.assets))
+                    .map(|pool| Services::new(pool, self.assets, self.extract))
             });
             Ok(())
         })

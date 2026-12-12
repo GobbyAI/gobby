@@ -37,6 +37,7 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use gobby_templates::http::{AssetTree, TemplatesFamily};
+use gobby_workflows::condition::regex_specs::cap_patterns;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -459,8 +460,10 @@ pub(super) async fn started(
         startup: None,
         extensions: ContextExtensions::new(),
     });
-    let family: &'static TemplatesFamily =
-        Box::leak(Box::new(TemplatesFamily::with_assets(&TEMPLATES)));
+    let family: &'static TemplatesFamily = Box::leak(Box::new(TemplatesFamily::with_assets(
+        &TEMPLATES,
+        cap_patterns,
+    )));
     <TemplatesFamily as RouteFamily<FrontDoorState>>::start(family, &context)
         .await
         .expect("the templates family starts");

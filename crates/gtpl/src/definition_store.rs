@@ -19,7 +19,7 @@ use crate::agent_model::format_deleted_at;
 use crate::agent_store::{StoreError, decode_tags, stored_parent, write_child};
 use crate::sync::python_value::value_repr;
 use crate::sync::revisions::touch_revision_in_pool;
-use crate::sync::rule_store::{PublishError, validate_regex_cap};
+use crate::sync::rule_store::{PublishError, RegexExtractor, validate_regex_cap};
 
 /// Python's `_SELECT_HYDRATED` (`agents.py:46-57`). Every JSON column is read as its text,
 /// and each time as UTC at microsecond precision, whatever the session's settings.
@@ -299,11 +299,15 @@ pub(crate) struct NewRow {
     pub dumped: Map<String, Value>,
 }
 
-/// `upsert_with_steps(..., create_only=True)` (`agents.py:641-718`): refuse a regex field
+/// `upsert_with_steps(..., create_only=True)` (`agents.py:641-718`): refuse a regex
 /// over the configured cap, then a widened `network` coming in, then, under the live row's
 /// lock, one already holding the name in the row's scope; else insert the row and its step
 /// workflow. Returns the row as `get` reads it.
-pub(crate) async fn create_only(pool: &Pool, row: NewRow) -> Result<StoredRow, WriteFailed> {
+pub(crate) async fn create_only(
+    pool: &Pool,
+    row: NewRow,
+    extract: RegexExtractor,
+) -> Result<StoredRow, WriteFailed> {
     let NewRow {
         name,
         project_id,
@@ -323,7 +327,7 @@ pub(crate) async fn create_only(pool: &Pool, row: NewRow) -> Result<StoredRow, W
     let body = Value::Object(parent).to_string();
     let tags = tags.map(|tags| Value::from(tags).to_string());
     pool.transaction(None, async |txn| {
-        validate_regex_cap(txn, &name, &whole).await?;
+        validate_regex_cap(txn, &name, &whole, extract).await?;
         if widening {
             return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
         }
@@ -480,6 +484,7 @@ pub(crate) struct Edit {
 pub(crate) async fn edit<T: Send>(
     pool: &Pool,
     id: &str,
+    extract: RegexExtractor,
     change: impl FnOnce(&StoredRow) -> Result<(Edit, T), WriteFailed> + Send,
 ) -> Result<(StoredRow, T), WriteFailed> {
     let not_found = || WriteFailed::NotFound(format!("{WHAT} {id} not found"));
@@ -497,7 +502,7 @@ pub(crate) async fn edit<T: Send>(
         let current = StoredRow::from_row(&row)?;
         let (edit, answer) = change(&current)?;
         if let Some(step_workflow) = &edit.step_workflow {
-            validate_regex_cap(txn, &current.name, step_workflow).await?;
+            validate_regex_cap(txn, &current.name, step_workflow, extract).await?;
             if widened(&current.body) {
                 return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
             }
@@ -509,7 +514,7 @@ pub(crate) async fn edit<T: Send>(
         }
         let name = edit.name.as_ref().unwrap_or(&current.name);
         let whole = Value::Object(edit.body);
-        validate_regex_cap(txn, name, &whole).await?;
+        validate_regex_cap(txn, name, &whole, extract).await?;
         let Value::Object(whole) = whole else {
             return Err(WriteFailed::Failed);
         };
