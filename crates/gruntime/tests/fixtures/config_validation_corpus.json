@@ -1361,6 +1361,8 @@
 {"key": "terminal_host.shutdown_grace_seconds", "input": "null", "error": "Invalid value for configuration key 'terminal_host.shutdown_grace_seconds': Input should be a valid number", "waiver": "a1-config.patch.validation-detail"},
 {"key": "terminal_host.commit_deadline_ms", "input": "30000", "stored": "30000"},
 {"key": "terminal_host.commit_deadline_ms", "input": "null", "error": "Invalid value for configuration key 'terminal_host.commit_deadline_ms': Input should be a valid integer", "waiver": "a1-config.patch.validation-detail"},
+{"key": "terminal_host.frame_attach_ack_timeout_seconds", "input": "5.0", "stored": "5.0"},
+{"key": "terminal_host.frame_attach_ack_timeout_seconds", "input": "null", "error": "Invalid value for configuration key 'terminal_host.frame_attach_ack_timeout_seconds': Input should be a valid number", "waiver": "a1-config.patch.validation-detail"},
 {"key": "terminal_host.max_attachments_per_terminal", "input": "8", "stored": "8"},
 {"key": "terminal_host.max_attachments_per_terminal", "input": "null", "error": "Invalid value for configuration key 'terminal_host.max_attachments_per_terminal': Input should be a valid integer", "waiver": "a1-config.patch.validation-detail"},
 {"key": "terminal_host.max_attachments_total", "input": "128", "stored": "128"},

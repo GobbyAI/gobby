@@ -48,6 +48,7 @@ fn attachment() -> (Attachment, FrameMailbox) {
         scroll: 0,
         view_revision: 0,
         reservation_id: None,
+        is_proxy: false,
         client_attachment_id: None,
         mailbox: mailbox.clone(),
         last_send: Instant::now(),

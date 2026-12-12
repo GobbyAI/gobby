@@ -3660,6 +3660,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "terminal_host.frame_attach_ack_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "terminal_host.health_interval_seconds",
       "public": "plain",
       "removed": false
