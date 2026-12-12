@@ -1,38 +1,43 @@
-//! Native rule listings and their group and tag facets.
+//! Native rule reads and authored-rule refusal checks.
 
 use std::collections::BTreeSet;
 
-use axum::body::Body;
+use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, Method, Response, StatusCode as Status};
-use gobby_core::admission::{self, Admission, ListScope, Refusal, query_pairs};
+use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode as Status};
+use gobby_core::admission::{self, Admission, ListScope, Refusal, json_media_type, query_pairs};
 use gobby_core::family::FamilyContext;
 use serde_json::{Map, Value, json};
 
+use crate::condition::ParseCause;
+use crate::condition::regex_specs::{
+    NativeCompiler, RegexAdmissionError, RegexRefusal, admit_definition_regexes,
+};
 use crate::condition::value::{CmpOp, Value as PyValue, compare, py_eq, truthy};
+use crate::normalize::python_source::parse_expression;
+use crate::templates::{Templates, ValidationRenderError};
 
 use super::rule_store::{self, BodyFilter, RuleRow};
 use super::{RuleServices, RuleServicesBag, template_update, views};
 
-/// The read-only routes this slice serves.
+/// The routes this slice serves.
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
     Groups,
     Tags,
     List,
+    CheckCreate,
 }
 
 impl Route {
     pub(crate) fn matches(method: &Method, path: &str) -> Option<Self> {
-        if *method != Method::GET {
-            return None;
-        }
-        match path {
-            "/api/rules/groups" => Some(Self::Groups),
-            "/api/rules/tags" => Some(Self::Tags),
-            "/api/rules" => Some(Self::List),
+        match (method, path) {
+            (&Method::GET, "/api/rules/groups") => Some(Self::Groups),
+            (&Method::GET, "/api/rules/tags") => Some(Self::Tags),
+            (&Method::GET, "/api/rules") => Some(Self::List),
+            (&Method::POST, "/api/rules") => Some(Self::CheckCreate),
             _ => None,
         }
     }
@@ -81,9 +86,9 @@ fn unprocessable(location: &[&str], kind: &str, message: &str) -> Refused {
     ))
 }
 
-/// One read-only rule request.
+/// Serve one native rule request after gateway admission.
 pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response<Body> {
-    let (parts, _) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let Some(route) = Route::matches(&parts.method, parts.uri.path()) else {
         return Refusal::not_found().into_response();
     };
@@ -101,8 +106,77 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
         Route::Groups => facets(&services.0, &parts, Facet::Groups).await,
         Route::Tags => facets(&services.0, &parts, Facet::Tags).await,
         Route::List => list(context, &services.0, &parts, &Query::of(&parts)).await,
+        Route::CheckCreate => check_create(&parts.headers, body).await,
     };
     reply.unwrap_or_else(|response| *response)
+}
+
+async fn check_create(headers: &HeaderMap, body: Body) -> Reply {
+    const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+    if !headers
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| json_media_type(value.as_bytes()))
+    {
+        return Err(detail(
+            Status::UNSUPPORTED_MEDIA_TYPE,
+            "Expected a JSON body",
+        ));
+    }
+    let bytes = to_bytes(body, BODY_LIMIT)
+        .await
+        .map_err(|_| detail(Status::BAD_REQUEST, "Unable to read rule definition body"))?;
+    let body: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| detail(Status::BAD_REQUEST, "Invalid rule definition JSON"))?;
+    let definition = body
+        .get("definition")
+        .filter(|definition| definition.is_object())
+        .ok_or_else(|| detail(Status::BAD_REQUEST, "Expected a rule definition object"))?;
+
+    admit_definition_regexes(definition, &parse_expression, &mut NativeCompiler)
+        .map_err(regex_refusal)?;
+
+    if let Some(effects) = definition.get("effects").and_then(Value::as_array) {
+        let templates = Templates::new();
+        let context = Map::new();
+        for (index, effect) in effects.iter().enumerate() {
+            let Some(reason) = effect.get("reason").and_then(Value::as_str) else {
+                continue;
+            };
+            if !reason.contains("regex_search") && !reason.contains("regex_replace") {
+                continue;
+            }
+            if let Err(ValidationRenderError::Pattern(error)) =
+                templates.render_for_validation(reason, &context)
+            {
+                return Err(detail(
+                    Status::BAD_REQUEST,
+                    format!("effects.{index}.reason: {error}"),
+                ));
+            }
+        }
+    }
+
+    Err(detail(
+        Status::NOT_IMPLEMENTED,
+        "Native rule creation is not implemented",
+    ))
+}
+
+fn regex_refusal(error: RegexAdmissionError) -> Refused {
+    let reason = match error.refusal {
+        RegexRefusal::Parse(ParseCause::Syntax) => "invalid syntax",
+        RegexRefusal::Parse(ParseCause::Unsupported) => "unsupported Python syntax",
+        RegexRefusal::Parse(ParseCause::Opaque) => "parser failure",
+        RegexRefusal::Parse(ParseCause::Depth) => "expression exceeds parser depth limit",
+        RegexRefusal::Parse(ParseCause::Resource) => "parser allocation failed",
+        RegexRefusal::Tokenization => "invalid expression tokens",
+        RegexRefusal::Surrogate => "unsupported lone surrogate",
+        RegexRefusal::Template(_) => "invalid template",
+        RegexRefusal::VerboseFlag => "unsupported regex verbose flag",
+        RegexRefusal::Matcher => "pattern is incompatible with both regex engines",
+    };
+    detail(Status::BAD_REQUEST, format!("{}: {reason}", error.field))
 }
 
 /// A request's query parameters; a repeated one reads as its last value.

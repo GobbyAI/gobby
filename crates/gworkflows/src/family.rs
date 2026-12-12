@@ -13,7 +13,7 @@ use gobby_core::route_family::RouteFamily;
 
 use crate::registry::rules::{self, Route};
 
-/// The Rules family serves lists and facets when its native backend is selected.
+/// The native Rules family serves reads and checks authored-rule refusals.
 pub struct RulesFamily;
 
 /// The one Rules family the daemon registers.
@@ -23,8 +23,10 @@ struct RulesScope;
 
 impl BrowserScope for RulesScope {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        Route::matches(method, path)?;
-        Some(ObjectScope::Object { kind: "rule" })
+        match Route::matches(method, path)? {
+            Route::CheckCreate => Some(ObjectScope::Refuse),
+            Route::Groups | Route::Tags | Route::List => Some(ObjectScope::Object { kind: "rule" }),
+        }
     }
 }
 
@@ -62,6 +64,6 @@ where
     }
 
     fn preflight_owned(&self, method: &Method, path: &str) -> bool {
-        Route::matches(method, path).is_some()
+        *method == Method::GET && Route::matches(method, path).is_some()
     }
 }
