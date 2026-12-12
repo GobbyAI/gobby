@@ -8,6 +8,7 @@ use crate::condition::{Args, HelperError};
 
 pub(crate) fn call_argument_helper(name: &str, args: &Args) -> Option<Result<Value, HelperError>> {
     let result = match name {
+        "claimed_task_source_code_write" => paths::claimed_task_source_code_write(args),
         "get_touched_file_paths" => paths::get_touched_file_paths(args),
         "is_plan_file" => paths::is_plan_file(args),
         "normalize_path" => paths::normalize_path(args),
