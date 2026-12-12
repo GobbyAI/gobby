@@ -21,6 +21,9 @@ mod yaml;
 pub use agent_identity::{
     AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision, AgentRuleSelectorData,
 };
+pub use definition_store::{
+    EffectiveAgentDefinition, ReadFailed as AgentDefinitionReadError, read_effective_agent_definition,
+};
 
 /// Family key shared by routing and native work admission.
 pub const ROUTE_FAMILY: &str = "templates";
