@@ -29,6 +29,7 @@ use super::pass::{
     PassInput, PassOutcome,
 };
 use super::tool_class::ToolClassPolicy;
+use crate::condition::helpers::{call_argument_helper, has_argument_helper};
 use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
 use crate::definitions::RuleTriggerEvent;
@@ -499,7 +500,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 is_spawned_agent: self.is_spawned_agent,
                 agent: agent.as_ref(),
                 tool_classes: self.classes,
-                host: &NoHelpers,
+                host: &ArgumentHelpers,
                 can_rewrite_input: self.can_rewrite_input,
             };
             let outcome = driver
@@ -595,21 +596,23 @@ impl NodeCheckoutBackend for DeliveryNode {
     }
 }
 
-/// Binds no helper: a condition that needs one fails closed until the helper host is bound.
-struct NoHelpers;
+/// Admits the shared argument-only helpers to native condition evaluation.
+struct ArgumentHelpers;
 
-impl HelperHost for NoHelpers {
-    fn has_function(&self, _name: &str) -> bool {
-        false
+impl HelperHost for ArgumentHelpers {
+    fn has_function(&self, name: &str) -> bool {
+        has_argument_helper(name)
     }
 
     fn call<'a>(
         &'a self,
         _context: HelperContext<'a>,
-        _name: &'a str,
-        _args: Args,
+        name: &'a str,
+        args: Args,
     ) -> HelperFuture<'a> {
-        Box::pin(async { Err(HelperError::Exception) })
+        Box::pin(
+            async move { call_argument_helper(name, &args).unwrap_or(Err(HelperError::Exception)) },
+        )
     }
 }
 

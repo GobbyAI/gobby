@@ -4541,7 +4541,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   - **Allowing-rule audit (“Pair 6 audit readiness”).** The P6 typed seam is complete at `c6b2500d2cfa`. HOOK-3 owns the configured off-loop writer and its production binding.
   - **Commit observer merge metadata (“Pair 5 commit observer merge metadata (D3)”).** RULE-1B lifecycle binding owns the bounded, node-aware read of HEAD and its second parent, with proof of read-failure behavior.
   - **Remote checkout reads (“Green 12 checkout reads”).** RULE-1B owns the node-aware checkout reader for tool input normalization.
-  - **Condition helper host (“Green 12 helper host”).** RULE-1H (#26019) provides the helper implementations. RULE-1B owns the production host binding.
+  - **Condition helper host (“Green 12 helper host”).** The native driver admits RULE-1H's argument-only helpers through the shared dispatcher. Helpers requiring session, path or workspace context still need their production bindings before activation.
   - **Before-tool agent and step enforcement (“Pair 3 agent selection, before-tool”).** RULE-1B Track B owns unresolved-definition refusal and agent and step tool enforcement.
   - **Agent definition reads (“Pair 3 definition read”).** AG-2 owns the hub reader, including defaults and disabled rows. HOOK-2 binds it. RULE-1B owns the proof that the read occurs after observers and only when evaluation needs it.
   - **After-tool step transitions (“Pair 3 after-tool step transitions”).** The RULE-1B step lifecycle owns advancing the step and delivering the transition notice or holding it for a later event.

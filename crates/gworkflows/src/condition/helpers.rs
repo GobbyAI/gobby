@@ -3,6 +3,7 @@
 //! name outside it is no helper.
 
 pub(super) mod arguments;
+pub(crate) use arguments::{call_argument_helper, has_argument_helper};
 pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
