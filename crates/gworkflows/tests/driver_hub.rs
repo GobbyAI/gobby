@@ -720,3 +720,133 @@ fn isolated_malformed_observed_claim_fails_the_merge() {
     });
     assert_eq!((merged, after), (Err(DriverError::SeamUnavailable), stored));
 }
+
+// hooks.py:864-865, :889-895: a canceled statement (SQLSTATE 57014, psycopg `QueryCanceled`)
+// during a merge is a database timeout, wherever the merge waits: the plain path on the variable
+// lock, the claim path on a task row or on the variable lock.
+#[test]
+fn isolated_canceled_merges_are_deadlines() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(139);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let store = HubDriverStore::new(&pool);
+    let id = session.to_string();
+    let key = advisory_lock_keys(&SessionVariableMutation {
+        session_id: session,
+    })
+    .remove(0);
+    let changes = json!({"fixture_claim_note": "set"});
+    let changes = changes.as_object().expect("fixture changes");
+    let stored = json!({"fixture_claim_note": "original"});
+    let reconcile = ClaimMerge {
+        reconcile: true,
+        observed_claim_task_id: None,
+    };
+    let owned = task(15).to_string();
+    let variable_lock = format!("SELECT pg_advisory_xact_lock(hashtext('{key}'))");
+    let row_lock = format!("SELECT 1 FROM tasks WHERE id = '{owned}' FOR UPDATE");
+    let cases = [
+        (
+            "plain, variable lock",
+            ClaimMerge::default(),
+            &variable_lock,
+        ),
+        ("claim, task row", reconcile.clone(), &row_lock),
+        ("claim, variable lock", reconcile, &variable_lock),
+    ];
+    let observed = fixture_runtime().block_on(async {
+        let holder = pool.get().await.expect("fixture lock holder");
+        // Only the login role may cancel the merge's backend.
+        holder
+            .batch_execute("RESET ROLE")
+            .await
+            .expect("use the login role");
+        holder
+            .execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) \
+                 VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP)",
+                &[&id, &stored.to_string()],
+            )
+            .await
+            .expect("seed fixture variables");
+        holder
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, claimed_by_session_id, seq_num) \
+                 VALUES ($1::text::uuid, $2::text::uuid, 'claim fixture', $3::text::uuid, 115)",
+                &[&owned, &Uuid::from_u128(45).to_string(), &id],
+            )
+            .await
+            .expect("seed claim fixture task");
+        let mut observed = Vec::new();
+        for (path, claims, lock) in cases {
+            holder
+                .batch_execute(&format!("BEGIN; {lock}"))
+                .await
+                .expect("hold fixture lock");
+            let merge = store.merge(session, changes, &claims);
+            tokio::pin!(merge);
+            let wait_for_lock = async {
+                let mut interval = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    interval.tick().await;
+                    let waiter = holder
+                        .query_opt(
+                            "SELECT pid FROM pg_locks WHERE NOT granted \
+                             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                            &[],
+                        )
+                        .await
+                        .expect("observe fixture lock");
+                    if let Some(row) = waiter {
+                        break row.get::<_, i32>(0);
+                    }
+                }
+            };
+            let waiter = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    merged = &mut merge => panic!("{path}: the merge never waited: {merged:?}"),
+                    waiter = wait_for_lock => waiter,
+                }
+            })
+            .await
+            .expect("merge reaches the fixture lock");
+            let canceled: bool = holder
+                .query_one("SELECT pg_cancel_backend($1)", &[&waiter])
+                .await
+                .expect("cancel fixture merge")
+                .get(0);
+            assert!(canceled);
+            let merged = tokio::time::timeout(Duration::from_secs(3), &mut merge)
+                .await
+                .expect("merge returns after cancel");
+            holder
+                .batch_execute("ROLLBACK")
+                .await
+                .expect("release fixture lock");
+            let after: String = holder
+                .query_one(
+                    "SELECT variables::text FROM session_variables \
+                     WHERE session_id = $1::text::uuid",
+                    &[&id],
+                )
+                .await
+                .expect("read fixture variables")
+                .get(0);
+            let after: Value = serde_json::from_str(&after).expect("decode fixture variables");
+            observed.push((path, merged, after));
+        }
+        observed
+    });
+    let deadline: Result<(), DriverError> = Err(DriverError::DeadlineExceeded);
+    assert_eq!(
+        observed,
+        vec![
+            ("plain, variable lock", deadline, stored.clone()),
+            ("claim, task row", deadline, stored.clone()),
+            ("claim, variable lock", deadline, stored),
+        ]
+    );
+}
