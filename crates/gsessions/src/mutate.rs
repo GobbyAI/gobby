@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::events::{StatusEffects, StatusTransition};
 use crate::model::{SessionRow, session_ref};
 use crate::refs::python_uuid;
-use crate::store::session_row;
+use crate::register::LIVE_STATUSES;
+use crate::store::{SELECT_SESSIONS, session_row};
 
 pub type StatusSink = Arc<dyn Fn(StatusEffects) + Send + Sync>;
 
@@ -215,14 +216,58 @@ pub enum RunSessionOutcome {
     Idle,
 }
 
-/// Transition a finished run's sessions inside the caller's transaction.
+/// Transition a finished run's live sessions inside the caller's transaction.
+///
+/// The caller can already hold a session row lock. This path locks the matching
+/// rows directly and leaves session variables untouched. The count includes an
+/// already-idle session whose timestamp was refreshed.
 pub async fn transition_run_sessions_in(
-    _tx: &Transaction<'_>,
-    _run_id: Uuid,
-    _outcome: RunSessionOutcome,
-    _sink: StatusSink,
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    outcome: RunSessionOutcome,
+    sink: StatusSink,
 ) -> Result<u64, DomainError> {
-    Ok(0)
+    let status = match outcome {
+        RunSessionOutcome::Expired => "expired",
+        RunSessionOutcome::Idle => "idle",
+    };
+    let now = Utc::now();
+    let statement = format!(
+        "WITH locked AS (
+             {SELECT_SESSIONS}
+             WHERE s.agent_run_id = $1 AND s.status = ANY($2)
+               AND ($3::text <> 'idle' OR s.status NOT IN ('paused', 'interrupted'))
+             ORDER BY s.id FOR UPDATE OF s
+         ), updated AS (
+             UPDATE sessions s SET status = $3, updated_at = $4
+             FROM locked WHERE s.id = locked.id
+             RETURNING s.id
+         )
+         SELECT locked.* FROM locked JOIN updated USING (id)"
+    );
+    let previous: Vec<SessionRow> = tx
+        .query_as(
+            &statement,
+            &[&run_id, &LIVE_STATUSES.as_slice(), &status, &now],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    let count = u64::try_from(previous.len()).map_err(DomainError::internal)?;
+    for row in previous {
+        if row.status.as_deref() != Some(status) {
+            dispatch_after_commit(
+                tx,
+                Arc::clone(&sink),
+                StatusEffects {
+                    session_id: row.id,
+                    project_id: row.project_id,
+                    event: "",
+                    transition: Some(status_transition(&row, status, now)),
+                },
+            );
+        }
+    }
+    Ok(count)
 }
 
 pub(crate) struct StatusMutationError(pub(crate) DomainError);

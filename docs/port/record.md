@@ -7668,6 +7668,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### SES-2
 
 <!-- gport:kept found:SES-2 -->
+- AG-2 slice D needs a Sessions-owned transition in its finished-run transaction (#26233, coordinator ruling `701921dc`). `crates/gsessions/src/mutate.rs` adds `transition_run_sessions_in` for that caller to use. It locks and updates the matching live session rows, preserves session variables, and sends one semantic transition per changed status after commit. As in `src/gobby/storage/agents/_lifecycle.py::_transition_sessions_for_terminal_run`, Idle exempts paused and interrupted sessions and includes already-idle timestamp refreshes in the count. Caller wiring and activation belong to AG-2 and its cutover.
 - Accepted differences from Python, ruled by the port coordinator on 2026-12-03:
   - `resolve_path` (crates/gsessions/src/http.rs) answers none for a path that needs more than 40 rounds of link following, and for a loop of links. Python's `Path.resolve()` may still resolve such a path. `resolve_path_follows_dangling_links_and_stops_at_a_loop` pins a loop and a chain of dangling links.
   - A session variable set to a number in other than ASCII digits, such as `"١٢"`, is stored as text. Python's `int()` and `float()` read it as a number (`_coerce_value`, src/gobby/mcp_proxy/tools/workflows/_variables.py line 43). `only_ascii_digits_become_a_number` pins it.
