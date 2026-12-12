@@ -4,9 +4,13 @@ pub mod driver_cases;
 use driver_cases::*;
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::{
-    definitions::RuleTriggerEvent,
+    condition::{
+        HelperError,
+        rule_queries::{DefinitionRecord, InvalidDefinition, RuleSelection},
+    },
+    definitions::{RuleTriggerEvent, StoredRule},
     engine::{
-        driver::{DriverError, RuleAuditRecord, RuleDriver},
+        driver::{DriverError, DriverInput, PassProject, RuleAuditRecord, RuleDriver},
         tool_class::ToolClassPolicy,
     },
     event::{HookEventType, SessionSource},
@@ -297,36 +301,279 @@ async fn spawned_agent_fact_comes_from_the_session_snapshot() {
     assert!(probe.trace()[0].is_spawned_agent);
 }
 
-#[tokio::test]
-async fn named_agent_definition_is_refused_before_the_pass() {
-    let probe = Arc::new(Probe::default());
+/// A turn-end rule that records its own selection as `variable`.
+fn marker(id: u128, variable: &str, tags: &[&str], extra: Value) -> StoredRule {
+    let mut body = json!({
+        "event": "turn_end",
+        "effects": [{"type": "set_variable", "variable": variable, "value": true}],
+    });
+    body.as_object_mut()
+        .expect("fixture body")
+        .extend(extra.as_object().expect("fixture fields").clone());
+    StoredRule {
+        id: Uuid::from_u128(id),
+        name: format!("fixture-{variable}"),
+        definition: Some(body),
+        tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
+        ..note_row()
+    }
+}
+
+fn definition(name: &str, rules: &[&str], include: &[&str], exclude: &[&str]) -> DefinitionRecord {
+    let owned = |values: &[&str]| values.iter().map(|&value| value.to_owned()).collect();
+    DefinitionRecord {
+        name: name.to_owned(),
+        enabled: true,
+        rule_selection: RuleSelection {
+            name: name.to_owned(),
+            rules: owned(rules),
+            include: owned(include),
+            exclude: owned(exclude),
+        },
+        ..DefinitionRecord::default()
+    }
+}
+
+fn define(probe: &Probe, name: &str, record: DefinitionRecord) {
+    probe
+        .definitions
+        .lock()
+        .expect("fixture definitions")
+        .insert(name.to_owned(), Ok(Some(Ok(record))));
+}
+
+fn markers(names: &[&str]) -> Result<Vec<String>, DriverError> {
+    Ok(names.iter().map(|&name| name.to_owned()).collect())
+}
+
+struct AgentPass {
+    /// The markers the pass set, sorted.
+    selected: Result<Vec<String>, DriverError>,
+    counted: u64,
+}
+
+/// One pass of a session whose `_agent_type` is `agent_type`, over five marker rules.
+async fn agent_pass(
+    probe: &Arc<Probe>,
+    agent_type: &str,
+    event_type: HookEventType,
+    project: PassProject,
+) -> AgentPass {
     probe
         .persisted
         .lock()
         .expect("fixture variables")
-        .insert("_agent_type".into(), json!("fixture-definition"));
+        .insert("_agent_type".into(), json!(agent_type));
     let driver = subject(
-        vec![note_row()],
+        vec![
+            marker(1, "mandatory", &[], json!({"mandatory": true})),
+            marker(2, "baseline", &["default"], json!({})),
+            marker(3, "picked", &["picked"], json!({})),
+            marker(4, "scoped", &["picked"], json!({"agent_scope": ["quartz"]})),
+            marker(
+                5,
+                "body_scoped",
+                &["picked"],
+                json!({"agent_scope": ["onyx"]}),
+            ),
+        ],
         probe.clone(),
         Arc::new(ObserveNote::standard(probe.clone())),
     );
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut hook = event(SessionSource::Codex);
+    hook.event_type = event_type;
     let mut admission = Admission(0);
-    assert!(matches!(
-        driver
-            .evaluate(input(
+    let outcome = driver
+        .evaluate(DriverInput {
+            project,
+            ..input(
                 &mut hook,
                 Some(Uuid::from_u128(111)),
                 &classes,
-                &mut admission
-            ))
-            .await,
-        Err(DriverError::SeamUnavailable)
-    ));
-    assert!(probe.trace().is_empty());
-    assert_eq!(probe.loads.load(Ordering::SeqCst), 0);
-    assert!(!probe.variables().contains_key("fixture_seen"));
+                &mut admission,
+            )
+        })
+        .await;
+    let counted: u64 = driver
+        .outcome_snapshot()
+        .values()
+        .map(|c| c.zero_match + c.matched_allow + c.mutating + c.block)
+        .sum();
+    AgentPass {
+        selected: outcome.map(|outcome| {
+            let mut keys: Vec<String> = outcome.eager_changes.keys().cloned().collect();
+            keys.sort();
+            keys
+        }),
+        counted,
+    }
+}
+
+/// core.py:539-584: agent and step tool enforcement is not ported, so a before-tool event of a
+/// session with an agent type is refused unread, even when its definition resolves.
+#[tokio::test]
+async fn born_passing_before_tool_refuses_a_named_definition() {
+    for name in ["quartz", "default"] {
+        let probe = Arc::new(Probe::default());
+        define(&probe, name, definition(name, &[], &["*"], &[]));
+        let run = agent_pass(
+            &probe,
+            name,
+            HookEventType::BeforeTool,
+            PassProject::GlobalOnly,
+        )
+        .await;
+        assert_eq!(run.selected, Err(DriverError::SeamUnavailable), "{name}");
+        assert!(probe.trace().is_empty(), "{name}");
+        assert_eq!(probe.loads.load(Ordering::SeqCst), 0, "{name}");
+        assert!(
+            probe.named.lock().expect("fixture reads").is_empty(),
+            "{name}"
+        );
+        assert_eq!(run.counted, 0, "{name}");
+    }
+}
+
+/// rule_selection.py:121-130, selectors.py:88-116: a resolved definition selects by its own
+/// rules and selectors, so the `default` tag alone selects nothing.
+#[tokio::test]
+async fn resolved_definition_selects_its_own_rules() {
+    let mut renamed = definition("quartz", &[], &["tag:picked"], &[]);
+    // rule_selection.py:166-167: the body's own name wins. `agent_scope` must match both it
+    // (selectors.py:94) and the session's `_agent_type` (core.py:510-511).
+    renamed.rule_selection.name = "onyx".into();
+    let cases = [
+        (
+            "include",
+            "quartz",
+            definition("quartz", &[], &["tag:picked"], &[]),
+            vec!["mandatory", "picked", "scoped"],
+        ),
+        (
+            "explicit",
+            "quartz",
+            definition("quartz", &["fixture-picked"], &[], &[]),
+            vec!["mandatory", "picked"],
+        ),
+        (
+            "exclude",
+            "quartz",
+            definition("quartz", &[], &["*"], &["tag:picked"]),
+            vec!["baseline", "mandatory"],
+        ),
+        ("body name", "quartz", renamed, vec!["mandatory", "picked"]),
+        (
+            "default",
+            "default",
+            definition("default", &[], &["tag:picked"], &[]),
+            vec!["mandatory", "picked"],
+        ),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (case, name, record, rules) in cases {
+        let probe = Arc::new(Probe::default());
+        define(&probe, name, record);
+        let run = agent_pass(&probe, name, HookEventType::Stop, PassProject::GlobalOnly).await;
+        actual.push((case, run.selected));
+        expected.push((case, markers(&rules)));
+    }
+    assert_eq!(actual, expected);
+}
+
+/// rule_selection.py:132-139, selectors.py:162: a missing or disabled definition keeps mandatory
+/// rules only; `default` with no row is unbound and gets the baseline.
+#[tokio::test]
+async fn unresolved_definition_keeps_mandatory_rules_only() {
+    let disabled = DefinitionRecord {
+        enabled: false,
+        ..definition("quartz", &[], &["*"], &[])
+    };
+    let cases = [
+        ("missing", "quartz", None, vec!["mandatory"]),
+        ("disabled", "quartz", Some(disabled), vec!["mandatory"]),
+        ("default", "default", None, vec!["baseline", "mandatory"]),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (case, name, record, rules) in cases {
+        let probe = Arc::new(Probe::default());
+        if let Some(record) = record {
+            define(&probe, name, record);
+        }
+        let run = agent_pass(&probe, name, HookEventType::Stop, PassProject::GlobalOnly).await;
+        actual.push((case, run.selected));
+        expected.push((case, markers(&rules)));
+    }
+    assert_eq!(actual, expected);
+}
+
+/// rule_selection.py:160, storage/definitions/agents.py:395-410: the row is looked up by name in
+/// the pass's project, where the reader lets a project row shadow the global one.
+#[tokio::test]
+async fn definition_is_read_by_name_in_the_pass_project() {
+    let project = Uuid::from_u128(77);
+    let mut asked = Vec::new();
+    for scope in [PassProject::GlobalOnly, PassProject::Project(project)] {
+        let probe = Arc::new(Probe::default());
+        define(&probe, "quartz", definition("quartz", &[], &["*"], &[]));
+        agent_pass(&probe, "quartz", HookEventType::Stop, scope).await;
+        asked.push(probe.named.lock().expect("fixture reads").clone());
+    }
+    assert_eq!(
+        asked,
+        [
+            vec![("quartz".to_owned(), None)],
+            vec![("quartz".to_owned(), Some(project.to_string()))],
+        ]
+    );
+}
+
+/// rule_selection.py:169-170, hooks.py:864-868: an invalid body or a failed read ends the
+/// evaluation with nothing merged or counted. Observers may already have run (core.py:504-520).
+#[tokio::test]
+async fn unreadable_definition_is_a_typed_nonverdict() {
+    let cases = [
+        (
+            "invalid body",
+            Ok(Some(Err(InvalidDefinition {
+                terminal_backend: false,
+            }))),
+            DriverError::DefinitionsUnavailable,
+        ),
+        (
+            "read deadline",
+            Err(HelperError::Deadline),
+            DriverError::DeadlineExceeded,
+        ),
+        (
+            "read failure",
+            Err(HelperError::Seam),
+            DriverError::SeamUnavailable,
+        ),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (case, answer, error) in cases {
+        let probe = Arc::new(Probe::default());
+        probe
+            .definitions
+            .lock()
+            .expect("fixture definitions")
+            .insert("quartz".into(), answer);
+        let run = agent_pass(
+            &probe,
+            "quartz",
+            HookEventType::Stop,
+            PassProject::GlobalOnly,
+        )
+        .await;
+        let changed = probe.variables().len() - 1;
+        actual.push((case, run.selected, changed, run.counted));
+        expected.push((case, Err::<Vec<String>, _>(error), 0_usize, 0_u64));
+    }
+    assert_eq!(actual, expected);
 }
 
 /// A store whose every load fails with the given error and counts in its own counter;
