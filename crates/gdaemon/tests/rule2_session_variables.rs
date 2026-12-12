@@ -641,6 +641,106 @@ async fn variable_shortcuts_refuse_confined_browser_at_all_four_ingresses() -> R
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn native_variable_shortcuts_apply_ingress_policy_once() -> Result<()> {
+    use crate::common::gw2_harness::POLICY_PROBE_BOOTSTRAP;
+    use crate::mcp_gw2_agent::{events, mark};
+    use crate::mcp_gw2_harness::create_rule;
+
+    // The daemon accepts native overrides only for registered tools. Until the
+    // shortcuts are registered, send the same requests through the existing route.
+    let fixture = Fixture::open().await?;
+    let native_tools: Vec<String> = [GET, SET]
+        .into_iter()
+        .filter(|tool| fixture.registry.tool(SERVER, tool).is_some())
+        .map(|tool| format!("{SERVER}:{tool}"))
+        .collect();
+    drop(fixture);
+
+    tokio::task::spawn_blocking(move || {
+        const NAME: &str = "fixture_policy_variable";
+        const REFUSAL: &str = "Fixture policy paused access to this variable";
+        let native_tools: Vec<&str> = native_tools.iter().map(String::as_str).collect();
+        let harness = std::sync::Arc::new(GatewayHarness::start_with_native_tools(
+            HarnessOptions {
+                backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+                native_mount: true,
+                ..HarnessOptions::default()
+            },
+            &native_tools,
+        ));
+        let binding = harness
+            .gmcp_stdio()
+            .bound_session_in("fixture-variable-policy");
+        let target = binding.credential.session_id;
+        let session = harness.mcp_session();
+        let created = harness.mcp_tool(
+            &session,
+            SET,
+            json!({"session_id": target, "name": NAME, "value": "original"}),
+        );
+        assert_eq!(created["structuredContent"]["success"], true, "{created}");
+        assert_eq!(
+            harness.stored_variable(&target, NAME),
+            Some(json!("original"))
+        );
+
+        create_rule(
+            &harness,
+            "fixture-variable-ingress-policy",
+            json!({
+                "event": "before_tool",
+                "when": format!("tool_input.get('name') == '{NAME}'"),
+                "effects": [{"type": "block", "reason": REFUSAL}],
+            }),
+        );
+        for (tool, arguments) in [
+            (GET, json!({"session_id": target, "name": NAME})),
+            (
+                SET,
+                json!({"session_id": target, "name": NAME, "value": "updated"}),
+            ),
+        ] {
+            let start = mark(&harness);
+            let answer = harness.mcp_tool(&session, tool, arguments);
+            let passes = events(&harness, &start, "op");
+            assert_eq!(passes.len(), 1, "{tool} policy passes: {passes:?}");
+            assert_eq!(passes[0]["tool_name"], tool);
+            let decisions = events(&harness, &start, "op_reply");
+            assert_eq!(decisions.len(), 1, "{tool} policy decisions: {decisions:?}");
+            assert_eq!(decisions[0]["phase"], "before");
+            assert_eq!(decisions[0]["tool_name"], tool);
+            assert_eq!(decisions[0]["decision"], "deny");
+            assert_eq!(answer["isError"], true, "{tool} policy response: {answer}");
+            let text = answer["content"][0]["text"]
+                .as_str()
+                .expect("the policy denial has text content");
+            let denial: Value = serde_json::from_str(text).expect("the policy denial is JSON");
+            assert_eq!(
+                denial["error"]
+                    .as_str()
+                    .and_then(|reason| reason.lines().last()),
+                Some(REFUSAL),
+                "{tool} policy denial: {denial}"
+            );
+            assert!(
+                events(&harness, &start, "call_request").is_empty(),
+                "{tool}"
+            );
+            assert_eq!(
+                harness.stored_variable(&target, NAME),
+                Some(json!("original"))
+            );
+        }
+        std::sync::Arc::into_inner(harness)
+            .expect("release the fixture harness")
+            .teardown();
+    })
+    .await?;
+    Ok(())
+}
+
 fn normalized_variable_schema(mut schema: Value) -> Value {
     if let Some(fields) = schema.as_object_mut() {
         for annotation in ["$schema", "description", "title"] {
