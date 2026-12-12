@@ -342,8 +342,7 @@ fn utf16_points(bytes: &[u8], big_endian: bool) -> Option<Vec<u32>> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| {
-            let pair = [pair[0], pair[1]];
+        .map(|&pair| {
             if big_endian {
                 u16::from_be_bytes(pair)
             } else {
@@ -370,8 +369,7 @@ fn utf32_points(bytes: &[u8], big_endian: bool) -> Option<Vec<u32>> {
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|quad| {
-            let quad = [quad[0], quad[1], quad[2], quad[3]];
+        .map(|&quad| {
             let point = if big_endian {
                 u32::from_be_bytes(quad)
             } else {

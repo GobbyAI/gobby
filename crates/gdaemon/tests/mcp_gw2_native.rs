@@ -1,0 +1,831 @@
+//! Native tools under real agent tokens through the full daemon: the Native column of the
+//! cases `mcp_gw2_agent` runs against a Proxy tool, and the recorded calls of a Native tool.
+//!
+//! Two of the Tasks family's reads are compiled Native. The gateway writes one metrics event
+//! for each Native dispatch, before the call answers, with the session and project its handler
+//! was given. Python writes the same event for a tool it runs itself, so each case also counts
+//! the tools Python's own registry ran.
+#![cfg(unix)]
+
+use std::time::{Duration, Instant};
+
+use gobby_daemon::lifecycle::worker_exchange::INVOKE_DEADLINE;
+use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
+use serde_json::{Value, json};
+
+use crate::common::gw2_harness::{
+    AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_PROJECT_ID,
+    seed_project,
+};
+use crate::mcp_gw2_agent::{
+    CALL_PATH, Counts, MARKS, Mark, NOTHING, OPEN_ERRORS, OTHER_PROJECT, assert_blocked, cancel,
+    counts, events, mark, poll_fixture, post, sessions_with_variables, stored_state, with,
+};
+use crate::mcp_gw2_harness::create_rule;
+
+const TASKS: &str = "gobby-tasks";
+const GET_TASK: &str = "get_task";
+const OPS: &str = "gobby-tasks-ops";
+/// Reads a table the decision does not, so a lock on that table holds the running tool only.
+const GET_FILES: &str = "get_affected_files";
+/// The agents' project's first task, and the other project's. Both are `#1` in their project.
+const TASK: &str = "7e000000-0000-4000-8000-000000000b01";
+const OTHER_TASK: &str = "7e000000-0000-4000-8000-000000000b02";
+const TASK_REF: &str = "#1";
+
+/// A harness on the native mount with [`GET_TASK`] and [`GET_FILES`] compiled Native.
+fn native_harness() -> GatewayHarness {
+    GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                seed_project(context, OTHER_PROJECT, "fixture-other")
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &[
+            &format!("{TASKS}:{GET_TASK}"),
+            &format!("{OPS}:{GET_FILES}"),
+        ],
+    )
+}
+
+/// Seeds [`TASK`] and [`OTHER_TASK`]. Each description is over the offload threshold, so a
+/// [`GET_TASK`] that ran leaves a stored result.
+fn seed_tasks(harness: &GatewayHarness) {
+    let description = "stored-row ".repeat(2_000);
+    for (task, project) in [(TASK, SEED_PROJECT_ID), (OTHER_TASK, OTHER_PROJECT)] {
+        harness.execute(
+            "INSERT INTO tasks (id, project_id, title, description, priority, task_type,
+                                review_status, category, review_fail_count, seq_num, path_cache)
+             VALUES ($1::text::uuid, $2::text::uuid, 'Synthetic native task', $3, 2, 'task',
+                     'pending', 'code', 0, 1, '1')",
+            &[&task, &project, &description],
+        );
+    }
+    harness.execute(
+        "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
+         VALUES ($1::text::uuid, 'src/fixture.rs', 'manual')",
+        &[&TASK],
+    );
+}
+
+/// One Native dispatch: its tool, and the project and session its handler was given.
+type Run = (String, Option<String>, Option<String>);
+
+/// The run of `tool` in `session` and the agents' project.
+fn run(tool: &str, session: &str) -> Run {
+    (
+        tool.to_owned(),
+        Some(SEED_PROJECT_ID.to_owned()),
+        Some(session.to_owned()),
+    )
+}
+
+/// Every metrics event of the two Native tools, in order.
+fn metrics(harness: &GatewayHarness) -> Vec<Run> {
+    harness
+        .query(
+            "SELECT name, project_id::text, session_id::text FROM metrics_events
+             WHERE event_type = 'tool_call' AND server_name IN ($1, $2) AND name IN ($3, $4)
+             ORDER BY id",
+            &[&TASKS, &OPS, &GET_TASK, &GET_FILES],
+        )
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+/// How often Python's own registry ran either tool.
+fn python_runs(harness: &GatewayHarness) -> usize {
+    harness
+        .backend_log()
+        .iter()
+        .filter(|record| {
+            record["event"] == "internal_call"
+                && (record["tool_name"] == GET_TASK || record["tool_name"] == GET_FILES)
+        })
+        .count()
+}
+
+/// Where every count stood before a request.
+struct Before {
+    policy: Mark,
+    metrics: usize,
+    python: usize,
+}
+
+fn before(harness: &GatewayHarness) -> Before {
+    Before {
+        policy: mark(harness),
+        metrics: metrics(harness).len(),
+        python: python_runs(harness),
+    }
+}
+
+/// Asserts what the one request since `before` did: `expected` of the gateway's and Python's
+/// counts, the Native dispatches `runs`, and no run by Python.
+fn assert_did(
+    harness: &GatewayHarness,
+    before: &Before,
+    expected: &Counts,
+    runs: &[Run],
+    case: &str,
+) {
+    assert_eq!(&counts(harness, &before.policy), expected, "{case}");
+    assert_eq!(
+        metrics(harness)[before.metrics..],
+        *runs,
+        "the Native dispatches: {case}"
+    );
+    assert_eq!(
+        python_runs(harness),
+        before.python,
+        "Python ran neither tool: {case}"
+    );
+}
+
+/// An admitted Native call is decided as a blocked one is, and sends Python nothing after it.
+fn admitted() -> Counts {
+    Counts::blocked(true)
+}
+
+/// The body that calls `server`'s `tool` for `task` through the call route.
+fn call_body(server: &str, tool: &str, task: &str) -> Value {
+    json!({"server_name": server, "tool_name": tool, "arguments": {"task_id": task}})
+}
+
+/// `agent`'s call of `server`'s `tool` for [`TASK`] under `call_id`.
+fn call(
+    harness: &GatewayHarness,
+    agent: &AgentSession,
+    call_id: &str,
+    (server, tool): (&str, &str),
+) -> (u16, Value) {
+    let headers = with(agent.headers(), "x-gobby-call-id", call_id);
+    post(
+        harness,
+        CALL_PATH,
+        &headers,
+        &call_body(server, tool, TASK_REF),
+    )
+}
+
+/// Asserts that a [`GET_TASK`] call succeeded and read [`TASK`], inline or in its stored
+/// result's preview.
+fn assert_read((status, answer): &(u16, Value)) {
+    let text = answer.to_string();
+    let shown: String = text.chars().take(400).collect();
+    assert_eq!(
+        (*status, &answer["success"]),
+        (200, &json!(true)),
+        "{shown}"
+    );
+    assert!(
+        text.contains(TASK) && !text.contains(OTHER_TASK),
+        "the call read the agents' project's task: {shown}"
+    );
+}
+
+/// Asserts that a [`GET_FILES`] call answered [`TASK`]'s one file.
+fn assert_files((status, answer): &(u16, Value)) {
+    assert_eq!(*status, 200, "the call answered {answer}");
+    let result = &answer["result"];
+    assert_eq!(
+        (
+            &answer["success"],
+            &result["task_id"],
+            &result["count"],
+            &result["files"][0]["file_path"],
+        ),
+        (
+            &json!(true),
+            &json!(TASK),
+            &json!(1),
+            &json!("src/fixture.rs")
+        ),
+        "the call answered {answer}"
+    );
+}
+
+/// Creates the rule that counts in [`MARKS`] each before pass over a call for [`TASK_REF`].
+fn create_counting_rule(harness: &GatewayHarness) {
+    create_rule(
+        harness,
+        "fixture-count-native-passes",
+        json!({
+            "event": "before_tool",
+            "when": format!("tool_input.get('task_id') == '{TASK_REF}'"),
+            "effects": [{
+                "type": "set_variable",
+                "variable": MARKS,
+                "value": format!("variables.get('{MARKS}', 0) + 1"),
+            }],
+        }),
+    );
+}
+
+/// The transactions that wait for `holder`, each by its backend and start: a pooled backend
+/// serves many.
+fn blocked_by(harness: &GatewayHarness, holder: i32) -> Vec<String> {
+    harness
+        .query(
+            "SELECT concat_ws(' ', pid, xact_start) FROM pg_stat_activity
+             WHERE wait_event_type = 'Lock' AND $1 = ANY (pg_blocking_pids(pid))
+             ORDER BY 1",
+            &[&holder],
+        )
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+fn backend_pid(transaction: &mut postgres::Transaction<'_>) -> i32 {
+    transaction
+        .query_one("SELECT pg_backend_pid()", &[])
+        .expect("the holder's backend")
+        .get(0)
+}
+
+// ---------------------------------------------------------------------------------------
+// The cancel fence.
+
+/// Runs `agent`'s [`GET_FILES`] call under `call_id` with its handler held at its read, runs
+/// `while_held`, releases the read, and answers both.
+fn while_running<T>(
+    harness: &GatewayHarness,
+    agent: &AgentSession,
+    call_id: &str,
+    while_held: impl FnOnce() -> T,
+) -> ((u16, Value), T) {
+    std::thread::scope(|scope| {
+        // Dropped before the scope joins the call, on a failed assertion too.
+        let mut connection = harness.connect();
+        let mut holder = connection.transaction().expect("begin the holder");
+        holder
+            .batch_execute("LOCK TABLE task_affected_files IN ACCESS EXCLUSIVE MODE")
+            .expect("lock the table the handler reads");
+        let holder_pid = backend_pid(&mut holder);
+        let running = scope.spawn(|| call(harness, agent, call_id, (OPS, GET_FILES)));
+        while blocked_by(harness, holder_pid).is_empty() {
+            assert!(
+                !running.is_finished(),
+                "the call ended before its handler read: {:?}",
+                running.join()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let seen = while_held();
+        assert!(!running.is_finished(), "the held call is still running");
+        holder.rollback().expect("release the table");
+        (running.join().expect("the released call answers"), seen)
+    })
+}
+
+#[test]
+fn an_agents_cancel_before_its_native_call_answers_cancelled_and_dispatches_nothing() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    create_counting_rule(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+
+    let start = before(&harness);
+    let state = stored_state(&harness);
+    assert_eq!(
+        cancel(&harness, &agent, "cancelled-first"),
+        (200, json!({"cancelled": true})),
+        "the cancel of an id the session has not used"
+    );
+    assert_eq!(
+        call(&harness, &agent, "cancelled-first", (TASKS, GET_TASK)),
+        (
+            200,
+            json!({
+                "success": false,
+                "error": "Tool call was cancelled before it ran",
+                "error_code": "CANCELLED",
+                "server_name": TASKS,
+                "tool_name": GET_TASK,
+                "fallback_suggestions": [],
+            })
+        ),
+        "the call whose id is already cancelled"
+    );
+    assert_did(&harness, &start, &NOTHING, &[], "the cancelled call");
+    assert_eq!(stored_state(&harness), state);
+
+    let start = before(&harness);
+    assert_read(&call(
+        &harness,
+        &agent,
+        "never-cancelled",
+        (TASKS, GET_TASK),
+    ));
+    assert_did(
+        &harness,
+        &start,
+        &admitted(),
+        &[run(GET_TASK, &agent.session_id)],
+        "a fresh id",
+    );
+    assert_ne!(stored_state(&harness), state, "a call that ran leaves rows");
+    harness.teardown();
+}
+
+#[test]
+fn an_agents_cancel_of_its_running_native_call_answers_false_and_the_call_completes() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let start = before(&harness);
+    let (called, cancelled) = while_running(&harness, &agent, "running", || {
+        cancel(&harness, &agent, "running")
+    });
+    assert_eq!(cancelled, (200, json!({"cancelled": false})));
+    assert_files(&called);
+    assert_did(
+        &harness,
+        &start,
+        &admitted(),
+        &[run(GET_FILES, &agent.session_id)],
+        "the running call",
+    );
+    harness.teardown();
+}
+
+#[test]
+fn another_agents_cancel_never_reaches_the_callers_own_native_ids() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let other = harness.agent_session(SEED_PROJECT_ID);
+
+    // Before the call: the id is unknown in the canceller's namespace and is cancelled there.
+    let start = before(&harness);
+    assert_eq!(
+        cancel(&harness, &other, "cancelled-elsewhere"),
+        (200, json!({"cancelled": true}))
+    );
+    assert_files(&call(
+        &harness,
+        &agent,
+        "cancelled-elsewhere",
+        (OPS, GET_FILES),
+    ));
+    let runs = [run(GET_FILES, &agent.session_id)];
+    assert_did(&harness, &start, &admitted(), &runs, "before the call");
+
+    // While the call runs, with an id no one has cancelled.
+    let start = before(&harness);
+    let (called, cancelled) = while_running(&harness, &agent, "running-elsewhere", || {
+        cancel(&harness, &other, "running-elsewhere")
+    });
+    assert_eq!(cancelled, (200, json!({"cancelled": true})));
+    assert_files(&called);
+    assert_did(&harness, &start, &admitted(), &runs, "during the call");
+    harness.teardown();
+}
+
+// ---------------------------------------------------------------------------------------
+// The session and project a Native handler is given.
+
+#[test]
+fn a_cleared_panes_native_call_runs_as_its_runs_successor_session() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    create_counting_rule(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let successor = harness.clear(&agent);
+
+    let start = before(&harness);
+    let called = call(&harness, &agent, "after-clear", (TASKS, GET_TASK));
+    assert_did(
+        &harness,
+        &start,
+        &admitted(),
+        &[run(GET_TASK, &successor)],
+        "the call after the clear",
+    );
+    assert_read(&called);
+    assert_eq!(
+        harness.stored_variable(&successor, MARKS),
+        Some(json!(1)),
+        "the rule wrote once, on the successor"
+    );
+    assert_eq!(
+        sessions_with_variables(&harness),
+        [successor],
+        "no other session has a row"
+    );
+    harness.teardown();
+}
+
+/// A project named in the body is not the caller's. The task reference exists in both projects,
+/// so the task the handler reads shows which project it was given.
+#[test]
+fn a_foreign_project_in_a_native_call_leaves_the_handler_in_the_agents_project() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    create_counting_rule(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let mut body = call_body(TASKS, GET_TASK, TASK_REF);
+    body["project_id"] = json!(OTHER_PROJECT);
+
+    let start = before(&harness);
+    let called = post(&harness, CALL_PATH, &agent.headers(), &body);
+    assert_read(&called);
+    assert_did(
+        &harness,
+        &start,
+        &admitted(),
+        &[run(GET_TASK, &agent.session_id)],
+        "the call naming another project",
+    );
+    let decided: Vec<Value> = events(&harness, &start.policy, "op_reply")
+        .iter()
+        .map(|reply| reply["dispatch_project_id"].clone())
+        .collect();
+    assert_eq!(decided, [json!(SEED_PROJECT_ID)], "the decided project");
+    let stored: Vec<(String, Option<String>)> = harness
+        .query(
+            "SELECT project_id::text, session_id::text FROM tool_results",
+            &[],
+        )
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        stored,
+        [(SEED_PROJECT_ID.to_owned(), Some(agent.session_id.clone()))],
+        "the stored result is the agent's"
+    );
+    assert_eq!(
+        sessions_with_variables(&harness),
+        [agent.session_id.as_str()],
+        "only the agent's session has a row"
+    );
+    assert_eq!(
+        harness.stored_variable(&agent.session_id, MARKS),
+        Some(json!(1)),
+        "the rule wrote once, on the agent's session"
+    );
+    harness.teardown();
+}
+
+/// A break-glass caller has no credential the gateway could act under, so Python runs even a
+/// tool compiled Native. Such a call may carry no project, and then neither side writes a
+/// metrics event, so the evidence is the one run by Python behind the one answer.
+#[test]
+fn a_break_glass_call_of_a_native_tool_is_run_by_python_once() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    let start = before(&harness);
+    let called = post(
+        &harness,
+        CALL_PATH,
+        &[("x-gobby-break-glass", harness.break_glass())],
+        &call_body(OPS, GET_FILES, TASK),
+    );
+    assert_files(&called);
+    assert_eq!(counts(&harness, &start.policy), NOTHING);
+    assert_eq!(
+        python_runs(&harness),
+        start.python + 1,
+        "Python ran the tool"
+    );
+
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let start = before(&harness);
+    assert_files(&call(&harness, &agent, "as-an-agent", (OPS, GET_FILES)));
+    assert_did(
+        &harness,
+        &start,
+        &admitted(),
+        &[run(GET_FILES, &agent.session_id)],
+        "an agent's call of the same tool",
+    );
+    harness.teardown();
+}
+
+// ---------------------------------------------------------------------------------------
+// The programmatic boundary.
+
+/// An agent's CLI-internal call of a Native tool skips the discovery rules only. An unmarked
+/// call and a wrapper's call meet them, the wrapper's even when it also claims to be
+/// CLI-internal, and no blocked call reaches the handler.
+#[test]
+fn an_agents_cli_internal_native_call_skips_only_the_discovery_rules() {
+    const GATE: &str = "fixture-native-schema-gate";
+    const OTHER_RULE: &str = "fixture-refuse-task";
+    let harness = native_harness();
+    seed_tasks(&harness);
+    create_rule(
+        &harness,
+        GATE,
+        json!({
+            "event": "before_tool",
+            "group": "progressive-discovery",
+            "when": format!(
+                "tool_input.get('server_name') == '{OPS}' and \
+                 '{OPS}:{GET_FILES}' not in variables.get('unlocked_tools', [])"
+            ),
+            "effects": [{"type": "block", "reason": "Fetch the schema first"}],
+        }),
+    );
+    create_rule(
+        &harness,
+        OTHER_RULE,
+        json!({
+            "event": "before_tool",
+            "when": format!("tool_input.get('task_id') == '{OTHER_TASK}'"),
+            "effects": [{"type": "block", "reason": "Refused by the task rule"}],
+        }),
+    );
+    let per_tool = format!("/api/mcp/{OPS}/tools/{GET_FILES}");
+    for path in [CALL_PATH, per_tool.as_str()] {
+        let agent = harness.agent_session(SEED_PROJECT_ID);
+        let body = |task: &str| {
+            if path == CALL_PATH {
+                call_body(OPS, GET_FILES, task)
+            } else {
+                json!({"task_id": task})
+            }
+        };
+        let internal = with(agent.headers(), "x-gobby-cli-internal", "1");
+        let wrapper = |headers| with(headers, "x-gobby-mcp-wrapper-protocol-version", "1");
+
+        let start = before(&harness);
+        assert_files(&post(&harness, path, &internal, &body(TASK_REF)));
+        assert_did(
+            &harness,
+            &start,
+            &admitted(),
+            &[run(GET_FILES, &agent.session_id)],
+            &format!("from the CLI: {path}"),
+        );
+        assert_eq!(
+            harness.stored_variable(&agent.session_id, "unlocked_tools"),
+            None,
+            "the call took no schema lease: {path}"
+        );
+
+        for (case, headers, task, rule) in [
+            (
+                "another rule's task",
+                internal.clone(),
+                OTHER_TASK,
+                OTHER_RULE,
+            ),
+            ("unmarked", agent.headers(), TASK_REF, GATE),
+            ("from a wrapper", wrapper(agent.headers()), TASK_REF, GATE),
+            (
+                "from a wrapper as the CLI",
+                wrapper(internal),
+                TASK_REF,
+                GATE,
+            ),
+        ] {
+            let start = before(&harness);
+            assert_blocked(&post(&harness, path, &headers, &body(task)), rule);
+            assert_did(
+                &harness,
+                &start,
+                &Counts::blocked(true),
+                &[],
+                &format!("{case}: {path}"),
+            );
+        }
+    }
+    harness.teardown();
+}
+
+// ---------------------------------------------------------------------------------------
+// A policy write that lands after its call was answered.
+
+/// The Native column of the late write `mcp_gw2_agent` describes: a pass held past the
+/// gateway's deadline answers that no policy could be evaluated, and neither at the deadline
+/// nor after the held write is released does the handler run.
+#[test]
+fn a_pass_held_past_the_deadline_records_one_failure_without_running_the_native_handler() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    create_counting_rule(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let session = agent.session_id.as_str();
+    let leases = json!(["fixture-other:leased_tool"]);
+    let variables = json!({"unlocked_tools": leases}).to_string();
+    harness.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[&session, &variables],
+    );
+    let row = || -> (Value, String) {
+        let rows = harness.query(
+            "SELECT variables::text, updated_at::text FROM session_variables
+             WHERE session_id = $1::text::uuid",
+            &[&session],
+        );
+        let variables = serde_json::from_str(rows[0].get(0)).expect("the variables are JSON");
+        (variables, rows[0].get(1))
+    };
+    // Using the task UUID leaves the counting rule unmatched on this first call.
+    let headers = with(agent.headers(), "x-gobby-call-id", "settling");
+    assert_files(&post(
+        &harness,
+        CALL_PATH,
+        &headers,
+        &call_body(OPS, GET_FILES, TASK),
+    ));
+    let settled = row();
+
+    let mut connection = harness.connect();
+    let mut holder = connection.transaction().expect("begin the holder");
+    holder
+        .query_one(
+            "SELECT 1 FROM session_variables WHERE session_id = $1::text::uuid FOR UPDATE",
+            &[&session],
+        )
+        .expect("lock the session's variable row");
+    let holder_pid = backend_pid(&mut holder);
+
+    let start = before(&harness);
+    let sent = Instant::now();
+    let (blocked, answered) = std::thread::scope(|scope| {
+        let called = scope.spawn(|| call(&harness, &agent, "held-write", (TASKS, GET_TASK)));
+        let blocked = poll_fixture(sent + INVOKE_DEADLINE, || {
+            let waiting = blocked_by(&harness, holder_pid);
+            assert!(
+                !called.is_finished() || !waiting.is_empty(),
+                "the call ended before its write waited"
+            );
+            (!waiting.is_empty()).then_some(waiting)
+        })
+        .expect("the held write starts waiting before the deadline");
+        (blocked, called.join().expect("the held call answers"))
+    });
+    let waited = sent.elapsed();
+    assert_eq!(
+        answered,
+        (
+            200,
+            json!({"success": false, "error": "policy evaluation unavailable"})
+        ),
+        "the call answers at the gateway's deadline"
+    );
+    assert!(
+        waited >= PREFLIGHT_TIMEOUT,
+        "the call answered after {waited:?}, before the deadline"
+    );
+    let held = Counts::blocked(true);
+    assert_did(&harness, &start, &held, &[], "at the deadline");
+    assert!(
+        events(&harness, &start.policy, "op_reply").is_empty(),
+        "the op has not answered"
+    );
+
+    // The op was invoked after the call was sent, so its own deadline is no earlier than this.
+    let deadline = sent + INVOKE_DEADLINE;
+    let recording = poll_fixture(deadline, || {
+        let waiting = blocked_by(&harness, holder_pid);
+        (!waiting.is_empty() && waiting != blocked).then_some(waiting)
+    })
+    .expect("no write followed the one the evaluation gave up");
+    assert_eq!(recording.len(), 1, "one write waits: {recording:?}");
+    assert!(events(&harness, &start.policy, "op_reply").is_empty());
+    assert_eq!(row(), settled, "neither write is committed");
+
+    holder.rollback().expect("release the row");
+    poll_fixture(deadline, || {
+        (!events(&harness, &start.policy, "op_reply").is_empty()).then_some(())
+    })
+    .expect("the worker never finished the released op");
+    let released = row();
+    let errors = released.0[OPEN_ERRORS]
+        .as_array()
+        .expect("recorded failures");
+    assert_eq!(errors.len(), 1, "the released op recorded one failed call");
+    assert_eq!(errors[0]["tool"], json!(format!("{TASKS}/{GET_TASK}")));
+    assert_eq!(errors[0]["count"], json!(1));
+    assert!(
+        errors[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("Workflow evaluation failed: "))
+    );
+    assert_ne!(released.1, settled.1, "the write moved the row's timestamp");
+    let mut expected = settled.0;
+    expected[OPEN_ERRORS] = released.0[OPEN_ERRORS].clone();
+    assert_eq!(
+        released.0, expected,
+        "the failure record is the row's only change"
+    );
+    assert_eq!(released.0["unlocked_tools"], leases);
+    assert_did(&harness, &start, &held, &[], "after the release");
+
+    // A whole later call, in a session of its own, gives a late dispatch of the first one time
+    // to show.
+    let other = harness.agent_session(SEED_PROJECT_ID);
+    assert_read(&call(&harness, &other, "after-release", (TASKS, GET_TASK)));
+    assert_eq!(
+        metrics(&harness)[start.metrics..],
+        [run(GET_TASK, &other.session_id)],
+        "the later call is the only Native dispatch"
+    );
+    assert_eq!(
+        python_runs(&harness),
+        start.python,
+        "Python ran neither tool"
+    );
+    harness.teardown();
+}
+
+// ---------------------------------------------------------------------------------------
+// The recorded calls of a Native tool.
+
+/// The recordings whose call is [`GET_TASK`]'s, with Python's answers.
+const RECORDED_CALL: &str = include_str!("../../../tests/contracts/v3/gateway_call_native_ok.json");
+const RECORDED_REST: &str = include_str!("../../../tests/contracts/v3/gateway_rest_native_ok.json");
+const RECORDED_MCP: &str =
+    include_str!("../../../tests/contracts/v3/gateway_mcp_call_native_ok.json");
+
+/// Each recorded [`GET_TASK`] call answers Python's recording with the tool Native. The two REST
+/// recordings are sent under an agent's token. `/mcp` refuses one, so its recording is sent
+/// under the operator's key and names the agent's session, as it was recorded.
+#[test]
+fn the_recorded_calls_of_a_native_tool_replay_with_one_native_dispatch_each() {
+    let recording = |text: &str| -> Value { serde_json::from_str(text).expect("a recording") };
+    let harness = native_harness();
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let runs = [run(GET_TASK, &agent.session_id)];
+
+    // The three recordings share one seed, the task an agent creates through Python.
+    let seed = recording(RECORDED_CALL)["seed"][2]["http"].clone();
+    for other in [RECORDED_REST, RECORDED_MCP] {
+        assert_eq!(recording(other)["seed"][2]["http"], seed);
+    }
+    let path = seed["path"].as_str().expect("the seed's path");
+    let (status, created) = post(&harness, path, &agent.headers(), &seed["body"]);
+    assert_eq!(
+        (status, &created["success"]),
+        (200, &json!(true)),
+        "{created}"
+    );
+    let rows = harness.query("SELECT id::text FROM tasks", &[]);
+    assert_eq!(rows.len(), 1, "the seed created one task");
+    let task: String = rows[0].get(0);
+
+    let mut created_at = String::new();
+    for text in [RECORDED_CALL, RECORDED_REST] {
+        let case = recording(text);
+        let path = case["request"]["path"].as_str().expect("the case's path");
+        let start = before(&harness);
+        let (status, answer) = post(&harness, path, &agent.headers(), &case["request"]["body"]);
+        // The recording masks the id and the two equal timestamps, and nothing else.
+        let mut expected = case["response"]["body"].clone();
+        created_at = answer["result"]["created_at"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{path} answered {answer}"))
+            .to_owned();
+        expected["result"]["id"] = json!(task);
+        expected["result"]["created_at"] = json!(created_at);
+        expected["result"]["updated_at"] = json!(created_at);
+        assert_eq!(
+            (json!(status), &answer),
+            (case["response"]["status"].clone(), &expected),
+            "{path}"
+        );
+        assert_did(&harness, &start, &admitted(), &runs, path);
+    }
+
+    let case = recording(RECORDED_MCP);
+    let mut arguments = case["invocation"]["arguments"].clone();
+    arguments["session_id"] = json!(agent.session_id);
+    arguments["project_id"] = json!(SEED_PROJECT_ID);
+    let mut expected = case["response"]["result"].clone();
+    let mut text = expected["content"][0]["text"]
+        .as_str()
+        .expect("the recorded text")
+        .to_owned();
+    for value in [&task, &created_at, &created_at] {
+        text = text.replacen("@pattern@", value, 1);
+    }
+    expected["content"][0]["text"] = json!(text);
+    let mcp = harness.mcp_session();
+    let start = before(&harness);
+    assert_eq!(harness.mcp_tool(&mcp, "call_tool", arguments), expected);
+    assert_eq!(
+        metrics(&harness)[start.metrics..],
+        runs,
+        "the Native dispatches through /mcp"
+    );
+    assert_eq!(
+        (
+            python_runs(&harness),
+            events(&harness, &start.policy, "op").len(),
+            events(&harness, &start.policy, "call_request").len(),
+        ),
+        (start.python, 1, 0),
+        "one decision, and nothing dispatched by Python"
+    );
+    harness.teardown();
+}

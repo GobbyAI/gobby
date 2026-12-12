@@ -33,7 +33,7 @@ CASE = "synthetic_qdrant_state"
 FAMILY = "catalog_ai"
 HOLD = {"method": "GET", "path_prefix": "/work", "nth": 2}
 STATE = {"channel": "qdrant_state", "match": {}}
-FORBIDDEN_PORTS = {6333, 6334, 26333, 60891, 60892}
+FORBIDDEN_PORTS = {6333, 6334, 26333, 60891, 60892, 60893}
 
 
 def test_case_scope_is_a_noop_for_a_plain_recorder_daemon(tmp_path: Path) -> None:

@@ -228,6 +228,7 @@ fn sweep_entry_builds_from_native_context() {
         database_url: DAEMON_DATABASE_URL,
         home: Path::new("/unused"),
         fence: None,
+        serve_pool: None,
     };
     let built = NATIVE_STEPS
         .iter()

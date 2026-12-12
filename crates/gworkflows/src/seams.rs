@@ -10,6 +10,8 @@ pub use checkout::{
     NodeReply, NodeRequest, PathFact, PathKind,
 };
 pub use latch::{CheckoutReadCode, CheckoutReadError, CheckoutReadUnavailable};
+#[cfg(any(test, feature = "test-support"))]
+pub use local_checkout::ApplyReads;
 pub use local_checkout::LocalCheckout;
 #[cfg(test)]
 pub(crate) use local_checkout::TestProofs;

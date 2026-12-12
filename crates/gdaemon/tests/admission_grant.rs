@@ -63,6 +63,7 @@ use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::front_door::registry::{FAMILIES, selectable, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::ui_serving::UI;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
@@ -1715,6 +1716,14 @@ static EMBED_CLAIM: [RouteClaim; 1] = [RouteClaim {
     peer: PeerRule::Any,
     kind: Kind::Any,
 }];
+static ANY_CLAIM: [RouteClaim; 1] = [RouteClaim {
+    method: None,
+    path: PathMatch::Any,
+    gate: Gate::AfterRefusal,
+    credential: Credential::AfterAuthenticate,
+    peer: PeerRule::Any,
+    kind: Kind::Any,
+}];
 
 #[test]
 fn grant_table_build_refuses_duplicate() {
@@ -1907,6 +1916,29 @@ fn grant_table_build_refuses_surface_overlap() {
         GrantTable::build(&[own_claim], &[]),
         Err(GrantTableError::SurfaceOverlap {
             claimant: "own_claim",
+            ..
+        })
+    ));
+}
+
+/// A claim that yields to the route table never answers a bound row's path, because that path
+/// always has the declaring family's route table entry. A catch-all claim that does not yield
+/// still shadows the row.
+#[test]
+fn grant_table_build_ignores_only_claims_that_yield_to_the_route_table() {
+    let declaring = family("declaring", &["/api/embeddings"], &EMBED_ROW, &[]);
+    assert!(UI.claims_yield_to_route_table());
+    let table = GrantTable::build(&[declaring, &UI], &[]).expect("the row binds beside the ui");
+    assert_eq!(
+        table.bound(&Method::POST, EMBED).map(|(name, _)| name),
+        Some("declaring")
+    );
+    let catch_all = family("catch_all", &[], &[], &ANY_CLAIM);
+    assert!(!catch_all.claims_yield_to_route_table());
+    assert!(matches!(
+        GrantTable::build(&[declaring, catch_all], &[]),
+        Err(GrantTableError::SurfaceOverlap {
+            claimant: "catch_all",
             ..
         })
     ));

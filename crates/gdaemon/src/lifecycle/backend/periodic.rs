@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
 use gobby_core::family::lifecycle::ActivationEntry;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::write_fence::WriteFence;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -26,8 +27,10 @@ use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, 
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 use crate::periodic::driver::{DRAIN_BOUND, LEASE_LOSS_BOUND, NATIVE_STOP_BOUND};
-use crate::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
-use crate::periodic::{self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor};
+use crate::periodic::natives::{LOOP_PROGRESS_CLEANUP, NATIVE_STEPS, NativeContext, NativeEntry};
+use crate::periodic::{
+    self, AdmissionDeps, Attachment, DriverHandle, Registry, SegmentSpec, agent_monitor,
+};
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
@@ -90,6 +93,7 @@ pub(super) struct LeaseWork {
     cron_lease: Mutex<Option<Arc<CronLease>>>,
     /// The families this process runs Native; only their family-gated natives bind.
     native_families: BTreeSet<&'static str>,
+    serve_pool: Option<Arc<Pool>>,
 }
 
 impl LeaseWork {
@@ -109,6 +113,7 @@ impl LeaseWork {
             cron_source: None,
             cron_lease: Mutex::new(None),
             native_families: BTreeSet::new(),
+            serve_pool: None,
         }
     }
 }
@@ -124,6 +129,7 @@ fn daemon_lease(
     native_families: &BTreeSet<&'static str>,
     fence: Option<&WriteFence>,
     native_cron: bool,
+    serve_pool: Option<&Arc<Pool>>,
 ) -> (Arc<Registry>, AdmissionDeps) {
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
         Ok(bootstrap) => bootstrap,
@@ -144,16 +150,31 @@ fn daemon_lease(
             .as_ref()
             .is_none_or(|bootstrap| bootstrap.mode != RunMode::Node),
     };
-    let registry = Arc::new(Registry::new(CronRuntime::group_specs(
-        native_cron && deps.hub,
-    )));
+    let mut groups = CronRuntime::group_specs(native_cron && deps.hub);
     let Some(database_url) = bootstrap.and_then(|bootstrap| bootstrap.database_url) else {
         tracing::warn!(
             target: "gobby.lifecycle",
             "periodic natives unbound: the bootstrap file names no database_url"
         );
-        return (registry, deps);
+        return (Arc::new(Registry::new(groups)), deps);
     };
+    if deps.hub
+        && serve_pool.is_some()
+        && native_families.contains("sessions")
+        && entries
+            .iter()
+            .any(|entry| entry.step == LOOP_PROGRESS_CLEANUP)
+        && let Some(group) = groups
+            .iter_mut()
+            .find(|group| group.group == LOOP_PROGRESS_CLEANUP)
+    {
+        group.segments = vec![SegmentSpec::Native {
+            step: LOOP_PROGRESS_CLEANUP.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: LOOP_PROGRESS_CLEANUP.to_owned(),
+        }];
+    }
+    let registry = Arc::new(Registry::new(groups));
     bind_natives(
         &registry,
         entries,
@@ -161,6 +182,7 @@ fn daemon_lease(
             database_url: &database_url,
             home,
             fence,
+            serve_pool,
         },
         native_families,
         deps.hub,
@@ -242,8 +264,13 @@ impl BackendSupervisor {
     /// Binds each lease's family-gated periodic natives for the families `activation`
     /// resolves to Native. Without it, or for a family under Proxy or Compare, such a step
     /// stays unbound and the worker keeps running it.
-    pub fn with_native_families<S>(mut self, activation: &[ActivationEntry<S>]) -> Self {
+    pub fn with_native_families<S>(
+        mut self,
+        activation: &[ActivationEntry<S>],
+        serve_pool: Option<Arc<Pool>>,
+    ) -> Self {
         self.lease_work.native_families = native_families(activation);
+        self.lease_work.serve_pool = serve_pool;
         self
     }
 
@@ -286,6 +313,7 @@ impl BackendSupervisor {
                 &self.lease_work.native_families,
                 self.fence.as_ref(),
                 source.is_some(),
+                self.lease_work.serve_pool.as_ref(),
             ),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };

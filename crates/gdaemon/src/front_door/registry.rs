@@ -19,6 +19,7 @@ use gobby_cron::family::CRON;
 use gobby_obs::OBS;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
+use gobby_sessions::SESSIONS;
 use gobby_source::SOURCE_CONTROL;
 use gobby_templates::http::TEMPLATES;
 use gobby_workflows::RULES;
@@ -31,7 +32,13 @@ use super::surfaces::{
 };
 use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
 use crate::admin_lifecycle::AdminLifecycleFamily;
+use crate::auth_family::AUTH;
 use crate::startup::family::StartupProgressFamily;
+use crate::ui_serving::UI;
+
+#[cfg(all(test, unix))]
+#[path = "registry/tests.rs"]
+mod tests;
 
 impl axum::extract::FromRef<FrontDoorState> for Arc<FamilyContext> {
     fn from_ref(state: &FrontDoorState) -> Self {
@@ -44,6 +51,7 @@ impl axum::extract::FromRef<FrontDoorState> for Arc<FamilyContext> {
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &AI,
     &AI_EMBEDDING_SWITCH,
+    &AUTH,
     &AdminLifecycleFamily,
     &CHECKOUTS,
     &CRON,
@@ -54,10 +62,12 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &PROVIDERS,
     &RULES,
     &RUNTIME_SIGNED,
+    &SESSIONS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
     &TEMPLATES,
     &TerminalFamily,
+    &UI,
 ];
 
 /// The native surfaces the front door claims, in alphabetical order. The routing table
@@ -101,6 +111,10 @@ pub fn selectable(
     home: &Path,
 ) -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
     let mut families = FAMILIES.to_vec();
+    #[cfg(all(test, unix))]
+    if std::env::var_os(tests::CHILD).is_some() {
+        families.push(&tests::WorkerOpsProbe);
+    }
     if let Some(pool) = pool {
         let runtime: &'static RuntimeFamily = Box::leak(Box::new(RuntimeFamily::new(
             Arc::clone(pool),

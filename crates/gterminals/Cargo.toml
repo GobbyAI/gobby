@@ -27,7 +27,7 @@ sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "net", "process", "sync", "time", "rt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-gobby-core = { path = "../gcore", features = ["postgres-pool"] }
+gobby-core = { path = "../gcore", features = ["postgres-pool", "route-family"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

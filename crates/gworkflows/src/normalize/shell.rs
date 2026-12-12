@@ -7,7 +7,7 @@ use super::syntax::{ShellText, fd_duplication_word, fd_output_word};
 use regex::Regex;
 use std::sync::LazyLock;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShellDialect {
     #[default]
     Bash,

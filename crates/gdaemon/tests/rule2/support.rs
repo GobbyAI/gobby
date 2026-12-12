@@ -190,8 +190,13 @@ impl Fixture {
         let frames = Arc::new(PublishedFrames::default());
         let mut services = Extensions::new();
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
             pool: pool.clone(),
             services: &mut services,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
         })?;
         let context = Arc::new(FamilyContext::new(ContextParts {
             publisher: frames.clone(),

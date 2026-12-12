@@ -40,7 +40,7 @@ use gobby_core::grant::{
     AGENT_RUN_HEADER, CALLER_PROJECT_HEADER, GRANT_HEADER, GrantBundle, GrantPrincipal,
     MACHINE_HEADER, MANAGED_EXECUTION_HEADER, PrincipalKind, SESSION_HEADER, TARGET_PROJECT_HEADER,
 };
-use gobby_core::route_family::{BoxFut, PathMatch, RouteFamily};
+use gobby_core::route_family::{BoxFut, RouteFamily};
 
 use super::super::FrontDoorState;
 use super::super::auth::ResolvedKey;
@@ -211,7 +211,12 @@ impl GrantTable {
                 }
             }
             for &claimant in families.iter().chain(surfaces) {
-                if claims_path(claimant, &requirement.method, requirement.path) {
+                // A row's path always has its declaring family's route table entry, and
+                // dispatch never lets a claim that yields to the route table answer such a
+                // path, so only a claim that does not yield can shadow the row.
+                if !claimant.claims_yield_to_route_table()
+                    && claims_path(claimant, &requirement.method, requirement.path)
+                {
                     return Err(GrantTableError::SurfaceOverlap {
                         family: name,
                         row,
@@ -276,7 +281,7 @@ fn covering_prefix(family: &dyn RouteFamily<FrontDoorState>, path: &str) -> Opti
 fn claims_path(family: &dyn RouteFamily<FrontDoorState>, method: &Method, path: &str) -> bool {
     family.route_claims().iter().any(|claim| {
         claim.matches(method, path, false)
-            || (!matches!(claim.path, PathMatch::Any) && claim.matches(method, path, true))
+            || (claim.path.names_path() && claim.matches(method, path, true))
     })
 }
 

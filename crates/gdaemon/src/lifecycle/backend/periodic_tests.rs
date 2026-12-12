@@ -1904,7 +1904,8 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) = super::daemon_lease(home, NATIVE_STEPS, &BTreeSet::new(), None, false);
+    let (registry, deps) =
+        super::daemon_lease(home, NATIVE_STEPS, &BTreeSet::new(), None, false, None);
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -2017,6 +2018,7 @@ fn unused() -> NativeContext<'static> {
         database_url: "postgresql://unused",
         home: Path::new("/unused"),
         fence: None,
+        serve_pool: None,
     }
 }
 
@@ -2172,7 +2174,8 @@ fn rotation_lease(mode: &str, backend: gobby_core::bootstrap::RouteBackend) -> (
         family: &RUNTIME_FAMILY,
         backend,
     }]);
-    let (registry, deps) = super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, false);
+    let (registry, deps) =
+        super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, false, None);
     assert!(
         registry.groups().iter().any(|spec| {
             spec.group == "agent-monitor"
@@ -2202,6 +2205,58 @@ fn credential_rotation_unbound_under_compare() {
 }
 
 #[test]
+fn loop_progress_cleanup_replaces_python_only_for_elected_hub_sessions() {
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+
+    let pool = Arc::new(
+        Pool::build(
+            LEASE_DATABASE_URL,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-loop-progress-cleanup-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("lazy serve pool"),
+    );
+    let step = super::LOOP_PROGRESS_CLEANUP;
+    for (mode, elected, available, native) in [
+        (HUB_BOOTSTRAP, true, true, true),
+        (HUB_BOOTSTRAP, false, true, false),
+        (HUB_BOOTSTRAP, true, false, false),
+        (NODE_BOOTSTRAP, true, true, false),
+    ] {
+        let home = lease_home(mode);
+        let families = if elected {
+            BTreeSet::from(["sessions"])
+        } else {
+            BTreeSet::new()
+        };
+        let (registry, _) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            false,
+            available.then_some(&pool),
+        );
+        let group = registry
+            .groups()
+            .iter()
+            .find(|group| group.group == step)
+            .expect("loop progress cleanup group");
+        assert_eq!(group.segments.len(), 1);
+        assert_eq!(group.is_native_only(), native);
+        assert_eq!(
+            registry.bound_natives().iter().any(|name| name == step),
+            native
+        );
+        assert_eq!(group.cadence.first_run, Duration::ZERO);
+        assert_eq!(group.cadence.next, Duration::from_secs(86_400));
+    }
+}
+
+#[test]
 fn credential_rotation_binds_under_native_on_hub_and_node() {
     let backend = gobby_core::bootstrap::RouteBackend::Native;
     assert_eq!(rotation_lease(HUB_BOOTSTRAP, backend), (true, true));
@@ -2223,7 +2278,7 @@ fn native_context_carries_lease_home() {
         hub_only: false,
         construct: recording,
     }];
-    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, false);
+    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, false, None);
     assert_eq!(
         lock(&SEEN).take(),
         Some((LEASE_DATABASE_URL.to_owned(), home.path().to_owned()))
@@ -2247,6 +2302,13 @@ fn native_context_carries_lease_fence() {
         construct: recording,
     }];
     let fence = WriteFence::new("fedcba9876543210", 42);
-    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), Some(&fence), false);
+    let _ = super::daemon_lease(
+        home.path(),
+        &entries,
+        &BTreeSet::new(),
+        Some(&fence),
+        false,
+        None,
+    );
     assert_eq!(lock(&SEEN).take(), Some(fence));
 }

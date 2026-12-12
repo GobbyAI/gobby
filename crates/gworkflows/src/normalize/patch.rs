@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 pub(crate) const PATCH_LIMIT: usize = 64 * 1024;
 
-static HUNK: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static HUNK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A@@ -[0-9]{1,9}(?:,([0-9]{1,9}))? \+[0-9]{1,9}(?:,([0-9]{1,9}))? @@(?: .*)?\n\z")
         .expect("hunk header pattern")
 });

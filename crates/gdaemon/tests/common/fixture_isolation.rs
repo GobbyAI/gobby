@@ -13,13 +13,13 @@ use std::process::Command;
 
 use gobby_core::bootstrap::{TlsMode, read_files_home_view_at, read_hub_database_bootstrap_file};
 use gobby_core::project::find_project_root;
+use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 use gobby_test_support::ports::{DaemonPorts, daemon_ports};
 use serde_json::json;
 use tempfile::TempDir;
 
-/// The isolated test hub's host and port.
+/// The isolated test hubs' host.
 pub const TEST_HUB_HOST: &str = "127.0.0.1";
-pub const TEST_HUB_PORT: u16 = 60892;
 
 /// The child's `PATH`: enough for the backend stand-in's `/bin/sh` and `/bin/sleep`.
 pub const CHILD_PATH: &str = "/usr/bin:/bin";
@@ -105,6 +105,8 @@ pub struct FixtureRoot {
     /// `dir`'s physical path, the one the child runs at.
     physical: PathBuf,
     pub ports: DaemonPorts,
+    /// The run URL's test hub port, which a relay dials.
+    pub hub_port: u16,
     /// The port the bootstrap's database URL must name.
     pub database_port: u16,
     /// The run database's name.
@@ -114,18 +116,14 @@ pub struct FixtureRoot {
 impl FixtureRoot {
     /// A root whose bootstrap names `run_url`, a run database on the isolated test hub.
     pub fn new(run_url: &str) -> Self {
-        Self::through(run_url, TEST_HUB_PORT)
+        Self::through(run_url, run_hub_port(run_url))
     }
 
     /// A root whose bootstrap names `run_url`'s database at `port` on loopback: the test hub's
     /// own port, or a test-owned listener (a relay to the test hub, or a refused port).
     pub fn through(run_url: &str, port: u16) -> Self {
+        let hub_port = run_hub_port(run_url);
         let parsed: postgres::Config = run_url.parse().expect("the run URL parses");
-        assert_eq!(
-            parsed.get_ports(),
-            [TEST_HUB_PORT],
-            "the run database is on the isolated test hub"
-        );
         assert!(
             matches!(parsed.get_hosts(), [postgres::config::Host::Tcp(host)] if host == TEST_HUB_HOST),
             "the run database is on loopback"
@@ -143,13 +141,14 @@ impl FixtureRoot {
             dir,
             physical,
             ports,
+            hub_port,
             database_port: port,
             database_name: database_name.to_owned(),
         };
         std::fs::write(root.path().join("machine_id"), MACHINE_ID).expect("write machine_id");
         // An installed local owner's files_home exists; the `_personal` step refuses a missing one.
         std::fs::create_dir(root.files_home()).expect("create files_home inside the root");
-        let url = run_url.replacen(&format!(":{TEST_HUB_PORT}/"), &format!(":{port}/"), 1);
+        let url = run_url.replacen(&format!(":{hub_port}/"), &format!(":{port}/"), 1);
         root.write_bootstrap(&url, &root.files_home());
         root
     }
@@ -180,6 +179,17 @@ impl FixtureRoot {
             "datastore_mode": "local",
         });
         std::fs::write(self.bootstrap_path(), bootstrap.to_string()).expect("write the bootstrap");
+    }
+}
+
+/// The run URL's port, which must be one of the two isolated test hubs'.
+fn run_hub_port(run_url: &str) -> u16 {
+    let parsed: postgres::Config = run_url.parse().expect("the run URL parses");
+    match parsed.get_ports() {
+        [port] if TEST_HUB_PORTS.contains(port) => *port,
+        ports => {
+            panic!("the run database must be on an isolated test hub; its ports are {ports:?}")
+        }
     }
 }
 
