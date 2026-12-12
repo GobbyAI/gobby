@@ -24,6 +24,10 @@ enum Key {
     ValuesView(usize),
 }
 
+pub(crate) fn require_hashable(value: &Value) -> Result<()> {
+    key(value).map(|_| ())
+}
+
 fn key(value: &Value) -> Result<Option<Key>> {
     Ok(match value {
         Value::None => Some(Key::None),

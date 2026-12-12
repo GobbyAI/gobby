@@ -1,5 +1,6 @@
 //! Dispatch condition helpers that use only their evaluated arguments.
 
+mod discovery;
 mod shell_review;
 
 use super::paths;
@@ -10,8 +11,11 @@ pub(crate) fn call_argument_helper(name: &str, args: &Args) -> Option<Result<Val
     let result = match name {
         "claimed_task_source_code_write" => paths::claimed_task_source_code_write(args),
         "get_touched_file_paths" => paths::get_touched_file_paths(args),
+        "is_argumentless_proxy_tool" => discovery::is_argumentless_proxy_tool(args),
+        "is_discovery_tool" => discovery::is_discovery_tool(args),
         "is_plan_file" => paths::is_plan_file(args),
         "normalize_path" => paths::normalize_path(args),
+        "schema_lease_key" => discovery::schema_lease_key(args),
         "task_commit_project_path_allowlist_violation" => {
             paths::task_commit_project_path_allowlist_violation(args)
         }
