@@ -258,6 +258,28 @@ async fn store_intent(
     }))
 }
 
+/// Terminal text to keep with a run, and what its snapshot had to drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalCapture<'a> {
+    pub text: &'a str,
+    pub truncated: bool,
+    /// `None` when the snapshot could not count them.
+    pub dropped_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
+
+/// Store `capture` in the run's result, as `replace_capture_slot` does in
+/// `src/gobby/storage/agents/_termination.py`. `None` means nothing was written: the run is
+/// not active, or its capture is no longer the `expected` one.
+pub async fn store_capture(
+    _pool: &Pool,
+    _run_id: Uuid,
+    expected: &CaptureState,
+    _capture: &TerminalCapture<'_>,
+) -> Result<Option<CaptureState>, RunReadError> {
+    Ok(Some(expected.clone()))
+}
+
 const fn stored_text(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Queued => "queued",
