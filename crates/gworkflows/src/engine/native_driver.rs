@@ -8,7 +8,7 @@ use std::time::Instant;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -405,10 +405,72 @@ impl<'p> HubDriverStore<'p> {
     pub fn new(pool: &'p Pool) -> Self {
         Self { pool }
     }
+
+    /// task_claim_projection.py:29-113: rewrite the claim keys from the task rows the session
+    /// owns, read before `mutate_in` takes the variable lock. Pair 2c owes the row locks
+    /// (:51-57) and the widen-and-retry arm (:72-75); until then a claim stored between the
+    /// read and the lock is dropped.
+    async fn merge_claims(
+        &self,
+        session_id: Uuid,
+        changes: &Map<String, Value>,
+    ) -> Result<(), DriverError> {
+        let mut keys: Vec<&str> = changes.keys().map(String::as_str).collect();
+        keys.extend(["claimed_tasks", "task_claimed", "task_has_commits"]);
+        self.pool
+            .transaction(None, async |txn| -> Result<(), SessionVariableError> {
+                let rows = txn.query(OWNED_CLAIMS, &[&session_id.to_string()]).await?;
+                let owned: Map<String, Value> = rows
+                    .iter()
+                    .map(|row| {
+                        let id: String = row.get(0);
+                        // :60: Python reads a zero seq_num as absent.
+                        let label = match row.get::<_, Option<i32>>(1) {
+                            Some(seq) if seq != 0 => format!("#{seq}"),
+                            _ => id[..8].to_owned(),
+                        };
+                        (id, Value::String(label))
+                    })
+                    .collect();
+                mutate_in(txn, session_id, &keys, false, |variables| {
+                    // :89-93: the stored selection survives the changes while it is still
+                    // owned; with no claim state, a sole claim is the active one.
+                    let mut active = variables
+                        .get("active_task_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| owned.contains_key(*id))
+                        .map(str::to_owned);
+                    if active.is_none() && owned.len() == 1 && !has_claim_ids(variables) {
+                        active = owned.keys().next().cloned();
+                    }
+                    variables.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    variables.insert("active_task_id".to_owned(), active.into());
+                    variables.insert("task_claimed".to_owned(), (!owned.is_empty()).into());
+                    if owned.is_empty() {
+                        variables.insert("task_has_commits".to_owned(), false.into());
+                    }
+                    variables.insert("claimed_tasks".to_owned(), Value::Object(owned));
+                    ((), true)
+                })
+                .await
+            })
+            .await
+            .map_err(|_| DriverError::SeamUnavailable)
+    }
+}
+
+/// task_claim_projection.py:16-26 `_claim_ids`: a malformed id is not a claim.
+fn has_claim_ids(variables: &Map<String, Value>) -> bool {
+    variables
+        .get("claimed_tasks")
+        .and_then(Value::as_object)
+        .is_some_and(|claims| claims.keys().any(|id| Uuid::parse_str(id).is_ok()))
 }
 
 const LOAD_VARIABLES: &str =
     "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid";
+const OWNED_CLAIMS: &str = "SELECT id::text, seq_num FROM tasks \
+     WHERE claimed_by_session_id = $1::text::uuid AND closed_at IS NULL";
 const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \
      result) VALUES ($1::text::uuid, '-', 'rule_eval', $2, 'block')";
 
@@ -443,14 +505,18 @@ impl DriverStore for HubDriverStore<'_> {
         })
     }
 
-    /// state_manager.py:570-574 `merge_variables`: the scoped update under the session's lock.
+    /// state_manager.py:563-574 `merge_variables`: a merge that reconciles or carries an observed
+    /// claim projects the owned claims; any other is the scoped update under the session's lock.
     fn merge<'a>(
         &'a self,
         session_id: Uuid,
         changes: &'a Map<String, Value>,
-        _claims: &'a ClaimMerge,
+        claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
+            if claims.reconcile || claims.observed_claim_task_id.is_some() {
+                return self.merge_claims(session_id, changes).await;
+            }
             let keys: Vec<&str> = changes.keys().map(String::as_str).collect();
             let lock = SessionVariableMutation { session_id };
             self.pool

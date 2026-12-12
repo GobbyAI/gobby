@@ -18,7 +18,7 @@ use gobby_workflows::engine::{
     native_driver::{DriverStore, HubDriverStore},
     tool_class::ToolClassPolicy,
 };
-use gobby_workflows::event::{HookDecision, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
 use serde_json::{Value, json};
 use step_state_fixtures::seed_step_fixture;
 use support::{fixture_pool, fixture_runtime, migrated_database};
@@ -33,11 +33,10 @@ fn hub_subject(pool: &Pool, probe: Arc<Probe>, rows: Vec<StoredRule>) -> impl Ru
     )
 }
 
-#[test]
-fn isolated_variable_merge_preserves_unrelated_keys() {
-    let Some(db) = migrated_database() else {
-        return;
-    };
+/// Run one pass whose merge waits on the session's variable lock while another writer changes
+/// an unrelated key, and return the variables it leaves.
+fn merge_after_lock_wait(event_type: HookEventType) -> Option<Value> {
+    let db = migrated_database()?;
     let session = Uuid::from_u128(42);
     seed_step_fixture(db.url(), session);
     let pool = fixture_pool(db.url());
@@ -48,12 +47,13 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
         session_id: session,
     })
     .remove(0);
-    fixture_runtime().block_on(async {
+    let after = fixture_runtime().block_on(async {
         let holder = pool.get().await.expect("fixture lock holder");
         holder.execute("INSERT INTO session_variables (session_id, variables, updated_at) VALUES ($1::text::uuid, '{\"fixture_other\":\"original\"}'::jsonb, CURRENT_TIMESTAMP)", &[&id]).await.expect("seed disjoint key");
         holder.execute("SELECT pg_advisory_lock(hashtext($1))", &[&key]).await.expect("hold fixture variable lock");
         let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
         let mut hook = event(SessionSource::Codex);
+        hook.event_type = event_type;
         let mut admission = Admission(0);
         let write = driver.evaluate(input(&mut hook, Some(session), &classes, &mut admission));
         tokio::pin!(write);
@@ -82,8 +82,40 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
         assert_eq!(outcome.eager_changes.get("fixture_seen"), Some(&json!(true)));
         assert_eq!(waiting, Some(1));
         assert_eq!(before, json!({"fixture_other":"original"}));
-        assert_eq!(after, json!({"fixture_other":"concurrent","fixture_seen":true}));
+        after
     });
+    Some(after)
+}
+
+// A Stop reconciles claims (hooks.py:844-852), and this session owns none.
+#[test]
+fn isolated_variable_merge_preserves_unrelated_keys() {
+    let Some(after) = merge_after_lock_wait(HookEventType::Stop) else {
+        return;
+    };
+    assert_eq!(
+        after,
+        json!({
+            "fixture_other": "concurrent",
+            "fixture_seen": true,
+            "claimed_tasks": {},
+            "task_claimed": false,
+            "active_task_id": null,
+            "task_has_commits": false,
+        })
+    );
+}
+
+// An AfterTool does not reconcile claims, so the plain merge writes only its change.
+#[test]
+fn isolated_plain_variable_merge_preserves_unrelated_keys() {
+    let Some(after) = merge_after_lock_wait(HookEventType::AfterTool) else {
+        return;
+    };
+    assert_eq!(
+        after,
+        json!({"fixture_other": "concurrent", "fixture_seen": true})
+    );
 }
 
 // hooks.py:62,385-386: a canceled statement (SQLSTATE 57014, psycopg `QueryCanceled`) during
