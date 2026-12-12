@@ -211,8 +211,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("time_in_windows", Unwired),
         ("tool_call_failed", Unwired),
         ("tool_call_succeeded", Unwired),
-        ("touches_claude_memory_path", Unwired),
-        ("touches_ui_design_path", Unwired),
         ("wrapped_validation_command", Gates),
     ]
 };
