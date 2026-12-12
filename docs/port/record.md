@@ -4580,7 +4580,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:RULE-2 -->
-- Dormant hold (RULE-2 pair 6, #26021). Keep `gobby-workflows:evaluate_agent` on Python gateway discovery until native gateway discovery supplies the verified project's read-only MCP inventory. Clear the hold with a parity test covering cached and uncached external tools, internal-name collision precedence and inventory failure without tool dispatch.
+- Dormant hold (RULE-2 pair 6, #26021). Keep `gobby-workflows:evaluate_agent` on Python gateway discovery until MUX-1 (#25259) supplies the verified project's native read-only MCP inventory and RULE-2 receives an explicit binding grant for `crates/gdaemon/src/mcp/registry_hook.rs`. Four contract tests in `crates/gdaemon/tests/rule2_evaluate_agent.rs` cover project and global visibility, cold and cached external discovery, internal-name collision precedence, and redacted discovery failure, with zero tool dispatch. Order 1181 reached all four expected assertion failures before the tests were marked ignored. Remove the ignore markers when the MUX-1 source is available, then require all four tests to pass before clearing the hold.
 - Owed (RULE-2 pair 8, #26021). Revisit snapshot consistency for the direct variable shortcuts after the AG-2 read-only snapshot entry lands. Session reference resolution and reciprocal-child authorization can span statements, as can the layered read of variable defaults and stored overrides. Both currently use the landed SES-2 Read Committed pattern. The step-variable read uses one statement.
 <!-- gport:end debt:RULE-2 -->
 

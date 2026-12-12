@@ -1,11 +1,16 @@
 //! Read-only agent evaluation contracts for the workflow registry.
 
 use anyhow::{Context, Result};
-use axum::http::Method;
+use axum::Router;
+use axum::http::{Method, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use bytes::Bytes;
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::registry::{AgentMcpInventory, AgentMcpInventoryReader};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tracing::instrument::WithSubscriber;
 
@@ -618,5 +623,278 @@ async fn evaluate_agent_hydrates_disabled_project_override_instead_of_global() -
     assert_eq!(fixture.relays(), 0);
     assert!(fixture.frames().is_empty());
     assert!(revisions.through_fence().await?.is_empty());
+    Ok(())
+}
+
+const GLOBAL_PROJECT: &str = "00000000-0000-0000-0000-000000000002";
+const FOREIGN_PROJECT: &str = "4b000000-0000-4000-8000-0000000000bc";
+
+#[derive(Default)]
+struct InventoryRequests {
+    lists: AtomicUsize,
+    calls: AtomicUsize,
+}
+
+struct ExternalInventory {
+    url: String,
+    requests: Arc<InventoryRequests>,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl ExternalInventory {
+    async fn serve(tool: Option<&'static str>) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let requests = Arc::new(InventoryRequests::default());
+        let observed = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/mcp",
+            post(move |body: Bytes| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let reply = |status: StatusCode, message: Value| {
+                        (
+                            status,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            message.to_string(),
+                        )
+                            .into_response()
+                    };
+                    let id = &request["id"];
+                    let result = match request["method"].as_str() {
+                        Some("initialize") => json!({
+                            "protocolVersion": request["params"]["protocolVersion"],
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "synthetic-inventory", "version": "1"},
+                        }),
+                        Some("tools/list") => {
+                            observed.lists.fetch_add(1, Ordering::Relaxed);
+                            let Some(tool) = tool else {
+                                return reply(
+                                    StatusCode::OK,
+                                    json!({
+                                        "jsonrpc": "2.0", "id": id,
+                                        "error": {"code": -32603, "message": INVENTORY_SENTINEL},
+                                    }),
+                                );
+                            };
+                            json!({"tools": [{"name": tool, "inputSchema": {"type": "object"}}]})
+                        }
+                        Some("tools/call") => {
+                            observed.calls.fetch_add(1, Ordering::Relaxed);
+                            json!({"content": [], "isError": true})
+                        }
+                        Some("ping") => json!({}),
+                        _ => return reply(StatusCode::ACCEPTED, Value::Null),
+                    };
+                    reply(
+                        StatusCode::OK,
+                        json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok(Self {
+            url,
+            requests,
+            server,
+        })
+    }
+
+    async fn register(&self, fixture: &Fixture, server: &str, scope: &str) -> Result<()> {
+        let client = fixture.pool.get().await?;
+        let project = uuid::Uuid::parse_str(scope)?;
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+                &[&project, &scope],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO mcp_servers (id, name, project_id, transport, url) \
+                 VALUES (gen_random_uuid(), $1, $2, 'http', $3)",
+                &[&server, &project, &self.url],
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn lists(&self) -> usize {
+        self.requests.lists.load(Ordering::Relaxed)
+    }
+
+    fn assert_no_dispatch(&self) {
+        assert_eq!(self.requests.calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+impl Drop for ExternalInventory {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn seed_inventory_gates(fixture: &Fixture, refs: &[&str]) -> Result<()> {
+    seed_agent(
+        fixture,
+        NO_STEPS,
+        &json!({
+            "name": NO_STEPS,
+            "prompts": {"agent": "Synthetic inventory fixture."},
+            "blocked_mcp_tools": refs,
+        }),
+    )
+    .await
+}
+
+async fn evaluate_inventory(fixture: &Fixture) -> Result<Value> {
+    fixture
+        .registry
+        .call(SERVER, TOOL, operator(), json!({"name": NO_STEPS}))
+        .await
+        .context("evaluate through the production registry")
+}
+
+fn inventory_findings(result: &Value) -> Result<Vec<(&str, &str)>> {
+    result["items"]
+        .as_array()
+        .context("evaluation findings")?
+        .iter()
+        .filter(|item| item["layer"] == "semantics")
+        .map(|item| {
+            Ok((
+                item["code"].as_str().context("inventory finding code")?,
+                item["detail"]["ref"]
+                    .as_str()
+                    .context("inventory finding reference")?,
+            ))
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "waits for the MUX-1 read-only inventory source"]
+async fn native_inventory_is_scoped_to_verified_project_and_global() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let global = ExternalInventory::serve(Some("known")).await?;
+    let project = ExternalInventory::serve(Some("known")).await?;
+    let foreign = ExternalInventory::serve(Some("known")).await?;
+    global
+        .register(&fixture, "synthetic-global", GLOBAL_PROJECT)
+        .await?;
+    project
+        .register(&fixture, "synthetic-project", CALLER_PROJECT)
+        .await?;
+    foreign
+        .register(&fixture, "synthetic-foreign", FOREIGN_PROJECT)
+        .await?;
+    seed_inventory_gates(
+        &fixture,
+        &[
+            "synthetic-global:known",
+            "synthetic-project:known",
+            "synthetic-foreign:known",
+        ],
+    )
+    .await?;
+
+    let result = evaluate_inventory(&fixture).await?;
+    for server in [&global, &project, &foreign] {
+        server.assert_no_dispatch();
+    }
+    assert_eq!(foreign.lists(), 0);
+    assert_eq!(
+        inventory_findings(&result)?,
+        [("UNKNOWN_MCP_SERVER", "synthetic-foreign:known")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "waits for the MUX-1 read-only inventory source"]
+async fn native_inventory_discovers_cold_external_tools_and_reuses_cache() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let external = ExternalInventory::serve(Some("known")).await?;
+    external
+        .register(&fixture, "synthetic-cache", CALLER_PROJECT)
+        .await?;
+    seed_inventory_gates(
+        &fixture,
+        &["synthetic-cache:known", "synthetic-cache:absent"],
+    )
+    .await?;
+
+    let cold = evaluate_inventory(&fixture).await?;
+    let cold_lists = external.lists();
+    let cached = evaluate_inventory(&fixture).await?;
+    external.assert_no_dispatch();
+    let expected = [("UNKNOWN_MCP_TOOL", "synthetic-cache:absent")];
+    assert_eq!(inventory_findings(&cold)?, expected);
+    assert_eq!(inventory_findings(&cached)?, expected);
+    assert_eq!((cold_lists, external.lists()), (1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "waits for the MUX-1 read-only inventory source"]
+async fn native_inventory_prefers_internal_tools_at_a_server_name_collision() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let external = ExternalInventory::serve(Some("synthetic-external-only")).await?;
+    external.register(&fixture, SERVER, CALLER_PROJECT).await?;
+    let internal_ref = format!("{SERVER}:{TOOL}");
+    let external_ref = format!("{SERVER}:synthetic-external-only");
+    seed_inventory_gates(&fixture, &[&internal_ref, &external_ref]).await?;
+
+    let result = evaluate_inventory(&fixture).await?;
+    external.assert_no_dispatch();
+    assert_eq!(
+        inventory_findings(&result)?,
+        [("UNKNOWN_MCP_TOOL", external_ref.as_str())]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "waits for the MUX-1 read-only inventory source"]
+async fn native_inventory_redacts_external_discovery_errors() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let external = ExternalInventory::serve(None).await?;
+    external
+        .register(&fixture, "synthetic-broken", CALLER_PROJECT)
+        .await?;
+    seed_inventory_gates(&fixture, &["synthetic-broken:known"]).await?;
+    let log = tempfile::NamedTempFile::new()?;
+    let log_output = log.reopen()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || log_output.try_clone().expect("clone fixture log writer"))
+        .finish();
+
+    let result = evaluate_inventory(&fixture)
+        .with_subscriber(subscriber)
+        .await?;
+    external.assert_no_dispatch();
+    assert!(!result.to_string().contains(INVENTORY_SENTINEL));
+    assert!(!std::fs::read_to_string(log.path())?.contains(INVENTORY_SENTINEL));
+    assert_eq!(
+        result["items"]
+            .as_array()
+            .context("evaluation findings")?
+            .iter()
+            .find(|item| item["code"] == "MCP_QUERY_FAILED"),
+        Some(&json!({
+            "layer": "semantics",
+            "level": "warning",
+            "code": "MCP_QUERY_FAILED",
+            "message": "Failed to query MCP servers",
+        }))
+    );
+    assert!(external.lists() > 0);
     Ok(())
 }
