@@ -10,8 +10,9 @@ use uuid::Uuid;
 use crate::condition::helpers::{self, assistant_response::assistant_response_text};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperFuture, Scope};
-use crate::definitions::{EffectType, RuleTriggerEvent};
+use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
 use crate::event::{ContextPart, HookDecision, HookResponse};
+use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use crate::templates::{RenderError, TemplateMode};
@@ -26,6 +27,7 @@ use super::tool_class::ToolClassPolicy;
 
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
+pub(super) const GATE_HEADER: &str = "Rule enforced by Gobby: ";
 
 /// Helpers the caller binds: everything the pass itself does not answer.
 pub trait HelperHost: Send + Sync {
@@ -43,6 +45,9 @@ pub struct PassInput<'a> {
     pub metadata: &'a Map<String, Json>,
     pub variables: &'a Map<String, Json>,
     pub is_spawned_agent: bool,
+    /// The session's resolved, enabled agent definition selection, as the caller resolved it;
+    /// `None` when no definition resolved.
+    pub agent: Option<&'a Selection<'a>>,
     pub tool_classes: &'a ToolClassPolicy,
     pub host: &'a dyn HelperHost,
     /// Whether the provider runs a rewritten input, as normalization needs to know.
@@ -58,6 +63,30 @@ pub enum Outcome {
     Block,
 }
 
+/// A proxy hook the pass deferred until every original-input denial passed
+/// (evaluation.py:79,734).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeferredProxyHook {
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub effect: RuleEffect,
+}
+
+/// One rendered denial with its delivery metadata (evaluation.py:95-105).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockGate {
+    pub rule_name: String,
+    pub reason: String,
+    /// The rule `when` combined with the effect `when`, as the block audit row records it
+    /// (block_audit.py:25-31; evaluation.py:95-105): the effect condition when the rule has
+    /// none or the two are equal, the rule condition when the effect has none, otherwise
+    /// `{"rule": ..., "effect": ...}`.
+    pub condition: Option<Json>,
+    pub acknowledge_variable: Option<String>,
+    pub delivery: Delivery,
+    pub recovery_when: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PassOutcome {
     pub outcome: Outcome,
@@ -67,6 +96,12 @@ pub struct PassOutcome {
     /// Variables `set_variable` wrote, for the caller to persist.
     pub eager_changes: Map<String, Json>,
     pub audit_order: Vec<Uuid>,
+    /// Proxy hooks deferred until the original input's denials pass, in rule order.
+    pub proxy_hooks: Vec<DeferredProxyHook>,
+    /// The rendered denials with their delivery metadata, in gate order.
+    pub gates: Vec<BlockGate>,
+    /// Rules whose block gate this pass set, in evaluation order.
+    pub gated: Vec<Uuid>,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -104,6 +139,14 @@ impl PassDriver {
             data: &data,
             ..*input
         };
+        self.evaluate_normalized(source, input).await
+    }
+
+    pub(super) async fn evaluate_normalized<S: CompiledRuleSource>(
+        &self,
+        source: &S,
+        input: &PassInput<'_>,
+    ) -> Result<PassOutcome, PassError> {
         let load = self.load(source, input.event, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
@@ -112,6 +155,7 @@ impl PassDriver {
             eager_changes: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
+            gated: Vec::new(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -131,6 +175,7 @@ pub(super) struct Run<'p, 'i> {
     pub(super) eager_changes: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
+    gated: Vec<Uuid>,
 }
 
 impl Run<'_, '_> {
@@ -138,14 +183,19 @@ impl Run<'_, '_> {
     async fn rule_applies(
         &mut self,
         rule: &CompiledRule,
-        gates: &mut Vec<String>,
+        gates: &mut Vec<BlockGate>,
     ) -> Result<bool, PassError> {
         let data = self.input.data;
-        if !selected(rule, data, &self.variables, self.input.is_spawned_agent)
-            || !rule
-                .effects
-                .iter()
-                .any(|effect| effect_matches_event(effect, data))
+        if !selected(
+            rule,
+            data,
+            &self.variables,
+            self.input.is_spawned_agent,
+            self.input.agent,
+        ) || !rule
+            .effects
+            .iter()
+            .any(|effect| effect_matches_event(effect, data))
         {
             return Ok(false);
         }
@@ -159,7 +209,9 @@ impl Run<'_, '_> {
                 if effect_matches_event(effect, data)
                     && self.condition(effect.when.as_ref(), true).await?
                 {
-                    gates.push(self.gate_text(rule, effect)?);
+                    // evaluation.py:778-783: a later inline gate carries no delivery metadata.
+                    gates.push(self.gate(rule, effect, false)?);
+                    self.gated.push(rule.id);
                     return Ok(true);
                 }
             }
@@ -184,19 +236,26 @@ impl Run<'_, '_> {
             }
         }
         if let Some(effect) = deferred {
-            gates.push(self.gate_text(rule, effect)?);
+            gates.push(self.gate(rule, effect, true)?);
+            self.gated.push(rule.id);
             applied = true;
         }
         Ok(applied)
     }
 
-    fn finish(mut self, gates: Vec<String>, matched: Vec<Uuid>) -> PassOutcome {
+    fn finish(mut self, gates: Vec<BlockGate>, matched: Vec<Uuid>) -> PassOutcome {
         let context = std::mem::take(&mut self.context);
         self.response.add_context(context, false);
         let outcome = if !gates.is_empty() {
             self.response.decision = HookDecision::Block;
-            // Aggregate summaries are pair 5; each gate keeps its single-gate text.
-            self.response.reason = Some(gates.join(GATE_SEPARATOR));
+            // The lifecycle renders the aggregate from `gates`; each gate keeps its own text here.
+            self.response.reason = Some(
+                gates
+                    .iter()
+                    .map(|gate| format!("{GATE_HEADER}[{}]\n{}", gate.rule_name, gate.reason))
+                    .collect::<Vec<_>>()
+                    .join(GATE_SEPARATOR),
+            );
             Outcome::Block
         } else if self.response.modified_input.is_some() {
             Outcome::Mutating
@@ -211,21 +270,44 @@ impl Run<'_, '_> {
             audit_order: matched.clone(),
             matched,
             eager_changes: self.eager_changes,
+            proxy_hooks: Vec::new(),
+            gates,
+            gated: self.gated,
         }
     }
 
-    fn gate_text(&self, rule: &CompiledRule, effect: &CompiledEffect) -> Result<String, PassError> {
-        let reason = match &effect.effect.reason {
+    /// One rendered denial (evaluation.py:676-684, 778-783, 799-807). `delivery` carries the
+    /// effect's acknowledgement, delivery and recovery metadata; a later inline gate has none.
+    fn gate(
+        &self,
+        rule: &CompiledRule,
+        effect: &CompiledEffect,
+        delivery: bool,
+    ) -> Result<BlockGate, PassError> {
+        let mut reason = match &effect.effect.reason {
             Some(reason) => self.render(reason)?,
             None => OMITTED_REASON.to_owned(),
         };
-        let mut text = format!("Rule enforced by Gobby: [{}]\n{reason}", rule.name);
         if let Some(refusal) = &rule.refused {
-            text.push_str(&format!(
+            reason.push_str(&format!(
                 "\nThis rule's configuration was refused at load ({refusal}), so it fails closed."
             ));
         }
-        Ok(text)
+        let metadata = &effect.effect;
+        Ok(BlockGate {
+            rule_name: rule.name.clone(),
+            reason,
+            condition: combined_condition(rule.body.when.as_deref(), metadata.when.as_deref()),
+            acknowledge_variable: delivery
+                .then(|| metadata.acknowledge_variable.clone())
+                .flatten(),
+            delivery: if delivery {
+                metadata.delivery
+            } else {
+                Delivery::Eager
+            },
+            recovery_when: delivery.then(|| metadata.recovery_when.clone()).flatten(),
+        })
     }
 
     /// A rule or effect condition. An absent condition holds; a failed one holds only when
@@ -300,6 +382,16 @@ impl Run<'_, '_> {
 
 fn is_block(effect: &CompiledEffect) -> bool {
     effect.effect.effect_type == EffectType::Block
+}
+
+/// `combined_rule_condition` (block_audit.py:25-31).
+fn combined_condition(rule: Option<&str>, effect: Option<&str>) -> Option<Json> {
+    match (rule, effect) {
+        (None, effect) => effect.map(Json::from),
+        (Some(rule), Some(effect)) if rule == effect => Some(Json::from(effect)),
+        (Some(rule), None) => Some(Json::from(rule)),
+        (Some(rule), Some(effect)) => Some(json!({"rule": rule, "effect": effect})),
+    }
 }
 
 /// The names a condition or template reads: the variables flattened, then `variables`,

@@ -416,6 +416,7 @@ async fn install_dir_is_kept_from_the_first_reply() {
 async fn content_steps_reach_the_startup_content_request() {
     let mut channel = PhaseChannel::replying(readies(1, 5));
     let steps = ContentSteps {
+        check_bundled_content: true,
         sync_bundled: false,
         import_landed: true,
     };

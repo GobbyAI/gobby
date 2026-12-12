@@ -16,7 +16,7 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::condition::{Condition, ConditionError, helpers};
+use crate::condition::{Condition, ConditionError, FunctionSet, helpers};
 use crate::definitions::{
     DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleDefinitionSource, RuleEffect,
     RuleRepository, RuleTriggerEvent, StoredRule,
@@ -103,6 +103,37 @@ pub fn rule_functions(name: &str) -> bool {
     helpers::is_helper(name)
 }
 
+/// The functions a closure-event rule may call: exactly the keys of Python's closure-policy
+/// helper contract (`build_closure_condition_helpers` in `src/gobby/tasks/closure_policy.py`),
+/// builtins included. Declared for validation only; closure evaluation stays fail-closed until a
+/// native implementation exists.
+pub fn closure_functions(name: &str) -> bool {
+    matches!(
+        name,
+        "latest_attestation"
+            | "any"
+            | "all"
+            | "len"
+            | "str"
+            | "int"
+            | "bool"
+            | "paths_match"
+            | "holds_capability"
+            | "timestamp"
+    )
+}
+
+/// The vocabulary for a rule's conditions, chosen by its trigger event as Python's
+/// `_condition_functions` routes it: closure events admit exactly the closure-policy contract,
+/// every other event the rule helpers beside the core builtins.
+pub fn condition_functions(event: RuleTriggerEvent) -> FunctionSet {
+    if event.is_closure() {
+        FunctionSet::exact(closure_functions)
+    } else {
+        FunctionSet::with_builtins(rule_functions)
+    }
+}
+
 /// A condition as compiled at load. A source the compiler refuses stays on the rule and
 /// evaluates as an error, so a block effect still fails closed as Python's lazy evaluation does.
 pub type CompiledCondition = Result<Condition, ConditionError>;
@@ -111,7 +142,7 @@ pub type CompiledCondition = Result<Condition, ConditionError>;
 #[derive(Debug)]
 pub enum PatternSlot {
     Absent,
-    Ready(CompiledPattern),
+    Ready(Box<CompiledPattern>),
     /// Refused at load: the selector cannot be resolved, so it fails closed and selects.
     Refused,
 }
@@ -131,6 +162,13 @@ pub struct CompiledRule {
     pub name: String,
     pub priority: i32,
     pub body: RuleDefinitionBody,
+    /// The stored definition JSON an agent's selectors read (`group`, `category`,
+    /// `agent_scope`, `mandatory`).
+    pub definition: Value,
+    /// The row's stored tags.
+    pub tags: Vec<String>,
+    /// The row's stored source, which `source:` selectors read.
+    pub source: String,
     pub when: Option<CompiledCondition>,
     pub effects: Vec<CompiledEffect>,
     /// Why load refused this row; it then keeps only its block effects, which fail closed.
@@ -260,7 +298,7 @@ impl CompiledRules {
                 }
                 Err(Refusal { detail, rule }) => {
                     refused.push((row.id, format!("rule {}: {detail}", row.name)));
-                    rules.extend(rule);
+                    rules.extend(rule.map(|rule| *rule));
                 }
             }
         }
@@ -351,6 +389,9 @@ impl CompiledRules {
             when,
             effects,
             body,
+            definition: definition.clone(),
+            tags: row.tags.clone(),
+            source: row.source.clone(),
             refused: None,
         };
         let Some(detail) = refusal else {
@@ -366,7 +407,7 @@ impl CompiledRules {
             } else {
                 format!("{detail}; row skipped")
             },
-            rule: keeps_policy.then_some(rule),
+            rule: keeps_policy.then(|| Box::new(rule)),
         })
     }
 }
@@ -374,7 +415,7 @@ impl CompiledRules {
 /// A row load refused, and the fail-closed rule it leaves when it carries a block effect.
 struct Refusal {
     detail: String,
-    rule: Option<CompiledRule>,
+    rule: Option<Box<CompiledRule>>,
 }
 
 /// D33 compile through RULE-N2's engine, after the verbose-flag refusal (GO disposition,
@@ -385,14 +426,9 @@ fn compile_pattern(pattern: Option<&str>) -> Result<PatternSlot, String> {
     };
     match patterns::compile(pattern) {
         Ok(compiled) if compiled.uses_verbose_flag() => Err(VERBOSE.into()),
-        Ok(compiled) => Ok(PatternSlot::Ready(compiled)),
+        Ok(compiled) => Ok(PatternSlot::Ready(Box::new(compiled))),
         Err(error) if error.verbose => Err(VERBOSE.into()),
-        Err(error) => match error.reason {
-            patterns::IncompatibleReason::Engines { linear, fallback } => Err(format!(
-                "pattern is refused by both pattern engines ({linear:?}, {fallback:?})"
-            )),
-            patterns::IncompatibleReason::CaseInsensitiveBackreference => Err(error.to_string()),
-        },
+        Err(error) => Err(error.to_string()),
     }
 }
 

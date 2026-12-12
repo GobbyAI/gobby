@@ -15,6 +15,7 @@ use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::startup::gate::StartGate;
 use crate::startup::progress::shared;
+use crate::startup::sequence::NativeContentSteps;
 use anyhow::{Context, Result, ensure};
 use gobby_core::write_fence::WriteFence;
 use gobby_terminals::write_api::TokenSlot;
@@ -162,6 +163,7 @@ pub struct BackendSupervisor {
     /// The worker start list: the compiled order unless `with_service_list` replaced it. Only a
     /// Rust-mode supervisor reaches it, through `service_list`.
     services: &'static [StartEntry],
+    native_templates: Option<NativeContentSteps>,
     /// The lease's periodic and exchange drivers and the current-client watch.
     lease_work: periodic::LeaseWork,
     /// The one stop reservation the admin rows and the signals share.
@@ -226,6 +228,7 @@ impl BackendSupervisor {
             fence: None,
             recovery: None,
             services: SERVICE_START_ORDER,
+            native_templates: None,
             lease_work: periodic::LeaseWork::new(),
             stop,
             stop_requests: tokio::sync::Mutex::new(stop_requests),
@@ -273,6 +276,11 @@ impl BackendSupervisor {
     /// Replaces the compiled worker start list with `list`. Production keeps the compiled order.
     pub fn with_service_list(mut self, list: &'static [StartEntry]) -> Self {
         self.services = list;
+        self
+    }
+
+    pub(crate) fn with_native_templates(mut self, templates: NativeContentSteps) -> Self {
+        self.native_templates = Some(templates);
         self
     }
 

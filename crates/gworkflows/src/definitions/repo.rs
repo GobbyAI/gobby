@@ -42,6 +42,13 @@ pub struct StoredRule {
     /// `None` when the stored JSON holds a value `serde_json` cannot represent. The cache skips
     /// and counts that row like any other invalid body.
     pub definition: Option<Value>,
+    /// The `rule_definitions.tags` column, apart from the body, as Python decodes it: a list
+    /// from array text or from a JSON string holding list text, each element rendered as
+    /// `str()` renders it; any other value reads as no tags.
+    pub tags: Vec<String>,
+    /// The `rule_definitions.source` column, apart from the body: `installed`, `custom` or
+    /// `project`, which the schema guarantees.
+    pub source: String,
 }
 
 /// Where rule rows and their revision come from.
@@ -80,7 +87,7 @@ const REVISION_SQL: &str = "SELECT revision FROM definition_revisions WHERE doma
 // A NULL $2 matches no project row, so `None` reads global rows only. The ORDER BY gives the
 // within-key order Python inherits from its query (`ORDER BY priority, name`).
 const ROWS_SQL: &str = "SELECT id, project_id, name, priority, definition_json::text, \
-     definition_json->>'event' \
+     definition_json->>'event', tags::text, source \
      FROM rule_definitions \
      WHERE deleted_at IS NULL AND enabled = true \
      AND (project_id IS NULL OR project_id = $2::uuid) \
@@ -133,6 +140,8 @@ impl RuleDefinitionSource for RuleRepository {
                     // PostgreSQL emits only valid JSON, so a decode failure is a value out of
                     // `serde_json`'s range, a property of the body rather than of the read.
                     definition: serde_json::from_str(&text).ok(),
+                    tags: decode_tags(row.try_get(6).ok()?),
+                    source: row.try_get(7).ok()?,
                 };
                 Some((trigger_index, stored))
             };
@@ -143,5 +152,34 @@ impl RuleDefinitionSource for RuleRepository {
             (left.priority, left_index, &left.name).cmp(&(right.priority, right_index, &right.name))
         });
         Ok(ordered.into_iter().map(|(_, stored)| stored).collect())
+    }
+}
+
+/// `decode_json_list` over the stored tags text (src/gobby/storage/definitions/_shared.py:97).
+/// Python's pool hands an array on as JSON text and a scalar as its value
+/// (src/gobby/storage/hub/postgres_pool.py:703-707), so a JSON string holding list text also
+/// reads as that list.
+fn decode_tags(text: Option<String>) -> Vec<String> {
+    let items = match text.and_then(|text| serde_json::from_str(&text).ok()) {
+        Some(Value::Array(items)) => items,
+        Some(Value::String(inner)) => match serde_json::from_str(&inner) {
+            Ok(Value::Array(items)) => items,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    items.into_iter().map(python_str).collect()
+}
+
+/// `str()` of a decoded JSON element. Strings, 64-bit integers, booleans and null match
+/// Python; a float, a wider integer or a nested container renders as its JSON text, where
+/// Python's `str()` can differ.
+fn python_str(item: Value) -> String {
+    match item {
+        Value::String(text) => text,
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Null => "None".to_owned(),
+        other => other.to_string(),
     }
 }

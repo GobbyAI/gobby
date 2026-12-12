@@ -1,0 +1,269 @@
+//! Blocked-tool, failed-tool and edit/write recovery state: core.py:427-479 and :627-669,
+//! event_utils.py:157-190, block_batching.py:96-129, blocked_tool_recovery.py:208-234 and
+//! evaluation.py:270-291.
+
+use gobby_core::tool_outcomes::{ToolOutcomeStatus, hook_event_tool_outcome};
+use serde_json::{Map, Value, json};
+
+use crate::event::SessionSource;
+
+use super::state::{State, count, truthy};
+
+const BLOCK_COUNT: &str = "consecutive_tool_blocks";
+const BATCH_COUNTED: &str = "_last_blocked_batch_counted";
+const LAST_BLOCKED_TOOL: &str = "_last_blocked_tool";
+const RECOVERY_CONDITIONS: &str = "_last_blocked_recovery_conditions";
+const TOOL_BLOCK_PENDING: &str = "tool_block_pending";
+const EDIT_WRITE_PENDING: &str = "edit_write_pending";
+const EDIT_WRITE_STOP_BLOCKS: &str = "edit_write_stop_blocks";
+/// event_utils.py:160.
+const EDIT_WRITE_PENDING_PROCESS: &str = "edit_write_pending_process";
+/// core.py:655.
+const EDIT_WRITE_STOP_LIMIT: i64 = 3;
+
+/// core.py:643-646.
+const TOOL_FAILURE_REASON: &str = "Rule enforced by Gobby: [tool-failure-recovery]\nA tool just failed. Read the error and recover — do not stop.";
+/// core.py:658-662.
+const EDIT_WRITE_REASON: &str = "Rule enforced by Gobby: [edit-write-recovery]\nYour last file mutation attempt failed. Read the error and retry — do not stop.";
+
+/// blocking.py:132-137.
+const GOBBY_PROXY_PREFIXES: [&str; 3] = ["mcp__gobby__", "mcp_gobby_", "gobby__"];
+const GOBBY_CALL_TOOL: &str = "mcp__gobby__call_tool";
+
+/// A hardcoded decision recorded before the rule loop runs (core.py:619-669).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Override {
+    None,
+    Allow,
+    Block(&'static str),
+}
+
+/// Retry accounting for a repeat of the last blocked tool (core.py:427-447).
+pub(super) fn charge_retry(state: &mut State, data: &Map<String, Value>, source: SessionSource) {
+    if !truthy(state.scope_get(LAST_BLOCKED_TOOL)) {
+        return;
+    }
+    let same = state
+        .scope_get(LAST_BLOCKED_TOOL)
+        .and_then(Value::as_str)
+        .is_some_and(|last| last == tool_identity(data));
+    if !same {
+        state.scope_set(BLOCK_COUNT, json!(0));
+        return;
+    }
+    // Owed: `is_blocked_tool_recovery_remediation` (blocked_tool_recovery.py:217-234, called at
+    // core.py:436) resets the count and clears recovery when a stored condition holds. Stored
+    // conditions are not evaluated natively, so none holds.
+    // register_blocked_attempt (block_batching.py:105-123).
+    if truthy(state.scope_get(BATCH_COUNTED)) {
+        return;
+    }
+    let charged = count(state.scope_get(BLOCK_COUNT)) + 1;
+    state.scope_set(BLOCK_COUNT, json!(charged));
+    if delivers_batch_boundary(source) {
+        state.scope_set(BATCH_COUNTED, json!(true));
+    }
+}
+
+/// `close_response_batch` on PostToolBatch (core.py:453-456).
+pub(super) fn close_batch(state: &mut State) {
+    state.scope_set(BATCH_COUNTED, json!(false));
+}
+
+/// The turn-start reset and initial server discovery (core.py:458-479). Returns the
+/// discovery `mcp_call` when this turn seeds it.
+pub(super) fn turn_start(state: &mut State) -> Option<Value> {
+    let blocked_turn = truthy(state.pop("_blocked_turn_end_pending").as_ref());
+    state.set(BLOCK_COUNT, json!(0));
+    clear_recovery(state, false);
+    state.set(TOOL_BLOCK_PENDING, json!(false));
+    if !blocked_turn {
+        state.set("stop_attempts", json!(0));
+        state.set("_block_reasons_shown", json!([]));
+    }
+    if truthy(state.get("servers_listed")) {
+        return None;
+    }
+    state.set("servers_listed", json!(true));
+    Some(json!({
+        "server": "_proxy",
+        "tool": "list_mcp_servers",
+        "arguments": {"name_filter": "gobby-*"},
+        "inject_result": true,
+    }))
+}
+
+/// `_is_write_like_event_data` (event_utils.py:193-197).
+pub(super) fn is_write_like(data: &Map<String, Value>) -> bool {
+    truthy(data.get("canonical_repo_mutation"))
+        || data.get("canonical_tool_kind").and_then(Value::as_str) == Some("write")
+}
+
+/// `mark_edit_write_pending` (event_utils.py:164-177): true when this call armed the mark.
+pub(super) fn mark_edit_write(state: &mut State, token: &str) -> bool {
+    if outcome_lost(state, token) {
+        clear_edit_write(state);
+    }
+    let armed = !truthy(state.scope_get(EDIT_WRITE_PENDING));
+    state.scope_set(EDIT_WRITE_PENDING, json!(true));
+    state.scope_set(EDIT_WRITE_PENDING_PROCESS, json!(token));
+    armed
+}
+
+/// `_clear_edit_write_state` (event_utils.py:186-190).
+pub(super) fn clear_edit_write(state: &mut State) {
+    state.scope_set(EDIT_WRITE_PENDING, json!(false));
+    state.scope_set(EDIT_WRITE_STOP_BLOCKS, json!(0));
+    state.scope_pop(EDIT_WRITE_PENDING_PROCESS);
+}
+
+/// The stop overrides (core.py:627-669), ending with the subagent scope drop.
+pub(super) fn stop_override(
+    state: &mut State,
+    turn_end: bool,
+    subagent_stop: bool,
+    token: &str,
+) -> Override {
+    let decision = if turn_end && truthy(state.get("force_allow_stop")) {
+        state.set("force_allow_stop", json!(false));
+        if truthy(state.get("task_claimed")) {
+            Override::None
+        } else {
+            Override::Allow
+        }
+    } else if (turn_end || subagent_stop) && truthy(state.scope_get(TOOL_BLOCK_PENDING)) {
+        state.scope_set(TOOL_BLOCK_PENDING, json!(false));
+        Override::Block(TOOL_FAILURE_REASON)
+    } else if (turn_end || subagent_stop) && truthy(state.scope_get(EDIT_WRITE_PENDING)) {
+        let blocks = count(state.scope_get(EDIT_WRITE_STOP_BLOCKS));
+        if outcome_lost(state, token) {
+            clear_edit_write(state);
+            Override::None
+        } else if blocks < EDIT_WRITE_STOP_LIMIT {
+            state.scope_set(EDIT_WRITE_STOP_BLOCKS, json!(blocks + 1));
+            Override::Block(EDIT_WRITE_REASON)
+        } else {
+            clear_edit_write(state);
+            Override::None
+        }
+    } else {
+        Override::None
+    };
+    if subagent_stop && !matches!(decision, Override::Block(_)) {
+        state.drop_scope();
+    }
+    decision
+}
+
+/// `_manage_after_tool_recovery_state` (evaluation.py:270-291).
+pub(super) fn after_tool(
+    state: &mut State,
+    data: &Map<String, Value>,
+    metadata: &Map<String, Value>,
+) {
+    let outcome = hook_event_tool_outcome(
+        &Value::Object(data.clone()),
+        &Value::Object(metadata.clone()),
+    );
+    if outcome.status == ToolOutcomeStatus::Failed {
+        state.scope_set(TOOL_BLOCK_PENDING, json!(true));
+        return;
+    }
+    let had_pending_failure = truthy(state.scope_get(TOOL_BLOCK_PENDING));
+    state.scope_set(TOOL_BLOCK_PENDING, json!(false));
+    clear_recovery(state, true);
+    state.scope_set(BLOCK_COUNT, json!(0));
+    if truthy(state.scope_get(EDIT_WRITE_PENDING)) && (is_write_like(data) || !had_pending_failure)
+    {
+        clear_edit_write(state);
+    }
+}
+
+/// `_get_tool_identity` (event_utils.py:29-54).
+pub(in crate::engine) fn tool_identity(data: &Map<String, Value>) -> String {
+    let name = match data.get("tool_name") {
+        None => String::new(),
+        Some(Value::String(name)) => name.clone(),
+        Some(other) => other.to_string(),
+    };
+    if is_gobby_call_tool(&name) {
+        if name == GOBBY_CALL_TOOL
+            && let (Some(server), Some(tool)) = (
+                non_empty(data.get("mcp_server")),
+                non_empty(data.get("mcp_tool")),
+            )
+        {
+            return format!("{server}:{tool}");
+        }
+        if let Some(input) = data.get("tool_input").and_then(Value::as_object)
+            && let (Some(server), Some(tool)) = (
+                non_empty(input.get("server_name")),
+                non_empty(input.get("tool_name")),
+            )
+        {
+            return format!("{server}:{tool}");
+        }
+        return name;
+    }
+    if name.starts_with("mcp__") {
+        let parts: Vec<&str> = name.splitn(3, "__").collect();
+        if let [_, server, tool] = parts.as_slice()
+            && !server.is_empty()
+            && !tool.is_empty()
+        {
+            return format!("{server}:{tool}");
+        }
+    }
+    name
+}
+
+/// `is_gobby_call_tool` (blocking.py:139-153), for the one name it asks about.
+fn is_gobby_call_tool(name: &str) -> bool {
+    for prefix in GOBBY_PROXY_PREFIXES {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return rest == "call_tool";
+        }
+    }
+    name == "call_tool"
+}
+
+fn non_empty(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
+/// `delivers_response_batch_boundary` (block_batching.py:96-102) over
+/// `EVENT_TYPE_CLI_SUPPORT[POST_TOOL_BATCH]` (hooks/events.py:360-363): Claude only.
+fn delivers_batch_boundary(source: SessionSource) -> bool {
+    source == SessionSource::Claude
+}
+
+/// `clear_blocked_tool_recovery_state` (blocked_tool_recovery.py:208-214), on the block scope
+/// (`scoped`) or on the flat variables.
+fn clear_recovery(state: &mut State, scoped: bool) {
+    let writes = [
+        (LAST_BLOCKED_TOOL, json!("")),
+        ("_last_blocked_rule_name", json!("")),
+        ("_last_blocked_reason", json!("")),
+        (RECOVERY_CONDITIONS, json!([])),
+        (BATCH_COUNTED, json!(false)),
+    ];
+    for (key, value) in writes {
+        if scoped {
+            state.scope_set(key, value);
+        } else {
+            state.set(key, value);
+        }
+    }
+}
+
+/// `edit_write_outcome_lost` (event_utils.py:180-183).
+fn outcome_lost(state: &State, token: &str) -> bool {
+    match state.scope_get(EDIT_WRITE_PENDING_PROCESS) {
+        None | Some(Value::Null) => false,
+        Some(recorded) => recorded.as_str() != Some(token),
+    }
+}

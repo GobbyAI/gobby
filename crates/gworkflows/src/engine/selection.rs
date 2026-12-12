@@ -4,22 +4,39 @@
 use serde_json::{Map, Value as Json};
 
 use crate::definitions::EffectType;
-use crate::matching::selectors::agent_scope_matches;
+use crate::matching::selectors::{
+    RuleFacts, Selection, agent_scope_matches, binds_named_definition,
+};
 use crate::matching::{CommandPatterns, command_patterns_match};
 use crate::normalize::is_shell_tool;
 
 use super::compiled::{CompiledEffect, CompiledRule, PatternSlot};
 
-/// Mandatory rules whose audience, agent scope and rule-level tools admit this event.
-/// Tag and active-rule composition (pair 4A) adds the other selected rules.
+/// Active rules (`_filter_by_active_rules`, rule_selection.py:110-139) whose audience, agent
+/// scope and rule-level tools admit this event. Mandatory rules are always active; a resolved
+/// agent adds the rules its selection matches; with none resolved, an unbound session adds the
+/// rules tagged `default` and a named one adds nothing.
 pub(super) fn selected(
     rule: &CompiledRule,
     data: &Map<String, Json>,
     variables: &Map<String, Json>,
     is_spawned_agent: bool,
+    agent: Option<&Selection<'_>>,
 ) -> bool {
     let agent_type = variables.get("_agent_type").and_then(Json::as_str);
-    rule.body.mandatory
+    let active = rule.body.mandatory
+        || match agent {
+            Some(selection) => selection.matches_rule(&RuleFacts {
+                name: &rule.name,
+                source: &rule.source,
+                tags: &rule.tags,
+                definition: &rule.definition,
+            }),
+            None => {
+                !binds_named_definition(agent_type) && rule.tags.iter().any(|tag| tag == "default")
+            }
+        };
+    active
         && audience_matches(
             rule.body.audience.as_deref(),
             variables.get("_audience").and_then(Json::as_str),
@@ -114,10 +131,10 @@ fn command_selects(effect: &CompiledEffect, data: &Map<String, Json>) -> bool {
     let pattern = match &effect.command_pattern {
         PatternSlot::Absent => return true,
         PatternSlot::Refused => return true,
-        PatternSlot::Ready(pattern) => pattern,
+        PatternSlot::Ready(pattern) => &**pattern,
     };
     let not_pattern = match &effect.command_not_pattern {
-        PatternSlot::Ready(pattern) => Some(pattern),
+        PatternSlot::Ready(pattern) => Some(&**pattern),
         PatternSlot::Absent | PatternSlot::Refused => None,
     };
     let patterns = CommandPatterns {

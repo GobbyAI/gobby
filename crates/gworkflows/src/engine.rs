@@ -4,13 +4,21 @@
 //! repeat feedback and recovery, and external effects are later pairs; their effect types are
 //! loaded and compiled here but not executed.
 
+pub mod allow_audit;
 pub mod compiled;
+pub mod denial;
 pub mod driver;
 mod effects;
+pub mod enforcement;
+pub mod enforcement_completion;
 pub mod external_commands;
+pub mod lifecycle;
+pub mod native_driver;
+pub mod observers;
 pub mod pass;
 pub mod receipt_effects;
 mod selection;
+pub mod step_store;
 pub mod tool_class;
 
 use std::fmt;

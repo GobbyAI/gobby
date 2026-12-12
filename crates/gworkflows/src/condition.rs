@@ -128,16 +128,70 @@ impl std::fmt::Debug for Condition {
     }
 }
 
+/// The function names a condition may call. A plain predicate names the host helpers, and the
+/// core builtins are admitted beside them; a [`FunctionSet`] can instead admit only the names
+/// it lists, as Python does for a helper contract that registers its own builtins.
+pub trait Vocabulary {
+    /// Whether a call to `name` is admitted.
+    fn admits(&self, name: &str) -> bool;
+
+    /// Whether the core builtins are admitted beside the names this vocabulary lists.
+    fn with_builtins(&self) -> bool {
+        true
+    }
+}
+
+impl<F: Fn(&str) -> bool + ?Sized> Vocabulary for F {
+    fn admits(&self, name: &str) -> bool {
+        self(name)
+    }
+}
+
+/// A named vocabulary that says whether the core builtins join it.
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionSet {
+    names: fn(&str) -> bool,
+    builtins: bool,
+}
+
+impl FunctionSet {
+    /// `names` beside the core builtins.
+    pub const fn with_builtins(names: fn(&str) -> bool) -> Self {
+        Self {
+            names,
+            builtins: true,
+        }
+    }
+
+    /// Exactly `names`; a builtin is admitted only when `names` lists it.
+    pub const fn exact(names: fn(&str) -> bool) -> Self {
+        Self {
+            names,
+            builtins: false,
+        }
+    }
+}
+
+impl Vocabulary for FunctionSet {
+    fn admits(&self, name: &str) -> bool {
+        (self.names)(name)
+    }
+
+    fn with_builtins(&self) -> bool {
+        self.builtins
+    }
+}
+
 /// Admission: normalize, parse and check every branch against the subset without running it.
-/// Core builtins are recognized internally; `functions` names the host helpers.
-pub fn validate(source: &str, functions: &dyn Fn(&str) -> bool) -> Result<(), ConditionError> {
+/// `functions` names the callable functions; see [`Vocabulary`] for the core builtins.
+pub fn validate<V: Vocabulary + ?Sized>(source: &str, functions: &V) -> Result<(), ConditionError> {
     validate_with_parser(source, functions, &parse_expression)
 }
 
 #[doc(hidden)]
-pub fn validate_with_parser(
+pub fn validate_with_parser<V: Vocabulary + ?Sized>(
     source: &str,
-    functions: &dyn Fn(&str) -> bool,
+    functions: &V,
     parser: Parser<'_>,
 ) -> Result<(), ConditionError> {
     let (tree, _) = parse::parse(source, parser)?;
@@ -145,14 +199,17 @@ pub fn validate_with_parser(
 }
 
 impl Condition {
-    pub fn prepare(source: &str, functions: &dyn Fn(&str) -> bool) -> Result<Self, ConditionError> {
+    pub fn prepare<V: Vocabulary + ?Sized>(
+        source: &str,
+        functions: &V,
+    ) -> Result<Self, ConditionError> {
         Self::prepare_with_parser(source, functions, &parse_expression)
     }
 
     #[doc(hidden)]
-    pub fn prepare_with_parser(
+    pub fn prepare_with_parser<V: Vocabulary + ?Sized>(
         source: &str,
-        functions: &dyn Fn(&str) -> bool,
+        functions: &V,
         parser: Parser<'_>,
     ) -> Result<Self, ConditionError> {
         let (tree, surrogate) = parse::parse(source, parser)?;

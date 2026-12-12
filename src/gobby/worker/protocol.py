@@ -173,11 +173,13 @@ class InitializeBody(BaseModel):
 
     ``sync_bundled`` and ``import_landed`` select the optional startup_content steps; an
     absent member runs its step. Either member on another phase is refused.
+    ``check_bundled_content`` selects the dirty-content check on content_refusal only.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     phase: str
+    check_bundled_content: bool = True
     sync_bundled: bool = True
     import_landed: bool = True
 
@@ -189,10 +191,15 @@ class InitializeBody(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _members_on_startup_content_only(self) -> InitializeBody:
+    def _phase_members(self) -> InitializeBody:
         members = self.model_fields_set & {"sync_bundled", "import_landed"}
         if members and self.phase != InitPhase.STARTUP_CONTENT:
             raise ValueError("a startup_content member on another phase")
+        if (
+            "check_bundled_content" in self.model_fields_set
+            and self.phase != InitPhase.CONTENT_REFUSAL
+        ):
+            raise ValueError("a content_refusal member on another phase")
         return self
 
 

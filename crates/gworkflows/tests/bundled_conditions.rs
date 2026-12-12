@@ -48,7 +48,7 @@ fn every_bundled_condition_compiles() {
             }));
         for (field, source) in sources {
             rule_conditions += 1;
-            if let Err(error) = compiler.compile(source) {
+            if let Err(error) = compiler.compile_rule(body.event, source) {
                 failures.push(format!("rule {name}, {field}: {error}"));
             }
         }
