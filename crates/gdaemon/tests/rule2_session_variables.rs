@@ -686,15 +686,20 @@ async fn native_variable_shortcuts_apply_ingress_policy_once() -> Result<()> {
             Some(json!("original"))
         );
 
-        create_rule(
-            &harness,
-            "fixture-variable-ingress-policy",
-            json!({
-                "event": "before_tool",
-                "when": format!("tool_input.get('name') == '{NAME}'"),
-                "effects": [{"type": "block", "reason": REFUSAL}],
-            }),
-        );
+        for (tool, value_condition) in [
+            (GET, "tool_input.get('value') is None"),
+            (SET, "tool_input.get('value') == 'updated'"),
+        ] {
+            create_rule(
+                &harness,
+                &format!("fixture-variable-ingress-policy-{tool}"),
+                json!({
+                    "event": "before_tool",
+                    "when": format!("tool_input.get('name') == '{NAME}' and {value_condition}"),
+                    "effects": [{"type": "block", "reason": REFUSAL}],
+                }),
+            );
+        }
         for (tool, arguments) in [
             (GET, json!({"session_id": target, "name": NAME})),
             (
@@ -1145,4 +1150,42 @@ async fn python_and_native_variable_writers_share_lock_and_rows() -> Result<()> 
     assert!(fixture.frames().is_empty());
     assert_eq!(fixture.relays(), 0);
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn native_variable_shortcuts_keep_handler_refusals_in_structured_content() {
+    let harness = std::sync::Arc::new(GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            backend_script: Some(crate::common::gw2_harness::POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            ..HarnessOptions::default()
+        },
+        &["gobby:get_variable", "gobby:set_variable"],
+    ));
+    let binding = harness
+        .gmcp_stdio()
+        .bound_session_in("fixture-variable-no-step");
+    let target = binding.credential.session_id;
+    let session = harness.mcp_session();
+    let answers = [
+        (GET, json!({"session_id": target, "scope": "step"})),
+        (
+            SET,
+            json!({"session_id": target, "scope": "step", "name": "fixture_value", "value": 1}),
+        ),
+    ]
+    .map(|(tool, arguments)| (tool, harness.mcp_tool(&session, tool, arguments)));
+    std::sync::Arc::into_inner(harness)
+        .expect("release the fixture harness")
+        .teardown();
+
+    for (tool, answer) in answers {
+        assert_eq!(answer["isError"], false, "{tool}: {answer}");
+        assert_eq!(
+            answer["structuredContent"],
+            json!({"success": false, "error": "No agent-step instance found for session"}),
+            "{tool}: {answer}"
+        );
+    }
 }

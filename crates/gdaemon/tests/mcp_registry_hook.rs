@@ -178,6 +178,10 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .to_vec(),
     ));
     expected.push(("gobby-workflows".to_owned(), vec!["list_rules".to_owned()]));
+    expected.push((
+        "gobby".to_owned(),
+        ["get_variable", "set_variable"].map(str::to_owned).to_vec(),
+    ));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
@@ -227,7 +231,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len() + 2
+        task_fragments().len() + session_fragments().len() + 3
     );
     let registry = production_registry(&mut deps).expect("registry");
     let terminal_tools = [
@@ -274,7 +278,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let table = BackendTable::compiled_default(&registry);
     assert_eq!(
         table.entries().count(),
-        task_tool_count() + session_tool_count() + terminal_tools.len() + 1
+        task_tool_count() + session_tool_count() + terminal_tools.len() + 3
     );
     assert!(
         table
@@ -302,10 +306,10 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len() + 1
+        task_fragments().len() + session_fragments().len() + 2
     );
     let registry = production_registry(&mut deps).expect("registry");
-    assert_eq!(registry.servers().count(), 5);
+    assert_eq!(registry.servers().count(), 6);
     assert!(
         registry
             .tools("gobby-sessions")
@@ -314,7 +318,7 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     );
     assert_eq!(
         BackendTable::compiled_default(&registry).entries().count(),
-        task_tool_count() + session_tool_count() + 1
+        task_tool_count() + session_tool_count() + 3
     );
 }
 
