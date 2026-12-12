@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use serde_json::{Map, Value};
@@ -469,7 +469,7 @@ impl<'p> HubDriverStore<'p> {
                     .await
                 })
                 .await
-                .map_err(|_| DriverError::SeamUnavailable)?;
+                .map_err(merge_error)?;
             match uncovered {
                 Some(current) => task_ids.extend(current),
                 None => return Ok(()),
@@ -488,6 +488,24 @@ fn claim_ids(variables: &Map<String, Value>) -> BTreeSet<String> {
         .filter_map(|id| Uuid::parse_str(id).ok())
         .map(|id| id.to_string())
         .collect()
+}
+
+/// hooks.py:62, :385-386, :864-865: a canceled statement (SQLSTATE 57014, psycopg
+/// `QueryCanceled`) is a database timeout, which re-raises.
+fn statement_error(sqlstate: Option<&str>) -> DriverError {
+    match sqlstate {
+        Some("57014") => DriverError::DeadlineExceeded,
+        _ => DriverError::SeamUnavailable,
+    }
+}
+
+fn merge_error(error: SessionVariableError) -> DriverError {
+    match error {
+        SessionVariableError::Transaction(TransactionError::Server(error)) => {
+            statement_error(error.code().map(|code| code.code()))
+        }
+        _ => DriverError::SeamUnavailable,
+    }
 }
 
 const LOAD_VARIABLES: &str =
@@ -509,18 +527,10 @@ impl DriverStore for HubDriverStore<'_> {
                 .get()
                 .await
                 .map_err(|_| DriverError::SeamUnavailable)?;
-            // hooks.py:62,385-386: a canceled statement (SQLSTATE 57014, psycopg
-            // `QueryCanceled`) is a database timeout, which re-raises.
             let row = client
                 .query_opt(LOAD_VARIABLES, &[&session_id.to_string()])
                 .await
-                .map_err(|error| {
-                    if error.code().map(|code| code.code()) == Some("57014") {
-                        DriverError::DeadlineExceeded
-                    } else {
-                        DriverError::SeamUnavailable
-                    }
-                })?;
+                .map_err(|error| statement_error(error.code().map(|code| code.code())))?;
             let Some(row) = row else {
                 return Ok(Map::new());
             };
@@ -555,7 +565,7 @@ impl DriverStore for HubDriverStore<'_> {
                     .await
                 })
                 .await
-                .map_err(|_| DriverError::SeamUnavailable)
+                .map_err(merge_error)
         })
     }
 
