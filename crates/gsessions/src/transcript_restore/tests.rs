@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use super::{PublishOps, RestoreError, StdPublishOps, link_unsupported, restore_transcript};
 use crate::transcripts::gzip_seek::write_blocked_gzip;
 
+#[path = "tests/archive_corpus.rs"]
+mod archive_corpus;
+
 const TEXT: &str = "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n";
 
 /// A private directory under the system temporary directory, removed when dropped.
