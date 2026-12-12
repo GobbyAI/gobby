@@ -8,7 +8,9 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::periodic::admission::PlanSegment;
-use crate::periodic::registry::{AttemptContext, GroupSpec, LastResult, NativeStop, Registry};
+use crate::periodic::registry::{
+    AttemptContext, GroupSpec, LastResult, NativeStop, Registry, StepOutcome, StepResult,
+};
 
 use super::{
     Backoff, Delivered, Mode, NATIVE_STOP_BOUND, PeriodicRequest, PortError, WorkerPort, stopping,
@@ -155,7 +157,7 @@ pub(super) struct GroupTask {
     /// Fires when the lease stops, or for a generation-native group when its generation is
     /// replaced or detached.
     pub(super) native_stop: watch::Receiver<bool>,
-    /// The generation a generation-native group runs for; its results are fenced to it.
+    /// Fences results to the attached generation. Lease-native tasks use their lease's registry.
     pub(super) generation: Option<u64>,
 }
 
@@ -208,6 +210,7 @@ impl GroupTask {
             .as_ref()
             .map(|worker| worker.generation)
             .or(self.generation);
+        self.generation = generation;
         let mut due = Instant::now() + first_run;
         let mut seq: u64 = 0;
         loop {
@@ -448,6 +451,14 @@ impl GroupTask {
         Ok(finished.end(anchor))
     }
 
+    fn record_native_result(&self, step: &str, elapsed: Duration, outcome: StepOutcome) {
+        self.registry.update(self.index, self.generation, |status| {
+            status
+                .native_results
+                .insert(step.to_owned(), StepResult { elapsed, outcome });
+        });
+    }
+
     /// Runs one native segment. Its failure ends only the later steps of its error scope, which
     /// the iteration skips, so the end never skips the rest unless it timed out.
     async fn native_segment(
@@ -457,19 +468,21 @@ impl GroupTask {
         worker: Option<&dyn WorkerPort>,
         context: Option<&AttemptContext>,
     ) -> Result<SegmentEnd, Halt> {
+        if self.stopped() {
+            return Err(Halt::Exit);
+        }
         let Some(native) = self.registry.native(step) else {
             return Ok(SegmentEnd::failed(
                 format!("native step {step} is not bound"),
                 false,
             ));
         };
-        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+        let started = Instant::now();
+        if deadline.is_some_and(|deadline| deadline <= started) {
+            self.record_native_result(step, Duration::ZERO, StepOutcome::TimedOut);
             return Ok(SegmentEnd::timed_out(
                 "the iteration deadline passed before the segment started",
             ));
-        }
-        if self.stopped() {
-            return Err(Halt::Exit);
         }
         let stop = NativeStop(self.native_stop.clone());
         let mut run = native.run(stop, context, worker);
@@ -483,13 +496,14 @@ impl GroupTask {
         let outcome = tokio::select! {
             biased;
             outcome = &mut run => Some(outcome),
+            _ = stopping(&mut self.mode) => None,
+            () = async { drop(self.native_stop.wait_for(|stopped| *stopped).await) } => None,
             () = &mut expiry => {
+                self.record_native_result(step, started.elapsed(), StepOutcome::TimedOut);
                 return Ok(SegmentEnd::timed_out(
                     "the native step ran past the iteration deadline",
                 ));
             }
-            _ = stopping(&mut self.mode) => None,
-            _ = self.native_stop.wait_for(|stopped| *stopped) => None,
         };
         let Some(outcome) = outcome else {
             // The step was told to stop with the lease or its generation; it gets a bounded
@@ -497,12 +511,19 @@ impl GroupTask {
             let _ = timeout(NATIVE_STOP_BOUND, run).await;
             return Err(Halt::Exit);
         };
+        let end = Instant::now();
+        let step_outcome = if outcome.ok {
+            StepOutcome::Succeeded
+        } else {
+            StepOutcome::Failed
+        };
+        self.record_native_result(step, end - started, step_outcome);
         Ok(SegmentEnd {
             skip_rest: false,
             ok: outcome.ok,
             error: outcome.error,
             timed_out: false,
-            end: Instant::now(),
+            end,
             next_delay: outcome.next_delay,
         })
     }

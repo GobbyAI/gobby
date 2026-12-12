@@ -211,6 +211,7 @@ pub struct GroupStatus {
     pub enabled: bool,
     pub interval: Option<Duration>,
     pub last_result: Option<LastResult>,
+    /// The latest result per stable native step key. A scope skip leaves it intact.
     pub native_results: BTreeMap<String, StepResult>,
     /// `withheld:<slot>` or `withheld:not_built`.
     pub withheld: Option<String>,

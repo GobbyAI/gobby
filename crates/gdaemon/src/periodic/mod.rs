@@ -25,6 +25,7 @@ pub use driver::{
 pub use registry::{
     BindRefused, Cadence, GroupOrigin, GroupSpec, GroupStatus, LastResult, NativeFuture,
     NativeOutcome, NativeStep, NativeStop, Registry, SegmentSkew, SegmentSpec, Statuses,
+    StepOutcome, StepResult,
 };
 
 /// What admission needs beyond the attached generation: whether this daemon is a hub, which
