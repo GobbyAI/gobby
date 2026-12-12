@@ -3456,11 +3456,13 @@ async fn driver_observes_merge_history_on_the_admitted_node() {
 
 #[tokio::test]
 async fn driver_admits_only_the_original_conflicted_write() {
-    use driver_cases::{Admission, Probe, input, note_row};
-    use gobby_core::hook_ledger::EpochScope;
-    use gobby_workflows::definitions::StoredRule;
-    use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
+    use driver_cases::{
+        Admission, DriverLifecycle, LifecycleContext, PassMode, PassRunner, Probe, input,
+    };
+    use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
     use gobby_workflows::engine::native_driver::BaseMergeBranches;
+    use gobby_workflows::engine::pass::PassOutcome;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::event::SessionSource;
     use gobby_workflows::seams::{
@@ -3469,8 +3471,10 @@ async fn driver_admits_only_the_original_conflicted_write() {
     };
     use lifecycle_rewrite::{
         EnforcementCall, ProxyResult, RecordingEnforcement, ScriptedProxy, Seams, object,
+        proxy_hook,
     };
     use observer_reads::event;
+    use serde_json::Value;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use uuid::Uuid;
@@ -3481,6 +3485,43 @@ async fn driver_admits_only_the_original_conflicted_write() {
     const MACHINE: Uuid = Uuid::from_u128(508);
     const SESSION: Uuid = Uuid::from_u128(509);
     const PROJECT: Uuid = Uuid::from_u128(510);
+
+    // The native pass does not produce deferred proxy hooks yet. Only that output is synthetic.
+    struct WithProxyHook<'a>(&'a mut dyn PassRunner);
+
+    impl PassRunner for WithProxyHook<'_> {
+        fn evaluate<'a>(
+            &'a mut self,
+            triggers: &'a [RuleTriggerEvent],
+            data: &'a Map<String, Value>,
+            variables: &'a Map<String, Value>,
+            facts: &'a Map<String, Value>,
+            mode: PassMode,
+        ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+            Box::pin(async move {
+                let mut result = self
+                    .0
+                    .evaluate(triggers, data, variables, facts, mode)
+                    .await?;
+                if mode == PassMode::Full {
+                    result.proxy_hooks.push(proxy_hook());
+                }
+                Ok(result)
+            })
+        }
+    }
+
+    struct ProxyFixture<L>(L);
+
+    impl<L: DriverLifecycle> DriverLifecycle for ProxyFixture<L> {
+        fn run<'a>(
+            &'a self,
+            context: LifecycleContext<'a>,
+            pass: &'a mut dyn PassRunner,
+        ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+            Box::pin(async move { self.0.run(context, &mut WithProxyHook(pass)).await })
+        }
+    }
 
     struct WriteCheckout(Arc<AtomicUsize>);
 
@@ -3575,6 +3616,7 @@ async fn driver_admits_only_the_original_conflicted_write() {
         (true, "conflict.txt", true),
         (false, "conflict.txt", false),
         (true, "unrelated.txt", false),
+        (true, "conflict.txt ", false),
     ] {
         let probe = Arc::new(Probe::default());
         if has_authority {
@@ -3603,11 +3645,9 @@ async fn driver_admits_only_the_original_conflicted_write() {
         });
         let git_reads = Arc::new(AtomicUsize::new(0));
         let node_reads = git_reads.clone();
-        let driver = driver_cases::subject(vec![StoredRule {
-            definition: Some(json!({"event": "before_tool", "mandatory": true, "effects": [{"type": "proxy_hook", "handler": "fixture-handler"}]})),
-            ..note_row()
-        }], probe.clone(), Arc::new(lifecycle))
-        .with_node_checkout(move || Box::new(WriteCheckout(node_reads.clone())));
+        let driver =
+            driver_cases::subject(Vec::new(), probe.clone(), Arc::new(ProxyFixture(lifecycle)))
+                .with_node_checkout(move || Box::new(WriteCheckout(node_reads.clone())));
         let mut hook = event(
             HookEventType::BeforeTool,
             SessionSource::Claude,
