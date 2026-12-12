@@ -13,8 +13,9 @@ use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::mutations::{PREFIX, unavailable};
+use super::mutations::unavailable;
 use super::{admit, detail, internal_error, json_response, session_reply, truthy};
+use crate::browser::{TOKEN_EVENTS, session_read};
 use crate::events::StatusEffects;
 use crate::family::SessionsHost;
 use crate::model::SessionRow;
@@ -23,7 +24,6 @@ use crate::refs::python_uuid;
 use crate::store::session_row;
 use crate::token_events::{TokenEventClock, list_session_events};
 
-const TOKEN_EVENTS: &str = "/token-events";
 const UPDATE_SUMMARY: &str = "/api/sessions/update_summary";
 const DEFAULT_LIMIT: i64 = 500;
 const MAX_LIMIT: i64 = 2000;
@@ -34,16 +34,7 @@ pub(super) fn claims(parts: &Parts) -> bool {
         return path == UPDATE_SUMMARY;
     }
 
-    // Confined browser reads stay on Python until the scoped-404 pair removes the exclusion.
-    parts.method == Method::GET
-        && path
-            .strip_prefix(PREFIX)
-            .and_then(|rest| rest.strip_suffix(TOKEN_EVENTS))
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
-        && !matches!(
-            admission::of(parts),
-            Admission::Admitted(Caller::BrowserConfined(_))
-        )
+    session_read(&parts.method, path, TOKEN_EVENTS).is_some()
 }
 
 pub(super) fn router<S: SessionsHost>() -> Router<S> {
@@ -86,42 +77,43 @@ async fn token_events<S: SessionsHost>(State(host): State<S>, request: Request) 
     let Some(services) = host.session_services() else {
         return unavailable();
     };
-    let Some(reference) = parts
-        .uri
-        .path()
-        .strip_prefix(PREFIX)
-        .and_then(|rest| rest.strip_suffix(TOKEN_EVENTS))
-    else {
+    let Some(reference) = session_read(&parts.method, parts.uri.path(), TOKEN_EVENTS) else {
         return not_found();
     };
     let Some(session_id) = python_uuid(reference) else {
         return not_found();
     };
-    let row = services
-        .pool()
-        .transaction(None, async |tx| -> Result<_, TransactionError> {
-            session_row(tx, session_id).await
-        })
-        .await;
-    let project_id = match row {
-        Ok(Some(row)) => row.project_id,
-        Ok(None) => return not_found(),
-        Err(_) => return internal_error(),
-    };
     // A confined caller reads only its own project's sessions; another project's
     // session reads as missing, before any event is read.
-    if confined.is_some_and(|project| Uuid::parse_str(&project) != Ok(project_id)) {
-        return not_found();
+    let scoped = admission::scoped_get(&parts, || async {
+        let row = services
+            .pool()
+            .transaction(None, async |tx| -> Result<_, TransactionError> {
+                session_row(tx, session_id).await
+            })
+            .await?;
+        Ok::<_, TransactionError>(row.map(|row| ((), Some(row.project_id.to_string()))))
+    })
+    .await;
+    match scoped {
+        Ok(_) => {}
+        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => return not_found(),
+        Err(_) => return internal_error(),
     }
+    let Ok(project) = confined.as_deref().map(Uuid::parse_str).transpose() else {
+        return not_found();
+    };
     let now = parts
         .extensions
         .get::<TokenEventClock>()
         .map_or_else(Utc::now, |clock| clock.0);
-    match list_session_events(services.pool(), session_id, limit, last("since"), now).await {
-        Ok(events) => json_response(
+    let since = last("since");
+    match list_session_events(services.pool(), session_id, project, limit, since, now).await {
+        Ok(Some(events)) => json_response(
             StatusCode::OK,
             &json!({ "session_id": reference, "count": events.len(), "events": events }),
         ),
+        Ok(None) => not_found(),
         Err(_) => internal_error(),
     }
 }

@@ -17,37 +17,51 @@ pub struct TokenEventClock(pub DateTime<Utc>);
 
 /// One statement for every request: a null bound applies no `since` filter. Python's
 /// row reader drops every value that is not a scalar, so the timestamps are never read
-/// and `metadata` survives only as a JSON object.
-const SESSION_EVENTS: &str = "SELECT id, session_id::text, project_id::text, message_id, source,
-    origin, model, model_family, input_tokens, output_tokens, cache_creation_tokens,
-    cache_read_tokens, context_window,
-    CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata END, api_calls
-    FROM token_events
-    WHERE session_id = $1 AND ($2::timestamptz IS NULL OR event_at >= $2)
-    ORDER BY event_at DESC, id DESC
-    LIMIT $3";
+/// and `metadata` survives only as a JSON object. The session row is read in the same
+/// snapshot as its events, so a session that leaves project `$4` takes its events with it:
+/// no row means no such session, and one row of nulls a session with no matching event.
+const SESSION_EVENTS: &str = "SELECT e.id, e.session_id::text, e.project_id::text, e.message_id,
+    e.source, e.origin, e.model, e.model_family, e.input_tokens, e.output_tokens,
+    e.cache_creation_tokens, e.cache_read_tokens, e.context_window,
+    CASE WHEN jsonb_typeof(e.metadata) = 'object' THEN e.metadata END, e.api_calls
+    FROM sessions s
+    LEFT JOIN LATERAL (
+        SELECT * FROM token_events t
+        WHERE t.session_id = s.id AND ($2::timestamptz IS NULL OR t.event_at >= $2)
+        ORDER BY t.event_at DESC, t.id DESC
+        LIMIT $3
+    ) e ON true
+    WHERE s.id = $1 AND ($4::uuid IS NULL OR s.project_id = $4)
+    ORDER BY e.event_at DESC, e.id DESC";
 
 /// A session's newest `limit` events, newest first, at or after `since` when it is
-/// nonempty. `now` stands in for a `since` that Python cannot parse.
+/// nonempty. `now` stands in for a `since` that Python cannot parse. `None` when the
+/// session is missing or, for a caller confined to `project`, belongs to another one.
 pub async fn list_session_events(
     pool: &Pool,
     session_id: Uuid,
+    project: Option<Uuid>,
     limit: i64,
     since: Option<&str>,
     now: DateTime<Utc>,
-) -> Result<Vec<Value>, DomainError> {
+) -> Result<Option<Vec<Value>>, DomainError> {
     // Python tests `if since:`, so only the empty string omits the bound.
     let bound = since
         .filter(|text| !text.is_empty())
         .map(|text| event_timestamp(text, now));
     let client = pool.get().await.map_err(DomainError::internal)?;
     let rows = client
-        .query(SESSION_EVENTS, &[&session_id, &bound, &limit])
+        .query(SESSION_EVENTS, &[&session_id, &bound, &limit, &project])
         .await
         .map_err(DomainError::internal)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
     rows.iter()
+        .filter(|row| !matches!(row.try_get::<_, Option<i32>>(0), Ok(None)))
         .map(event)
         .collect::<Result<_, _>>()
+        .map(Some)
         .map_err(DomainError::internal)
 }
 

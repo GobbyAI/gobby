@@ -1,5 +1,6 @@
 //! Session records and the Sessions route family.
 
+mod browser;
 mod claim_hold;
 pub mod clear_lineage;
 pub mod composer;

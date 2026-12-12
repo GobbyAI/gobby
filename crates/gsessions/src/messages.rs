@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::SESSIONS;
+use crate::browser::{MESSAGES, session_read};
 use crate::family::{SessionServices, SessionsHost};
 use crate::mcp::{Transcripts, context_project, failed};
 use crate::model::SessionRow;
@@ -213,19 +214,9 @@ impl RenderedQuery {
     }
 }
 
-/// The native routes claim the rendered GET for every caller but a confined browser,
-/// which Python serves (the S3 divergence stays recorded until the operator decides).
+/// The native routes claim the rendered GET for every caller, a confined browser included.
 pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
-    let path = parts.uri.path();
-    parts.method == axum::http::Method::GET
-        && path
-            .strip_prefix("/api/sessions/")
-            .and_then(|rest| rest.strip_suffix("/messages"))
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
-        && !matches!(
-            admission::of(parts),
-            Admission::Admitted(Caller::BrowserConfined(_))
-        )
+    session_read(&parts.method, parts.uri.path(), MESSAGES).is_some()
 }
 
 fn detail(status: StatusCode, message: &str) -> Response<Body> {
@@ -258,6 +249,10 @@ pub(crate) async fn rendered<S: SessionsHost>(
     let Some(query) = RenderedQuery::parse(parts.uri.query()) else {
         return detail(StatusCode::UNPROCESSABLE_ENTITY, "Invalid query");
     };
+    let confined = matches!(
+        admission::of(&parts),
+        Admission::Admitted(Caller::BrowserConfined(_))
+    );
     // A row outside a confined caller's project, or no row, reads as 404 to that caller;
     // the unconfined caller reads a missing session as an empty window, as Python does.
     let scoped = admission::scoped_get(&parts, || async {
@@ -266,7 +261,9 @@ pub(crate) async fn rendered<S: SessionsHost>(
             None => None,
         };
         let project = row.as_ref().map(|row| row.project_id.to_string());
-        Ok::<_, TransactionError>(Some((row, project)))
+        // An object with no project is visible to every caller, so a missing row is no object.
+        let found = row.is_some() || !confined;
+        Ok::<_, TransactionError>(found.then_some((row, project)))
     })
     .await;
     let row = match scoped {

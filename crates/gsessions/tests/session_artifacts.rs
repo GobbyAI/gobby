@@ -634,3 +634,32 @@ fn token_events_confined_answer_follows_a_project_move() -> Result<()> {
     );
     Ok(())
 }
+
+/// A session in the confined caller's project is found and empty when it has no events or
+/// none at or after `since`. The 404 for a missing or moved session must not swallow it.
+#[test]
+fn token_events_confined_own_session_without_events_is_empty() -> Result<()> {
+    let own = Caller::BrowserConfined(Confinement {
+        user_id: USER.to_string(),
+        project_id: PROJECT.to_string(),
+        session_id: None,
+        run_id: None,
+        expires_at: i64::MAX,
+    });
+    let path = format!("/api/sessions/{SESSION}/token-events");
+    let later = format!("{path}?since=2026-01-02T00:00:00Z");
+    let answers = with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let router = forced_router(services(Arc::clone(&pool), Arc::new(SilentPublisher)));
+        let none = request(&router, Method::GET, &path, None, None, own.clone()).await?;
+        seed_events(&pool).await?;
+        let filtered = request(&router, Method::GET, &later, None, None, own).await?;
+        Ok([none, filtered])
+    })?;
+    let empty = (
+        200,
+        json!({ "session_id": SESSION.to_string(), "count": 0, "events": [] }),
+    );
+    assert_eq!(answers, [empty.clone(), empty]);
+    Ok(())
+}
