@@ -29,6 +29,7 @@ use super::driver::{DriverError, DriverOutcome};
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{DeferredProxyHook, Outcome};
+pub(super) use recovery::tool_identity;
 use response::Assembly;
 use rewrite::{Recheck, Rewrite};
 use state::State;

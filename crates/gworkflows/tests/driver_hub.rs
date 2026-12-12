@@ -8,17 +8,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use driver_cases::{
-    Admission, ClaimMerge, ObserveNote, Probe, event, input, note_row, subject_with_store,
+    Admission, ClaimMerge, DriverLifecycle, LifecycleContext, ObserveNote, PassRunner, Probe,
+    event, input, note_row, subject_with_store,
 };
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
-use gobby_workflows::definitions::StoredRule;
+use gobby_workflows::definitions::{RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::{
-    driver::{DriverError, RuleDriver},
+    driver::{DriverError, DriverOutcome, RuleDriver},
     native_driver::{DriverStore, HubDriverStore},
+    pass::Outcome,
     tool_class::ToolClassPolicy,
 };
-use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEventType, HookResponse, SessionSource};
 use serde_json::{Value, json};
 use step_state_fixtures::seed_step_fixture;
 use support::{fixture_pool, fixture_runtime, migrated_database};
@@ -200,6 +203,409 @@ fn isolated_workflow_audit_records_only_the_blocking_rule() {
         assert_eq!(rows[0].get::<_, String>(1), "block");
         assert_eq!(rows[0].get::<_, String>(2), "rule_eval");
     });
+}
+
+/// The stored block row's descriptive columns.
+#[derive(Debug, PartialEq)]
+struct BlockRow {
+    rule_id: Option<String>,
+    step: String,
+    tool_name: Option<String>,
+    condition: Option<String>,
+    reason: Option<String>,
+}
+
+/// A before-tool rule with one block effect, evaluated in `order`.
+fn block_rule(
+    order: u8,
+    name: &str,
+    when: Option<&str>,
+    effect_when: Option<&str>,
+    reason: &str,
+) -> StoredRule {
+    let mut definition = json!({
+        "event": "before_tool",
+        "mandatory": true,
+        "effects": [{"type": "block", "reason": reason}],
+    });
+    if let Some(when) = when {
+        definition["when"] = json!(when);
+    }
+    if let Some(when) = effect_when {
+        definition["effects"][0]["when"] = json!(when);
+    }
+    StoredRule {
+        id: Uuid::from_u128(order.into()),
+        name: name.into(),
+        priority: order.into(),
+        definition: Some(definition),
+        ..note_row()
+    }
+}
+
+/// One pass over the before-tool rules.
+fn before_tool_pass() -> ObserveNote {
+    ObserveNote {
+        triggers: vec![RuleTriggerEvent::BeforeTool],
+        ..ObserveNote::standard(Arc::new(Probe::default()))
+    }
+}
+
+/// Runs the pass, then answers with a scripted final response.
+struct FinalAnswer {
+    pass: ObserveNote,
+    response: HookResponse,
+    outcome: Outcome,
+}
+
+impl DriverLifecycle for FinalAnswer {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let passed = self.pass.run(context, pass).await?;
+            assert_eq!(passed.response.decision, HookDecision::Block);
+            Ok(DriverOutcome {
+                response: self.response.clone(),
+                outcome: self.outcome,
+                ..passed
+            })
+        })
+    }
+}
+
+/// Evaluate one before-tool event per (event data, session variables) pair, expect `decision`
+/// each time, and return the session's audit rows in write order.
+fn block_rows(
+    rules: Vec<StoredRule>,
+    lifecycle: Arc<dyn DriverLifecycle>,
+    decision: HookDecision,
+    events: &[(Value, Value)],
+) -> Option<Vec<BlockRow>> {
+    let db = migrated_database()?;
+    let session = Uuid::from_u128(42);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let driver = subject_with_store(
+        rules,
+        Arc::new(Probe::default()),
+        lifecycle,
+        HubDriverStore::new(&pool),
+    );
+    let id = session.to_string();
+    Some(fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture audit reader");
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        for (data, variables) in events {
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables, updated_at) \
+                     VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP) \
+                     ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
+                    &[&id, &variables.to_string()],
+                )
+                .await
+                .expect("seed fixture variables");
+            let mut hook = event(SessionSource::Codex);
+            hook.event_type = HookEventType::BeforeTool;
+            hook.data = data.as_object().expect("fixture event data").clone();
+            let mut admission = Admission(0);
+            let outcome = driver
+                .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+                .await
+                .expect("completed fixture pass");
+            assert_eq!(outcome.response.decision, decision);
+        }
+        client
+            .query(
+                "SELECT rule_id, step, tool_name, condition, reason FROM workflow_audit_log \
+                 WHERE session_id = $1::text::uuid ORDER BY id",
+                &[&id],
+            )
+            .await
+            .expect("read fixture audit rows")
+            .iter()
+            .map(|row| BlockRow {
+                rule_id: row.get(0),
+                step: row.get(1),
+                tool_name: row.get(2),
+                condition: row.get(3),
+                reason: row.get(4),
+            })
+            .collect()
+    }))
+}
+
+// block_audit.py:18-31: the rule and effect conditions combine, and the row holds them as
+// compact, key-sorted, ASCII-escaped JSON, or "-" when there is none. Every reason is the same,
+// so Python builds no aggregate (evaluation.py:176-185) and adds no row for one.
+#[test]
+fn isolated_block_audit_records_the_condition() {
+    let cases: [(&str, Option<&str>, Option<&str>, &str); 6] = [
+        ("fixture-none", None, None, "-"),
+        ("fixture-rule", Some("1 == 1"), None, r#""1 == 1""#),
+        ("fixture-effect", None, Some("2 == 2"), r#""2 == 2""#),
+        (
+            "fixture-equal",
+            Some("1 == 1"),
+            Some("1 == 1"),
+            r#""1 == 1""#,
+        ),
+        (
+            "fixture-both",
+            Some("1 == 1"),
+            Some("2 == 2"),
+            r#"{"effect":"2 == 2","rule":"1 == 1"}"#,
+        ),
+        (
+            "fixture-escaped",
+            Some("'é😀' == 'é😀'"),
+            None,
+            "\"'\\u00e9\\ud83d\\ude00' == '\\u00e9\\ud83d\\ude00'\"",
+        ),
+    ];
+    let rules = (1..)
+        .zip(cases)
+        .map(|(order, (name, when, effect_when, _))| {
+            block_rule(order, name, when, effect_when, "Declined")
+        })
+        .collect();
+    let Some(rows) = block_rows(
+        rules,
+        Arc::new(before_tool_pass()),
+        HookDecision::Block,
+        &[(json!({"tool_name": "fixture_tool"}), json!({}))],
+    ) else {
+        return;
+    };
+    let stored: Vec<_> = rows
+        .iter()
+        .map(|row| (row.rule_id.as_deref(), row.condition.as_deref()))
+        .collect();
+    let expected: Vec<_> = cases
+        .iter()
+        .map(|(name, _, _, condition)| (Some(*name), Some(*condition)))
+        .collect();
+    assert_eq!(stored, expected);
+}
+
+// evaluation.py:363-370: each gate's row holds its own rendered reason, without the header the
+// response adds. Python cuts it to 4096 characters (block_audit.py:15); the native row keeps it
+// whole (docs/port/plan-drift.md). One rule blocks per event, so neither event aggregates.
+#[test]
+fn isolated_block_audit_records_each_whole_reason() {
+    let long = "z".repeat(5_000);
+    let Some(rows) = block_rows(
+        vec![
+            block_rule(
+                1,
+                "fixture-rendered",
+                Some("fixture_label == 'sample'"),
+                None,
+                "Declined for {{ fixture_label }}",
+            ),
+            block_rule(
+                2,
+                "fixture-long",
+                Some("fixture_label == 'long'"),
+                None,
+                &long,
+            ),
+        ],
+        Arc::new(before_tool_pass()),
+        HookDecision::Block,
+        &[
+            (
+                json!({"tool_name": "fixture_tool"}),
+                json!({"fixture_label": "sample"}),
+            ),
+            (
+                json!({"tool_name": "fixture_tool"}),
+                json!({"fixture_label": "long"}),
+            ),
+        ],
+    ) else {
+        return;
+    };
+    let stored: Vec<_> = rows
+        .iter()
+        .map(|row| (row.rule_id.as_deref(), row.reason.as_deref()))
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (Some("fixture-rendered"), Some("Declined for sample")),
+            (Some("fixture-long"), Some(long.as_str())),
+        ]
+    );
+}
+
+// event_utils.py:29-54: an MCP call is named by its server and tool, whether native or through
+// the proxy; a blank name is stored as "-". A provider's own field name is normalized first
+// (_normalization_tools.py:254-260).
+#[test]
+fn isolated_block_audit_records_the_tool_identity() {
+    let cases = [
+        (json!({"tool_name": "fixture_tool"}), "fixture_tool"),
+        (
+            json!({"tool_name": "mcp__fixture-server__fixture__lookup"}),
+            "fixture-server:fixture__lookup",
+        ),
+        (
+            json!({
+                "tool_name": "mcp__gobby__call_tool",
+                "mcp_server": "fixture-server",
+                "mcp_tool": "fixture_lookup",
+            }),
+            "fixture-server:fixture_lookup",
+        ),
+        (
+            json!({
+                "tool_name": "mcp__gobby__call_tool",
+                "tool_input": {
+                    "server_name": "fixture-server",
+                    "tool_name": "fixture_write",
+                    "arguments": {},
+                },
+            }),
+            "fixture-server:fixture_write",
+        ),
+        (json!({"function_name": "fixture_alias"}), "fixture_alias"),
+        (json!({}), "-"),
+    ];
+    let events: Vec<_> = cases
+        .iter()
+        .map(|(data, _)| (data.clone(), json!({})))
+        .collect();
+    let Some(rows) = block_rows(
+        vec![block_rule(1, "fixture-block", None, None, "Declined")],
+        Arc::new(before_tool_pass()),
+        HookDecision::Block,
+        &events,
+    ) else {
+        return;
+    };
+    let stored: Vec<_> = rows.iter().map(|row| row.tool_name.as_deref()).collect();
+    let expected: Vec<_> = cases.iter().map(|(_, name)| Some(*name)).collect();
+    assert_eq!(stored, expected);
+}
+
+// evaluation.py:377 reads `current_step` from the live variables, so a rule's write in the same
+// pass counts; block_audit.py stores it stripped, or "-" when it is blank or not text.
+#[test]
+fn isolated_block_audit_records_the_current_step() {
+    let advance = StoredRule {
+        definition: Some(json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "when": "fixture_advance",
+            "effects": [{"type": "set_variable", "variable": "current_step", "value": "fixture-next"}],
+        })),
+        ..block_rule(1, "fixture-advance", None, None, "")
+    };
+    let cases = [
+        (
+            json!({"fixture_advance": false, "current_step": "  fixture-step  "}),
+            "fixture-step",
+        ),
+        (
+            json!({"fixture_advance": false, "current_step": "   "}),
+            "-",
+        ),
+        (json!({"fixture_advance": false, "current_step": 7}), "-"),
+        (json!({"fixture_advance": false}), "-"),
+        (
+            json!({"fixture_advance": true, "current_step": "fixture-step"}),
+            "fixture-next",
+        ),
+    ];
+    let events: Vec<_> = cases
+        .iter()
+        .map(|(variables, _)| (json!({"tool_name": "fixture_tool"}), variables.clone()))
+        .collect();
+    let Some(rows) = block_rows(
+        vec![
+            advance,
+            block_rule(2, "fixture-block", None, None, "Declined"),
+        ],
+        Arc::new(before_tool_pass()),
+        HookDecision::Block,
+        &events,
+    ) else {
+        return;
+    };
+    let stored: Vec<_> = rows.iter().map(|row| row.step.as_str()).collect();
+    let expected: Vec<_> = cases.iter().map(|(_, step)| *step).collect();
+    assert_eq!(stored, expected);
+}
+
+// evaluation.py:371-372: when the final reason names a rule that is no gate, as an aggregate
+// does, one more row holds that name and the whole final reason.
+#[test]
+fn isolated_block_audit_adds_a_row_for_an_aggregated_reason() {
+    let aggregate = "Rule enforced by Gobby: [aggregated:2-gates]\n\
+                     1. [fixture-first] First declined\n\
+                     2. [fixture-second] Second declined";
+    let lifecycle = FinalAnswer {
+        pass: before_tool_pass(),
+        response: HookResponse {
+            decision: HookDecision::Block,
+            reason: Some(aggregate.into()),
+            ..HookResponse::default()
+        },
+        outcome: Outcome::Block,
+    };
+    let Some(rows) = block_rows(
+        vec![
+            block_rule(1, "fixture-first", Some("1 == 1"), None, "First declined"),
+            block_rule(2, "fixture-second", None, None, "Second declined"),
+        ],
+        Arc::new(lifecycle),
+        HookDecision::Block,
+        &[(
+            json!({"tool_name": "fixture_tool"}),
+            json!({"current_step": "fixture-step"}),
+        )],
+    ) else {
+        return;
+    };
+    let row = |rule: &str, condition: &str, reason: &str| BlockRow {
+        rule_id: Some(rule.into()),
+        step: "fixture-step".into(),
+        tool_name: Some("fixture_tool".into()),
+        condition: Some(condition.into()),
+        reason: Some(reason.into()),
+    };
+    assert_eq!(
+        rows,
+        [
+            row("fixture-first", r#""1 == 1""#, "First declined"),
+            row("fixture-second", "-", "Second declined"),
+            row("aggregated:2-gates", "-", aggregate),
+        ]
+    );
+}
+
+// evaluation.py:308,363: rows are written only when the final decision is a block, so a
+// lifecycle that lifts the gates leaves none.
+#[test]
+fn isolated_lifted_block_writes_no_audit_row() {
+    let lifecycle = FinalAnswer {
+        pass: before_tool_pass(),
+        response: HookResponse::default(),
+        outcome: Outcome::MatchedAllow,
+    };
+    let Some(rows) = block_rows(
+        vec![block_rule(1, "fixture-block", None, None, "Declined")],
+        Arc::new(lifecycle),
+        HookDecision::Allow,
+        &[(json!({"tool_name": "fixture_tool"}), json!({}))],
+    ) else {
+        return;
+    };
+    assert!(rows.is_empty(), "{rows:?}");
 }
 
 /// The claim keys task_claim_projection.py:84-95 writes, plus the change-set note; the

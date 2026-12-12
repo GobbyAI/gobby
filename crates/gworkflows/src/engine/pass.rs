@@ -27,6 +27,7 @@ use super::tool_class::ToolClassPolicy;
 
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
+pub(super) const GATE_HEADER: &str = "Rule enforced by Gobby: ";
 
 /// Helpers the caller binds: everything the pass itself does not answer.
 pub trait HelperHost: Send + Sync {
@@ -138,6 +139,14 @@ impl PassDriver {
             data: &data,
             ..*input
         };
+        self.evaluate_normalized(source, input).await
+    }
+
+    pub(super) async fn evaluate_normalized<S: CompiledRuleSource>(
+        &self,
+        source: &S,
+        input: &PassInput<'_>,
+    ) -> Result<PassOutcome, PassError> {
         let load = self.load(source, input.event, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
@@ -243,12 +252,7 @@ impl Run<'_, '_> {
             self.response.reason = Some(
                 gates
                     .iter()
-                    .map(|gate| {
-                        format!(
-                            "Rule enforced by Gobby: [{}]\n{}",
-                            gate.rule_name, gate.reason
-                        )
-                    })
+                    .map(|gate| format!("{GATE_HEADER}[{}]\n{}", gate.rule_name, gate.reason))
                     .collect::<Vec<_>>()
                     .join(GATE_SEPARATOR),
             );
