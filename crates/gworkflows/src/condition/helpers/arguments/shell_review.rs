@@ -2,6 +2,7 @@
 
 use gobby_runtime::classifier::shlex::shell_command_segments;
 
+use crate::condition::helpers::bind;
 use crate::condition::value::Value;
 use crate::condition::{Args, HelperError};
 use crate::normalize::{UV_VALUE_OPTIONS, shell_command_name};
@@ -27,20 +28,12 @@ pub(super) fn evaluate(
     args: &Args,
     predicate: fn(&[String]) -> bool,
 ) -> Result<Value, HelperError> {
-    let command = match (args.positional.as_slice(), args.keywords.as_slice()) {
-        ([command], []) => command,
-        ([], keywords) if keywords.iter().all(|(key, _)| key.as_ref() == "command") => {
-            // The Python evaluator builds a dict of keywords, so the last value wins.
-            &keywords.last().ok_or(HelperError::Exception)?.1
-        }
-        _ => return Err(HelperError::Exception),
-    };
-    let Value::Str(command) = command else {
+    let [Value::Str(command)] = bind(args, &["command"])? else {
         return Ok(Value::Bool(false));
     };
     Ok(Value::Bool(
         !command.trim().is_empty()
-            && shell_command_segments(command)
+            && shell_command_segments(&command)
                 .iter()
                 .any(|segment| predicate(segment)),
     ))
