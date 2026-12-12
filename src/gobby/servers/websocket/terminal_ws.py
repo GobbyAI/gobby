@@ -26,7 +26,7 @@ from gobby.terminals.foreground import (
     shell_cwds,
     shell_pid,
 )
-from gobby.terminals.frame_client import FrameProtocolError, encode_frame
+from gobby.terminals.frame_client import FrameProtocolError, HostFrameAttachRefused, encode_frame
 from gobby.terminals.leases import (
     LifecyclePublicationError,
     SizingDecision,
@@ -90,6 +90,7 @@ PROXY_ATTACH_FAILURE_REASONS: dict[str, str] = {
     "locator_invalid": "attach_locator did not return an AttachLocator",
     "host_unavailable": "opening the proxy frame connection failed",
     "frame_invalid": "proxy frame opener returned an unusable frame",
+    "capacity": "terminal host attachment capacity is full",
     "proxy_start_failed": "proxy frame handshake or relay start failed",
     "host_open_timeout": "opening the proxy frame connection did not finish in time",
     "proxy_start_timeout": "proxy frame handshake did not finish in time",
@@ -755,6 +756,7 @@ class TerminalWsMixin(TerminalWriteMixin):
                 locator=locator,
                 frame=frame,
                 encoding=encoding,
+                handshake_timeout=PROXY_START_SECONDS,
                 terminal=row,
                 reopen=reopen,
                 host_generation=host_generation,
@@ -769,7 +771,11 @@ class TerminalWsMixin(TerminalWriteMixin):
         frame, failure = await self._open_relay_frame(row, locator)
         if frame is None:
             return None
-        failure = await self._hand_off_frame(row, frame, bind_proxy_frame(frame, locator, encoding))
+        failure = await self._hand_off_frame(
+            row,
+            frame,
+            bind_proxy_frame(frame, locator, encoding, handshake_timeout=PROXY_START_SECONDS),
+        )
         return frame if failure is None else None
 
     async def _open_relay_frame(self, row: Any, locator: AttachLocator) -> tuple[Any, str | None]:
@@ -793,15 +799,19 @@ class TerminalWsMixin(TerminalWriteMixin):
     async def _hand_off_frame(
         self, row: Any, frame: Any, start: Coroutine[Any, Any, None]
     ) -> str | None:
-        """Run the frame's handshake step; close the frame unless it succeeds."""
+        """Start the frame attachment and close the frame unless the host acknowledges it."""
         handed_off = False
         try:
-            await asyncio.wait_for(start, PROXY_START_SECONDS)
+            await start
             handed_off = True
         except TimeoutError:
             return _log_proxy_attach_failure(row.id, "proxy_start_timeout")
         except asyncio.CancelledError:
             raise
+        except HostFrameAttachRefused as exc:
+            if exc.code == "capacity":
+                return "capacity"
+            return _log_proxy_attach_failure(row.id, "proxy_start_failed", exc_info=True)
         except Exception:
             return _log_proxy_attach_failure(row.id, "proxy_start_failed", exc_info=True)
         finally:

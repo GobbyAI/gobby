@@ -208,11 +208,14 @@ class ProxyAttachment:
     host_generation: int | None = None
 
 
-async def bind_proxy_frame(frame: Any, locator: AttachLocator, encoding: str) -> None:
+async def bind_proxy_frame(
+    frame: Any, locator: AttachLocator, encoding: str, *, handshake_timeout: float | None
+) -> None:
     """Handshake an opened host frame and attach it to the located terminal."""
     handshake = getattr(frame, "handshake", None)
     if callable(handshake):
-        await handshake(locator, encoding=encoding)
+        async with asyncio.timeout(handshake_timeout):
+            await handshake(locator, encoding=encoding)
     attach = getattr(frame, "attach_terminal", None)
     if callable(attach):
         await attach(locator, reservation_id=None)
@@ -258,11 +261,12 @@ class ProxyHub:
         locator: AttachLocator,
         frame: Any,
         encoding: str,
+        handshake_timeout: float | None = None,
         terminal: Any = None,
         reopen: Callable[[], Awaitable[Any]] | None = None,
         host_generation: int | None = None,
     ) -> None:
-        await bind_proxy_frame(frame, locator, encoding)
+        await bind_proxy_frame(frame, locator, encoding, handshake_timeout=handshake_timeout)
         record = ProxyAttachment(
             terminal_id=terminal_id,
             attachment_id=attachment_id,

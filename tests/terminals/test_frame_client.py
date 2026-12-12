@@ -179,6 +179,9 @@ async def test_frame_client_epoch_attach_and_queue() -> None:
     await client.set_scroll_offset(12)
     await client.detach()
     assert client.attached is False
+    incoming.feed_data(_golden("frame.bin") + _golden("attach_terminal_created.bin"))
+    await client.attach_terminal(locator)
+    assert client.attached
 
     client = FrameClient(asyncio.StreamReader(), _CrossWriter(asyncio.StreamReader()))
     for _ in range(64):
