@@ -205,3 +205,58 @@ fn only_unsupported_link_errors_take_the_fallback() {
         )));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_at_the_archive_path_is_missing_without_waiting() {
+    let temp = tempdir();
+    let pipe = temp.path().join(ARCHIVE_FILES[0]);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo: {made}");
+    let destination = temp.path().join("restored.jsonl");
+    let (sender, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = restore_transcript(&pipe, &destination, &StdPublishOps);
+        sender.send(matches!(outcome, Err(RestoreError::ArchiveMissing)))
+    });
+    let answered = answer.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(answered, Ok(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_archive_is_missing_on_restore() {
+    let temp = tempdir();
+    let target = archive(temp.path());
+    let linked = temp.path().join("linked.jsonl.gz");
+    std::os::unix::fs::symlink(&target, &linked).expect("symlink");
+    let destination = temp.path().join("restored.jsonl");
+    let outcome = restore_transcript(&linked, &destination, &StdPublishOps);
+    assert!(
+        matches!(outcome, Err(RestoreError::ArchiveMissing)),
+        "{outcome:?}"
+    );
+    assert!(!destination.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_fallback_copy_is_readable_only_by_its_owner() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempdir();
+    let staged = temp.path().join("staged");
+    fs::write(&staged, TEXT).expect("staged");
+    let destination = temp.path().join("restored.jsonl");
+    StdPublishOps
+        .copy_new(&staged, &destination)
+        .expect("copied");
+    let mode = fs::metadata(&destination)
+        .expect("destination")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}

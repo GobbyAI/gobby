@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Cursor};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::compare::CompareLog;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
@@ -65,13 +67,24 @@ impl KeyResolver for FixtureKey {
 }
 
 fn front_door(home: &Path, pool: Arc<Pool>, backend: RouteBackend) -> Result<FrontDoor> {
+    front_door_to(home, pool, backend, "127.0.0.1:9".parse()?, None)
+}
+
+fn front_door_to(
+    home: &Path,
+    pool: Arc<Pool>,
+    backend: RouteBackend,
+    target: SocketAddr,
+    compare_log: Option<Arc<CompareLog>>,
+) -> Result<FrontDoor> {
     let auth = AuthState::new(
         "transcript-fixture-proof".into(),
         Some(Arc::new(FixtureKey)),
         home.join("bootstrap.yaml"),
     )?;
-    let mut state = FrontDoorState::new("127.0.0.1:9".parse()?, BackendState::Down, Arc::new(auth))
+    let mut state = FrontDoorState::new(target, BackendState::Down, Arc::new(auth))
         .with_credential_home(home.to_path_buf());
+    state.compare_log = compare_log;
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::new();
     extensions.insert(TranscriptHost::new(Arc::clone(&pool), home.to_path_buf()));
@@ -664,5 +677,347 @@ fn row_backed_reader_clamps_rendered_windows() -> Result<()> {
     })?;
     assert_eq!(actual.len(), 9);
     assert_eq!(actual, expected);
+    Ok(())
+}
+
+/// Name the fixture session's source outside the CLIs whose transcripts are searched for on
+/// disk, so a status read never looks under this user's real home directory. The blocking
+/// client needs a thread outside the test's runtime.
+fn without_disk_discovery(url: &str) -> Result<()> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                connect_readwrite_without_grant(url)?.execute(
+                    "UPDATE sessions SET source = 'fixture' WHERE id = $1",
+                    &[&SESSION],
+                )?;
+                Ok(())
+            })
+            .join()
+            .expect("the source update thread")
+    })
+}
+
+#[cfg(unix)]
+async fn rendered_ids(pool: &Pool, root: &Path, archives: &Path) -> Result<Vec<String>> {
+    let roots = TranscriptRoots {
+        transcript_roots: &[root.to_path_buf()],
+        archive_dir: archives,
+    };
+    let messages = get_rendered_messages(pool, &roots, MACHINE, SESSION, None, 0)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    Ok(messages.into_iter().map(|message| message.id).collect())
+}
+
+/// Operator ruling, 2026-12-11: a final symbolic link is not a regular transcript file, so
+/// status and rendering use the archive, as the raw download does. Python follows the link.
+#[cfg(unix)]
+#[test]
+fn a_linked_live_transcript_falls_through_to_the_archive() -> Result<()> {
+    let text = small_transcript()?;
+    let (before, status, rendered) = row_fixture(&text, async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let root = primary.parent().context("fixture root")?;
+        let archives = home.join("session_transcripts");
+        let before = rendered_ids(&pool, root, &archives).await?;
+        fs::create_dir_all(&archives)?;
+        write_blocked_gzip(
+            &mut Cursor::new(text.as_bytes()),
+            &archives.join("synthetic-session.jsonl.gz"),
+            65536,
+        )?;
+        let empty = root.join("empty.jsonl");
+        fs::write(&empty, "")?;
+        fs::remove_file(primary)?;
+        std::os::unix::fs::symlink(&empty, primary)?;
+
+        let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+        let (_, status) =
+            response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+        let rendered = rendered_ids(&pool, root, &archives).await?;
+        Ok((before, status, rendered))
+    })?;
+    assert!(!before.is_empty(), "the fixture must render messages");
+    assert_eq!(
+        (
+            &status["live_exists"],
+            &status["availability"],
+            &status["parsed_message_count"],
+            rendered,
+        ),
+        (&json!(false), &json!("archive_only"), &json!(2), before)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_archive_counts_as_missing() -> Result<()> {
+    let text = small_transcript()?;
+    let (tool, status, rendered, still_linked) =
+        row_fixture(&text, async |home, pool, primary, url| {
+            without_disk_discovery(url)?;
+            let root = primary.parent().context("fixture root")?;
+            let archives = home.join("session_transcripts");
+            fs::create_dir_all(&archives)?;
+            let target = home.join("elsewhere.jsonl.gz");
+            write_blocked_gzip(&mut Cursor::new(text.as_bytes()), &target, 65536)?;
+            let linked = archives.join("synthetic-session.jsonl.gz");
+            std::os::unix::fs::symlink(&target, &linked)?;
+            fs::remove_file(primary)?;
+
+            let tool = local_tools(home, &pool)?
+                .call(
+                    "gobby-sessions",
+                    "get_transcript_status",
+                    operator(),
+                    json!({"session_id": SESSION}),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+            let (_, status) =
+                response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+            let rendered = rendered_ids(&pool, root, &archives).await?;
+            let still_linked = fs::symlink_metadata(&linked)?.is_symlink();
+            Ok((tool, status, rendered, still_linked))
+        })?;
+    assert_eq!(
+        (
+            &tool["exists"],
+            &status["archive_exists"],
+            &status["availability"],
+            rendered,
+            still_linked,
+        ),
+        (
+            &json!(false),
+            &json!(false),
+            &json!("missing"),
+            Vec::<String>::new(),
+            true
+        )
+    );
+    Ok(())
+}
+
+/// Compare runs the native status read beside Python's, so counting an archive that has no
+/// seek index must not rewrite the archive or publish an index.
+#[test]
+fn archive_status_without_a_seek_index_writes_nothing() -> Result<()> {
+    let text = small_transcript()?;
+    let (status, before, after) = row_fixture(&text, async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let archives = home.join("session_transcripts");
+        fs::create_dir_all(&archives)?;
+        let archive = archives.join("synthetic-session.jsonl.gz");
+        write_blocked_gzip(&mut Cursor::new(text.as_bytes()), &archive, 65536)?;
+        fs::remove_file(archives.join("synthetic-session.jsonl.gz.gobby-gzip-index.json"))?;
+        fs::remove_file(primary)?;
+
+        let files = || -> Result<Vec<_>> {
+            let mut files = Vec::new();
+            for entry in fs::read_dir(&archives)? {
+                let entry = entry?;
+                let metadata = entry.metadata()?;
+                files.push((entry.file_name(), metadata.len(), metadata.modified()?));
+            }
+            files.sort();
+            Ok(files)
+        };
+        let before = files()?;
+        let door = front_door(home, pool, RouteBackend::Native)?;
+        let (_, status) =
+            response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+        Ok((status, before, files()?))
+    })?;
+    assert_eq!(
+        (
+            &status["availability"],
+            &status["content_state"],
+            &status["raw_record_count"],
+            &status["parsed_message_count"],
+        ),
+        (
+            &json!("archive_only"),
+            &json!("messages"),
+            &json!(2),
+            &json!(2)
+        )
+    );
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// Under Compare the native leg answers beside Python's. The stub backend gives the expected
+/// status, so a logged match with a native 200 shows that the native leg counted the archive.
+#[cfg(unix)]
+#[test]
+fn compare_archive_status_matches_and_writes_nothing() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use axum::http::header::CONTENT_TYPE;
+    use gobby_daemon::front_door::compare::{Outcome, Record, log_path};
+
+    let text = small_transcript()?;
+    let expected = json!({
+        "session_id": SESSION.to_string(),
+        "live_exists": false,
+        "archive_exists": true,
+        "availability": "archive_only",
+        "content_state": "messages",
+        "session_source": "fixture",
+        "detected_source": "claude",
+        "source_mismatch": true,
+        "raw_record_count": 2,
+        "parsed_message_count": 2,
+    });
+    let python = expected.to_string();
+    let (answer, log, before, after) = row_fixture(&text, async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let archives = home.join("session_transcripts");
+        fs::create_dir_all(&archives)?;
+        let archive = archives.join("synthetic-session.jsonl.gz");
+        write_blocked_gzip(&mut Cursor::new(text.as_bytes()), &archive, 65536)?;
+        fs::remove_file(archives.join("synthetic-session.jsonl.gz.gobby-gzip-index.json"))?;
+        fs::remove_file(primary)?;
+        // A mode that no archive writer picks, so a rewritten archive cannot keep it by chance.
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o640))?;
+
+        let files = || -> Result<Vec<_>> {
+            let mut files = Vec::new();
+            for entry in fs::read_dir(&archives)? {
+                let entry = entry?;
+                let metadata = entry.metadata()?;
+                files.push((
+                    entry.file_name(),
+                    metadata.permissions().mode() & 0o777,
+                    metadata.modified()?,
+                    fs::read(entry.path())?,
+                ));
+            }
+            files.sort();
+            Ok(files)
+        };
+        let before = files()?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let target = listener.local_addr()?;
+        let stub = axum::Router::new().fallback(move || {
+            let body = python.clone();
+            async move { ([(CONTENT_TYPE, "application/json")], body) }
+        });
+        tokio::spawn(async move { axum::serve(listener, stub).await });
+        let log = Arc::new(CompareLog::open(home)?);
+        let door = front_door_to(home, pool, RouteBackend::Compare, target, Some(log))?;
+        let answer = response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+        Ok((
+            answer,
+            fs::read_to_string(log_path(home))?,
+            before,
+            files()?,
+        ))
+    })?;
+    assert_eq!(answer, (200, expected));
+    let records = log
+        .lines()
+        .map(serde_json::from_str::<Record>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let legs: Vec<_> = records
+        .iter()
+        .map(|record| (record.outcome, record.native_status, record.proxied_status))
+        .collect();
+    assert_eq!(legs, [(Outcome::Match, Some(200), Some(200))]);
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// Presence does not depend on read permission: an unreadable live transcript stays live and
+/// unparseable even when it has a readable archive.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_live_transcript_still_counts_as_live() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let text = small_transcript()?;
+    let status = row_fixture(&text, async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let archives = home.join("session_transcripts");
+        fs::create_dir_all(&archives)?;
+        write_blocked_gzip(
+            &mut Cursor::new(text.as_bytes()),
+            &archives.join("synthetic-session.jsonl.gz"),
+            65536,
+        )?;
+        fs::set_permissions(primary, fs::Permissions::from_mode(0o000))?;
+        let door = front_door(home, pool, RouteBackend::Native)?;
+        let (_, status) =
+            response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+        Ok(status)
+    })?;
+    assert_eq!(
+        (
+            &status["live_exists"],
+            &status["availability"],
+            &status["content_state"],
+        ),
+        (&json!(true), &json!("live"), &json!("unparseable"))
+    );
+    Ok(())
+}
+
+/// The Compare log confirms the native leg ran against the missing archive directory.
+#[test]
+fn reads_without_an_archive_directory_create_nothing() -> Result<()> {
+    use axum::http::header::CONTENT_TYPE;
+    use gobby_daemon::front_door::compare::{Record, log_path};
+
+    let text = small_transcript()?;
+    let (status, raw, tool, log, created) =
+        row_fixture(&text, async |home, pool, primary, url| {
+            without_disk_discovery(url)?;
+            fs::remove_file(primary)?;
+            let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+            let (_, status) =
+                response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+            let raw = request(&door, "GET", SESSION, "transcript").await?.0;
+            let tool = local_tools(home, &pool)?
+                .call(
+                    "gobby-sessions",
+                    "get_transcript_status",
+                    operator(),
+                    json!({"session_id": SESSION}),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let target = listener.local_addr()?;
+            let stub = axum::Router::new()
+                .fallback(|| async { ([(CONTENT_TYPE, "application/json")], "{}") });
+            tokio::spawn(async move { axum::serve(listener, stub).await });
+            let log = Arc::new(CompareLog::open(home)?);
+            let compare = front_door_to(home, pool, RouteBackend::Compare, target, Some(log))?;
+            request(&compare, "GET", SESSION, "transcript/status").await?;
+            let created = home.join("session_transcripts").try_exists()?;
+            Ok((
+                status,
+                raw,
+                tool,
+                fs::read_to_string(log_path(home))?,
+                created,
+            ))
+        })?;
+    assert_eq!(
+        (&status["availability"], raw, &tool["exists"]),
+        (&json!("missing"), 404, &json!(false))
+    );
+    let record: Record = serde_json::from_str(log.trim())?;
+    assert_eq!(
+        (record.native_status, record.proxied_status),
+        (Some(200), Some(200))
+    );
+    assert!(!created, "a read created the archive directory");
     Ok(())
 }
