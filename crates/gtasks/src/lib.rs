@@ -14,6 +14,7 @@ mod ordering;
 pub mod query;
 pub mod refs;
 pub mod search;
+pub mod session_refs;
 pub mod suggest;
 
 pub use graph::{DependencyDirection, dependency_cycles, dependency_tree};

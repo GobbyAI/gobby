@@ -24,7 +24,9 @@ mod peer;
 mod selectors;
 
 pub use dispatch::{DispatchAuthority, InProcessDispatch, InProcessDispatchError};
-pub use json_body::{RepeatedJson, is_py_space, json_media_type, json_text, py_strip};
+pub use json_body::{
+    DecodeError, RepeatedJson, is_py_space, json_decode_error, json_media_type, json_text, py_strip,
+};
 pub use node::{
     ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,
     NodeAdmissionAuthority, NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport,

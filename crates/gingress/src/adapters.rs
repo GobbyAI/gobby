@@ -6,6 +6,8 @@ use crate::envelope::{AdapterDelivery, nonempty_string, python_strip, truthy};
 use self::degradation::{AdapterDegradation, AdapterDegradationKind};
 
 pub mod capabilities;
+pub mod claude;
+pub mod codex;
 pub mod context_delivery;
 pub mod context_limits;
 pub mod degradation;
@@ -310,3 +312,13 @@ pub fn copy_platform_session_metadata(native: &Value, metadata: &mut Map<String,
         metadata.insert(FIELD.to_owned(), Value::String(session_id.to_owned()));
     }
 }
+
+pub mod git;
+
+pub mod acp;
+pub mod grok;
+
+pub mod droid;
+pub mod help_routing;
+
+pub mod agy;

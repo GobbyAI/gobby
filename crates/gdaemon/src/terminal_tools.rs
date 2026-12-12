@@ -146,8 +146,8 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
         let wake = Arc::clone(&self.0);
         let terminate = Arc::clone(&self.0);
         ToolServer::new(
-            "gobby-sessions",
-            "Session management tools",
+            gobby_sessions::mcp::SERVER,
+            gobby_sessions::mcp::SERVER_DESCRIPTION,
             vec![
                 ToolDefinition::new(
                     "capture_output",

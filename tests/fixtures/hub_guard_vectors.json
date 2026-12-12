@@ -12,6 +12,7 @@
     60890,
     60891,
     60892,
+    60893,
     60987,
     60988,
     60990,
@@ -24,6 +25,10 @@
     60997,
     60998,
     60999
+  ],
+  "test_hub_ports": [
+    60892,
+    60893
   ],
   "vectors": [
     {
@@ -248,9 +253,9 @@
       "url": "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_test",
       "env": {},
       "profile": null,
-      "expect": "refuse",
-      "mode": "",
-      "rule": "R3"
+      "expect": "accept",
+      "mode": "test_hub",
+      "rule": ""
     },
     {
       "id": "V23",
@@ -662,6 +667,41 @@
       "rule": "R3",
       "expected_dbname": "gobby_harness_4242_0123456789ab",
       "expected_schema": "x"
+    },
+    {
+      "id": "V54",
+      "op": "check",
+      "url": "postgresql://gobby_test:gobby_test@127.0.0.1:60894/gobby_test",
+      "env": {},
+      "profile": null,
+      "expect": "refuse",
+      "mode": "",
+      "rule": "R3"
+    },
+    {
+      "id": "V55",
+      "op": "derive",
+      "url": "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_test",
+      "env": {},
+      "profile": null,
+      "expect": "accept",
+      "mode": "test_hub",
+      "rule": "",
+      "pid": 4242,
+      "run_suffix": "0123456789ab",
+      "derived_dbname": "gobby_harness_4242_0123456789ab"
+    },
+    {
+      "id": "V56",
+      "op": "check_derived",
+      "url": "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_harness_4242_0123456789ab",
+      "env": {},
+      "profile": null,
+      "expect": "accept",
+      "mode": "test_hub",
+      "rule": "",
+      "expected_dbname": "gobby_harness_4242_0123456789ab",
+      "expected_schema": null
     }
   ]
 }

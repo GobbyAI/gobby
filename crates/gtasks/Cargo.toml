@@ -53,3 +53,7 @@ path = "tests/detail.rs"
 [[test]]
 name = "mcp"
 path = "tests/mcp.rs"
+
+[[test]]
+name = "session_refs"
+path = "tests/session_refs.rs"

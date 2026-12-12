@@ -3,10 +3,14 @@
 use std::io;
 use std::sync::Arc;
 
+use chrono::{TimeDelta, Utc};
 pub use gobby_core::periodic::NativeContext;
+use gobby_core::postgres_pool::Pool;
 
 use crate::periodic::agent_monitor;
-use crate::periodic::registry::{CapturedCadence, GroupSpec, NativeStep, ReadyReceipt};
+use crate::periodic::registry::{
+    CapturedCadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop, ReadyReceipt,
+};
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
 
@@ -152,6 +156,53 @@ fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     )?)))
 }
 
+pub const LOOP_PROGRESS_CLEANUP: &str = "loop-progress-cleanup";
+
+/// The cut the loop list gives the cleanup step.
+const PROGRESS_CLEANUP_CUT: &str = "CP-WAVE2-CUT";
+
+struct LoopProgressCleanup(Arc<Pool>);
+
+impl NativeStep for LoopProgressCleanup {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let pool = Arc::clone(&self.0);
+        Box::pin(async move {
+            let cutoff = Utc::now() - TimeDelta::days(7);
+            match gobby_sessions::progress::prune_older_than(&pool, cutoff).await {
+                Ok(deleted) => {
+                    if deleted > 0 {
+                        tracing::info!(deleted, "pruned old loop progress events");
+                    }
+                    NativeOutcome {
+                        ok: true,
+                        error: None,
+                        next_delay: None,
+                    }
+                }
+                Err(error) => NativeOutcome {
+                    ok: false,
+                    error: Some(error.to_string()),
+                    next_delay: None,
+                },
+            }
+        })
+    }
+}
+
+fn progress_cleanup(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let pool = context
+        .family
+        .and_then(|family| family.serve_pool())
+        .ok_or_else(|| io::Error::other("Sessions serve pool is unavailable"))?;
+    Ok(Arc::new(LoopProgressCleanup(pool)))
+}
+
+/// Accepts only [`PROGRESS_CLEANUP_CUT`]. It adds no second switch: the sessions family's
+/// Native backend activates the cut.
+fn progress_cleanup_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == PROGRESS_CLEANUP_CUT
+}
+
 /// Every native step, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
@@ -163,4 +214,12 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         runtime_rotation::step,
     )
     .cut(runtime_rotation::ROTATION_CUT, runtime_rotation::cut_active),
+    NativeEntry::existing(
+        LOOP_PROGRESS_CLEANUP,
+        LOOP_PROGRESS_CLEANUP,
+        Some("sessions"),
+        true,
+        progress_cleanup,
+    )
+    .cut(PROGRESS_CLEANUP_CUT, progress_cleanup_cut_active),
 ];

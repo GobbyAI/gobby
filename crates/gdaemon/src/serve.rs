@@ -414,9 +414,15 @@ where
             form,
         );
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
+            .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
+        if let Some(port) = composer_release.clone() {
+            extensions.insert(port);
+        }
         let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
+            composer_release,
             worker_ops: supervisor.worker_ops(),
         })?;
         let policy = mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch()));
@@ -440,6 +446,13 @@ where
             ),
         ));
         extensions.insert(tools);
+        extensions.insert(crate::front_door::sessions::status_worker(
+            supervisor.exchange_watch(),
+        ));
+        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
+            Arc::clone(&pool),
+            home.to_owned(),
+        ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());

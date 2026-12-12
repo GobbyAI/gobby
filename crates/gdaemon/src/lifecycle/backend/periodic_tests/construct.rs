@@ -9,6 +9,7 @@ use gobby_core::family::{
     config_channel,
 };
 use gobby_core::periodic::NativeStep;
+use gobby_core::postgres_pool::Pool;
 use serde_json::Map;
 
 use super::*;
@@ -33,8 +34,9 @@ impl FramePublisher for NoFrames {
     }
 }
 
-/// A family context publishing [`REVISION`], holding [`SyntheticService`] when `service`.
-fn family(home: &Path, service: bool) -> FamilyContext {
+/// A family context publishing [`REVISION`] over `serve_pool`, holding [`SyntheticService`]
+/// when `service`.
+pub(super) fn family(home: &Path, service: bool, serve_pool: Option<Arc<Pool>>) -> FamilyContext {
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision: REVISION,
         active_values: Arc::new(Map::new()),
@@ -48,7 +50,7 @@ fn family(home: &Path, service: bool) -> FamilyContext {
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: None,
+        serve_pool,
         config,
         home: home.to_owned(),
         degraded: DegradedServices::default(),
@@ -81,7 +83,7 @@ fn lease_with(
     service: bool,
 ) -> (Arc<Registry>, String) {
     let home = lease_home(HUB_BOOTSTRAP);
-    let family = family(home.path(), service);
+    let family = family(home.path(), service, None);
     let entries = [NativeEntry::existing(
         SWEEP_GROUP,
         SWEEP_STEP,

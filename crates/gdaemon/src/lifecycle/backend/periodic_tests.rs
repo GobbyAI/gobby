@@ -2736,6 +2736,69 @@ fn credential_rotation_unbound_under_compare() {
 }
 
 #[test]
+fn loop_progress_cleanup_replaces_python_only_for_elected_hub_sessions() {
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+
+    let pool = Arc::new(
+        Pool::build(
+            LEASE_DATABASE_URL,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-loop-progress-cleanup-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("lazy serve pool"),
+    );
+    let step = crate::periodic::natives::LOOP_PROGRESS_CLEANUP;
+    for (mode, elected, available, native) in [
+        (HUB_BOOTSTRAP, true, true, true),
+        (HUB_BOOTSTRAP, false, true, false),
+        (HUB_BOOTSTRAP, true, false, false),
+        (NODE_BOOTSTRAP, true, true, false),
+    ] {
+        let home = lease_home(mode);
+        let families = if elected {
+            BTreeSet::from(["sessions"])
+        } else {
+            BTreeSet::new()
+        };
+        let family = construct::family(home.path(), false, available.then(|| Arc::clone(&pool)));
+        let (registry, _) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            Some(&family),
+            false,
+        );
+        let groups = registry.groups();
+        let group = groups
+            .iter()
+            .find(|group| group.group == step)
+            .expect("loop progress cleanup group");
+        let segment = if native {
+            SegmentSpec::Native {
+                step: step.to_owned(),
+                skip_rest_on_error: false,
+                error_scope: "pass".to_owned(),
+            }
+        } else {
+            SegmentSpec::Python {
+                steps: vec![step.to_owned()],
+            }
+        };
+        assert_eq!(group.segments, [segment]);
+        assert_eq!(
+            registry.bound_natives().iter().any(|name| name == step),
+            native
+        );
+        assert_eq!(group.cadence.first_run, Duration::ZERO);
+        assert_eq!(group.cadence.next, Duration::from_secs(86_400));
+    }
+}
+
+#[test]
 fn credential_rotation_binds_under_native_on_hub_and_node() {
     let backend = gobby_core::bootstrap::RouteBackend::Native;
     assert_eq!(rotation_lease(HUB_BOOTSTRAP, backend), (true, true));
