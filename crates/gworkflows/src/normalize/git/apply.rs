@@ -188,35 +188,69 @@ pub(crate) fn classify_git_apply<B: NodeCheckoutBackend>(
     scope: ApplyRewriteScope,
     reads: &CheckoutReads<'_, B>,
 ) -> ShellSegmentMetadata {
-    let mut unknown_write = ShellSegmentMetadata::new(SegmentKind::Write);
-    unknown_write.repo_mutation = true;
+    match apply_without_patch(arguments, unknown_selector) {
+        Ok((flags, operands)) => {
+            classify_patch_apply(&flags, &operands, arguments, git_cwd, root, scope, reads)
+        }
+        Err(metadata) => *metadata,
+    }
+}
+
+fn unknown_write() -> ShellSegmentMetadata {
+    let mut metadata = ShellSegmentMetadata::new(SegmentKind::Write);
+    metadata.repo_mutation = true;
+    metadata
+}
+
+/// The verdict of a `git apply` that reads no patch, or the flags and operands of one
+/// whose scope depends on its patch. A caller looks up the checkout root only for the
+/// latter, since the root serves only the patch proof.
+pub(crate) fn apply_without_patch(
+    arguments: &[String],
+    unknown_selector: bool,
+) -> Result<(BTreeSet<String>, Vec<String>), Box<ShellSegmentMetadata>> {
     let Some((flags, operands)) = git_apply_options(arguments) else {
-        return unknown_write;
+        return Err(Box::new(unknown_write()));
     };
     if unknown_selector {
-        return unknown_write;
+        return Err(Box::new(unknown_write()));
     }
     let has = |names: &[&str]| names.iter().any(|name| flags.contains(*name));
     if has(&["-h", "--help"]) {
-        return ShellSegmentMetadata::new(SegmentKind::Execute);
+        return Err(Box::new(ShellSegmentMetadata::new(SegmentKind::Execute)));
     }
     // This writes a separate index file even in inspection modes; its destination
     // stays unproven.
     if has(&["--build-fake-ancestor"]) {
-        return unknown_write;
+        return Err(Box::new(unknown_write()));
     }
     if !has(&["--apply"]) && has(&["--check", "--stat", "--numstat", "--summary"]) {
-        return ShellSegmentMetadata::new(SegmentKind::Execute);
+        return Err(Box::new(ShellSegmentMetadata::new(SegmentKind::Execute)));
     }
     if has(&["--reject"]) {
         // Rejected hunks create worktree .rej files even with --cached.
-        return unknown_write;
+        return Err(Box::new(unknown_write()));
     }
-    if has(&["--cached"]) {
+    Ok((flags, operands))
+}
+
+/// The rest of [`classify_git_apply`] for a `git apply` that
+/// [`apply_without_patch`] leaves to its patch.
+pub(crate) fn classify_patch_apply<B: NodeCheckoutBackend>(
+    flags: &BTreeSet<String>,
+    operands: &[String],
+    arguments: &[String],
+    git_cwd: Option<&str>,
+    root: Option<&Path>,
+    scope: ApplyRewriteScope,
+    reads: &CheckoutReads<'_, B>,
+) -> ShellSegmentMetadata {
+    let unknown_write = unknown_write();
+    if flags.contains("--cached") {
         // Only a validated literal patch has a known scope: it is rewritten to the bytes
         // checked here. Any other --cached apply lets git read the patch path at run time.
         let Some((text, patch)) =
-            validated_patch_text(&operands, arguments, git_cwd, root, scope, reads)
+            validated_patch_text(operands, arguments, git_cwd, root, scope, reads)
         else {
             return unknown_write;
         };
@@ -225,7 +259,7 @@ pub(crate) fn classify_git_apply<B: NodeCheckoutBackend>(
         metadata.extra = Some(checked_extra(text, &patch));
         return metadata;
     }
-    literal_patch_write(&flags, &operands, arguments, git_cwd, root, scope, reads)
+    literal_patch_write(flags, operands, arguments, git_cwd, root, scope, reads)
         .unwrap_or(unknown_write)
 }
 

@@ -11,6 +11,7 @@ mod common;
 #[cfg(unix)]
 mod admin_lifecycle;
 mod fixture_database;
+mod hook_session_end_termination;
 
 #[path = "fixtures/host_process.rs"]
 mod host_process_fixture;
@@ -67,8 +68,15 @@ mod ag4_checkouts_admission;
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 
+#[path = "auth_family.rs"]
+mod auth_family;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
+
+#[cfg(unix)]
+#[path = "child_watchdog.rs"]
+mod child_watchdog;
 
 #[path = "cli_contract.rs"]
 mod cli_contract;
@@ -120,8 +128,34 @@ mod full_daemon_session_token;
 #[path = "heartbeat.rs"]
 mod heartbeat;
 
+#[path = "hook_execution.rs"]
+mod hook_execution;
+
+#[path = "hooks_ingress.rs"]
+mod hooks_ingress;
+
+#[path = "hooks_webhooks.rs"]
+mod hooks_webhooks;
+
 #[path = "http_contracts.rs"]
 mod http_contracts;
+
+#[path = "sessions_artifact_dispatch.rs"]
+mod sessions_artifact_dispatch;
+
+#[path = "sessions_message_dispatch.rs"]
+mod sessions_message_dispatch;
+
+#[path = "sessions_lookup.rs"]
+mod sessions_lookup;
+mod sessions_readonly;
+mod sessions_reads;
+
+#[path = "sessions_ports.rs"]
+mod sessions_ports;
+
+#[path = "sessions_transcripts.rs"]
+mod sessions_transcripts;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;
@@ -176,6 +210,9 @@ mod mcp_gw2_agent;
 
 #[path = "mcp_gw2_harness.rs"]
 mod mcp_gw2_harness;
+
+#[path = "mcp_gw2_native.rs"]
+mod mcp_gw2_native;
 
 #[path = "mcp_gw2_replay.rs"]
 mod mcp_gw2_replay;
@@ -286,6 +323,8 @@ mod recovery_serve;
 #[path = "release_workflow.rs"]
 mod release_workflow;
 
+mod route_fallback;
+
 #[path = "run_modes.rs"]
 mod run_modes;
 
@@ -323,6 +362,15 @@ mod startup_readiness_config;
 #[cfg(unix)]
 mod startup_sequence;
 
+#[path = "tasks_read.rs"]
+mod tasks_read;
+
+mod terminal_family_inventory;
+#[cfg(unix)]
+mod terminal_family_tools;
+mod terminal_family_writes;
+mod terminal_family_ws;
+
 #[path = "tpl_agent_http.rs"]
 mod tpl_agent_http;
 
@@ -331,6 +379,16 @@ mod tpl_retention;
 
 #[path = "tpl_startup.rs"]
 mod tpl_startup;
+
+#[path = "ui_dispatch.rs"]
+mod ui_dispatch;
+
+#[path = "ui_lifecycle.rs"]
+#[cfg(unix)]
+mod ui_lifecycle;
+
+#[cfg(unix)]
+mod webui_replay;
 
 #[path = "waivers.rs"]
 mod waivers;

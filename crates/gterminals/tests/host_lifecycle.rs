@@ -9,16 +9,24 @@ use std::time::Duration;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_terminals::control::ControlClient;
 use gobby_terminals::family::{RouteLatch, SupervisorMode, TerminalFamily, WsRoutes};
+use gobby_terminals::frames::{
+    ClientMessage, FrameError, RenderEncoding, ServerMessage, TerminalFrame, decode_frame,
+    encode_frame,
+};
 use gobby_terminals::host::PostgresEpochAuthority;
 use gobby_terminals::host::READY_DEADLINE;
 use gobby_terminals::host::{
     EpochAuthority, EpochBinding, HostFailure, HostOptions, HostStatus, HostSupervisor,
 };
+use gobby_terminals::repository::{State, Terminal};
+use gobby_terminals::ws::{AttachFailure, EffectUnavailable, HostAttach, Locator};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
+
+use super::common::terminal;
 
 struct Rows(Vec<EpochBinding>);
 
@@ -84,6 +92,7 @@ impl HostFixture {
                     let mut reader = BufReader::new(reader);
                     let mut line = String::new();
                     let mut pings = 0;
+                    let mut snapshots = 0;
                     loop {
                         line.clear();
                         if reader.read_line(&mut line).await.unwrap() == 0 {
@@ -110,11 +119,24 @@ impl HostFixture {
                                 _ => {
                                     assert_eq!(request["control_token"], "fixture-token");
                                     json!({"ok": true, "protocol_version": protocol,
-                                        "host_epoch": "epoch-E", "version": "fixture", "capabilities": []})
+                                        "host_epoch": "epoch-E", "version": "fixture",
+                                        "capabilities": ["terminal_theme"]})
                                 }
                             },
-                            "ping" => json!({"ok": true, "host_epoch": "epoch-E",
+                            "ping" => json!({"ok": true, "host_epoch": "epoch-E", "generation": 2,
                                 "version": "fixture", "host_pid": if bad_pid { pid + 1 } else { pid }}),
+                            "snapshot" => {
+                                snapshots += 1;
+                                match request["host_terminal_id"].as_str().unwrap() {
+                                    "gone" => json!({"ok": false, "error": "not_found"}),
+                                    "busy-once" if snapshots == 1 => {
+                                        json!({"ok": false, "error": "capture_busy"})
+                                    }
+                                    _ => json!({"ok": true, "mode": request["mode"],
+                                        "text": "scrollback", "truncated": false,
+                                        "dropped_bytes": 0, "total_bytes": 10}),
+                                }
+                            }
                             method => panic!("lifecycle must not mutate host: {method}"),
                         };
                         reply["id"] = request["id"].clone();
@@ -337,6 +359,172 @@ async fn adoption_result_subtypes_are_exhaustive() {
     assert!(supervisor.retry_armed());
     supervisor.stop().await;
     assert!(host.alive());
+}
+
+/// A live row on the fixture host.
+fn hosted(host_terminal_id: &str) -> Terminal {
+    Terminal {
+        state: State::Live,
+        host_epoch: Some("epoch-E".into()),
+        locator: Some(json!({"host_terminal_id": host_terminal_id})),
+        ..terminal()
+    }
+}
+
+#[tokio::test]
+async fn attach_locates_a_terminal_on_the_live_host() {
+    let host = HostFixture::new(None, 1, false).await;
+    let attach = HostAttach::new(host.options());
+    assert_eq!(
+        attach.locate(&hosted("pane")).await,
+        Ok(Locator {
+            host_epoch: "epoch-E".into(),
+            generation: Some(2),
+            frame_socket: host.dir.path().join("gterm-frames.sock"),
+            host_terminal_id: Some("pane".into()),
+            capabilities: vec!["terminal_theme".into()],
+        })
+    );
+
+    let mut stale = hosted("pane");
+    stale.host_epoch = Some("epoch-D".into());
+    let mut unhosted = hosted("pane");
+    unhosted.host_epoch = None;
+    let mut unreadable = hosted("pane");
+    unreadable.locator = Some(json!({"host_terminal_id": 7}));
+    for (row, failure) in [
+        (stale, AttachFailure::HostEpochStale),
+        (unhosted, AttachFailure::HostNotReady),
+        (unreadable, AttachFailure::LocatorFailed),
+    ] {
+        assert_eq!(attach.locate(&row).await, Err(failure));
+    }
+}
+
+/// A relay retries only a host that accepts and stays silent.
+#[tokio::test]
+async fn attach_tells_a_silent_host_from_an_absent_one() {
+    let absent = TempDir::new().unwrap();
+    let options = HostOptions {
+        socket_dir: absent.path().to_owned(),
+        ..HostOptions::default()
+    };
+    let refusing = HostFixture::new(Some("unauthenticated"), 1, false).await;
+    let silent = HostFixture::new(Some("stall"), 1, false).await;
+    for (options, failure) in [
+        (options, AttachFailure::HostUnavailable),
+        (refusing.options(), AttachFailure::HostUnavailable),
+        (silent.options(), AttachFailure::HostNotReady),
+    ] {
+        let located = HostAttach::new(options).locate(&hosted("pane")).await;
+        assert_eq!(located, Err(failure));
+    }
+}
+
+#[tokio::test]
+async fn attach_history_retries_a_busy_capture_and_is_empty_for_a_gone_terminal() {
+    let host = HostFixture::new(None, 1, false).await;
+    let attach = HostAttach::new(host.options());
+    let busy = attach.history(&hosted("busy-once"), 500).await.unwrap();
+    assert_eq!(
+        (busy.mode.as_str(), busy.text.as_str()),
+        ("ansi", "scrollback")
+    );
+    let gone = attach.history(&hosted("gone"), 500).await.unwrap();
+    assert_eq!((gone.text.as_str(), gone.total_bytes), ("", Some(0)));
+    let mut stale = hosted("pane");
+    stale.host_epoch = Some("epoch-D".into());
+    assert_eq!(attach.history(&stale, 500).await, Err(EffectUnavailable));
+}
+
+async fn read_client_message(stream: &mut UnixStream) -> ClientMessage {
+    let mut frame = vec![0; 4];
+    stream.read_exact(&mut frame).await.unwrap();
+    let length = u32::from_le_bytes(frame[..4].try_into().unwrap());
+    frame.resize(4 + usize::try_from(length).unwrap(), 0);
+    stream.read_exact(&mut frame[4..]).await.unwrap();
+    decode_frame(&frame).unwrap()
+}
+
+#[tokio::test]
+async fn attach_opens_an_authenticated_frame_stream() {
+    let home = TempDir::new().unwrap();
+    std::fs::write(
+        home.path().join("bootstrap.yaml"),
+        "api_key: fixture-secret\n",
+    )
+    .unwrap();
+    let options = HostOptions {
+        socket_dir: home.path().to_owned(),
+        gobby_home: Some(home.path().to_owned()),
+        ..HostOptions::default()
+    };
+    let locator = Locator {
+        host_epoch: "epoch-E".into(),
+        generation: Some(2),
+        frame_socket: home.path().join("gterm-frames.sock"),
+        host_terminal_id: Some("pane".into()),
+        capabilities: Vec::new(),
+    };
+    let attach = HostAttach::new(options);
+    let absent = attach.open(&locator, RenderEncoding::TerminalAnsi).await;
+    assert_eq!(absent.err(), Some(AttachFailure::HostUnavailable));
+
+    let listener = UnixListener::bind(&locator.frame_socket).unwrap();
+    let output = ServerMessage::Terminal(TerminalFrame {
+        seq: 1,
+        width: 80,
+        height: 24,
+        full: true,
+        bytes: b"output".to_vec(),
+    });
+    let sent = encode_frame(&output).unwrap();
+    let payload = sent[4..].to_vec();
+    let server = tokio::spawn(async move {
+        for epoch in ["epoch-E", "epoch-D"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let ClientMessage::Hello {
+                encoding,
+                local_token,
+                cols,
+                rows,
+                ..
+            } = read_client_message(&mut stream).await
+            else {
+                panic!("a frame connection starts with a hello");
+            };
+            assert_eq!(encoding, RenderEncoding::TerminalAnsi);
+            assert_eq!(local_token, "fixture-secret");
+            assert_eq!((cols, rows), (80, 24));
+            let welcome = ServerMessage::Welcome {
+                host_epoch: epoch.into(),
+            };
+            let welcome = encode_frame(&welcome).unwrap();
+            stream.write_all(&welcome).await.unwrap();
+            if epoch == "epoch-E" {
+                assert_eq!(
+                    read_client_message(&mut stream).await,
+                    ClientMessage::AttachTerminal {
+                        host_terminal_id: "pane".into(),
+                        reservation_id: None,
+                    }
+                );
+                stream.write_all(&sent).await.unwrap();
+            }
+        }
+    });
+    let mut stream = attach
+        .open(&locator, RenderEncoding::TerminalAnsi)
+        .await
+        .unwrap();
+    let frame = stream.recv().await.unwrap();
+    assert_eq!(frame.message, output);
+    assert_eq!(frame.raw, payload);
+    assert!(matches!(stream.recv().await, Err(FrameError::Closed)));
+
+    let replaced = attach.open(&locator, RenderEncoding::TerminalAnsi).await;
+    assert_eq!(replaced.err(), Some(AttachFailure::ProxyStartFailed));
+    server.await.unwrap();
 }
 
 #[tokio::test]

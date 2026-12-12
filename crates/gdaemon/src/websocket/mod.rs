@@ -17,7 +17,7 @@ pub mod registry;
 mod scheduler;
 pub mod subscriptions;
 pub mod transport;
-mod transport_support;
+pub(crate) mod transport_support;
 
 #[cfg(test)]
 mod connection_tests;

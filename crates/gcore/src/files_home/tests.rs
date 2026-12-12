@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use super::hook::{Action, Hook, Point};
 use super::{
-    Cancel, CaptureStep, Durability, FilesHome, FilesHomeError, Identity, Published, RelPath,
-    Unlinked, Untrusted,
+    Cancel, CaptureStep, Durability, FilesHome, FilesHomeError, Identity, Published,
+    ReadOnlyFilesHome, RelPath, Unlinked, Untrusted,
 };
 
 const OLD_BYTES: &[u8] = b"predecessor bytes\n";
@@ -1589,5 +1589,119 @@ fn rel_path_refuses_absolute_empty_dot_dotdot_nul_and_empty_components() {
         acceptances,
         accepted.iter().map(|raw| (*raw, true)).collect::<Vec<_>>(),
         "each plain relative path is accepted unchanged"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read-only hold.
+// ---------------------------------------------------------------------------------------------
+
+/// A read-only hold of a trusted root creates nothing beside it: no capture directory appears.
+#[test]
+fn read_only_hold_creates_no_capture_directory() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let before = names(&base.join("parent"));
+
+    let held = ReadOnlyFilesHome::hold(&root);
+
+    assert!(
+        held.is_ok(),
+        "a 0700 root under a 0755 parent is held read-only: {held:?}"
+    );
+    assert_eq!(
+        names(&base.join("parent")),
+        before,
+        "the read-only hold leaves the root's parent unchanged"
+    );
+}
+
+/// A read-only hold reads an admitted regular file below the root.
+#[test]
+fn read_only_hold_reads_an_admitted_regular_file() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    dir_with_mode(&root.join("sub"), 0o700);
+    fs::write(root.join("sub").join("f.txt"), OLD_BYTES).expect("a file");
+
+    let outcome = ReadOnlyFilesHome::hold(&root).and_then(|home| {
+        let file = home.open_read(&rel("sub/f.txt"))?;
+        let mut out = Vec::new();
+        home.read_range(&file, 0..file.len(), &mut out)?;
+        Ok(out)
+    });
+
+    assert_eq!(
+        outcome.map_err(|error| error.to_string()),
+        Ok(OLD_BYTES.to_vec()),
+        "the admitted file's bytes are read whole"
+    );
+}
+
+/// A read-only hold keeps the root and ancestor writer boundary: an open root, a symlinked root
+/// and a root under a writable non-sticky parent are refused as `hold` refuses them.
+#[test]
+fn read_only_hold_keeps_the_root_and_ancestor_boundary() {
+    let (_temp, base) = scratch();
+    let open = dir_with_mode(&base.join("open"), 0o755);
+    let target = private_root(&base);
+    let link = base.join("parent").join("link");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink the root");
+    let writable = dir_with_mode(&base.join("writable"), 0o755);
+    let under = dir_with_mode(&writable.join("root"), 0o700);
+    fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).expect("chmod parent");
+
+    let outcomes = [&open, &link, &under].map(|path| {
+        ReadOnlyFilesHome::hold(path)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
+
+    assert_eq!(
+        outcomes,
+        [
+            Err(FilesHomeError::Untrusted(Untrusted::RootMode).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::NotDirectory).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::AncestorWritable).to_string()),
+        ],
+        "open root: RootMode; symlinked root: NotDirectory; writable parent: AncestorWritable"
+    );
+}
+
+/// A read-only hold admits only a regular single-link leaf: a symlink, a second hard link and a
+/// FIFO are refused, and the FIFO open never blocks.
+#[test]
+fn read_only_hold_refuses_a_symlink_hard_linked_or_non_regular_leaf() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let secret = base.join("secret.txt");
+    fs::write(&secret, OLD_BYTES).expect("a file outside the root");
+    std::os::unix::fs::symlink(&secret, root.join("link")).expect("a leaf symlink");
+    fs::write(root.join("f.txt"), OLD_BYTES).expect("a file");
+    fs::hard_link(root.join("f.txt"), root.join("g.txt")).expect("a hard link");
+    mkfifo(&root.join("fifo"));
+    let (sender, receiver) = mpsc::channel();
+    let held_root = root.clone();
+    std::thread::spawn(move || {
+        let outcome = ReadOnlyFilesHome::hold(&held_root).map(|home| {
+            ["link", "g.txt", "fifo"].map(|name| {
+                home.open_read(&rel(name))
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+        });
+        let _ = sender.send(outcome.map_err(|error| error.to_string()));
+    });
+
+    let outcome = receiver.recv_timeout(Duration::from_secs(10));
+
+    assert_eq!(
+        outcome,
+        Ok(Ok([
+            Err(FilesHomeError::Symlink.to_string()),
+            Err(FilesHomeError::HardLinked.to_string()),
+            Err(FilesHomeError::NotRegular.to_string()),
+        ])),
+        "symlink: Symlink; second link: HardLinked; FIFO: NotRegular, promptly"
     );
 }

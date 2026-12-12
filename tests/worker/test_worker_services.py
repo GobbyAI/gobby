@@ -13,7 +13,7 @@ import contextlib
 import logging
 import socket
 import threading
-from collections.abc import Awaitable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,6 +23,7 @@ import pytest
 from fastapi import FastAPI
 
 from gobby.app_context import ServiceContainer, clear_app_context, set_app_context
+from gobby.config.app import DaemonConfig
 from gobby.runner import GobbyRunner, run_gobby
 from gobby.runner_init.services import _build_message_processor
 from gobby.runner_lifecycle_shutdown import _cancel_periodic_tasks
@@ -33,7 +34,7 @@ from gobby.storage.workspace_pane_labels import clear_pane_label
 from gobby.worker import services
 from gobby.worker.channel import WorkerBoot
 from gobby.worker.decode import Bool, StrArray
-from gobby.worker.gate import owner_scope
+from gobby.worker.gate import clear_in_worker, mark_in_worker, owner_scope
 from gobby.worker.ops import OPS, resolve
 
 pytestmark = pytest.mark.unit
@@ -226,6 +227,58 @@ async def test_code_index_tasks_runs_only_when_bm25_is_ready(
     started = await _invoke(runner, "code_index_tasks", bm25_ready=True)
     assert started["ran"] is True
     start_spies["code_index_tasks"].assert_called_once()
+
+
+@pytest.fixture
+def marked_worker() -> Iterator[None]:
+    mark_in_worker()
+    try:
+        yield
+    finally:
+        clear_in_worker()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("marked_worker")
+async def test_code_index_tasks_start_the_sync_worker_and_no_maintenance_loop_in_a_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker runs maintenance as its periodic group, so this entry starts no second loop."""
+    started: list[str] = []
+
+    def recording(name: str) -> Callable[..., Awaitable[None]]:
+        async def loop(**_kwargs: object) -> None:
+            started.append(name)
+
+        return loop
+
+    monkeypatch.setattr(
+        "gobby.code_index.maintenance.code_index_maintenance_loop", recording("maintenance")
+    )
+    monkeypatch.setattr("gobby.code_index.sync_worker.sync_worker_loop", recording("sync"))
+    active = DaemonConfig()
+    runner = SimpleNamespace(
+        _shutdown_requested=False,
+        http_server=SimpleNamespace(
+            services=SimpleNamespace(shutdown_in_progress=False, startup_ready=True)
+        ),
+        bootstrap_config=_run_mode_config(),
+        config_runtime=SimpleNamespace(
+            capture=lambda: SimpleNamespace(snapshot=SimpleNamespace(active=active))
+        ),
+        code_indexer=SimpleNamespace(storage=object(), run_db=object()),
+        text_generation_service=None,
+    )
+
+    outcome = await _invoke(runner, "code_index_tasks", bm25_ready=True)
+    await asyncio.gather(
+        *(task for task in (runner._code_index_task, runner._sync_worker_task) if task is not None)
+    )
+
+    assert outcome["ran"] is True
+    assert "errors" not in outcome
+    assert started == ["sync"]
+    assert runner._code_index_task is None
 
 
 HUB_ONLY_ENTRIES = frozenset({"code_index_bm25", "expansion_cleanup", "vector_store"})

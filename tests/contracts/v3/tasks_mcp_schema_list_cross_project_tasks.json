@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_list_cross_project_tasks",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:fd1cc9cacd0d9bf6ce358ba8975d7049b4727f28"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-hub",
+      "tool_name": "list_cross_project_tasks",
+      "project_id": "09270f94-a00c-5175-9491-b414417b8302"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"list_cross_project_tasks\",\n    \"description\": \"Query tasks across all projects in the hub database.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"state\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"open\",\n            \"in_progress\",\n            \"blocked\",\n            \"needs_human\",\n            \"escalated\",\n            \"deferred\",\n            \"closed\"\n          ]\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 50\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "list_cross_project_tasks",
+          "description": "Query tasks across all projects in the hub database.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "open",
+                  "in_progress",
+                  "blocked",
+                  "needs_human",
+                  "escalated",
+                  "deferred",
+                  "closed"
+                ]
+              },
+              "limit": {
+                "type": "integer",
+                "default": 50
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

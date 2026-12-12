@@ -80,7 +80,7 @@ def _materialize_profile(spec: dict[str, Any] | None, tmp_path: Path) -> str | N
 def test_vector_file_is_schema_one_with_unique_ids() -> None:
     assert _DOCUMENT["schema_version"] == 1
     # The same floor as the Rust reader: an emptied or truncated file must not pass.
-    assert len(_VECTORS) >= 53
+    assert len(_VECTORS) >= 56
     ids = [vector["id"] for vector in _VECTORS]
     assert len(ids) == len(set(ids))
     for vector in _VECTORS:
@@ -135,6 +135,34 @@ def test_shared_ports_copy_equals_rehearsal_and_vector_file() -> None:
 
     assert SHARED_PORTS == frozenset(_SHARED_PORTS)
     assert frozenset(_DOCUMENT["shared_ports"]) == SHARED_PORTS
+
+
+def _test_hub_url_on(port: int) -> str:
+    return f"postgresql://gobby_test:gobby_test@127.0.0.1:{port}/gobby_test"
+
+
+def _admitted(port: int) -> bool:
+    try:
+        check_test_hub(_test_hub_url_on(port), {})
+    except HubGuardError:
+        return False
+    return True
+
+
+def test_the_admitted_ports_are_exactly_the_vector_files_test_hub_ports() -> None:
+    """Across every port, the test-hub mode admits exactly the vector file's pair."""
+    admitted = [port for port in range(1, 65536) if _admitted(port)]
+    assert admitted == _DOCUMENT["test_hub_ports"]
+
+
+@pytest.mark.parametrize("port", [60891, 60894])
+def test_a_port_beside_the_pair_is_refused_naming_both_ports(port: int) -> None:
+    with pytest.raises(HubGuardError) as refusal:
+        check_test_hub(_test_hub_url_on(port), {})
+    assert (refusal.value.rule, refusal.value.detail) == (
+        "R3",
+        "DATABASE_URL must use port 60892 or 60893",
+    )
 
 
 def test_derived_url_changes_only_the_database_path() -> None:
@@ -242,7 +270,7 @@ def test_sweep_keeps_a_database_whose_pid_is_alive() -> None:
 _LIVE_HUB_URL = "postgresql://gobby:gobby@localhost:60891/gobby"
 # Refused by R3 (wrong port), and never the live hub: the live coordinates stay out of
 # the pytest process's environment, even for a test that only exercises a refusal.
-_REFUSED_URL = "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_test"
+_REFUSED_URL = "postgresql://gobby_test:gobby_test@127.0.0.1:60894/gobby_test"
 _OVERRIDE = "GOBBY_ALLOW_WORKTREE_DAEMON"
 _GUARD_AMBIENT = ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "GOBBY_HUB_REHEARSAL_PROFILE")
 

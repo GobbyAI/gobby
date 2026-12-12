@@ -8,7 +8,7 @@ use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 
 use crate::admin_lifecycle::bindings::{
-    SessionCookies, WorkerManagedActivation, WorkerNotices, WorkerProtectedRuns, WorkerStartProof,
+    WorkerManagedActivation, WorkerNotices, WorkerProtectedRuns, WorkerStartProof,
 };
 use crate::admin_lifecycle::blockers::PgBlockerCounts;
 use crate::admin_lifecycle::handlers::RestartGate;
@@ -18,7 +18,6 @@ use crate::admin_lifecycle::native_activation::{
 };
 use crate::admin_lifecycle::ports::{AdminLifecyclePorts, StartProofPort};
 use crate::front_door::admission::agent::HubAgentAuthority;
-use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::start_proof::RustStartProof;
 use crate::lifecycle::stop::control::StopControl;
@@ -85,13 +84,11 @@ pub(super) fn build(
             return None;
         }
     };
-    let cookies = SessionCookieVerifier::new(Arc::clone(pool));
     let start_proof: Arc<dyn StartProofPort> = match form {
         StartForm::Worker => Arc::new(WorkerStartProof::new(ops.clone())),
         StartForm::NoWorker => Arc::new(RustStartProof::without_config(home, bin)),
     };
     Some(AdminLifecyclePorts {
-        cookie: Arc::new(SessionCookies::new(Some(Arc::new(cookies)))),
         // Dormant until the runtime-signed family owns the signed-request store: every
         // request takes the worker's decision until then (rulings 5c164d9d, 105a24b3).
         managed: Arc::new(NativeManagedActivation::new(

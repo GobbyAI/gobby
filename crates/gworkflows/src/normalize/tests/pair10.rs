@@ -195,7 +195,7 @@ fn git_apply_options_preserve_inspection_and_cached_semantics() -> std::io::Resu
     assert_eq!(hand.len(), 8);
     let mut results = Vec::new();
     for (parts, expected) in hand {
-        let observed = git::classify_git_mutation(&parts, Some(&cwd), Some(&root), &mut reads)
+        let observed = git::classify_git_mutation(&parts, Some(&cwd), Some(&root), Denied, &mut reads)
             .ok().flatten().map(|m| json!({"kind": m.kind.as_str(), "paths": m.paths, "write_paths": m.write_paths, "repo_mutation": m.repo_mutation, "extra": m.extra, "navigation_paths": m.navigation_paths}));
         results.push((parts, observed, expected));
     }
@@ -388,6 +388,7 @@ fn node_git_apply_makes_no_root_lookup() {
             &words(&["git", "apply", "sample.patch"]),
             Some("/project"),
             None,
+            apply::ApplyRewriteScope::Denied,
             &mut reads,
         )
     };
