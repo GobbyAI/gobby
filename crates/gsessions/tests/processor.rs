@@ -55,6 +55,8 @@ struct FakeHost {
     lookups: Mutex<VecDeque<oneshot::Receiver<()>>>,
     events: Mutex<Vec<ProcessorEvent>>,
     touch_failure: Mutex<Option<String>>,
+    /// A rename to perform during the next touch, between a pass's read and its save.
+    rename_on_touch: Mutex<Option<(PathBuf, PathBuf)>>,
     elapsed: Mutex<Duration>,
     sleeps: Mutex<Vec<Duration>>,
     omit_session_events: bool,
@@ -117,6 +119,9 @@ impl ProcessorHost for FakeHost {
                 return Ok(());
             }
             self.events.lock().unwrap().push(event);
+            if touch && let Some((from, to)) = self.rename_on_touch.lock().unwrap().take() {
+                fs::rename(from, to).unwrap();
+            }
             if touch && let Some(error) = self.touch_failure.lock().unwrap().take() {
                 return Err(DomainError::new(DomainErrorClass::Internal, error));
             }
@@ -568,6 +573,58 @@ async fn sidecar_restart_recovers_offset_and_render_state() {
             "unchanged tail must not replay effects"
         );
     }
+}
+
+#[tokio::test]
+async fn sidecar_never_covers_a_replacement_the_pass_did_not_read() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("claude.jsonl");
+    let staged = dir.path().join("replacement.jsonl");
+    let cache = dir.path().join("cache");
+    let replacement = CLAUDE_GOLDEN.replace("widget", "gadget");
+    assert_ne!(replacement, CLAUDE_GOLDEN);
+    assert_eq!(replacement.len(), CLAUDE_GOLDEN.len());
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    fs::write(&staged, &replacement).unwrap();
+    let host = Arc::new(FakeHost::default());
+    host.own(SESSION, Some(path.clone()), "claude");
+    *host.rename_on_touch.lock().unwrap() = Some((staged, path.clone()));
+
+    let processor = Processor::new(host.clone(), cache.clone());
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "register",
+    );
+    assert!(observed(
+        processor.process(SESSION, false).await,
+        "process the original"
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), replacement);
+    drop(processor);
+    host.take_events();
+
+    let restarted = Processor::new(host.clone(), cache);
+    observed(
+        restarted.register(SESSION, &path, "claude").await,
+        "register after restart",
+    );
+    let resumed = restarted.state(SESSION).unwrap();
+    assert!(!resumed.restored_render);
+    assert_eq!(resumed.byte_offset, None);
+    assert!(observed(
+        restarted.process(SESSION, false).await,
+        "process the replacement"
+    ));
+    assert!(
+        host.take_events()
+            .iter()
+            .any(|event| matches!(event, ProcessorEvent::Touch(SESSION))),
+        "the replacement's records must take effect after a restart"
+    );
+    assert_eq!(
+        restarted.state(SESSION).unwrap().byte_offset,
+        Some(u64::try_from(replacement.len()).unwrap())
+    );
 }
 
 #[tokio::test]
