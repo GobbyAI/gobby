@@ -579,6 +579,8 @@ async fn native_schemas_match_the_recorded_hashes() {
         (MCP_SERVER, "feedback", false),
         (MCP_SERVER, "get_handoff", false),
         (MCP_SERVER, "set_handoff", false),
+        (MCP_SERVER, "get_transcript_status", true),
+        (MCP_SERVER, "restore_session_transcript", false),
     ] {
         let tool = registry.tool(server, name).expect("registered tool");
         let definition = json!({

@@ -347,6 +347,69 @@ fn codex_shared_tool_aliases_match_python() {
 }
 
 #[test]
+fn codex_translates_non_shell_tool_alias() {
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+    let adapter = CodexAdapter::new(
+        "PreToolUse",
+        EpochScope::Local,
+        &mut checkout,
+        &FixtureObservations(None),
+    );
+    let event = adapter
+        .translate_to_hook_event(&delivery(
+            "PreToolUse",
+            json!({"tool_name": "GlobTool", "tool_input": {"pattern": "*.txt"}}),
+        ))
+        .expect("translated event")
+        .expect("tool event dispatched");
+
+    assert_eq!(
+        (
+            event.data.get("tool_name").and_then(Value::as_str),
+            event
+                .metadata
+                .get("original_tool_name")
+                .and_then(Value::as_str),
+        ),
+        (Some("Glob"), Some("GlobTool")),
+    );
+}
+
+#[test]
+fn codex_without_context_channel_leaves_pending_page_untouched() {
+    use gobby_ingress::adapters::degradation::ContextPiece;
+    use gobby_workflows::event::HookResponse;
+
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+    let adapter = CodexAdapter::new(
+        "SessionEnd",
+        EpochScope::Local,
+        &mut checkout,
+        &FixtureObservations(None),
+    );
+    let pending = vec![ContextPiece {
+        part: "note".into(),
+        body: "A pending note".into(),
+        number: 0,
+        total: 0,
+    }];
+    let mut effects = Vec::new();
+    let output = adapter
+        .render_with_context(HookResponse::default(), Some(pending), 100, |effect| {
+            effects.push(effect);
+            Ok(())
+        })
+        .expect("render session end");
+
+    assert_eq!(Value::Object(output), json!({"continue": true}));
+    assert!(effects.is_empty(), "unexpected paging effects: {effects:?}");
+}
+
+#[test]
 fn codex_context_degradation_matches_python() {
     use gobby_ingress::adapters::degradation::{
         AdapterDegradationKind, ContextEffect, ContextPiece, record_unsupported_response_fields,

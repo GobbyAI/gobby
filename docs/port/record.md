@@ -3860,6 +3860,10 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:SES-3A -->
+- Transcript opener limitation (operator ruling, 2026-12-11): Rust refuses final-component symlinks in raw downloads, status, rendering and restore, and fails closed on platforms without a supported opener. Ancestor components are outside this check. Python still follows the link until SES-3A replaces that path.
+- Droid settings limitation (coordinator ruling, 2026-12-11): the Rust Droid parser ignores a settings file whose last path component is a symlink, as if the file were missing. Python follows the link.
+- Archive directory on read (coordinator ruling, 2026-12-11): transcript status, the raw download and the MCP status tool do not create a missing archive directory and answer that there is no archive. Python creates the directory on every read. Restore creates it in both.
+- Transcript index cache limitation (2026-12-11): the cached-window reader opens the daemon's own index, journal and checkpoint files (crates/gsessions/src/transcripts/index_journal.rs) without the regular-file check. Status and uncached rendering do not read that cache.
 <!-- gport:end debt:SES-3A -->
 
 ### SES-3B: SES-3B: session messages, token events, summaries, the sessions jobs and the message processor
@@ -4539,6 +4543,8 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Claude observer rendering (ruling 44): `claude-r44-post-tool-use-block`, `claude-r44-post-tool-use-failure-block`, `claude-r44-post-tool-batch-block`, `claude-r44-pre-compact-block`, `claude-r44-post-compact-block`, `claude-r44-subagent-start-block`, `claude-r44-subagent-stop-block`, and the already-observational `claude-r44-post-model-switch-block` render the complete allow shape. The original block reason is omitted; supported context and system messages survive. Other controls, including SessionStart and SessionEnd, retain their refusal shapes. No recorded corpus vector changes.
 - Origin admission (Q6): `EpochScope` rejects remote machine IDs that are not UUIDs and refuses a delivery when the hub ID cannot be read; Python accepts any remote machine string, and generated IDs are UUID strings. The adapter consumes admitted scope and caller-owned checkout reads; it does not infer authority from the payload.
 - Claude spill notices (Dec 4 ruling 3): slash-absolute paths only, native drive-letter and UNC notices remain unsupported; node delivery preserves the notice without a spill read.
+- Owed before activation, HOOK-3: bind the local Claude post-tool spill reader to the admitted session and enforce a bounded, no-follow regular-file read for the saved-result expansion performed by Python (`src/gobby/adapters/claude_code.py:260–262`). The Rust reader defaults to `None` and runs only when explicitly composed. Node delivery preserves the notice without reading the file.
+- Owed before activation, HOOK-3 (`crates/gdaemon/src/front_door/hook_execution.rs`): construct each hook adapter and its checkout from the same exact admitted machine scope and verify their machine binding at composition.
 <!-- gport:end debt:HOOK-ADAPT-1 -->
 
 ### HOOK-ADAPT-2: HOOK-ADAPT-2: Droid, Grok and AGY hook adapters and rtk

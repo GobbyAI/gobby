@@ -26,10 +26,12 @@ use crate::readonly_query::{self, DEFAULT_ROW_LIMIT};
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::status_line::{TranscriptFlush, TranscriptFlusher};
 use crate::store::session_row;
+use crate::transcript_service::TranscriptHost;
 use crate::usage::usage_breakdown;
 
 mod control;
 mod handoff;
+mod transcripts;
 mod writes;
 
 pub const SERVER: &str = "gobby-sessions";
@@ -70,6 +72,7 @@ pub struct SessionsTools {
     checkouts: Arc<dyn CheckoutRead>,
     machine: LocalMachine,
     flusher: Arc<TranscriptFlusher>,
+    transcripts: Option<Arc<TranscriptHost>>,
     composer_release: Option<ComposerReleasePort>,
 }
 
@@ -86,8 +89,16 @@ impl SessionsTools {
             checkouts,
             machine,
             flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
+            transcripts: None,
             composer_release: None,
         }
+    }
+
+    /// Bind the transcript service the HTTP routes share. Unbound, the tools use the
+    /// family's.
+    pub fn with_transcripts(mut self, host: Arc<TranscriptHost>) -> Self {
+        self.transcripts = Some(host);
+        self
     }
 
     pub fn with_composer_release(mut self, port: ComposerReleasePort) -> Self {
@@ -254,6 +265,7 @@ impl ToolFamily for SessionsTools {
         tools.extend(writes::tools(&self.pool, &self.flusher));
         tools.extend(handoff::tools(&self.pool));
         tools.extend(control::tools(&self.pool, self.composer_release.as_ref()));
+        tools.extend(transcripts::tools(&self.pool, self.transcripts.clone()));
         ToolServer::new(SERVER, SERVER_DESCRIPTION, tools)
     }
 }

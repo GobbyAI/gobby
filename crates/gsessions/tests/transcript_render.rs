@@ -241,6 +241,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
                             .unwrap_or(limit),
                         max_span: request["max_span"].as_u64().or(case["max_span"].as_u64()),
                     },
+                    Some(&home.0.join("cache")),
                     fixed_clock,
                 ))?;
                 let mut actual = serde_json::to_value(result)?;
@@ -264,6 +265,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
                             WindowOrder::Tail
                         },
                     },
+                    Some(&home.0.join("cache")),
                     fixed_clock,
                 ))?;
                 let mut actual = serde_json::to_value(result)?;
@@ -312,6 +314,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
             order: WindowOrder::Tail,
             max_span: None,
         },
+        Some(&home.0.join("cache")),
     ))?;
     let mut expected_window = invalid["window"].clone();
     expected_window
@@ -399,6 +402,7 @@ fn assert_gzip_windows(home: &Path, manifest: &Value, case: &Value) -> Result<()
                 order: WindowOrder::Tail,
                 max_span: None,
             },
+            Some(&home.join("cache")),
             fixed_clock,
         ))?;
         let mut actual = serde_json::to_value(&result)?;
@@ -435,6 +439,7 @@ fn assert_gzip_windows(home: &Path, manifest: &Value, case: &Value) -> Result<()
                 },
                 max_span: None,
             },
+            Some(&home.join("cache")),
             fixed_clock,
         ))?;
         let mut actual = serde_json::to_value(result)?;
@@ -584,6 +589,52 @@ fn observations_are_bounded_and_redacted() -> Result<()> {
     }]);
     assert_eq!(actual, expected);
     assert!(!actual.to_string().contains(secret));
+    Ok(())
+}
+
+/// Operator ruling, 2026-12-11: a transcript path whose last component is a symbolic link
+/// is refused. Python follows it.
+#[cfg(unix)]
+#[test]
+fn readers_refuse_linked_transcripts_and_archives() -> Result<()> {
+    use gobby_sessions::transcripts::gzip_seek::write_blocked_gzip;
+
+    let home = TestHome::new()?;
+    let live = home.0.join("live.jsonl");
+    let text = "{\"type\":\"user\"}\n";
+    fs::write(&live, text)?;
+    let archive = home.0.join("archive.jsonl.gz");
+    write_blocked_gzip(&mut text.as_bytes(), &archive, 65536)?;
+
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (name, target) in [("linked.jsonl", &live), ("linked.jsonl.gz", &archive)] {
+        let path = home.0.join(name);
+        std::os::unix::fs::symlink(target, &path)?;
+        let request = WindowRequest {
+            order: WindowOrder::Head,
+            offset: 0,
+            limit: 10,
+            max_span: None,
+        };
+        // The archive window runs last: it may rewrite an archive that has no seek index.
+        let outcomes = [
+            (
+                "flat",
+                read_flat(&path, CliFormat::Claude, SESSION, 10).map(|_| ()),
+            ),
+            ("summary", read_summary(&path, 10).map(|_| ())),
+            (
+                "window",
+                render_window(&path, CliFormat::Claude, SESSION, request, None).map(|_| ()),
+            ),
+        ];
+        for (reader, outcome) in outcomes {
+            actual.push((name, reader, outcome.map_err(|error| error.kind())));
+            expected.push((name, reader, Err::<(), _>(std::io::ErrorKind::InvalidInput)));
+        }
+    }
+    assert_eq!(actual, expected);
     Ok(())
 }
 
