@@ -230,6 +230,31 @@ fn ruby_file_open(code: &str) -> Option<InlineProgram> {
     None
 }
 
+/// Whether the owner of an inline-classifier fixed pattern accepts `subject`, read through
+/// the same ASCII fold the classifier applies; `None` for another id.
+#[cfg(feature = "test-support")]
+pub(in crate::normalize) fn fixed_regex(id: &str, subject: &str) -> Option<bool> {
+    let code = ascii_fold(subject);
+    Some(match id {
+        "ruby_mutation" => RUBY_MUTATION.is_match(&code),
+        "ruby_file_open" => RUBY_FILE_OPEN.is_match(&code),
+        // `(?!\s*\()(?P<arguments>[^;\n]+)` after the bare match.
+        "ruby_file_open_bare" => RUBY_FILE_OPEN_BARE.find_iter(&code).any(|found| {
+            !after_space(&code, found.end()).starts_with('(')
+                && code[found.end()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| !matches!(ch, ';' | '\n'))
+        }),
+        "ruby_dynamic" => RUBY_DYNAMIC_EXECUTION.is_match(&code),
+        "ruby_open_mode" => subject.chars().all(|ch| "rawbt+".contains(ch)),
+        "node_mutation" => NODE_FS_MUTATION.is_match(&code),
+        "node_process" => NODE_CHILD_PROCESS.is_match(&code),
+        "node_dynamic" => node_dynamic_execution(&code),
+        _ => return None,
+    })
+}
+
 fn node_dynamic_execution(code: &str) -> bool {
     NODE_DYNAMIC_EXECUTION.is_match(code)
         || NODE_REQUIRE

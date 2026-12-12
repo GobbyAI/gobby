@@ -154,7 +154,6 @@ async fn raw_answer<S: SessionsHost>(
 /// Python's `os.path.isfile` on the live path, then on the archive: a missing or
 /// non-regular file falls through, and any other failure is an error.
 fn find_source(owned: &Owned) -> std::io::Result<Source> {
-    owned.create_root()?;
     let live = owned
         .row
         .transcript_path

@@ -48,7 +48,7 @@ pub struct ClaudeAdapter<'a, 'checkout, B: NodeCheckoutBackend> {
     hook_type: &'a str,
     scope: EpochScope,
     checkout: RefCell<&'a mut CheckoutReads<'checkout, B>>,
-    spill_reader: &'a SpillReader<'a>,
+    spill_reader: Option<&'a SpillReader<'a>>,
     degradation_recorder: &'a DegradationRecorder<'a>,
 }
 
@@ -73,13 +73,15 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> ClaudeAdapter<'a, 'checkout, B> {
             hook_type,
             scope,
             checkout: RefCell::new(checkout),
-            spill_reader: &|path| std::fs::read_to_string(path),
+            spill_reader: None,
             degradation_recorder: &|_| {},
         }
     }
 
+    /// Attach a local post-tool reader bound to the admitted session and spill root.
+    /// The caller must enforce containment and a bounded, no-follow regular-file read.
     pub fn with_spill_reader(mut self, reader: &'a SpillReader<'a>) -> Self {
-        self.spill_reader = reader;
+        self.spill_reader = Some(reader);
         self
     }
 
@@ -189,6 +191,19 @@ impl<B: NodeCheckoutBackend> Adapter for ClaudeAdapter<'_, '_, B> {
         let text = |key: &str| raw.get(key).and_then(Value::as_str).map(str::to_owned);
         let session_id = text("session_id").unwrap_or_default();
         let mut data = raw.clone();
+        data.remove("_tool_outcome_locked");
+        data.remove("_tool_outcome_trust");
+        let (event_type, name) = hook_contract(delivery.hook_type).map_or(
+            (HookEventType::Notification, delivery.hook_type),
+            |(hook, name)| {
+                (
+                    HookEventType::from_wire(hook.event_type)
+                        .unwrap_or(HookEventType::Notification),
+                    name,
+                )
+            },
+        );
+        let post_tool = matches!(name, "PostToolUse" | "PostToolUseFailure");
         if self.checkout.borrow().node_origin() != matches!(self.scope, EpochScope::Remote(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -196,13 +211,15 @@ impl<B: NodeCheckoutBackend> Adapter for ClaudeAdapter<'_, '_, B> {
             )
             .into());
         }
-        if self.scope == EpochScope::Local
+        if post_tool
+            && self.scope == EpochScope::Local
+            && let Some(reader) = self.spill_reader
             && let Some(path) = data
                 .get("tool_response")
                 .and_then(Value::as_str)
                 .and_then(|notice| contract::spill_path(notice, &session_id))
         {
-            match (self.spill_reader)(path) {
+            match reader(path) {
                 Ok(text) => {
                     data.insert("tool_response".into(), Value::String(text));
                 }
@@ -225,19 +242,9 @@ impl<B: NodeCheckoutBackend> Adapter for ClaudeAdapter<'_, '_, B> {
         {
             data.insert("prompt".into(), json!(prompt));
         }
-        let (event_type, name) = hook_contract(delivery.hook_type).map_or(
-            (HookEventType::Notification, delivery.hook_type),
-            |(hook, name)| {
-                (
-                    HookEventType::from_wire(hook.event_type)
-                        .unwrap_or(HookEventType::Notification),
-                    name,
-                )
-            },
-        );
         let mut metadata = Map::new();
         metadata.insert("_native_hook_type".into(), json!(delivery.hook_type));
-        if matches!(name, "PostToolUse" | "PostToolUseFailure") {
+        if post_tool {
             let succeeded = name == "PostToolUse";
             metadata.insert("is_failure".into(), json!(!succeeded));
             let normalized = normalize_tool_outcome(

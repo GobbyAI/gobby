@@ -31,13 +31,20 @@ use super::surfaces::{
 };
 use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
 use crate::admin_lifecycle::AdminLifecycleFamily;
+use crate::auth_family::AUTH;
 use crate::startup::family::StartupProgressFamily;
+use crate::ui_serving::UI;
+
+#[cfg(all(test, unix))]
+#[path = "registry/tests.rs"]
+mod tests;
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &AI,
     &AI_EMBEDDING_SWITCH,
+    &AUTH,
     &AdminLifecycleFamily,
     &CHECKOUTS,
     &CRON,
@@ -52,6 +59,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &SOURCE_CONTROL,
     &StartupProgressFamily,
     &TerminalFamily,
+    &UI,
 ];
 
 /// The native surfaces the front door claims, in alphabetical order. The routing table
@@ -95,6 +103,10 @@ pub fn selectable(
     home: &Path,
 ) -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
     let mut families = FAMILIES.to_vec();
+    #[cfg(all(test, unix))]
+    if std::env::var_os(tests::CHILD).is_some() {
+        families.push(&tests::WorkerOpsProbe);
+    }
     if let Some(pool) = pool {
         let runtime: &'static RuntimeFamily = Box::leak(Box::new(RuntimeFamily::new(
             Arc::clone(pool),

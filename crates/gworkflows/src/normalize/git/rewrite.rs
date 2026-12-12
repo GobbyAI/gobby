@@ -17,7 +17,7 @@ pub(crate) const APPLY_REWRITE_KEY: &str = "_validated_apply_command";
 /// The patch file the hook read, published so read rules see the read.
 pub(crate) const APPLY_READ_PATHS_KEY: &str = "canonical_read_file_paths";
 
-static SIMPLE_WORD: LazyLock<Regex> =
+pub(crate) static SIMPLE_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9_@%+=:,./-]+\z").expect("simple word pattern"));
 
 /// Whether the provider runs the rewritten tool input a rule returns. A provider that

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::transcripts::archive::decompress_archive;
+use crate::transcripts::raw_read::open_regular_io;
 
 /// The two filesystem calls publication makes, so a test can inject a filesystem without
 /// hard links, a racing writer or a failing copy.
@@ -34,11 +35,12 @@ impl PublishOps for StdPublishOps {
     }
 
     fn copy_new(&self, staged: &Path, destination: &Path) -> io::Result<u64> {
-        let mut input = File::open(staged)?;
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)?;
+        let mut input = open_regular_io(staged)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut output = options.open(destination)?;
         let copied = io::copy(&mut input, &mut output).and_then(|bytes| {
             output.sync_all()?;
             Ok(bytes)
@@ -77,14 +79,10 @@ pub fn restore_transcript(
     ops: &impl PublishOps,
 ) -> Result<RestoreOutcome, RestoreError> {
     refuse_destination(destination)?;
-    let source = match File::open(archive) {
-        Ok(file) if file.metadata().map_err(RestoreError::Io)?.is_file() => file,
-        Ok(_) => return Err(RestoreError::ArchiveMissing),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(RestoreError::ArchiveMissing);
-        }
-        Err(error) => return Err(RestoreError::Io(error)),
-    };
+    let source = open_regular_io(archive).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => RestoreError::ArchiveMissing,
+        _ => RestoreError::Io(error),
+    })?;
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -138,11 +136,13 @@ impl Staged {
         let Some(mut file) = self.file.as_ref() else {
             return Err(RestoreError::Io(io::Error::other("staged file closed")));
         };
+        // flate2 reports a bad header as InvalidInput and a bad body or trailer as
+        // InvalidData; a truncated stream ends in UnexpectedEof.
         let bytes =
             decompress_archive(&mut source, &mut file).map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                    RestoreError::CorruptArchive
-                }
+                io::ErrorKind::InvalidInput
+                | io::ErrorKind::InvalidData
+                | io::ErrorKind::UnexpectedEof => RestoreError::CorruptArchive,
                 _ => RestoreError::Io(error),
             })?;
         file.sync_all().map_err(RestoreError::Io)?;

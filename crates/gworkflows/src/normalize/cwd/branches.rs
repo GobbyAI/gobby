@@ -277,7 +277,7 @@ impl ShellDirectoryState {
 }
 
 /// `re.search(r";;(?!&)", gap)`: an arm terminator that is not a fallthrough.
-fn ends_case_arm(gap: &str) -> bool {
+pub(super) fn ends_case_arm(gap: &str) -> bool {
     gap.match_indices(";;")
         .any(|(at, _)| !gap[at + 2..].starts_with('&'))
 }

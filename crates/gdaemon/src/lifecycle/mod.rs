@@ -2,7 +2,6 @@
 
 pub mod cron_guard;
 
-#[cfg(unix)]
 pub mod pid_file;
 
 pub mod recovery;

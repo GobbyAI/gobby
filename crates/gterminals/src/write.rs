@@ -108,7 +108,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Key => "key",
@@ -340,6 +340,7 @@ pub struct Coordinator {
     pool: Arc<Pool>,
     leases: Arc<Registry>,
     runtimes: Runtimes,
+    node: Option<(Uuid, Arc<dyn Runtime>)>,
 }
 
 impl Coordinator {
@@ -348,7 +349,27 @@ impl Coordinator {
             pool,
             leases,
             runtimes,
+            node: None,
         }
+    }
+
+    /// Configure the local machine identity and the runtime for node destinations.
+    pub fn with_node_runtime(mut self, local_machine: Uuid, runtime: Arc<dyn Runtime>) -> Self {
+        self.node = Some((local_machine, runtime));
+        self
+    }
+
+    pub fn node_runtime(&self) -> Option<(Uuid, &Arc<dyn Runtime>)> {
+        self.node.as_ref().map(|(local, runtime)| (*local, runtime))
+    }
+
+    fn runtime_for(&self, terminal: &Terminal) -> Result<&Arc<dyn Runtime>, Refusal> {
+        if let Some((local, runtime)) = self.node_runtime()
+            && terminal.machine_id != local
+        {
+            return Ok(runtime);
+        }
+        self.runtimes.resolve(terminal.backend)
     }
 
     /// One logical write. Clears its latch only on a delivered outcome or a
@@ -378,7 +399,7 @@ impl Coordinator {
         }
         self.revalidate(request.terminal_id, request.origin, request.lease)
             .await?;
-        let runtime = self.runtimes.resolve(terminal.backend)?;
+        let runtime = self.runtime_for(&terminal)?;
         // An operator write without an idempotency key has no latch reader: its
         // replay guard is the lease registry's write sequence, and a daemon
         // restart ends the attachment itself.
@@ -450,7 +471,7 @@ impl Coordinator {
         if let Some(blocked) = blocked_automatic(&terminal, key, request.origin) {
             return Ok(blocked);
         }
-        let runtime = self.runtimes.resolve(terminal.backend).map_err(preflight)?;
+        let runtime = self.runtime_for(&terminal).map_err(preflight)?;
         if request.latch {
             self.revalidate(id, request.origin, request.lease)
                 .await
@@ -578,7 +599,7 @@ impl Coordinator {
                 });
                 continue;
             }
-            let runtime = match self.runtimes.resolve(terminal.backend) {
+            let runtime = match self.runtime_for(&terminal) {
                 Ok(runtime) => runtime,
                 Err(refusal) => {
                     results[index] = refuse("backend_unregistered", refusal.to_string());

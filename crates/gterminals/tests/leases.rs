@@ -651,3 +651,158 @@ async fn gclient_pane_holds_no_lease_and_its_writes_are_always_admitted() -> any
     assert_eq!(registry.snapshot(terminal).await.holder, None);
     Ok(())
 }
+
+/// The holder taking again keeps its generation. Only the holder's release
+/// advances it, and that release clears the holder's focus.
+#[tokio::test]
+async fn retake_and_release_follow_the_holder() -> anyhow::Result<()> {
+    let (registry, mut events) = Registry::new(32);
+    let terminal = Uuid::new_v4();
+    let (first_req, second_req) = (requester(), requester());
+    let first = registry
+        .attach(terminal, first_req, Viewer::Web, Backend::Native)
+        .await?;
+    let second = registry
+        .attach(terminal, second_req, Viewer::Web, Backend::Native)
+        .await?;
+    drain(&mut events);
+
+    let taken = registry.take_control(first, first_req, false).await?;
+    assert!(taken.granted);
+    assert_eq!((taken.generation, taken.displaced), (1, None));
+    let again = registry.take_control(first, first_req, false).await?;
+    assert!(again.granted);
+    assert_eq!((again.generation, again.displaced), (1, None));
+    let held = registry.take_control(second, second_req, false).await?;
+    assert!(!held.granted);
+    assert_eq!((held.reason.as_deref(), held.generation), (Some("held"), 1));
+
+    // A release by a live attachment that holds nothing changes nothing.
+    let released = registry.release_control(second, second_req).await?;
+    assert!(!released.granted);
+    assert_eq!(released.reason.as_deref(), Some("released"));
+    assert_eq!(released.generation, 1);
+    assert_eq!(registry.snapshot(terminal).await.holder, Some(first.id));
+    assert!(matches!(
+        registry.release_control(first, second_req).await,
+        Err(Error::StaleAttachment)
+    ));
+
+    registry.set_focus(first, first_req, true).await?;
+    let released = registry.release_control(first, first_req).await?;
+    assert!(!released.granted);
+    assert_eq!(released.reason.as_deref(), Some("released"));
+    assert_eq!(released.generation, 2);
+    assert_eq!(registry.snapshot(terminal).await.holder, None);
+    assert!(!registry.focus_held(terminal).await);
+    // None of these transitions displaced a holder, so none was published.
+    assert_eq!(drain(&mut events), 0);
+    Ok(())
+}
+
+/// A takeover publishes one `lease_lost` for the displaced holder, at the
+/// generation the new holder got.
+#[tokio::test]
+async fn takeover_publishes_the_displaced_holder() -> anyhow::Result<()> {
+    let (registry, mut events) = Registry::new(32);
+    let terminal = Uuid::new_v4();
+    let (first_req, second_req) = (requester(), requester());
+    let first = registry
+        .attach(terminal, first_req, Viewer::Web, Backend::Native)
+        .await?;
+    let second = registry
+        .attach(terminal, second_req, Viewer::Web, Backend::Native)
+        .await?;
+    registry.take_control(first, first_req, false).await?;
+    registry.set_focus(first, first_req, true).await?;
+    drain(&mut events);
+
+    let taken = registry.take_control(second, second_req, true).await?;
+    assert!(taken.granted);
+    assert_eq!((taken.generation, taken.displaced), (2, Some(first.id)));
+    let lost = events.try_recv()?;
+    assert_eq!(lost.kind, "lease_lost");
+    assert_eq!(lost.attachment_id, first.id);
+    assert_eq!((lost.generation, lost.holder), (2, Some(second.id)));
+    assert_eq!(drain(&mut events), 0);
+    assert!(!registry.focus_held(terminal).await);
+    Ok(())
+}
+
+/// Only a web viewer takes the lease. A gclient is refused with the terminal's
+/// current generation, and the holder stays.
+#[tokio::test]
+async fn gclient_take_is_refused_as_not_web_viewer() -> anyhow::Result<()> {
+    let (registry, _events) = Registry::new(32);
+    let terminal = Uuid::new_v4();
+    let (web_req, gclient_req) = (requester(), requester());
+    let web = registry
+        .attach(terminal, web_req, Viewer::Web, Backend::Native)
+        .await?;
+    let gclient = registry
+        .attach(terminal, gclient_req, Viewer::Gclient, Backend::Native)
+        .await?;
+    registry.take_control(web, web_req, false).await?;
+    for takeover in [false, true] {
+        let refused = registry
+            .take_control(gclient, gclient_req, takeover)
+            .await?;
+        assert!(!refused.granted);
+        assert_eq!(refused.reason.as_deref(), Some("not_web_viewer"));
+        assert_eq!((refused.generation, refused.displaced), (1, None));
+        assert_eq!(registry.snapshot(terminal).await.holder, Some(web.id));
+    }
+    Ok(())
+}
+
+/// Focus is held while any live attachment reports it, and only the owning
+/// connection can change it.
+#[tokio::test]
+async fn focus_is_held_by_any_live_attachment() -> anyhow::Result<()> {
+    let (registry, _events) = Registry::new(32);
+    let terminal = Uuid::new_v4();
+    let (web_req, gclient_req) = (requester(), requester());
+    let web = registry
+        .attach(terminal, web_req, Viewer::Web, Backend::Native)
+        .await?;
+    let gclient = registry
+        .attach(terminal, gclient_req, Viewer::Gclient, Backend::Native)
+        .await?;
+    assert!(!registry.focus_held(terminal).await);
+    assert!(matches!(
+        registry.set_focus(web, gclient_req, true).await,
+        Err(Error::StaleAttachment)
+    ));
+    assert!(!registry.focus_held(terminal).await);
+
+    registry.set_focus(web, web_req, true).await?;
+    registry.set_focus(gclient, gclient_req, true).await?;
+    registry.set_focus(web, web_req, false).await?;
+    assert!(registry.focus_held(terminal).await);
+    registry.finalize(gclient, gclient_req, "detach").await?;
+    assert!(!registry.focus_held(terminal).await);
+    Ok(())
+}
+
+/// Relayed messages are numbered from 1 for each attachment, until it finalizes.
+#[tokio::test]
+async fn message_numbers_are_attachment_scoped() -> anyhow::Result<()> {
+    let (registry, _events) = Registry::new(32);
+    let terminal = Uuid::new_v4();
+    let (first_req, second_req) = (requester(), requester());
+    let first = registry
+        .attach(terminal, first_req, Viewer::Web, Backend::Native)
+        .await?;
+    let second = registry
+        .attach(terminal, second_req, Viewer::Web, Backend::Native)
+        .await?;
+    assert_eq!(registry.next_message_seq(first).await?, 1);
+    assert_eq!(registry.next_message_seq(first).await?, 2);
+    assert_eq!(registry.next_message_seq(second).await?, 1);
+    registry.finalize(first, first_req, "detach").await?;
+    assert!(matches!(
+        registry.next_message_seq(first).await,
+        Err(Error::StaleAttachment)
+    ));
+    Ok(())
+}

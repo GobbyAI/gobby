@@ -246,12 +246,12 @@ mod database {
     fn encode<'a>(
         params: &'a [Bind],
         types: &[Type],
-    ) -> Result<Vec<Box<dyn ToSql + Sync + 'a>>, SearchError> {
+    ) -> Result<Vec<Box<dyn ToSql + Sync + Send + 'a>>, SearchError> {
         params
             .iter()
             .zip(types)
             .map(|(bind, data_type)| {
-                let value: Box<dyn ToSql + Sync> = match bind {
+                let value: Box<dyn ToSql + Sync + Send> = match bind {
                     Bind::Text(text) if *data_type == Type::UUID => {
                         Box::new(Uuid::parse_str(text)?)
                     }
@@ -300,7 +300,7 @@ mod database {
         let params = encode(&statement.params, sql.params())?;
         let params = params
             .iter()
-            .map(|value| value.as_ref())
+            .map(|value| value.as_ref() as &(dyn ToSql + Sync))
             .collect::<Vec<_>>();
         let rows = transaction
             .query(&sql, &params)
@@ -331,7 +331,7 @@ mod database {
         let params = encode(&statement.params, sql.params())?;
         let params = params
             .iter()
-            .map(|value| value.as_ref())
+            .map(|value| value.as_ref() as &(dyn ToSql + Sync))
             .collect::<Vec<_>>();
         let rows = transaction
             .query(&sql, &params)

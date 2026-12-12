@@ -16,6 +16,8 @@
 //! - the inner server:tool (for `list_tools`, the server) is compiled Native, or, for
 //!   `call_tool` with a Proxy backend bound, any other backend, and the caller session the
 //!   call names resolves;
+//! - a `call_tool` of a Native tool does not carry the argument its definition is marked to
+//!   relay with;
 //! - the liveness probe of the session passes.
 //!
 //! The checks up to the caller session are reads; the probe is the first upstream effect.
@@ -60,6 +62,7 @@ use super::dispatch::{
 };
 use super::error_code;
 use super::guards::{self, Era, HostPolicy, Verdict};
+use super::in_process::{self, BoundDispatch};
 use super::leases::Leases;
 use super::metrics::Recorder;
 use super::preflight::Served;
@@ -286,7 +289,15 @@ impl Call<'_> {
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
         let policy = match self.tools.table().dispatch(&read.server, &read.tool) {
-            Dispatch::Native(policy) => policy,
+            Dispatch::Native(policy) => {
+                let registered = self.tools.registry().tool(&read.server, &read.tool);
+                if let (Some(tool), Ok(arguments)) = (registered, &read.arguments)
+                    && tool.relays(arguments)
+                {
+                    return None;
+                }
+                policy
+            }
             Dispatch::Proxy => Arc::clone(self.tools.proxy()?.policy()),
         };
         let reference = read.session_id.as_deref()?;
@@ -415,12 +426,17 @@ impl Call<'_> {
                 }
                 _ => {
                     let pair = handler_pair(&context);
+                    let bound = context
+                        .authorized_scope
+                        .get()
+                        .and_then(|scope| in_process::bind_verified_dispatch(&inbound, scope).ok());
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
                         principal: handler_principal(&context),
                         caller: handler_caller(&context),
                         intent: read.intent.clone(),
+                        dispatch_authority: bound.as_ref().map(|bound| bound.authority().clone()),
                         ..ToolContext::default()
                     };
                     let dispatched = dispatch(
@@ -428,7 +444,7 @@ impl Call<'_> {
                         tool_context,
                         &call,
                         &guard,
-                        (effect, running),
+                        (effect, running, bound),
                         metrics_pool.as_ref(),
                     );
                     match dispatched.await {
@@ -670,16 +686,17 @@ pub(super) fn authority_principal(authority: &EffectAuthority) -> Option<String>
     }
 }
 
-/// Dispatches `call` with the handler's `tool_context`, holding the session `effect` and the
-/// cancel registration while the tool runs. A guarded call is awaited for its timeout plus
-/// the wrapper's grace, after which the wrapper's timeout payload answers and the call keeps
-/// running, still holding both; any other call is awaited in place.
+/// Dispatches `call` with the handler's `tool_context`, holding the session `effect`, the
+/// cancel registration and the invocation's dispatch receipt while the tool runs. A guarded
+/// call is awaited for its timeout plus the wrapper's grace, after which the wrapper's timeout
+/// payload answers and the call keeps running, still holding all three; any other call is
+/// awaited in place.
 async fn dispatch(
     tools: &Arc<NativeTools>,
     tool_context: ToolContext,
     call: &CanonicalCall,
     guard: &ClientGuard,
-    effect: (EffectGuard, Running),
+    effect: (EffectGuard, Running, Option<BoundDispatch>),
     metrics_pool: Option<&Arc<Pool>>,
 ) -> Invoked {
     let arguments = Value::Object(call.arguments.clone());
@@ -795,7 +812,15 @@ async fn dispatched(
         }
     };
     match result {
-        Ok(result) => result,
+        Ok(mut result) => {
+            // Python normalizes internal results before after-workflow and offload.
+            if let Some(object) = result.as_object_mut()
+                && object.get("success") == Some(&Value::Bool(true))
+            {
+                object.shift_remove("success");
+            }
+            result
+        }
         Err(ToolError::InvalidArguments(message)) => {
             invalid_arguments(registry, server, tool, message)
         }

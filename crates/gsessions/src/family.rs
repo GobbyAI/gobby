@@ -5,17 +5,21 @@ use axum::Router;
 use axum::http::request::Parts;
 use chrono::Utc;
 use gobby_core::family::lifecycle::HookError;
+use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::family::{ConfigEpoch, FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use uuid::Uuid;
 
+use crate::composer::ComposerReleasePort;
 use crate::events::StatusEffects;
 use crate::http;
 use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
 use crate::ports::{DefinitionCapabilities, NativeTerminalRepairPort};
+use crate::stop_ws::StopWebSocket;
 use crate::transcript_service::TranscriptHost;
 
 /// Hands one op and its parameters to the Python worker. The daemon inserts it as a
@@ -31,14 +35,17 @@ pub struct SessionServices {
     repair: Option<Arc<NativeTerminalRepairPort>>,
     transcripts: Option<Arc<TranscriptHost>>,
     config: watch::Receiver<ConfigEpoch>,
+    composer_release: Option<Arc<ComposerReleasePort>>,
+    publisher: Arc<dyn FramePublisher>,
 }
 
 impl SessionServices {
     pub fn from_context(ctx: &FamilyContext) -> Option<Self> {
         let pool = ctx.serve_pool()?;
         let publisher = ctx.publisher();
+        let status_publisher = Arc::clone(&publisher);
         let publish: StatusSink =
-            Arc::new(move |effects| publish_session_event(publisher.as_ref(), &effects));
+            Arc::new(move |effects| publish_session_event(status_publisher.as_ref(), &effects));
         let sink = match ctx.extension::<StatusWorker>() {
             Some(worker) => status_effect_sink(publish, move |op, params| (worker.0)(op, params)),
             None => publish,
@@ -50,6 +57,8 @@ impl SessionServices {
             repair: ctx.extension::<NativeTerminalRepairPort>(),
             transcripts: ctx.extension::<TranscriptHost>(),
             config: ctx.subscribe_config(),
+            composer_release: ctx.extension::<ComposerReleasePort>(),
+            publisher,
         })
     }
 
@@ -79,6 +88,39 @@ impl SessionServices {
     pub(crate) fn config_epoch(&self) -> ConfigEpoch {
         self.config.borrow().clone()
     }
+
+    pub(crate) fn composer_release(&self) -> Option<&ComposerReleasePort> {
+        self.composer_release.as_deref()
+    }
+
+    pub(crate) async fn stop_project_id(&self, session_id: &str) -> Option<Uuid> {
+        let client = self.pool.get().await.ok()?;
+        let row = client
+            .query_opt(
+                "SELECT project_id FROM sessions WHERE id = $1::text::uuid",
+                &[&session_id],
+            )
+            .await
+            .ok()??;
+        row.try_get("project_id").ok()
+    }
+
+    pub(crate) fn publisher(&self) -> &dyn FramePublisher {
+        self.publisher.as_ref()
+    }
+
+    pub(crate) async fn publish_stop_event(&self, event: &str, session_id: &str) {
+        let mut message = json!({
+            "type": "session_event",
+            "event": event,
+            "session_id": session_id,
+            "timestamp": isoformat(&Utc::now()),
+        });
+        if let Some(project_id) = self.stop_project_id(session_id).await {
+            message["project_id"] = json!(project_id);
+        }
+        publish_frame(self.publisher.as_ref(), &message);
+    }
 }
 
 /// Python's `session_event` broadcast. A subscriber missing it reloads the row, so a
@@ -97,8 +139,11 @@ fn publish_session_event(publisher: &dyn FramePublisher, effects: &StatusEffects
     if effects.event != "session_deleted" {
         message["project_id"] = json!(effects.project_id);
     }
-    let frame = message.to_string();
-    let _ = publisher.publish_frames(&message, vec![frame]);
+    publish_frame(publisher, &message);
+}
+
+fn publish_frame(publisher: &dyn FramePublisher, message: &Value) {
+    let _ = publisher.publish_frames(message, vec![message.to_string()]);
 }
 
 /// The daemon state the Sessions routes are mounted on.
@@ -145,6 +190,16 @@ impl<S: SessionsHost> RouteFamily<S> for SessionsFamily {
 
     fn claims(&self, parts: &Parts) -> bool {
         http::claims(parts)
+    }
+
+    fn websocket(&self, state: &S) -> WsFamilyPorts {
+        let Some(services) = state.session_services() else {
+            return WsFamilyPorts::default();
+        };
+        WsFamilyPorts {
+            claims: Some(Arc::new(StopWebSocket(services))),
+            ..WsFamilyPorts::default()
+        }
     }
 
     fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {

@@ -31,8 +31,11 @@ fn tempdir() -> TempDir {
     TempDir(path)
 }
 
+/// The fixture archive and the seek-index sidecar `write_blocked_gzip` publishes beside it.
+const ARCHIVE_FILES: [&str; 2] = ["fixture.jsonl.gz", "fixture.jsonl.gz.gobby-gzip-index.json"];
+
 fn archive(dir: &Path) -> PathBuf {
-    let path = dir.join("fixture.jsonl.gz");
+    let path = dir.join(ARCHIVE_FILES[0]);
     write_blocked_gzip(&mut Cursor::new(TEXT.as_bytes()), &path, 65536).expect("archive");
     path
 }
@@ -77,7 +80,8 @@ fn links_and_non_regular_destinations_are_refused_without_effect() {
     assert_eq!(fs::read(&target).expect("target"), b"kept");
     assert_eq!(fs::read(&archive).expect("archive"), before);
     let keep = [
-        "fixture.jsonl.gz",
+        ARCHIVE_FILES[0],
+        ARCHIVE_FILES[1],
         "target.jsonl",
         "linked.jsonl",
         "dangling.jsonl",
@@ -123,10 +127,7 @@ fn other_link_errors_fail_without_the_fallback() {
     let outcome = restore_transcript(&archive, &destination, &LinkFails);
     assert!(matches!(outcome, Err(RestoreError::Io(_))), "{outcome:?}");
     assert!(!destination.exists());
-    assert_eq!(
-        leftovers(temp.path(), &["fixture.jsonl.gz"]),
-        Vec::<String>::new()
-    );
+    assert_eq!(leftovers(temp.path(), &ARCHIVE_FILES), Vec::<String>::new());
 }
 
 /// A writer creates the destination between the refusal check and publication.
@@ -161,7 +162,7 @@ fn a_racing_writer_keeps_its_bytes_on_both_paths() {
             "{link_supported}: {outcome:?}"
         );
         assert_eq!(fs::read(&destination).expect("racer"), b"racer");
-        let keep = ["fixture.jsonl.gz", "restored.jsonl"];
+        let keep = [ARCHIVE_FILES[0], ARCHIVE_FILES[1], "restored.jsonl"];
         assert_eq!(leftovers(temp.path(), &keep), Vec::<String>::new());
     }
 }
@@ -203,4 +204,59 @@ fn only_unsupported_link_errors_take_the_fallback() {
             libc::EXDEV
         )));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_at_the_archive_path_is_missing_without_waiting() {
+    let temp = tempdir();
+    let pipe = temp.path().join(ARCHIVE_FILES[0]);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo: {made}");
+    let destination = temp.path().join("restored.jsonl");
+    let (sender, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = restore_transcript(&pipe, &destination, &StdPublishOps);
+        sender.send(matches!(outcome, Err(RestoreError::ArchiveMissing)))
+    });
+    let answered = answer.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(answered, Ok(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_archive_is_missing_on_restore() {
+    let temp = tempdir();
+    let target = archive(temp.path());
+    let linked = temp.path().join("linked.jsonl.gz");
+    std::os::unix::fs::symlink(&target, &linked).expect("symlink");
+    let destination = temp.path().join("restored.jsonl");
+    let outcome = restore_transcript(&linked, &destination, &StdPublishOps);
+    assert!(
+        matches!(outcome, Err(RestoreError::ArchiveMissing)),
+        "{outcome:?}"
+    );
+    assert!(!destination.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_fallback_copy_is_readable_only_by_its_owner() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempdir();
+    let staged = temp.path().join("staged");
+    fs::write(&staged, TEXT).expect("staged");
+    let destination = temp.path().join("restored.jsonl");
+    StdPublishOps
+        .copy_new(&staged, &destination)
+        .expect("copied");
+    let mode = fs::metadata(&destination)
+        .expect("destination")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
 }

@@ -660,6 +660,45 @@ fn resolved_primary_and_supplementals_must_stay_in_roots() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn primary_open_refuses_a_link_to_a_regular_file_in_roots() -> Result<()> {
+    let receipt = reference_cases()?;
+    let fixture = ReferenceFixture::new(&receipt)?;
+    let linked = fixture.transcript_roots[0].join("linked.jsonl");
+    std::os::unix::fs::symlink(&fixture.primary, &linked)?;
+    let refusal = from_row(
+        &fixture,
+        &receipt,
+        &row(receipt.local, Some(&linked), "sample"),
+    )
+    .map(|reference| match reference.open_primary() {
+        Err(TranscriptReferenceError::Unreadable(error)) => Some(error.kind()),
+        _ => None,
+    });
+    assert_eq!(refusal, Ok(Some(io::ErrorKind::InvalidInput)));
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn primary_open_reads_a_regular_file_in_roots() -> Result<()> {
+    let receipt = reference_cases()?;
+    let fixture = ReferenceFixture::new(&receipt)?;
+    let primary = fixture.transcript_roots[0].join("regular.jsonl");
+    let data = b"{}\n";
+    fs::write(&primary, data)?;
+
+    let opened = from_row(
+        &fixture,
+        &receipt,
+        &row(receipt.local, Some(&primary), "regular"),
+    )
+    .and_then(|reference| read_opened(reference.open_primary()));
+    assert_eq!(opened, Ok(data.to_vec()));
+    Ok(())
+}
+
 #[test]
 fn primary_and_archive_open_report_missing_and_unreadable() -> Result<()> {
     let receipt = reference_cases()?;
@@ -717,6 +756,7 @@ fn primary_and_archive_open_report_missing_and_unreadable() -> Result<()> {
     Ok(())
 }
 
+/// A linked archive has no modification time. Other stat failures still make the reference unreadable.
 #[cfg(unix)]
 #[test]
 fn archive_stat_failure_is_unreadable() -> Result<()> {
@@ -725,7 +765,13 @@ fn archive_stat_failure_is_unreadable() -> Result<()> {
     let receipt = reference_cases()?;
     let fixture = ReferenceFixture::new(&receipt)?;
     symlink("loop.jsonl.gz", fixture.archive_dir.join("loop.jsonl.gz"))?;
-    let session = row(receipt.local, Some(&fixture.primary), "loop");
+    let linked = row(receipt.local, Some(&fixture.primary), "loop");
+    assert_eq!(
+        from_row(&fixture, &receipt, &linked).map(|reference| reference.archive_mtime),
+        Ok(None),
+    );
+    let too_long = "a".repeat(300);
+    let session = row(receipt.local, Some(&fixture.primary), &too_long);
     assert_eq!(
         from_row(&fixture, &receipt, &session).err(),
         Some(expected_reference_failure(

@@ -18,6 +18,7 @@ use gobby_daemon::{
     serve::serve_doors,
     state::NodeServices,
 };
+use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -132,7 +133,7 @@ pub async fn channel_database(case: impl AsyncFnOnce(&ChannelDb) -> Result<()>) 
     ensure!(
         config.get_dbname() == Some("gobby_test")
             && config.get_hosts() == [tokio_postgres::config::Host::Tcp("127.0.0.1".into())]
-            && config.get_ports() == [60892]
+            && matches!(config.get_ports(), [port] if TEST_HUB_PORTS.contains(port))
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "node channel tests require the protected isolated test hub"
     );

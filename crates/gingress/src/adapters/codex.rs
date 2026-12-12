@@ -138,7 +138,7 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
                     ..Default::default()
                 };
             }
-            let Some(cwd) = current_tool_cwd(&mut **self.checkout.borrow_mut(), data) else {
+            let Ok(Some(cwd)) = current_tool_cwd(&mut **self.checkout.borrow_mut(), data) else {
                 return ShellEvidence {
                     unproven: true,
                     ..Default::default()
@@ -357,8 +357,15 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
                 parts.push(("metadata".into(), metadata.join("\n")));
             }
         }
-        parts.extend(response.context_contributors());
-        let context = page_context(&parts, pending, limit, effect)?;
+        let context = if matches!(
+            channel,
+            ContextChannel::AdditionalContext | ContextChannel::SystemMessage
+        ) {
+            parts.extend(response.context_contributors());
+            page_context(&parts, pending, limit, effect)?
+        } else {
+            String::new()
+        };
         if !context.is_empty() {
             match channel {
                 ContextChannel::AdditionalContext => {
@@ -447,6 +454,15 @@ impl<B: NodeCheckoutBackend> Adapter for CodexAdapter<'_, '_, B> {
             data.insert("effort".into(), json!(effort));
         } else {
             data.remove("effort");
+        }
+        if let Some((alias, canonical)) = data
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .and_then(|name| shared::TOOL_MAP.iter().find(|(alias, _)| *alias == name))
+        {
+            data.entry("_original_tool_name")
+                .or_insert_with(|| json!(alias));
+            data.insert("tool_name".into(), json!(canonical));
         }
         let mut metadata =
             Map::from_iter([("_native_hook_type".into(), json!(delivery.hook_type))]);
