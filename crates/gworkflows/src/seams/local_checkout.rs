@@ -162,6 +162,10 @@ impl LocalCheckout {
         path.is_dir()
     }
 
+    pub(super) fn enterable(&self, path: &Path) -> bool {
+        probes::enterable(path)
+    }
+
     /// `Path(path).resolve()`, which is non-strict, refusing a link Python keeps unresolved.
     pub(super) fn resolve(&self, path: &Path) -> Result<PathBuf, LinkUnresolved> {
         probes::resolve_lenient(path)
@@ -173,6 +177,10 @@ impl LocalCheckout {
             return (reads.checkout_root)(path);
         }
         probes::checkout_root(path)
+    }
+
+    pub(super) fn project_root(&self, cwd: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
+        probes::project_root(cwd)
     }
 
     pub(super) fn git_common_dir(&self, path: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {

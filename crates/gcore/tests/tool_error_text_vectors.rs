@@ -7,7 +7,7 @@
 
 use gobby_core::json::Json;
 use gobby_core::tool_error_text::{
-    bounded_identity, canonical_json, extract_error_snippet, render_bounded_identity,
+    bounded_identity, canonical_json, digest, extract_error_snippet, render_bounded_identity,
     sanitize_record_text,
 };
 use serde_json::Value;
@@ -134,4 +134,12 @@ fn sanitize_keeps_a_dsn_unredacted() {
         .any(|case| field(case, "input") == DSN_TEXT && field(case, "output") == DSN_TEXT);
     assert!(pinned, "the fixture pins the DSN case as unredacted");
     assert_eq!(sanitize_record_text(DSN_TEXT), DSN_TEXT);
+}
+
+/// Python `_digest` answers for the same inputs.
+#[test]
+fn digest_matches_python() {
+    for (input, expected) in [("", "e3b0c442"), ("Bash", "d1e9567d"), ("é…#", "4f6c0774")] {
+        assert_eq!(digest(input), expected, "{input}");
+    }
 }

@@ -2870,6 +2870,7 @@ dependencies = [
  "gobby-sessions",
  "gobby-source",
  "gobby-tasks",
+ "gobby-templates",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -2940,6 +2941,8 @@ dependencies = [
  "serde",
  "serde_json",
  "time",
+ "tokio",
+ "tracing",
  "unicase",
  "uuid",
  "winapi-util",
@@ -3111,11 +3114,14 @@ dependencies = [
 name = "gobby-templates"
 version = "0.5.0"
 dependencies = [
+ "axum",
+ "chrono",
  "fancy-regex",
  "gobby-assets",
  "gobby-core",
  "gobby-test-support",
  "postgres",
+ "serde",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
@@ -3124,6 +3130,7 @@ dependencies = [
  "toml",
  "toml_parser",
  "unicode-properties",
+ "url",
  "uuid",
  "yaml_serde",
 ]
@@ -3203,10 +3210,18 @@ dependencies = [
  "fancy-regex",
  "gobby-assets",
  "gobby-core",
+ "gobby-runtime",
+ "gobby-sessions",
  "gobby-templates",
  "gobby-test-support",
  "gobby-workflows",
+ "icu_casemap",
+ "minijinja",
+ "minijinja-contrib",
  "nix 0.29.0",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
  "rand 0.8.6",
  "regex",
  "regex-syntax",
@@ -3215,6 +3230,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "stacker",
  "tempfile",
  "time",
  "tokio",
@@ -3223,6 +3239,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -4087,6 +4104,25 @@ checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
 dependencies = [
  "mime",
  "unicase",
+]
+
+[[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
+dependencies = [
+ "indexmap",
+ "percent-encoding",
+]
+
+[[package]]
+name = "minijinja-contrib"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64b62a39daf92d02b89f7888ab57f08d15d22dab862e5c95353253f91e9344f0"
+dependencies = [
+ "minijinja",
 ]
 
 [[package]]

@@ -56,6 +56,7 @@ fn startup_content_body_carries_only_false_members() {
     let cases = [
         (
             ContentSteps {
+                check_bundled_content: true,
                 sync_bundled: false,
                 import_landed: true,
             },
@@ -63,6 +64,7 @@ fn startup_content_body_carries_only_false_members() {
         ),
         (
             ContentSteps {
+                check_bundled_content: true,
                 sync_bundled: true,
                 import_landed: false,
             },
@@ -70,6 +72,7 @@ fn startup_content_body_carries_only_false_members() {
         ),
         (
             ContentSteps {
+                check_bundled_content: true,
                 sync_bundled: false,
                 import_landed: false,
             },
@@ -88,6 +91,7 @@ fn startup_content_body_carries_only_false_members() {
 #[test]
 fn members_never_appear_on_other_phases() {
     let off = ContentSteps {
+        check_bundled_content: true,
         sync_bundled: false,
         import_landed: false,
     };

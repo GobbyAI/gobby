@@ -4,7 +4,7 @@
     "commit": "1b3baa28fe4188b5a6f6be1674090014621f2663"
   },
   "create_body": {
-    "sha256": "aba021b5d30234d5b708ba75ab75d56231bc14cb33d650665babbefb708456be",
+    "sha256": "15f5d4575409ecf4556e748b868dc280e4500c7e12baf04f60b1e49713faefe9",
     "normalization": "section 5.8"
   },
   "phases": [
@@ -46,10 +46,16 @@
           "module": "gobby.runner_init.storage",
           "qualname": "bundled_content_refusal",
           "unobserved_reason": "Runs on the loop default executor, submitted by asyncio.to_thread inside GobbyRunner.create; the census keys that submission to the loop-default executor row, and the function creates no task or thread."
+        },
+        "should_check_bundled_content": {
+          "module": "gobby.worker.gate",
+          "qualname": "should_check_bundled_content",
+          "unobserved_reason": "Reads the current worker phase gate synchronously and creates no task or thread."
         }
       },
       "seams": [
-        "bundled_content_refusal"
+        "bundled_content_refusal",
+        "should_check_bundled_content"
       ]
     },
     {

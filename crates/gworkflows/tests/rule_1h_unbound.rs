@@ -1,0 +1,202 @@
+// RULE-1H helper ownership ratchet. Remove a row only when its owning
+// commit binds the helper; the deferred table must be empty by commit 13.
+// Inventory: safe_evaluator.py:428-447,478-828;
+// condition_helpers_sessions.py:543-621; engine/templating.py:51-102.
+
+const PYTHON_HELPERS: &[&str] = &[
+    "agent_workspace_read_violation",
+    "agent_workspace_write_dirs",
+    "agent_workspace_write_violation",
+    "all",
+    "all_tasks_have_label",
+    "any",
+    "approval_command_word_expansion",
+    "assistant_response_matches_any",
+    "blocks_direct_provider_launch",
+    "bool",
+    "claimed_task_source_code_write",
+    "claims_without_edit_target",
+    "command_sets_environment",
+    "context_instructions",
+    "credential_file_access",
+    "dev_pod_launch_refusal",
+    "dict",
+    "first_unloaded_instruction",
+    "get_touched_file_paths",
+    "git_mutating_mcp_call",
+    "has_active_agent_wait",
+    "has_active_coordination_wait",
+    "has_durable_stop_wait",
+    "has_open_tool_error",
+    "has_pending_messages",
+    "has_stop_signal",
+    "int",
+    "is_argumentless_proxy_tool",
+    "is_current_plan_artifact",
+    "is_discovery_tool",
+    "is_message_delivery_tool",
+    "is_operator_tool",
+    "is_plan_file",
+    "is_tool_unlocked",
+    "is_validation_command",
+    "isinstance",
+    "len",
+    "list",
+    "mcp_called",
+    "mcp_failed",
+    "mcp_result_has",
+    "mcp_result_is_null",
+    "missing_claimed_task_extra_skills",
+    "navigation_requires_index",
+    "network_override_allowed",
+    "normalize_path",
+    "operator_session",
+    "outstanding_monolith_paths",
+    "paths_written_this_turn",
+    "pending_message_count",
+    "pending_selection_fence_calls",
+    "plan_write_paths_allowed",
+    "projected_definition_pins",
+    "projected_monolith_paths",
+    "remote_fetch_execution",
+    "requires_task_for_any_touched_file",
+    "schema_lease_key",
+    "seat_readiness_completed",
+    "send_keys_target_in_scope",
+    "send_message_target_allowed",
+    "session_composer_state",
+    "session_declared_paths_cover",
+    "session_has_capability",
+    "session_refs_equal",
+    "session_transcript_write",
+    "shell_command_consumes_code_review",
+    "shell_command_invokes_gcode",
+    "shell_command_runs_ocr_review",
+    "skill_fetch_batch_directive",
+    "skill_fetch_directive",
+    "skill_loaded",
+    "spawn_capabilities_allowed",
+    "spawn_target_allowed",
+    "spawner_admitted",
+    "str",
+    "task_commit_project_path_allowlist_violation",
+    "task_has_no_commits",
+    "task_label_update_allowed",
+    "task_mutation_requires_tasks_skill",
+    "task_needs_human_review",
+    "task_state_in",
+    "task_type_in",
+    "temp_scratchpad_write",
+    "temp_write_admitted_dirs",
+    "time_in_windows",
+    "tool_call_failed",
+    "tool_call_succeeded",
+    "touches_claude_memory_path",
+    "touches_docker_policy_path",
+    "touches_ui_design_path",
+    "wrapped_validation_command",
+    "write_paths_match",
+    "write_paths_within",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    Evidence,
+    Claims,
+    Gates,
+    Ag5,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    Unbound(Owner),
+}
+
+// Each row records the helper's Python source and its port commit.
+const DEFERRED: &[(&str, u8, Owner)] = &[
+    // Evidence: safe_evaluator.py:734-751; condition_helpers.py:485-487.
+    ("has_open_tool_error", 7, Owner::Evidence),
+    ("is_validation_command", 7, Owner::Evidence),
+    // Task claims: condition_helpers.py:32-66,633-660,730-826;
+    // safe_evaluator.py:562-577,753-788; engine/templating.py:86-91.
+    ("all_tasks_have_label", 11, Owner::Claims),
+    ("task_has_no_commits", 11, Owner::Claims),
+    ("task_needs_human_review", 11, Owner::Claims),
+    ("task_state_in", 11, Owner::Claims),
+    ("task_type_in", 11, Owner::Claims),
+    ("task_label_update_allowed", 11, Owner::Claims),
+    ("claims_without_edit_target", 11, Owner::Claims),
+    ("missing_claimed_task_extra_skills", 11, Owner::Claims),
+    ("first_unloaded_instruction", 11, Owner::Claims),
+    ("context_instructions", 11, Owner::Claims),
+    ("claimed_task_source_code_write", 11, Owner::Claims),
+    ("requires_task_for_any_touched_file", 11, Owner::Claims),
+    ("skill_fetch_batch_directive", 11, Owner::Claims),
+    ("skill_fetch_directive", 11, Owner::Claims),
+    // Gates: safe_evaluator.py:610-615,700-713,728-732;
+    // condition_helpers.py:490-492.
+    ("has_stop_signal", 13, Owner::Gates),
+    ("wrapped_validation_command", 13, Owner::Gates),
+    ("projected_monolith_paths", 13, Owner::Gates),
+    ("outstanding_monolith_paths", 13, Owner::Gates),
+];
+
+// AG-5 owns the dormant pod binding; it is not part of the commit 13 ratchet.
+// condition_helpers_pods.py:19-73; condition_helpers_sessions.py:543-621.
+const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
+
+// Green binds this driver to the production unbound-owner check, preserving
+// the error's deterministic cause and owner rather than a false/zero value.
+fn unbound(name: &str) -> Option<Failure> {
+    use gobby_workflows::condition::helpers::{UnboundOwner, unbound_owner};
+    let owner = unbound_owner(name)?;
+    assert!(
+        gobby_workflows::condition::helpers::unbound(name).is_some(),
+        "{name}: owner without a fail-closed error",
+    );
+    Some(Failure::Unbound(match owner {
+        UnboundOwner::Evidence => Owner::Evidence,
+        UnboundOwner::Claims => Owner::Claims,
+        UnboundOwner::Gates => Owner::Gates,
+        UnboundOwner::Dormant => Owner::Ag5,
+    }))
+}
+
+#[test]
+fn deferred_helpers_fail_closed_with_owner() {
+    for &(name, commit, owner) in DEFERRED {
+        assert!(
+            PYTHON_HELPERS.contains(&name),
+            "unknown inventory name: {name}"
+        );
+        assert_eq!(
+            unbound(name),
+            Some(Failure::Unbound(owner)),
+            "{name}: owned by commit {commit}",
+        );
+    }
+}
+
+#[test]
+fn dormant_helpers_fail_closed_separately() {
+    for &name in DORMANT {
+        assert!(
+            PYTHON_HELPERS.contains(&name),
+            "unknown inventory name: {name}"
+        );
+        assert_eq!(
+            unbound(name),
+            Some(Failure::Unbound(Owner::Ag5)),
+            "{name}: dormant until AG-5",
+        );
+    }
+}
+
+#[test]
+fn other_inventory_names_are_not_unbound() {
+    for &name in PYTHON_HELPERS {
+        if !DEFERRED.iter().any(|&(entry, _, _)| entry == name) && !DORMANT.contains(&name) {
+            assert_eq!(unbound(name), None, "{name}: unexpected unbound owner");
+        }
+    }
+}

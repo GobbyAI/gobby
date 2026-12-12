@@ -108,6 +108,10 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "sessions": {
+      "parity": "native",
+      "origin": "python"
+    },
     "source_control": {
       "parity": "proxy",
       "origin": "python"
@@ -118,10 +122,6 @@
     },
     "ui": {
       "parity": "proxy",
-      "origin": "python"
-    },
-    "sessions": {
-      "parity": "native",
       "origin": "python"
     }
   }

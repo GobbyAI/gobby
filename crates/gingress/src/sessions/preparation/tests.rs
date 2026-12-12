@@ -1,0 +1,574 @@
+use std::{collections::VecDeque, sync::Mutex};
+
+use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
+use serde_json::json;
+
+use super::*;
+use crate::sessions::{
+    coordinator::{StartupKey, StartupMark},
+    managed::{FinalizationFailure, ManagedRunState},
+    refs::RefResolutionError,
+    test_support::{HUB, OTHER, SESSION, event, ready, row},
+};
+
+const RUN: &str = "40000000-0000-4000-8000-000000000004";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Call {
+    Select(Selection<'static>, EpochScope),
+    IncorrectPlatformId(String),
+    Effect(PreparationEffect, Option<String>, EpochScope),
+    Alive(String),
+    Sender(String),
+    Run(String),
+    Finalize,
+    Mark,
+    Register,
+    Delete,
+    Ref(String, Option<String>),
+}
+
+struct Script {
+    calls: Mutex<Vec<Call>>,
+    reads: Mutex<VecDeque<SelectedSession>>,
+    alive: bool,
+}
+
+impl Script {
+    fn record(&self, call: Call) {
+        self.calls.lock().unwrap().push(call);
+    }
+}
+
+impl StartupRegistration for Script {
+    fn read_mark<'a>(
+        &'a self,
+        _key: StartupKey<'a>,
+    ) -> BoxFut<'a, Result<Option<StartupMark>, DispatchError>> {
+        self.record(Call::Mark);
+        Box::pin(async { Ok(None) })
+    }
+
+    fn register<'a>(
+        &'a self,
+        _key: StartupKey<'a>,
+        _event: &'a HookEvent,
+        _mark: Option<StartupMark>,
+    ) -> BoxFut<'a, Result<BindingRow, DispatchError>> {
+        self.record(Call::Register);
+        Box::pin(async { Ok(row(HUB)) })
+    }
+
+    fn delete_mark<'a>(&'a self, _key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
+        self.record(Call::Delete);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl PreparationOwner for Script {
+    fn select<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        scope: EpochScope,
+        how: Selection<'a>,
+    ) -> BoxFut<'a, Result<SelectedSession, DispatchError>> {
+        use Selection::*;
+        let step = match how {
+            PlatformId(SESSION) => PlatformId(SESSION),
+            PlatformId(id) => {
+                self.record(Call::IncorrectPlatformId(id.into()));
+                return Box::pin(async { Err(DispatchError::SeamUnavailable) });
+            }
+            ProjectCache => ProjectCache,
+            Mapping => Mapping,
+            NativeGrokChild => NativeGrokChild,
+            NamedLiveGit => NamedLiveGit,
+            Exact => Exact,
+            Recover => Recover,
+            Compact => Compact,
+            AcpParent => AcpParent,
+        };
+        self.record(Call::Select(step, scope));
+        Box::pin(async {
+            self.reads
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or(DispatchError::SeamUnavailable)
+        })
+    }
+
+    fn effect<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        scope: EpochScope,
+        session: Option<&'a BoundSession>,
+        effect: PreparationEffect,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        self.record(Call::Effect(
+            effect,
+            session.map(|s| s.row().id.clone()),
+            scope,
+        ));
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reconcile<'a>(&'a self, _event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn tool_classes<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<ToolClassPolicy, DispatchError>> {
+        Box::pin(async { Ok(ToolClassPolicy::default()) })
+    }
+}
+
+impl TerminalChecks for Script {
+    fn recorded_process_is_alive<'a>(&'a self, row: &'a BindingRow) -> BoxFut<'a, bool> {
+        self.record(Call::Alive(row.id.clone()));
+        Box::pin(async { self.alive })
+    }
+
+    fn sender_belongs_to_seat<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        row: &'a BindingRow,
+    ) -> BoxFut<'a, bool> {
+        self.record(Call::Sender(row.id.clone()));
+        Box::pin(async { false })
+    }
+}
+
+impl ManagedRunOwner for Script {
+    fn read_run<'a>(
+        &'a self,
+        run_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<ManagedRunState>, DispatchError>> {
+        self.record(Call::Run(run_id.into()));
+        Box::pin(async { Ok(Some(ManagedRunState::Durable)) })
+    }
+
+    fn finalize_resume<'a>(
+        &'a self,
+        _original_run_id: &'a str,
+        _successor_run_id: &'a str,
+        _child_session_id: &'a str,
+    ) -> BoxFut<'a, Result<(), FinalizationFailure>> {
+        self.record(Call::Finalize);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl SessionRefResolver for Script {
+    fn resolve<'a>(
+        &'a self,
+        reference: &'a str,
+        project_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String, RefResolutionError>> {
+        self.record(Call::Ref(reference.into(), project_id.map(str::to_owned)));
+        Box::pin(async { Ok(OTHER.into()) })
+    }
+}
+
+fn found(machine: &str, managed: bool) -> SelectedSession {
+    SelectedSession::Candidate(SessionCandidate {
+        row: row(machine),
+        expected_run_id: managed.then(|| RUN.into()),
+    })
+}
+
+fn nested_session_id(event: &HookEvent) -> Option<String> {
+    event
+        .data
+        .get("tool_input")?
+        .pointer("/arguments/session_id")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+struct Case {
+    name: &'static str,
+    event: HookEvent,
+    scope: EpochScope,
+    reads: Vec<SelectedSession>,
+    calls: Vec<Call>,
+    alive: bool,
+    early: Option<HookResponse>,
+    after: Option<HookResponse>,
+    bound: Option<&'static str>,
+}
+
+#[test]
+fn session_preparation_orders_scoped_selection_gates_and_owner_effects() {
+    use HookEventType::*;
+    use PreparationEffect::*;
+    use SelectedSession::Miss;
+    use Selection::*;
+    use SessionSource::*;
+
+    let local = EpochScope::Local;
+    let remote = EpochScope::Remote(OTHER.parse().unwrap());
+    let selected = |how| Call::Select(how, local);
+    let effect = |which| Call::Effect(which, Some(SESSION.into()), local);
+    let remote_effect = |which| Call::Effect(which, Some(SESSION.into()), remote);
+    let allow = || Some(HookResponse::default());
+    let mut managed = event(AfterAgent, Codex);
+    managed.data.insert(
+        "terminal_context".into(),
+        json!({"gobby_agent_run_id": RUN}),
+    );
+    let mut originator = event(BeforeTool, Codex);
+    originator.project_id = Some("project-test".into());
+    originator
+        .data
+        .insert("tool_name".into(), json!("mcp__gobby__call_tool"));
+    originator
+        .data
+        .insert("tool_input".into(), json!({"session_id": OTHER}));
+    let mut task_tool = event(BeforeTool, Codex);
+    task_tool
+        .metadata
+        .insert("_native_hook_type".into(), json!("PreToolUse"));
+    task_tool
+        .data
+        .insert("tool_name".into(), json!("mcp__gobby__call_tool"));
+    task_tool.data.insert(
+        "tool_input".into(),
+        json!({"arguments": {"session_id": "#7"}}),
+    );
+    let mut acp = event(BeforeAgent, Claude);
+    acp.data
+        .insert("terminal_context".into(), json!({"gobby_acp_child": "1"}));
+    let mut start = event(SessionStart, Codex);
+    start
+        .metadata
+        .insert("_platform_session_id".into(), json!(SESSION));
+    let compact_refusal = json!({
+        "error": "Compact continuation matches multiple persisted sessions.",
+        "error_code": "compact_identity_ambiguous",
+        "conflicting_session_ids": [SESSION, OTHER],
+    });
+    let cases = [
+        Case {
+            name: "native child before terminal proof and writes",
+            event: event(Stop, Grok),
+            scope: local,
+            reads: vec![Miss, Miss, found(HUB, true)],
+            calls: vec![
+                selected(ProjectCache),
+                selected(Mapping),
+                selected(NativeGrokChild),
+                effect(EnrichTaskContext),
+            ],
+            alive: true,
+            early: allow(),
+            after: None,
+            bound: Some(SESSION),
+        },
+        Case {
+            name: "live CLI before managed gate",
+            event: event(SessionEnd, Codex),
+            scope: local,
+            reads: vec![Miss, found(HUB, true)],
+            calls: vec![
+                selected(ProjectCache),
+                selected(Mapping),
+                effect(EnrichTaskContext),
+                Call::Alive(SESSION.into()),
+                Call::Sender(SESSION.into()),
+            ],
+            alive: true,
+            early: allow(),
+            after: None,
+            bound: Some(SESSION),
+        },
+        Case {
+            name: "ambiguous managed delivery never mutates",
+            event: event(Stop, Codex),
+            scope: local,
+            reads: vec![found(HUB, true)],
+            calls: vec![selected(ProjectCache), effect(EnrichTaskContext)],
+            alive: false,
+            early: allow(),
+            after: None,
+            bound: Some(SESSION),
+        },
+        Case {
+            name: "cache recheck then exact, gate, writes, activation boundary and observers",
+            event: managed,
+            scope: local,
+            reads: vec![Miss, Miss, Miss, found(HUB, true), found(HUB, true)],
+            calls: vec![
+                selected(ProjectCache),
+                selected(Mapping),
+                selected(Mapping),
+                selected(Exact),
+                effect(EnrichTaskContext),
+                Call::Run(RUN.into()),
+                effect(BackfillTerminal),
+                effect(ReviveExpired),
+                effect(RepairCodexSeat),
+                effect(SettleReceipts),
+                selected(PlatformId(SESSION)),
+                effect(ActivityPulse),
+                effect(MachineIngress),
+                effect(RecheckTranscript),
+            ],
+            alive: false,
+            early: None,
+            after: None,
+            bound: Some(SESSION),
+        },
+        Case {
+            name: "foreign originator blocks after remote activity and before recheck",
+            event: originator,
+            scope: remote,
+            reads: vec![found(OTHER, false), found(OTHER, false)],
+            calls: vec![
+                Call::Select(ProjectCache, remote),
+                remote_effect(BackfillTerminal),
+                remote_effect(ReviveExpired),
+                remote_effect(EnrichTaskContext),
+                remote_effect(SettleReceipts),
+                Call::Select(PlatformId(SESSION), remote),
+                remote_effect(ActivityPulse),
+                remote_effect(MachineIngress),
+                Call::Ref(OTHER.into(), Some("project-test".into())),
+            ],
+            alive: true,
+            early: None,
+            after: Some(HookResponse {
+                decision: HookDecision::Block,
+                reason: Some(format!(
+                    "session_id '{OTHER}' does not name this session ({SESSION}). A session may originate Gobby MCP calls only as itself: pass your own session_id or omit it, and name another session only inside arguments."
+                )),
+                ..Default::default()
+            }),
+            bound: Some(SESSION),
+        },
+        Case {
+            name: "nested tool target resolves before transcript and native binding checks",
+            event: task_tool,
+            scope: local,
+            reads: vec![found(HUB, false), found(HUB, false)],
+            calls: vec![
+                selected(ProjectCache),
+                effect(BackfillTerminal),
+                effect(ReviveExpired),
+                effect(RepairCodexSeat),
+                effect(EnrichTaskContext),
+                effect(SettleReceipts),
+                selected(PlatformId(SESSION)),
+                effect(ActivityPulse),
+                effect(MachineIngress),
+                Call::Ref("#7".into(), None),
+                effect(RecheckTranscript),
+                effect(ReconcileNativeBindings),
+            ],
+            alive: false,
+            early: None,
+            after: None,
+            bound: Some(SESSION),
+        },
+        Case {
+            name: "start validates explicit row without generic lookup or early activity",
+            event: start,
+            scope: local,
+            reads: vec![found(HUB, false), found(HUB, false)],
+            calls: vec![
+                selected(PlatformId(SESSION)),
+                selected(PlatformId(SESSION)),
+                effect(MachineIngress),
+                effect(RecheckTranscript),
+            ],
+            alive: false,
+            early: None,
+            after: None,
+            bound: Some(SESSION),
+        },
+        Case {
+            name: "compact refusal stops before startup mark and registration",
+            event: event(BeforeAgent, Codex),
+            scope: local,
+            reads: vec![
+                Miss,
+                Miss,
+                Miss,
+                Miss,
+                Miss,
+                SelectedSession::CompactRefusal(compact_refusal),
+            ],
+            calls: vec![
+                selected(ProjectCache),
+                selected(Mapping),
+                selected(Mapping),
+                selected(Exact),
+                selected(Recover),
+                selected(Compact),
+                Call::Effect(MachineIngress, None, local),
+            ],
+            alive: false,
+            early: None,
+            after: None,
+            bound: None,
+        },
+        Case {
+            name: "git lookup never mints a row",
+            event: event(BeforeTool, Git),
+            scope: local,
+            reads: vec![Miss, Miss, Miss],
+            calls: vec![
+                selected(ProjectCache),
+                selected(Mapping),
+                selected(NamedLiveGit),
+                Call::Effect(MachineIngress, None, local),
+            ],
+            alive: false,
+            early: None,
+            after: None,
+            bound: None,
+        },
+        Case {
+            name: "orphan notification never materializes",
+            event: event(Notification, Codex),
+            scope: local,
+            reads: vec![Miss, Miss, Miss, Miss, Miss, Miss],
+            calls: vec![
+                selected(ProjectCache),
+                selected(Mapping),
+                selected(Mapping),
+                selected(Exact),
+                selected(Recover),
+                selected(Compact),
+                Call::Effect(MachineIngress, None, local),
+            ],
+            alive: false,
+            early: None,
+            after: None,
+            bound: None,
+        },
+        Case {
+            name: "ACP child without a web chat parent cannot register",
+            event: acp,
+            scope: local,
+            reads: vec![Miss, Miss, Miss, Miss, Miss, Miss, Miss],
+            calls: vec![
+                selected(ProjectCache),
+                selected(Mapping),
+                selected(Mapping),
+                selected(Exact),
+                selected(Recover),
+                selected(Compact),
+                selected(AcpParent),
+                Call::Effect(MachineIngress, None, local),
+            ],
+            alive: false,
+            early: None,
+            after: None,
+            bound: None,
+        },
+        Case {
+            name: "startup mark registration runs after exhausting read candidates",
+            event: event(BeforeAgent, Codex),
+            scope: local,
+            reads: vec![Miss, Miss, Miss, Miss, Miss, Miss, found(HUB, false)],
+            calls: vec![
+                selected(ProjectCache),
+                selected(Mapping),
+                selected(Mapping),
+                selected(Exact),
+                selected(Recover),
+                selected(Compact),
+                Call::Mark,
+                Call::Register,
+                effect(BackfillTerminal),
+                effect(ReviveExpired),
+                effect(RepairCodexSeat),
+                effect(EnrichTaskContext),
+                effect(SettleReceipts),
+                selected(PlatformId(SESSION)),
+                effect(ActivityPulse),
+                effect(MachineIngress),
+                effect(RecheckTranscript),
+            ],
+            alive: false,
+            early: None,
+            after: None,
+            bound: Some(SESSION),
+        },
+    ];
+    let (actual, expected): (Vec<_>, Vec<_>) = cases
+        .into_iter()
+        .map(|case| {
+            let Case {
+                name,
+                mut event,
+                scope,
+                reads,
+                calls,
+                alive,
+                early,
+                after,
+                bound,
+            } = case;
+            let expected_nested_session = match nested_session_id(&event).as_deref() {
+                Some("#7") => Some(OTHER.into()),
+                other => other.map(str::to_owned),
+            };
+            let expected_resolution_error = reads.iter().find_map(|read| match read {
+                SelectedSession::CompactRefusal(detail) => Some(detail.clone()),
+                _ => None,
+            });
+            let script = Script {
+                calls: Mutex::default(),
+                reads: Mutex::new(reads.into()),
+                alive,
+            };
+            let coordinator = SessionCoordinator::default();
+            let preparation: &dyn SessionPreparation = &CoordinatedPreparation {
+                coordinator: &coordinator,
+                hub_machine: HUB,
+                owner: &script,
+                terminal: &script,
+                managed: &script,
+                refs: Some(&script),
+            };
+            let prepared = ready(preparation.prepare(&mut event, scope, Instant::now()));
+            let post = if matches!(prepared, Ok(None)) {
+                Some(ready(preparation.post_activation(&mut event, scope)))
+            } else {
+                None
+            };
+            let owner_id = event
+                .metadata
+                .get("_platform_session_id")
+                .and_then(serde_json::Value::as_str);
+            let expected_post = early.is_none().then_some(Ok(after));
+            (
+                (
+                    name,
+                    prepared,
+                    post,
+                    owner_id.map(str::to_owned),
+                    event.metadata.get("_session_resolution_error").cloned(),
+                    nested_session_id(&event),
+                    script.calls.into_inner().unwrap(),
+                    script.reads.into_inner().unwrap().len(),
+                ),
+                (
+                    name,
+                    Ok(early),
+                    expected_post,
+                    bound.map(str::to_owned),
+                    expected_resolution_error,
+                    expected_nested_session,
+                    calls,
+                    0,
+                ),
+            )
+        })
+        .unzip();
+    assert_eq!(actual, expected);
+}
