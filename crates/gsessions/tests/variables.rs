@@ -9,6 +9,8 @@ use gobby_sessions::variables::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "support/active_step_read.rs"]
+mod active_step_read;
 mod support;
 use support::{MACHINE, MARKER, PROJECT, SESSION, with_session};
 
