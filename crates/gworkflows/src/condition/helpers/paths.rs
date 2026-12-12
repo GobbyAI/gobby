@@ -459,6 +459,53 @@ fn ast_contains<'a>(
     false
 }
 
+const SOURCE_CODE_EXTENSIONS: &[&str] = &[
+    ".py", ".rs", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".html", ".css", ".scss", ".sass",
+    ".less", ".vue", ".svelte", ".astro", ".go", ".java", ".kt", ".kts", ".scala", ".groovy", ".c",
+    ".h", ".cpp", ".hpp", ".cc", ".hh", ".cxx", ".hxx", ".cs", ".fs", ".fsx", ".swift", ".m",
+    ".mm", ".rb", ".php", ".phtml", ".pl", ".pm", ".lua", ".r", ".R", ".jl", ".ex", ".exs", ".erl",
+    ".hrl", ".hs", ".lhs", ".ml", ".mli", ".sql", ".graphql", ".gql", ".proto", ".thrift", ".sh",
+    ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd",
+];
+const SOURCE_CODE_FILENAMES: &[&str] = &[
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+    "Dockerfile",
+    "dockerfile",
+    "Containerfile",
+    "Rakefile",
+    "rakefile",
+    "meson.build",
+    "SConstruct",
+    "SConscript",
+];
+
+pub(super) fn claimed_task_source_code_write(args: &Args) -> Result<Value, HelperError> {
+    let [tool_input, event_data] = bind_with(args, &["tool_input", "event_data"], 1)?;
+    let paths = touched_file_paths(&tool_input);
+    if !paths.is_empty() {
+        return Ok(Value::Bool(
+            paths.iter().any(|path| is_source_code_path(path)),
+        ));
+    }
+    if let Some(Value::Str(path)) = field(&event_data, "canonical_file_path") {
+        let path = py_strip(path);
+        if !path.is_empty() {
+            return Ok(Value::Bool(is_source_code_path(path)));
+        }
+    }
+    Ok(Value::Bool(true))
+}
+
+fn is_source_code_path(path: &str) -> bool {
+    let normalized = normpath(path);
+    let basename = normalized.rsplit('/').next().unwrap_or_default();
+    // Python splitext skips a run of leading dots when looking for an extension.
+    SOURCE_CODE_FILENAMES.contains(&basename)
+        || SOURCE_CODE_EXTENSIONS.contains(&py_suffix(basename.trim_start_matches('.')))
+}
+
 /// `get_touched_file_paths` (`enforcement/blocking.py`): the paths a write-like input touches.
 fn touched_file_paths(tool_input: &Value) -> Vec<String> {
     let strip = |value: Option<&Value>| match value {

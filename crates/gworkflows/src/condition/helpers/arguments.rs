@@ -10,6 +10,7 @@ use crate::condition::{Args, HelperError};
 pub(crate) fn call_argument_helper(name: &str, args: &Args) -> Option<Result<Value, HelperError>> {
     let result = match name {
         "blocks_direct_provider_launch" => command_guards::provider_launch(args),
+        "claimed_task_source_code_write" => paths::claimed_task_source_code_write(args),
         "command_sets_environment" => command_guards::environment(args),
         "get_touched_file_paths" => paths::get_touched_file_paths(args),
         "is_plan_file" => paths::is_plan_file(args),
