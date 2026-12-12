@@ -45,7 +45,7 @@ use tokio::sync::Notify;
 
 const HOOK_PATH: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
-const PEER: &str = "127.0.0.1:4100";
+pub(crate) const PEER: &str = "127.0.0.1:4100";
 const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
 /// The break-glass credential every test home holds, generated once per test process.
 /// Python recorded the rows with every request authenticated as break-glass and no identity
@@ -182,13 +182,13 @@ impl AgentAuthority for LiveSessions {
     }
 }
 
-struct Home {
+pub(crate) struct Home {
     _dir: tempfile::TempDir,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 impl Home {
-    fn new(hub_machine: Option<&str>) -> Self {
+    pub(crate) fn new(hub_machine: Option<&str>) -> Self {
         let dir = tempfile::tempdir().expect("a temporary home");
         let path = dir.path().to_path_buf();
         std::fs::create_dir_all(path.join("hooks/inbox/processed")).expect("the inbox");
@@ -256,7 +256,7 @@ fn hook_post(envelope_id: &str, body: &Value, bearer: Option<&str>) -> Request<B
     request
 }
 
-async fn observe(response: Response<Body>) -> Value {
+pub(crate) async fn observe(response: Response<Body>) -> Value {
     let status = response.status().as_u16();
     let bytes = to_bytes(response.into_body(), 1 << 20)
         .await
@@ -593,7 +593,7 @@ fn merge(payload: &mut Value, fields: Value) {
         .extend(fields);
 }
 
-fn delivery(source: &str, hook_type: &str, input_data: Value) -> Value {
+pub(crate) fn delivery(source: &str, hook_type: &str, input_data: Value) -> Value {
     json!({
         "schema_version": 1,
         "enqueued_at": "2026-01-01T00:00:00Z",
@@ -924,7 +924,11 @@ impl AdapterExecution for ScriptedAdapter {
 }
 
 /// A hooks-Native door whose adapter execution port is `adapter`, with `values` published.
-fn scripted_door(home: &Path, adapter: Arc<ScriptedAdapter>, values: Value) -> FrontDoor {
+pub(crate) fn scripted_door(
+    home: &Path,
+    adapter: Arc<impl AdapterExecution + 'static>,
+    values: Value,
+) -> FrontDoor {
     let mut extensions = ContextExtensions::new();
     extensions.insert(AdapterExecutionPort(adapter));
     let Value::Object(values) = values else {
@@ -1650,7 +1654,7 @@ const LIVE_HEADER: &str = "x-gobby-live-decision-id";
 const VERDICT_HEADER: &str = "x-gobby-hook-verdict";
 
 /// A live tool decision as ghook sends it: no envelope id, a live decision id and a session.
-fn live_post(live_id: &str, body: &Value, session: &str) -> Request<Body> {
+pub(crate) fn live_post(live_id: &str, body: &Value, session: &str) -> Request<Body> {
     let mut request = session_post("unused", body, session);
     let headers = request.headers_mut();
     headers.remove(ENVELOPE_HEADER);

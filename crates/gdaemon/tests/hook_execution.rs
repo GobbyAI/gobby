@@ -2,6 +2,7 @@
 //! adapter, its project and session bind the admitted machine, and the rule pass decides.
 //! Every case runs on a migrated run database on the isolated test hub.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ use gobby_ingress::envelope::Envelope;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest};
 use gobby_ingress::project::ProjectError;
+use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::seams::HandlerError;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
@@ -51,6 +53,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::fixture_database::migrated_database;
+use crate::hooks_ingress::{Home, PEER, delivery, live_post, observe, scripted_door};
 
 const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
@@ -388,7 +391,7 @@ struct Parts {
     sink: bool,
     codex: Option<CodexObservationsPort>,
     checkouts: Option<Arc<Checkouts>>,
-    receipts: Option<Arc<Receipts>>,
+    receipts: Option<Arc<dyn ReceiptPreparation>>,
 }
 
 impl Parts {
@@ -406,7 +409,7 @@ impl Parts {
 
 fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
     Parts {
-        receipts: Some(Arc::clone(receipts)),
+        receipts: Some(receipts.clone()),
         ..Parts::with(pass)
     }
 }
@@ -1142,6 +1145,78 @@ fn a_live_decision_asks_for_its_receipt_under_the_live_id() -> Result<()> {
                 true,
             )],
         )
+    );
+    Ok(())
+}
+
+/// The whole path of one live decision: an HTTP request with a live id and no envelope id
+/// passes the front door's authentication and admission, and the hub's own store keeps its
+/// receipt under `live-<id>`.
+#[test]
+fn a_live_only_request_stores_its_receipt_under_the_live_id() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let execution = binding(
+        &hub,
+        Parts {
+            receipts: Some(Arc::new(HubReceiptPreparation::new(
+                Arc::clone(&hub.pool),
+                Arc::new(chrono::Utc::now),
+            ))),
+            ..Parts::with(&Recorder::new(staging))
+        },
+    );
+    let home = Home::new(Some(HUB));
+    let door = scripted_door(&home.path, Arc::new(execution), json!({}));
+    let body = delivery("claude", "pre-tool-use", hub_tool_call(&hub.project_dir));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let peer: SocketAddr = PEER.parse()?;
+    let answer = runtime.block_on(async {
+        observe(
+            door.handle(live_post(LIVE, &body, SESSION), peer, false)
+                .await,
+        )
+        .await
+    });
+
+    let envelope_id = format!("live-{LIVE}");
+    let receipt_id = &answer["body"]["_gobby_delivery_receipt"]["receipt_id"];
+    let mut rendered = claude_render(HookResponse::default());
+    rendered.insert(
+        "_gobby_delivery_receipt".to_owned(),
+        json!({
+            "receipt_id": receipt_id,
+            "original_envelope_id": envelope_id,
+            "delivery_generation": 1,
+        }),
+    );
+    assert_eq!(answer, json!({"status": 200, "body": rendered}));
+
+    let stored = connect_readwrite_without_grant(hub.database.url())?
+        .query(
+            "SELECT to_jsonb(receipt)::text FROM (
+                 SELECT receipt_id, original_envelope_id, current_envelope_id, session_id,
+                        delivery_generation, state, staged_payload
+                 FROM hook_receipt_effects
+             ) receipt",
+            &[],
+        )?
+        .iter()
+        .map(|row| -> Result<Value> { Ok(serde_json::from_str(row.try_get(0)?)?) })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        stored,
+        vec![json!({
+            "receipt_id": receipt_id,
+            "original_envelope_id": envelope_id,
+            "current_envelope_id": envelope_id,
+            "session_id": SESSION,
+            "delivery_generation": 1,
+            "state": "prepared",
+            "staged_payload": staged(),
+        })]
     );
     Ok(())
 }
