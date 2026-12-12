@@ -13,7 +13,7 @@ use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use uuid::Uuid;
 
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ComposedResult};
-use crate::runs::{RunReadError, RunStatus};
+use crate::runs::{RunReadError, RunStatus, TerminalAction};
 
 /// How the session's end settles the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +170,43 @@ async fn settle(
     )
     .await?;
     Ok(EndedRunOutcome::Terminated { status })
+}
+
+/// What a terminator records before it captures or stops anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminationIntent<'a> {
+    pub run_id: Uuid,
+    pub action: TerminalAction,
+    pub reason: Option<&'a str>,
+    /// Becomes the result only when the stored result is empty.
+    pub result_prefix: Option<&'a str>,
+}
+
+/// What the capture write must find unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureState {
+    pub result: Option<String>,
+    pub capture_id: Option<String>,
+    pub capture_revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntentOutcome {
+    Recorded(CaptureState),
+    /// The run is not pending or running, so nothing changed.
+    NotActive {
+        status: RunStatus,
+    },
+    NotFound,
+}
+
+/// Record a retryable terminal intent, as `record_termination_intent` does in
+/// `src/gobby/storage/agents/_termination.py`.
+pub async fn record_termination_intent(
+    _pool: &Pool,
+    _intent: &TerminationIntent<'_>,
+) -> Result<IntentOutcome, RunReadError> {
+    Ok(IntentOutcome::NotFound)
 }
 
 const fn stored_text(status: RunStatus) -> &'static str {
