@@ -237,6 +237,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
         "send_wake",
         "terminate_terminal",
     ];
+    // The session tools list first, as Python registers them before the terminal tools.
     assert!(
         registry
             .tools("gobby-sessions")

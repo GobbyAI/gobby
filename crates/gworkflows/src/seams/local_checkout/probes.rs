@@ -11,7 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// `find_project_root` (`utils/project_context.py:67-86`): resolve first, then the nearest
-/// directory holding `.gobby/project.json`. No other marker counts.
+/// directory holding `.gobby/project.json`. No other marker counts. A link that loops or
+/// cannot be read refuses; Python kept it literally and searched upward.
 pub(super) fn project_root(cwd: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
     Ok(resolve_lenient(cwd)?
         .ancestors()

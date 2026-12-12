@@ -1,5 +1,4 @@
-//! Shell command and source normalization shared by rule evaluation, and the Python text
-//! semantics they depend on.
+//! Shell command and Python source normalization shared by rule evaluation.
 
 mod ansi_c;
 // Segment classification is wired into canonical normalization by RULE-N2.
