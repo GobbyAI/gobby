@@ -564,7 +564,10 @@ async fn read_snapshot_reports_database_mode() -> Result<()> {
         .await;
     scratch.close().await?;
     assert!(snapshot.is_ok(), "snapshot did not open: {snapshot:?}");
-    assert_eq!(snapshot.unwrap(), ("on".to_owned(), "repeatable read".to_owned()));
+    assert_eq!(
+        snapshot.unwrap(),
+        ("on".to_owned(), "repeatable read".to_owned())
+    );
     Ok(())
 }
 
