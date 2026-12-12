@@ -4020,6 +4020,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 <!-- gport:kept debt:AG-2 -->
 - Owed: read_run_list must page its candidates before activation; agent_runs has no retention.
+- Owed: the candidate batch size is a gobby config value with a default. Its key lands with the commit that binds the list route, the first code able to read it; until then the caller passes the size to read_run_list.
 - Owed (RULE-1B, #26020): the native rule lifecycle needs a run-termination port from this chunk before its step-enforcement binding activates. Python ends the run from src/gobby/workflows/engine/enforcement_checks.py:271-318, flushed at src/gobby/workflows/engine/core.py:559, :585, :753 and :771.
 - Known difference (run lists): Python orders by created_at DESC only (src/gobby/storage/agents/_selectors.py:205-228), so runs with equal created_at come back in no defined order. The native list breaks the tie by id DESC, which is new, and must not be held to Python's tie order.
 <!-- gport:end debt:AG-2 -->
