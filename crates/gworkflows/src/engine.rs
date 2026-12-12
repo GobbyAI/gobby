@@ -4,6 +4,7 @@
 //! repeat feedback and recovery, and external effects are later pairs; their effect types are
 //! loaded and compiled here but not executed.
 
+pub mod agent_tools;
 pub mod allow_audit;
 pub mod compiled;
 pub mod definition_binding;

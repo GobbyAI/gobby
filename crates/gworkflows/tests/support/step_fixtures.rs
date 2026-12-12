@@ -1,9 +1,9 @@
 //! Test-owned, in-memory policy subject. No tool or external resource is invoked.
 
-use gobby_workflows::engine::definition_binding;
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::lifecycle::{EnforcementDenial, EnforcementInput};
 use gobby_workflows::engine::native_driver::DefinitionReads;
+use gobby_workflows::engine::{agent_tools, definition_binding};
 
 /// Exercise the native definition check through the test's scripted reader.
 pub async fn unresolved_definition(
@@ -13,12 +13,12 @@ pub async fn unresolved_definition(
     definition_binding::unresolved_definition(definitions, input).await
 }
 
-/// The agent-level tool checks (`enforcement_checks.py:378-527`). Unbound: it admits every call.
+/// Exercise the native agent-level checks without binding a driver.
 pub fn agent_tools(
-    _input: EnforcementInput<'_>,
-    _base_merge_write: bool,
+    input: EnforcementInput<'_>,
+    base_merge_write: bool,
 ) -> Result<Option<EnforcementDenial>, DriverError> {
-    Ok(None)
+    agent_tools::check(input, base_merge_write)
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -93,6 +93,7 @@ pub use shell::{
 pub use canonical::ShellError;
 pub use mcp::normalize_mcp_fields;
 pub use notifications::normalize_notification_input;
+pub(crate) use tool_input::tool_input_error;
 pub use tools::{
     canonicalize_shell_tool_name, is_shell_tool, normalize_tool_display_fields,
     normalize_tool_fields,

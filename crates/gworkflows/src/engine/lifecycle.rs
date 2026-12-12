@@ -31,10 +31,11 @@ use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunn
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{DeferredProxyHook, Outcome};
 use super::tool_class::ToolClassPolicy;
-pub(super) use recovery::tool_identity;
+pub(super) use recovery::{gobby_proxy_suffix, is_gobby_call_tool, tool_identity};
 use response::Assembly;
 use rewrite::{Recheck, Rewrite};
 use state::State;
+pub(super) use state::{agent_context_key, truthy};
 
 /// The variable the terminal observer refreshes (observer_terminal_hosting.py:10, :18).
 const TERMINAL_HOSTED: &str = "native_terminal_hosted";
