@@ -9,6 +9,7 @@ use crate::condition::{Args, HelperError};
 
 pub(crate) fn call_argument_helper(name: &str, args: &Args) -> Option<Result<Value, HelperError>> {
     let result = match name {
+        "approval_command_word_expansion" => command_guards::word_expansion(args),
         "blocks_direct_provider_launch" => command_guards::provider_launch(args),
         "command_sets_environment" => command_guards::environment(args),
         "get_touched_file_paths" => paths::get_touched_file_paths(args),

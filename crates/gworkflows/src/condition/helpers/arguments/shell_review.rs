@@ -5,24 +5,8 @@ use gobby_runtime::classifier::shlex::shell_command_segments;
 use crate::condition::helpers::bind;
 use crate::condition::value::Value;
 use crate::condition::{Args, HelperError};
+use crate::normalize::command_match::approval::{GIT_FLAGS, GIT_VALUE_OPTIONS};
 use crate::normalize::{UV_VALUE_OPTIONS, shell_command_name};
-
-const GIT_VALUE_OPTIONS: &[&str] = &[
-    "-C",
-    "-c",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-    "--exec-path",
-];
-const GIT_FLAGS: &[&str] = &[
-    "--no-pager",
-    "--paginate",
-    "-p",
-    "--bare",
-    "--literal-pathspecs",
-    "--no-optional-locks",
-];
 
 pub(super) fn evaluate(
     args: &Args,

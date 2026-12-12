@@ -148,7 +148,6 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 // No module dispatches these yet. Remove a name only when its dispatcher lands.
 // safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
 const UNWIRED: &[&str] = &[
-    "approval_command_word_expansion",
     "git_mutating_mcp_call",
     "has_active_agent_wait",
     "has_active_coordination_wait",
@@ -184,6 +183,7 @@ const ANSWERED: &[&str] = &[
     "agent_workspace_write_violation",
     "all",
     "any",
+    "approval_command_word_expansion",
     "assistant_response_matches_any",
     "blocks_direct_provider_launch",
     "bool",
