@@ -1,35 +1,74 @@
 //! Owner reads for the dormant native hook rule pass.
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_sessions::ports::ProjectScope;
+use gobby_sessions::refs::{SessionReference, resolve_session_ref};
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord,
 };
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 /// Session helper host for one pass, limited to the admitted caller's scope.
 pub struct HookRuleSessionQueries<'a> {
-    _pool: &'a Pool,
-    _scope: ProjectScope,
+    pool: &'a Pool,
+    scope: ProjectScope,
 }
 
 impl<'a> HookRuleSessionQueries<'a> {
     pub fn new(pool: &'a Pool, scope: ProjectScope) -> Self {
-        Self {
-            _pool: pool,
-            _scope: scope,
-        }
+        Self { pool, scope }
     }
 }
 
 impl SessionQueries for HookRuleSessionQueries<'_> {
     fn session<'a>(
         &'a mut self,
-        _: &'a str,
-        _: Option<&'a str>,
+        reference: &'a str,
+        project_id: Option<&'a str>,
     ) -> QueryFuture<'a, Option<SessionRecord>> {
-        unavailable()
+        Box::pin(async move {
+            let requested = project_id
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|_| HelperError::Exception)?;
+            let project = match self.scope {
+                ProjectScope::Unconfined => requested,
+                ProjectScope::Confined(admitted) => {
+                    if requested.is_some_and(|requested| requested != admitted) {
+                        return Ok(None);
+                    }
+                    Some(admitted)
+                }
+            };
+            self.pool
+                .transaction(None, async |txn| -> Result<_, TransactionError> {
+                    let SessionReference::Found(id) =
+                        resolve_session_ref(txn, reference, project).await?
+                    else {
+                        return Ok(None);
+                    };
+                    let rows = session_rows(txn, SessionSelector::SessionIds(&[id]), RowLock::None)
+                        .await?;
+                    // The owner resolver supports qualified references and canonical IDs.
+                    // Both must still belong to this pass's effective project.
+                    Ok(rows
+                        .into_iter()
+                        .find(|row| project.is_none_or(|project| row.project_id == project))
+                        .map(|row| SessionRecord {
+                            id: row.id.to_string(),
+                            project_id: Some(row.project_id.to_string()),
+                            parent_id: row.parent_session_id.map(|id| id.to_string()),
+                            source: Some(row.source),
+                            agent_run_id: row.agent_run_id.map(|id| id.to_string()),
+                            agent_depth: i64::from(row.agent_depth.unwrap_or_default()),
+                        }))
+                })
+                .await
+                .map_err(|_| HelperError::Exception)
+        })
     }
 
     fn has_pending_messages<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
