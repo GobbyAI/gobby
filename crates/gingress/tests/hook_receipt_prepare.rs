@@ -737,3 +737,82 @@ fn a_session_that_is_not_a_uuid_prepares_nothing() -> Result<()> {
     );
     Ok(())
 }
+
+/// hook_receipts.py:56-80 (`_payload_dict`) under receipt_redelivery.py:63-99: a carried payload
+/// stored as a jsonb string holding an object merges as that object; a jsonb scalar and a jsonb
+/// string that is not an object merge as `{}`. Born passing: the storage green normalizes them.
+#[test]
+fn a_string_or_scalar_stored_payload_carries_as_empty_or_parsed_effects_born_passing() -> Result<()>
+{
+    let seed = "
+        INSERT INTO hook_receipt_effects VALUES
+          ('00000000-0000-4000-8000-000000000081', 'n-1767225600000-held-object',
+           'n-1767225600000-held-object', '00000000-0000-4000-8000-0000000000d1', 1, 'released',
+           to_jsonb('{\"session_variables\": {\"a\": \"1\"}}'::text),
+           '2026-01-31 23:50:00+00', '2026-01-31 23:50:00+00'),
+          ('00000000-0000-4000-8000-000000000082', 'n-1767225600000-held-scalar',
+           'n-1767225600000-held-scalar', '00000000-0000-4000-8000-0000000000d2', 1, 'released',
+           '7', '2026-01-31 23:50:00+00', '2026-01-31 23:50:00+00'),
+          ('00000000-0000-4000-8000-000000000083', 'n-1767225600000-held-text',
+           'n-1767225600000-held-text', '00000000-0000-4000-8000-0000000000d3', 1, 'released',
+           to_jsonb('not an object'::text),
+           '2026-01-31 23:50:00+00', '2026-01-31 23:50:00+00');
+    ";
+    let store = fixture(seed)?;
+    let incoming = effects(json!({"session_variables": {"b": "2"}}))?;
+    let outcomes = [
+        (
+            "n-1767225600000-next-d1",
+            "00000000-0000-4000-8000-0000000000d1",
+        ),
+        (
+            "n-1767225600000-next-d2",
+            "00000000-0000-4000-8000-0000000000d2",
+        ),
+        (
+            "n-1767225600000-next-d3",
+            "00000000-0000-4000-8000-0000000000d3",
+        ),
+    ]
+    .map(|(envelope, session)| store.prepare(envelope, session, None, &incoming, false));
+    let rows: Vec<(String, i32, Value)> = store
+        .receipts()?
+        .into_iter()
+        .map(|receipt| {
+            (
+                receipt.current_envelope_id,
+                receipt.delivery_generation,
+                receipt.staged_payload,
+            )
+        })
+        .collect();
+    assert_eq!(
+        (outcomes.each_ref().map(shape), rows),
+        (
+            [
+                Ok(Some(("n-1767225600000-held-object".to_owned(), 2, None))),
+                Ok(Some(("n-1767225600000-held-scalar".to_owned(), 2, None))),
+                Ok(Some(("n-1767225600000-held-text".to_owned(), 2, None))),
+            ],
+            vec![
+                (
+                    "n-1767225600000-next-d1".to_owned(),
+                    2,
+                    json!({"session_variables": {"a": "1", "b": "2"}}),
+                ),
+                (
+                    "n-1767225600000-next-d2".to_owned(),
+                    2,
+                    json!({"session_variables": {"b": "2"}}),
+                ),
+                (
+                    "n-1767225600000-next-d3".to_owned(),
+                    2,
+                    json!({"session_variables": {"b": "2"}}),
+                ),
+            ],
+        ),
+        "each held payload carries forward as its parsed object or as empty effects"
+    );
+    Ok(())
+}

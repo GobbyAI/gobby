@@ -18,8 +18,8 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
-    CodexObservationsPort, CwdMarkerCheckouts, HookExecution, HookStatusSink, RulePass,
-    UnboundCheckoutBackend, project_error,
+    CodexObservationsPort, CwdMarkerCheckouts, HookExecution, HookStatusSink, ReceiptStore,
+    RulePass, UnboundCheckoutBackend, project_error,
 };
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -32,7 +32,10 @@ use gobby_ingress::cwd_marker_checkout::{
     CheckoutRegistrationError, CwdMarkerCheckout, CwdMarkerCheckoutPort,
 };
 use gobby_ingress::envelope::Envelope;
+use gobby_ingress::pipeline::DispatchError;
+use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest};
 use gobby_ingress::project::ProjectError;
+use gobby_ingress::seams::HandlerError;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::engine::driver::{
@@ -57,6 +60,8 @@ const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
 const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 const EXTERNAL: &str = "claude-external-1";
 const DENY_REASON: &str = "blocked by a synthetic rule";
+const ENVELOPE: &str = "n-1767225600000-door";
+const UNBOUND_SESSION: &str = "22222222-3333-4444-8555-666666666666";
 
 /// One migrated run database, a hub home, and a project checkout on the hub's disk.
 struct Hub {
@@ -224,14 +229,107 @@ fn past_deadline() -> Result<DriverOutcome, DriverError> {
     Err(DriverError::DeadlineExceeded)
 }
 
+fn staged() -> StagedEffects {
+    StagedEffects {
+        pending_message_ids: Some(json!(["m-1"])),
+        ..StagedEffects::default()
+    }
+}
+
 fn staging() -> Result<DriverOutcome, DriverError> {
     Ok(DriverOutcome {
-        staged_effects: StagedEffects {
-            pending_message_ids: Some(json!(["m-1"])),
-            ..StagedEffects::default()
-        },
+        staged_effects: staged(),
         ..decided(HookResponse::default())
     })
+}
+
+fn staging_deny() -> Result<DriverOutcome, DriverError> {
+    Ok(DriverOutcome {
+        staged_effects: staged(),
+        ..deny()?
+    })
+}
+
+fn rendered_deny() -> Map<String, Value> {
+    claude_render(HookResponse {
+        decision: HookDecision::Deny,
+        reason: Some(DENY_REASON.to_owned()),
+        ..HookResponse::default()
+    })
+}
+
+/// What the receipt store saw of one preparation; effects as their stored JSON.
+#[derive(Clone, Debug, PartialEq)]
+struct Prepared {
+    scope: EpochScope,
+    session_id: String,
+    envelope_id: String,
+    execution_num: Option<i64>,
+    staged_effects: Value,
+    skip_empty_receipt: bool,
+}
+
+type Prepare = fn() -> Result<Option<PreparedReceipt>, DispatchError>;
+
+/// A receipt store that records each request and answers a fixed reply.
+struct Receipts {
+    seen: Mutex<Vec<Prepared>>,
+    reply: Prepare,
+}
+
+impl Receipts {
+    fn new(reply: Prepare) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::new(Vec::new()),
+            reply,
+        })
+    }
+
+    fn seen(&self) -> Vec<Prepared> {
+        self.seen
+            .lock()
+            .map(|seen| seen.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl ReceiptPreparation for Receipts {
+    fn prepare<'a>(
+        &'a self,
+        request: ReceiptRequest<'a>,
+    ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.push(Prepared {
+                scope: request.scope,
+                session_id: request.session_id.to_owned(),
+                envelope_id: request.envelope_id.to_owned(),
+                execution_num: request.execution_num,
+                staged_effects: serde_json::to_value(request.staged_effects).unwrap_or_default(),
+                skip_empty_receipt: request.skip_empty_receipt,
+            });
+        }
+        let reply = (self.reply)();
+        Box::pin(async move { reply })
+    }
+}
+
+fn prepared() -> Result<Option<PreparedReceipt>, DispatchError> {
+    Ok(Some(PreparedReceipt {
+        receipt_id: "r-door-1".to_owned(),
+        original_envelope_id: ENVELOPE.to_owned(),
+        delivery_generation: 2,
+        force_continue_count: None,
+    }))
+}
+
+fn no_receipt() -> Result<Option<PreparedReceipt>, DispatchError> {
+    Ok(None)
+}
+
+fn receipt_store_down() -> Result<Option<PreparedReceipt>, DispatchError> {
+    Err(DispatchError::Handler(HandlerError::Handler {
+        message: "receipt store down".to_owned(),
+    }))
 }
 
 /// Counts the releases of the delivery's admission.
@@ -286,6 +384,7 @@ struct Parts {
     sink: bool,
     codex: Option<CodexObservationsPort>,
     checkouts: Option<Arc<Checkouts>>,
+    receipts: Option<Arc<Receipts>>,
 }
 
 impl Parts {
@@ -296,7 +395,15 @@ impl Parts {
             sink: true,
             codex: None,
             checkouts: Some(Checkouts::new(admitted)),
+            receipts: None,
         }
+    }
+}
+
+fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
+    Parts {
+        receipts: Some(Arc::clone(receipts)),
+        ..Parts::with(pass)
     }
 }
 
@@ -316,6 +423,9 @@ fn binding(hub: &Hub, parts: Parts) -> HookExecution {
     }
     if let Some(checkouts) = parts.checkouts {
         extensions.insert(CwdMarkerCheckouts(checkouts));
+    }
+    if let Some(receipts) = parts.receipts {
+        extensions.insert(ReceiptStore(receipts));
     }
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     HookExecution::new(FamilyContext::new(ContextParts {
@@ -339,6 +449,7 @@ struct Delivery {
     hook_type: &'static str,
     scope: EpochScope,
     header: Option<String>,
+    envelope: Option<String>,
     input: Value,
     deadline: Instant,
     released: Arc<AtomicUsize>,
@@ -351,6 +462,7 @@ impl Delivery {
             hook_type,
             scope,
             header: None,
+            envelope: None,
             input,
             deadline: Instant::now() + Duration::from_secs(30),
             released: Arc::new(AtomicUsize::new(0)),
@@ -359,6 +471,12 @@ impl Delivery {
 
     fn header(mut self, header: &str) -> Self {
         self.header = Some(header.to_owned());
+        self
+    }
+
+    /// The envelope id header admission accepted.
+    fn envelope(mut self, envelope: &str) -> Self {
+        self.envelope = Some(envelope.to_owned());
         self
     }
 
@@ -372,7 +490,7 @@ impl Delivery {
                 enqueued_at: None,
                 response_capability: json!(1),
             },
-            admitted_header: None,
+            admitted_header: self.envelope.clone(),
             live_decision_id: None,
             platform_session_id: self.header.clone(),
             scope: self.scope,
@@ -767,22 +885,225 @@ fn a_rule_pass_error_fails() -> Result<()> {
     Ok(())
 }
 
-/// Staged receipt effects need the receipt store (7a); until it binds they fail closed.
+/// Claude's rendering of `response` with the `prepared` receipt attached
+/// (receipt_redelivery.py:149-153).
+fn with_receipt(response: HookResponse) -> Map<String, Value> {
+    let mut rendered = claude_render(response);
+    rendered.insert(
+        "_gobby_delivery_receipt".to_owned(),
+        json!({
+            "receipt_id": "r-door-1",
+            "original_envelope_id": ENVELOPE,
+            "delivery_generation": 2,
+        }),
+    );
+    rendered
+}
+
+/// One preparation the door asks of the receipt store from the hub.
+fn asked(session_id: &str, envelope_id: &str, staged: Value, skip_empty: bool) -> Prepared {
+    Prepared {
+        scope: EpochScope::Local,
+        session_id: session_id.to_owned(),
+        envelope_id: envelope_id.to_owned(),
+        execution_num: None,
+        staged_effects: staged,
+        skip_empty_receipt: skip_empty,
+    }
+}
+
+/// hooks.py:281-300 and receipt_redelivery.py:102-154: a bound decision's staged effects go to
+/// the receipt store under the admitted envelope, and the prepared receipt rides the rendered
+/// response.
 #[test]
-fn staged_receipt_effects_fail_until_the_receipt_store_binds() -> Result<()> {
+fn a_bound_decision_with_staged_effects_carries_its_receipt() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let pass = Recorder::new(staging);
+    let receipts = Receipts::new(prepared);
     let delivery = Delivery::claude(
         "pre-tool-use",
         EpochScope::Local,
         hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION)
+    .envelope(ENVELOPE);
+    let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
+    assert_eq!(
+        (outcome, receipts.seen()),
+        (
+            Ok(AdapterOutcome {
+                response: with_receipt(HookResponse::default()),
+                evaluated: true,
+            }),
+            vec![asked(
+                SESSION,
+                ENVELOPE,
+                serde_json::to_value(staged())?,
+                true,
+            )],
+        )
     );
+    Ok(())
+}
+
+/// hooks.py:263 and :281: a delivery with neither an envelope id nor a live decision id has no
+/// delivery id, so the store is never asked and the decision renders without a receipt.
+#[test]
+fn a_delivery_without_an_envelope_id_prepares_no_receipt() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(staging);
+    let receipts = Receipts::new(prepared);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
+    assert_eq!(
+        (outcome, receipts.seen()),
+        (
+            Ok(AdapterOutcome {
+                response: claude_render(HookResponse::default()),
+                evaluated: true,
+            }),
+            Vec::new(),
+        )
+    );
+    Ok(())
+}
+
+/// receipt_redelivery.py:138-144: a store failure leaves the deny standing, rendered without a
+/// receipt.
+#[test]
+fn a_receipt_store_error_still_renders_the_decision() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(staging_deny);
+    let receipts = Receipts::new(receipt_store_down);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION)
+    .envelope(ENVELOPE);
+    let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
+    assert_eq!(
+        (outcome, receipts.seen().len()),
+        (
+            Ok(AdapterOutcome {
+                response: rendered_deny(),
+                evaluated: true,
+            }),
+            1,
+        )
+    );
+    Ok(())
+}
+
+/// receipt_redelivery.py:113-114: with no receipt store bound, a deny with staged effects
+/// renders as the deny without a receipt. Renamed from
+/// `staged_receipt_effects_fail_until_the_receipt_store_binds`, which expected a failure.
+#[test]
+fn staged_receipt_effects_render_without_a_receipt_while_no_store_is_bound() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(staging_deny);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .envelope(ENVELOPE);
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
     assert_eq!(
         outcome,
-        Err(AdapterExecutionError::Failed {
-            message: "rule pass staged receipt effects with no receipt store bound".to_owned(),
+        Ok(AdapterOutcome {
+            response: rendered_deny(),
+            evaluated: false,
         })
+    );
+    Ok(())
+}
+
+/// receipt_redelivery.py:35-60: with no bound session row, the receipt's session is the UUID
+/// the platform session header carries.
+#[test]
+fn an_unbound_session_takes_the_receipt_session_from_the_header() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(staging);
+    let receipts = Receipts::new(prepared);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(UNBOUND_SESSION)
+    .envelope(ENVELOPE);
+    let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
+    assert_eq!(
+        (outcome, receipts.seen()),
+        (
+            Ok(AdapterOutcome {
+                response: with_receipt(HookResponse::default()),
+                evaluated: false,
+            }),
+            vec![asked(
+                UNBOUND_SESSION,
+                ENVELOPE,
+                serde_json::to_value(staged())?,
+                true,
+            )],
+        )
+    );
+    Ok(())
+}
+
+/// hooks.py:299 and :394: a tool decision asks the store to skip an empty receipt; any other
+/// hook asks for one even with nothing staged.
+#[test]
+fn an_empty_decision_asks_to_skip_and_an_empty_non_decision_does_not() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let receipts = Receipts::new(no_receipt);
+    let execution = binding(&hub, with_receipts(&pass, &receipts));
+    let prompt = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hello",
+    });
+    let prompt_envelope = "n-1767225600000-door-prompt";
+    let non_decision = run(
+        &execution,
+        &Delivery::claude("user-prompt-submit", EpochScope::Local, prompt)
+            .header(SESSION)
+            .envelope(prompt_envelope),
+    )?;
+    let decision = run(
+        &execution,
+        &Delivery::claude(
+            "pre-tool-use",
+            EpochScope::Local,
+            hub_tool_call(&hub.project_dir),
+        )
+        .header(SESSION)
+        .envelope(ENVELOPE),
+    )?;
+    assert_eq!(
+        (non_decision.is_ok(), decision.is_ok(), receipts.seen()),
+        (
+            true,
+            true,
+            vec![
+                asked(SESSION, prompt_envelope, json!({}), false),
+                asked(SESSION, ENVELOPE, json!({}), true),
+            ],
+        )
     );
     Ok(())
 }
@@ -862,6 +1183,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         sink: true,
         codex: None,
         checkouts: Some(Checkouts::new(admitted)),
+        receipts: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",
