@@ -8,6 +8,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_workflows::definitions::{Delivery, RuleTriggerEvent};
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
 use gobby_workflows::engine::pass::{BlockGate, Outcome, PassOutcome};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -188,6 +189,7 @@ pub async fn run_case(
                 event: hook,
                 session_id: Some(Uuid::from_u128(501)),
                 project: PassProject::GlobalOnly,
+                tool_classes: &ToolClassPolicy::default(),
                 variables,
                 can_rewrite_input: false,
                 is_spawned_agent: false,

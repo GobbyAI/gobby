@@ -21,14 +21,16 @@ use std::sync::Arc;
 
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use crate::definitions::RuleTriggerEvent;
-use crate::event::{HookEventType, HookResponse};
+use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse};
 
-use super::driver::{DriverError, DriverOutcome};
+use super::driver::{DriverError, DriverOutcome, PassProject};
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{DeferredProxyHook, Outcome};
+use super::tool_class::ToolClassPolicy;
 pub(super) use recovery::tool_identity;
 use response::Assembly;
 use rewrite::{Recheck, Rewrite};
@@ -37,21 +39,66 @@ use state::State;
 /// The variable the terminal observer refreshes (observer_terminal_hosting.py:10, :18).
 const TERMINAL_HOSTED: &str = "native_terminal_hosted";
 
+/// One tool call as enforcement sees it. `data` and `variables` are the lifecycle's current
+/// values; `event.data` is the original input, which a rewrite leaves stale.
+#[derive(Clone, Copy)]
+pub struct EnforcementInput<'a> {
+    pub event: &'a HookEvent,
+    pub session_id: Option<Uuid>,
+    pub project: PassProject,
+    pub tool_classes: &'a ToolClassPolicy,
+    pub data: &'a Map<String, Value>,
+    pub variables: &'a Map<String, Value>,
+}
+
+impl<'a> EnforcementInput<'a> {
+    fn new(
+        context: &LifecycleContext<'a>,
+        data: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
+    ) -> Self {
+        Self {
+            event: context.event,
+            session_id: context.session_id,
+            project: context.project,
+            tool_classes: context.tool_classes,
+            data,
+            variables,
+        }
+    }
+}
+
+/// An enforcement block: the rule name Python finalizes it under (core.py:543-600) and the
+/// reason the caller reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforcementDenial {
+    pub rule_name: &'static str,
+    pub reason: String,
+}
+
+impl EnforcementDenial {
+    fn into_response(self) -> HookResponse {
+        HookResponse {
+            decision: HookDecision::Block,
+            reason: Some(self.reason),
+            ..Default::default()
+        }
+    }
+}
+
 /// Agent then step tool enforcement on the current input (core.py:541-602, :746-781).
 pub trait ToolEnforcement: Send + Sync {
     /// The agent-level check, including an unresolved named definition. `base_merge_write`
     /// admits a base-merge write; the post-rewrite recheck never passes it (ruling 16).
     fn agent<'a>(
         &'a self,
-        data: &'a Map<String, Value>,
-        variables: &'a Map<String, Value>,
+        input: EnforcementInput<'a>,
         base_merge_write: bool,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>>;
+    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>>;
     fn step<'a>(
         &'a self,
-        data: &'a Map<String, Value>,
-        variables: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>>;
+        input: EnforcementInput<'a>,
+    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>>;
 }
 
 /// The deferred proxy-hook outcome: unchanged, the changed tool input, or a denial.
@@ -170,19 +217,20 @@ impl NativeLifecycle {
 
         // core.py:539-602: agent enforcement carries the base-merge admission; step follows.
         if before_tool {
+            let input = EnforcementInput::new(&context, &data, &state.vars);
             let agent = self
                 .enforcement
-                .agent(&data, &state.vars, context.base_merge_write)
+                .agent(input, context.base_merge_write)
                 .await?;
             let denied = match agent {
-                Some(response) => Some(response),
-                None => self.enforcement.step(&data, &state.vars).await?,
+                Some(denial) => Some(denial),
+                None => self.enforcement.step(input).await?,
             };
-            if let Some(response) = denied {
+            if let Some(denial) = denied {
                 if armed {
                     recovery::clear_edit_write(&mut state);
                 }
-                return Ok(outcome(response, state, Outcome::Block));
+                return Ok(outcome(denial.into_response(), state, Outcome::Block));
             }
         }
 
@@ -208,6 +256,7 @@ impl NativeLifecycle {
 
         if before_tool && gates.is_empty() && !first.proxy_hooks.is_empty() {
             let rewrite = Rewrite {
+                context: &context,
                 enforcement: self.enforcement.as_ref(),
                 proxies: self.proxies.as_ref(),
                 triggers: &rule_events,
