@@ -56,6 +56,10 @@ pub enum TransactionError {
     /// the hub's. Never a pool outage; retrying under the same authority cannot succeed.
     #[error(transparent)]
     Stale(#[from] StaleAuthority),
+    /// A transaction that requires the write fence was bound to a pool that was never armed.
+    /// The wiring is missing; no authority was revoked.
+    #[error("the transaction requires the write fence, and its pool was never armed")]
+    Unfenced,
 }
 
 /// One open transaction, lent to the `Pool::transaction` closure.
@@ -209,6 +213,19 @@ impl Pool {
         E: From<TransactionError>,
     {
         self.transaction_with_local(None, lock, f).await
+    }
+
+    /// [`Pool::transaction`] for writes that must hold the write fence.
+    pub async fn fenced_transaction<T, E, F>(
+        &self,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.transaction(lock, f).await
     }
 
     /// Run an observational snapshot against a consistent database view.
