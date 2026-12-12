@@ -159,3 +159,15 @@ async fn gcode_invocation_recognizes_the_executable() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn review_consumption_keeps_command_after_targetless_redirection() {
+    // Python drops the command after this redirection and answers false.
+    let condition = Condition::prepare(
+        r"shell_command_consumes_code_review('echo x >\ngit commit -m y')",
+        &is_helper,
+    )
+    .expect("registered helper prepares");
+    let actual = condition.evaluate(&mut ArgumentScope).await;
+    assert!(matches!(&actual, Ok(Value::Bool(true))), "{actual:?}");
+}
