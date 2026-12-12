@@ -215,6 +215,14 @@ impl SessionQueries for Scripted<'_> {
         )
     }
 
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        self.ask(
+            "has_pending_stop_signal",
+            json!({"session_id": session_id}),
+            |reply| reply.as_bool().expect("scripted boolean"),
+        )
+    }
+
     fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64> {
         self.ask(
             "pending_message_count",
