@@ -319,7 +319,8 @@ async fn proxy_call(
 
 /// Whether the claim names the run's own task, free or already the caller's
 /// (`enforcement_checks.py:157-204`). A short reference is read in the wrapper's project, or else
-/// the call's, and counts only in that task's project.
+/// the call's, and counts only in that task's project. Unlike Python, `#N` may follow that
+/// project's name.
 async fn claims_own_task(
     queries: &mut (impl StepQueries + ?Sized),
     input: EnforcementInput<'_>,
@@ -352,7 +353,12 @@ async fn claims_own_task(
         (_, PassProject::Project(id)) => id.to_string() == task.project_id,
         (_, PassProject::GlobalOnly) => false,
     };
-    let number = task_number(reference);
+    let after_name = task
+        .project_name
+        .as_deref()
+        .and_then(|name| reference.strip_prefix(name))
+        .filter(|rest| rest.starts_with('#'));
+    let number = task_number(after_name.unwrap_or(reference));
     let short =
         (number.is_some() && number == task.seq_num) || task.path.as_deref() == Some(reference);
     Ok(in_project && short)
