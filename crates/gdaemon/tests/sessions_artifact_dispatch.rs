@@ -40,6 +40,7 @@ pub(super) const SESSION: &str = "85000000-0000-4000-8000-000000000004";
 const RUN: &str = "85000000-0000-4000-8000-000000000005";
 const KEY_ID: &str = "85000000-0000-4000-8000-000000000006";
 pub(super) const PEER: &str = "127.0.0.1:4000";
+const SUMMARY_PATH: &str = "synthetic/summary.md";
 
 pub(super) struct FixtureKey;
 
@@ -92,6 +93,25 @@ impl FramePublisher for RecordingPublisher {
     }
 }
 
+impl RecordingPublisher {
+    /// The frames published since the last call, with each valid timestamp masked as the
+    /// recordings mask it.
+    fn take_events(&self) -> anyhow::Result<Vec<Value>> {
+        let frames = std::mem::take(&mut *self.0.lock().expect("test recorder"));
+        let mut events = Vec::new();
+        for frame in frames {
+            let mut event: Value = serde_json::from_str(&frame)?;
+            if let Some(timestamp) = event["timestamp"].as_str()
+                && chrono::DateTime::parse_from_rfc3339(timestamp).is_ok()
+            {
+                event["timestamp"] = json!("<event_time>");
+            }
+            events.push(event);
+        }
+        Ok(events)
+    }
+}
+
 pub(super) fn claims() -> AgentClaims {
     let now = i64::try_from(
         SystemTime::now()
@@ -112,15 +132,20 @@ pub(super) fn claims() -> AgentClaims {
     }
 }
 
-async fn answer(door: &FrontDoor, credential: (&str, &str)) -> (u16, Value) {
-    let body = json!({"session_id": SESSION, "summary_path": "synthetic/summary.md"});
+async fn answer(
+    door: &FrontDoor,
+    method: &str,
+    path: &str,
+    credential: (&str, &str),
+    body: Body,
+) -> (u16, Value) {
     let request = Request::builder()
-        .method("POST")
-        .uri("/api/sessions/update_summary")
+        .method(method)
+        .uri(path)
         .header("host", PEER)
         .header("content-type", "application/json")
         .header(credential.0, credential.1)
-        .body(Body::from(body.to_string()))
+        .body(body)
         .expect("request");
     let response = door.handle(request, PEER.parse().unwrap(), false).await;
     let status = response.status().as_u16();
@@ -136,7 +161,20 @@ async fn answer(door: &FrontDoor, credential: (&str, &str)) -> (u16, Value) {
     )
 }
 
-async fn summary_row(pool: &Pool) -> anyhow::Result<String> {
+async fn update_summary(door: &FrontDoor, credential: (&str, &str)) -> (u16, Value) {
+    let body = json!({"session_id": SESSION, "summary_path": SUMMARY_PATH});
+    let body = Body::from(body.to_string());
+    answer(
+        door,
+        "POST",
+        "/api/sessions/update_summary",
+        credential,
+        body,
+    )
+    .await
+}
+
+async fn summary_row(pool: &Pool) -> anyhow::Result<Value> {
     let row = pool
         .get()
         .await?
@@ -145,18 +183,25 @@ async fn summary_row(pool: &Pool) -> anyhow::Result<String> {
             &[&SESSION],
         )
         .await?;
-    Ok(row.try_get(0)?)
+    Ok(serde_json::from_str(row.try_get(0)?)?)
 }
 
-#[test]
-fn update_summary_confined_post_refused_at_door() -> anyhow::Result<()> {
-    let corpus: Value = serde_json::from_str(CORPUS)?;
-    let recorded = &corpus["update_summary.confined_post"]["response"];
-    let refusal = (
-        u16::try_from(recorded["status"].as_u64().expect("recorded status"))?,
-        recorded["body"].clone(),
-    );
+fn changed_columns(before: &Value, after: &Value) -> Vec<String> {
+    let columns = before.as_object().expect("a row object");
+    let mut changed: Vec<String> = columns
+        .iter()
+        .filter(|(column, value)| after[column.as_str()] != **value)
+        .map(|(column, _)| column.clone())
+        .collect();
+    changed.sort();
+    changed
+}
 
+/// Runs `test` against the shared door with the sessions family Native, one seeded
+/// session and no Python backend. It receives the confined browser's cookie.
+fn with_native_door<T>(
+    test: impl AsyncFnOnce(&FrontDoor, &Pool, &RecordingPublisher, &str) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = migrated_database(&guard)?;
@@ -226,23 +271,97 @@ fn update_summary_confined_post_refused_at_door() -> anyhow::Result<()> {
             );
             let door = FrontDoor::new(state, table);
 
-            let before = summary_row(&pool).await?;
-            let refused = answer(&door, ("cookie", confined.as_str())).await;
-            let after = summary_row(&pool).await?;
-            let published = publisher.0.lock().expect("test recorder").len();
-            // Control: an operator's key on the same door and path passes admission, so
-            // the refusal above is the door's own answer for the confined class.
-            let admitted = answer(&door, ("authorization", API_KEY)).await;
-            anyhow::Ok((refused, before == after, published, admitted))
+            test(&door, &pool, &publisher, &confined).await
         });
     database.teardown()?;
+    outcome
+}
 
-    let (refused, unchanged, published, admitted) = outcome?;
+#[test]
+fn update_summary_confined_post_refused_at_door() -> anyhow::Result<()> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let recorded = &corpus["update_summary.confined_post"]["response"];
+    let refusal = (
+        u16::try_from(recorded["status"].as_u64().expect("recorded status"))?,
+        recorded["body"].clone(),
+    );
+    let mut event =
+        corpus["update_summary.notify_after_commit"]["effects"][0]["notification"].clone();
+    event["session_id"] = json!(SESSION);
+    event["project_id"] = json!(PROJECT);
+
+    let (refused, admitted) = with_native_door(async |door, pool, publisher, confined| {
+        let before = summary_row(pool).await?;
+        let refused = update_summary(door, ("cookie", confined)).await;
+        let unchanged = changed_columns(&before, &summary_row(pool).await?);
+        let silent = publisher.take_events()?;
+        // Control: the same door and path serve an operator's key natively. No Python
+        // backend exists here, so a relayed call could neither answer 200 nor write.
+        let (status, _) = update_summary(door, ("authorization", API_KEY)).await;
+        let after = summary_row(pool).await?;
+        Ok((
+            (refused, unchanged, silent),
+            (
+                status,
+                changed_columns(&before, &after),
+                after["summary_path"].clone(),
+                publisher.take_events()?,
+            ),
+        ))
+    })?;
+
     assert_eq!(
-        (refused, unchanged, published),
-        (refusal.clone(), true, 0),
+        refused,
+        (refusal, vec![], vec![]),
         "a confined browser POST is refused at the door with no write and no notification"
     );
-    assert_ne!(admitted, refusal, "control: the key caller passes the door");
+    assert_eq!(
+        admitted,
+        (
+            200,
+            vec!["summary_path".to_owned(), "updated_at".to_owned()],
+            json!(SUMMARY_PATH),
+            vec![event],
+        ),
+        "control: the key caller's POST is written and announced once with no Python backend"
+    );
+    Ok(())
+}
+
+/// Python keeps serving a confined browser's read until the operator decides the S3
+/// divergence, so the family claims token events for every other caller only.
+#[test]
+fn token_events_claimed_except_for_a_confined_browser() -> anyhow::Result<()> {
+    let (operator, confined) = with_native_door(async |door, pool, _, confined| {
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO token_events (session_id, project_id, source, origin, event_at)
+                 SELECT id, project_id, source, 'transcript', now()
+                 FROM sessions WHERE id = $1::text::uuid",
+                &[&SESSION],
+            )
+            .await?;
+        let path = format!("/api/sessions/{SESSION}/token-events");
+        let mut answers = Vec::new();
+        for credential in [("authorization", API_KEY), ("cookie", confined)] {
+            answers.push(answer(door, "GET", &path, credential, Body::empty()).await);
+        }
+        let confined = answers.pop().expect("confined answer");
+        Ok((answers.pop().expect("operator answer"), confined))
+    })?;
+
+    // The session is in the confined browser's own project, so a native answer would be
+    // 200 (or the door's scope refusal). The absent backend's 503 shows the relay.
+    assert_eq!(
+        (confined.0, &confined.1["status"]),
+        (503, &json!("unavailable")),
+        "a confined browser's read is relayed to Python"
+    );
+    assert_eq!(
+        (operator.0, &operator.1["count"]),
+        (200, &json!(1)),
+        "an operator's read is served with no Python backend"
+    );
     Ok(())
 }
