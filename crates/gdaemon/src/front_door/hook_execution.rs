@@ -6,6 +6,7 @@
 //! door fails closed instead of treating it as an allow that skips the rule pass.
 
 use std::error::Error;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -303,7 +304,12 @@ impl Translator<'_> {
                     observations.as_ref(),
                 ))
             }
-            None => step(&ClaudeAdapter::new(hook_type, delivery.scope, &mut reads)),
+            // The adapter's default reader is unbounded and follows links. Until a contained
+            // one is bound, a saved result's notice stays as it arrived.
+            None => step(
+                &ClaudeAdapter::new(hook_type, delivery.scope, &mut reads)
+                    .with_spill_reader(&|_| Err(ErrorKind::PermissionDenied.into())),
+            ),
         };
         result.map_err(|error| failed(error.to_string()))
     }
