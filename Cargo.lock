@@ -2924,6 +2924,7 @@ version = "0.5.0"
 dependencies = [
  "chrono",
  "gobby-core",
+ "gobby-sessions",
  "gobby-workflows",
  "regex",
  "serde",
@@ -2932,6 +2933,8 @@ dependencies = [
  "tokio",
  "tracing",
  "unicase",
+ "uuid",
+ "winapi-util",
 ]
 
 [[package]]
@@ -3039,6 +3042,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "flate2",

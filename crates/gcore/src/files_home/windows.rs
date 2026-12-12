@@ -183,11 +183,13 @@ fn list_parked(capture: &OwnedHandle) -> Vec<RelName> {
 
 /// Holds `path`, creating missing components when `create` and then each of `suffix`. An
 /// export hold (`export`) opens an existing capture directory and creates one only on use.
+/// Without `capture` the capture directory is neither opened nor created.
 pub(super) fn hold(
     path: &Path,
     create: bool,
     suffix: &[&str],
     export: bool,
+    capture: bool,
 ) -> Result<(Held, Vec<RelName>), FilesHomeError> {
     let full = nt::full_path(path)?;
     let (prefix, mut names) = split_root(&full).ok_or(FilesHomeError::InvalidPath)?;
@@ -215,7 +217,11 @@ pub(super) fn hold(
     let root_name = String::from_utf16_lossy(names.last().ok_or_else(not_directory)?);
     let capture_name = nt::entry_name(OsStr::new(&format!(".{root_name}.gobby-capture")))?;
     let parent = pinned.last().ok_or_else(not_directory)?;
-    let capture = open_capture(parent, &capture_name, &root_identity, !export);
+    let capture = if capture {
+        open_capture(parent, &capture_name, &root_identity, !export)
+    } else {
+        None
+    };
     let parked = capture.as_ref().map(list_parked).unwrap_or_default();
     let capture = match capture {
         Some(capture) => OnceLock::from(Some(capture)),
