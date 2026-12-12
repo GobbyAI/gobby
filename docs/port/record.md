@@ -3765,6 +3765,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:SES-3A -->
+- Transcript opener limitation (operator ruling, 2026-12-11): the Rust reader refuses a final-component symlink or fails closed on platforms without a supported opener. This check applies only to the last path component and provides no guarantee about ancestor components. Python stays as it is until SES-3A replaces that path.
 <!-- gport:end debt:SES-3A -->
 
 ### SES-3B: SES-3B: session messages, token events, summaries, the sessions jobs and the message processor

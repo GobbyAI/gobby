@@ -337,16 +337,34 @@ pub(crate) fn archive_file_name(external_id: &str) -> Option<String> {
 }
 
 /// Open a file for reading and admit it only when the handle is a regular file.
+#[cfg(any(unix, windows))]
 pub(crate) fn open_regular(path: &Path) -> Result<File, TranscriptReferenceError> {
     let mut options = File::options();
     options.read(true);
     // A FIFO opened without O_NONBLOCK waits for a writer; the handle check below
     // refuses it. Regular-file reads ignore the flag.
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => TranscriptReferenceError::Missing,
-        _ => TranscriptReferenceError::Unreadable(error),
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NONBLOCK | libc::O_NOFOLLOW,
+    );
+    #[cfg(windows)]
+    {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        );
+    }
+    let file = options.open(path).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return TranscriptReferenceError::Unreadable(not_regular());
+        }
+        match error.kind() {
+            io::ErrorKind::NotFound => TranscriptReferenceError::Missing,
+            _ => TranscriptReferenceError::Unreadable(error),
+        }
     })?;
     match file.metadata() {
         Ok(metadata) if metadata.is_file() => Ok(file),
@@ -355,6 +373,15 @@ pub(crate) fn open_regular(path: &Path) -> Result<File, TranscriptReferenceError
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open_regular(_path: &Path) -> Result<File, TranscriptReferenceError> {
+    Err(TranscriptReferenceError::Unreadable(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "opening transcripts without following a final symlink is unsupported on this platform",
+    )))
+}
+
+#[cfg(any(unix, windows))]
 fn not_regular() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,

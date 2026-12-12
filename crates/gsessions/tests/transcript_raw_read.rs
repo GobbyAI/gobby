@@ -680,6 +680,25 @@ fn primary_open_refuses_a_link_to_a_regular_file_in_roots() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn primary_open_reads_a_regular_file_in_roots() -> Result<()> {
+    let receipt = reference_cases()?;
+    let fixture = ReferenceFixture::new(&receipt)?;
+    let primary = fixture.transcript_roots[0].join("regular.jsonl");
+    let data = b"{}\n";
+    fs::write(&primary, data)?;
+
+    let opened = from_row(
+        &fixture,
+        &receipt,
+        &row(receipt.local, Some(&primary), "regular"),
+    )
+    .and_then(|reference| read_opened(reference.open_primary()));
+    assert_eq!(opened, Ok(data.to_vec()));
+    Ok(())
+}
+
 #[test]
 fn primary_and_archive_open_report_missing_and_unreadable() -> Result<()> {
     let receipt = reference_cases()?;
