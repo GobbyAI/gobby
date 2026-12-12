@@ -2137,7 +2137,7 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
             BTreeSet::new()
         };
         let (registry, deps) =
-            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, false);
+            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, false, None);
         assert_eq!(deps.hub, mode == "hub", "read the bootstrap mode");
         assert_eq!(
             registry
