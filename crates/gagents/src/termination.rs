@@ -3,8 +3,8 @@
 //!
 //! Dormant. This writes the run row under the shared terminal fence and hands off its
 //! completion only. Nothing may bind it until the same transaction also exits the run's
-//! terminal, freezes its sandbox violation count and expires its sessions, the run's
-//! credentials are revoked after commit, and a queued run's eligibility matches Python's.
+//! terminal and expires its sessions, the run's credentials are revoked after commit, and a
+//! queued run's eligibility matches Python's.
 //! The caller must pass the run id admitted for the hook that ended the session, never one
 //! looked up from the session afterwards.
 
@@ -154,7 +154,13 @@ async fn settle(
         ),
     };
     let result = request.result.filter(|result| !result.is_empty());
+    let violations = request.sandbox_violations;
+    let violation_count = violations.map(|violations| i64::from(violations.count));
+    let violations_truncated = violations.map(|violations| violations.truncated);
     // The pending action is already NULL here; its reason and time are cleared with it.
+    // The violation count outlives the log it came from. Without a log, a stored count stays
+    // only if it is a whole number, as `sandbox_record` judges it in
+    // `src/gobby/storage/agents/_sandbox_records.py`.
     tx.execute(
         "UPDATE agent_runs
          SET status = $2,
@@ -166,6 +172,40 @@ async fn settle(
              pid = NULL,
              tool_calls_count = $5,
              turns_used = $6,
+             resume_metadata_json = CASE
+                 WHEN jsonb_typeof(resume_metadata_json -> 'sandbox') = 'object' THEN
+                     jsonb_set(
+                         resume_metadata_json,
+                         '{sandbox}',
+                         (resume_metadata_json -> 'sandbox') || CASE
+                             WHEN $7::bigint IS NOT NULL THEN jsonb_build_object(
+                                 'violation_count', $7::bigint,
+                                 'violation_count_truncated', $8::boolean
+                             )
+                             WHEN jsonb_typeof(
+                                     resume_metadata_json #> '{sandbox,violation_count}'
+                                 ) = 'number'
+                                 AND resume_metadata_json #>> '{sandbox,violation_count}'
+                                     ~ '^[0-9]+$'
+                             THEN jsonb_build_object(
+                                 'violation_count',
+                                 resume_metadata_json #> '{sandbox,violation_count}',
+                                 'violation_count_truncated',
+                                 COALESCE(
+                                     resume_metadata_json
+                                         #> '{sandbox,violation_count_truncated}'
+                                         = 'true'::jsonb,
+                                     false
+                                 )
+                             )
+                             ELSE jsonb_build_object(
+                                 'violation_count', 0,
+                                 'violation_count_truncated', false
+                             )
+                         END
+                     )
+                 ELSE resume_metadata_json
+             END,
              completed_at = statement_timestamp(),
              updated_at = statement_timestamp()
          WHERE id = $1",
@@ -176,6 +216,8 @@ async fn settle(
             &result,
             &request.tool_calls_count,
             &request.turns_used,
+            &violation_count,
+            &violations_truncated,
         ],
     )
     .await?;
