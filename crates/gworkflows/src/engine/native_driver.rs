@@ -21,7 +21,8 @@ use super::driver::{
 };
 use super::lifecycle::tool_identity;
 use super::pass::{
-    BlockGate, GATE_HEADER, HelperHost, Outcome, PassDriver, PassInput, PassOutcome,
+    AllowEvaluation, BlockGate, GATE_HEADER, HelperHost, Outcome, PassDriver, PassInput,
+    PassOutcome,
 };
 use super::tool_class::ToolClassPolicy;
 use crate::condition::rule_queries::AgentDefinitions;
@@ -209,11 +210,27 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             project,
             is_spawned_agent,
             can_rewrite_input,
+            allow_evaluations: Vec::new(),
             gates: Vec::new(),
             blocked_tool: String::new(),
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
+        let audit_session = session_id.map(|id| id.to_string()).unwrap_or_default();
+        outcome
+            .audit_records
+            .extend(
+                runner
+                    .allow_evaluations
+                    .drain(..)
+                    .map(|evaluation| RuleAuditRecord {
+                        rule_name: evaluation.rule_name,
+                        result: RuleResult::Allow,
+                        event: wire.to_owned(),
+                        session_id: audit_session.clone(),
+                        latency_ms: evaluation.latency_ms,
+                    }),
+            );
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
         outcome
             .audit_records
@@ -221,7 +238,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 rule_name: gate.rule_name.clone(),
                 result: RuleResult::Block,
                 event: wire.to_owned(),
-                session_id: session_id.map(|id| id.to_string()).unwrap_or_default(),
+                session_id: audit_session.clone(),
                 latency_ms,
             }));
         if let Some(id) = session_id
@@ -324,6 +341,7 @@ struct Runner<'d, S, T> {
     project: PassProject,
     is_spawned_agent: bool,
     can_rewrite_input: bool,
+    allow_evaluations: Vec<AllowEvaluation>,
     gates: Vec<BlockGate>,
     blocked_tool: String,
 }
@@ -336,7 +354,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         variables: &'a Map<String, Value>,
         facts: &'a Map<String, Value>,
         // The pure pass has no block-effects-only loop yet (plan-drift); every mode runs in full.
-        _mode: PassMode,
+        mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
             let [trigger] = triggers else {
@@ -399,9 +417,14 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 host: &NoHelpers,
                 can_rewrite_input: self.can_rewrite_input,
             };
+            // A post-rewrite replay may add a block, but does not emit allow telemetry.
+            let allow_evaluations = match mode {
+                PassMode::Full => Some(&mut self.allow_evaluations),
+                PassMode::BlockEffectsOnly => None,
+            };
             let outcome = driver
                 .pass
-                .evaluate_normalized(&driver.source, &input)
+                .evaluate_normalized(&driver.source, &input, allow_evaluations)
                 .await
                 .map_err(pass_error)?;
             if !outcome.gates.is_empty() {

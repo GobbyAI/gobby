@@ -4,6 +4,8 @@
 //! The caller supplies the verified project, the tool classes and the helper host (RULE-1H's
 //! path, session and workspace helpers); the pass constructs none of them.
 
+use std::time::Instant;
+
 use serde_json::{Map, Value as Json, json};
 use uuid::Uuid;
 
@@ -104,6 +106,11 @@ pub struct PassOutcome {
     pub gated: Vec<Uuid>,
 }
 
+pub(super) struct AllowEvaluation {
+    pub(super) rule_name: String,
+    pub(super) latency_ms: f64,
+}
+
 /// The compiled-rule cache and the pass over it.
 pub struct PassDriver {
     rules: CompiledRules,
@@ -139,13 +146,14 @@ impl PassDriver {
             data: &data,
             ..*input
         };
-        self.evaluate_normalized(source, input).await
+        self.evaluate_normalized(source, input, None).await
     }
 
     pub(super) async fn evaluate_normalized<S: CompiledRuleSource>(
         &self,
         source: &S,
         input: &PassInput<'_>,
+        mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
         let load = self.load(source, input.event, input.project_id).await?;
         let mut run = Run {
@@ -160,7 +168,10 @@ impl PassDriver {
         let mut gates = Vec::new();
         let mut matched = Vec::new();
         for rule in load.rules.iter() {
-            if run.rule_applies(rule, &mut gates).await? {
+            if run
+                .rule_applies(rule, &mut gates, allow_evaluations.as_deref_mut())
+                .await?
+            {
                 matched.push(rule.id);
             }
         }
@@ -184,6 +195,7 @@ impl Run<'_, '_> {
         &mut self,
         rule: &CompiledRule,
         gates: &mut Vec<BlockGate>,
+        allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<bool, PassError> {
         let data = self.input.data;
         if !selected(
@@ -217,6 +229,7 @@ impl Run<'_, '_> {
             }
             return Ok(false);
         }
+        let started = allow_evaluations.as_ref().map(|_| Instant::now());
         let mut applied = false;
         let mut deferred = None;
         for effect in &rule.effects {
@@ -239,6 +252,12 @@ impl Run<'_, '_> {
             gates.push(self.gate(rule, effect, true)?);
             self.gated.push(rule.id);
             applied = true;
+        } else if let Some((evaluations, started)) = allow_evaluations.zip(started) {
+            // Telemetry records evaluated rules even when all effect conditions miss.
+            evaluations.push(AllowEvaluation {
+                rule_name: rule.name.clone(),
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
         }
         Ok(applied)
     }
