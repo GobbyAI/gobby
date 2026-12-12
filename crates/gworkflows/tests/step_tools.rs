@@ -73,6 +73,7 @@ fn bound(closed: bool) -> StoredSeat {
         task: Some(BoundTask {
             id: Uuid::from_u128(40).to_string(),
             project_id: PROJECT.to_string(),
+            project_name: Some("harbor".to_owned()),
             seq_num: Some(40),
             path: Some("12.40".to_owned()),
             closed,
@@ -564,8 +565,9 @@ fn exempt_mcp_calls_pass_the_allowlist() {
 }
 
 /// :157-204, :774-795: claiming the run's own task passes the allowlist while the task is free or
-/// already the caller's. A short reference is read in the wrapper's project, or else the call's,
-/// and counts only in that task's project.
+/// already the caller's. A short reference is read in the wrapper's project, given by ID or name,
+/// or else the call's, and counts only in that task's project. Its number may have leading zeros
+/// (`storage/tasks/_id.py:59-67`).
 #[test]
 fn claiming_the_runs_own_task_passes_the_allowlist() {
     let own = Uuid::from_u128(40).to_string();
@@ -582,9 +584,11 @@ fn claiming_the_runs_own_task_passes_the_allowlist() {
         let mut stored = bound(false);
         if let Some(task) = &mut stored.task {
             task.project_id = elsewhere.clone();
+            task.project_name = Some("lantern".to_owned());
         }
         stored
     };
+    let named = |project: &str| Some(project.to_owned());
     let mut rows = Vec::new();
     for (reference, stored, project, admitted) in [
         (json!("#40"), foreign(), None, false),
@@ -603,6 +607,19 @@ fn claiming_the_runs_own_task_passes_the_allowlist() {
         (json!(null), held(None), None, false),
         (json!("#40"), held(Some(Uuid::from_u128(13))), None, false),
         (json!("#40"), plain(), None, false),
+        (json!("#040"), held(None), None, true),
+        (json!("040"), held(None), None, true),
+        (json!("#+40"), held(None), None, true),
+        (json!("+40"), held(None), None, false),
+        (json!("#4_0"), held(None), None, false),
+        (json!("# 40"), held(None), None, false),
+        (json!("012.40"), held(None), None, false),
+        (json!("#040"), foreign(), None, false),
+        (json!("#40"), held(None), named("harbor"), true),
+        (json!("12.40"), held(None), named("harbor"), true),
+        (json!("#40"), foreign(), named("lantern"), true),
+        (json!("#40"), held(None), named("lantern"), false),
+        (json!("harbor#40"), held(None), None, false),
     ] {
         let mut claim = proxied(CLAIM, json!({"task_id": reference}), mcp(&[]), stored);
         if let Some(project) = project {

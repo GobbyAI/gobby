@@ -114,6 +114,8 @@ impl ActiveStep {
 pub struct BoundTask {
     pub id: String,
     pub project_id: String,
+    /// The project's name while the project is live. No two live projects share a name.
+    pub project_name: Option<String>,
     pub seq_num: Option<i64>,
     pub path: Option<String>,
     /// Whether `closed_at` is set, whatever the task's status says.
