@@ -8093,6 +8093,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 - **Platform validation owed — x64 Linux (HOOK-1 #26027).** On the landed process facts collector backed by the SES-2 birth probe, compile `x86_64-unknown-linux-gnu` offline and run the controlled fixture on a native x64 Linux host.
 - **Platform validation owed — x64 Windows MSVC (HOOK-1 #26027).** On the same collector with HOOK-ENV's existing Windows query features, compile `x86_64-pc-windows-msvc` offline and run the controlled fixture on a native x64 Windows host.
 - **Platform validation owed — remaining native process fixtures (HOOK-1 #26027).** Order 1002 passed the controlled fixture on arm64 macOS. The same collector still needs native fixture runs on x64 macOS and on the supported arm64 Linux and Windows hosts.
+- **Active step-instance owner read** (coordinator `f225ab40`, HOOK-1 #26027). HOOK-1 implements the typed active row and step metadata read early in `crates/gsessions/src/step_instances.rs` for hook context. PIPE-2 (#26031) reuses this storage read when porting `get_step_status`. The landed SES-1 port signature stays intact. Hook context projection, claim-release behavior, and live registration remain separate.
 <!-- gport:end found:HOOK-1 -->
 
 ### HOOK-2
