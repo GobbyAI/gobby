@@ -316,7 +316,7 @@ impl Default for Seams {
 }
 
 /// The native lifecycle over these constructor-injected seams.
-pub fn subject(seams: Seams) -> impl DriverLifecycle {
+pub fn subject(seams: Seams) -> NativeLifecycle {
     NativeLifecycle::new(
         seams.observers,
         seams.enforcement,

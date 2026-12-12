@@ -3,9 +3,17 @@
 use std::collections::HashMap;
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_sessions::{
+    model::SessionRow,
+    transcripts::raw_read::{
+        TranscriptReference, TranscriptReferenceError, TranscriptRoots, reverse_lines,
+    },
+};
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
+use tokio::runtime::Handle;
+use uuid::Uuid;
 
 use super::{DispatchError, json_truthy};
 
@@ -212,6 +220,66 @@ impl CompactionOwnership {
                 held: false,
                 replays,
             })
+        })
+    }
+}
+
+/// Transcript reader bound to a session row and the local owner's roots.
+pub struct SessionTranscriptReader<'a> {
+    row: &'a SessionRow,
+    local_machine_id: Uuid,
+    roots: &'a TranscriptRoots<'a>,
+}
+
+impl<'a> SessionTranscriptReader<'a> {
+    pub fn new(
+        row: &'a SessionRow,
+        local_machine_id: Uuid,
+        roots: &'a TranscriptRoots<'a>,
+    ) -> Self {
+        Self {
+            row,
+            local_machine_id,
+            roots,
+        }
+    }
+}
+
+impl CompactionReader for SessionTranscriptReader<'_> {
+    fn scan<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        query: BoundaryQuery,
+    ) -> BoxFut<'a, Result<Option<BoundaryScan>, DispatchError>> {
+        Box::pin(async move {
+            if event.session_id != self.row.external_id || event.source.as_str() != self.row.source
+            {
+                return Ok(None);
+            }
+
+            let runtime = Handle::try_current().map_err(|_| DispatchError::SeamUnavailable)?;
+            let row = self.row.clone();
+            let machine = self.local_machine_id;
+            let transcript_roots = self.roots.transcript_roots.to_vec();
+            let archive_dir = self.roots.archive_dir.to_path_buf();
+            runtime
+                .spawn_blocking(move || {
+                    let roots = TranscriptRoots {
+                        transcript_roots: &transcript_roots,
+                        archive_dir: &archive_dir,
+                    };
+                    let Ok(lines) = TranscriptReference::from_session_row(&row, machine, &roots)
+                        .and_then(|reference| reference.open_primary())
+                        .and_then(|file| {
+                            reverse_lines(file).map_err(TranscriptReferenceError::Unreadable)
+                        })
+                    else {
+                        return Ok(None);
+                    };
+                    scan_boundary_records(lines, query)
+                })
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)?
         })
     }
 }
