@@ -9,6 +9,7 @@ pub mod allow_audit;
 pub mod compiled;
 pub mod definition_binding;
 pub mod denial;
+pub mod denial_count;
 pub mod driver;
 mod effects;
 pub mod enforcement;
