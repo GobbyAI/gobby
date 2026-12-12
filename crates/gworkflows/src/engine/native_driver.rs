@@ -331,7 +331,9 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                         Ok(Some(Ok(record))) if record.enabled => Some(record.rule_selection),
                         Ok(Some(Err(_))) => return Err(DriverError::DefinitionsUnavailable),
                         Ok(_) => None,
-                        Err(HelperError::Deadline) => return Err(DriverError::DeadlineExceeded),
+                        Err(HelperError::Deadline | HelperError::Cancelled) => {
+                            return Err(DriverError::DeadlineExceeded);
+                        }
                         Err(_) => return Err(DriverError::SeamUnavailable),
                     }
                 }
