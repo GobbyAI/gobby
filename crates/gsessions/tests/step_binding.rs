@@ -1,11 +1,20 @@
 mod support;
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::Pool;
-use gobby_sessions::step_instances::{BindingCheck, release_lost_binding};
+use gobby_sessions::step_instances::{BindingCheck, active_step_instance, release_lost_binding};
 use gobby_sessions::variables::StepInstanceMutation;
 use serde_json::{Map, Value, json};
+use tracing::{
+    Event, Level, Metadata, Subscriber,
+    span::{Attributes, Id, Record},
+};
 use uuid::Uuid;
 
 use support::{PROJECT, SESSION, with_session};
@@ -318,4 +327,86 @@ fn rewind_is_inert_without_an_eligible_step_or_visible_binding() -> Result<()> {
         assert!(!rewind(&pool, json!({}), BindingCheck::Authoritative).await?);
         Ok(())
     })
+}
+
+#[derive(Clone, Default)]
+struct StepWarnings(Arc<AtomicUsize>);
+
+impl Subscriber for StepWarnings {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() == Level::WARN && metadata.target() == "gobby_sessions::step_instances"
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        if self.enabled(event.metadata()) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+#[test]
+fn corrupt_snapshot_is_reported_as_no_active_instance() -> Result<()> {
+    let warnings = StepWarnings::default();
+    let instance = tracing::subscriber::with_default(warnings.clone(), || {
+        with_session("active", async |pool| {
+            seed(&pool, json!(BOUND), json!({}), "working").await?;
+            let client = pool.get().await?;
+            client
+                .execute(
+                    "UPDATE agent_step_instances SET snapshot_json = $1 WHERE session_id = $2",
+                    &[&json!("{"), &SESSION],
+                )
+                .await?;
+            Ok(pool
+                .transaction(None, async |txn| active_step_instance(txn, SESSION).await)
+                .await?)
+        })
+    });
+    assert!(instance?.is_none());
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn corrupt_instance_variables_warn_and_rewind_as_empty() -> Result<()> {
+    let warnings = StepWarnings::default();
+    let (rewound, stored) = tracing::subscriber::with_default(warnings.clone(), || {
+        with_session("active", async |pool| {
+            let defaults = json!({"reset": "default"});
+            seed(&pool, json!(BOUND), defaults, "working").await?;
+            let client = pool.get().await?;
+            client
+                .execute(
+                    "UPDATE agent_step_instances SET variables = $1 WHERE session_id = $2",
+                    &[&json!("{"), &SESSION],
+                )
+                .await?;
+            let rewound = rewind(
+                &pool,
+                json!({"assigned_task_id": BOUND}),
+                BindingCheck::Authoritative,
+            )
+            .await?;
+            let stored: Value = client
+                .query_one(
+                    "SELECT variables FROM agent_step_instances WHERE session_id = $1",
+                    &[&SESSION],
+                )
+                .await?
+                .try_get(0)?;
+            Ok((rewound, stored))
+        })
+    })?;
+    assert!(rewound);
+    assert_eq!(stored, json!({"reset": "default"}));
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
+    Ok(())
 }
