@@ -123,7 +123,15 @@ pub trait ToolEnforcement: Send + Sync {
     fn step<'a>(
         &'a self,
         input: EnforcementInput<'a>,
-    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>>;
+    ) -> BoxFut<'a, Result<StepVerdict, DriverError>>;
+}
+
+/// The step check's answer. Its session variable writes stand on a refusal too
+/// (enforcement_handlers.py:118-198).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StepVerdict {
+    pub denial: Option<EnforcementDenial>,
+    pub changes: Map<String, Value>,
 }
 
 /// The deferred proxy-hook outcome: unchanged, the changed tool input, or a denial.
@@ -260,7 +268,7 @@ impl NativeLifecycle {
                 .await?;
             let denied = match agent {
                 Some(denial) => Some(denial),
-                None => self.enforcement.step(input).await?,
+                None => self.enforcement.step(input).await?.denial,
             };
             if let Some(denial) = denied {
                 if armed {

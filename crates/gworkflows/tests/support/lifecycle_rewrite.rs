@@ -20,7 +20,7 @@ use crate::lifecycle_fixtures::{Observers, ScriptedObservers, hook};
 
 pub use gobby_workflows::engine::lifecycle::{
     DenialRecord, EnforcementDenial, EnforcementInput, NativeLifecycle, ProcessIdentity,
-    ProxyHooks, ProxyResult, ToolEnforcement,
+    ProxyHooks, ProxyResult, StepVerdict, ToolEnforcement,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,7 +85,7 @@ impl ToolEnforcement for RecordingEnforcement {
     fn step<'a>(
         &'a self,
         input: EnforcementInput<'a>,
-    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>> {
+    ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
         Box::pin(async move {
             self.calls
                 .lock()
@@ -93,7 +93,7 @@ impl ToolEnforcement for RecordingEnforcement {
                 .push(EnforcementCall::Step {
                     tool_input: tool_input(input.data),
                 });
-            Ok(None)
+            Ok(StepVerdict::default())
         })
     }
 }
@@ -148,18 +148,19 @@ pub struct PassCall {
     pub tool_input: Value,
 }
 
-/// Returns its scripted results in call order and records each call's mode and input.
+/// Returns its scripted results in call order and records each call's mode, input and variables.
 #[derive(Default)]
 pub struct ScriptedPasses {
     pub results: VecDeque<PassOutcome>,
     pub calls: Vec<PassCall>,
+    pub variables: Vec<Map<String, Value>>,
 }
 
 impl ScriptedPasses {
     pub fn new(results: impl IntoIterator<Item = PassOutcome>) -> Self {
         Self {
             results: results.into_iter().collect(),
-            calls: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -169,11 +170,12 @@ impl PassRunner for ScriptedPasses {
         &'a mut self,
         _triggers: &'a [gobby_workflows::definitions::RuleTriggerEvent],
         data: &'a Map<String, Value>,
-        _variables: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
         _facts: &'a Map<String, Value>,
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
+            self.variables.push(variables.clone());
             self.calls.push(PassCall {
                 mode,
                 tool_input: tool_input(data),
@@ -292,8 +294,8 @@ impl ToolEnforcement for AdmitAll {
     fn step<'a>(
         &'a self,
         _input: EnforcementInput<'a>,
-    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>> {
-        Box::pin(async { Ok(None) })
+    ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
+        Box::pin(async { Ok(StepVerdict::default()) })
     }
 }
 
