@@ -14,6 +14,8 @@ pub(crate) fn call_argument_helper(name: &str, args: &Args) -> Option<Result<Val
         "get_touched_file_paths" => paths::get_touched_file_paths(args),
         "is_plan_file" => paths::is_plan_file(args),
         "normalize_path" => paths::normalize_path(args),
+        "touches_claude_memory_path" => paths::touches_path(args, paths::is_claude_memory_path),
+        "touches_ui_design_path" => paths::touches_path(args, paths::is_ui_design_path),
         "shell_command_consumes_code_review" => shell_review::evaluate(args, shell_review::git),
         "shell_command_invokes_gcode" => shell_review::evaluate(args, shell_review::gcode),
         "shell_command_runs_ocr_review" => shell_review::evaluate(args, shell_review::ocr),

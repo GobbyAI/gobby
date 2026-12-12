@@ -175,8 +175,6 @@ const UNWIRED: &[&str] = &[
     "time_in_windows",
     "tool_call_failed",
     "tool_call_succeeded",
-    "touches_claude_memory_path",
-    "touches_ui_design_path",
 ];
 
 // Names that are answered: the language's builtins, the helper dispatchers, and
@@ -223,7 +221,9 @@ const ANSWERED: &[&str] = &[
     "str",
     "temp_scratchpad_write",
     "temp_write_admitted_dirs",
+    "touches_claude_memory_path",
     "touches_docker_policy_path",
+    "touches_ui_design_path",
     "write_paths_match",
     "write_paths_within",
 ];

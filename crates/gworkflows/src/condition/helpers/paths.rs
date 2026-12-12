@@ -164,6 +164,47 @@ pub fn event_and_tool_paths(event_data: &Value, tool_input: &Value) -> Vec<Strin
     paths
 }
 
+pub(super) fn touches_path(
+    args: &Args,
+    matches_path: fn(&str) -> bool,
+) -> Result<Value, HelperError> {
+    let [event_data, tool_input] = bind(args, &["event_data", "tool_input"])?;
+    if truthy(&event_data) && !matches!(event_data, Value::Dict(_)) {
+        return Err(HelperError::Exception);
+    }
+    Ok(Value::Bool(
+        event_and_tool_paths(&event_data, &tool_input)
+            .iter()
+            .any(|path| matches_path(path)),
+    ))
+}
+
+pub(super) fn is_claude_memory_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<_> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.windows(2).any(|parts| parts == [".claude", "memory"])
+        || parts
+            .windows(4)
+            .any(|parts| matches!(parts, [".claude", "projects", _, "memory"]))
+}
+
+pub(super) fn is_ui_design_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let Some((_, extension)) = normalized.rsplit_once('.') else {
+        return false;
+    };
+    match extension {
+        "tsx" | "jsx" | "vue" | "svelte" | "astro" | "css" | "scss" | "html" => true,
+        "ts" | "js" | "mjs" | "cjs" => {
+            normalized.starts_with("web/") || normalized.contains("/web/")
+        }
+        _ => false,
+    }
+}
+
 /// `get_touched_file_paths` (`enforcement/blocking.py`): the paths a write-like input touches.
 fn touched_file_paths(tool_input: &Value) -> Vec<String> {
     let strip = |value: Option<&Value>| match value {
