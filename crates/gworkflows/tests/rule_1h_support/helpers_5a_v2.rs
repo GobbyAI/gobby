@@ -138,8 +138,8 @@ fn helper_failure(error: HelperError) -> Failure {
     }
 }
 
-struct Scripted<'s> {
-    seam: Seam<'s>,
+pub(super) struct Scripted<'s> {
+    pub(super) seam: Seam<'s>,
 }
 
 impl Scripted<'_> {
