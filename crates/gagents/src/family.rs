@@ -15,6 +15,15 @@ pub struct CheckoutsFamily;
 /// The one checkouts family the daemon registers.
 pub static CHECKOUTS: CheckoutsFamily = CheckoutsFamily;
 
+/// The agents family, declared and not registered.
+///
+/// It implements no route family yet, so the daemon serves every agents route through the
+/// proxy. The agents rows add its routes, claims and registration.
+pub struct AgentsFamily;
+
+/// The one agents family.
+pub static AGENTS: AgentsFamily = AgentsFamily;
+
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CheckoutsFamily {
     fn name(&self) -> &'static str {
         "checkouts"

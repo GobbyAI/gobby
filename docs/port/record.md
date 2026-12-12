@@ -4050,6 +4050,21 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:AG-2 -->
+- Owed: the candidate batch size is a gobby config value with a default. Its key lands with the commit that binds the list route, the first code able to read it; until then the caller passes the size to read_run_list.
+- Owed (RULE-1B, #26020): the native rule lifecycle needs a run-termination port from this chunk before its step-enforcement binding activates. Python ends the run from src/gobby/workflows/engine/enforcement_checks.py:271-318, flushed at src/gobby/workflows/engine/core.py:559, :585, :753 and :771.
+- Known difference (run lists): Python orders by created_at DESC only (src/gobby/storage/agents/_selectors.py:205-228), so runs with equal created_at come back in no defined order. The native list breaks the tie by id DESC, which is new, and must not be held to Python's tie order.
+- Session-end termination (`terminate_ended_session_run` in crates/gagents/src/termination.rs) is dormant. Each owed row below must be met before anything binds it.
+  - Owed: take the shared terminal fence in the same transaction, before the run row is locked (src/gobby/storage/agents/_lifecycle.py:36-110).
+  - Owed: mark the run's pending or live terminal exited in the same transaction, except a terminal held by an in-doubt spawn.
+  - Owed: freeze the sandbox violation count and its truncated flag into the run's resume metadata in the same transaction, when the run has a sandbox record. This chunk does it as its own tests-first pair.
+  - Owed: expire the run's sessions in the same transaction, through a gsessions write selected by run (src/gobby/storage/agents/_lifecycle.py:346-380).
+  - Owed: revoke the run's managed credentials after commit. A failed revocation does not undo the termination.
+  - Owed: decide what a queued run answers. Today it is AlreadyTerminal and its completion is handed off, as Python does (src/gobby/hooks/session_coordinator.py:499), although the run has not ended.
+  - Owed (caller): pass the exact run id admitted for the hook that ended the session, as src/gobby/hooks/agent_run_ingress.py:94-121 checks it. A run id looked up from the session afterwards is not a substitute.
+- Known difference (session-end termination): the native entry decides under the run's row lock; Python decides from an unlocked read (src/gobby/hooks/session_coordinator.py:493-520). A terminator that records its decision before the entry gets the lock keeps the run.
+- Known difference (session-end termination): the native entry locks the session after the run and answers SessionNotBound, with no write and no delivery, unless the session names the run and the run's child_session_id is NULL or that session. Python does not check child_session_id.
+- Known limitation (session-end termination): an unknown stored run status is a decode error. Python treats it as already terminal.
+- Follow-up: the private status mapping in crates/gagents/src/termination.rs folds into AG-1's run decode when AG-1 build 6 is merged here.
 <!-- gport:end debt:AG-2 -->
 
 ### CP-WAVE2-REVIEW: Checkpoint review: Stage 2 wave 2 (sessions, agents, ACP clients)
@@ -8099,6 +8114,12 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### HOOK-2
 
 <!-- gport:kept found:HOOK-2 -->
+
+- **R11, completed-turn Telegram mirror (owed before hooks cutover, #26028).** HOOK-2 owns the attachment observation and completion call alongside the existing voice case (`src/gobby/hooks/event_handlers/_agent.py::_mirror_completed_turn`). For a confirmed completed turn with a resolved session, any attachment read error is treated as attached, including `SeamUnavailable`. Call the completion entry once with the optional final assistant text, without an added log line for the read error. A successful unattached read still skips completion when voice is off. COMMS-1 owns the read-only `CommsMirrorRead` worker binding until CP-WAVE5-CUT. SES-3B owns the processor completion entry and the downstream `TranscriptMirror` effects contract. Both owner pins and the composed caller proof are owed. Coordinator rulings `2d807474` and `d917b5cc`.
+- **R9a, pending inbox recovery and malformed-state divergence.** HOOK-2 owns the decision provider and HOOK-3 owns its composed caller. Python filters malformed stored entries (`src/gobby/hooks/grok_pending_context.py:118–158`). The native shared codec instead returns a typed `PendingContextError` and preserves the stored variables. The proof covers valid stored state. Before activation, review the composed caller's error reporting, preservation of the rule pass, and absence of silent discard or early allow. The child passed scoped static review `2fd5e247` and isolated order 237 (focused 6/6, library 37/37). D106 review at the composed boundary remains owed. Coordinator rulings `7b53d788`, `17229782`, and `1ae7cab2`.
+- **R4, dormant session-end termination and ownership before activation.** `d1125e0e7a456e3473fb70464ca0dfe34e3cf829` delegates to AG-2 and has no production caller. Order 1000 passed the isolated focused test and strict Clippy. HOOK-2 owns the future daemon-side composition. On `Terminated`, it attempts releases best effort in order: worktree and clone ownership return (AG-2; clone only when present), dispatch mutex clear (Tasks), spawn-lease marker (AG-2), ended-session step-instance deletion (Workflows), and sandbox roots (Daemon, with AG-2 recording retention). On `AlreadyTerminal`, it attempts only the worktree and sandbox releases. Other outcomes release nothing. Activation also awaits the shared terminal fence, run terminal exit, freezing the sandbox violation count, run-session expiry, post-commit credential revocation, and queued-run eligibility. Owner interfaces and release proofs remain owed. Coordinator ruling `2ce24ef5`, AG-2 correction `991cfe17`, and review `1e086b64`.
+- **R9a merge record.** Integration writer #23073 joined landed SES-2 through baseline `943e65e6fd91` in `a126dcb1b0074ced77813a66fe1bc45748620e91` (tree `8558171a9887e2e5a03b484ce42528d44b7a2926`, first parent `d73d61a0b7d3`), then joined child #26217 at `f7bdd1836da0` in `6b0d9bf41c20f15fa702536b0233d824b7ce421e` (tree `ca7e2effc8dccc68544d8e9ee4bd93de0cd8f12a`, first parent `a126dcb1b007`). The first merge took the plan-drift union. The second combined the ingress dependencies and retained the landed daemon dependency and native Sessions contract. The follow-up formatting and lint commit `5a7bd41554f5` passed order 960: 41/41 ingress library tests and 237/237 isolated-hub tests. Coordinator rulings `f3cb01f2`, `c321a138`, and `95c18c98`. Task linkage and child closure follow the lane landing.
+
 <!-- gport:end found:HOOK-2 -->
 
 ### HOOK-3

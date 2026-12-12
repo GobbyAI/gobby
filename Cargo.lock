@@ -2608,8 +2608,16 @@ dependencies = [
 name = "gobby-agents"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "axum",
+ "chrono",
  "gobby-core",
+ "gobby-sessions",
+ "gobby-test-support",
+ "gobby-workflows",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
  "uuid",
 ]
 
@@ -2925,6 +2933,7 @@ name = "gobby-ingress"
 version = "0.5.0"
 dependencies = [
  "chrono",
+ "gobby-agents",
  "gobby-core",
  "gobby-sessions",
  "gobby-workflows",
