@@ -69,8 +69,8 @@ pub(super) const QUIET: Duration = Duration::from_millis(200);
 /// - a file under another stem declares the elsewhere row's name and differs from it;
 /// - gone's template fails validation, so the gone row has none;
 /// - a nested file and a `.yml` file name beta, which therefore has no template;
-/// - the widened, scalar, stepped and patterned files name no stored row; the write routes
-///   import them.
+/// - the widened, scalar, stepped, patterned, conditioned, filtered and prose files name no
+///   stored row; the write routes import them.
 static TEMPLATES: AssetTree = AssetTree::new(&[
     (
         "workflows/agents/synthetic-alpha.yaml",
@@ -119,6 +119,25 @@ static TEMPLATES: AssetTree = AssetTree::new(&[
         b"name: synthetic-patterned-steps\nprompts:\n  agent: Synthetic agent prompt.\n\
           workflows: {rule_selectors: {}}\n\
           step_workflow: {variables: {pattern: xxxxxxxxx}, steps: [{name: begin}]}\n",
+    ),
+    (
+        "workflows/agents/synthetic-conditioned.yaml",
+        b"name: synthetic-conditioned\nprompts:\n  agent: Synthetic agent prompt.\n\
+          workflows: {rule_selectors: {}}\n\
+          step_workflow: {exit_condition: \"write_paths_match(event, variables, 'xxxxxxxxx')\", \
+          steps: [{name: begin}]}\n",
+    ),
+    (
+        "workflows/agents/synthetic-filtered.yaml",
+        b"name: synthetic-filtered\n\
+          prompts: {agent: \"{{ note | regex_search('xxxxxxxxx') }}\"}\n\
+          workflows: {rule_selectors: {}}\n",
+    ),
+    (
+        "workflows/agents/synthetic-prose.yaml",
+        b"name: synthetic-prose\n\
+          prompts: {agent: \"Call write_paths_match(event, variables, 'xxxxxxxxx') first.\"}\n\
+          workflows: {rule_selectors: {}}\n",
     ),
 ]);
 

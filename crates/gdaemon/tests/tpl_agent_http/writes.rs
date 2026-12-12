@@ -41,6 +41,8 @@ mod regexes;
 mod requests;
 #[path = "writes/steps.rs"]
 mod steps;
+#[path = "writes/strings.rs"]
+mod strings;
 
 const DEFINITIONS: &str = "/api/agents/definitions";
 
