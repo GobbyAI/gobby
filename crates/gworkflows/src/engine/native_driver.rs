@@ -24,6 +24,7 @@ use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookEvent, HookEventType, SessionSource};
+use crate::matching::selectors::Selection;
 use crate::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
@@ -98,7 +99,6 @@ pub struct NativeRuleDriver<S, T> {
     pass: PassDriver,
     source: S,
     store: T,
-    #[expect(dead_code, reason = "read once agent selection lands")]
     definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
@@ -161,12 +161,13 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             },
             None => (Map::new(), true),
         };
-        // rule_selection.py:98-100 and _load_active_agent_definition: a non-empty string names
-        // a definition, whose reader the agent selection pair owes.
-        if snapshot
-            .get("_agent_type")
-            .and_then(Value::as_str)
-            .is_some_and(|name| !name.is_empty())
+        // core.py:539-584: named sessions require the agent and step tool enforcement seam
+        // before running a tool. Until it is wired, refuse before reading the definition.
+        if event.event_type == HookEventType::BeforeTool
+            && snapshot
+                .get("_agent_type")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
         {
             return Err(DriverError::SeamUnavailable);
         }
@@ -317,6 +318,31 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
+            // Resolve selection only when the lifecycle requests a pass, after its observers.
+            let driver = self.driver;
+            let definition = match scope.get("_agent_type").and_then(Value::as_str) {
+                Some(name) if !name.is_empty() => {
+                    let mut reader = (driver.definitions)();
+                    let definition_project = project_id.map(|id| id.to_string());
+                    match reader
+                        .named_definition(name, definition_project.as_deref())
+                        .await
+                    {
+                        Ok(Some(Ok(record))) if record.enabled => Some(record.rule_selection),
+                        Ok(Some(Err(_))) => return Err(DriverError::DefinitionsUnavailable),
+                        Ok(_) => None,
+                        Err(HelperError::Deadline) => return Err(DriverError::DeadlineExceeded),
+                        Err(_) => return Err(DriverError::SeamUnavailable),
+                    }
+                }
+                _ => None,
+            };
+            let agent = definition.as_ref().map(|selection| Selection {
+                name: &selection.name,
+                explicit: selection.rules.iter().map(String::as_str).collect(),
+                include: selection.include.iter().map(String::as_str).collect(),
+                exclude: selection.exclude.iter().map(String::as_str).collect(),
+            });
             // Local checkout only: a remote-origin event fails closed until the node reader.
             let local = LocalCheckout::default();
             let mut node = NoNode;
@@ -328,12 +354,11 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 metadata: self.metadata,
                 variables: &scope,
                 is_spawned_agent: self.is_spawned_agent,
-                agent: None,
+                agent: agent.as_ref(),
                 tool_classes: self.classes,
                 host: &NoHelpers,
                 can_rewrite_input: self.can_rewrite_input,
             };
-            let driver = self.driver;
             let outcome = driver
                 .pass
                 .evaluate(&driver.source, &input, &mut reads)
