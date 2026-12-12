@@ -119,11 +119,16 @@ impl NativeLifecycle {
             if kind == ObservationKind::Terminal {
                 state.pop(TERMINAL_HOSTED);
             }
-            match self
-                .observers
-                .observe(kind, event, &state.vars, context.session_id)
-                .await
-            {
+            let observed = if kind == ObservationKind::Commit {
+                self.observers
+                    .observe_commit(event, &state.vars, context.session_id, pass)
+                    .await
+            } else {
+                self.observers
+                    .observe(kind, event, &state.vars, context.session_id)
+                    .await
+            };
+            match observed {
                 ObserverResult::Changed(delta) => state.absorb(delta),
                 // The observed claim id rides to the persistence fence on every response path
                 // (observers.py:256 sets it in the event metadata; hooks.py:849 reads it).

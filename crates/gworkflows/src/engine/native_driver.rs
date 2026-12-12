@@ -2,9 +2,12 @@
 //! caller's deadline, with session variables loaded and merged through a store.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use gobby_core::git_child::GitExit;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::postgres_pool::{Pool, TransactionError};
@@ -52,6 +55,11 @@ pub struct LifecycleContext<'a> {
 
 /// One rule pass for exactly one trigger.
 pub trait PassRunner: Send {
+    /// Read a merge HEAD from the admitted checkout for passive commit observation.
+    fn authored_merge_head(&mut self, _cwd: &Path) -> Option<String> {
+        None
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         triggers: &'a [RuleTriggerEvent],
@@ -229,6 +237,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             classes: tool_classes,
             project,
             checkout,
+            deadline,
             is_spawned_agent,
             can_rewrite_input,
             allow_evaluations: Vec::new(),
@@ -371,6 +380,7 @@ struct Runner<'d, S, T> {
     classes: &'d ToolClassPolicy,
     project: PassProject,
     checkout: CheckoutReads<'d, DeliveryNode>,
+    deadline: Instant,
     is_spawned_agent: bool,
     can_rewrite_input: bool,
     allow_evaluations: Vec<AllowEvaluation>,
@@ -380,6 +390,13 @@ struct Runner<'d, S, T> {
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn authored_merge_head(&mut self, cwd: &Path) -> Option<String> {
+        let head = checkout_revision(&mut self.checkout, cwd, "HEAD^{commit}", self.deadline)?;
+        // Prove the second parent of the commit actually read, even if HEAD moves.
+        checkout_revision(&mut self.checkout, cwd, &format!("{head}^2"), self.deadline)?;
+        Some(head)
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         triggers: &'a [RuleTriggerEvent],
@@ -466,6 +483,28 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             Ok(outcome)
         })
     }
+}
+
+fn checkout_revision(
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    cwd: &Path,
+    revision: &str,
+    deadline: Instant,
+) -> Option<String> {
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(5));
+    if timeout.as_millis() == 0 {
+        return None;
+    }
+    let args = ["rev-parse", "--verify", "-q", revision].map(OsString::from);
+    let output = checkout.run_git(cwd, &args, None, timeout).ok()?.ok()?;
+    if output.status != GitExit::Code(0) {
+        return None;
+    }
+    let oid = std::str::from_utf8(&output.stdout).ok()?.trim();
+    (matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| oid.to_owned())
 }
 
 fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<BlockAuditRow<'a>> {
