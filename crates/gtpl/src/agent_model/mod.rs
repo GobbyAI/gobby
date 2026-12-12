@@ -14,7 +14,7 @@ use std::path::Path;
 use std::{fmt, fs, io};
 
 use gobby_core::capabilities::holds_capability;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// How a body treats fields no model declares.
 #[derive(Debug, Clone, Copy)]
@@ -108,6 +108,18 @@ impl AgentDefinitionBody {
         }
     }
 
+    /// [`Self::validate`] for a body stored as it is rather than normalized: drops the keys no
+    /// field declares, and keeps the empty strings the validator replaces in the dict Python
+    /// hands it.
+    pub(crate) fn validate_stored(
+        body: &mut Map<String, Value>,
+    ) -> Result<(), Vec<ValidationIssue>> {
+        let declared = schema::AGENT_BODY.fields;
+        body.retain(|key, _| declared.iter().any(|field| field.name == key));
+        rules::replace_empty_strings(body);
+        Self::validate(Value::Object(body.clone()), InputMode::IgnoreExtras).map(drop)
+    }
+
     pub fn normalized(&self) -> &Value {
         &self.normalized
     }
@@ -142,6 +154,18 @@ impl AgentDefinitionBody {
     /// Whether this definition names a behavior switch; the wildcard never does.
     pub fn declares(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|held| held == capability)
+    }
+}
+
+/// `AgentWorkflows.model_validate(raw).model_dump()` for a stored body's `workflows` alone.
+pub(crate) fn normalized_workflows(raw: Value) -> Result<Value, Vec<ValidationIssue>> {
+    let engine = engine::Engine {
+        forbid_extras: false,
+    };
+    let mut issues = Vec::new();
+    match engine.model(&schema::WORKFLOWS, raw, &[], &mut issues) {
+        Some(normalized) if issues.is_empty() => Ok(normalized),
+        _ => Err(issues),
     }
 }
 

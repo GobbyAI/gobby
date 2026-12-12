@@ -9,8 +9,8 @@
 //! only on request. A row whose stored body fails validation is left out of a list, reads as
 //! a `null` definition by name and fails an export with Python's 500. A project row shadows
 //! the global row of its name, and with no project only global rows are found by name. A
-//! stored step workflow is read back into the body. The edit routes keep the typed
-//! unavailable, and the family's gate still refuses an agent before any read.
+//! stored step workflow is read back into the body. The family's gate refuses an agent before
+//! any read.
 //!
 //! Each expected definition is the validated stored body's `exclude_none` projection, which
 //! the agent model pins against Python's oracle; the recorded catalog cases replay the
@@ -823,36 +823,10 @@ async fn agent_definition_export_answers_yaml_with_python_headers() {
 }
 
 #[tokio::test]
-async fn started_definition_family_keeps_unserved_routes_unwired_and_refuses_agents() {
+async fn started_definition_family_refuses_agents_before_any_read() {
     let Some(reads) = Reads::open().await else {
         return;
     };
-    // The edit routes; the write routes are served (`writes.rs`).
-    let unserved = [
-        (Method::PUT, format!("/api/agents/definitions/{BETA}")),
-        (
-            Method::PATCH,
-            format!("/api/agents/definitions/{BETA}/rules"),
-        ),
-        (
-            Method::PATCH,
-            format!("/api/agents/definitions/{BETA}/rule-selectors"),
-        ),
-        (
-            Method::PATCH,
-            format!("/api/agents/definitions/{BETA}/variables"),
-        ),
-    ];
-    for (method, uri) in &unserved {
-        let answer = ask(&reads.door, method, uri).await;
-        let label = format!("{method} {uri}");
-        assert_eq!(
-            answer.json(),
-            refused(503, REQUEST_REJECTED, UNWIRED),
-            "{label}"
-        );
-    }
-
     // The gate answers ahead of query validation (approved ruling 2, coordinator message
     // `127311b5`): a malformed query reaches validation only for the operator.
     let reads_paths = [

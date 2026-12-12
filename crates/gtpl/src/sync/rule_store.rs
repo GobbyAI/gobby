@@ -302,18 +302,16 @@ pub async fn validate_regex_cap_in_pool(
 }
 
 /// Enforce the regex cap on the regex fields of a definition's body ahead of its write
-/// (`storage/definition_validation.py:12-28`). Regexes inside strings are not extracted.
+/// (`storage/definition_validation.py:12-28`), in the write's own transaction. Regexes inside
+/// strings are not extracted.
 pub(crate) async fn validate_regex_cap(
-    pool: &Pool,
+    txn: &PoolTransaction<'_>,
     name: &str,
     body: &Value,
 ) -> Result<(), PublishError> {
     validate_regex_cap_with(name, body, &|_| Vec::new(), async || {
-        Ok(pool
-            .transaction(None, async |txn| {
-                txn.query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &None::<&str>, &"null"])
-                    .await
-            })
+        Ok(txn
+            .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &None::<&str>, &"null"])
             .await?)
     })
     .await

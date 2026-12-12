@@ -6,11 +6,10 @@
 //! admission on those routes and nowhere else. Before any route runs, the gate refuses every
 //! caller that is not the operator, as Python's `_require_definition_operator` does
 //! (`agents.py:138-144`). A family started over a serve pool answers the read routes
-//! ([`crate::definition_reads`]) and the create, delete, restore and import routes
-//! ([`crate::definition_writes`]); a route no handler serves yet, and every route of a family
-//! with no pool, answers a typed unavailable, so no claimed request ever reaches Python while
-//! the family is Native. A request no definition route matches, including a definition path
-//! under another method, goes on to Python unchanged.
+//! ([`crate::definition_reads`]) and the write routes ([`crate::definition_writes`]); every
+//! route of a family with no pool answers a typed unavailable, so no claimed request ever
+//! reaches Python while the family is Native. A request no definition route matches, including
+//! a definition path under another method, goes on to Python unchanged.
 
 use std::net::SocketAddr;
 use std::sync::OnceLock;
@@ -42,7 +41,7 @@ const UNDER_DEFINITIONS: &str = "/api/agents/definitions/{*rest}";
 /// Python's refusal of a principal that is not the operator (`agents.py:141-144`).
 const NOT_OPERATOR: &str = "Agent API tokens cannot access agent definitions";
 
-/// The code a claimed route answers while no handler serves it.
+/// The code a claimed route answers while the family has no pool to serve it.
 const UNWIRED: &str = "definition_route_unavailable";
 
 /// The definition routes, in the order Python's router declares them.
@@ -146,13 +145,13 @@ fn not_operator() -> Response<Body> {
     response
 }
 
-/// The answer of a route an admitted operator reached and no handler serves yet.
+/// The answer of a route an admitted operator reached and the family cannot serve.
 fn unwired() -> Response<Body> {
     Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(UNWIRED)).into_response()
 }
 
 /// The path parameter at `index` under [`DEFINITIONS`]: a get or export path's definition
-/// name and a delete or restore path's id at 0, an import path's name at 1.
+/// name and a write path's id at 0, an import path's name at 1.
 fn segment(path: &str, index: usize) -> &str {
     path.strip_prefix(DEFINITIONS)
         .and_then(|rest| rest.strip_prefix('/'))
@@ -179,12 +178,22 @@ async fn answer(services: Option<&Services>, request: Request<Body>) -> Response
         Some(Route::Get) => definition_reads::serve(services, Read::Get(name), query).await,
         Some(Route::Export) => definition_reads::serve(services, Read::Export(name), query).await,
         Some(Route::Create) => definition_writes::create(services, &parts.headers, body).await,
+        Some(Route::Update) => {
+            definition_writes::update(services, &parts.headers, name, body).await
+        }
         Some(Route::Delete) => definition_writes::delete(services, name).await,
         Some(Route::Restore) => definition_writes::restore(services, name).await,
         Some(Route::Import) => definition_writes::import(services, segment(path, 1), query).await,
-        Some(Route::Update | Route::Rules | Route::RuleSelectors | Route::Variables) | None => {
-            unwired()
+        Some(Route::Rules) => {
+            definition_writes::patch_rules(services, &parts.headers, name, body).await
         }
+        Some(Route::RuleSelectors) => {
+            definition_writes::patch_rule_selectors(services, &parts.headers, name, body).await
+        }
+        Some(Route::Variables) => {
+            definition_writes::patch_variables(services, &parts.headers, name, body).await
+        }
+        None => unwired(),
     }
 }
 

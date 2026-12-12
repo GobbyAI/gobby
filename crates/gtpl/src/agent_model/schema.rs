@@ -118,7 +118,7 @@ static SELECTOR: Model = Model {
     checks: &[],
 };
 
-static WORKFLOWS: Model = Model {
+pub(super) static WORKFLOWS: Model = Model {
     name: "AgentWorkflows",
     forbid: false,
     pre: None,
