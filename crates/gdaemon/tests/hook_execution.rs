@@ -145,6 +145,8 @@ struct Seen {
     project: PassProject,
     event_project: Option<String>,
     deadline: Instant,
+    tool_response: Option<Value>,
+    tool_output: Option<Value>,
 }
 
 type Reply = fn() -> Result<DriverOutcome, DriverError>;
@@ -192,6 +194,8 @@ impl RuleDriver for Recorder {
                 project: input.project,
                 event_project: input.event.project_id.clone(),
                 deadline: input.deadline,
+                tool_response: input.event.data.get("tool_response").cloned(),
+                tool_output: input.event.data.get("tool_output").cloned(),
             });
         }
         let reply = (self.reply)();
@@ -584,7 +588,47 @@ fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
             project: PassProject::Project(uuid(PROJECT)?),
             event_project: Some(PROJECT.to_owned()),
             deadline: delivery.deadline,
+            tool_response: None,
+            tool_output: None,
         })
+    );
+    Ok(())
+}
+
+/// Python reads the saved result back in (claude_code.py:81-98). The door reads none until a
+/// contained reader is bound, so the pass sees the notice as it arrived.
+#[test]
+fn a_saved_result_notice_is_not_read_back_from_disk() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let saved = PathBuf::from(&hub.project_dir)
+        .join(EXTERNAL)
+        .join("tool-results");
+    std::fs::create_dir_all(&saved)?;
+    let saved = saved.join("mcp-tracker-list_tasks-1.txt");
+    std::fs::write(&saved, "the saved result text")?;
+    let notice = format!(
+        "Error: result (120,000 characters) exceeds maximum allowed tokens. \
+         Output has been saved to {}.",
+        saved.display()
+    );
+    let pass = Recorder::new(allow);
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__tracker__list_tasks",
+        "tool_input": {"status": "open"},
+        "tool_response": notice,
+    });
+    let delivery = Delivery::claude("post-tool-use", EpochScope::Local, input);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    let notice = Some(Value::String(notice));
+    assert_eq!(
+        pass.seen()
+            .map(|seen| (seen.tool_response, seen.tool_output)),
+        Some((notice.clone(), notice))
     );
     Ok(())
 }
