@@ -1290,8 +1290,8 @@ fn step_refusal_is_recorded_by_rule_and_target() {
 }
 
 /// :774-794, :870-872, :891-919: the run's own claim and a call every check admits clear the count
-/// of their target. A call exempted on the way clears none, and neither does the proxy's second
-/// check.
+/// of their target. A call exempted on the way clears none. The proxy's second check clears one only
+/// for the own claim and for a call that names no target.
 #[test]
 fn admitted_call_clears_the_count_of_its_target() {
     let second_check = |call: Call| Call {

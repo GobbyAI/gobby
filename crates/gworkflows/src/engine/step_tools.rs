@@ -10,9 +10,9 @@ use crate::condition::rule_queries::QueryFuture;
 use crate::normalize::tool_input_error;
 
 use super::agent_tools::{
-    DISCOVERY_TOOLS, SET_VARIABLE_TOOL, canonical_tool, inner_arguments, is_open_proxy_tool,
-    is_provider_discovery, matches_target, python_text, read_error, reserved_write,
-    targets_own_session,
+    DISCOVERY_TOOLS, SET_VARIABLE_TOOL, call_target, canonical_tool, inner_arguments,
+    is_open_proxy_tool, is_provider_discovery, matches_target, mcp_target, python_text, read_error,
+    reserved_write, targets_own_session, tool_target, variable_target,
 };
 use super::driver::{DriverError, PassProject};
 use super::lifecycle::{
@@ -102,35 +102,66 @@ pub struct ActiveStep {
 }
 
 impl ActiveStep {
-    fn deny(&self, detail: &str) -> StepOutcome {
+    fn deny(&self, record: DenialRecord, detail: &str) -> StepOutcome {
         StepOutcome::Deny(EnforcementDenial {
             rule_name: "step-tool-enforcement",
             reason: format!(
                 "{GATE_HEADER}[step-enforcement:{}/{}]\n{detail}",
                 self.agent_name, self.rules.name
             ),
-            record: DenialRecord::default(),
+            record,
         })
     }
 
     /// Refuse a call the step's allowlist leaves out (`enforcement_guidance.py:24-37`).
-    fn deny_unlisted(&self, session: &Map<String, Value>, detail: &str) -> StepOutcome {
+    fn deny_unlisted(
+        &self,
+        record: DenialRecord,
+        session: &Map<String, Value>,
+        detail: &str,
+    ) -> StepOutcome {
         let (lead, guidance) = refusal_text(self, session);
-        self.deny(&format!(
-            "{lead}{detail}{guidance}{}",
-            self.rules.block_guidance()
-        ))
+        self.deny(
+            record,
+            &format!("{lead}{detail}{guidance}{}", self.rules.block_guidance()),
+        )
     }
 
-    fn deny_runtime_variable(&self, name: &str) -> StepOutcome {
-        self.deny(&format!(
-            "Variable '{name}' is managed by the step workflow runtime.\n\
-             Abandon only this write to variable '{name}' in the '{}' step; set_variable remains \
-             available for other permitted variables. Continue with an allowed operation and do \
-             not retry this variable write. Repeating an identical denial three times ends an \
-             autonomous run in a terminal blocked state.",
-            self.rules.name
-        ))
+    fn deny_runtime_variable(&self, name: &str, mcp_key: Option<String>) -> StepOutcome {
+        let record = DenialRecord {
+            rule: "step-runtime-variable",
+            target: format!("variable:{}", pystr::casefold(name)),
+            mcp_key,
+        };
+        self.deny(
+            record,
+            &format!(
+                "Variable '{name}' is managed by the step workflow runtime.\n\
+                 Abandon only this write to variable '{name}' in the '{}' step; set_variable \
+                 remains available for other permitted variables. Continue with an allowed \
+                 operation and do not retry this variable write. Repeating an identical denial \
+                 three times ends an autonomous run in a terminal blocked state.",
+                self.rules.name
+            ),
+        )
+    }
+}
+
+/// The record of a refusal that names no MCP target.
+fn tool_record(rule: &'static str, canonical: &str) -> DenialRecord {
+    DenialRecord {
+        rule,
+        target: tool_target(canonical),
+        mcp_key: None,
+    }
+}
+
+/// The record of a refused `server:tool` target, audited as the call spells it.
+fn mcp_record(rule: &'static str, key: &str) -> DenialRecord {
+    DenialRecord {
+        rule,
+        target: mcp_target(key),
+        mcp_key: Some(key.to_owned()),
     }
 }
 
@@ -192,7 +223,7 @@ pub async fn check(
 
     let native_variable = canonical == SET_VARIABLE_TOOL;
     if native_variable && let Some(name) = reserved_write(tool_input, true, None)? {
-        return Ok(step.deny_runtime_variable(&name));
+        return Ok(step.deny_runtime_variable(&name, None));
     }
     // An idle step holds native set_variable to its lists.
     let idle_write = rules.idle && native_variable;
@@ -216,6 +247,7 @@ pub async fn check(
         && !(idle_write && is_idle_declaration(queries, input.session_id, tool_input).await?)
     {
         return Ok(step.deny_unlisted(
+            tool_record("step-native-tool-allowlist", &canonical),
             input.variables,
             &format!(
                 "Tool '{tool_name}' is not allowed in the '{}' step.\nAllowed tools: {}{}",
@@ -230,16 +262,21 @@ pub async fn check(
         .iter()
         .any(|name| canonical_tool(name) == canonical)
     {
-        return Ok(step.deny(&format!(
-            "Tool '{tool_name}' is blocked in the '{}' step.{}",
-            rules.name,
-            rules.block_guidance()
-        )));
+        return Ok(step.deny(
+            tool_record("step-native-tool-block", &canonical),
+            &format!(
+                "Tool '{tool_name}' is blocked in the '{}' step.{}",
+                rules.name,
+                rules.block_guidance()
+            ),
+        ));
     }
     if proxy {
-        return proxy_call(queries, input, tool_input, step).await;
+        return proxy_call(queries, input, tool_input, &canonical, step).await;
     }
-    Ok(StepOutcome::Admit { clears: None })
+    Ok(StepOutcome::Admit {
+        clears: Some(call_target(&canonical, tool_input)?),
+    })
 }
 
 /// Judge a proxy call the native lists admit (`enforcement_checks.py:698-889`).
@@ -247,21 +284,27 @@ async fn proxy_call(
     queries: &mut (impl StepQueries + ?Sized),
     input: EnforcementInput<'_>,
     call: Option<&Map<String, Value>>,
+    canonical: &str,
     step: &ActiveStep,
 ) -> Result<StepOutcome, DriverError> {
     let rules = &step.rules;
     if tool_input_error(input.data).is_some()
         && (!rules.blocked_mcp_tools.is_empty() || rules.allowed_mcp_tools != ToolList::All)
     {
-        return Ok(step.deny(&format!(
-            "call_tool arguments arrived as undecodable JSON, so the MCP target can't be checked \
-             against the '{}' step's MCP restrictions.{}",
-            rules.name,
-            rules.block_guidance()
-        )));
+        return Ok(step.deny(
+            tool_record("step-mcp-tool-unavailable-input", canonical),
+            &format!(
+                "call_tool arguments arrived as undecodable JSON, so the MCP target can't be \
+                 checked against the '{}' step's MCP restrictions.{}",
+                rules.name,
+                rules.block_guidance()
+            ),
+        ));
     }
     let Some(call) = call else {
-        return Ok(StepOutcome::Admit { clears: None });
+        return Ok(StepOutcome::Admit {
+            clears: Some(tool_target(canonical)),
+        });
     };
     let (server, tool) = (call.get("server_name"), call.get("tool_name"));
     let tool_name = tool.and_then(Value::as_str);
@@ -271,19 +314,26 @@ async fn proxy_call(
         return Ok(StepOutcome::Admit { clears: None });
     }
     // A call without a server or a tool names no target; the proxy refuses it.
-    let named = truthy(server) && truthy(tool);
-    if named {
+    let mut mcp_key = None;
+    if truthy(server) && truthy(tool) {
         let (server, tool) = (python_text(server, "")?, python_text(tool, "")?);
         let key = format!("{server}:{tool}");
         if matches_target(&key, rules.blocked_mcp_tools.iter().map(String::as_str)) {
-            return Ok(step.deny(&format!(
-                "MCP tool '{key}' is blocked in the '{}' step.{}",
-                rules.name,
-                rules.block_guidance()
-            )));
+            return Ok(step.deny(
+                mcp_record("step-mcp-tool-block", &key),
+                &format!(
+                    "MCP tool '{key}' is blocked in the '{}' step.{}",
+                    rules.name,
+                    rules.block_guidance()
+                ),
+            ));
         }
-        if (key == CLAIM_TASK && claims_own_task(queries, input, call).await?)
-            || NEUTRAL_MCP_TOOLS.contains(&key.as_str())
+        if key == CLAIM_TASK && claims_own_task(queries, input, call).await? {
+            return Ok(StepOutcome::Admit {
+                clears: Some(mcp_target(&key)),
+            });
+        }
+        if NEUTRAL_MCP_TOOLS.contains(&key.as_str())
             || (key == SEND_MESSAGE && messages_parent(call)?)
             || queries
                 .is_read_only_tool(&server, &tool)
@@ -296,6 +346,7 @@ async fn proxy_call(
             && !matches_target(&key, allowed.iter().map(String::as_str))
         {
             return Ok(step.deny_unlisted(
+                mcp_record("step-mcp-tool-allowlist", &key),
                 input.variables,
                 &format!(
                     "MCP tool '{key}' is not allowed in the '{}' step.\nAllowed MCP tools: {}",
@@ -304,24 +355,41 @@ async fn proxy_call(
                 ),
             ));
         }
+        mcp_key = Some(key);
     }
     if let Some(name) = reserved_write(Some(call), false, tool_name)? {
-        return Ok(step.deny_runtime_variable(&name));
+        return Ok(step.deny_runtime_variable(&name, mcp_key));
     }
-    // The proxy marks its second check of one call; the handlers ran on the first.
-    let duplicate =
-        input.event.metadata.get("_mcp_proxy_duplicate_before_tool") == Some(&Value::Bool(true));
-    if named
-        && !duplicate
-        && rules
+    if mcp_key.is_some() {
+        // The proxy marks its second check of one call; the first ran the handlers and cleared
+        // the count.
+        if input.event.metadata.get("_mcp_proxy_duplicate_before_tool") == Some(&Value::Bool(true))
+        {
+            return Ok(StepOutcome::Admit { clears: None });
+        }
+        if rules
             .on_mcp_before
             .iter()
             .any(|handler| handler.get("server") == server && handler.get("tool") == tool)
-    {
-        // The step's before-call handlers are not ported, so this call has no answer.
-        return Err(DriverError::SeamUnavailable);
+        {
+            // The step's before-call handlers are not ported, so this call has no answer.
+            return Err(DriverError::SeamUnavailable);
+        }
     }
-    Ok(StepOutcome::Admit { clears: None })
+    let written = match tool_name {
+        Some("set_variable") => inner_arguments(call)?,
+        _ => None,
+    };
+    let variable = match written.as_deref() {
+        Some(arguments) => variable_target(arguments)?,
+        None => None,
+    };
+    let target = variable
+        .or_else(|| mcp_key.as_deref().map(mcp_target))
+        .unwrap_or_else(|| tool_target(canonical));
+    Ok(StepOutcome::Admit {
+        clears: Some(target),
+    })
 }
 
 /// Whether the claim names the run's own task, free or already the caller's
@@ -402,12 +470,10 @@ async fn end_agent_run(
     call: &Map<String, Value>,
     step: &ActiveStep,
 ) -> Result<StepOutcome, DriverError> {
+    let key = format!("{AGENTS_SERVER}:{END_RUN_TOOL}");
     let granted = match &step.rules.allowed_mcp_tools {
         ToolList::All => true,
-        ToolList::Only(patterns) => matches_target(
-            &format!("{AGENTS_SERVER}:{END_RUN_TOOL}"),
-            patterns.iter().map(String::as_str),
-        ),
+        ToolList::Only(patterns) => matches_target(&key, patterns.iter().map(String::as_str)),
     };
     if granted {
         return Ok(StepOutcome::EarlyExit(None));
@@ -427,10 +493,13 @@ async fn end_agent_run(
     if truthy(arguments.as_ref().and_then(|fields| fields.get("blockers"))) {
         return Ok(StepOutcome::EarlyExit(Some(name.clone())));
     }
-    Ok(step.deny(&format!(
-        "An exit outside the exit step must list blockers. Call `end_agent_run` with `blockers` \
-         from step '{name}'."
-    )))
+    Ok(step.deny(
+        mcp_record("step-end-agent-run-blockers", &key),
+        &format!(
+            "An exit outside the exit step must list blockers. Call `end_agent_run` with \
+             `blockers` from step '{name}'."
+        ),
+    ))
 }
 
 /// Whether the write declares the caller's own session idle, in session scope

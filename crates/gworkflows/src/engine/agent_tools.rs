@@ -90,10 +90,17 @@ pub async fn check(
     if native_variable
         && let Some(reason) = native_variable_refusal(queries, input, tool_input).await?
     {
-        return Ok(Some(denial("native-variable-authority", &reason)));
+        return Ok(Some(denial(
+            "native-variable-authority",
+            call_target(&canonical, tool_input)?,
+            "native-variable-authority",
+            &reason,
+        )));
     }
     if let Some(name) = reserved_write(tool_input, native_variable, mcp_tool_name)? {
         return Ok(Some(denial(
+            "agent-runtime-variable",
+            call_target(&canonical, tool_input)?,
             "workflow-runtime-variable",
             &format!(
                 "Variable '{name}' is managed by the workflow runtime.\n\
@@ -122,6 +129,8 @@ pub async fn check(
     {
         let target = mcp_key()?;
         return Ok(Some(denial(
+            "agent-operator-tool-block",
+            mcp_target(&target),
             "operator-tool-enforcement",
             &format!(
                 "MCP tool '{target}' is blocked for subagents: terminal control belongs to the \
@@ -143,6 +152,8 @@ pub async fn check(
     {
         let agent = agent()?;
         return Ok(Some(agent_denial(
+            "agent-native-tool-block",
+            tool_target(&canonical),
             &agent,
             &format!("Tool '{tool_name}' is blocked for the '{agent}' agent."),
         )));
@@ -157,6 +168,8 @@ pub async fn check(
     if tool_input_error(input.data).is_some() {
         let agent = agent()?;
         return Ok(Some(agent_denial(
+            "agent-mcp-tool-block",
+            tool_target(&canonical),
             &agent,
             &format!(
                 "call_tool arguments arrived as undecodable JSON, so the MCP target can't be \
@@ -175,6 +188,8 @@ pub async fn check(
     if matches_target(&target, blocked_mcp) {
         let agent = agent()?;
         return Ok(Some(agent_denial(
+            "agent-mcp-tool-block",
+            mcp_target(&target),
             &agent,
             &format!("MCP tool '{target}' is blocked for the '{agent}' agent."),
         )));
@@ -333,13 +348,52 @@ pub(super) fn reserved_write(
     let Some(arguments) = arguments else {
         return Ok(None);
     };
-    let name = arguments
-        .get("name")
-        .filter(|value| truthy(Some(value)))
-        .or_else(|| arguments.get("variable"))
+    let name = variable_name(&arguments)
         .and_then(Value::as_str)
         .filter(|name| is_reserved(name));
     Ok(name.map(str::to_owned))
+}
+
+/// The variable a write names, under either key.
+fn variable_name(arguments: &Map<String, Value>) -> Option<&Value> {
+    ["name", "variable"]
+        .into_iter()
+        .filter_map(|key| arguments.get(key))
+        .find(|value| truthy(Some(value)))
+}
+
+/// What a write to a named variable is counted by.
+pub(super) fn variable_target(
+    arguments: &Map<String, Value>,
+) -> Result<Option<String>, DriverError> {
+    let Some(name) = variable_name(arguments) else {
+        return Ok(None);
+    };
+    let name = python_text(Some(name), "")?;
+    Ok(Some(format!("variable:{}", pystr::casefold(&name))))
+}
+
+/// What a call of the `server:tool` target is counted by.
+pub(super) fn mcp_target(key: &str) -> String {
+    format!("mcp:{}", pystr::casefold(key))
+}
+
+/// What a call of the canonical tool is counted by.
+pub(super) fn tool_target(canonical: &str) -> String {
+    format!("tool:{}", pystr::casefold(canonical))
+}
+
+/// What a call is counted by when its MCP target is left out: the variable a native write names,
+/// or else the tool (`enforcement_checks.py:900-919`).
+pub(super) fn call_target(
+    canonical: &str,
+    input: Option<&Map<String, Value>>,
+) -> Result<String, DriverError> {
+    let variable = match input {
+        Some(input) if canonical == SET_VARIABLE_TOOL => variable_target(input)?,
+        _ => None,
+    };
+    Ok(variable.unwrap_or_else(|| tool_target(canonical)))
 }
 
 pub(super) fn inner_arguments(
@@ -424,16 +478,27 @@ pub(super) fn python_text(value: Option<&Value>, missing: &str) -> Result<String
     str_value(&value).map_err(|_| DriverError::InputUnavailable)
 }
 
-fn denial(header: &str, reason: &str) -> EnforcementDenial {
+fn denial(rule: &'static str, target: String, header: &str, reason: &str) -> EnforcementDenial {
     EnforcementDenial {
         rule_name: "agent-tool-enforcement",
         reason: format!("{GATE_HEADER}[{header}]\n{reason}"),
-        record: DenialRecord::default(),
+        record: DenialRecord {
+            rule,
+            target,
+            mcp_key: None,
+        },
     }
 }
 
-fn agent_denial(agent: &str, reason: &str) -> EnforcementDenial {
+fn agent_denial(
+    rule: &'static str,
+    target: String,
+    agent: &str,
+    reason: &str,
+) -> EnforcementDenial {
     denial(
+        rule,
+        target,
         &format!("agent-enforcement:{agent}"),
         &format!("{reason}{AGENT_GUIDANCE}"),
     )

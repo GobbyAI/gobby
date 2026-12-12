@@ -41,7 +41,11 @@ pub async fn unresolved_definition(
                  no tool authority. Restore or re-enable the definition from the web UI or \
                  another session, or reassign this seat. Ending the turn stays allowed."
             ),
-            record: DenialRecord::default(),
+            record: DenialRecord {
+                rule: UNRESOLVED_DEFINITION_RULE,
+                target: format!("definition:{name}"),
+                mcp_key: None,
+            },
         })),
         Err(HelperError::Deadline | HelperError::Cancelled) => Err(DriverError::DeadlineExceeded),
         Err(_) => Err(DriverError::SeamUnavailable),
