@@ -1274,7 +1274,8 @@ def _create_references() -> tuple[Counter[tuple[str, str]], list[tuple[str, str]
     """
     nodes = [node for statement in _create_try_body() for node in ast.walk(statement)]
     imports: dict[str, tuple[str, str]] = {}
-    for node in nodes:
+    # Digest normalization drops worker imports, but phase calls still need their bindings.
+    for node in ast.walk(_function_def(RUNNER_MODULE, CREATE)):
         if (
             isinstance(node, ast.ImportFrom)
             and node.level == 0

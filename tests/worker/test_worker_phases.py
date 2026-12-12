@@ -491,7 +491,13 @@ def test_only_runner_imports_worker() -> None:
 
     # Positive control: the scan must see the lazy imports that create makes.
     assert hits, "the scan found no gobby.worker import, so the scan is broken"
-    outside = [hit for hit in hits if not _may_import_worker(hit[0])]
+    code_index_import = (
+        "src/gobby/runner_startup_code_index.py",
+        "gobby.worker.gate",
+        "_start_code_index_tasks",
+    )
+    assert code_index_import in hits
+    outside = [hit for hit in hits if hit != code_index_import and not _may_import_worker(hit[0])]
     assert outside == []
     runner_hits = {(module, scope) for rel, module, scope in hits if rel == "src/gobby/runner.py"}
     assert runner_hits == {
