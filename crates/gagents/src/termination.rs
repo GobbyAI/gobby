@@ -272,12 +272,75 @@ pub struct TerminalCapture<'a> {
 /// `src/gobby/storage/agents/_termination.py`. `None` means nothing was written: the run is
 /// not active, or its capture is no longer the `expected` one.
 pub async fn store_capture(
-    _pool: &Pool,
-    _run_id: Uuid,
+    pool: &Pool,
+    run_id: Uuid,
     expected: &CaptureState,
-    _capture: &TerminalCapture<'_>,
+    capture: &TerminalCapture<'_>,
 ) -> Result<Option<CaptureState>, RunReadError> {
-    Ok(Some(expected.clone()))
+    let capture_id = expected
+        .capture_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // A slot written before the delimiter was renamed keeps its own.
+    let older = format!("GOBBY TMUX CAPTURE {capture_id} ---");
+    let keeps_older = expected.capture_id.is_some()
+        && expected
+            .result
+            .as_deref()
+            .is_some_and(|result| result.contains(&format!("--- {older}")));
+    let label = if keeps_older {
+        older
+    } else {
+        format!("GOBBY TERMINAL CAPTURE {capture_id} ---")
+    };
+    let marker = format!("--- {label}");
+    let count = |bytes: Option<u64>| bytes.map_or_else(|| "null".to_owned(), |n| n.to_string());
+    let slot = format!(
+        "{marker}\n{{\"truncated\":{},\"dropped_bytes\":{},\"total_bytes\":{}}}\n{}\n--- END {label}",
+        capture.truncated,
+        count(capture.dropped_bytes),
+        count(capture.total_bytes),
+        capture.text,
+    );
+    pool.fenced_transaction(None, async |tx| {
+        let row = tx
+            .query_opt(
+                "UPDATE agent_runs
+                 SET result = CASE
+                         WHEN capture_id IS NULL THEN
+                             CASE
+                                 WHEN COALESCE(result, '') = '' THEN $2::text
+                                 ELSE result || E'\\n\\n' || $2::text
+                             END
+                         ELSE LEFT(result, STRPOS(result, $3::text) - 1) || $2::text
+                     END,
+                     capture_id = $4::text,
+                     capture_revision = capture_revision + 1,
+                     updated_at = statement_timestamp()
+                 WHERE id = $1
+                   AND status IN ('pending', 'running')
+                   AND (
+                       (capture_id IS NULL AND capture_revision = 0 AND $5::bigint = 0)
+                       OR (capture_id = $4::text AND capture_revision = $5::bigint)
+                   )
+                   AND (capture_id IS NULL OR STRPOS(COALESCE(result, ''), $3::text) > 0)
+                 RETURNING result, capture_id, capture_revision",
+                &[
+                    &run_id,
+                    &slot,
+                    &marker,
+                    &capture_id,
+                    &expected.capture_revision,
+                ],
+            )
+            .await?;
+        Ok(row.map(|row| CaptureState {
+            result: row.get(0),
+            capture_id: row.get(1),
+            capture_revision: row.get(2),
+        }))
+    })
+    .await
 }
 
 const fn stored_text(status: RunStatus) -> &'static str {
