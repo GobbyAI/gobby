@@ -642,3 +642,34 @@ fn run_without_a_recorded_child_ends_with_the_session_that_names_it() {
     assert_completed_row(&row);
     assert_eq!(deliveries, [expected_delivery(RUN, "success")]);
 }
+
+#[test]
+fn empty_fail_reason_and_result_fall_back_on_a_pending_run() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "pending", None);
+    let request = EndedSessionRun {
+        action: EndedRunAction::Fail { reason: "" },
+        result: Some(""),
+        ..complete_request(RUN)
+    };
+    let (outcome, row, deliveries) = runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let recorder = Recorder::new(&fixture, RUN, false);
+        let outcome = terminate_ended_session_run(&pool, &recorder, &request)
+            .await
+            .expect("fail pending run without a reason");
+        let row = read_row(&pool, RUN).await.expect("stored run");
+        (outcome, row, recorder.finish())
+    });
+    fixture.teardown();
+    assert_eq!(row["error"], json!("Agent failed"));
+    assert_eq!(
+        outcome,
+        EndedRunOutcome::Terminated {
+            status: RunStatus::Error
+        }
+    );
+    assert_eq!(row["status"], json!("error"));
+    assert_eq!(row["result"], json!(STORED_RESULT));
+    assert_eq!(deliveries, [expected_delivery(RUN, "error")]);
+}
