@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 
 use gobby_core::process_identity::ProcessBirthIdentity;
+use gobby_workflows::event::{HookEventType, SessionSource};
 use serde_json::json;
 
 use super::*;
+use crate::sessions::test_support::{event, ready};
 
 fn fixture_facts() -> ProcessFacts {
     ProcessFacts {
@@ -92,6 +94,53 @@ fn replaced_or_unreadable_process_never_proves_seat_ownership() {
             (None, vec![51]),
             (None, vec![51]),
             (None, vec![51])
+        ]
+    );
+}
+
+#[test]
+fn uninspectable_local_codex_hook_drops_unverified_pane_hints() {
+    let node = "00000000-0000-0000-0000-000000000001"
+        .parse()
+        .expect("fixture machine UUID");
+    let context = json!({
+        "parent_pid": 51,
+        "parent_create_time": 9.0,
+        "parent_name": "unverified",
+        "gobby_terminal_id": "fixture-terminal",
+        "gobby_pane_ref": "fixture-pane",
+        "tty": "fixture-tty",
+        "terminal_label": "kept",
+    });
+    let rows = [
+        (SessionSource::Codex, EpochScope::Local),
+        (SessionSource::Codex, EpochScope::Remote(node)),
+        (SessionSource::Claude, EpochScope::Local),
+    ];
+    let observed: Vec<_> = rows
+        .into_iter()
+        .map(|(source, scope)| {
+            let mut hook = event(HookEventType::SessionStart, source);
+            hook.cwd = Some("/seat".into());
+            hook.data.insert("terminal_context".into(), context.clone());
+            // The isolated synchronous driver supplies no runtime process reader.
+            ready(Box::pin(enrich_admitted_context(&mut hook, scope)));
+            hook.data.remove("terminal_context")
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![
+            Some(json!({"terminal_label": "kept", "cwd": "/seat"})),
+            Some(json!({
+                "parent_pid": 51, "gobby_terminal_id": "fixture-terminal",
+                "gobby_pane_ref": "fixture-pane", "tty": "fixture-tty",
+                "terminal_label": "kept", "cwd": "/seat",
+            })),
+            Some(json!({
+                "gobby_terminal_id": "fixture-terminal", "gobby_pane_ref": "fixture-pane",
+                "tty": "fixture-tty", "terminal_label": "kept", "cwd": "/seat",
+            })),
         ]
     );
 }
