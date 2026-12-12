@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -10,10 +10,12 @@ use gobby_core::family::ConfigEpoch;
 use serde_json::{Value, json};
 
 use super::tempdir;
-use crate::transcript_restore::{RestoreError, StdPublishOps, restore_transcript};
+use crate::transcript_restore::{
+    RestoreError, StdPublishOps, backup_transcript, restore_transcript,
+};
 use crate::transcript_service::archive_root;
 use crate::transcripts::archive::decompress_archive;
-use crate::transcripts::gzip_seek::{load_gzip_block_index, write_blocked_gzip};
+use crate::transcripts::gzip_seek::load_gzip_block_index;
 
 const ARCHIVES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -116,21 +118,22 @@ fn archive_backup_replays_publication_and_seek_index() -> Result<()> {
         assert_eq!(*backup, expected["backup"]);
         let source = home.join(backup["transcript"].as_str().context("backup transcript")?);
         let dest = archive_path(home, backup)?;
+        let external_id = backup["external_id"]
+            .as_str()
+            .context("backup external id")?;
+        let root = dest.parent().context("backup destination parent")?;
+        if let Some(text) = backup["text"].as_str() {
+            fs::write(&source, text)?;
+        }
+        let published = backup_transcript(external_id, &source, root);
         if expected["dest"].is_null() {
-            // The Python backup wrapper skips a missing transcript. SES-3A exposes the gzip writer.
+            assert_eq!(published, None);
             assert!(!source.try_exists()?);
             assert!(!dest.try_exists()?);
             continue;
         }
-        if let Some(text) = backup["text"].as_str() {
-            fs::write(&source, text)?;
-        }
+        assert_eq!(published.as_deref(), Some(dest.as_path()));
         let expected_index = &expected["block_index"];
-        let block_size = expected_index["block_size"]
-            .as_u64()
-            .context("block size")?;
-        let mut reader = BufReader::new(File::open(&source)?);
-        let written = write_blocked_gzip(&mut reader, &dest, usize::try_from(block_size)?)?;
         assert_eq!(json!(recorded_path(home, &dest)?), expected["dest"]);
         let mut decompressed = Vec::new();
         decompress_archive(&mut File::open(&dest)?, &mut decompressed)?;
@@ -140,7 +143,7 @@ fn archive_backup_replays_publication_and_seek_index() -> Result<()> {
         );
 
         let loaded = load_gzip_block_index(&dest)?.context("published gzip seek index")?;
-        assert_eq!(json!(loaded), json!(written));
+        assert_eq!(json!(loaded.block_size), expected_index["block_size"]);
         let sidecar = dest.with_extension("gz.gobby-gzip-index.json");
         let mut payload: Value = serde_json::from_slice(&fs::read(sidecar)?)?;
         let schema = payload
@@ -181,6 +184,61 @@ fn archive_backup_replays_publication_and_seek_index() -> Result<()> {
         assert_eq!(payload, *expected_index);
     }
     assert_home_files(home, &case["expect"]["home_files"])
+}
+
+#[test]
+fn archive_backup_missing_source_does_not_create_the_archive_root() -> Result<()> {
+    let home = tempdir();
+    let source = home.path().join("missing.jsonl");
+    let root = home.path().join("archives");
+    assert_eq!(backup_transcript("session", &source, &root), None);
+    assert!(!root.try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_backup_ignores_a_linked_source() -> Result<()> {
+    let home = tempdir();
+    let source = home.path().join("session.jsonl");
+    let link = home.path().join("linked.jsonl");
+    fs::write(&source, super::TEXT)?;
+    std::os::unix::fs::symlink(&source, &link)?;
+    let root = home.path().join("archives");
+    assert_eq!(backup_transcript("session", &link, &root), None);
+    assert!(!root.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn archive_backup_writer_failure_cleans_up_staging() -> Result<()> {
+    let home = tempdir();
+    let source = home.path().join("session.jsonl");
+    fs::write(&source, super::TEXT)?;
+    let root = home.path().join("archives");
+    let destination = root.join("session.jsonl.gz");
+    // An existing directory prevents the staged gzip file from replacing the destination.
+    fs::create_dir_all(&destination)?;
+
+    assert_eq!(backup_transcript("session", &source, &root), None);
+    let remaining = fs::read_dir(&root)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(remaining, std::slice::from_ref(&destination));
+    assert!(destination.is_dir());
+    assert!(fs::read_dir(destination)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn archive_backup_refuses_an_invalid_id() -> Result<()> {
+    let home = tempdir();
+    let source = home.path().join("session.jsonl");
+    fs::write(&source, super::TEXT)?;
+    let root = home.path().join("archives");
+    assert_eq!(backup_transcript("", &source, &root), None);
+    assert!(!root.try_exists()?);
+    assert_home_files(home.path(), &json!(["session.jsonl"]))
 }
 
 #[test]
