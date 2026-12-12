@@ -283,7 +283,11 @@ pub fn activation_receipt(status: &str, current: Option<&str>, agent: &str) -> V
     }
 }
 
-/// Dormant red seam for rendering a fixed workspace refusal.
+/// Render a workspace refusal without exposing private diagnostic text.
 pub fn workspace_unavailable_receipt() -> Value {
-    Value::Null
+    json!({
+        "success": false,
+        "error_code": "workspace_unavailable",
+        "error": "Agent workspace is unavailable"
+    })
 }

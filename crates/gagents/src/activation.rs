@@ -3,14 +3,19 @@
 use std::collections::BTreeSet;
 use std::{error::Error, fmt};
 
-use gobby_core::postgres_pool::{Pool, TransactionError};
-use gobby_core::session_variables::SessionVariableError;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::session_variables::{SessionVariableError, mutate_in};
+use gobby_sessions::variables::{StepInstanceMutation, full_layered_variables};
 use gobby_templates::AgentDefinitionPin;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::definitions::ActivationPolicy;
-use crate::workspaces::definition_binding::{DefinitionWorkspaceBinding, WorkspaceUnavailable};
+use crate::definitions::{
+    ActivationChange, ActivationPolicy, ActivationTransition, activation_transition,
+};
+use crate::workspaces::definition_binding::{
+    DefinitionBindingRequest, DefinitionWorkspaceBinding, WorkspaceUnavailable,
+};
 
 /// Resolved definition and caller intent for the locked commit.
 pub struct ActivationCommit<'a, B> {
@@ -80,13 +85,210 @@ impl From<TransactionError> for ActivationError {
     }
 }
 
-/// Dormant red seam. Does not open a transaction or call the workspace port.
+/// Recheck the session's identity under the step lock and apply one variable mutation.
 pub async fn commit_activation<B: DefinitionWorkspaceBinding>(
-    _pool: &Pool,
-    _commit: ActivationCommit<'_, B>,
+    pool: &Pool,
+    commit: ActivationCommit<'_, B>,
 ) -> Result<ActivationOutcome, ActivationError> {
-    Ok(ActivationOutcome::Held {
-        status: "unchanged",
-        current: None,
-    })
+    let session_id = commit.session_id;
+    let agent = commit.definition.identity.name.as_str();
+    let mut receipt = None;
+    let result = pool
+        .transaction(Some(&StepInstanceMutation::new(session_id)), async |tx| {
+            let mut current = full_layered_variables(tx, session_id).await?;
+            current.retain(|key, _| {
+                commit.changes.contains_key(key)
+                    || matches!(
+                        key.as_str(),
+                        "_agent_type"
+                            | "_agent_definition_hash"
+                            | "_agent_definition_keys"
+                            | "is_spawned_agent"
+                            | "_persona_name"
+                    )
+            });
+            let session = tx
+                .query_opt(
+                    "SELECT agent_run_id, agent_depth, project_id, seq_num FROM sessions WHERE id = $1",
+                    &[&session_id],
+                )
+                .await?;
+            let spawned = current.get("is_spawned_agent") == Some(&Value::Bool(true))
+                || session.as_ref().is_some_and(|row| {
+                    row.get::<_, Option<Uuid>>("agent_run_id").is_some()
+                        || row.get::<_, Option<i32>>("agent_depth").unwrap_or(0) != 0
+                });
+            let change = ActivationChange {
+                agent,
+                changes: commit.changes,
+                definition_variable_names: commit.definition_variable_names,
+                overlays: commit.overlays,
+                expected_agent_type: commit.expected_agent_type,
+                spawned,
+            };
+            let transition = activation_transition(&current, change, commit.policy);
+            let (mut delta, identity_change) = match transition {
+                ActivationTransition::Apply {
+                    delta,
+                    identity_change,
+                } => (delta, identity_change),
+                ActivationTransition::Superseded { current } => {
+                    return Ok(ActivationOutcome::Held {
+                        status: "superseded",
+                        current,
+                    });
+                }
+                ActivationTransition::Unchanged { current } => {
+                    return Ok(ActivationOutcome::Held {
+                        status: "unchanged",
+                        current,
+                    });
+                }
+                ActivationTransition::RoleChangeRequiresRelaunch { current } => {
+                    return Ok(ActivationOutcome::Held {
+                        status: "role_change_requires_relaunch",
+                        current,
+                    });
+                }
+            };
+            if identity_change {
+                tx.execute(
+                    "DELETE FROM agent_step_instances WHERE session_id = $1",
+                    &[&session_id],
+                )
+                .await?;
+            }
+            if let Some(workspace) = &commit.workspace {
+                let location = session.as_ref().and_then(|row| {
+                    let seq_num = row.get::<_, Option<i32>>("seq_num")?;
+                    Some((row.get::<_, Uuid>("project_id"), seq_num))
+                });
+                receipt = rebind_workspace(
+                    tx,
+                    session_id,
+                    commit.definition,
+                    workspace,
+                    location,
+                    &mut delta,
+                )
+                .await?;
+            }
+
+            let keys: Vec<_> = delta.keys().cloned().collect();
+            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+            mutate_in(tx, session_id, &keys, false, |variables| {
+                variables.extend(delta);
+                ((), true)
+            })
+            .await?;
+            let previous_agent = current
+                .get("_agent_type")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("default");
+            let cleared_panes = if commit.reset_pane_label && previous_agent != agent {
+                clear_session_pane_labels(tx, session_id).await?
+            } else {
+                Vec::new()
+            };
+            let mut variables = full_layered_variables(tx, session_id).await?;
+            variables.retain(|key, _| matches!(key.as_str(), "_agent_type" | "_active_skill_names"));
+            Ok(ActivationOutcome::Applied {
+                variables,
+                cleared_panes,
+            })
+        })
+        .await;
+
+    match (result, commit.workspace, receipt) {
+        (
+            Err(
+                error @ ActivationError::Variables(SessionVariableError::Transaction(
+                    TransactionError::IndeterminateCommit(_),
+                )),
+            ),
+            _,
+            _,
+        ) => Err(error),
+        (Err(cause), Some(workspace), Some(receipt)) => {
+            match workspace.binding.rollback(receipt).await {
+                Ok(()) => Err(cause),
+                Err(rollback) => Err(ActivationError::WorkspaceRollback {
+                    cause: Box::new(cause),
+                    rollback,
+                }),
+            }
+        }
+        (result, _, _) => result,
+    }
+}
+
+async fn rebind_workspace<B: DefinitionWorkspaceBinding>(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    definition: &AgentDefinitionPin,
+    workspace: &WorkspaceChange<'_, B>,
+    location: Option<(Uuid, i32)>,
+    delta: &mut Map<String, Value>,
+) -> Result<Option<B::Receipt>, ActivationError> {
+    let agent = definition.identity.name.as_str();
+    let persistent = workspace.persistent && agent != "default";
+    let (dir, receipt) = if let Some((project_id, seq_num)) = location {
+        let request = DefinitionBindingRequest {
+            session_id: session_id.to_string(),
+            project_id: project_id.to_string(),
+            seq_num,
+            definition: Some(definition.clone()),
+            persistent,
+        };
+        let rebound = workspace
+            .binding
+            .rebind(tx, &request)
+            .await
+            .map_err(ActivationError::Workspace)?;
+        (Some(rebound.dir), Some(rebound.receipt))
+    } else {
+        (None, None)
+    };
+    delta.insert(
+        "_agent_workspace_definition".into(),
+        json!(dir.as_ref().map(|_| agent)),
+    );
+    delta.insert("_agent_workspace_dir".into(), json!(dir));
+    delta.insert("_agent_workspace_epic_dir".into(), Value::Null);
+    delta.insert(
+        "_agent_workspace_persistent".into(),
+        Value::Bool(persistent),
+    );
+    delta.insert("_agent_workspace_injected".into(), Value::Bool(false));
+    Ok(receipt)
+}
+
+async fn clear_session_pane_labels(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Vec<Uuid>, TransactionError> {
+    let terminals = tx
+        .query(
+            "SELECT t.id FROM terminals t JOIN workspace_panes p ON p.terminal_id = t.id
+             WHERE t.session_id = $1 AND t.state IN ('pending', 'live') AND p.label IS NOT NULL
+             ORDER BY t.id FOR UPDATE OF t",
+            &[&session_id],
+        )
+        .await?;
+    let mut cleared = Vec::with_capacity(terminals.len());
+    for terminal in terminals {
+        let terminal_id: Uuid = terminal.get(0);
+        if let Some(pane) = tx
+            .query_opt(
+                "UPDATE workspace_panes SET label = NULL, updated_at = now()
+                 WHERE terminal_id = $1 AND label IS NOT NULL RETURNING id",
+                &[&terminal_id],
+            )
+            .await?
+        {
+            cleared.push(pane.get(0));
+        }
+    }
+    Ok(cleared)
 }
