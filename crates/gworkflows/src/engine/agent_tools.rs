@@ -16,8 +16,8 @@ use crate::normalize::tool_input_error;
 
 use super::driver::DriverError;
 use super::lifecycle::{
-    EnforcementDenial, EnforcementInput, agent_context_key, gobby_proxy_suffix, is_gobby_call_tool,
-    truthy,
+    DenialRecord, EnforcementDenial, EnforcementInput, agent_context_key, gobby_proxy_suffix,
+    is_gobby_call_tool, truthy,
 };
 use super::pass::GATE_HEADER;
 
@@ -428,6 +428,7 @@ fn denial(header: &str, reason: &str) -> EnforcementDenial {
     EnforcementDenial {
         rule_name: "agent-tool-enforcement",
         reason: format!("{GATE_HEADER}[{header}]\n{reason}"),
+        record: DenialRecord::default(),
     }
 }
 

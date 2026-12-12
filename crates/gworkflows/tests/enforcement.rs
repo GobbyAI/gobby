@@ -11,7 +11,7 @@ use driver_cases::{Probe, ScriptedDefinitions, event};
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{DefinitionRecord, InvalidDefinition};
 use gobby_workflows::engine::driver::{DriverError, PassProject};
-use gobby_workflows::engine::lifecycle::{EnforcementDenial, EnforcementInput};
+use gobby_workflows::engine::lifecycle::{DenialRecord, EnforcementDenial, EnforcementInput};
 use gobby_workflows::engine::native_driver::DefinitionReads;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEventType, SessionSource};
@@ -169,6 +169,11 @@ async fn unresolved_named_definition_blocks_the_call() {
                      no tool authority. Restore or re-enable the definition from the web UI or \
                      another session, or reassign this seat. Ending the turn stays allowed."
                 ),
+                record: DenialRecord {
+                    rule: "unresolved-agent-definition",
+                    target: format!("definition:{name}"),
+                    mcp_key: None,
+                },
             };
             expected.push((case, Ok(Some(denial)), vec![(name.to_owned(), read_in)]));
         }
@@ -299,26 +304,47 @@ fn proxied(server: &str, tool: &str, variables: Value) -> Call {
     )
 }
 
-/// Checks every row and reports all of them, at the calling test's line. The event carries no
-/// tool data, so an answer can only come from the current `data`.
+/// A call whose input did not decode.
+fn undecodable(tool: &str, variables: Value) -> Call {
+    Call {
+        data: json!({
+            "tool_name": tool,
+            "tool_input_error": {"field": "tool_input", "code": "invalid_json"},
+        }),
+        ..call(tool, json!(null), variables)
+    }
+}
+
+/// The agent checks' answer to one call. The event carries no tool data, so an answer can only
+/// come from the current `data`.
+fn answer_to(mut call: Call) -> Answer {
+    let mut hook = event(call.source);
+    hook.event_type = HookEventType::BeforeTool;
+    let input = EnforcementInput {
+        event: &hook,
+        session_id: call.session_id,
+        project: PassProject::GlobalOnly,
+        tool_classes: &ToolClassPolicy::new([TERMINAL_TOOL]),
+        data: call.data.as_object().expect("fixture data"),
+        variables: call.variables.as_object().expect("fixture variables"),
+    };
+    agent_tools(&mut call.stored, input, call.base_merge_write)
+}
+
+/// Checks every row and reports all of them, at the calling test's line. A refusal's record is
+/// left to `agent_refusal_is_recorded_by_rule_and_target`.
 #[track_caller]
 fn assert_agent_answers(rows: Vec<(Call, Answer)>) {
-    let classes = ToolClassPolicy::new([TERMINAL_TOOL]);
     let mut actual = Vec::new();
     let mut expected = Vec::new();
-    for (mut call, answer) in rows {
+    for (call, answer) in rows {
         let case = format!("{call:?}");
-        let mut hook = event(call.source);
-        hook.event_type = HookEventType::BeforeTool;
-        let input = EnforcementInput {
-            event: &hook,
-            session_id: call.session_id,
-            project: PassProject::GlobalOnly,
-            tool_classes: &classes,
-            data: call.data.as_object().expect("fixture data"),
-            variables: call.variables.as_object().expect("fixture variables"),
-        };
-        let checked = agent_tools(&mut call.stored, input, call.base_merge_write);
+        let checked = answer_to(call).map(|denial| {
+            denial.map(|denial| EnforcementDenial {
+                record: DenialRecord::default(),
+                ..denial
+            })
+        });
         actual.push((case.clone(), checked));
         expected.push((case, answer));
     }
@@ -330,6 +356,7 @@ fn denied(text: &str) -> Answer {
     Ok(Some(EnforcementDenial {
         rule_name: "agent-tool-enforcement",
         reason: format!("Rule enforced by Gobby: {text}"),
+        record: DenialRecord::default(),
     }))
 }
 
@@ -1094,16 +1121,9 @@ fn agent_mcp_block_list_is_enforced() {
             },
         ));
     }
-    let unreadable = |tool: &str, variables: Value| Call {
-        data: json!({
-            "tool_name": tool,
-            "tool_input_error": {"field": "tool_input", "code": "invalid_json"},
-        }),
-        ..call(tool, json!(null), variables)
-    };
     rows.extend([
         (
-            unreadable(CALL_TOOL, lists(json!(["notes:erase"]))),
+            undecodable(CALL_TOOL, lists(json!(["notes:erase"]))),
             agent_denied(
                 "quartz",
                 "call_tool arguments arrived as undecodable JSON, so the MCP target can't be \
@@ -1111,16 +1131,122 @@ fn agent_mcp_block_list_is_enforced() {
             ),
         ),
         (
-            unreadable("sample_wrapper", lists(json!(["notes:erase"]))),
+            undecodable("sample_wrapper", lists(json!(["notes:erase"]))),
             Ok(None),
         ),
         (
-            unreadable(CALL_TOOL, json!({"_agent_blocked_tools": ["Edit"]})),
+            undecodable(CALL_TOOL, json!({"_agent_blocked_tools": ["Edit"]})),
             Ok(None),
         ),
-        (unreadable(CALL_TOOL, json!({})), Ok(None)),
+        (undecodable(CALL_TOOL, json!({})), Ok(None)),
     ]);
     assert_agent_answers(rows);
+}
+
+/// enforcement_checks.py:404-409, :432-437, :461-466, :488-493, :516-521, :900-919: each refusal
+/// names its rule and its target, casefolded. Agent refusals are not audited, so none has an MCP
+/// key.
+#[test]
+fn agent_refusal_is_recorded_by_rule_and_target() {
+    const AUTHORITY: &str = "native-variable-authority";
+    const RUNTIME: &str = "agent-runtime-variable";
+    const OPERATOR: &str = "agent-operator-tool-block";
+    const NATIVE: &str = "agent-native-tool-block";
+    const MCP: &str = "agent-mcp-tool-block";
+    let sessionless = |input: Value| Call {
+        session_id: None,
+        ..call("set_variable", input, json!({}))
+    };
+    let reserved = || json!({"tool_name": "set_variable", "arguments": {"name": "project_policy"}});
+    let steering = |input: Value| {
+        let mut row = call(CALL_TOOL, input, json!({}));
+        row.data["agent_id"] = json!("a1");
+        row
+    };
+    let blocking = |tool: &str| json!({"_agent_blocked_tools": [tool]});
+    let blocking_mcp = || json!({"_agent_blocked_mcp_tools": ["Notes:*"]});
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (call, rule, target) in [
+        // A native write is counted by the variable it names.
+        (
+            sessionless(json!({"name": "enforce_Straße"})),
+            AUTHORITY,
+            "variable:enforce_strasse",
+        ),
+        (
+            sessionless(json!({"name": "", "variable": "Sample_Note"})),
+            AUTHORITY,
+            "variable:sample_note",
+        ),
+        (sessionless(json!({"name": 7})), AUTHORITY, "variable:7"),
+        (
+            sessionless(json!({"value": 1})),
+            AUTHORITY,
+            "tool:mcp__gobby__set_variable",
+        ),
+        (
+            native_write(
+                StoredSeat::spawned(&["write_session_variables"]),
+                json!({"variable": "enforce_Straße"}),
+                json!({"_agent_type": "quartz"}),
+            ),
+            RUNTIME,
+            "variable:enforce_strasse",
+        ),
+        // Any other write is counted by its outer tool.
+        (
+            call("call_tool", reserved(), json!({})),
+            RUNTIME,
+            "tool:mcp__gobby__call_tool",
+        ),
+        (
+            call("Sample_Wrapper", reserved(), json!({})),
+            RUNTIME,
+            "tool:sample_wrapper",
+        ),
+        (
+            steering(json!({"server_name": "Straße", "tool_name": TERMINAL_TOOL})),
+            OPERATOR,
+            "mcp:strasse:steer_pane",
+        ),
+        (
+            steering(json!({"tool_name": TERMINAL_TOOL})),
+            OPERATOR,
+            "mcp::steer_pane",
+        ),
+        (
+            call("Straße", json!({}), blocking("Straße")),
+            NATIVE,
+            "tool:strasse",
+        ),
+        (
+            call("get_variable", json!({}), blocking("get_variable")),
+            NATIVE,
+            "tool:mcp__gobby__get_variable",
+        ),
+        (
+            proxied("Notes", "Straße", blocking_mcp()),
+            MCP,
+            "mcp:notes:strasse",
+        ),
+        (
+            undecodable("call_tool", blocking_mcp()),
+            MCP,
+            "tool:mcp__gobby__call_tool",
+        ),
+    ] {
+        let case = format!("{call:?}");
+        let checked = answer_to(call).map(|denial| denial.map(|denial| denial.record));
+        actual.push((case.clone(), checked));
+        let record = DenialRecord {
+            rule,
+            target: target.to_owned(),
+            mcp_key: None,
+        };
+        expected.push((case, Ok(Some(record))));
+    }
+    assert_eq!(actual, expected);
 }
 
 /// enforcement_checks.py:440-443: a falsy list blocks nothing. Any other value that is not a list

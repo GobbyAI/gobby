@@ -19,8 +19,8 @@ use crate::driver_cases::{DriverLifecycle, LifecycleContext, PassMode, PassRunne
 use crate::lifecycle_fixtures::{Observers, ScriptedObservers, hook};
 
 pub use gobby_workflows::engine::lifecycle::{
-    EnforcementDenial, EnforcementInput, NativeLifecycle, ProcessIdentity, ProxyHooks, ProxyResult,
-    ToolEnforcement,
+    DenialRecord, EnforcementDenial, EnforcementInput, NativeLifecycle, ProcessIdentity,
+    ProxyHooks, ProxyResult, ToolEnforcement,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +77,7 @@ impl ToolEnforcement for RecordingEnforcement {
             Ok((listed && !base_merge_write).then(|| EnforcementDenial {
                 rule_name: "fixture-enforcement",
                 reason: ENFORCEMENT_REASON.into(),
+                record: DenialRecord::default(),
             }))
         })
     }

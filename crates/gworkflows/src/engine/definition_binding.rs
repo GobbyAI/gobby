@@ -6,7 +6,7 @@ use crate::condition::HelperError;
 use crate::matching::selectors::binds_named_definition;
 
 use super::driver::{DriverError, PassProject};
-use super::lifecycle::{EnforcementDenial, EnforcementInput};
+use super::lifecycle::{DenialRecord, EnforcementDenial, EnforcementInput};
 use super::native_driver::DefinitionReads;
 use super::pass::GATE_HEADER;
 
@@ -41,6 +41,7 @@ pub async fn unresolved_definition(
                  no tool authority. Restore or re-enable the definition from the web UI or \
                  another session, or reassign this seat. Ending the turn stays allowed."
             ),
+            record: DenialRecord::default(),
         })),
         Err(HelperError::Deadline | HelperError::Cancelled) => Err(DriverError::DeadlineExceeded),
         Err(_) => Err(DriverError::SeamUnavailable),

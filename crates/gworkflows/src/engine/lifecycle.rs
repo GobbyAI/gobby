@@ -78,6 +78,18 @@ impl<'a> EnforcementInput<'a> {
 pub struct EnforcementDenial {
     pub rule_name: &'static str,
     pub reason: String,
+    pub record: DenialRecord,
+}
+
+/// What the denial count and the step audit keep of a refusal (enforcement_checks.py:224-267,
+/// enforcement_audit.py:40-58).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DenialRecord {
+    /// The counted rule. Several share one `rule_name`.
+    pub rule: &'static str,
+    pub target: String,
+    /// The `server:tool` a step refusal is audited under. Agent refusals are not audited.
+    pub mcp_key: Option<String>,
 }
 
 impl EnforcementDenial {

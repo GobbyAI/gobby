@@ -15,7 +15,9 @@ use super::agent_tools::{
     targets_own_session,
 };
 use super::driver::{DriverError, PassProject};
-use super::lifecycle::{EnforcementDenial, EnforcementInput, is_gobby_call_tool, truthy};
+use super::lifecycle::{
+    DenialRecord, EnforcementDenial, EnforcementInput, is_gobby_call_tool, truthy,
+};
 use super::pass::GATE_HEADER;
 use super::skill_loading::refusal_text;
 
@@ -107,6 +109,7 @@ impl ActiveStep {
                 "{GATE_HEADER}[step-enforcement:{}/{}]\n{detail}",
                 self.agent_name, self.rules.name
             ),
+            record: DenialRecord::default(),
         })
     }
 
@@ -158,7 +161,11 @@ pub trait StepQueries: HelperQueries + Send {
 /// The step check's answer to one call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepOutcome {
-    Admit,
+    /// `clears` is the target whose denial count ends. A call that passes before the step judges
+    /// it clears none.
+    Admit {
+        clears: Option<String>,
+    },
     Deny(EnforcementDenial),
     /// An admitted end of the agent run. `_agent_early_exit_step` takes this value: the step it
     /// left early, or null when the exit is in order.
@@ -180,7 +187,7 @@ pub async fn check(
     let tool_input = input.data.get("tool_input").and_then(Value::as_object);
     let canonical = canonical_tool(tool_name);
     if is_provider_discovery(tool_name) {
-        return Ok(StepOutcome::Admit);
+        return Ok(StepOutcome::Admit { clears: None });
     }
 
     let native_variable = canonical == SET_VARIABLE_TOOL;
@@ -190,7 +197,7 @@ pub async fn check(
     // An idle step holds native set_variable to its lists.
     let idle_write = rules.idle && native_variable;
     if !idle_write && is_open_proxy_tool(&canonical) {
-        return Ok(StepOutcome::Admit);
+        return Ok(StepOutcome::Admit { clears: None });
     }
 
     let proxy = is_gobby_call_tool(tool_name);
@@ -232,7 +239,7 @@ pub async fn check(
     if proxy {
         return proxy_call(queries, input, tool_input, step).await;
     }
-    Ok(StepOutcome::Admit)
+    Ok(StepOutcome::Admit { clears: None })
 }
 
 /// Judge a proxy call the native lists admit (`enforcement_checks.py:698-889`).
@@ -254,14 +261,14 @@ async fn proxy_call(
         )));
     }
     let Some(call) = call else {
-        return Ok(StepOutcome::Admit);
+        return Ok(StepOutcome::Admit { clears: None });
     };
     let (server, tool) = (call.get("server_name"), call.get("tool_name"));
     let tool_name = tool.and_then(Value::as_str);
     if tool_name.is_some_and(|name| DISCOVERY_TOOLS.contains(&name))
         || input.tool_classes.is_operator_tool(tool_name)
     {
-        return Ok(StepOutcome::Admit);
+        return Ok(StepOutcome::Admit { clears: None });
     }
     // A call without a server or a tool names no target; the proxy refuses it.
     let named = truthy(server) && truthy(tool);
@@ -283,7 +290,7 @@ async fn proxy_call(
                 .await
                 .map_err(read_error)?
         {
-            return Ok(StepOutcome::Admit);
+            return Ok(StepOutcome::Admit { clears: None });
         }
         if let ToolList::Only(allowed) = &rules.allowed_mcp_tools
             && !matches_target(&key, allowed.iter().map(String::as_str))
@@ -314,7 +321,7 @@ async fn proxy_call(
         // The step's before-call handlers are not ported, so this call has no answer.
         return Err(DriverError::SeamUnavailable);
     }
-    Ok(StepOutcome::Admit)
+    Ok(StepOutcome::Admit { clears: None })
 }
 
 /// Whether the claim names the run's own task, free or already the caller's

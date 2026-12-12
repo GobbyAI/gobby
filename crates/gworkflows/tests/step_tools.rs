@@ -8,7 +8,7 @@ pub mod stored_seat;
 use driver_cases::event;
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::engine::driver::{DriverError, PassProject};
-use gobby_workflows::engine::lifecycle::{EnforcementDenial, EnforcementInput};
+use gobby_workflows::engine::lifecycle::{DenialRecord, EnforcementDenial, EnforcementInput};
 use gobby_workflows::engine::step_tools::{
     ActiveStep, BoundTask, StepOutcome, StepRules, ToolList, check,
 };
@@ -28,7 +28,7 @@ const BLOCKED: &str = "\nThis capability is unavailable for the rest of the 'pol
     this call, continue with an allowed operation, and do not retry the same blocked tool in this \
     step. Repeating an identical denial three times ends an autonomous run in a terminal blocked \
     state.";
-const ADMIT: Answer = Ok(StepOutcome::Admit);
+const ADMIT: Answer = Ok(StepOutcome::Admit { clears: None });
 
 type Answer = Result<StepOutcome, DriverError>;
 
@@ -62,6 +62,18 @@ fn proxied(target: &str, arguments: Value, rules: StepRules, stored: StoredSeat)
     Call {
         stored,
         ..call(CALL_TOOL, input, rules)
+    }
+}
+
+/// A proxy call whose input did not decode, so it names no target.
+fn undecodable(rules: StepRules) -> Call {
+    Call {
+        data: json!({
+            "tool_name": CALL_TOOL,
+            "tool_input_error": {"field": "tool_input", "code": "invalid_json"},
+        }),
+        stored: plain(),
+        ..call(CALL_TOOL, json!(null), rules)
     }
 }
 
@@ -130,6 +142,7 @@ fn denied(detail: &str) -> Answer {
     Ok(StepOutcome::Deny(EnforcementDenial {
         rule_name: "step-tool-enforcement",
         reason: format!("Rule enforced by Gobby: [step-enforcement:quartz/polish]\n{detail}"),
+        record: DenialRecord::default(),
     }))
 }
 
@@ -168,40 +181,74 @@ fn runtime_variable(name: &str) -> Answer {
     ))
 }
 
-/// Checks every row and reports all of them, at the calling test's line. The event carries no
-/// tool data, so an answer can only come from the current `data`.
+/// The step's answer to one call. The event carries no tool data, so an answer can only come from
+/// the current `data`.
+fn answer_to(mut call: Call) -> Answer {
+    let classes = ToolClassPolicy::new([TERMINAL_TOOL]);
+    let mut hook = event(SessionSource::Claude);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.metadata = call.metadata.as_object().expect("metadata").clone();
+    let [session, instance] = call
+        .variables
+        .map(|variables| variables.as_object().expect("variables").clone());
+    let active = ActiveStep {
+        agent_name: "quartz".to_owned(),
+        rules: call.rules,
+        variables: instance,
+    };
+    let input = EnforcementInput {
+        event: &hook,
+        session_id: call.session,
+        project: PassProject::Project(PROJECT),
+        tool_classes: &classes,
+        data: call.data.as_object().expect("fixture data"),
+        variables: &session,
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("test runtime")
+        .block_on(check(&mut call.stored, input, &active))
+}
+
+/// Checks every row and reports all of them, at the calling test's line. What an answer counts is
+/// left to `assert_counts`.
 #[track_caller]
 fn assert_answers(rows: Vec<(Call, Answer)>) {
-    let classes = ToolClassPolicy::new([TERMINAL_TOOL]);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("test runtime");
     let mut actual = Vec::new();
     let mut expected = Vec::new();
-    for (mut call, answer) in rows {
+    for (call, answer) in rows {
         let case = format!("{call:?}");
-        let mut hook = event(SessionSource::Claude);
-        hook.event_type = HookEventType::BeforeTool;
-        hook.metadata = call.metadata.as_object().expect("metadata").clone();
-        let [session, instance] = call
-            .variables
-            .map(|variables| variables.as_object().expect("variables").clone());
-        let active = ActiveStep {
-            agent_name: "quartz".to_owned(),
-            rules: call.rules,
-            variables: instance,
+        let checked = match answer_to(call) {
+            Ok(StepOutcome::Admit { .. }) => ADMIT,
+            Ok(StepOutcome::Deny(denial)) => Ok(StepOutcome::Deny(EnforcementDenial {
+                record: DenialRecord::default(),
+                ..denial
+            })),
+            other => other,
         };
-        let input = EnforcementInput {
-            event: &hook,
-            session_id: call.session,
-            project: PassProject::Project(PROJECT),
-            tool_classes: &classes,
-            data: call.data.as_object().expect("fixture data"),
-            variables: &session,
-        };
-        let checked = runtime.block_on(check(&mut call.stored, input, &active));
         actual.push((case.clone(), checked));
         expected.push((case, answer));
+    }
+    assert_eq!(actual, expected);
+}
+
+/// The target whose count an admitted call clears, or the record of a refusal.
+type Counted = Result<Option<String>, DenialRecord>;
+
+/// Checks what every row counts and reports all of them, at the calling test's line.
+#[track_caller]
+fn assert_counts(rows: Vec<(Call, Counted)>) {
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (call, counted) in rows {
+        let case = format!("{call:?}");
+        let checked = match answer_to(call) {
+            Ok(StepOutcome::Admit { clears }) => Ok(clears),
+            Ok(StepOutcome::Deny(denial)) => Err(denial.record),
+            other => panic!("{case} counts nothing: {other:?}"),
+        };
+        actual.push((case.clone(), checked));
+        expected.push((case, counted));
     }
     assert_eq!(actual, expected);
 }
@@ -461,14 +508,6 @@ fn mcp_lists_restrict_the_step() {
     ] {
         rows.push((proxied(target, json!({}), rules, plain()), answer));
     }
-    let undecodable = |rules: StepRules| Call {
-        data: json!({
-            "tool_name": CALL_TOOL,
-            "tool_input_error": {"field": "tool_input", "code": "invalid_json"},
-        }),
-        stored: plain(),
-        ..call(CALL_TOOL, json!(null), rules)
-    };
     let untargeted = || {
         denied(&format!(
             "call_tool arguments arrived as undecodable JSON, so the MCP target can't be checked \
@@ -795,6 +834,7 @@ fn refused_in(name: &str, text: &str, note: &str) -> Answer {
              this step. Repeating an identical denial three times ends an autonomous run in a \
              terminal blocked state."
         ),
+        record: DenialRecord::default(),
     }))
 }
 
@@ -1131,6 +1171,227 @@ fn skill_guidance_belongs_to_skill_loading_steps() {
         ),
     ));
     assert_answers(rows);
+}
+
+/// :572-579, :609-629, :649-664, :677-692, :709-719, :752-768, :814-830, :851-867: each refusal
+/// names its rule and its target, casefolded. A refused MCP call is audited under the key it was
+/// given, which a call without a server does not have.
+#[test]
+fn step_refusal_is_recorded_by_rule_and_target() {
+    let record = |rule: &'static str, target: &str, mcp_key: Option<&str>| {
+        Err(DenialRecord {
+            rule,
+            target: target.to_owned(),
+            mcp_key: mcp_key.map(str::to_owned),
+        })
+    };
+    let blocking = |tool: &str| StepRules {
+        blocked_tools: names(&[tool]),
+        ..step()
+    };
+    let reserved = || json!({"name": "enforce_Straße", "value": 1});
+    let street = |rules: StepRules| proxied("Notes:Straße", json!({}), rules, plain());
+    assert_counts(vec![
+        (
+            call("Straße", json!({}), native(&["Read"])),
+            record("step-native-tool-allowlist", "tool:strasse", None),
+        ),
+        (
+            call("mcp_gobby_init_project", json!({}), native(&["Read"])),
+            record(
+                "step-native-tool-allowlist",
+                "tool:mcp__gobby__init_project",
+                None,
+            ),
+        ),
+        // An idle step's unlisted write is counted by its tool.
+        (
+            call(
+                "set_variable",
+                json!({"name": "sample_note"}),
+                idle(native(&["Read"])),
+            ),
+            record(
+                "step-native-tool-allowlist",
+                "tool:mcp__gobby__set_variable",
+                None,
+            ),
+        ),
+        // The native lists refuse a proxy call without an MCP key.
+        (
+            street(native(&["Read"])),
+            record(
+                "step-native-tool-allowlist",
+                "tool:mcp__gobby__call_tool",
+                None,
+            ),
+        ),
+        (
+            call("Straße", json!({}), blocking("Straße")),
+            record("step-native-tool-block", "tool:strasse", None),
+        ),
+        (
+            call("init_project", json!({}), blocking("init_project")),
+            record(
+                "step-native-tool-block",
+                "tool:mcp__gobby__init_project",
+                None,
+            ),
+        ),
+        (
+            undecodable(mcp(&["notes:*"])),
+            record(
+                "step-mcp-tool-unavailable-input",
+                "tool:mcp__gobby__call_tool",
+                None,
+            ),
+        ),
+        (
+            street(mcp_blocking(&["Notes:*"])),
+            record(
+                "step-mcp-tool-block",
+                "mcp:notes:strasse",
+                Some("Notes:Straße"),
+            ),
+        ),
+        (
+            street(mcp(&["maps:*"])),
+            record(
+                "step-mcp-tool-allowlist",
+                "mcp:notes:strasse",
+                Some("Notes:Straße"),
+            ),
+        ),
+        (
+            call(SET_VARIABLE, reserved(), step()),
+            record("step-runtime-variable", "variable:enforce_strasse", None),
+        ),
+        (
+            proxied("Notes:set_variable", reserved(), step(), plain()),
+            record(
+                "step-runtime-variable",
+                "variable:enforce_strasse",
+                Some("Notes:set_variable"),
+            ),
+        ),
+        (
+            proxied(":set_variable", reserved(), step(), plain()),
+            record("step-runtime-variable", "variable:enforce_strasse", None),
+        ),
+        (
+            proxied(END_RUN, json!({}), mcp(&[]), plain()),
+            record(
+                "step-end-agent-run-blockers",
+                "mcp:gobby-agents:end_agent_run",
+                Some(END_RUN),
+            ),
+        ),
+    ]);
+}
+
+/// :774-794, :870-872, :891-919: the run's own claim and a call every check admits clear the count
+/// of their target. A call exempted on the way clears none, and neither does the proxy's second
+/// check.
+#[test]
+fn admitted_call_clears_the_count_of_its_target() {
+    let second_check = |call: Call| Call {
+        metadata: json!({"_mcp_proxy_duplicate_before_tool": true}),
+        ..call
+    };
+    let own_claim = || proxied(CLAIM, json!({"task_id": "#40"}), mcp(&[]), bound(false));
+    let listed = || idle(native(&["set_variable"]));
+    let open = |target: &str, arguments: Value| proxied(target, arguments, step(), plain());
+    let mut rows = Vec::new();
+    for (call, target) in [
+        (call("Edit", json!({}), step()), "tool:edit"),
+        (
+            call("Straße", json!({}), native(&["Straße"])),
+            "tool:strasse",
+        ),
+        (
+            call("mcp_gobby_init_project", json!({}), step()),
+            "tool:mcp__gobby__init_project",
+        ),
+        // A write that meets an idle step's lists is counted by its variable.
+        (
+            Call {
+                stored: StoredSeat::operator(),
+                ..call(
+                    SET_VARIABLE,
+                    json!({"name": "seat_idle", "value": true, "session_id": "#12"}),
+                    idle(native(&["Read"])),
+                )
+            },
+            "variable:seat_idle",
+        ),
+        (
+            call(SET_VARIABLE, json!({"name": "Straße"}), listed()),
+            "variable:strasse",
+        ),
+        (
+            call(
+                SET_VARIABLE,
+                json!({"name": "", "variable": "Sample_Note"}),
+                listed(),
+            ),
+            "variable:sample_note",
+        ),
+        (
+            call(SET_VARIABLE, json!({"name": 7}), listed()),
+            "variable:7",
+        ),
+        (
+            call(SET_VARIABLE, json!({}), listed()),
+            "tool:mcp__gobby__set_variable",
+        ),
+        (open("Notes:Straße", json!({})), "mcp:notes:strasse"),
+        (
+            open("notes:set_variable", json!({"name": "Straße"})),
+            "variable:strasse",
+        ),
+        (
+            open(":set_variable", json!({"variable": "Sample_Note"})),
+            "variable:sample_note",
+        ),
+        (
+            open("notes:set_variable", json!({})),
+            "mcp:notes:set_variable",
+        ),
+        // A call that names no target is counted by the proxy tool, on the second check too.
+        (open(":erase", json!({})), "tool:mcp__gobby__call_tool"),
+        (open("notes:", json!({})), "tool:mcp__gobby__call_tool"),
+        (undecodable(step()), "tool:mcp__gobby__call_tool"),
+        (
+            second_check(open(":erase", json!({}))),
+            "tool:mcp__gobby__call_tool",
+        ),
+        (own_claim(), "mcp:gobby-tasks:claim_task"),
+        (second_check(own_claim()), "mcp:gobby-tasks:claim_task"),
+    ] {
+        rows.push((call, Ok(Some(target.to_owned()))));
+    }
+    for exempt in [
+        call("ToolSearch", json!({}), step()),
+        call("list_tools", json!({}), step()),
+        call(SET_VARIABLE, json!({"name": "sample_note"}), step()),
+        open("notes:list_tools", json!({})),
+        open(&format!("notes:{TERMINAL_TOOL}"), json!({})),
+        open("gobby-sessions:set_handoff", json!({})),
+        open("gobby-agents:send_message", json!({})),
+        proxied(
+            "notes:scan",
+            json!({}),
+            step(),
+            StoredSeat {
+                read_only: true,
+                ..plain()
+            },
+        ),
+        second_check(open("notes:erase", json!({}))),
+    ] {
+        rows.push((exempt, Ok(None)));
+    }
+    assert_counts(rows);
 }
 
 /// A failed read refuses the call; it is never a missing task, session or registration. An
