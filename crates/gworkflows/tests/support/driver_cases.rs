@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::{Future, pending, ready};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use gobby_workflows::engine::compiled::{CompiledRuleSource, RevisionVector};
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject,
 };
-use gobby_workflows::engine::native_driver::NativeRuleDriver;
+use gobby_workflows::engine::native_driver::{BaseMergeBranches, NativeRuleDriver};
 pub use gobby_workflows::engine::native_driver::{
     BlockAuditRow, ClaimMerge, DriverLifecycle, DriverStore, LifecycleContext, PassMode, PassRunner,
 };
@@ -39,6 +40,7 @@ type DefinitionAnswer = Result<Option<Result<DefinitionRecord, InvalidDefinition
 
 #[derive(Default)]
 pub struct Probe {
+    pub base_merge_branches: Mutex<HashMap<(Uuid, Uuid, PathBuf), BaseMergeBranches>>,
     pub seen: Mutex<Vec<Seen>>,
     pub loads: AtomicUsize,
     pub block_audit: Mutex<Vec<(String, String)>>,
@@ -229,6 +231,21 @@ impl CompiledRuleSource for Source {
 pub struct ProbeStore(pub Arc<Probe>);
 
 impl DriverStore for ProbeStore {
+    fn base_merge_branches<'a>(
+        &'a self,
+        session_id: Uuid,
+        project_id: Uuid,
+        checkout_root: &'a Path,
+    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
+        let branches = self
+            .0
+            .base_merge_branches
+            .lock()
+            .expect("fixture merge authority")
+            .remove(&(session_id, project_id, checkout_root.to_owned()));
+        Box::pin(ready(branches))
+    }
+
     fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
         Box::pin(ready(Ok(self.0.variables())))
     }
