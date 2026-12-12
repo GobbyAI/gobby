@@ -504,3 +504,77 @@ async fn evaluate_agent_normalizes_multiline_condition_for_lint_only() -> Result
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn evaluate_agent_hydrates_disabled_project_override_instead_of_global() -> Result<()> {
+    let project_queries = Mutex::new(Vec::new());
+    let fixture = open_inventory_fixture(None, &project_queries).await?;
+    let name = "synthetic-eval-project-override";
+    seed_agent(
+        &fixture,
+        name,
+        &json!({
+            "name": name,
+            "enabled": false,
+            "prompts": {"agent": "Synthetic project fixture."},
+            "step_workflow": {
+                "variables": {"project_marker": true},
+                "exit_condition": "current_step == 'project-done'",
+                "steps": [{"name": "project-done"}]
+            }
+        }),
+    )
+    .await?;
+    {
+        let client = fixture.pool.get().await?;
+        let project = uuid::Uuid::parse_str(CALLER_PROJECT)?;
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+                &[&project, &project.to_string()],
+            )
+            .await?;
+        let changed = client
+            .execute(
+                "UPDATE agent_definitions SET project_id = $1, enabled = false \
+                 WHERE name = $2 AND project_id IS NULL",
+                &[&project, &name],
+            )
+            .await?;
+        anyhow::ensure!(changed == 1, "seed the disabled project override");
+    }
+    seed_agent(
+        &fixture,
+        name,
+        &json!({
+            "name": name,
+            "prompts": {"agent": "Synthetic global fixture."},
+            "step_workflow": {
+                "variables": {"global_marker": true},
+                "exit_condition": "current_step == 'global-done'",
+                "steps": [{"name": "global-done"}]
+            }
+        }),
+    )
+    .await?;
+    let before = persisted_state(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+
+    let evaluated = fixture
+        .registry
+        .call(SERVER, TOOL, operator(), json!({"name": name}))
+        .await;
+    assert!(evaluated.is_ok(), "native evaluation: {evaluated:?}");
+    let evaluated = evaluated?;
+    assert_eq!(evaluated["valid"], true);
+    assert_eq!(evaluated["variables_declared"], json!(["project_marker"]));
+    assert_eq!(evaluated["lifecycle_path"], json!(["project-done"]));
+    let trace = evaluated["step_trace"].as_array().context("step trace")?;
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0]["name"], "project-done");
+    assert_eq!(persisted_state(&fixture).await?, before);
+    assert_eq!(fixture.relays(), 0);
+    assert!(fixture.frames().is_empty());
+    assert!(revisions.through_fence().await?.is_empty());
+    Ok(())
+}
