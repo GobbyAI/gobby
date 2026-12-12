@@ -29,6 +29,9 @@ const BLOCKED: &str = "\nThis capability is unavailable for the rest of the 'pol
     step. Repeating an identical denial three times ends an autonomous run in a terminal blocked \
     state.";
 const ADMIT: Answer = Ok(StepOutcome::Admit { clears: None });
+const OWN_CLAIM: Answer = Ok(StepOutcome::OwnClaim {
+    clears: String::new(),
+});
 
 type Answer = Result<StepOutcome, DriverError>;
 
@@ -220,6 +223,7 @@ fn assert_answers(rows: Vec<(Call, Answer)>) {
         let case = format!("{call:?}");
         let checked = match answer_to(call) {
             Ok(StepOutcome::Admit { .. }) => ADMIT,
+            Ok(StepOutcome::OwnClaim { .. }) => OWN_CLAIM,
             Ok(StepOutcome::Deny(denial)) => Ok(StepOutcome::Deny(EnforcementDenial {
                 record: DenialRecord::default(),
                 ..denial
@@ -244,6 +248,7 @@ fn assert_counts(rows: Vec<(Call, Counted)>) {
         let case = format!("{call:?}");
         let checked = match answer_to(call) {
             Ok(StepOutcome::Admit { clears }) => Ok(clears),
+            Ok(StepOutcome::OwnClaim { clears }) => Ok(Some(clears)),
             Ok(StepOutcome::Deny(denial)) => Err(denial.record),
             other => panic!("{case} counts nothing: {other:?}"),
         };
@@ -704,17 +709,28 @@ fn claiming_the_runs_own_task_passes_the_allowlist() {
         rows.push((
             claim,
             if admitted {
-                ADMIT
+                OWN_CLAIM
             } else {
                 unlisted_mcp(CLAIM, "")
             },
         ));
     }
-    let reference = json!({"task_id": "#40"});
-    rows.push((
-        proxied(CLAIM, reference, mcp_blocking(&[CLAIM]), held(None)),
-        blocked_mcp(CLAIM),
-    ));
+    let reference = |task: &str| json!({"task_id": task});
+    rows.extend([
+        (
+            proxied(CLAIM, reference("#40"), mcp_blocking(&[CLAIM]), held(None)),
+            blocked_mcp(CLAIM),
+        ),
+        // The allowlist admits any claim, but the run's own claim keeps its mark.
+        (
+            proxied(CLAIM, reference("#40"), mcp(&[CLAIM]), held(None)),
+            OWN_CLAIM,
+        ),
+        (
+            proxied(CLAIM, reference("#41"), mcp(&[CLAIM]), held(None)),
+            ADMIT,
+        ),
+    ]);
     assert_answers(rows);
 }
 
@@ -1290,8 +1306,8 @@ fn step_refusal_is_recorded_by_rule_and_target() {
 }
 
 /// :774-794, :870-872, :891-919: the run's own claim and a call every check admits clear the count
-/// of their target. A call exempted on the way clears none. The proxy's second check clears one only
-/// for the own claim and for a call that names no target.
+/// of their target. A call exempted on the way clears none. The proxy's second check clears one
+/// only for the own claim and for a call that names no target.
 #[test]
 fn admitted_call_clears_the_count_of_its_target() {
     let second_check = |call: Call| Call {

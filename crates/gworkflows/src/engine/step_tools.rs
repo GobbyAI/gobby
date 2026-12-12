@@ -197,6 +197,10 @@ pub enum StepOutcome {
     Admit {
         clears: Option<String>,
     },
+    /// The admitted claim of the run's own task, the one admission the audit log records.
+    OwnClaim {
+        clears: String,
+    },
     Deny(EnforcementDenial),
     /// An admitted end of the agent run. `_agent_early_exit_step` takes this value: the step it
     /// left early, or null when the exit is in order.
