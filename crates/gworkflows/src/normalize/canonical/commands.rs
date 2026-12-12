@@ -9,9 +9,8 @@ use crate::normalize::words::{UnwrapOptions, unwrap};
 
 /// A command word that names one file before expansion: a slash, and no parameter,
 /// command, brace, glob, quote or function-definition syntax.
-static STATIC_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A[\w.~+-]*(?:/[\w.~+-]*)+\z").expect("static path pattern")
-});
+static STATIC_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[\w.~+-]*(?:/[\w.~+-]*)+\z").expect("static path pattern"));
 
 /// Wrappers whose options start the program elsewhere (`env -C`, `sudo -D`, `sudo -i`).
 const DIRECTORY_WRAPPERS: [&str; 2] = ["env", "sudo"];
@@ -33,7 +32,7 @@ pub(super) fn preserves_directory(words: &[String]) -> bool {
 
 /// `starts_elsewhere`: whether a wrapper may start the segment's program in another
 /// directory.
-pub(super) fn starts_elsewhere(words: &[String]) -> bool {
+pub(crate) fn starts_elsewhere(words: &[String]) -> bool {
     let command = unwrap(words, UnwrapOptions::default()).words;
     let head = command
         .first()
