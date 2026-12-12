@@ -479,7 +479,8 @@ where
         );
         supervisor = wired;
         if NATIVE_BUNDLED_CONTENT && form == StartForm::Worker && runner == RunnerMode::Rust {
-            supervisor = supervisor.with_native_templates(worker_template_publisher(&pool));
+            supervisor =
+                supervisor.with_native_templates(native_templates::worker_template_publisher(&pool));
         }
         if let Some(ports) = ports {
             extensions.insert(ports);
@@ -760,33 +761,6 @@ pub fn browser_testing_for(
     }
 }
 
-#[cfg(unix)]
-fn worker_template_publisher(pool: &Arc<gobby_core::postgres_pool::Pool>) -> NativeContentSteps {
-    let pool = Arc::clone(pool);
-    NativeContentSteps(vec![Box::new(move || {
-        let pool = Arc::clone(&pool);
-        let shared_root = crate::startup::progress::shared()
-            .install_dir()
-            .map(|dir| Path::new(&dir).join("shared"));
-        Box::pin(async move {
-            for issue in gobby_templates::sync::startup::sync_embedded_startup_content(
-                &pool,
-                shared_root.as_deref(),
-            )
-            .await
-            {
-                tracing::warn!(
-                    target: "gobby.templates",
-                    kind = issue.kind,
-                    error = %issue.message,
-                    "Native startup publication failed"
-                );
-            }
-            Ok(())
-        })
-    })])
-}
-
 /// Load front-door bootstrap; the contained corpus uses the unsupervised entry.
 /// when the front door is disabled.
 pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
@@ -995,6 +969,8 @@ mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
 mod entry;
+#[cfg(unix)]
+mod native_templates;
 #[cfg(unix)]
 mod owned;
 #[cfg(unix)]
