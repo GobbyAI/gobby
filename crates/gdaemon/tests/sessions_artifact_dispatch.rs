@@ -24,6 +24,7 @@ use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, Resolv
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use hyper::Request;
@@ -41,6 +42,8 @@ const RUN: &str = "85000000-0000-4000-8000-000000000005";
 const KEY_ID: &str = "85000000-0000-4000-8000-000000000006";
 pub(super) const PEER: &str = "127.0.0.1:4000";
 const SUMMARY_PATH: &str = "synthetic/summary.md";
+const FOREIGN_PROJECT: &str = "85000000-0000-4000-8000-000000000007";
+const FOREIGN_SESSION: &str = "85000000-0000-4000-8000-000000000008";
 
 pub(super) struct FixtureKey;
 
@@ -251,6 +254,11 @@ fn with_native_door<T>(
                     );
             let publisher = Arc::new(RecordingPublisher::default());
             let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+            let mut extensions = Extensions::new();
+            extensions.insert(TranscriptHost::new(
+                Arc::clone(&pool),
+                home.path().to_path_buf(),
+            ));
             state.context = Arc::new(FamilyContext::new(ContextParts {
                 publisher: Arc::clone(&publisher) as Arc<dyn FramePublisher>,
                 backend: None,
@@ -262,7 +270,7 @@ fn with_native_door<T>(
                 degraded: Default::default(),
                 config_publisher,
                 startup: None,
-                extensions: Extensions::new(),
+                extensions,
             }));
             let table = RouteTable::new(
                 FAMILIES,
@@ -328,40 +336,89 @@ fn update_summary_confined_post_refused_at_door() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Python keeps serving a confined browser's read until the operator decides the S3
-/// divergence, so the family claims token events for every other caller only.
+/// The door serves a confined browser the two session reads natively: its own project's
+/// session is answered and another project's session reads as missing.
 #[test]
-fn token_events_claimed_except_for_a_confined_browser() -> anyhow::Result<()> {
-    let (operator, confined) = with_native_door(async |door, pool, _, confined| {
-        pool.get()
-            .await?
-            .execute(
-                "INSERT INTO token_events (session_id, project_id, source, origin, event_at)
-                 SELECT id, project_id, source, 'transcript', now()
-                 FROM sessions WHERE id = $1::text::uuid",
-                &[&SESSION],
-            )
+fn confined_browser_reads_only_its_own_project() -> anyhow::Result<()> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let missing = |case: &str| -> anyhow::Result<(u16, Value)> {
+        let declared = &corpus[case]["candidate_response"];
+        Ok((
+            u16::try_from(declared["status"].as_u64().expect("declared status"))?,
+            declared["body"].clone(),
+        ))
+    };
+    let reads = [
+        (
+            "messages",
+            "total_count",
+            missing("messages.confined_foreign_project")?,
+        ),
+        (
+            "token-events",
+            "count",
+            missing("token_events.confined_foreign_project")?,
+        ),
+    ];
+    let transcripts = tempfile::tempdir()?;
+    let transcript = transcripts.path().join("session.jsonl");
+    let line = json!({
+        "type": "user", "uuid": "synthetic-1", "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"role": "user", "content": "synthetic"},
+    });
+    std::fs::write(&transcript, format!("{line}\n"))?;
+    let transcript = transcript.to_str().expect("a UTF-8 path");
+
+    let answers = with_native_door(async |door, pool, _, confined| {
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO projects (id, name)
+                 VALUES ('{FOREIGN_PROJECT}', 'sessions-artifacts-foreign');
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+                 VALUES ('{FOREIGN_SESSION}', 'sessions-artifacts-foreign', '{MACHINE}',
+                     'claude', '{FOREIGN_PROJECT}', 1);
+                 INSERT INTO token_events (session_id, project_id, source, origin, event_at)
+                 SELECT id, project_id, source, 'transcript', now() FROM sessions;"
+            ))
             .await?;
-        let path = format!("/api/sessions/{SESSION}/token-events");
+        client
+            .execute("UPDATE sessions SET transcript_path = $1", &[&transcript])
+            .await?;
+        drop(client);
+
         let mut answers = Vec::new();
-        for credential in [("authorization", API_KEY), ("cookie", confined)] {
-            answers.push(answer(door, "GET", &path, credential, Body::empty()).await);
+        for (read, count, _) in &reads {
+            let own = format!("/api/sessions/{SESSION}/{read}");
+            let foreign = format!("/api/sessions/{FOREIGN_SESSION}/{read}");
+            let get = async |path: &str, credential| {
+                answer(door, "GET", path, credential, Body::empty()).await
+            };
+            let operator = get(&foreign, ("authorization", API_KEY)).await;
+            let served = get(&own, ("cookie", confined)).await;
+            answers.push((
+                (operator.0, operator.1[*count].clone()),
+                (served.0, served.1[*count].clone()),
+                get(&foreign, ("cookie", confined)).await,
+            ));
         }
-        let confined = answers.pop().expect("confined answer");
-        Ok((answers.pop().expect("operator answer"), confined))
+        Ok(answers)
     })?;
 
-    // The session is in the confined browser's own project, so a native answer would be
-    // 200 (or the door's scope refusal). The absent backend's 503 shows the relay.
+    let one = (200, json!(1));
+    let (operator, confined): (Vec<_>, Vec<_>) = answers
+        .into_iter()
+        .map(|(operator, own, foreign)| (operator, (own, foreign)))
+        .unzip();
     assert_eq!(
-        (confined.0, &confined.1["status"]),
-        (503, &json!("unavailable")),
-        "a confined browser's read is relayed to Python"
+        operator,
+        [one.clone(), one.clone()],
+        "control: an operator reads the other project's session on both routes"
     );
     assert_eq!(
-        (operator.0, &operator.1["count"]),
-        (200, &json!(1)),
-        "an operator's read is served with no Python backend"
+        confined,
+        reads.map(|(_, _, missing)| (one.clone(), missing)),
+        "a confined browser reads its own project's session only, on both routes"
     );
     Ok(())
 }
