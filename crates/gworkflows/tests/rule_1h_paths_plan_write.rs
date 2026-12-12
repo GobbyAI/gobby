@@ -1,0 +1,664 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+use gobby_core::hook_ledger::EpochScope;
+use gobby_workflows::condition::helpers::{call_path_helper, paths::PathHost};
+use gobby_workflows::condition::regex_specs::NativeCompiler;
+use gobby_workflows::condition::value::Value;
+use gobby_workflows::condition::{Args, HelperError};
+use gobby_workflows::seams::{
+    CheckoutFacts, CheckoutReadCode, CheckoutReads, LocalCheckout, NodeCheckoutBackend,
+    NodeReadError, NodeReply, NodeRequest, PathFact, PathKind, memory::ScriptedCheckout,
+};
+use serde_json::{Value as Json, json};
+use uuid::Uuid;
+
+const CURRENT: &str = ".gobby/plans/current.md";
+const PLAN_WRITE: &str = "plan_write_paths_allowed";
+const CURRENT_ARTIFACT: &str = "is_current_plan_artifact";
+const MACHINE: Uuid = Uuid::from_u128(0xf1);
+
+fn value(value: &Json) -> Value {
+    Value::from_json(value).expect("fixture condition value")
+}
+
+fn args(items: &[Json]) -> Args {
+    Args {
+        positional: items.iter().map(value).collect(),
+        keywords: Vec::new(),
+    }
+}
+
+fn write(tool: Json, provider: &str, current_only: bool) -> Args {
+    args(&[tool, json!(provider), json!(CURRENT), json!(current_only)])
+}
+
+fn input(path: impl AsRef<Path>) -> Json {
+    json!({"file_path": path.as_ref()})
+}
+
+fn dirs() -> Vec<(String, String)> {
+    vec![
+        ("active".into(), ".active".into()),
+        ("inactive".into(), ".inactive".into()),
+    ]
+}
+
+type Reply = Option<Result<Value, HelperError>>;
+
+fn local(host: &PathHost, helper: &str, args: &Args) -> Reply {
+    let checkout = LocalCheckout::default();
+    let mut node = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, "/", &checkout, &mut node);
+    call_path_helper(&mut reads, host, &mut NativeCompiler, helper, args)
+}
+
+fn check(rows: impl IntoIterator<Item = (&'static str, Reply, Option<bool>)>) {
+    let failures: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(label, actual, expected)| match (&actual, expected) {
+            (Some(Ok(Value::Bool(actual))), Some(expected)) if *actual == expected => None,
+            (Some(Err(HelperError::Exception)), None) => None,
+            _ => Some(format!("{label}: expected {expected:?}, got {actual:?}")),
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn current_artifact_compares_a_normalized_project_relative_name() {
+    let host = PathHost {
+        plan_project_path: Some("/fixture/project".into()),
+        ..PathHost::default()
+    };
+    check(
+        [
+            (
+                "absolute exact",
+                json!("/fixture/project/.gobby/plans/current.md"),
+                json!(CURRENT),
+                true,
+            ),
+            (
+                "neighbor",
+                json!("/fixture/project/.gobby/plans/other.md"),
+                json!(CURRENT),
+                false,
+            ),
+            ("absent artifact", json!(CURRENT), Json::Null, false),
+            (
+                "normalized dot segments",
+                json!(" /fixture/project/dir/../.gobby/./plans/current.md "),
+                json!(CURRENT),
+                true,
+            ),
+            (
+                "relative with separators",
+                json!(".gobby\\plans\\current.md"),
+                json!(CURRENT),
+                true,
+            ),
+            (
+                "outside project",
+                json!("/fixture/project-other/.gobby/plans/current.md"),
+                json!(CURRENT),
+                false,
+            ),
+            (
+                "absolute artifact",
+                json!(CURRENT),
+                json!("/fixture/project/.gobby/plans/current.md"),
+                false,
+            ),
+        ]
+        .map(|(label, path, artifact, expected)| {
+            (
+                label,
+                local(&host, CURRENT_ARTIFACT, &args(&[path, artifact])),
+                Some(expected),
+            )
+        }),
+    );
+}
+
+struct Hub {
+    _fixture: tempfile::TempDir,
+    project: PathBuf,
+    home: PathBuf,
+    temp: PathBuf,
+}
+
+impl Hub {
+    fn new() -> Self {
+        let fixture = tempfile::tempdir().expect("isolated tree");
+        let root = fixture.path().canonicalize().expect("canonical fixture");
+        let temp = root.join("temp");
+        let home = temp.join("home");
+        let project = home.join(".active/project");
+        for path in [
+            project.join(".gobby/plans"),
+            home.join(".inactive"),
+            temp.join("foreign"),
+        ] {
+            fs::create_dir_all(path).expect("fixture directory");
+        }
+        Self {
+            _fixture: fixture,
+            project,
+            home,
+            temp,
+        }
+    }
+
+    fn host(&self) -> PathHost {
+        PathHost {
+            resolved_home: self.home.clone(),
+            plan_project_path: Some(self.project.to_str().expect("fixture path").into()),
+            plan_provider_dirs: dirs(),
+            plan_temp_root: Some(self.temp.clone()),
+            ..PathHost::default()
+        }
+    }
+}
+
+#[test]
+fn hub_plan_write_uses_trusted_context_and_requires_every_target() {
+    let hub = Hub::new();
+    let mut host = hub.host();
+    host.plan_canonical_file_path = Some(format!(" {CURRENT} "));
+    let absolute_scratch = hub.temp.join("note.txt");
+    check(
+        [
+            ("project markdown", input(CURRENT), false, true),
+            ("current relative markdown", input(CURRENT), true, true),
+            (
+                "another plan in current mode",
+                input(".gobby/plans/other.md"),
+                true,
+                false,
+            ),
+            (
+                "neighboring directory",
+                input("plans/current.md"),
+                false,
+                false,
+            ),
+            (
+                "coverage data",
+                input(".gobby/plans/coverage/run.json"),
+                false,
+                false,
+            ),
+            (
+                "project nested under provider and temp",
+                input(hub.project.join("src/lib.rs")),
+                false,
+                false,
+            ),
+            ("trusted singular fallback", json!({}), false, true),
+            ("explicit target wins", input("outside.md"), false, false),
+            (
+                "all paths allowed",
+                json!({"file_paths": [CURRENT, absolute_scratch]}),
+                false,
+                true,
+            ),
+            (
+                "refused path first",
+                json!({"file_paths": ["src/lib.rs", CURRENT]}),
+                false,
+                false,
+            ),
+            (
+                "refused path last",
+                json!({"file_paths": [CURRENT, "src/lib.rs"]}),
+                false,
+                false,
+            ),
+        ]
+        .map(|(label, tool, current, expected)| {
+            (
+                label,
+                local(&host, PLAN_WRITE, &write(tool, "active", current)),
+                Some(expected),
+            )
+        }),
+    );
+    let mut injected = write(input(CURRENT), "active", false);
+    injected
+        .keywords
+        .push(("project_path".into(), value(&json!("/untrusted"))));
+    let mut event_keyword = write(json!({}), "active", false);
+    event_keyword.keywords.push((
+        "event_data".into(),
+        value(&json!({"canonical_file_path": CURRENT})),
+    ));
+    check([
+        (
+            "project keyword refused",
+            local(&host, PLAN_WRITE, &injected),
+            None,
+        ),
+        (
+            "event keyword refused",
+            local(&host, PLAN_WRITE, &event_keyword),
+            None,
+        ),
+        (
+            "optional arguments default to ordinary plan mode",
+            local(
+                &host,
+                PLAN_WRITE,
+                &args(&[input(".gobby/plans/other.md"), json!("active")]),
+            ),
+            Some(true),
+        ),
+        (
+            "no structured or canonical path",
+            local(&hub.host(), PLAN_WRITE, &write(json!({}), "active", false)),
+            Some(false),
+        ),
+    ]);
+}
+
+#[test]
+fn hub_current_artifact_checks_both_spelling_and_resolution() {
+    let hub = Hub::new();
+    let host = hub.host();
+    let artifact = hub.project.join(CURRENT);
+    let alias = hub.project.join("alias.md");
+    let elsewhere = hub.project.join("elsewhere.md");
+    fs::write(&artifact, "").expect("canonical file");
+    fs::write(&elsewhere, "").expect("other file");
+    symlink(&artifact, &alias).expect("alias link");
+    let alias_result = local(&host, PLAN_WRITE, &write(input(alias), "active", true));
+    fs::remove_file(&artifact).expect("remove fixture file");
+    symlink(&elsewhere, &artifact).expect("canonical name redirected");
+    let other_result = local(&host, PLAN_WRITE, &write(input(CURRENT), "active", true));
+    let no_project = PathHost {
+        plan_project_path: None,
+        ..host.clone()
+    };
+    let unresolved = hub.project.join("loop");
+    symlink("loop", &unresolved).expect("looping fixture link");
+    let invalid_project = PathHost {
+        plan_project_path: Some(unresolved.to_str().expect("fixture path").into()),
+        ..host
+    };
+    check([
+        (
+            "alias to current remains refused",
+            alias_result,
+            Some(false),
+        ),
+        (
+            "canonical spelling resolves elsewhere",
+            other_result,
+            Some(false),
+        ),
+        (
+            "no project for relative artifact",
+            local(
+                &no_project,
+                PLAN_WRITE,
+                &write(input(CURRENT), "active", true),
+            ),
+            Some(false),
+        ),
+        (
+            "missing project allows scratch",
+            local(
+                &no_project,
+                PLAN_WRITE,
+                &write(input(hub.temp.join("note")), "active", false),
+            ),
+            Some(true),
+        ),
+        (
+            "unresolvable project denies scratch",
+            local(
+                &invalid_project,
+                PLAN_WRITE,
+                &write(input(hub.temp.join("note")), "active", false),
+            ),
+            Some(false),
+        ),
+    ]);
+}
+
+#[test]
+fn hub_scratch_checks_provider_roots_before_temp() {
+    let hub = Hub::new();
+    let host = hub.host();
+    let active = hub.home.join(".active");
+    let inactive = hub.home.join(".inactive");
+    let foreign = hub.temp.join("foreign");
+    for (target, link) in [
+        (&foreign, active.join("escape")),
+        (&foreign, hub.home.join(".inactive-link")),
+    ] {
+        symlink(target, link).expect("provider fixture link");
+    }
+    let linked = PathHost {
+        plan_provider_dirs: vec![
+            ("active".into(), ".active".into()),
+            ("inactive".into(), ".inactive-link".into()),
+        ],
+        ..host.clone()
+    };
+    let escaped = PathHost {
+        plan_provider_dirs: vec![
+            ("active".into(), ".inactive-link".into()),
+            ("inactive".into(), ".inactive".into()),
+        ],
+        ..host.clone()
+    };
+    let missing_metadata = PathHost {
+        plan_provider_dirs: Vec::new(),
+        ..host.clone()
+    };
+    let nested_first = PathHost {
+        plan_provider_dirs: vec![
+            ("inactive".into(), ".active/nested".into()),
+            ("active".into(), ".active".into()),
+        ],
+        ..host.clone()
+    };
+    let mut parent_first = nested_first.clone();
+    parent_first.plan_provider_dirs.reverse();
+    symlink("loop", hub.temp.join("loop")).expect("looping configured temp");
+    let unavailable_temp = PathHost {
+        plan_temp_root: Some(hub.temp.join("loop")),
+        ..host.clone()
+    };
+    let no_project = PathHost {
+        plan_project_path: None,
+        ..host.clone()
+    };
+    symlink("loop.md", hub.project.join(".gobby/plans/loop.md")).expect("looping plan link");
+    let when = |host, path, provider| local(host, PLAN_WRITE, &write(path, provider, false));
+    check([
+        (
+            "active directory",
+            when(&host, input(active.join("draft")), " ACTIVE "),
+            Some(true),
+        ),
+        (
+            "home-relative active directory",
+            when(&host, input("~/.active/draft"), "active"),
+            Some(true),
+        ),
+        (
+            "OS temp",
+            when(&host, input(hub.temp.join("draft")), "active"),
+            Some(true),
+        ),
+        (
+            "scratch allowed in current-only mode",
+            local(
+                &host,
+                PLAN_WRITE,
+                &write(input(hub.temp.join("draft")), "active", true),
+            ),
+            Some(true),
+        ),
+        (
+            "null provider denies scratch",
+            local(
+                &host,
+                PLAN_WRITE,
+                &args(&[input(hub.temp.join("draft")), Json::Null]),
+            ),
+            Some(false),
+        ),
+        (
+            "POSIX temp",
+            when(&host, input("/tmp/pair-f-draft"), "active"),
+            Some(true),
+        ),
+        (
+            "relative scratch rejected",
+            when(&no_project, input(".active/draft"), "active"),
+            Some(false),
+        ),
+        (
+            "home-relative scratch without a project",
+            when(&no_project, input("~/.active/draft"), "active"),
+            Some(true),
+        ),
+        (
+            "looping project plan link",
+            when(&host, input(".gobby/plans/loop.md"), "active"),
+            Some(false),
+        ),
+        (
+            "looping scratch link",
+            when(&host, input(hub.temp.join("loop")), "active"),
+            Some(false),
+        ),
+        (
+            "path below looping scratch link",
+            when(&host, input(hub.temp.join("loop/x")), "active"),
+            Some(false),
+        ),
+        (
+            "unknown provider denies temp",
+            when(&host, input(hub.temp.join("draft")), "unknown"),
+            Some(false),
+        ),
+        (
+            "unknown provider can write a plan",
+            when(&host, input(CURRENT), "unknown"),
+            Some(true),
+        ),
+        (
+            "empty metadata denies scratch",
+            when(&missing_metadata, input(hub.temp.join("draft")), "active"),
+            Some(false),
+        ),
+        (
+            "inactive under temp",
+            when(&host, input(inactive.join("draft")), "active"),
+            Some(false),
+        ),
+        (
+            "traversal into an inactive provider root",
+            when(&host, input(active.join("../.inactive/draft")), "active"),
+            Some(false),
+        ),
+        (
+            "inactive symlink into temp",
+            when(&linked, input(foreign.join("draft")), "active"),
+            Some(false),
+        ),
+        (
+            "candidate symlink to inactive root",
+            when(&linked, input(active.join("escape/draft")), "active"),
+            Some(false),
+        ),
+        (
+            "active provider root escapes home",
+            when(&escaped, input(foreign.join("draft")), "active"),
+            Some(false),
+        ),
+        (
+            "first provider root is inactive",
+            when(&nested_first, input(active.join("nested/draft")), "active"),
+            Some(false),
+        ),
+        (
+            "first provider root is active",
+            when(&parent_first, input(active.join("nested/draft")), "active"),
+            Some(true),
+        ),
+        (
+            "unusable configured temp leaves POSIX temp available",
+            when(&unavailable_temp, input("/tmp/pair-f-draft"), "active"),
+            Some(true),
+        ),
+    ]);
+}
+
+#[derive(Default)]
+struct Node {
+    fail_root: bool,
+}
+
+impl NodeCheckoutBackend for Node {
+    fn read(&mut self, machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        assert_eq!(machine, MACHINE);
+        let NodeRequest::Files {
+            cwd,
+            paths,
+            read_limit: None,
+        } = request
+        else {
+            panic!("unexpected node request {request:?}");
+        };
+        let files = paths
+            .into_iter()
+            .map(|path| {
+                let absolute = if path.starts_with('/') {
+                    path.clone()
+                } else {
+                    format!("{cwd}/{path}")
+                };
+                let resolved = match absolute.as_str() {
+                    "/node/unknown" if self.fail_root => {
+                        return Err(NodeReadError::TransportClosed);
+                    }
+                    "/node/work" => "/node/home/.active/project".into(),
+                    "/node/home/.active/project/alias.md" => {
+                        format!("/node/home/.active/project/{CURRENT}")
+                    }
+                    "/node/home/.active/project/.gobby/plans/loop.md" => {
+                        return Err(NodeReadError::Command(CheckoutReadCode::LinkLoop));
+                    }
+                    "/node/home/.inactive" => "/node/temp/inactive".into(),
+                    "/tmp" => "/node/posix-temp".into(),
+                    _ => absolute,
+                };
+                Ok(PathFact {
+                    path,
+                    resolved,
+                    kind: PathKind::Missing,
+                    checkout_root: None,
+                    git_common_dir: None,
+                    project_root: None,
+                    project_id: None,
+                    data: None,
+                    truncated: false,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(NodeReply::Files(CheckoutFacts {
+            root: "/node/work".into(),
+            project_id: "synthetic".into(),
+            home: "/node/home".into(),
+            temp_dir: "/node/temp".into(),
+            files,
+        }))
+    }
+}
+
+#[test]
+fn node_plan_write_uses_only_resolved_node_targets_and_roots() {
+    let host = PathHost {
+        resolved_home: "/hub/home".into(),
+        plan_project_path: Some("/node/work".into()),
+        plan_provider_dirs: dirs(),
+        plan_temp_root: Some("/hub/temp".into()),
+        ..PathHost::default()
+    };
+    let answer = |host: &PathHost, path: &str, current, fail_root| {
+        let checkout = LocalCheckout::default();
+        let mut node = Node { fail_root };
+        let mut reads = CheckoutReads::new(
+            EpochScope::Remote(MACHINE),
+            "/node/work",
+            &checkout,
+            &mut node,
+        );
+        call_path_helper(
+            &mut reads,
+            host,
+            &mut NativeCompiler,
+            PLAN_WRITE,
+            &write(input(path), "active", current),
+        )
+    };
+    let unavailable = PathHost {
+        plan_project_path: Some("/node/unknown".into()),
+        ..host.clone()
+    };
+    check([
+        (
+            "current via alias on node",
+            answer(&host, "/node/home/.active/project/alias.md", true, false),
+            Some(true),
+        ),
+        (
+            "ordinary node plan",
+            answer(
+                &host,
+                "/node/home/.active/project/.gobby/plans/other.md",
+                false,
+                false,
+            ),
+            Some(true),
+        ),
+        (
+            "node project before scratch",
+            answer(&host, "/node/home/.active/project/not_a_plan", false, false),
+            Some(false),
+        ),
+        (
+            "node active provider",
+            answer(&host, "/node/home/.active/draft", false, false),
+            Some(true),
+        ),
+        (
+            "node temp only",
+            answer(&host, "/node/temp/draft", false, false),
+            Some(true),
+        ),
+        (
+            "hub temp rejected by node",
+            answer(&host, "/hub/temp/draft", false, false),
+            Some(false),
+        ),
+        (
+            "resolved POSIX tmp on node",
+            answer(&host, "/node/posix-temp/draft", false, false),
+            Some(true),
+        ),
+        (
+            "inactive node root beats temp",
+            answer(&host, "/node/temp/inactive/draft", false, false),
+            Some(false),
+        ),
+        (
+            "provider directory prefix is not a component match",
+            answer(&host, "/node/home/.active-other/draft", false, false),
+            Some(false),
+        ),
+        (
+            "looping node target",
+            answer(
+                &host,
+                "/node/home/.active/project/.gobby/plans/loop.md",
+                false,
+                false,
+            ),
+            Some(false),
+        ),
+        (
+            "unavailable node read",
+            answer(&unavailable, "/node/temp/draft", false, true),
+            Some(false),
+        ),
+    ]);
+}

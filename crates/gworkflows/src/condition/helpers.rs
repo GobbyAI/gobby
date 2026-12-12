@@ -420,6 +420,7 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         )
     };
     Some(match name {
+        "is_current_plan_artifact" | "plan_write_paths_allowed" => Ok(Value::Bool(false)),
         "credential_file_access" => bind(args, &event_tool).and_then(|[event, tool]| {
             credential_file::credential_file_access(reads, host, &event, &tool).map(Value::Bool)
         }),

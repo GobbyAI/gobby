@@ -49,6 +49,16 @@ pub struct PathHost {
     /// `credential_file_access` roots: `get_gobby_home()` and `Path.home() / ".gobby"`, each
     /// as `resolve_tool_path` gives it and as `Path.absolute()`. Empty answers protected.
     pub credential_roots: Vec<PathBuf>,
+    /// Project path from the trusted hook context.
+    pub plan_project_path: Option<String>,
+    /// Singular canonical file path from the trusted hook event data.
+    pub plan_canonical_file_path: Option<String>,
+    /// Provider-to-user-directory metadata in registry order. It must cover every
+    /// provider so an inactive provider's linked directory cannot qualify as temp.
+    /// An empty mapping grants no scratch writes.
+    pub plan_provider_dirs: Vec<(String, String)>,
+    /// The hub's configured OS temp root for plan-mode scratch writes.
+    pub plan_temp_root: Option<PathBuf>,
 }
 
 /// Python `str.casefold`: Unicode full case folding.
