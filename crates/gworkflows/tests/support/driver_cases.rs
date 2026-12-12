@@ -41,6 +41,7 @@ type DefinitionAnswer = Result<Option<Result<DefinitionRecord, InvalidDefinition
 pub struct Probe {
     pub seen: Mutex<Vec<Seen>>,
     pub loads: AtomicUsize,
+    pub block_audit: Mutex<Vec<String>>,
     // Green binds subject() to a single in-memory implementation of the native
     // session-variable and audit store seam, reading and writing this map.
     pub persisted: Mutex<Map<String, Value>>,
@@ -65,6 +66,7 @@ pub struct ObserveNote {
     pub probe: Arc<Probe>,
     pub triggers: Vec<RuleTriggerEvent>,
     pub facts: Map<String, Value>,
+    pub mode: PassMode,
 }
 
 impl ObserveNote {
@@ -73,6 +75,7 @@ impl ObserveNote {
             probe,
             triggers: vec![RuleTriggerEvent::TurnEnd],
             facts: Map::new(),
+            mode: PassMode::Full,
         }
     }
 }
@@ -102,7 +105,7 @@ impl DriverLifecycle for ObserveNote {
                     &context.event.data,
                     context.variables,
                     &self.facts,
-                    PassMode::Full,
+                    self.mode,
                 )
                 .await?;
             Ok(DriverOutcome {
@@ -222,7 +225,7 @@ impl CompiledRuleSource for Source {
     }
 }
 
-/// The one in-memory store: session variables are `probe.persisted`; audit keeps nothing.
+/// The in-memory driver store and block audit probe.
 pub struct ProbeStore(pub Arc<Probe>);
 
 impl DriverStore for ProbeStore {
@@ -248,8 +251,13 @@ impl DriverStore for ProbeStore {
         _session_id: Uuid,
         _step: &'a str,
         _tool_name: &'a str,
-        _rows: &'a [BlockAuditRow<'a>],
+        rows: &'a [BlockAuditRow<'a>],
     ) -> BoxFut<'a, ()> {
+        self.0
+            .block_audit
+            .lock()
+            .expect("fixture block audit")
+            .extend(rows.iter().map(|row| row.rule_name.to_owned()));
         Box::pin(ready(()))
     }
 }

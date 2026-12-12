@@ -14,7 +14,7 @@ use gobby_workflows::{
         driver::{DriverError, DriverInput, PassProject, RuleDriver},
         tool_class::ToolClassPolicy,
     },
-    event::{HookEventType, SessionSource},
+    event::{HookDecision, HookEventType, SessionSource},
     seams::{
         CheckoutFacts, NodeReadError, NodeReply, NodeRequest, PathFact, PathKind,
         memory::{ScriptedCheckout, ScriptedRead},
@@ -396,6 +396,66 @@ async fn normalized_rule_input_uses_the_admitted_node_checkout() {
 async fn unavailable_node_checkout_returns_no_rule_verdict() {
     let result = evaluate_remote_checkout(false).await;
     assert!(matches!(result, Err(DriverError::InputUnavailable)));
+}
+
+#[tokio::test]
+async fn block_only_replay_keeps_the_gate_without_persisting_nonblock_effects() {
+    let probe = Arc::new(Probe::default());
+    let note = StoredRule {
+        definition: Some(json!({
+            "event": "before_tool", "mandatory": true,
+            "effects": [{"type": "set_variable", "variable": "fixture_seen", "value": true}],
+        })),
+        ..note_row()
+    };
+    let block = StoredRule {
+        id: Uuid::from_u128(2),
+        name: "fixture-block".into(),
+        priority: 20,
+        definition: Some(json!({
+            "event": "before_tool", "mandatory": true,
+            "effects": [{"type": "block", "reason": "Synthetic input declined"}],
+        })),
+        ..note_row()
+    };
+    let driver = subject(
+        vec![note, block],
+        probe.clone(),
+        Arc::new(ObserveNote {
+            triggers: vec![RuleTriggerEvent::BeforeTool],
+            mode: PassMode::BlockEffectsOnly,
+            ..ObserveNote::standard(probe.clone())
+        }),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data.insert("tool_name".into(), json!("Read"));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(503)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("completed replay");
+
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    assert_eq!(
+        probe.block_audit.lock().expect("audit rows").as_slice(),
+        ["fixture-block"]
+    );
+    assert_eq!(admission.0, 1);
+    assert!(
+        outcome.eager_changes.is_empty(),
+        "replay suppresses variable effects"
+    );
+    assert!(
+        probe.variables().is_empty(),
+        "replay persisted no variables"
+    );
 }
 
 #[tokio::test]
