@@ -1,0 +1,150 @@
+//! Reads for the native rule registry.
+
+use gobby_core::postgres_pool::{Transaction, TransactionError};
+use serde_json::Value;
+
+use crate::condition::value::{Builtin, Value as PyValue, call_builtin};
+
+/// The columns every read selects, in `RuleRow` order.
+const COLUMNS: &str = "id::text, name, description, enabled, priority, source, tags::text, \
+     project_id::text, definition_json::text";
+
+/// One live or tombstoned registry row, as `RuleDefinitionRow.from_row` reads it.
+#[derive(Clone, Debug)]
+pub(crate) struct RuleRow {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub priority: i32,
+    pub source: String,
+    /// The decoded tags in the Python row representation.
+    pub tags: Option<Vec<String>>,
+    pub project_id: Option<String>,
+    /// The stored body text. Python decodes it lazily, so a body that is not a JSON object
+    /// fails only where the body is read.
+    pub definition: Option<String>,
+}
+
+macro_rules! rule_row {
+    ($row:expr) => {{
+        let row = $row;
+        let tags: Option<String> = row.try_get(6).map_err(TransactionError::Server)?;
+        RuleRow {
+            id: row.try_get(0).map_err(TransactionError::Server)?,
+            name: row.try_get(1).map_err(TransactionError::Server)?,
+            description: row.try_get(2).map_err(TransactionError::Server)?,
+            enabled: row.try_get(3).map_err(TransactionError::Server)?,
+            priority: row.try_get(4).map_err(TransactionError::Server)?,
+            source: row.try_get(5).map_err(TransactionError::Server)?,
+            tags: decode_tags(tags.as_deref())?,
+            project_id: row.try_get(7).map_err(TransactionError::Server)?,
+            definition: row.try_get(8).map_err(TransactionError::Server)?,
+        }
+    }};
+}
+
+impl RuleRow {
+    /// `_rule_body`: the stored body when it is a JSON object with an `event` key.
+    pub fn body(&self) -> Result<serde_json::Map<String, Value>, BodyUnreadable> {
+        let text = self.definition.as_deref().ok_or(BodyUnreadable)?;
+        match serde_json::from_str(text) {
+            Ok(Value::Object(body)) if body.contains_key("event") => Ok(body),
+            _ => Err(BodyUnreadable),
+        }
+    }
+
+    /// The stored tags as Python's `row.tags`: a list, or `None`.
+    pub fn tag_names(&self) -> impl Iterator<Item = &str> {
+        self.tags
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+}
+
+/// A stored body `_rule_body` refuses: not JSON, not an object, or without `event`.
+#[derive(Debug)]
+pub(crate) struct BodyUnreadable;
+
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Database(TransactionError),
+    TagFormat,
+}
+
+impl From<TransactionError> for ReadError {
+    fn from(error: TransactionError) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => std::fmt::Display::fmt(error, formatter),
+            Self::TagFormat => formatter.write_str("Rule tag cannot be converted to text"),
+        }
+    }
+}
+
+/// Python's row decoder accepts arrays and JSON strings containing arrays.
+fn decode_tags(raw: Option<&str>) -> Result<Option<Vec<String>>, ReadError> {
+    let tags = match raw.and_then(|raw| serde_json::from_str(raw).ok()) {
+        Some(Value::Array(tags)) => tags,
+        Some(Value::String(text)) => match serde_json::from_str(&text) {
+            Ok(Value::Array(tags)) => tags,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    tags.into_iter()
+        .map(|tag| {
+            if let Value::String(tag) = tag {
+                return Ok(tag);
+            }
+            match call_builtin(Builtin::Str, vec![PyValue::from_json(&tag)], Vec::new()) {
+                Ok(PyValue::Str(tag)) => Ok(tag.to_string()),
+                _ => Err(ReadError::TagFormat),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// A body key a list is narrowed to (`list_by_event`, `list_by_group`), with its value.
+#[derive(Clone, Copy)]
+pub(crate) enum BodyFilter<'a> {
+    Event(&'a str),
+    Group(&'a str),
+}
+
+/// `list_definition_rows` (_shared.py:272-300): live rows, of `project` and global when a
+/// project is given, else of every project. A body filter orders by priority, then name
+/// (rules.py:435-474); an unfiltered list orders by name.
+pub(crate) async fn list_live(
+    txn: &Transaction<'_>,
+    project: Option<&str>,
+    enabled: Option<bool>,
+    filter: Option<BodyFilter<'_>>,
+) -> Result<Vec<RuleRow>, ReadError> {
+    let (key, value) = match filter {
+        Some(BodyFilter::Event(event)) => (Some("event"), Some(event)),
+        Some(BodyFilter::Group(group)) => (Some("group"), Some(group)),
+        None => (None, None),
+    };
+    let sql = format!(
+        "SELECT {COLUMNS} FROM rule_definitions WHERE deleted_at IS NULL \
+         AND ($1::text IS NULL OR project_id = $1::text::uuid OR project_id IS NULL) \
+         AND ($2::bool IS NULL OR enabled = $2) \
+         AND ($3::text IS NULL OR definition_json->>$4::text = $3) \
+         ORDER BY CASE WHEN $3::text IS NULL THEN 0 ELSE priority END, name"
+    );
+    let rows = txn.query(&sql, &[&project, &enabled, &value, &key]).await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(rule_row!(row));
+    }
+    Ok(out)
+}

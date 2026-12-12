@@ -14,7 +14,7 @@ use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::registry_hook::{
     NativeToolsSlot, ServeDeps, fill_native_tools, production_families, production_registry,
 };
-use gobby_daemon::mcp::routing::BackendTable;
+use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -58,25 +58,26 @@ impl ToolFamily for Family {
 }
 
 #[test]
-fn the_production_hook_contributes_nothing_yet_and_compiles_the_current_table() {
+fn the_production_hook_contributes_rule_listing_with_a_proxy_default() {
     let mut services = Extensions::new();
     let mut deps = ServeDeps {
         pool: lazy_pool(),
         services: &mut services,
     };
-    assert!(production_families(&mut deps).is_empty());
+    assert_eq!(production_families(&mut deps).len(), 1);
     let registry = production_registry(&mut deps).expect("registry");
-    assert_eq!(registry.servers().count(), 0);
-    let empty = ToolRegistry::new(Vec::new()).expect("empty registry");
+    assert_eq!(registry.servers().count(), 1);
     let hooked: Vec<_> = BackendTable::compiled_default(&registry)
         .entries()
         .map(|(key, backend)| (key.clone(), backend))
         .collect();
-    let current: Vec<_> = BackendTable::compiled_default(&empty)
-        .entries()
-        .map(|(key, backend)| (key.clone(), backend))
-        .collect();
-    assert_eq!(hooked, current);
+    assert_eq!(
+        hooked,
+        [(
+            ToolKey::new("gobby-workflows", "list_rules"),
+            Backend::Proxy
+        )]
+    );
 }
 
 #[test]

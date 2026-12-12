@@ -12,7 +12,7 @@ use gobby_agents::CHECKOUTS;
 use gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS};
 use gobby_codeindex::CodeIndexFamily;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::family::lifecycle::ActivationEntry;
+use gobby_core::family::{FamilyContext, lifecycle::ActivationEntry};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
@@ -32,6 +32,12 @@ use super::surfaces::{
 use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
 use crate::admin_lifecycle::AdminLifecycleFamily;
 use crate::startup::family::StartupProgressFamily;
+
+impl axum::extract::FromRef<FrontDoorState> for Arc<FamilyContext> {
+    fn from_ref(state: &FrontDoorState) -> Self {
+        Arc::clone(&state.context)
+    }
+}
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]

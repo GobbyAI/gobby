@@ -3120,6 +3120,7 @@ dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
  "rustix",
+ "schemars",
  "serde",
  "serde_json",
  "stacker",

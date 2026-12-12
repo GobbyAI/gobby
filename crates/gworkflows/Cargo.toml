@@ -27,12 +27,15 @@ regex = "1"
 # Exact pin (D76). A re-pin must re-check the doc(hidden) lexer::lex entry and the OtherError mapping.
 ruff_python_ast = "=0.0.23"
 ruff_python_parser = { version = "=0.0.23", features = ["stacker"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Exact pin (coordinator ruling): the condition evaluator grows its stack per child poll. The
 # parser's stacker feature already locks this version.
 stacker = "=0.1.25"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger", "postgres-pool", "route-family"] }
 gobby-runtime = { path = "../gruntime" }
+gobby-templates = { path = "../gtpl" }
 uuid = "1"
 tracing = "0.1.44"
 time = "0.3"
@@ -51,9 +54,7 @@ test-support = []
 
 [dev-dependencies]
 gobby-workflows = { path = ".", features = ["test-support"] }
-serde = "1"
 gobby-assets = { path = "../gassets" }
-gobby-templates = { path = "../gtpl" }
 gobby-test-support = { path = "../gtest-support" }
 tokio = { version = "1", features = ["macros", "rt"] }
 tempfile = "3.27.0"

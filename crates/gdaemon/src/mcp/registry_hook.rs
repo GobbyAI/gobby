@@ -67,8 +67,11 @@ pub struct ServeDeps<'a> {
 }
 
 /// The native tool families of the production gateway, in listing order.
-pub fn production_families(_deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
-    Vec::new()
+pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    vec![gobby_workflows::registry::contribute(
+        deps.pool.clone(),
+        deps.services,
+    )]
 }
 
 /// The production registry: an empty `NativeToolsSlot` in the bag, then
