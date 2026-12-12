@@ -166,14 +166,17 @@ impl Owned {
 
 /// The configured archive directory, or `<home>/session_transcripts` when it is unset.
 pub(crate) fn archive_root(home: &Path, config: Option<&ConfigEpoch>) -> PathBuf {
-    let configured = config
-        .and_then(|epoch| epoch.active_values.get(ARCHIVE_DIR_KEY))
-        .and_then(Value::as_str)
-        .filter(|directory| !directory.is_empty());
-    match configured {
-        Some(directory) => expand_user(directory),
-        None => home.join("session_transcripts"),
-    }
+    configured_folder(config, ARCHIVE_DIR_KEY).unwrap_or_else(|| home.join("session_transcripts"))
+}
+
+/// The folder the setting `key` names. A null or empty value names none.
+pub(crate) fn configured_folder(config: Option<&ConfigEpoch>, key: &str) -> Option<PathBuf> {
+    config?
+        .active_values
+        .get(key)?
+        .as_str()
+        .filter(|directory| !directory.is_empty())
+        .map(expand_user)
 }
 
 pub(crate) fn expand_user(path: &str) -> PathBuf {

@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::parser::truthy;
 use super::raw_read::{TranscriptFile, open_regular_io, regular_file_metadata};
+use crate::transcript_service::configured_folder;
 
 /// Each source, the config key that names its transcript folder, and the folder under the user's
 /// home that an unset key means.
@@ -82,8 +83,11 @@ pub struct TranscriptFolders([(&'static str, PathBuf); 5]);
 
 impl TranscriptFolders {
     /// The configured folders, with `home`, the user's home, holding the unset ones.
-    pub fn new(home: &Path, _config: Option<&ConfigEpoch>) -> Self {
-        Self(TRANSCRIPT_FOLDERS.map(|(source, _key, default)| (source, home.join(default))))
+    pub fn new(home: &Path, config: Option<&ConfigEpoch>) -> Self {
+        Self(TRANSCRIPT_FOLDERS.map(|(source, key, default)| {
+            let folder = configured_folder(config, key).unwrap_or_else(|| home.join(default));
+            (source, folder)
+        }))
     }
 
     /// The folders as transcript roots.

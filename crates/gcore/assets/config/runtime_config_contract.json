@@ -5069,6 +5069,66 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": null,
+      "description": "Directory of AGY transcripts; unset uses ~/.gemini/antigravity-cli/brain",
+      "key": "session_lifecycle.agy_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": null,
+      "description": "Directory of Claude Code transcripts; unset uses ~/.claude/projects",
+      "key": "session_lifecycle.claude_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": null,
+      "description": "Directory of Codex transcripts; unset uses ~/.codex/sessions",
+      "key": "session_lifecycle.codex_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": null,
+      "description": "Directory of Droid transcripts; unset uses ~/.factory/sessions",
+      "key": "session_lifecycle.droid_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 60,
       "description": "How often to check for stale sessions (minutes)",
       "key": "session_lifecycle.expire_check_interval_minutes",
@@ -5076,6 +5136,21 @@
       "namespace": "session_lifecycle",
       "secrecy": "none",
       "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": null,
+      "description": "Directory of Grok transcripts; unset uses ~/.grok/sessions",
+      "key": "session_lifecycle.grok_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
       "visibility": "public"
     },
     {
