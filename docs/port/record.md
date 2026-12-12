@@ -4581,6 +4581,42 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Carried-only response parity. Python enters Grok Stop and SubagentStop paging only with fresh context (src/gobby/adapters/grok.py:240–264) and pages the Droid PreToolUse denial-reason channel only with fresh context (src/gobby/adapters/droid.py:419–429). The native paths retain those conditions and leave the pending page for a later delivery.
 - Droid and AGY transcript and diagnostics bindings, owed before activation, owner HOOK-3. Open only the transcript admitted for the local session and pass its reader to the adapter. Report missing Droid startup session IDs and preserve the AGY diagnostic for empty block reasons at composition.
 - AGY admission and effects, owed before activation, owner HOOK-3. Preserve the exact caller-supplied `AgyAdmission` startup claim and hint rejection at composition, and bind the caller-owned start effects so they are applied once. HOOK-1 owns binding and verification of the durable force-continue receipt budget before the path activates.
+- Dormant fixture and activation evidence. The 34 entries below retain their original partial dispositions. They are outside the frozen ledger.
+  - Git fail-closed verdict (partial): Native adapter permits only explicit allow without permission denial; blank denied reasons use the shared sentinel and other refused decisions use the Git fallback. Dormant pending activation. See record.md HOOK-ADAPT-2.
+  - RTK executable identity and probe compatibility (partial): Native process probes and positive identity cache implemented; Windows-specific file-index leg remains unproved on this host. Dormant pending activation.
+  - rtk-named-tilde (partial): Native skips named-user home expansion; documented compatibility limitation.
+  - rtk_unix_path_execute_bit_limitation (partial): Native executable-bit selection differs from Python's current-user accessibility check; documented compatibility limitation.
+  - rtk-ascii-fullwidth-digit (partial): Native version grammar rejects non-ASCII digits.
+  - rtk-ascii-nbsp-separator (partial): Native version grammar rejects non-ASCII and unsupported control separators.
+  - rtk-ascii-u64-overflow (partial): Native version components are bounded to u64.
+  - rtk-ascii-kelvin-sign (partial): Native version prefix uses ASCII case matching.
+  - rtk-ascii-suffix-char (partial): Native version suffix rejects non-ASCII and control characters.
+  - rtk-ascii-c0-wrap (partial): Native version grammar rejects unsupported control-character wrapping.
+  - hooks.execute.grok-trusted-spill-hydration (partial): Defensive native read-only admission, bounded complete JSON normalization including scalars, and unchanged truncated fallback; scalar green d9bc6d0c118e883db04a71df6af25d4ada0cb629, independent RUN ORDER 138 reports 73/73, coordinator 12d210b5. D84 fixture waiver only; provider completion evidence is empirical, not a guarantee, and operator accepted the documented residual under option A (6562cc4d). HOOK-3 owns binding.
+  - Grok tool output completeness and provenance (partial): Complete or incomplete status is derived by the adapter; incomplete reference records provenance and grants no read authority. HOOK-3 binding pending.
+  - grok-node-spill-pointer (site row 20) (partial): Node-origin and absent-bound-root deliveries keep truncated output without reading a file.
+  - Grok drive-native spill notices (partial): Slash-only native notice recognition matches Python; drive-native notices remain unsupported and spill tests are Unix-only.
+  - grok-r44-subagent_stop-block (partial): Observing hook renders the allow form; stop and user-prompt controls retain block rendering. Ruling 44.
+  - Grok context delivery (partial): Typed overflow refusal retains decision without shortening context; production queue binding is HOOK-3. Green c9f67d44f58560f8e9097db000b6799438b77e22.
+  - Grok denial reason retention (partial): Within approximate budget reason is unchanged; long reason requires confirmed durable retention or typed refusal. No provider limit measurement or delivery guarantee is claimed. HOOK-1/2 own retention and decision binding; green 2df5bcdf1a60c14e2833927b54ed58b77767d693.
+  - Droid admitted transcript reader (partial): Caller supplies admitted reader; missing reader uses no-file outcome. HOOK-3 owns actual reader binding.
+  - droid-node-permission-wait (site row 28) (partial): Node-origin notification does not read a transcript; wait token remains, wait kind unset.
+  - droid-node-idle-cancel (site row 29) (partial): Node-origin cancelled idle prompt remains notification with unknown turn disposition.
+  - droid-r44-PostToolUse-block (partial): Observing hook renders the allow form with context kept; stop and user-prompt controls retain block rendering. Ruling 44.
+  - droid-r44-SubagentStop-block (partial): Observing hook renders the allow form. Ruling 44.
+  - Droid HelpRouting (partial): Generic provider expansion envelope and caller-owned HelpRouting; HOOK-2 owns installed skill data, HOOK-3 binds before activation. No replacement means unchanged prompt.
+  - Droid denial context and missing session diagnostic (partial): Typed refusal retains decision when a context queue is unavailable. No measured provider cap for joined permissionDecisionReason; HOOK-3 owns paging and missing effective session ID warning.
+  - AGY admitted transcript reader (partial): Caller supplies admitted optional reader; no reader means no prompt backfill. HOOK-3 owns actual binding.
+  - agy-node-prompt-backfill (site row 30) (partial): Node-origin PreInvocation with no prompt remains BEFORE_AGENT without transcript backfill.
+  - AGY dual starts and admitted startup facts (partial): Dormant native adapter consumes admitted startup facts, preserves ordered start and original dispatch, and leaves effect ownership with the caller. Green b3d611c115bd8270c1498c82db304281e8fe1630; HOOK-3 owns preflight and binding.
+  - AGY HelpRouting (partial): Caller-owned help predicate; HOOK-2 owns installed-data source, HOOK-3 binds before activation. Without help routing the first prompt follows the ordinary start path.
+  - AGY degradation diagnostics (partial): No native recorder for empty block reason; sentinel retained. Coordinator accepted diagnostic limitation d54b6991.
+  - AGY-MERGED-START (partial): Typed context error retains complete response with original decision; caller owns already staged effects and real queued rendering before activation. Green 92697e8da409a9b90bb0a2e6aa4cec1c46a17205.
+  - AGY-FORCE-CONTINUE-RECEIPT (partial): Pure confirmed-budget filter; durable receipt count and production binding belong to HOOK-1. Green c3f82911c864163f946651ab507590bb332813c2.
+  - AGY inbound alias classification (partial): Preserves exact provider inbound spelling classification; green ec005549b7803f23247a6ddd8eb1683a32229a57, independent aggregate 72/72.
+  - AGY command exit parser native ownership (partial): SES-3A owns public transcript parser at 82659a40bcafd11ffa11ec75ad90c70e5ba09ccc; signature compile probe passed at merge 0a5ea61527edb6eb9b4f85a1432ea4d4238dca4a. Coordinator 8044911b dropped hook-side parse; AfterTool keeps Python outcome contract unchanged.
+  - HOOK-ADAPT-2 provider dormancy (partial): No native adapter registration or route activation in this lane; D84 lane-local evidence only. HOOK-3 owns activation and binding. Whole-car final validation and D106 delta remain pending.
+- Final runtime proof (Order 999, macOS): 119 ingress tests, 22 Git verdict tests, and 51 `files_home` tests passed. Spill coverage is Unix-only. The order did not run Linux or Windows. Windows RTK file identity and `PATHEXT` behavior and Windows-specific `files_home` behavior remain unverified by this run.
 <!-- gport:end debt:HOOK-ADAPT-2 -->
 
 ### CP-WAVE3-REVIEW: Checkpoint review: Stage 2 wave 3 and the engine lanes, with the mid-port calibration
