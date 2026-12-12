@@ -372,13 +372,14 @@ impl CodexObservations for Unobserved {
     }
 }
 
-type Built = Arc<Mutex<Vec<(EpochScope, String)>>>;
+/// Each build's scope, hub machine, and session row as its id and machine.
+type Built = Arc<Mutex<Vec<(EpochScope, Uuid, Option<(Uuid, Uuid)>)>>>;
 
 fn codex_port(built: &Built) -> CodexObservationsPort {
     let built = Arc::clone(built);
-    CodexObservationsPort(Arc::new(move |scope, delivery| {
+    CodexObservationsPort(Arc::new(move |scope, hub, row| {
         if let Ok(mut built) = built.lock() {
-            built.push((scope, delivery.hook_type.to_owned()));
+            built.push((scope, hub, row.map(|row| (row.id, row.machine_id))));
         }
         Box::new(Unobserved) as Box<dyn CodexObservations>
     }))
@@ -1479,8 +1480,106 @@ fn an_untranslated_codex_hook_answers_empty_after_building_its_observations() ->
     );
     assert_eq!(
         built.lock().ok().map(|built| built.clone()),
-        Some(vec![(EpochScope::Local, "NotACodexHook".to_owned())])
+        Some(vec![(EpochScope::Local, uuid(HUB)?, None)])
     );
+    Ok(())
+}
+
+/// Translation and rendering each build the observations, and both get the row the pass uses.
+#[test]
+fn codex_observations_are_built_from_the_checked_session_row() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let node_session = "22222222-3333-4444-8555-666666666666";
+    hub.session(SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    hub.session(node_session, EXTERNAL, NODE, "codex", NODE_PROJECT)?;
+    let node_prompt = json!({
+        "session_id": EXTERNAL,
+        "cwd": "/srv/node-app/src",
+        "machine_id": NODE,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hello",
+    });
+    for (hook_type, scope, input, session, machine) in [
+        (
+            "PreToolUse",
+            EpochScope::Local,
+            hub_tool_call(&hub.project_dir),
+            SESSION,
+            HUB,
+        ),
+        ("UserPromptSubmit", node()?, node_prompt, node_session, NODE),
+    ] {
+        let pass = Recorder::new(allow);
+        let built: Built = Arc::default();
+        let parts = Parts {
+            codex: Some(codex_port(&built)),
+            ..Parts::with(&pass)
+        };
+        let mut delivery = Delivery::claude(hook_type, scope, input).header(session);
+        delivery.source = "codex";
+        let outcome = run(&binding(&hub, parts), &delivery)?;
+        assert!(outcome.is_ok(), "{hook_type}: {outcome:?}");
+        assert_eq!(
+            pass.seen().map(|seen| seen.session_id),
+            Some(Some(uuid(session)?)),
+            "{hook_type}"
+        );
+        let build = (scope, uuid(HUB)?, Some((uuid(session)?, uuid(machine)?)));
+        assert_eq!(
+            built.lock().ok().map(|built| built.clone()),
+            Some(vec![build, build]),
+            "{hook_type}"
+        );
+    }
+    Ok(())
+}
+
+/// Declared pin: this passes in red, where the door passes no row at all.
+#[test]
+fn codex_observations_get_no_row_that_fails_the_session_check() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let foreign = "22222222-3333-4444-8555-666666666661";
+    let other_external = "22222222-3333-4444-8555-666666666662";
+    let other_source = "22222222-3333-4444-8555-666666666663";
+    let absent = "22222222-3333-4444-8555-666666666664";
+    hub.session(foreign, EXTERNAL, NODE, "codex", PROJECT)?;
+    hub.session(
+        other_external,
+        "codex-external-other",
+        HUB,
+        "codex",
+        PROJECT,
+    )?;
+    hub.session(other_source, EXTERNAL, HUB, "claude", PROJECT)?;
+    for header in [
+        None,
+        Some(foreign),
+        Some(other_external),
+        Some(other_source),
+        Some(absent),
+    ] {
+        let pass = Recorder::new(allow);
+        let built: Built = Arc::default();
+        let parts = Parts {
+            codex: Some(codex_port(&built)),
+            ..Parts::with(&pass)
+        };
+        let mut delivery = Delivery::claude(
+            "PreToolUse",
+            EpochScope::Local,
+            hub_tool_call(&hub.project_dir),
+        );
+        delivery.source = "codex";
+        delivery.header = header.map(str::to_owned);
+        let outcome = run(&binding(&hub, parts), &delivery)?;
+        assert!(outcome.is_ok(), "{header:?}: {outcome:?}");
+        let build = (EpochScope::Local, uuid(HUB)?, None);
+        assert_eq!(
+            built.lock().ok().map(|built| built.clone()),
+            Some(vec![build, build]),
+            "{header:?}"
+        );
+    }
     Ok(())
 }
 

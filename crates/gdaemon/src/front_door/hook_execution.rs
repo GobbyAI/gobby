@@ -55,10 +55,11 @@ pub struct RulePass {
 /// Where the session reads report status effects.
 pub struct HookStatusSink(pub StatusSink);
 
-/// Builds the Codex observations for one delivery. Observations are read before
-/// translation, when no session row is known yet.
+/// Builds the Codex observations for one delivery from its admitted scope, this hub's
+/// machine id and its checked session row. Without a row they must observe nothing. No
+/// delivery is passed, because a path in a hook is not a trusted file location.
 pub type CodexObservationsFactory =
-    dyn Fn(EpochScope, &AdapterDelivery<'_>) -> Box<dyn CodexObservations> + Send + Sync;
+    dyn Fn(EpochScope, Uuid, Option<&SessionRow>) -> Box<dyn CodexObservations> + Send + Sync;
 
 /// The Codex observations factory, as a context extension.
 pub struct CodexObservationsPort(pub Arc<CodexObservationsFactory>);
@@ -141,6 +142,8 @@ impl HookExecution {
         };
         let adapter = Translator {
             codex: codex.as_deref(),
+            hub,
+            row: None,
         };
         let Some(mut event) = adapter.translate(&delivery)? else {
             return Ok(AdapterOutcome {
@@ -258,6 +261,9 @@ type NativeError = Box<dyn Error + Send + Sync>;
 struct Translator<'a> {
     /// Present for a Codex delivery, absent for a Claude one.
     codex: Option<&'a CodexObservationsPort>,
+    hub: Uuid,
+    /// The delivery's checked session row, when it has one.
+    row: Option<&'a SessionRow>,
 }
 
 impl Translator<'_> {
@@ -296,7 +302,7 @@ impl Translator<'_> {
         let mut reads = CheckoutReads::new(delivery.scope, cwd, &local, &mut backend);
         let result = match self.codex {
             Some(port) => {
-                let observations = (port.0)(delivery.scope, &delivery.adapter_delivery());
+                let observations = (port.0)(delivery.scope, self.hub, self.row);
                 step(&CodexAdapter::new(
                     hook_type,
                     delivery.scope,
