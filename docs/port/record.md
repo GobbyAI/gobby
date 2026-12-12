@@ -4019,10 +4019,21 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:AG-2 -->
-- Owed: read_run_list must page its candidates before activation; agent_runs has no retention.
 - Owed: the candidate batch size is a gobby config value with a default. Its key lands with the commit that binds the list route, the first code able to read it; until then the caller passes the size to read_run_list.
 - Owed (RULE-1B, #26020): the native rule lifecycle needs a run-termination port from this chunk before its step-enforcement binding activates. Python ends the run from src/gobby/workflows/engine/enforcement_checks.py:271-318, flushed at src/gobby/workflows/engine/core.py:559, :585, :753 and :771.
 - Known difference (run lists): Python orders by created_at DESC only (src/gobby/storage/agents/_selectors.py:205-228), so runs with equal created_at come back in no defined order. The native list breaks the tie by id DESC, which is new, and must not be held to Python's tie order.
+- Session-end termination (`terminate_ended_session_run` in crates/gagents/src/termination.rs) is dormant. Each owed row below must be met before anything binds it.
+  - Owed: take the shared terminal fence in the same transaction, before the run row is locked (src/gobby/storage/agents/_lifecycle.py:36-110).
+  - Owed: mark the run's pending or live terminal exited in the same transaction, except a terminal held by an in-doubt spawn.
+  - Owed: freeze the sandbox violation count and its truncated flag into the run's resume metadata in the same transaction, when the run has a sandbox record. This chunk does it as its own tests-first pair.
+  - Owed: expire the run's sessions in the same transaction, through a gsessions write selected by run (src/gobby/storage/agents/_lifecycle.py:346-380).
+  - Owed: revoke the run's managed credentials after commit. A failed revocation does not undo the termination.
+  - Owed: decide what a queued run answers. Today it is AlreadyTerminal and its completion is handed off, as Python does (src/gobby/hooks/session_coordinator.py:499), although the run has not ended.
+  - Owed (caller): pass the exact run id admitted for the hook that ended the session, as src/gobby/hooks/agent_run_ingress.py:94-121 checks it. A run id looked up from the session afterwards is not a substitute.
+- Known difference (session-end termination): the native entry decides under the run's row lock; Python decides from an unlocked read (src/gobby/hooks/session_coordinator.py:493-520). A terminator that records its decision before the entry gets the lock keeps the run.
+- Known difference (session-end termination): the native entry locks the session after the run and answers SessionNotBound, with no write and no delivery, unless the session names the run and the run's child_session_id is NULL or that session. Python does not check child_session_id.
+- Known limitation (session-end termination): an unknown stored run status is a decode error. Python treats it as already terminal.
+- Follow-up: the private status mapping in crates/gagents/src/termination.rs folds into AG-1's run decode when AG-1 build 6 is merged here.
 <!-- gport:end debt:AG-2 -->
 
 ### CP-WAVE2-REVIEW: Checkpoint review: Stage 2 wave 2 (sessions, agents, ACP clients)
