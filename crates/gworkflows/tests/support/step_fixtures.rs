@@ -1,16 +1,16 @@
 //! Test-owned, in-memory policy subject. No tool or external resource is invoked.
 
+use gobby_workflows::engine::definition_binding;
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::lifecycle::{EnforcementDenial, EnforcementInput};
 use gobby_workflows::engine::native_driver::DefinitionReads;
 
-/// The block for a session whose named agent definition no longer resolves
-/// (`definition_binding.py:16-44`). Unbound: it reads nothing and admits every call.
+/// Exercise the native definition check through the test's scripted reader.
 pub async fn unresolved_definition(
-    _definitions: &DefinitionReads,
-    _input: EnforcementInput<'_>,
+    definitions: &DefinitionReads,
+    input: EnforcementInput<'_>,
 ) -> Result<Option<EnforcementDenial>, DriverError> {
-    Ok(None)
+    definition_binding::unresolved_definition(definitions, input).await
 }
 
 #[derive(Debug, Clone, Copy)]
