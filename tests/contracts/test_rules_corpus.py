@@ -1874,18 +1874,31 @@ def test_setup_less_vectors_replay_without_host_access(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     offenders: list[str] = []
-    for vector in vectors:
-        machine_id.clear_cache()
-        hits: list[str] = []
-        with contextlib.ExitStack() as stack:
-            _install_host_spies(stack, hits)
-            stack.enter_context(
-                mock.patch.object(os, "environ", _CountingEnviron(dict(os.environ), hits))
-            )
-            replayed = rules_vectors.replay_vector(vector)
-        if hits or replayed != vector["expect"]:
-            differs = "" if replayed == vector["expect"] else ", output differs"
-            offenders.append(f"{vector['id']} ({_host_read_summary(hits)}{differs})")
+    hits: list[str] = []
+
+    def loaded_gobby_modules() -> frozenset[str]:
+        return frozenset(
+            name
+            for name, module in list(sys.modules.items())
+            if name.startswith("gobby") and module is not None
+        )
+
+    with contextlib.ExitStack() as spies:
+        spy_modules = loaded_gobby_modules()
+        _install_host_spies(spies, hits)
+        for vector in vectors:
+            current_modules = loaded_gobby_modules()
+            if current_modules != spy_modules:
+                spies.close()
+                spy_modules = current_modules
+                _install_host_spies(spies, hits)
+            machine_id.clear_cache()
+            hits.clear()
+            with mock.patch.object(os, "environ", _CountingEnviron(dict(os.environ), hits)):
+                replayed = rules_vectors.replay_vector(vector)
+            if hits or replayed != vector["expect"]:
+                differs = "" if replayed == vector["expect"] else ", output differs"
+                offenders.append(f"{vector['id']} ({_host_read_summary(hits)}{differs})")
     assert not offenders, f"{len(offenders)} setup-less vectors read the host: {offenders}"
 
 

@@ -1,0 +1,6239 @@
+#[path = "support/driver_cases.rs"]
+pub mod driver_cases;
+#[path = "support/lifecycle_fixtures.rs"]
+pub mod lifecycle_fixtures;
+#[path = "support/lifecycle_rewrite.rs"]
+pub mod lifecycle_rewrite;
+#[path = "support/observer_reads.rs"]
+pub mod observer_reads;
+
+use std::sync::Arc;
+
+use gobby_workflows::definitions::RuleTriggerEvent;
+use gobby_workflows::engine::driver::DriverError;
+use gobby_workflows::event::{HookDecision, HookEventType};
+use lifecycle_fixtures::{
+    NoteGate, ObservationKind as Kind, ObserverResult, ScriptedObservers, ScriptedPass, hook, note,
+    run_case, subject,
+};
+use serde_json::{Map, json};
+
+#[tokio::test]
+async fn aggregate_benign_denials_are_ordered() {
+    let lifecycle = subject(Arc::new(ScriptedObservers::default()));
+    let mut pass = ScriptedPass {
+        gates: vec![
+            NoteGate {
+                name: "fixture-first".into(),
+                reason: "First observation declined".into(),
+            },
+            NoteGate {
+                name: "fixture-second".into(),
+                reason: "Second observation declined".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let result = run_case(
+        &lifecycle,
+        &hook(HookEventType::Stop),
+        &Map::new(),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture observation");
+    assert_eq!(result.response.decision, HookDecision::Block);
+    assert_eq!(
+        result.response.reason.as_deref(),
+        Some(
+            "Rule enforced by Gobby: [aggregated:2-gates]\n1. [fixture-first] First observation declined\n2. [fixture-second] Second observation declined"
+        )
+    );
+    assert_eq!(pass.reads.len(), 1);
+    assert_eq!(
+        pass.reads[0].triggers,
+        vec![RuleTriggerEvent::TurnEnd, RuleTriggerEvent::Stop]
+    );
+}
+
+#[tokio::test]
+async fn repeat_observation_keeps_response_feedback() {
+    let observers = Arc::new(ScriptedObservers::new([(
+        Kind::Plan,
+        note("fixture_note", json!("observed note")),
+    )]));
+    let lifecycle = subject(observers.clone());
+    let mut pass = ScriptedPass {
+        feedback_key: Some("fixture_note".into()),
+        ..Default::default()
+    };
+    pass.response
+        .add_context([("fixture-base".into(), "initial feedback".into())], false);
+    let event = hook(HookEventType::BeforeAgent);
+    for _ in 0..2 {
+        let result = run_case(&lifecycle, &event, &Map::new(), &mut pass)
+            .await
+            .expect("completed fixture observation");
+        assert_eq!(
+            result.response.context_parts,
+            vec![
+                ("fixture-base".to_owned(), "initial feedback".to_owned()),
+                ("fixture-observation".to_owned(), "observed note".to_owned())
+            ]
+        );
+    }
+    assert_eq!(pass.reads.len(), 2);
+    assert_eq!(
+        observers
+            .reads()
+            .iter()
+            .filter(|read| read.kind == Kind::Plan)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn recovery_updates_only_its_observation_scope() {
+    let observers = Arc::new(ScriptedObservers::new([(
+        Kind::Context,
+        note("fixture_observation", json!("new")),
+    )]));
+    let lifecycle = subject(observers);
+    let snapshot = Map::from_iter([
+        ("fixture_observation".into(), json!("old")),
+        ("fixture_sibling".into(), json!("unchanged")),
+    ]);
+    let mut pass = ScriptedPass::default();
+    let result = run_case(
+        &lifecycle,
+        &hook(HookEventType::BeforeAgent),
+        &snapshot,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture observation");
+    assert_eq!(
+        result.eager_changes,
+        red9d_turn_start(json!({"fixture_observation": "new"}))
+    );
+    assert_eq!(
+        pass.reads[0].variables.get("fixture_sibling"),
+        Some(&json!("unchanged"))
+    );
+    assert_eq!(snapshot.get("fixture_observation"), Some(&json!("old")));
+    assert_eq!(snapshot.get("fixture_sibling"), Some(&json!("unchanged")));
+}
+
+#[tokio::test]
+async fn after_tool_observation_keeps_event_kind_distinct() {
+    let observers = Arc::new(ScriptedObservers::default());
+    let lifecycle = subject(observers.clone());
+    let mut pass = ScriptedPass::default();
+    for kind in [HookEventType::BeforeTool, HookEventType::AfterTool] {
+        assert!(
+            run_case(&lifecycle, &hook(kind), &Map::new(), &mut pass)
+                .await
+                .is_ok()
+        );
+    }
+    let reads: Vec<_> = observers
+        .reads()
+        .into_iter()
+        .map(|read| (read.event, read.kind))
+        .collect();
+    assert_eq!(
+        reads,
+        vec![
+            (HookEventType::BeforeTool, Kind::Interrupt),
+            (HookEventType::BeforeTool, Kind::Plan),
+            (HookEventType::AfterTool, Kind::Interrupt),
+            (HookEventType::AfterTool, Kind::Plan),
+            (HookEventType::AfterTool, Kind::TaskClaim),
+            (HookEventType::AfterTool, Kind::Commit),
+            (HookEventType::AfterTool, Kind::Mcp),
+            (HookEventType::AfterTool, Kind::FoundWork),
+            (HookEventType::AfterTool, Kind::Context),
+        ]
+    );
+    assert_eq!(pass.reads[0].triggers, vec![RuleTriggerEvent::BeforeTool]);
+    assert_eq!(pass.reads[1].triggers, vec![RuleTriggerEvent::AfterTool]);
+}
+
+#[tokio::test]
+async fn observers_keep_declared_order_and_deltas() {
+    let observers = Arc::new(ScriptedObservers::new([
+        (Kind::Interrupt, note("fixture_interrupt", json!("first"))),
+        (Kind::Terminal, note("fixture_terminal", json!("terminal"))),
+        (
+            Kind::TaskBindings,
+            note("fixture_bindings", json!("cleared")),
+        ),
+        (Kind::TurnPrompt, note("fixture_prompt", json!("prompt"))),
+        (Kind::Plan, ObserverResult::Failed),
+        (
+            Kind::TaskClaim,
+            ObserverResult::ClaimObserved {
+                delta: Map::from_iter([("fixture_claim".into(), json!("observed"))]),
+                task_id: "fixture-task-claim".into(),
+            },
+        ),
+        (Kind::Commit, note("fixture_commit", json!("commit note"))),
+        (Kind::Mcp, note("fixture_mcp", json!("ordinary metadata"))),
+        (
+            Kind::FoundWork,
+            note("fixture_found_work", json!("activity")),
+        ),
+        (Kind::Context, note("fixture_context", json!("last"))),
+    ]));
+    let lifecycle = subject(observers.clone());
+    let snapshot = Map::from_iter([("fixture_plan".into(), json!("prior note"))]);
+    let mut pass = ScriptedPass::default();
+    let first = run_case(
+        &lifecycle,
+        &hook(HookEventType::BeforeAgent),
+        &snapshot,
+        &mut pass,
+    )
+    .await
+    .expect("ordinary failure continues");
+    let second = run_case(
+        &lifecycle,
+        &hook(HookEventType::AfterTool),
+        &snapshot,
+        &mut pass,
+    )
+    .await
+    .expect("ordinary failure continues");
+    let reads = observers.reads();
+    let order: Vec<_> = reads.iter().map(|read| read.kind).collect();
+    assert_eq!(
+        order,
+        vec![
+            Kind::Interrupt,
+            Kind::Terminal,
+            Kind::TaskBindings,
+            Kind::TurnPrompt,
+            Kind::Plan,
+            Kind::Context,
+            Kind::Interrupt,
+            Kind::Plan,
+            Kind::TaskClaim,
+            Kind::Commit,
+            Kind::Mcp,
+            Kind::FoundWork,
+            Kind::Context
+        ]
+    );
+    assert_eq!(
+        reads[1].variables.get("fixture_interrupt"),
+        Some(&json!("first"))
+    );
+    assert_eq!(
+        reads[3].variables.get("fixture_bindings"),
+        Some(&json!("cleared"))
+    );
+    assert_eq!(
+        reads[4].variables.get("fixture_prompt"),
+        Some(&json!("prompt"))
+    );
+    assert_eq!(
+        reads[5].variables.get("fixture_terminal"),
+        Some(&json!("terminal"))
+    );
+    assert_eq!(
+        reads[9].variables.get("fixture_claim"),
+        Some(&json!("observed"))
+    );
+    assert_eq!(
+        reads[10].variables.get("fixture_commit"),
+        Some(&json!("commit note"))
+    );
+    assert_eq!(
+        reads[12].variables.get("fixture_found_work"),
+        Some(&json!("activity"))
+    );
+    assert_eq!(
+        pass.reads[0].variables.get("fixture_plan"),
+        Some(&json!("prior note"))
+    );
+    assert_eq!(
+        pass.reads[1].variables.get("fixture_mcp"),
+        Some(&json!("ordinary metadata"))
+    );
+    assert_eq!(first.response.decision, HookDecision::Allow);
+    assert_eq!(second.response.decision, HookDecision::Allow);
+    assert_eq!(
+        first.eager_changes,
+        red9d_turn_start(json!({
+            "fixture_interrupt": "first",
+            "fixture_terminal": "terminal",
+            "fixture_bindings": "cleared",
+            "fixture_prompt": "prompt",
+            "fixture_context": "last",
+        }))
+    );
+    assert_eq!(
+        second.eager_changes,
+        red9d_after_tool_reset(json!({
+            "fixture_interrupt": "first",
+            "fixture_claim": "observed",
+            "fixture_commit": "commit note",
+            "fixture_mcp": "ordinary metadata",
+            "fixture_found_work": "activity",
+            "fixture_context": "last",
+        }))
+    );
+}
+
+#[tokio::test]
+async fn observer_deadline_aborts_before_pass() {
+    let slow = Arc::new(ScriptedObservers::new([(
+        Kind::Plan,
+        ObserverResult::Deadline,
+    )]));
+    let lifecycle = subject(slow.clone());
+    let mut pass = ScriptedPass::default();
+    let snapshot = Map::new();
+    let result = run_case(
+        &lifecycle,
+        &hook(HookEventType::BeforeAgent),
+        &snapshot,
+        &mut pass,
+    )
+    .await;
+    assert!(matches!(result, Err(DriverError::DeadlineExceeded)));
+    assert!(pass.reads.is_empty());
+    assert_eq!(
+        slow.reads()
+            .iter()
+            .map(|read| read.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            Kind::Interrupt,
+            Kind::Terminal,
+            Kind::TaskBindings,
+            Kind::TurnPrompt,
+            Kind::Plan
+        ]
+    );
+}
+
+#[tokio::test]
+async fn complete_observer_value_is_not_compacted_for_logic() {
+    let complete = format!(
+        "{}final ordinary note",
+        "passive observation text ".repeat(2048)
+    );
+    let observers = Arc::new(ScriptedObservers::new([(
+        Kind::Context,
+        note("fixture_complete", json!(complete)),
+    )]));
+    let lifecycle = subject(observers);
+    let mut pass = ScriptedPass::default();
+    let result = run_case(
+        &lifecycle,
+        &hook(HookEventType::BeforeAgent),
+        &Map::new(),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture observation");
+    assert_eq!(
+        pass.reads[0].variables.get("fixture_complete"),
+        Some(&json!(complete))
+    );
+    assert_eq!(
+        result.eager_changes.get("fixture_complete"),
+        Some(&json!(complete))
+    );
+    assert_eq!(result.response.decision, HookDecision::Allow);
+}
+
+// Red 9b. The recheck gate is core.py:707-721: before-tool, no block gates, a non-empty
+// deferred proxy-hook list, then a declarative rewrite or a proxy change. The recheck
+// (core.py:746-752) omits base_merge_write (ruling 16); the replay is block-effects-only and
+// the response keeps the first pass's outputs plus the replay's gates (core.py:784-805).
+#[tokio::test]
+async fn rewritten_command_must_pass_enforcement_again() {
+    use driver_cases::PassMode;
+    use lifecycle_rewrite::subject as rewrite_subject;
+    use lifecycle_rewrite::{
+        ENFORCEMENT_REASON, EnforcementCall as Call, PassCall, ProxyCall, ProxyResult,
+        RecordingEnforcement, ScriptedPasses, ScriptedProxy, Seams, gate, object, pass, proxy_hook,
+        replay, run_before_tool,
+    };
+
+    let edit = json!({"file_path": "fixture/notes.txt", "old_string": "a", "new_string": "b"});
+    let edited =
+        json!({"file_path": "fixture/notes.txt", "old_string": "a", "new_string": "rewritten"});
+
+    // Ruling 16: the admission lets the original Edit through; the recheck of the rewritten
+    // input runs without it and denies.
+    let enforcement = Arc::new(RecordingEnforcement::default());
+    let proxy = Arc::new(ScriptedProxy::new(ProxyResult::Unchanged));
+    let lifecycle = rewrite_subject(Seams {
+        enforcement: enforcement.clone(),
+        proxies: proxy.clone(),
+        ..Seams::default()
+    });
+    let mut passes = ScriptedPasses::new([pass(
+        Some(object(edited.clone())),
+        vec![proxy_hook()],
+        Vec::new(),
+    )]);
+    let result = run_before_tool(
+        &lifecycle,
+        json!({"tool_name": "Edit", "tool_input": edit}),
+        true,
+        &mut passes,
+    )
+    .await
+    .expect("completed fixture rewrite");
+    assert_eq!(result.response.decision, HookDecision::Block);
+    assert_eq!(result.response.reason.as_deref(), Some(ENFORCEMENT_REASON));
+    assert_eq!(
+        enforcement.calls(),
+        vec![
+            Call::Agent {
+                tool_input: edit.clone(),
+                base_merge_write: true
+            },
+            Call::Step {
+                tool_input: edit.clone()
+            },
+            Call::Agent {
+                tool_input: edited.clone(),
+                base_merge_write: false
+            },
+        ]
+    );
+    assert_eq!(
+        proxy.calls(),
+        vec![ProxyCall {
+            hooks: vec!["fixture-proxy".into()],
+            tool_input: edited.clone()
+        }]
+    );
+    assert_eq!(
+        passes.calls,
+        vec![PassCall {
+            mode: PassMode::Full,
+            tool_input: edit.clone()
+        }]
+    );
+
+    // An original-input denial prevents proxy execution.
+    let command = json!({"command": "fixture-original", "description": "fixture"});
+    let enforcement = Arc::new(RecordingEnforcement::default());
+    let proxy = Arc::new(ScriptedProxy::new(ProxyResult::Unchanged));
+    let lifecycle = rewrite_subject(Seams {
+        enforcement: enforcement.clone(),
+        proxies: proxy.clone(),
+        ..Seams::default()
+    });
+    let mut passes = ScriptedPasses::new([pass(
+        None,
+        vec![proxy_hook()],
+        vec![gate("fixture-original-gate", "Original input declined")],
+    )]);
+    let result = run_before_tool(
+        &lifecycle,
+        json!({"tool_name": "Bash", "tool_input": command}),
+        false,
+        &mut passes,
+    )
+    .await
+    .expect("completed fixture denial");
+    assert_eq!(result.response.decision, HookDecision::Block);
+    assert_eq!(
+        result.response.reason.as_deref(),
+        Some("Rule enforced by Gobby: [fixture-original-gate]\nOriginal input declined")
+    );
+    assert_eq!(proxy.calls(), Vec::new());
+    assert_eq!(
+        enforcement.calls(),
+        vec![
+            Call::Agent {
+                tool_input: command.clone(),
+                base_merge_write: false
+            },
+            Call::Step {
+                tool_input: command.clone()
+            },
+        ]
+    );
+
+    // A transformed-input denial prevents forwarding; the replay sees the proxied input.
+    let rewritten = json!({"command": "fixture-rewritten", "description": "fixture"});
+    let proxied = json!({"command": "fixture-proxied", "description": "fixture"});
+    for replay_gates in [
+        vec![gate("fixture-replay-gate", "Transformed input declined")],
+        Vec::new(),
+    ] {
+        let denied = !replay_gates.is_empty();
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let proxy = Arc::new(ScriptedProxy::new(ProxyResult::Changed(object(
+            proxied.clone(),
+        ))));
+        let lifecycle = rewrite_subject(Seams {
+            enforcement: enforcement.clone(),
+            proxies: proxy.clone(),
+            ..Seams::default()
+        });
+        let mut passes = ScriptedPasses::new([
+            pass(
+                Some(object(rewritten.clone())),
+                vec![proxy_hook()],
+                Vec::new(),
+            ),
+            replay(replay_gates),
+        ]);
+        let result = run_before_tool(
+            &lifecycle,
+            json!({"tool_name": "Bash", "tool_input": command}),
+            false,
+            &mut passes,
+        )
+        .await
+        .expect("completed fixture replay");
+        if denied {
+            assert_eq!(result.response.decision, HookDecision::Block);
+            assert_eq!(
+                result.response.reason.as_deref(),
+                Some("Rule enforced by Gobby: [fixture-replay-gate]\nTransformed input declined")
+            );
+        } else {
+            // Allow keeps the exact replacement input (evaluation.py:188-207).
+            assert_eq!(result.response.decision, HookDecision::Allow);
+            assert_eq!(
+                result.response.modified_input,
+                Some(object(proxied.clone()))
+            );
+        }
+        assert_eq!(
+            result.response.context_parts,
+            vec![("fixture-pass".to_owned(), "first pass note".to_owned())]
+        );
+        assert_eq!(
+            passes.calls,
+            vec![
+                PassCall {
+                    mode: PassMode::Full,
+                    tool_input: command.clone()
+                },
+                PassCall {
+                    mode: PassMode::BlockEffectsOnly,
+                    tool_input: proxied.clone()
+                },
+            ]
+        );
+        // The recheck causes no duplicate external effect.
+        assert_eq!(
+            proxy.calls(),
+            vec![ProxyCall {
+                hooks: vec!["fixture-proxy".into()],
+                tool_input: rewritten.clone()
+            }]
+        );
+        assert_eq!(
+            enforcement.calls(),
+            vec![
+                Call::Agent {
+                    tool_input: command.clone(),
+                    base_merge_write: false
+                },
+                Call::Step {
+                    tool_input: command.clone()
+                },
+                Call::Agent {
+                    tool_input: proxied.clone(),
+                    base_merge_write: false
+                },
+                Call::Step {
+                    tool_input: proxied.clone()
+                },
+            ]
+        );
+    }
+
+    // Control: no rewrite and an unchanged proxy result is admitted with no recheck.
+    let enforcement = Arc::new(RecordingEnforcement::default());
+    let proxy = Arc::new(ScriptedProxy::new(ProxyResult::Unchanged));
+    let lifecycle = rewrite_subject(Seams {
+        enforcement: enforcement.clone(),
+        proxies: proxy.clone(),
+        ..Seams::default()
+    });
+    let mut passes = ScriptedPasses::new([pass(None, vec![proxy_hook()], Vec::new())]);
+    let result = run_before_tool(
+        &lifecycle,
+        json!({"tool_name": "Edit", "tool_input": edit}),
+        true,
+        &mut passes,
+    )
+    .await
+    .expect("completed fixture control");
+    assert_eq!(result.response.decision, HookDecision::Allow);
+    assert_eq!(
+        enforcement.calls(),
+        vec![
+            Call::Agent {
+                tool_input: edit.clone(),
+                base_merge_write: true
+            },
+            Call::Step {
+                tool_input: edit.clone()
+            },
+        ]
+    );
+    assert_eq!(passes.calls.len(), 1);
+    assert_eq!(proxy.calls().len(), 1);
+}
+
+// Red 9b. The pending edit/write mark carries the engine process token (event_utils.py:159-190);
+// the stop gate (core.py:651-669) holds only its own actor's stop and settles a mark another
+// process recorded. A refusal clears the mark only when this event armed it.
+#[tokio::test]
+async fn edit_write_epoch_survives_only_its_process() {
+    use lifecycle_rewrite::{FixedProcess, ScriptedPasses, Seams, gate, pass, run_event, subject};
+
+    const HELD: &str = "Rule enforced by Gobby: [edit-write-recovery]\nYour last file mutation attempt failed. Read the error and retry — do not stop.";
+    let write = json!({
+        "tool_name": "Write",
+        "canonical_tool_kind": "write",
+        "tool_input": {"file_path": "fixture/notes.txt", "content": "note"},
+    });
+    let allow = || ScriptedPasses::new([pass(None, Vec::new(), Vec::new())]);
+    let process_a = subject(Seams::default());
+    let process_b = subject(Seams {
+        process: Arc::new(FixedProcess("fixture-process-b")),
+        ..Seams::default()
+    });
+
+    // A matching-process write holds its own stop.
+    let marked = run_event(
+        &process_a,
+        HookEventType::BeforeTool,
+        write.clone(),
+        &Map::new(),
+        false,
+        &mut allow(),
+    )
+    .await
+    .expect("completed fixture write");
+    assert_eq!(
+        marked.eager_changes.get("edit_write_pending"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        marked.eager_changes.get("edit_write_pending_process"),
+        Some(&json!("fixture-process-a"))
+    );
+    let held = Map::from_iter([
+        ("edit_write_pending".into(), json!(true)),
+        (
+            "edit_write_pending_process".into(),
+            json!("fixture-process-a"),
+        ),
+    ]);
+    let stop = run_event(
+        &process_a,
+        HookEventType::Stop,
+        json!({}),
+        &held,
+        false,
+        &mut allow(),
+    )
+    .await
+    .expect("completed fixture stop");
+    assert_eq!(stop.response.decision, HookDecision::Block);
+    assert_eq!(stop.response.reason.as_deref(), Some(HELD));
+    assert_eq!(
+        stop.eager_changes.get("edit_write_stop_blocks"),
+        Some(&json!(1))
+    );
+
+    // After a process restart the mark's outcome is lost: the stop settles it and is allowed.
+    let stale = Map::from_iter([
+        ("edit_write_pending".into(), json!(true)),
+        (
+            "edit_write_pending_process".into(),
+            json!("fixture-process-a"),
+        ),
+        ("edit_write_stop_blocks".into(), json!(1)),
+    ]);
+    let settled = run_event(
+        &process_b,
+        HookEventType::Stop,
+        json!({}),
+        &stale,
+        false,
+        &mut allow(),
+    )
+    .await
+    .expect("completed fixture stop");
+    assert_eq!(settled.response.decision, HookDecision::Allow);
+    assert_eq!(
+        settled.eager_changes.get("edit_write_pending"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        settled.eager_changes.get("edit_write_stop_blocks"),
+        Some(&json!(0))
+    );
+    // A new write in the restarted process does not inherit the stale mark.
+    let rearmed = run_event(
+        &process_b,
+        HookEventType::BeforeTool,
+        write.clone(),
+        &stale,
+        false,
+        &mut allow(),
+    )
+    .await
+    .expect("completed fixture write");
+    assert_eq!(
+        rearmed.eager_changes.get("edit_write_pending_process"),
+        Some(&json!("fixture-process-b"))
+    );
+
+    // A subagent's pending write holds only its own SubagentStop.
+    let scoped = Map::from_iter([(
+        "_last_blocked_scopes".into(),
+        json!({"fixture-agent": {
+            "edit_write_pending": true,
+            "edit_write_pending_process": "fixture-process-a",
+        }}),
+    )]);
+    let own = run_event(
+        &process_a,
+        HookEventType::SubagentStop,
+        json!({"agent_id": "fixture-agent"}),
+        &scoped,
+        false,
+        &mut allow(),
+    )
+    .await
+    .expect("completed fixture subagent stop");
+    assert_eq!(own.response.decision, HookDecision::Block);
+    assert_eq!(own.response.reason.as_deref(), Some(HELD));
+    assert_eq!(
+        own.eager_changes.get("_last_blocked_scopes"),
+        Some(&json!({"fixture-agent": {
+            "edit_write_pending": true,
+            "edit_write_pending_process": "fixture-process-a",
+            "edit_write_stop_blocks": 1,
+        }}))
+    );
+    assert_eq!(own.eager_changes.get("edit_write_pending"), None);
+    for (kind, data) in [
+        (
+            HookEventType::SubagentStop,
+            json!({"agent_id": "fixture-sibling"}),
+        ),
+        (HookEventType::Stop, json!({})),
+    ] {
+        let other = run_event(&process_a, kind, data, &scoped, false, &mut allow())
+            .await
+            .expect("completed fixture stop");
+        assert_eq!(other.response.decision, HookDecision::Allow);
+        assert_eq!(other.eager_changes.get("edit_write_pending"), None);
+    }
+
+    // A refused write keeps another write's mark; a refused write that armed it clears it.
+    for (snapshot, expected) in [(held.clone(), json!(true)), (Map::new(), json!(false))] {
+        let refused = run_event(
+            &process_a,
+            HookEventType::BeforeTool,
+            write.clone(),
+            &snapshot,
+            false,
+            &mut ScriptedPasses::new([pass(
+                None,
+                Vec::new(),
+                vec![gate("fixture-write-gate", "Write declined")],
+            )]),
+        )
+        .await
+        .expect("completed fixture refusal");
+        assert_eq!(refused.response.decision, HookDecision::Block);
+        assert_eq!(
+            refused.eager_changes.get("edit_write_pending"),
+            Some(&expected)
+        );
+    }
+}
+
+// Red 9b. Each observer's exact delta over scripted reads (observer_dispatch.py:34-191 and the
+// observer modules); a read error inside an observer is scoped to it.
+#[tokio::test]
+async fn all_six_observers_match_expected_changes() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{
+        ContextConfig, Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe,
+    };
+
+    let none = Map::new();
+    let terminal = || {
+        Read::Available(SessionRow {
+            session_type: "terminal".into(),
+            ..Default::default()
+        })
+    };
+
+    // Native terminal hosting (observer_terminal_hosting.py:6-20).
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let (result, reads) = observe(
+        ScriptedReads {
+            session: terminal(),
+            terminal_live: Read::Available(true),
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(json!({"native_terminal_hosted": true})));
+    assert_eq!(reads, vec![ReadCall::Session, ReadCall::TerminalLive]);
+    let (result, _) = observe(
+        ScriptedReads {
+            session: terminal(),
+            terminal_live: Read::Missing,
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(json!({"native_terminal_hosted": false})));
+    let (result, _) = observe(
+        ScriptedReads {
+            session: Read::Available(SessionRow {
+                session_type: "web_chat".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    let (result, _) = observe(
+        ScriptedReads {
+            session: terminal(),
+            terminal_live: Read::Unavailable,
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // Turn interrupt (turn_interrupt_observer.py:21-34; transcript_interrupt.py:52-97,186-197).
+    let interrupted = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n";
+    let stop = event(
+        HookEventType::Stop,
+        SessionSource::Claude,
+        json!({"transcript_path": "fixture/claude.jsonl"}),
+    );
+    let (result, reads) = observe(
+        ScriptedReads {
+            transcript: Read::Available(interrupted.into()),
+            ..Default::default()
+        },
+        Kind::Interrupt,
+        &stop,
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(json!({"turn_interrupt_initiated": true})));
+    assert_eq!(
+        reads,
+        vec![ReadCall::Transcript {
+            path: "fixture/claude.jsonl".into(),
+            tail: Some(256 * 1024)
+        }]
+    );
+    let (result, _) = observe(
+        ScriptedReads {
+            transcript: Read::Unavailable,
+            ..Default::default()
+        },
+        Kind::Interrupt,
+        &stop,
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(json!({"turn_interrupt_initiated": false})));
+    let other = event(
+        HookEventType::Stop,
+        SessionSource::Grok,
+        json!({"transcript_path": "fixture/other.jsonl"}),
+    );
+    let (result, reads) = observe(ScriptedReads::default(), Kind::Interrupt, &other, &none).await;
+    assert_eq!(result, changed(json!({"turn_interrupt_initiated": false})));
+    assert_eq!(reads, Vec::new());
+    let tool = event(HookEventType::BeforeTool, SessionSource::Claude, json!({}));
+    let (result, _) = observe(ScriptedReads::default(), Kind::Interrupt, &tool, &none).await;
+    assert_eq!(result, ObserverResult::Unchanged);
+
+    // Native plan-mode reconciliation (observer_plan_mode.py:148-184, 224-273).
+    let plan = event(
+        HookEventType::BeforeTool,
+        SessionSource::Claude,
+        json!({"permission_mode": "plan"}),
+    );
+    let (result, reads) = observe(ScriptedReads::default(), Kind::Plan, &plan, &none).await;
+    assert_eq!(
+        result,
+        changed(
+            json!({"plan_memory_write_nudge_fired": false, "plan_mode": true, "mode_level": 0})
+        )
+    );
+    assert_eq!(reads, Vec::new());
+    let leave = event(
+        HookEventType::BeforeTool,
+        SessionSource::Claude,
+        json!({"permission_mode": "default"}),
+    );
+    let planned = Map::from_iter([
+        ("plan_mode".into(), json!(true)),
+        ("mode_level".into(), json!(0)),
+        ("chat_mode".into(), json!("normal")),
+        ("plan_skill_loaded".into(), json!(true)),
+    ]);
+    let (result, _) = observe(ScriptedReads::default(), Kind::Plan, &leave, &planned).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "plan_skill_directive_delivered": false,
+            "plan_mode": false,
+            "chat_mode": "normal",
+            "mode_level": 1,
+            "plan_skill_loaded": false,
+        }))
+    );
+
+    // Context pressure at turn start (observer_context_usage.py:83-161, 389-507).
+    let usage = |used: i64| {
+        Read::Available(SessionRow {
+            session_type: "terminal".into(),
+            context_used_tokens: Some(used),
+            ..Default::default()
+        })
+    };
+    let warn = |used: &str, warn: &str, block: &str| {
+        format!(
+            "Context is {used} tokens (warn {warn}; block {block}). Prepare a concise structured handoff. This warning repeats every turn and at the configured tool-call cadence."
+        )
+    };
+    let (result, _) = observe(
+        ScriptedReads {
+            session: usage(210_000),
+            ..Default::default()
+        },
+        Kind::Context,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "_context_usage_turn_seq": 1,
+            "turns_since_compact": 1,
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": warn("210k", "200k", "256k"),
+        }))
+    );
+    let (result, _) = observe(
+        ScriptedReads {
+            session: usage(120_000),
+            config: Some(ContextConfig {
+                warn_tokens: Some(100_000),
+                block_tokens: Some(150_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Kind::Context,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "_context_usage_turn_seq": 1,
+            "turns_since_compact": 1,
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": warn("120k", "100k", "150k"),
+        }))
+    );
+    // A failed session read leaves every variable untouched (:110-112).
+    let (result, _) = observe(
+        ScriptedReads {
+            session: Read::Unavailable,
+            ..Default::default()
+        },
+        Kind::Context,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+
+    // Shell commit output (observer_commits.py:145-186); no working directory, so no git read.
+    let commit = |output: &str| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({
+                "tool_name": "Bash",
+                "tool_input": {"command": "git commit -m fixture"},
+                "tool_output": output,
+            }),
+        )
+    };
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &commit("[fixture abc1234] fixture\n 1 file changed"),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({"task_has_commits": true, "_found_work_fix_commit_turn": true}))
+    );
+    assert_eq!(reads, Vec::new());
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &commit("nothing to commit, working tree clean"),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+
+    // MCP call metadata (observer_mcp.py:21-48, 266-366).
+    let mcp = |output: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": "fixture-server", "mcp_tool": "fixture-tool", "tool_output": output}),
+        )
+    };
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &mcp(json!({"result": {"ok": true, "nested": [1]}})),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"fixture-server": ["fixture-tool"]},
+            "mcp_results": {"fixture-server": {"fixture-tool": {"ok": true}}},
+        }))
+    );
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &mcp(json!({"error": "fixture failure"})),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9b. The Codex collaboration mode comes from the stored transcript through the read
+// seam, with the stored path passed as recorded (observer_plan_mode.py:64-145, 276-317).
+#[tokio::test]
+async fn node_transcript_plan_observation_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe};
+
+    let session = || {
+        Read::Available(SessionRow {
+            session_type: "terminal".into(),
+            transcript_path: Some("fixture/node/rollout.jsonl".into()),
+            ..Default::default()
+        })
+    };
+    let rollout = concat!(
+        "{\"type\":\"turn_context\",\"payload\":{\"collaboration_mode\":{\"mode\":\"default\"}}}\n",
+        "{\"type\":\"turn_context\",\"payload\":{\"collaboration_mode\":{\"mode\":\"plan\"}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+    );
+    let start = event(HookEventType::BeforeAgent, SessionSource::Codex, json!({}));
+    let none = Map::new();
+    let trace = vec![
+        ReadCall::Session,
+        ReadCall::Transcript {
+            path: "fixture/node/rollout.jsonl".into(),
+            tail: None,
+        },
+    ];
+
+    // Available: the newest turn_context wins.
+    let (result, reads) = observe(
+        ScriptedReads {
+            session: session(),
+            transcript: Read::Available(rollout.into()),
+            ..Default::default()
+        },
+        Kind::Plan,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(
+            json!({"plan_memory_write_nudge_fired": false, "plan_mode": true, "mode_level": 0})
+        )
+    );
+    assert_eq!(reads, trace);
+
+    // Missing and unavailable transcripts fall through alike to no resolved mode.
+    for transcript in [Read::Missing, Read::Unavailable] {
+        let (result, reads) = observe(
+            ScriptedReads {
+                session: session(),
+                transcript,
+                ..Default::default()
+            },
+            Kind::Plan,
+            &start,
+            &none,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged);
+        assert_eq!(reads, trace);
+    }
+
+    // A non-Codex source never reads the transcript.
+    let claude = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let (_, reads) = observe(
+        ScriptedReads {
+            session: session(),
+            transcript: Read::Available(rollout.into()),
+            ..Default::default()
+        },
+        Kind::Plan,
+        &claude,
+        &none,
+    )
+    .await;
+    assert_eq!(reads, vec![ReadCall::Session]);
+}
+
+// Red 9b. Nine approved corpus rows (coordinator 4797ae66) over RuleEngine.evaluate's
+// hardcoded order (core.py:274-700). The scripted pass records the triggers and the variable
+// snapshot it receives, which is the state after the lifecycle's own updates.
+#[tokio::test]
+async fn lifecycle_corpus_matches_order_overrides_and_agent_recovery() {
+    use gobby_workflows::event::SessionSource;
+    use lifecycle_rewrite::{Seams, subject as seams_subject};
+    use observer_reads::event;
+
+    let lifecycle = seams_subject(Seams::default());
+    let vars = |value: serde_json::Value| value.as_object().cloned().expect("fixture object");
+    let gated = || ScriptedPass {
+        gates: vec![NoteGate {
+            name: "fixture-stop-gate".into(),
+            reason: "Stop declined".into(),
+        }],
+        ..Default::default()
+    };
+
+    // R1 alias triggers (event_utils.py:125-154; compact bypass core.py:289-300).
+    for (kind, source, expected) in [
+        (
+            HookEventType::BeforeAgent,
+            SessionSource::Claude,
+            vec![RuleTriggerEvent::TurnStart, RuleTriggerEvent::BeforeAgent],
+        ),
+        (
+            HookEventType::AfterAgent,
+            SessionSource::Claude,
+            vec![RuleTriggerEvent::TurnEnd, RuleTriggerEvent::AfterAgent],
+        ),
+        (
+            HookEventType::PostCompact,
+            SessionSource::Grok,
+            vec![
+                RuleTriggerEvent::PostCompact,
+                RuleTriggerEvent::SessionStart,
+            ],
+        ),
+    ] {
+        let mut pass = ScriptedPass::default();
+        run_case(
+            &lifecycle,
+            &event(kind, source, json!({})),
+            &Map::new(),
+            &mut pass,
+        )
+        .await
+        .expect("completed fixture alias");
+        assert_eq!(pass.reads[0].triggers, expected);
+    }
+    let mut pass = ScriptedPass::default();
+    run_case(
+        &lifecycle,
+        &event(HookEventType::Stop, SessionSource::Claude, json!({})),
+        &vars(json!({"_compact_turn_end_bypass_pending": true})),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture compact stop");
+    assert_eq!(pass.reads[0].triggers, vec![RuleTriggerEvent::Stop]);
+    assert_eq!(
+        pass.reads[0]
+            .variables
+            .get("_compact_turn_end_bypass_pending"),
+        Some(&json!(false))
+    );
+
+    // R2 initial discovery (core.py:467-479) and R3 turn-start reset (core.py:458-466).
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let mut pass = ScriptedPass::default();
+    let first = run_case(
+        &lifecycle,
+        &start,
+        &vars(json!({
+            "consecutive_tool_blocks": 2,
+            "tool_block_pending": true,
+            "stop_attempts": 3,
+            "_block_reasons_shown": ["fixture"],
+        })),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture turn start");
+    assert_eq!(
+        first.response.metadata.get("mcp_calls"),
+        Some(&json!([{
+            "server": "_proxy",
+            "tool": "list_mcp_servers",
+            "arguments": {"name_filter": "gobby-*"},
+            "inject_result": true,
+        }]))
+    );
+    let seen = &pass.reads[0].variables;
+    assert_eq!(seen.get("servers_listed"), Some(&json!(true)));
+    assert_eq!(seen.get("consecutive_tool_blocks"), Some(&json!(0)));
+    assert_eq!(seen.get("tool_block_pending"), Some(&json!(false)));
+    assert_eq!(seen.get("stop_attempts"), Some(&json!(0)));
+    assert_eq!(seen.get("_block_reasons_shown"), Some(&json!([])));
+    let mut pass = ScriptedPass::default();
+    let again = run_case(
+        &lifecycle,
+        &start,
+        &vars(json!({
+            "servers_listed": true,
+            "stop_attempts": 3,
+            "_blocked_turn_end_pending": true,
+        })),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture turn start");
+    assert_eq!(again.response.metadata.get("mcp_calls"), None);
+    let seen = &pass.reads[0].variables;
+    assert_eq!(seen.get("stop_attempts"), Some(&json!(3)));
+    assert_eq!(seen.get("_blocked_turn_end_pending"), None);
+
+    // R6 catastrophic bypass, self-clearing (core.py:627-636).
+    let stop = event(HookEventType::Stop, SessionSource::Claude, json!({}));
+    for (claimed, decision) in [(false, HookDecision::Allow), (true, HookDecision::Block)] {
+        let mut pass = gated();
+        let result = run_case(
+            &lifecycle,
+            &stop,
+            &vars(json!({"force_allow_stop": true, "task_claimed": claimed})),
+            &mut pass,
+        )
+        .await
+        .expect("completed fixture bypass");
+        assert_eq!(result.response.decision, decision);
+        assert_eq!(
+            pass.reads[0].variables.get("force_allow_stop"),
+            Some(&json!(false))
+        );
+    }
+
+    // R7 tool failure at the actor's own stop, self-clearing (core.py:640-646).
+    const FAILED: &str = "Rule enforced by Gobby: [tool-failure-recovery]\nA tool just failed. Read the error and recover — do not stop.";
+    let mut pass = ScriptedPass::default();
+    let held = run_case(
+        &lifecycle,
+        &stop,
+        &vars(json!({"tool_block_pending": true})),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture failure stop");
+    assert_eq!(held.response.decision, HookDecision::Block);
+    assert_eq!(held.response.reason.as_deref(), Some(FAILED));
+    assert_eq!(
+        pass.reads[0].variables.get("tool_block_pending"),
+        Some(&json!(false))
+    );
+    let mut pass = ScriptedPass::default();
+    let own = run_case(
+        &lifecycle,
+        &event(
+            HookEventType::SubagentStop,
+            SessionSource::Claude,
+            json!({"agent_id": "fixture-agent"}),
+        ),
+        &vars(json!({"_last_blocked_scopes": {"fixture-agent": {"tool_block_pending": true}}})),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture subagent failure stop");
+    assert_eq!(own.response.decision, HookDecision::Block);
+    assert_eq!(own.response.reason.as_deref(), Some(FAILED));
+    assert_eq!(
+        pass.reads[0].variables.get("_last_blocked_scopes"),
+        Some(&json!({"fixture-agent": {"tool_block_pending": false}}))
+    );
+
+    // R8 response-batched denials and the scoped tool (core.py:427-447, 453-456; block_batching.py).
+    let retry = |source| {
+        event(
+            HookEventType::BeforeTool,
+            source,
+            json!({"tool_name": "Bash", "tool_input": {"command": "fixture"}}),
+        )
+    };
+    let denied = vars(json!({"_last_blocked_tool": "Bash", "consecutive_tool_blocks": 1}));
+    // A CLI with a batch boundary charges one attempt per response.
+    let mut pass = ScriptedPass::default();
+    run_case(
+        &lifecycle,
+        &retry(SessionSource::Claude),
+        &denied,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture retry");
+    let charged = pass.reads[0].variables.clone();
+    assert_eq!(charged.get("consecutive_tool_blocks"), Some(&json!(2)));
+    assert_eq!(
+        charged.get("_last_blocked_batch_counted"),
+        Some(&json!(true))
+    );
+    let mut pass = ScriptedPass::default();
+    run_case(
+        &lifecycle,
+        &retry(SessionSource::Claude),
+        &charged,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture sibling");
+    assert_eq!(
+        pass.reads[0].variables.get("consecutive_tool_blocks"),
+        Some(&json!(2))
+    );
+    let mut pass = ScriptedPass::default();
+    run_case(
+        &lifecycle,
+        &event(
+            HookEventType::PostToolBatch,
+            SessionSource::Claude,
+            json!({}),
+        ),
+        &charged,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture batch close");
+    assert_eq!(
+        pass.reads[0].variables.get("_last_blocked_batch_counted"),
+        Some(&json!(false))
+    );
+    // Without a batch boundary every denial counts.
+    let mut pass = ScriptedPass::default();
+    run_case(&lifecycle, &retry(SessionSource::Codex), &denied, &mut pass)
+        .await
+        .expect("completed fixture retry");
+    let counted = pass.reads[0].variables.clone();
+    assert_eq!(counted.get("consecutive_tool_blocks"), Some(&json!(2)));
+    assert_eq!(counted.get("_last_blocked_batch_counted"), None);
+    let mut pass = ScriptedPass::default();
+    run_case(
+        &lifecycle,
+        &retry(SessionSource::Codex),
+        &counted,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture retry");
+    assert_eq!(
+        pass.reads[0].variables.get("consecutive_tool_blocks"),
+        Some(&json!(3))
+    );
+    // A different tool resets the count.
+    let mut pass = ScriptedPass::default();
+    run_case(
+        &lifecycle,
+        &event(
+            HookEventType::BeforeTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Read", "tool_input": {"file_path": "fixture/notes.txt"}}),
+        ),
+        &denied,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture other tool");
+    assert_eq!(
+        pass.reads[0].variables.get("consecutive_tool_blocks"),
+        Some(&json!(0))
+    );
+
+    // R9 after-tool recovery (core.py:673-674, 693-695; evaluation.py:270-291).
+    let pending = vars(json!({
+        "edit_write_pending": true,
+        "edit_write_pending_process": "fixture-process-a",
+    }));
+    let mut failed = event(
+        HookEventType::AfterTool,
+        SessionSource::Claude,
+        json!({"tool_name": "Write", "canonical_tool_kind": "write", "tool_output": "fixture error"}),
+    );
+    failed.metadata = vars(json!({"is_failure": true}));
+    let mut pass = ScriptedPass::default();
+    run_case(&lifecycle, &failed, &pending, &mut pass)
+        .await
+        .expect("completed fixture failure");
+    let after_failure = pass.reads[0].variables.clone();
+    assert_eq!(after_failure.get("tool_block_pending"), Some(&json!(true)));
+    assert_eq!(after_failure.get("edit_write_pending"), Some(&json!(true)));
+    // A parallel non-write success keeps the mark a failure left.
+    let mut read_ok = event(
+        HookEventType::AfterTool,
+        SessionSource::Claude,
+        json!({"tool_name": "Read", "tool_output": "fixture"}),
+    );
+    read_ok.metadata = vars(json!({"is_failure": false}));
+    let mut pass = ScriptedPass::default();
+    run_case(&lifecycle, &read_ok, &after_failure, &mut pass)
+        .await
+        .expect("completed fixture success");
+    let seen = &pass.reads[0].variables;
+    assert_eq!(seen.get("tool_block_pending"), Some(&json!(false)));
+    assert_eq!(seen.get("edit_write_pending"), Some(&json!(true)));
+    // A successful write clears it.
+    let mut written = event(
+        HookEventType::AfterTool,
+        SessionSource::Claude,
+        json!({"tool_name": "Write", "canonical_tool_kind": "write", "tool_output": "ok"}),
+    );
+    written.metadata = vars(json!({"is_failure": false}));
+    let mut pass = ScriptedPass::default();
+    run_case(&lifecycle, &written, &after_failure, &mut pass)
+        .await
+        .expect("completed fixture write success");
+    let seen = &pass.reads[0].variables;
+    assert_eq!(seen.get("edit_write_pending"), Some(&json!(false)));
+    assert_eq!(seen.get("edit_write_stop_blocks"), Some(&json!(0)));
+    assert_eq!(seen.get("consecutive_tool_blocks"), Some(&json!(0)));
+
+    // R10 no state transfer between parent, sibling and subagent batches
+    // (core.py:419-425; block_batching.py:27-93).
+    let shared = vars(json!({
+        "_last_blocked_tool": "Bash",
+        "consecutive_tool_blocks": 1,
+        "_last_blocked_scopes": {"fixture-agent": {
+            "_last_blocked_tool": "Bash",
+            "consecutive_tool_blocks": 1,
+        }},
+    }));
+    let mut pass = ScriptedPass::default();
+    run_case(
+        &lifecycle,
+        &event(
+            HookEventType::BeforeTool,
+            SessionSource::Claude,
+            json!({"agent_id": "fixture-sibling", "tool_name": "Bash", "tool_input": {"command": "fixture"}}),
+        ),
+        &shared,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture sibling tool");
+    let seen = &pass.reads[0].variables;
+    assert_eq!(seen.get("consecutive_tool_blocks"), Some(&json!(1)));
+    assert_eq!(
+        seen["_last_blocked_scopes"]["fixture-agent"],
+        json!({"_last_blocked_tool": "Bash", "consecutive_tool_blocks": 1})
+    );
+    let mut pass = ScriptedPass::default();
+    run_case(
+        &lifecycle,
+        &event(
+            HookEventType::BeforeTool,
+            SessionSource::Claude,
+            json!({"agent_id": "fixture-agent", "tool_name": "Bash", "tool_input": {"command": "fixture"}}),
+        ),
+        &shared,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture subagent tool");
+    let seen = &pass.reads[0].variables;
+    assert_eq!(seen.get("consecutive_tool_blocks"), Some(&json!(1)));
+    assert_eq!(
+        seen["_last_blocked_scopes"]["fixture-agent"]["consecutive_tool_blocks"],
+        json!(2)
+    );
+
+    // R11 a pending handoff delivery allows the turn end (evaluation.py:547-551, 864-871).
+    let mut pass = gated();
+    let handoff = run_case(
+        &lifecycle,
+        &stop,
+        &vars(json!({"_handoff_turn_end_pending": true})),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture handoff stop");
+    assert_eq!(handoff.response.decision, HookDecision::Allow);
+}
+// Red 9c. Branches of the six native observers that red 9b leaves unpinned. Every expected
+// value is the exact write-set the Python observer assigns, cited by path:line under
+// src/gobby/. At red, `observer_reads::observers` binds `ScriptedObservers::default()`, which
+// answers `Unchanged` with no reads.
+
+fn red9c_warn(used: &str, warn: &str, block: &str) -> String {
+    // workflows/observer_context_usage.py:489-496.
+    format!(
+        "Context is {used} tokens (warn {warn}; block {block}). Prepare a concise structured handoff. This warning repeats every turn and at the configured tool-call cadence."
+    )
+}
+
+fn red9c_block(used: &str, warn: &str, block: &str) -> String {
+    // workflows/observer_context_usage.py:499-507.
+    format!(
+        "Context is {used} tokens (warn {warn}; block {block}). Tool use is blocked until a handoff compacts the session. Call get_tool_schema(server_name=\"gobby-sessions\", tool_name=\"feedback\"), then gobby-sessions:feedback with observations=[] when there is nothing to report. Then call set_handoff last with a bounded handoff."
+    )
+}
+
+fn red9c_vars(value: serde_json::Value) -> Map<String, serde_json::Value> {
+    value.as_object().cloned().expect("fixture object")
+}
+
+// Red 9c. Skill instruction ledgers (workflows/observer_mcp.py:21-48, 51-263).
+#[tokio::test]
+async fn mcp_skill_ledgers_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let skills = |tool: &str, output: serde_json::Value, input: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": "gobby-skills", "mcp_tool": tool, "tool_output": output, "tool_input": input}),
+        )
+    };
+    let none = Map::new();
+
+    // A completed get_skill page credits the skill name (:59-73, :149-178). The result's
+    // mappings are dropped from its summary (:359-365).
+    let loaded = skills(
+        "get_skill",
+        json!({"result": {"skill": {"name": "fixture-skill", "content": "body"}, "page": {"complete": true, "next_cursor": null}}}),
+        json!({}),
+    );
+    let (result, _) = observe(ScriptedReads::default(), Kind::Mcp, &loaded, &none).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {}}},
+            "loaded_skills": ["fixture-skill"],
+        }))
+    );
+
+    // A held truthy non-list ledger becomes a one-item list before the append (:68-73).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &loaded,
+        &red9c_vars(json!({"loaded_skills": "fixture-held"})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {}}},
+            "loaded_skills": ["fixture-held", "fixture-skill"],
+        }))
+    );
+
+    // An incomplete page credits nothing (:160-163).
+    let partial = skills(
+        "get_skill",
+        json!({"result": {"skill": {"name": "fixture-skill", "content": "body"}, "page": {"complete": true, "next_cursor": "c1"}}}),
+        json!({}),
+    );
+    let (result, _) = observe(ScriptedReads::default(), Kind::Mcp, &partial, &none).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {}}},
+        }))
+    );
+
+    // get_skill_file credits the reference identity (:181-193;
+    // skills/instruction_requirements.py:22-41).
+    let reference = |path: &str| {
+        skills(
+            "get_skill_file",
+            json!({"result": {"file": {"skill_name": "fixture-skill", "path": path, "content": "x"}, "page": {"complete": true}}}),
+            json!({}),
+        )
+    };
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &reference("references/fixture.md"),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill_file"]},
+            "mcp_results": {"gobby-skills": {"get_skill_file": {}}},
+            "loaded_skill_references": ["fixture-skill:references/fixture.md"],
+        }))
+    );
+    // A path outside references/ is not an identity (instruction_requirements.py:31-40).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &reference("notes/fixture.md"),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill_file"]},
+            "mcp_results": {"gobby-skills": {"get_skill_file": {}}},
+        }))
+    );
+
+    // A batch page credits only identities whose content ends with their end marker, and
+    // records unavailable identities (:77-96, :107-137).
+    let batch = skills(
+        "get_skill",
+        json!({"result": {
+            "instructions": [
+                {"identity": "fixture-skill", "content": "text<!-- end: fixture-skill -->\n"},
+                {"identity": "fixture-skill:references/a.md", "content": "no marker"},
+            ],
+            "page": {"completed": ["fixture-skill", "fixture-skill:references/a.md"]},
+            "unavailable": [{"identity": "fixture-missing"}, {"identity": ""}],
+        }}),
+        json!({}),
+    );
+    let (result, _) = observe(ScriptedReads::default(), Kind::Mcp, &batch, &none).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {}}},
+            "loaded_skills": ["fixture-skill"],
+            "unavailable_instructions": ["fixture-missing"],
+        }))
+    );
+
+    // An untracked (failed) call records a claimed-task extra the server reports missing
+    // (:42-48, :196-263).
+    let missing = skills(
+        "get_skill",
+        json!({"error": "fixture failure", "error_code": "not_found"}),
+        json!({"arguments": {"name": "fixture-extra"}}),
+    );
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &missing,
+        &red9c_vars(json!({"claimed_task_extra_skills": ["fixture-extra"]})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({"unresolvable_claimed_task_extra_skills": ["fixture-extra"]}))
+    );
+    // Born-passing: a name that is not a claimed extra writes nothing (:207-208).
+    let (result, _) = observe(ScriptedReads::default(), Kind::Mcp, &missing, &none).await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9c. MCP result summaries and their bounds (workflows/observer_mcp.py:266-386).
+#[tokio::test]
+async fn mcp_result_caps_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let call = |server: &str, output: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": server, "mcp_tool": "fixture-tool", "tool_output": output}),
+        )
+    };
+    let none = Map::new();
+
+    // Failure fields first, then keys in order, at most 16 (:349-358).
+    let mut wide = Map::new();
+    for index in 0..20 {
+        wide.insert(format!("fixture-{index:02}"), json!(index));
+    }
+    wide.insert("status".into(), json!("ok"));
+    wide.insert("success".into(), json!(true));
+    let mut summary = Map::from_iter([
+        ("success".to_owned(), json!(true)),
+        ("status".to_owned(), json!("ok")),
+    ]);
+    for index in 0..14 {
+        summary.insert(format!("fixture-{index:02}"), json!(index));
+    }
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-server", json!({"result": wide})),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"fixture-server": ["fixture-tool"]},
+            "mcp_results": {"fixture-server": {"fixture-tool": summary}},
+        }))
+    );
+
+    // Strings over 256 characters, names over 128 and containers are dropped (:357-365).
+    let mut bounded = Map::new();
+    bounded.insert("fixture-long".into(), json!("x".repeat(257)));
+    bounded.insert("fixture-edge".into(), json!("y".repeat(256)));
+    bounded.insert("k".repeat(129), json!(1));
+    bounded.insert("fixture-list".into(), json!([1]));
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-server", json!({"result": bounded})),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"fixture-server": ["fixture-tool"]},
+            "mcp_results": {"fixture-server": {"fixture-tool": {"fixture-edge": "y".repeat(256)}}},
+        }))
+    );
+
+    // A non-mapping result summarizes to {}; a non-mapping output has no result (:277-287,
+    // :344-347).
+    for (output, expected) in [
+        (json!({"result": "fixture text"}), json!({})),
+        (json!("fixture plain"), json!(null)),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::Mcp,
+            &call("fixture-server", output),
+            &none,
+        )
+        .await;
+        assert_eq!(
+            result,
+            changed(json!({
+                "mcp_calls": {"fixture-server": ["fixture-tool"]},
+                "mcp_results": {"fixture-server": {"fixture-tool": expected}},
+            }))
+        );
+    }
+
+    // A call already held in mcp_calls is not reassigned; only the summary is (:294-308, :329).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-server", json!({"result": {"ok": true}})),
+        &red9c_vars(json!({"mcp_calls": {"fixture-server": ["fixture-tool"]}})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({"mcp_results": {"fixture-server": {"fixture-tool": {"ok": true}}}}))
+    );
+
+    // A server name over 128 characters is tracked without a summary (:310-314).
+    let long_server = "s".repeat(129);
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call(&long_server, json!({"result": {"ok": true}})),
+        &none,
+    )
+    .await;
+    let calls = Map::from_iter([(long_server.clone(), json!(["fixture-tool"]))]);
+    assert_eq!(result, changed(json!({"mcp_calls": calls})));
+
+    // Past 64 summaries the oldest are evicted, and an emptied server is removed (:369-386).
+    let mut older = Map::new();
+    for index in 0..63 {
+        older.insert(format!("fixture-tool-{index}"), json!(null));
+    }
+    let held = json!({"mcp_results": {
+        "fixture-a": {"fixture-oldest": null},
+        "fixture-b": older.clone(),
+    }});
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-c", json!({"result": {"ok": true}})),
+        &red9c_vars(held),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"fixture-c": ["fixture-tool"]},
+            "mcp_results": {"fixture-b": older, "fixture-c": {"fixture-tool": {"ok": true}}},
+        }))
+    );
+    // Within one server the first-inserted summary goes first.
+    let mut full = Map::new();
+    for index in 0..64 {
+        full.insert(format!("fixture-tool-{index}"), json!(null));
+    }
+    let mut kept = full.clone();
+    kept.remove("fixture-tool-0");
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-c", json!({"result": {"ok": true}})),
+        &red9c_vars(json!({"mcp_results": {"fixture-a": full}})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"fixture-c": ["fixture-tool"]},
+            "mcp_results": {"fixture-a": kept, "fixture-c": {"fixture-tool": {"ok": true}}},
+        }))
+    );
+
+    // Born-passing: a payload failure is not tracked (:280-292).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-server", json!({"success": false})),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9c. The handoff epoch at an after-tool event
+// (workflows/observer_context_usage.py:164-241, 244-354).
+#[tokio::test]
+async fn handoff_epoch_mid_turn_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe};
+
+    let sessions = |tool: &str, output: serde_json::Value, input: serde_json::Value| {
+        let mut hook = event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": "gobby-sessions", "mcp_tool": tool, "tool_output": output, "tool_input": input}),
+        );
+        // A provider success, normalized into data by the shell observer before :265
+        // (workflows/observer_utils.py:76-89).
+        hook.metadata.insert("is_failure".into(), json!(false));
+        hook
+    };
+    let none = Map::new();
+
+    // get_handoff found resets the epoch (:259-262, :347-354); the band then reads no usage.
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &sessions(
+            "get_handoff",
+            json!({"success": true, "result": {"found": true}}),
+            json!({}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_tool_calls_since_nudge": 0,
+            "context_compact_block_message": "",
+            "context_compact_handoff_unavailable": false,
+            "context_compact_handoff_delivery_failures": 0,
+            "context_compact_unknown_announced": false,
+            "context_compact_handoff_result": null,
+        }))
+    );
+    assert_eq!(reads, vec![ReadCall::Session]);
+
+    // A non-retryable compaction failure marks the handoff unavailable and announces the
+    // failure message once (:213-241, :292-301, :510-517).
+    let (result, _) = observe(
+        ScriptedReads {
+            session: Read::Available(SessionRow {
+                context_used_tokens: Some(210_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Kind::Context,
+        &sessions(
+            "set_handoff",
+            json!({"success": true, "result": {"compacted": false, "reason": "fixture reason", "error_code": "no_compaction_command"}}),
+            json!({}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": "Context is 210k tokens. set_handoff could not compact (fixture reason). Hand off manually or run the CLI's own compact command.",
+            "context_compact_handoff_result": null,
+            "context_compact_handoff_unavailable": true,
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // A pending clear-session attempt gates the band to none without a session read
+    // (:191-194, :303-309, :327-344).
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &sessions(
+            "set_handoff",
+            json!({"success": true, "result": {"queued": true, "command_sent": true, "reason": "", "error": "fixture error"}}),
+            json!({"arguments": {"clear_session": true}}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_handoff_result": {"compacted": null, "reason": "fixture error", "attempt_pending": true},
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+
+    // A provider failure records nothing (:265-266); the band still reads no usage.
+    let mut failed = sessions(
+        "set_handoff",
+        json!({"success": true, "result": {"compacted": true}}),
+        json!({}),
+    );
+    failed.metadata.insert("is_failure".into(), json!(true));
+    let (result, _) = observe(ScriptedReads::default(), Kind::Context, &failed, &none).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+}
+
+// Red 9c. The handoff gate at turn start (workflows/observer_context_usage.py:83-161).
+#[tokio::test]
+async fn handoff_epoch_turn_start_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let reset = json!({
+        "context_compact_guidance_kind": "",
+        "context_compact_guidance_message": "",
+        "context_compact_mid_turn_pressure_band": "none",
+        "context_compact_tool_calls_since_nudge": 0,
+        "context_compact_block_message": "",
+        "context_compact_handoff_unavailable": false,
+        "context_compact_handoff_delivery_failures": 0,
+        "context_compact_unknown_announced": false,
+        "context_compact_handoff_result": null,
+    });
+
+    // A failed handoff with retry guidance announces it and clears the result (:119-127).
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"context_compact_handoff_result": {"compacted": false, "retry_guidance": "fixture retry"}})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "failed",
+            "context_compact_guidance_message": "fixture retry",
+            "context_compact_handoff_result": null,
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+
+    // A delivery failure keeps its result (:124-125).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"context_compact_handoff_result": {"delivery_failed": true, "retry_guidance": "fixture retry"}})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "failed",
+            "context_compact_guidance_message": "fixture retry",
+        }))
+    );
+
+    // A pending handoff resets the epoch (:116-118, :347-354).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"context_compact_handoff_result": {"compacted": true}})),
+    )
+    .await;
+    assert_eq!(result, changed(reset.clone()));
+
+    // An unhosted terminal also resets a pending epoch, then writes the none band (:100-106).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({
+            "native_terminal_hosted": false,
+            "context_compact_handoff_result": {"compacted": true},
+        })),
+    )
+    .await;
+    assert_eq!(result, changed(reset));
+}
+
+// Red 9c. Turn-start context bands and thresholds (workflows/observer_context_usage.py:83-161,
+// 389-423, 489-521).
+#[tokio::test]
+async fn turn_start_context_bands_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let usage = |used: i64, window: Option<i64>| ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(used),
+            context_window: window,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let banded = |band: &str, block: &str, message: String| {
+        changed(json!({
+            "_context_usage_turn_seq": 1,
+            "turns_since_compact": 1,
+            "context_compact_mid_turn_pressure_band": band,
+            "context_compact_block_message": block,
+            "context_compact_guidance_kind": band,
+            "context_compact_guidance_message": message,
+        }))
+    };
+    let none = Map::new();
+
+    // Block writes the block message twice (:155-161, :432-437).
+    let block = red9c_block("260k", "200k", "256k");
+    let (result, _) = observe(usage(260_000, None), Kind::Context, &start, &none).await;
+    assert_eq!(result, banded("block", &block, block.clone()));
+
+    // An unavailable handoff downgrades block to warn (:153-154).
+    let (result, _) = observe(
+        usage(300_000, None),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"context_compact_handoff_unavailable": true})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        banded("warn", "", red9c_warn("300k", "200k", "256k"))
+    );
+
+    // Python round() is half to even: 202.5 rounds to 202 (:520-521).
+    let (result, _) = observe(usage(202_500, None), Kind::Context, &start, &none).await;
+    assert_eq!(
+        result,
+        banded("warn", "", red9c_warn("202k", "200k", "256k"))
+    );
+
+    // A small window scales by the 0.50/0.75 ratios (:407-414).
+    let (result, _) = observe(usage(60_000, Some(100_000)), Kind::Context, &start, &none).await;
+    assert_eq!(result, banded("warn", "", red9c_warn("60k", "50k", "75k")));
+
+    // An extended window uses the extended thresholds (:415-422).
+    let (result, _) = observe(
+        usage(260_000, Some(1_000_000)),
+        Kind::Context,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        banded("warn", "", red9c_warn("260k", "250k", "300k"))
+    );
+
+    // Usage unknown for 10 turns announces once (:138-148).
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"turns_since_compact": 9})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "_context_usage_turn_seq": 1,
+            "turns_since_compact": 10,
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+            "context_compact_guidance_kind": "unknown",
+            "context_compact_guidance_message": "Context usage has been unknown for 10 non-plan turns. Call `gobby-sessions:set_handoff` with `clear_session=false` and a concise structured handoff at the next clean boundary.",
+            "context_compact_unknown_announced": true,
+        }))
+    );
+    assert_eq!(reads, vec![ReadCall::Session]);
+
+    // Plan mode skips the read and writes the none band (:107, :129-131).
+    let (result, reads) = observe(
+        usage(300_000, None),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"plan_mode": true})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+}
+
+// Red 9c. After-tool context pressure (workflows/observer_context_usage.py:164-241).
+#[tokio::test]
+async fn mid_turn_context_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe};
+
+    let tool = event(HookEventType::AfterTool, SessionSource::Claude, json!({}));
+    let usage = |used: i64| ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(used),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let warn = red9c_warn("210k", "200k", "256k");
+    let blank = json!({
+        "context_compact_guidance_kind": "",
+        "context_compact_guidance_message": "",
+    });
+
+    // A failed session read keeps the blank guidance assigned before it (:174-175, :196-199).
+    let (result, reads) = observe(
+        ScriptedReads {
+            session: Read::Unavailable,
+            ..Default::default()
+        },
+        Kind::Context,
+        &tool,
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, changed(blank.clone()));
+    assert_eq!(reads, vec![ReadCall::Session]);
+
+    // A rising band announces and resets the counter (:226-241).
+    let (result, _) = observe(usage(210_000), Kind::Context, &tool, &Map::new()).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": warn.clone(),
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // A held band below the cadence only counts (:231-236).
+    let (result, _) = observe(
+        usage(210_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_tool_calls_since_nudge": 1,
+        })),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 2,
+        }))
+    );
+
+    // The fifth call announces at the default cadence (:29, :234).
+    let (result, _) = observe(
+        usage(210_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_tool_calls_since_nudge": 4,
+        })),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": warn,
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // Block always announces (:234).
+    let block = red9c_block("300k", "200k", "256k");
+    let (result, _) = observe(
+        usage(300_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({"context_compact_mid_turn_pressure_band": "block"})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "block",
+            "context_compact_guidance_message": block.clone(),
+            "context_compact_mid_turn_pressure_band": "block",
+            "context_compact_block_message": block,
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // Below warn resets the counter (:227-229).
+    let (result, _) = observe(
+        usage(1_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({"context_compact_tool_calls_since_nudge": 3})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // Plan mode and a compaction hold write the none band without a read (:187-194).
+    let mut held = event(HookEventType::AfterTool, SessionSource::Claude, json!({}));
+    held.metadata
+        .insert("_compaction_hold_open".into(), json!(true));
+    for (hook, vars) in [(&tool, json!({"mode_level": 0})), (&held, json!({}))] {
+        let (result, reads) = observe(usage(300_000), Kind::Context, hook, &red9c_vars(vars)).await;
+        assert_eq!(
+            result,
+            changed(json!({
+                "context_compact_guidance_kind": "",
+                "context_compact_guidance_message": "",
+                "context_compact_mid_turn_pressure_band": "none",
+                "context_compact_block_message": "",
+                "context_compact_tool_calls_since_nudge": 0,
+            }))
+        );
+        assert_eq!(reads, Vec::new());
+    }
+
+    // An unhosted terminal writes the none band (:179-181).
+    let (result, reads) = observe(
+        usage(300_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({"native_terminal_hosted": false})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+
+    // A stale pending reset is cleared (:187-190, :200-201, :471-478).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({"pending_context_reset": true, "turns_since_compact": 1})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "pending_context_reset": false,
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+}
+
+// Red 9c. Turn-start plan mode from the prompt and its precedence
+// (workflows/observer_plan_mode.py:64-145, 224-273, 320-470).
+#[tokio::test]
+async fn plan_prompt_markers_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe};
+
+    let prompt = |text: &str| {
+        event(
+            HookEventType::BeforeAgent,
+            SessionSource::Claude,
+            json!({"prompt": text}),
+        )
+    };
+    let none = Map::new();
+    let plan = json!({"plan_memory_write_nudge_fired": false, "plan_mode": true, "mode_level": 0});
+    let bypass = json!({"chat_mode": "bypass", "mode_level": 2});
+    let normal = json!({"chat_mode": "normal", "mode_level": 1});
+
+    // A plan indicator in a system reminder; plan is not persisted to chat_mode (:354-361).
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &prompt("<system-reminder>Plan mode is active</system-reminder>"),
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(plan.clone()));
+    assert_eq!(reads, vec![ReadCall::Session]);
+
+    // Conversation history is removed case-insensitively before any marker (:44-47, :329).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &prompt(
+            "<CONVERSATION-HISTORY id=\"x\"><system-reminder>Plan mode is active</system-reminder></conversation-history >\n<chat-mode status=\"act\">",
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(normal.clone()));
+
+    // Each marker family in its order (:363-461).
+    for (text, expected) in [
+        (
+            "<system-reminder>YOLO mode is active</system-reminder>",
+            bypass.clone(),
+        ),
+        (
+            "<system-reminder>Permission mode is default</system-reminder>",
+            normal.clone(),
+        ),
+        (
+            "<system-reminder>Exited Plan Mode</system-reminder>",
+            bypass.clone(),
+        ),
+        ("# Active Approval Mode: Plan", plan.clone()),
+        ("# Active Approval Mode: Execute", bypass.clone()),
+        ("<plan-mode status=\"active\">", plan.clone()),
+        ("<plan-mode status=\"approved\">", bypass.clone()),
+        ("<PLAN-MODE\tdraft>", plan.clone()),
+        ("<chat-mode status=\"yolo\">", bypass.clone()),
+        ("<chat-mode status=\"auto\">", bypass.clone()),
+        ("<chat-mode status=\"act\">", normal.clone()),
+    ] {
+        let (result, _) = observe(ScriptedReads::default(), Kind::Plan, &prompt(text), &none).await;
+        assert_eq!(result, changed(expected), "{text}");
+    }
+
+    // Workflow variables apply, then the markers apply over them (:129-145): chat_mode is
+    // written by the first and kept in the write-set.
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &prompt("<system-reminder>Plan mode is active</system-reminder>"),
+        &red9c_vars(json!({"chat_mode": "normal"})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "chat_mode": "normal",
+            "mode_level": 0,
+            "plan_memory_write_nudge_fired": false,
+            "plan_mode": true,
+        }))
+    );
+
+    // A structured chat_mode wins and is normalized (:93-104, :201-205).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &event(
+            HookEventType::BeforeAgent,
+            SessionSource::Claude,
+            json!({"chat_mode": "Accept-Edits", "prompt": "<plan-mode status=\"active\">"}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(normal));
+
+    // A web-chat session persists its stored mode, plan included (:77-91).
+    let (result, _) = observe(
+        ScriptedReads {
+            session: Read::Available(SessionRow {
+                session_type: "web_chat".into(),
+                chat_mode: Some("plan".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Kind::Plan,
+        &prompt("<chat-mode status=\"act\">"),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "plan_memory_write_nudge_fired": false,
+            "plan_mode": true,
+            "chat_mode": "plan",
+            "mode_level": 0,
+        }))
+    );
+
+    // Born-passing: Codex tool events leave the mode to the transcript (:169-170).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &event(
+            HookEventType::BeforeTool,
+            SessionSource::Codex,
+            json!({"permission_mode": "plan"}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9c. Git commit recognition through the commit observer, with no working directory
+// (workflows/observer_commits.py:49-96, 145-186; workflows/git_commit_parsing.py:52-188).
+#[tokio::test]
+async fn commit_recognition_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let shell = |command: &str, output: &str| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Bash", "tool_input": {"command": command}, "tool_output": output}),
+        )
+    };
+    let committed = changed(json!({"task_has_commits": true, "_found_work_fix_commit_turn": true}));
+    let none = Map::new();
+    let line = "[main abc1234] fixture\n 1 file changed";
+
+    // Commands the parser reports, each with commit output (:157-175).
+    for command in [
+        "git commit -m fixture",
+        "cd fixture && git commit -am fixture",
+        "git -C fixture commit -m fixture",
+        "git -c user.name=fixture commit -m fixture",
+        "/usr/bin/git --no-pager commit -m fixture",
+        "FIXTURE=1 git commit -m fixture",
+        "bash -c 'git commit -m fixture'",
+        "echo $(git commit -m fixture)",
+        "echo git commit",
+        // Unscannable: the quote-stripped fallback finds a git word (git_commit_parsing.py:70-84).
+        "git commit -m 'unterminated",
+    ] {
+        let (result, reads) = observe(
+            ScriptedReads::default(),
+            Kind::Commit,
+            &shell(command, line),
+            &none,
+        )
+        .await;
+        assert_eq!(result, committed, "{command}");
+        assert_eq!(reads, Vec::new());
+    }
+
+    // A provider success with plain output is the fallback credit (:177-185).
+    let mut succeeded = shell("git commit -m fixture", " 1 file changed");
+    succeeded.metadata.insert("is_failure".into(), json!(false));
+    let (result, _) = observe(ScriptedReads::default(), Kind::Commit, &succeeded, &none).await;
+    assert_eq!(result, committed);
+
+    // close_task with a commit sha and a closed result links the commit (:49-96;
+    // observer_utils.py:15-28).
+    let close = |output: serde_json::Value, input: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": "gobby-tasks", "mcp_tool": "close_task", "tool_input": input, "tool_output": output}),
+        )
+    };
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &close(
+            json!({"result": {"closed": true}}),
+            json!({"arguments": {"commit_sha": "abc1234"}}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, committed);
+
+    // A truthy non-mapping tool_input raises inside detect_commit_link (:67-68), an observer
+    // failure (observer_dispatch.py:78-89).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &close(json!({"result": {"closed": true}}), json!("fixture text")),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // Born-passing: commands the parser does not report (git_commit_parsing.py:147-188).
+    for command in [
+        "git status",
+        "git log --grep commit",
+        "gitk commit",
+        "git -C commit status",
+        "# git commit -m fixture",
+        "cd fixture",
+        "echo 'unterminated",
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::Commit,
+            &shell(command, line),
+            &none,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{command}");
+    }
+
+    // Born-passing: a provider failure (:151-153), a no-op commit under success (:44-45), and
+    // close_task without a closed result (:79).
+    let mut failed = shell("git commit -m fixture", line);
+    failed.metadata.insert("is_failure".into(), json!(true));
+    let mut nothing = shell("git commit -m fixture", "nothing added to commit");
+    nothing.metadata.insert("is_failure".into(), json!(false));
+    let open = close(
+        json!({"result": {}}),
+        json!({"arguments": {"commit_sha": "abc1234"}}),
+    );
+    for hook in [&failed, &nothing, &open] {
+        let (result, _) = observe(ScriptedReads::default(), Kind::Commit, hook, &none).await;
+        assert_eq!(result, ObserverResult::Unchanged);
+    }
+}
+
+// Red 9c; red 9d pop ruling 09c34504 (reverses O2). The terminal observer's leading pop
+// (workflows/observer_terminal_hosting.py:10) emits nothing: Python never persists a top-level
+// pop (workflows/hooks.py:838-852), so the stored value survives the early returns.
+#[tokio::test]
+async fn terminal_pop_emits_nothing_on_early_returns() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, SessionRow, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let held = red9c_vars(json!({"native_terminal_hosted": true}));
+    let web_chat = || {
+        Read::Available(SessionRow {
+            session_type: "web_chat".into(),
+            ..Default::default()
+        })
+    };
+
+    // A held key and a non-terminal session: the pop emits nothing (:10, :16-17).
+    let (result, _) = observe(
+        ScriptedReads {
+            session: web_chat(),
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &held,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+
+    // A held key with no session row: the pop emits nothing (:16-17).
+    let (result, _) = observe(ScriptedReads::default(), Kind::Terminal, &start, &held).await;
+    assert_eq!(result, ObserverResult::Unchanged);
+
+    // A failed session read is the observer's failure (:16; observer_dispatch.py:78-89).
+    let (result, _) = observe(
+        ScriptedReads {
+            session: Read::Unavailable,
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &held,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // Born-passing: an absent key and no session row write nothing.
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Terminal,
+        &start,
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+// Red 9c, ruling S2. Observers read by the verified driver session id, never by the event's raw
+// `metadata._platform_session_id` (Python reads by the latter: workflows/hooks.py:302). Without
+// a driver id they read nothing and write nothing.
+
+// Red 9c (S2). The id every read asks for is the driver id passed in.
+#[tokio::test]
+async fn observer_reads_ask_the_verified_session_id() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe_as};
+    use uuid::Uuid;
+
+    let verified = Uuid::from_u128(777);
+    let raw = Uuid::from_u128(999);
+    let mut start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    start
+        .metadata
+        .insert("_platform_session_id".into(), json!(raw.to_string()));
+
+    // Terminal hosting reads the session row, then the live target
+    // (workflows/observer_terminal_hosting.py:16-20).
+    let (result, reads, asked) = observe_as(
+        ScriptedReads {
+            session: Read::Available(SessionRow {
+                session_type: "terminal".into(),
+                ..Default::default()
+            }),
+            terminal_live: Read::Available(true),
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(result, changed(json!({"native_terminal_hosted": true})));
+    assert_eq!(asked, vec![verified, verified]);
+    assert!(!asked.contains(&raw));
+    assert_eq!(reads, vec![ReadCall::Session, ReadCall::TerminalLive]);
+
+    // Context usage reads the session row (workflows/observer_context_usage.py:109-110, 357-364).
+    let (result, _, asked) = observe_as(
+        ScriptedReads {
+            session: Read::Available(SessionRow {
+                context_used_tokens: Some(210_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Kind::Context,
+        &start,
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "_context_usage_turn_seq": 1,
+            "turns_since_compact": 1,
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+        }))
+    );
+    assert_eq!(asked, vec![verified]);
+
+    // Plan resolution loads the session first (workflows/observer_plan_mode.py:71).
+    let (_, _, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &start,
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(asked, vec![verified]);
+}
+
+// Red 9c (S2). BORN-PASSING: without a driver id no observer reads or writes, so every kind
+// is `Unchanged` with no read and no id asked, whatever the event and reads would give.
+#[tokio::test]
+async fn observers_without_a_driver_session_read_nothing() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, SessionRow, event, observe_as};
+
+    let scripted = || ScriptedReads {
+        session: Read::Available(SessionRow {
+            session_type: "terminal".into(),
+            context_used_tokens: Some(300_000),
+            transcript_path: Some("fixture/rollout.jsonl".into()),
+            ..Default::default()
+        }),
+        terminal_live: Read::Available(true),
+        transcript: Read::Available(
+            "{\"type\":\"user\",\"message\":{\"content\":\"[Request interrupted by user]\"}}\n"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            Kind::Terminal,
+            event(HookEventType::BeforeAgent, SessionSource::Claude, json!({})),
+        ),
+        (
+            Kind::Context,
+            event(HookEventType::BeforeAgent, SessionSource::Claude, json!({})),
+        ),
+        (
+            Kind::Plan,
+            event(
+                HookEventType::BeforeTool,
+                SessionSource::Claude,
+                json!({"permission_mode": "plan"}),
+            ),
+        ),
+        (
+            Kind::Interrupt,
+            event(
+                HookEventType::Stop,
+                SessionSource::Claude,
+                json!({"transcript_path": "fixture/claude.jsonl"}),
+            ),
+        ),
+        (
+            Kind::Commit,
+            event(
+                HookEventType::AfterTool,
+                SessionSource::Claude,
+                json!({"tool_name": "Bash", "tool_input": {"command": "git commit -m fixture"}, "tool_output": "[main abc1234] fixture"}),
+            ),
+        ),
+        (
+            Kind::Mcp,
+            event(
+                HookEventType::AfterTool,
+                SessionSource::Claude,
+                json!({"mcp_server": "fixture-server", "mcp_tool": "fixture-tool", "tool_output": {"result": {"ok": true}}}),
+            ),
+        ),
+    ];
+    let held = red9c_vars(json!({"native_terminal_hosted": true}));
+    for (kind, hook) in &cases {
+        let (result, reads, asked) = observe_as(scripted(), *kind, hook, &held, None).await;
+        assert_eq!(result, ObserverResult::Unchanged, "{kind:?}");
+        assert_eq!(reads, Vec::new(), "{kind:?}");
+        assert_eq!(asked, Vec::<uuid::Uuid>::new(), "{kind:?}");
+    }
+}
+
+// Red 9c (S2). The staged-delivery handoff record (workflows/observer_context_usage.py:268-290)
+// binds to the verified driver id. DIFFERENCE: Python compares the payload's session with
+// `event.metadata.get("_platform_session_id")` (:274); under ruling S2 the raw metadata id
+// never binds.
+#[tokio::test]
+async fn staged_handoff_binds_the_verified_session() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ReadCall, ScriptedReads, changed, event, observe_as};
+    use uuid::Uuid;
+
+    let verified = Uuid::from_u128(777);
+    let raw = Uuid::from_u128(999);
+    let staged = |payload_session: Uuid| {
+        let mut hook = event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({
+                "mcp_server": "gobby-sessions",
+                "mcp_tool": "set_handoff",
+                "tool_input": {},
+                "tool_output": {"success": true, "result": {
+                    "handoff_staged": true,
+                    "delivery_pending": true,
+                    "attempt_id": "fixture-attempt",
+                    "session_id": payload_session.to_string(),
+                    "clear_session": false,
+                }},
+            }),
+        );
+        // A provider success (workflows/observer_utils.py:76-89), and an unverified raw id.
+        hook.metadata.insert("is_failure".into(), json!(false));
+        hook.metadata
+            .insert("_platform_session_id".into(), json!(raw.to_string()));
+        hook
+    };
+
+    // The payload names the verified session: the staged record is written (:268-290), and its
+    // pending delivery gates the band to none with no session read (:191-194, :316-321).
+    let (result, reads, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::Context,
+        &staged(verified),
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_handoff_result": {
+                "handoff_staged": true,
+                "delivery_pending": true,
+                "attempt_id": "fixture-attempt",
+                "clear_session": false,
+            },
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+    assert_eq!(asked, Vec::<Uuid>::new());
+
+    // The payload names only the raw metadata id: no record (Python would record it, :274).
+    // The band then reads the verified session and finds no usage (:196-205).
+    let (result, reads, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::Context,
+        &staged(raw),
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+    assert_eq!(reads, vec![ReadCall::Session]);
+    assert_eq!(asked, vec![verified]);
+
+    // A delivery failure already held for the same attempt keeps it (:277-283); the failed
+    // gate then reads the session and finds no usage.
+    let (result, _, _) = observe_as(
+        ScriptedReads::default(),
+        Kind::Context,
+        &staged(verified),
+        &red9c_vars(json!({"context_compact_handoff_result": {
+            "delivery_failed": true,
+            "attempt_id": "fixture-attempt",
+        }})),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+}
+
+// Red 9d (ruling 1b0ed9c1). The lifecycle reports every write it makes, equal values included;
+// the driver filters against its loaded snapshot afterwards (green 12). These helpers are the
+// reset write-sets, plus `extra`.
+fn red9d_merge(
+    base: serde_json::Value,
+    extra: serde_json::Value,
+) -> Map<String, serde_json::Value> {
+    let mut merged = red9c_vars(base);
+    merged.extend(red9c_vars(extra));
+    merged
+}
+
+/// The turn-start reset and initial discovery when no blocked turn end is pending and servers
+/// are not yet listed (core.py:458-479; blocked_tool_recovery.py:208-214;
+/// block_batching.py:126-128).
+fn red9d_turn_start(extra: serde_json::Value) -> Map<String, serde_json::Value> {
+    red9d_merge(
+        json!({
+            "consecutive_tool_blocks": 0,
+            "_last_blocked_tool": "",
+            "_last_blocked_rule_name": "",
+            "_last_blocked_reason": "",
+            "_last_blocked_recovery_conditions": [],
+            "_last_blocked_batch_counted": false,
+            "tool_block_pending": false,
+            "stop_attempts": 0,
+            "_block_reasons_shown": [],
+            "servers_listed": true,
+        }),
+        extra,
+    )
+}
+
+/// The after-tool success reset of one block scope (evaluation.py:284-287).
+fn red9d_after_tool_reset(extra: serde_json::Value) -> Map<String, serde_json::Value> {
+    red9d_merge(
+        json!({
+            "tool_block_pending": false,
+            "_last_blocked_tool": "",
+            "_last_blocked_rule_name": "",
+            "_last_blocked_reason": "",
+            "_last_blocked_recovery_conditions": [],
+            "_last_blocked_batch_counted": false,
+            "consecutive_tool_blocks": 0,
+        }),
+        extra,
+    )
+}
+
+// Red 9d. The turn-start write-set is reported whole, whatever the snapshot holds; the reset
+// stays flat for a subagent context (core.py:458-479).
+#[tokio::test]
+async fn turn_start_write_set_is_reported_whole() {
+    use gobby_workflows::event::SessionSource;
+    use lifecycle_rewrite::{Seams, subject as seams_subject};
+    use observer_reads::event;
+
+    let lifecycle = seams_subject(Seams::default());
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+
+    // An empty snapshot: all ten writes.
+    let mut pass = ScriptedPass::default();
+    let fresh = run_case(&lifecycle, &start, &Map::new(), &mut pass)
+        .await
+        .expect("completed fixture turn start");
+    assert_eq!(fresh.eager_changes, red9d_turn_start(json!({})));
+
+    // A snapshot already holding the nine reset values: still all ten writes.
+    let mut settled = red9d_turn_start(json!({}));
+    settled.remove("servers_listed");
+    let mut pass = ScriptedPass::default();
+    let again = run_case(&lifecycle, &start, &settled, &mut pass)
+        .await
+        .expect("completed fixture turn start");
+    assert_eq!(again.eager_changes, red9d_turn_start(json!({})));
+
+    // A blocked turn end keeps its attempts and shown reasons, and listed servers are not
+    // listed again: those three keys are not written. The top-level pop of
+    // `_blocked_turn_end_pending` (core.py:459) emits nothing (pop ruling 09c34504).
+    let blocked = red9c_vars(json!({
+        "_blocked_turn_end_pending": true,
+        "stop_attempts": 3,
+        "_block_reasons_shown": ["fixture"],
+        "servers_listed": true,
+    }));
+    let mut pass = ScriptedPass::default();
+    let held = run_case(&lifecycle, &start, &blocked, &mut pass)
+        .await
+        .expect("completed fixture turn start");
+    let mut kept = red9d_turn_start(json!({}));
+    for key in ["stop_attempts", "_block_reasons_shown", "servers_listed"] {
+        kept.remove(key);
+    }
+    assert_eq!(held.eager_changes, kept);
+    assert_eq!(held.response.metadata.get("mcp_calls"), None);
+
+    // A subagent context with its own scope: the flat ten, and no scope write.
+    let scoped = red9c_vars(json!({
+        "_last_blocked_scopes": {"fixture-agent": {
+            "consecutive_tool_blocks": 2,
+            "tool_block_pending": true,
+        }},
+    }));
+    let agent_start = event(
+        HookEventType::BeforeAgent,
+        SessionSource::Claude,
+        json!({"agent_id": "fixture-agent"}),
+    );
+    let mut pass = ScriptedPass::default();
+    let own = run_case(&lifecycle, &agent_start, &scoped, &mut pass)
+        .await
+        .expect("completed fixture subagent turn start");
+    assert_eq!(own.eager_changes, red9d_turn_start(json!({})));
+}
+
+// Red 9d. The after-tool success reset is reported whole for the issuing context's block scope
+// (evaluation.py:270-291; event_utils.py:186-190). Scoped, it is one whole
+// `_last_blocked_scopes` value, the nested process-token pop included.
+#[tokio::test]
+async fn after_tool_success_reset_is_reported_whole() {
+    use gobby_workflows::event::SessionSource;
+    use lifecycle_rewrite::{Seams, subject as seams_subject};
+    use observer_reads::event;
+
+    let lifecycle = seams_subject(Seams::default());
+    let succeeded = |data: serde_json::Value| {
+        let mut hook = event(HookEventType::AfterTool, SessionSource::Claude, data);
+        hook.metadata = red9c_vars(json!({"is_failure": false}));
+        hook
+    };
+    let read = json!({"tool_name": "Read", "tool_output": "fixture"});
+    let write = json!({"tool_name": "Write", "canonical_tool_kind": "write", "tool_output": "ok"});
+
+    // Flat, on an empty snapshot: the seven reset writes.
+    let mut pass = ScriptedPass::default();
+    let fresh = run_case(&lifecycle, &succeeded(read.clone()), &Map::new(), &mut pass)
+        .await
+        .expect("completed fixture success");
+    assert_eq!(fresh.eager_changes, red9d_after_tool_reset(json!({})));
+
+    // Flat, already reset: still the seven writes.
+    let reset = red9d_after_tool_reset(json!({}));
+    let mut pass = ScriptedPass::default();
+    let again = run_case(&lifecycle, &succeeded(read.clone()), &reset, &mut pass)
+        .await
+        .expect("completed fixture success");
+    assert_eq!(again.eager_changes, red9d_after_tool_reset(json!({})));
+
+    // Flat, a successful write also settles the edit/write mark. The flat token pop
+    // (event_utils.py:190) emits nothing (pop ruling 09c34504).
+    let pending = red9c_vars(json!({
+        "edit_write_pending": true,
+        "edit_write_pending_process": "fixture-process-a",
+        "edit_write_stop_blocks": 1,
+    }));
+    let settled = red9d_after_tool_reset(json!({
+        "edit_write_pending": false,
+        "edit_write_stop_blocks": 0,
+    }));
+    let mut pass = ScriptedPass::default();
+    let written = run_case(&lifecycle, &succeeded(write.clone()), &pending, &mut pass)
+        .await
+        .expect("completed fixture write success");
+    assert_eq!(written.eager_changes, settled);
+
+    // Flat, a non-write success after a failure leaves the mark unwritten.
+    let failed_turn = red9c_vars(json!({
+        "tool_block_pending": true,
+        "edit_write_pending": true,
+        "edit_write_pending_process": "fixture-process-a",
+    }));
+    let mut pass = ScriptedPass::default();
+    let kept = run_case(
+        &lifecycle,
+        &succeeded(read.clone()),
+        &failed_turn,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture success");
+    assert_eq!(
+        kept.eager_changes.get("tool_block_pending"),
+        Some(&json!(false))
+    );
+    assert_eq!(kept.eager_changes.get("edit_write_pending"), None);
+
+    // Scoped write: one whole `_last_blocked_scopes` value; the flat variables are not written.
+    let mut scoped_write = write;
+    scoped_write["agent_id"] = json!("fixture-agent");
+    let scoped = red9c_vars(json!({
+        "_last_blocked_scopes": {"fixture-agent": {
+            "edit_write_pending": true,
+            "edit_write_pending_process": "fixture-process-a",
+            "edit_write_stop_blocks": 1,
+        }},
+    }));
+    let mut pass = ScriptedPass::default();
+    let own = run_case(&lifecycle, &succeeded(scoped_write), &scoped, &mut pass)
+        .await
+        .expect("completed fixture subagent write success");
+    assert_eq!(
+        own.eager_changes,
+        red9c_vars(json!({"_last_blocked_scopes": {"fixture-agent": settled}}))
+    );
+
+    // Scoped, already reset: still one whole `_last_blocked_scopes` write.
+    let mut scoped_read = read;
+    scoped_read["agent_id"] = json!("fixture-agent");
+    let scoped_reset = red9c_vars(json!({"_last_blocked_scopes": {"fixture-agent": reset}}));
+    let mut pass = ScriptedPass::default();
+    let own_again = run_case(
+        &lifecycle,
+        &succeeded(scoped_read),
+        &scoped_reset,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture subagent success");
+    assert_eq!(own_again.eager_changes, scoped_reset);
+}
+
+// Red 9d (ruling 98321e8a, option A). Dispatching the terminal kind removes
+// `native_terminal_hosted` from the view, and only the view, before that observer runs
+// (observer_terminal_hosting.py:10; observer_dispatch.py:91-99). Later observers and the pass
+// see it absent unless the observer wrote it, whatever the observer returns; eager_changes
+// does not carry the removal. An event that does not dispatch the terminal kind leaves the
+// view untouched.
+#[tokio::test]
+async fn terminal_dispatch_removes_hosting_from_the_view_only() {
+    const HOSTED: &str = "native_terminal_hosted";
+    let stored_false = Map::from_iter([(HOSTED.into(), json!(false))]);
+    let cases = [
+        // (terminal result, event, view after the terminal kind, eager_changes value)
+        (
+            ObserverResult::Unchanged,
+            HookEventType::BeforeAgent,
+            None,
+            None,
+        ),
+        (
+            ObserverResult::Failed,
+            HookEventType::BeforeAgent,
+            None,
+            None,
+        ),
+        (
+            note(HOSTED, json!(true)),
+            HookEventType::BeforeAgent,
+            Some(json!(true)),
+            Some(json!(true)),
+        ),
+        (
+            ObserverResult::Unchanged,
+            HookEventType::AfterTool,
+            Some(json!(false)),
+            None,
+        ),
+    ];
+    for (terminal, kind, view, written) in cases {
+        let observers = Arc::new(ScriptedObservers::new([(Kind::Terminal, terminal)]));
+        let lifecycle = subject(observers.clone());
+        let mut pass = ScriptedPass::default();
+        let outcome = run_case(&lifecycle, &hook(kind), &stored_false, &mut pass)
+            .await
+            .expect("completed fixture hosting case");
+        let context = observers
+            .reads()
+            .into_iter()
+            .find(|read| read.kind == Kind::Context)
+            .map(|read| read.variables.get(HOSTED).cloned());
+        assert_eq!(context, Some(view.clone()), "{kind:?}");
+        let passed = pass
+            .reads
+            .first()
+            .map(|read| read.variables.get(HOSTED).cloned());
+        assert_eq!(passed, Some(view), "{kind:?}");
+        assert_eq!(
+            outcome.eager_changes.get(HOSTED).cloned(),
+            written,
+            "{kind:?}"
+        );
+    }
+}
+
+// Red 9e. The authored-merge read is owed (plan-drift D3). With a working directory and a lone
+// command the closed grammar names (workflows/git_lone_command.py:14-27), Python reads HEAD and
+// HEAD^2 (workflows/observer_commits.py:99-142). Native writes the commit credit (:170-174) and
+// never `_authored_merge_commits`; Python writes the same when that HEAD read yields nothing.
+#[tokio::test]
+async fn owed_merge_read_writes_only_the_commit_credit() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let shell = |command: &str, output: &str| {
+        let mut call = event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Bash", "tool_input": {"command": command}, "tool_output": output}),
+        );
+        call.cwd = Some("fixture/repo".into());
+        call
+    };
+    let none = Map::new();
+
+    // A credited lone commit (:170-174, :115-125): the credit only.
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &shell(
+            "git commit -m 'fixture'",
+            "[main abc1234] fixture\n 1 file changed",
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({"task_has_commits": true, "_found_work_fix_commit_turn": true}))
+    );
+    assert!(reads.is_empty());
+
+    // A clean lone merge is the owed read itself (:128-142, :157-159): nothing is written.
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &shell(
+            "git merge --no-ff fixture-branch",
+            "Merge made by the 'ort' strategy.\n",
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9e. link_commit and auto_link_commits credit a commit on any envelope that is not a
+// failure (workflows/observer_commits.py:49-79, 82-96).
+#[tokio::test]
+async fn commit_link_tools_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let tasks =
+        |data: serde_json::Value| event(HookEventType::AfterTool, SessionSource::Claude, data);
+    let committed = changed(json!({"task_has_commits": true, "_found_work_fix_commit_turn": true}));
+    let none = Map::new();
+
+    // A result envelope, and no output at all (`or {}`), both credit (:72-79).
+    for data in [
+        json!({"mcp_server": "gobby-tasks", "mcp_tool": "link_commit", "tool_output": {"result": {"linked": true}}}),
+        json!({"mcp_server": "gobby-tasks", "mcp_tool": "auto_link_commits"}),
+    ] {
+        let (result, _) =
+            observe(ScriptedReads::default(), Kind::Commit, &tasks(data), &none).await;
+        assert_eq!(result, committed);
+    }
+
+    // A truthy non-mapping `arguments` raises inside detect_commit_link (:68), an observer
+    // failure (observer_dispatch.py:78-89).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &tasks(json!({
+            "mcp_server": "gobby-tasks",
+            "mcp_tool": "close_task",
+            "tool_input": {"arguments": "fixture text"},
+            "tool_output": {"result": {"closed": true}},
+        })),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // Born-passing: an error status and an errored result credit nothing (:73-78).
+    for data in [
+        json!({"mcp_server": "gobby-tasks", "mcp_tool": "link_commit", "tool_output": {"status": "error"}}),
+        json!({"mcp_server": "gobby-tasks", "mcp_tool": "auto_link_commits", "tool_output": {"result": {"error": "fixture failure"}}}),
+    ] {
+        let (result, _) =
+            observe(ScriptedReads::default(), Kind::Commit, &tasks(data), &none).await;
+        assert_eq!(result, ObserverResult::Unchanged);
+    }
+}
+
+// Red 9e. The Codex interrupt from rollout markers, and a Claude user-rejected tool denial
+// (sessions/transcript_interrupt.py:58-82, 124-156, 186-197).
+#[tokio::test]
+async fn codex_and_denial_interrupts_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, changed, event, observe};
+
+    let aborted = r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#;
+    let started = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+    let user = r#"{"type":"response_item","payload":{"type":"message","role":"user"}}"#;
+    let assistant = r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#;
+    let denied = r#"{"type":"user","toolDenialKind":"user-rejected","message":{"role":"user","content":[{"type":"tool_result","content":"x"}]}}"#;
+    let result_only = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"x"}]}}"#;
+    let stop = |source: SessionSource| {
+        event(
+            HookEventType::Stop,
+            source,
+            json!({"transcript_path": "fixture/rollout.jsonl"}),
+        )
+    };
+    let transcript = |text: String| ScriptedReads {
+        transcript: Read::Available(text),
+        ..Default::default()
+    };
+    let interrupted = |flag: bool| changed(json!({"turn_interrupt_initiated": flag}));
+    let none = Map::new();
+
+    // An abort then a task start ends the event markers (:124-134, :138-140).
+    let (result, reads) = observe(
+        transcript([aborted, started].join("\n")),
+        Kind::Interrupt,
+        &stop(SessionSource::Codex),
+        &none,
+    )
+    .await;
+    assert_eq!(result, interrupted(true));
+    assert_eq!(
+        reads,
+        vec![ReadCall::Transcript {
+            path: "fixture/rollout.jsonl".into(),
+            tail: Some(256 * 1024)
+        }]
+    );
+
+    for (source, lines, expected) in [
+        // A task start present: only the event markers decide (:139-140).
+        (SessionSource::Codex, vec![started, aborted], false),
+        // No task start: a user response item is the prompt (:142-156).
+        (SessionSource::Codex, vec![aborted, user], true),
+        (SessionSource::Codex, vec![aborted, assistant], false),
+        // A user-rejected denial is an interrupt even over a tool result (:64-65); without
+        // it the tool-result record is skipped (:80-81).
+        (SessionSource::Claude, vec![denied], true),
+        (SessionSource::Claude, vec![result_only], false),
+    ] {
+        let (result, _) = observe(
+            transcript(lines.join("\n")),
+            Kind::Interrupt,
+            &stop(source),
+            &none,
+        )
+        .await;
+        assert_eq!(result, interrupted(expected), "{lines:?}");
+    }
+}
+
+// Red 9e. A truthy MCP server or tool name that is not a string raises in Python, an observer
+// failure (workflows/observer_mcp.py:266-314; observer_dispatch.py:78-89). Each fixture holds
+// a ledger so the raise comes before any write.
+#[tokio::test]
+async fn mcp_non_string_names_fail() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, event, observe};
+
+    let call = |server: serde_json::Value, tool: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": server, "mcp_tool": tool, "tool_output": {"result": {"ok": true}}}),
+        )
+    };
+
+    // An unhashable server name raises at the held ledger's lookup (:301).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call(json!(["fixture"]), json!("fixture-tool")),
+        &red9c_vars(json!({"mcp_calls": {}})),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // A held integer tool name is not appended again (:307); its len() raises (:310-312).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call(json!("fixture-server"), json!(7)),
+        &red9c_vars(json!({"mcp_calls": {"fixture-server": [7]}})),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // Born-passing: a falsy name is not tracked (:29-30).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call(json!(0), json!("fixture-tool")),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9e. Skill results behind proxy envelopes, and requested names from JSON-string arguments
+// (workflows/observer_mcp.py:140-168, 226-263).
+#[tokio::test]
+async fn mcp_skill_unwrapping_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let skills = |tool: &str, output: serde_json::Value, input: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": "gobby-skills", "mcp_tool": tool, "tool_output": output, "tool_input": input}),
+        )
+    };
+    let none = Map::new();
+
+    // structuredContent is unwrapped (:167); with no result key the summary is null (:287,
+    // :342-347).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &skills(
+            "get_skill",
+            json!({"structuredContent": {"skill": {"name": "fixture-skill", "content": "x"}, "page": {"complete": true}}}),
+            json!({}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": null}},
+            "loaded_skills": ["fixture-skill"],
+        }))
+    );
+
+    // An isError result is a failed instruction (:140-146, :155-156) but a tracked call
+    // (:279-289), so nothing is credited.
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &skills(
+            "get_skill",
+            json!({"result": {"isError": true, "skill": {"name": "fixture-skill", "content": "x"}, "page": {"complete": true}}}),
+            json!({}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {"isError": true}}},
+        }))
+    );
+
+    // `args` as a JSON string names the requested skill (:230-235).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &skills(
+            "get_skill",
+            json!({"error": "fixture failure", "error_code": "not_found"}),
+            json!({"args": "{\"name\": \"fixture-extra\"}"}),
+        ),
+        &red9c_vars(json!({"claimed_task_extra_skills": ["fixture-extra"]})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({"unresolvable_claimed_task_extra_skills": ["fixture-extra"]}))
+    );
+
+    // `arguments` as a JSON string names a reference identity (:243-249), and not_found is
+    // read through structuredContent (:254-263).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &skills(
+            "get_skill_file",
+            json!({"error": "fixture failure", "structuredContent": {"error_code": "not_found"}}),
+            json!({"arguments": "{\"name\": \"fixture-skill\", \"path\": \"references/a.md\"}"}),
+        ),
+        &red9c_vars(json!({"claimed_task_extra_skills": ["fixture-skill:references/a.md"]})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(
+            json!({"unresolvable_claimed_task_extra_skills": ["fixture-skill:references/a.md"]})
+        )
+    );
+}
+
+// Red 9e. Parser paths reached through the commit observer: eval, an unquoted heredoc's
+// substitution, the nesting limit and the unscannable fallback
+// (workflows/git_commit_parsing.py:57-84, 366-380).
+#[tokio::test]
+async fn commit_parser_paths_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let shell = |command: &str| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Bash", "tool_input": {"command": command}, "tool_output": "[main abc1234] fixture"}),
+        )
+    };
+    let committed = changed(json!({"task_has_commits": true, "_found_work_fix_commit_turn": true}));
+    let groups = |count: usize| format!("{}true{}", "( ".repeat(count), " )".repeat(count));
+    let none = Map::new();
+
+    for command in [
+        // eval hands its words to a nested parse (:373).
+        "eval 'git commit -m fixture'".to_owned(),
+        // An unquoted heredoc's substitution is parsed (:66-68).
+        "cat <<EOF\n$(git commit -m fixture)\nEOF".to_owned(),
+        // A body past the nesting limit is a commit (:58-59).
+        groups(25),
+        // An unscannable command with `$` or a backtick may commit (:70-84).
+        "echo $fixture 'unterminated".to_owned(),
+        "echo `fixture` 'unterminated".to_owned(),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::Commit,
+            &shell(&command),
+            &none,
+        )
+        .await;
+        assert_eq!(result, committed, "{command}");
+    }
+
+    // Born-passing: a quoted heredoc is data (:67), and 24 groups stay within the limit (:58).
+    for command in [
+        "cat <<'EOF'\n$(git commit -m fixture)\nEOF".to_owned(),
+        groups(24),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::Commit,
+            &shell(&command),
+            &none,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{command}");
+    }
+}
+
+// Red 9e. Turn sequencing at turn start (workflows/observer_context_usage.py:93, 133, 136,
+// 448-468).
+#[tokio::test]
+async fn context_turn_sequence_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, SessionRow, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let usage = || ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(1_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let quiet = |extra: serde_json::Value| {
+        let mut entries = red9c_vars(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }));
+        entries.extend(red9c_vars(extra));
+        ObserverResult::Changed(entries)
+    };
+
+    for (held, expected) in [
+        // The fallback counter: this turn is 3 + 1, three past the compaction (:448-468).
+        (
+            json!({"_context_usage_turn_seq": 3, "last_compacted_turn_seq": 1}),
+            json!({"_context_usage_turn_seq": 4, "turns_since_compact": 3}),
+        ),
+        // A parent sequence wins and the fallback counter is not recorded (:451-452, :458).
+        (
+            json!({"parent_turn_seq": 6, "_context_usage_turn_seq": 3, "last_compacted_turn_seq": 2}),
+            json!({"turns_since_compact": 5}),
+        ),
+        // A compaction ahead of this turn floors at zero (:465-466).
+        (
+            json!({"last_compacted_turn_seq": 9}),
+            json!({"_context_usage_turn_seq": 1, "turns_since_compact": 0}),
+        ),
+    ] {
+        let (result, _) = observe(usage(), Kind::Context, &start, &red9c_vars(held)).await;
+        assert_eq!(result, quiet(expected));
+    }
+}
+
+// Red 9e. A configured tool-call cadence, and a non-positive one taking the default of 5
+// (workflows/observer_context_usage.py:29, 402-404, 533-535, 226-241).
+#[tokio::test]
+async fn context_nudge_cadence_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ContextConfig, Read, ScriptedReads, SessionRow, changed, event, observe};
+
+    let tool = event(HookEventType::AfterTool, SessionSource::Claude, json!({}));
+    let every = |calls: i64| ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(210_000),
+            ..Default::default()
+        }),
+        config: Some(ContextConfig {
+            warn_every_tool_calls: Some(calls),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let held = red9c_vars(json!({
+        "context_compact_mid_turn_pressure_band": "warn",
+        "context_compact_tool_calls_since_nudge": 1,
+    }));
+
+    // The second call reaches a cadence of 2 and announces (:231-241).
+    let (result, _) = observe(every(2), Kind::Context, &tool, &held).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // A cadence of 0 takes the default 5, so the second call only counts (:231-236).
+    let (result, _) = observe(every(0), Kind::Context, &tool, &held).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 2,
+        }))
+    );
+}
+
+// Red 9e. Python value parsing: int() of a float truncates, int() of text takes whitespace, a
+// sign and single underscores and refuses the rest (workflows/observer_context_usage.py:524-530),
+// and bytes.splitlines() ends a line at a bare carriage return
+// (sessions/transcript_interrupt.py:43).
+#[tokio::test]
+async fn observer_value_parsing_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, SessionRow, changed, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let usage = || ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(1_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // int(11.9) is 11 and int(" +1_0 ") is 10: this turn is 12, two past the compaction.
+    let (result, _) = observe(
+        usage(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"parent_turn_seq": 11.9, "last_compacted_turn_seq": " +1_0 "})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "turns_since_compact": 2,
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+
+    // An unparseable compaction sequence falls back to the stored count, int("4") + 1.
+    for last in ["1.5", "1__0"] {
+        let (result, _) = observe(
+            usage(),
+            Kind::Context,
+            &start,
+            &red9c_vars(json!({"last_compacted_turn_seq": last, "turns_since_compact": "4"})),
+        )
+        .await;
+        assert_eq!(
+            result,
+            changed(json!({
+                "context_compact_guidance_kind": "",
+                "context_compact_guidance_message": "",
+                "_context_usage_turn_seq": 1,
+                "turns_since_compact": 5,
+                "context_compact_mid_turn_pressure_band": "none",
+                "context_compact_block_message": "",
+            })),
+            "{last}"
+        );
+    }
+
+    // Two Codex markers split only by a carriage return are two records.
+    let (result, _) = observe(
+        ScriptedReads {
+            transcript: Read::Available(
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\r{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}".into(),
+            ),
+            ..Default::default()
+        },
+        Kind::Interrupt,
+        &event(
+            HookEventType::Stop,
+            SessionSource::Codex,
+            json!({"transcript_path": "fixture/rollout.jsonl"}),
+        ),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, changed(json!({"turn_interrupt_initiated": true})));
+}
+
+// Turn-prompt red. The turn start resets the found-work turn flags and keeps the first
+// non-blank prompt string, stripped (workflows/found_work_gate.py:172-183); the capture runs
+// on the turn start only (workflows/observer_dispatch.py:24-26, :168-169).
+#[tokio::test]
+async fn turn_prompt_capture_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe, observe_as};
+
+    let start =
+        |data: serde_json::Value| event(HookEventType::BeforeAgent, SessionSource::Claude, data);
+    let captured = |prompt: &str| {
+        changed(json!({
+            "_current_user_prompt": prompt,
+            "_found_work_owner_handoff_turn": false,
+            "_found_work_fix_commit_turn": false,
+        }))
+    };
+    let held = red9c_vars(json!({
+        "_current_user_prompt": "fixture earlier ask",
+        "_found_work_owner_handoff_turn": true,
+        "_found_work_fix_commit_turn": true,
+    }));
+
+    // Keys are tried in order; a blank or non-string value falls through to the next (:177-182).
+    let cases = [
+        (json!({"prompt_text": "  fixture ask\n"}), "fixture ask"),
+        (
+            json!({"prompt_text": "fixture first", "prompt": "fixture second"}),
+            "fixture first",
+        ),
+        (
+            json!({"prompt_text": " \t", "prompt": 7, "user_prompt": " fixture third "}),
+            "fixture third",
+        ),
+        (json!({"prompt": "fixture second"}), "fixture second"),
+        // `str.strip` takes the separators U+001C to U+001F, which `char::is_whitespace`
+        // does not; a separator-only prompt is blank.
+        (
+            json!({"prompt_text": "\u{1c}\u{1f}", "prompt": "\u{1d}fixture ask\u{1e}"}),
+            "fixture ask",
+        ),
+    ];
+    for (data, prompt) in cases {
+        let (result, reads) = observe(
+            ScriptedReads::default(),
+            Kind::TurnPrompt,
+            &start(data.clone()),
+            &held,
+        )
+        .await;
+        assert_eq!(result, captured(prompt), "{data}");
+        assert!(reads.is_empty());
+    }
+
+    // No prompt still resets all three keys (:174-176).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::TurnPrompt,
+        &start(json!({})),
+        &held,
+    )
+    .await;
+    assert_eq!(result, captured(""));
+
+    // Born-passing: any other event, and no verified session id (ruling S2), write nothing.
+    for kind in [
+        HookEventType::SessionStart,
+        HookEventType::AfterTool,
+        HookEventType::Stop,
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::TurnPrompt,
+            &event(
+                kind,
+                SessionSource::Claude,
+                json!({"prompt": "fixture ask"}),
+            ),
+            &held,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{kind:?}");
+    }
+    let (result, _, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::TurnPrompt,
+        &start(json!({"prompt": "fixture ask"})),
+        &held,
+        None,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert!(asked.is_empty());
+}
+
+// Found-work red. After a tool, an MCP or shell call bumps the activity revision, and a
+// successful gobby-agents send_message marks the turn's owner handoff
+// (workflows/found_work_gate.py:186-215); the capture runs after a tool only
+// (workflows/observer_dispatch.py:138-158).
+#[tokio::test]
+async fn found_work_handoff_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe, observe_as};
+
+    let after = |data: serde_json::Value, is_failure: Option<bool>| {
+        let mut hook = event(HookEventType::AfterTool, SessionSource::Claude, data);
+        if let Some(is_failure) = is_failure {
+            hook.metadata.insert("is_failure".into(), json!(is_failure));
+        }
+        hook
+    };
+    let none = Map::new();
+    let shell = json!({"tool_name": "Bash", "tool_input": {"command": "true"}});
+
+    // The revision counts from the held integer; Python's bool is an int, and any other
+    // held value restarts at 1 (:198-201).
+    for (held, next) in [
+        (json!(null), 1),
+        (json!(4), 5),
+        (json!(true), 2),
+        (json!(false), 1),
+        (json!("4"), 1),
+        (json!(2.0), 1),
+    ] {
+        let variables = if held.is_null() {
+            none.clone()
+        } else {
+            red9c_vars(json!({"_found_work_activity_revision": held}))
+        };
+        let (result, reads) = observe(
+            ScriptedReads::default(),
+            Kind::FoundWork,
+            &after(shell.clone(), None),
+            &variables,
+        )
+        .await;
+        assert_eq!(
+            result,
+            changed(json!({"_found_work_activity_revision": next})),
+            "{held}"
+        );
+        assert!(reads.is_empty());
+    }
+
+    // Any truthy mcp_server counts, and so does a shell alias; only a gobby-agents
+    // send_message that succeeds marks the handoff (:202-215).
+    let revision_only = changed(json!({"_found_work_activity_revision": 1}));
+    for (data, is_failure) in [
+        (json!({"tool_name": "exec_command"}), None),
+        (
+            json!({"mcp_server": "gobby-tasks", "mcp_tool": "send_message"}),
+            Some(false),
+        ),
+        (json!({"mcp_server": 7, "tool_name": "Read"}), None),
+        (
+            json!({"mcp_server": "gobby-agents", "mcp_tool": "list_agents"}),
+            Some(false),
+        ),
+        (
+            json!({"mcp_server": "gobby-agents", "mcp_tool": "send_message"}),
+            Some(true),
+        ),
+        (
+            json!({"mcp_server": "gobby-agents", "mcp_tool": "send_message"}),
+            None,
+        ),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::FoundWork,
+            &after(data.clone(), is_failure),
+            &none,
+        )
+        .await;
+        assert_eq!(result, revision_only, "{data} {is_failure:?}");
+    }
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::FoundWork,
+        &after(
+            json!({"mcp_server": "gobby-agents", "mcp_tool": "send_message"}),
+            Some(false),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "_found_work_activity_revision": 1,
+            "_found_work_owner_handoff_turn": true,
+        }))
+    );
+
+    // Born-passing: a call that is neither MCP nor shell, any other event, and no verified
+    // session id (ruling S2) write nothing (:195-197).
+    for data in [
+        json!({"tool_name": "Read"}),
+        json!({"mcp_server": "", "tool_name": "Edit"}),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::FoundWork,
+            &after(data.clone(), None),
+            &none,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{data}");
+    }
+    for kind in [
+        HookEventType::BeforeTool,
+        HookEventType::BeforeAgent,
+        HookEventType::Stop,
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::FoundWork,
+            &event(kind, SessionSource::Claude, shell.clone()),
+            &none,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{kind:?}");
+    }
+    let (result, _, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::FoundWork,
+        &after(shell.clone(), None),
+        &none,
+        None,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert!(asked.is_empty());
+}
+
+// Task-binding cleanup dispatch red. The cleanup runs on the six turn and session boundaries
+// only, after Interrupt and after Terminal where Terminal runs, before Plan
+// (workflows/observer_dispatch.py:91-107; task_tool_bindings.py:194-204). Observer pair 4a:
+// the claimed-task reconcile (:127-136) runs on SessionStart and the two turn-end events,
+// AfterAgent and Stop (StopFailure is not one, :29-31), after Plan (:113-122) and before the
+// task-claim tracking (:139-149).
+#[tokio::test]
+async fn task_bindings_dispatch_on_boundary_events() {
+    for (kind, expected) in [
+        (
+            HookEventType::Stop,
+            vec![
+                Kind::Interrupt,
+                Kind::TaskBindings,
+                Kind::Plan,
+                Kind::ClaimedTasks,
+            ],
+        ),
+        (
+            HookEventType::AfterAgent,
+            vec![
+                Kind::Interrupt,
+                Kind::TaskBindings,
+                Kind::Plan,
+                Kind::ClaimedTasks,
+            ],
+        ),
+        (
+            HookEventType::StopFailure,
+            vec![Kind::Interrupt, Kind::TaskBindings],
+        ),
+        (
+            HookEventType::BeforeAgent,
+            vec![
+                Kind::Interrupt,
+                Kind::Terminal,
+                Kind::TaskBindings,
+                Kind::TurnPrompt,
+                Kind::Plan,
+                Kind::Context,
+            ],
+        ),
+        (
+            HookEventType::Interrupt,
+            vec![Kind::Interrupt, Kind::TaskBindings],
+        ),
+        (
+            HookEventType::SessionEnd,
+            vec![Kind::Interrupt, Kind::TaskBindings],
+        ),
+        (
+            HookEventType::SessionStart,
+            vec![Kind::Interrupt, Kind::Terminal, Kind::ClaimedTasks],
+        ),
+        (HookEventType::BeforeTool, vec![Kind::Interrupt, Kind::Plan]),
+    ] {
+        let observers = Arc::new(ScriptedObservers::default());
+        let lifecycle = subject(observers.clone());
+        let mut pass = ScriptedPass::default();
+        let _ = run_case(&lifecycle, &hook(kind), &Map::new(), &mut pass).await;
+        let order: Vec<_> = observers.reads().iter().map(|read| read.kind).collect();
+        assert_eq!(order, expected, "{kind:?}");
+    }
+}
+
+// Task-binding cleanup red. At a turn or session boundary the cleanup retires abandoned tool
+// bindings, their git operation reservations and their shell snapshots in one locked
+// mutation, then re-reads the bindings into the view (task_tool_bindings.py:185-208,
+// :382-432; git_operation_ownership.py:64-93). The re-read persists only when it differs
+// from the held value (workflows/hooks.py:688, :835-850). The helpers below run the one
+// observer kind over a scripted store and return its result, the store after it, and the
+// store calls.
+
+const TASK_BINDING_KEYS: [&str; 5] = [
+    "task_tool_bindings",
+    "task_tool_turn",
+    "git_operation_ownership",
+    "claimed_shell_snapshots",
+    "worktree_shell_calls",
+];
+
+/// The cleanup's two store calls: the locked mutation, then the bindings re-read.
+fn task_binding_store_calls() -> Vec<observer_reads::ReadCall> {
+    vec![
+        observer_reads::ReadCall::Mutate {
+            keys: TASK_BINDING_KEYS.map(String::from).to_vec(),
+        },
+        observer_reads::ReadCall::Subset {
+            keys: vec!["task_tool_bindings".into()],
+        },
+    ]
+}
+
+fn task_binding_reads(variables: serde_json::Value) -> observer_reads::ScriptedReads {
+    observer_reads::ScriptedReads {
+        stored: std::sync::Mutex::new(variables.as_object().cloned().expect("fixture object")),
+        ..Default::default()
+    }
+}
+
+fn task_binding_event(kind: HookEventType) -> gobby_workflows::event::HookEvent {
+    observer_reads::event(
+        kind,
+        gobby_workflows::event::SessionSource::Claude,
+        json!({}),
+    )
+}
+
+async fn task_binding_cleanup(
+    reads: observer_reads::ScriptedReads,
+    hook: &gobby_workflows::event::HookEvent,
+    held: &Map<String, serde_json::Value>,
+) -> (
+    ObserverResult,
+    serde_json::Value,
+    Vec<observer_reads::ReadCall>,
+) {
+    let reads = Arc::new(reads);
+    let result = observer_reads::observers(reads.clone())
+        .observe(
+            Kind::TaskBindings,
+            hook,
+            held,
+            Some(observer_reads::FIXTURE_SESSION),
+        )
+        .await;
+    let after = serde_json::Value::Object(reads.stored.lock().expect("fixture stored").clone());
+    (result, after, reads.calls())
+}
+
+/// A foreground, a background, an abandoned, a finished, a not-quite-true and a non-object
+/// binding.
+fn task_binding_mix() -> serde_json::Value {
+    json!({
+        "fixture:fg": {"pending": true},
+        "fixture:bg": {"pending": true, "background": true},
+        "fixture:gone": {"abandoned": true},
+        "fixture:done": {"pending": false},
+        "fixture:one": {"pending": 1, "background": true},
+        "fixture:odd": "not a call",
+    })
+}
+
+/// What a prompt, interrupt or turn end keeps of the mix.
+fn task_binding_survivors() -> serde_json::Value {
+    json!({
+        "fixture:bg": {"pending": true, "background": true},
+        "fixture:gone": {"abandoned": true},
+    })
+}
+
+// A pending background call crosses prompt, interrupt and turn end, and an abandoned call
+// every boundary but session end. Pending and background must be JSON true; a non-object
+// binding is dropped. Every boundary but a prompt ends the turn marker (:390-420). An
+// undeclared key is untouched. Rows after the first first execute at green.
+#[tokio::test]
+async fn task_bindings_cleanup_keeps_by_boundary() {
+    for (kind, kept, turn_kept) in [
+        (HookEventType::BeforeAgent, task_binding_survivors(), true),
+        (HookEventType::Stop, task_binding_survivors(), false),
+        (HookEventType::AfterAgent, task_binding_survivors(), false),
+        (HookEventType::StopFailure, task_binding_survivors(), false),
+        (HookEventType::Interrupt, task_binding_survivors(), false),
+        (HookEventType::SessionEnd, json!({}), false),
+    ] {
+        let (result, after, calls) = task_binding_cleanup(
+            task_binding_reads(json!({
+                "task_tool_bindings": task_binding_mix(),
+                "task_tool_turn": {"fixture": "turn"},
+                "fixture_other": "kept",
+            })),
+            &task_binding_event(kind),
+            &Map::new(),
+        )
+        .await;
+        assert_eq!(
+            result,
+            ObserverResult::Changed(Map::from_iter([(
+                "task_tool_bindings".into(),
+                kept.clone()
+            )])),
+            "{kind:?}"
+        );
+        let mut expected = json!({"task_tool_bindings": kept, "fixture_other": "kept"});
+        if turn_kept {
+            expected["task_tool_turn"] = json!({"fixture": "turn"});
+        }
+        assert_eq!(after, expected, "{kind:?}");
+        assert_eq!(calls, task_binding_store_calls(), "{kind:?}");
+    }
+}
+
+// The re-read persists only when it differs from the held value (hooks.py:835-850): an equal
+// re-read is Unchanged though the store was cleaned, and a differing one is Changed.
+#[tokio::test]
+async fn task_bindings_cleanup_rereads_only_a_difference() {
+    let held = red9c_vars(json!({"task_tool_bindings": task_binding_survivors()}));
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        &task_binding_event(HookEventType::BeforeAgent),
+        &held,
+    )
+    .await;
+    assert_eq!(
+        after,
+        json!({"task_tool_bindings": task_binding_survivors()})
+    );
+    assert_eq!(calls, task_binding_store_calls());
+    assert_eq!(result, ObserverResult::Unchanged);
+
+    let held = red9c_vars(json!({"task_tool_bindings": {"fixture:stale": {"pending": true}}}));
+    let (result, _, _) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        &task_binding_event(HookEventType::BeforeAgent),
+        &held,
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": task_binding_survivors()}))
+    );
+}
+
+// A non-object bindings value reads as no calls: with nothing to retire nothing is written
+// and the value comes back as stored, and a turn end rewrites it as an empty map. An empty
+// store writes nothing and re-reads nothing to assign.
+#[tokio::test]
+async fn task_bindings_cleanup_non_object_and_empty_store() {
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": "fixture text"})),
+        &task_binding_event(HookEventType::BeforeAgent),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": "fixture text"}))
+    );
+    assert_eq!(after, json!({"task_tool_bindings": "fixture text"}));
+    assert_eq!(calls, task_binding_store_calls());
+
+    let (result, after, _) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": "fixture text", "task_tool_turn": 1})),
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": {}}))
+    );
+    assert_eq!(after, json!({"task_tool_bindings": {}}));
+
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({})),
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(calls, task_binding_store_calls());
+    assert_eq!(after, json!({}));
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Reservations of calls no kept binding owns are cancelled: a prior proof is restored, a
+// pending one with none is dropped, an idle one stays, and pending is truthy rather than JSON
+// true. A non-object entry is skipped.
+#[tokio::test]
+async fn task_bindings_cleanup_retires_operations() {
+    let live = json!({"fixture:live": {"pending": true, "background": true}});
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({
+            "task_tool_bindings": live,
+            "git_operation_ownership": {
+                "root-live": {"call_id": "live", "pending": true},
+                "root-gone": {"call_id": "gone", "pending": true},
+                "root-prior": {
+                    "call_id": "prior",
+                    "pending": "yes",
+                    "previous": {"call_id": "older", "pending": false},
+                },
+                "root-idle": {"call_id": "idle", "pending": false},
+                "root-odd": "not an entry",
+            },
+        })),
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(
+        after["git_operation_ownership"],
+        json!({
+            "root-live": {"call_id": "live", "pending": true},
+            "root-prior": {"call_id": "older", "pending": false},
+            "root-idle": {"call_id": "idle", "pending": false},
+            "root-odd": "not an entry",
+        })
+    );
+    assert_eq!(after["task_tool_bindings"], live);
+    assert_eq!(calls, task_binding_store_calls());
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": live}))
+    );
+}
+
+// Shell snapshots keep only the live call ids, and a non-object snapshot value is left alone.
+// A retirement alone is enough to write.
+#[tokio::test]
+async fn task_bindings_cleanup_prunes_shell_snapshots() {
+    let (result, after, _) = task_binding_cleanup(
+        task_binding_reads(json!({
+            "task_tool_bindings": {"fixture:live": {"pending": true, "background": true}},
+            "claimed_shell_snapshots": {"live": 1, "old": 2},
+            "worktree_shell_calls": "not a map",
+        })),
+        &task_binding_event(HookEventType::BeforeAgent),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(after["claimed_shell_snapshots"], json!({"live": 1}));
+    assert_eq!(after["worktree_shell_calls"], json!("not a map"));
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": {
+            "fixture:live": {"pending": true, "background": true},
+        }}))
+    );
+}
+
+// A reservation without a call_id (KeyError) or with an unhashable one (TypeError) raises
+// inside the mutation: the observer fails, nothing is written and nothing is re-read.
+#[tokio::test]
+async fn task_bindings_cleanup_raising_reservation_fails() {
+    for entry in [
+        json!({"pending": true}),
+        json!({"call_id": ["x"], "pending": true}),
+    ] {
+        let variables = json!({
+            "task_tool_bindings": {"fixture:fg": {"pending": true}},
+            "git_operation_ownership": {"root": entry},
+        });
+        let (result, after, calls) = task_binding_cleanup(
+            task_binding_reads(variables.clone()),
+            &task_binding_event(HookEventType::Stop),
+            &Map::new(),
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Failed, "{entry}");
+        assert_eq!(after, variables, "{entry}");
+        assert_eq!(calls, task_binding_store_calls()[..1].to_vec(), "{entry}");
+    }
+}
+
+// A store that raises fails the observer: on the mutation nothing is re-read, and a failed
+// re-read comes after the cleanup was written.
+#[tokio::test]
+async fn task_bindings_cleanup_store_failure_fails() {
+    let (result, after, calls) = task_binding_cleanup(
+        observer_reads::ScriptedReads {
+            mutate: observer_reads::Read::Unavailable,
+            ..task_binding_reads(json!({"task_tool_bindings": task_binding_mix()}))
+        },
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+    assert_eq!(after, json!({"task_tool_bindings": task_binding_mix()}));
+    assert_eq!(calls, task_binding_store_calls()[..1].to_vec());
+
+    let (result, after, calls) = task_binding_cleanup(
+        observer_reads::ScriptedReads {
+            subset: observer_reads::Read::Unavailable,
+            ..task_binding_reads(json!({"task_tool_bindings": task_binding_mix()}))
+        },
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+    assert_eq!(
+        after,
+        json!({"task_tool_bindings": task_binding_survivors()})
+    );
+    assert_eq!(calls, task_binding_store_calls());
+}
+
+// A false subagent marker does not skip the cleanup (task_tool_bindings.py:192).
+#[tokio::test]
+async fn task_bindings_cleanup_false_subagent_marker_proceeds() {
+    let mut hook = task_binding_event(HookEventType::Stop);
+    hook.metadata
+        .insert("_native_subagent_binding".into(), json!(false));
+    let (result, _, calls) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        &hook,
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": task_binding_survivors()}))
+    );
+    assert_eq!(calls, task_binding_store_calls());
+}
+
+// Born passing: a native subagent binding is skipped (:192), any other event called directly
+// makes no store call (:194-204), and with no verified session id (ruling S2) nothing is
+// asked. Each holds at red, where the kind is still Unchanged.
+#[tokio::test]
+async fn task_bindings_cleanup_born_passing_controls() {
+    let mut subagent = task_binding_event(HookEventType::Stop);
+    subagent
+        .metadata
+        .insert("_native_subagent_binding".into(), json!(true));
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        &subagent,
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert_eq!(after, json!({"task_tool_bindings": task_binding_mix()}));
+    assert!(calls.is_empty());
+
+    for kind in [
+        HookEventType::SessionStart,
+        HookEventType::BeforeTool,
+        HookEventType::AfterTool,
+    ] {
+        let (result, after, calls) = task_binding_cleanup(
+            task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+            &task_binding_event(kind),
+            &Map::new(),
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{kind:?}");
+        assert_eq!(
+            after,
+            json!({"task_tool_bindings": task_binding_mix()}),
+            "{kind:?}"
+        );
+        assert!(calls.is_empty(), "{kind:?}");
+    }
+
+    let (result, _, asked) = observer_reads::observe_as(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        Kind::TaskBindings,
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+        None,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert!(asked.is_empty());
+}
+
+// Observer pair 4a red: the claimed-task reconcile (workflows/observers.py:292-388) without its
+// lineage-preservation arm, which is pair 4b, and without the extra-skill refresh (:388), which
+// is its own pair. It rehydrates the found-work arm from the
+// session's task links, drops a held claim the store no longer gives this session, rebuilds
+// the claims from the store when none are held, and keeps `active_task_id` only for a held
+// claim. A key is Changed only when its new value differs from the held one
+// (workflows/hooks.py:842). Changed maps compare as maps: their key order is Python's dict
+// write order and is not pinned. The helpers run the one observer kind over scripted reads.
+
+fn claimed_owner() -> String {
+    observer_reads::FIXTURE_SESSION.to_string()
+}
+
+/// 2026-01-01T00:00:00Z plus `micros`.
+fn claimed_time(micros: i64) -> time::OffsetDateTime {
+    time::OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("fixture time")
+        + time::Duration::microseconds(micros)
+}
+
+fn claimed_task(id: &str, owner: Option<&str>, closed: bool) -> observer_reads::TaskRow {
+    observer_reads::TaskRow {
+        id: id.into(),
+        claimed_by_session_id: owner.map(String::from),
+        closed_at: closed.then(|| claimed_time(0)),
+        ..Default::default()
+    }
+}
+
+fn claimed_link(action: &str, at: Option<time::OffsetDateTime>) -> observer_reads::TaskLink {
+    observer_reads::TaskLink {
+        action: action.into(),
+        link_created_at: at,
+    }
+}
+
+/// The values the reconcile writes when no claim is held, overridden by `entries`; a row
+/// sees only the keys it changes.
+fn claimed_held(entries: serde_json::Value) -> Map<String, serde_json::Value> {
+    let mut held = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {},
+        "task_claimed": false,
+        "active_task_id": null,
+    }));
+    held.extend(red9c_vars(entries));
+    held
+}
+
+/// Scripted reads answering `tasks` by id, with no links and no stored claims.
+fn claimed_reads(tasks: Vec<observer_reads::TaskRow>) -> observer_reads::ScriptedReads {
+    observer_reads::ScriptedReads {
+        tasks: tasks
+            .into_iter()
+            .map(|task| (task.id.clone(), observer_reads::Read::Available(task)))
+            .collect(),
+        claimed_tasks: observer_reads::Read::Available(Vec::new()),
+        task_links: observer_reads::Read::Available(Vec::new()),
+        ..Default::default()
+    }
+}
+
+async fn claimed_reconcile(
+    reads: observer_reads::ScriptedReads,
+    held: &Map<String, serde_json::Value>,
+) -> (ObserverResult, Vec<observer_reads::ReadCall>) {
+    observer_reads::observe(
+        reads,
+        Kind::ClaimedTasks,
+        &task_binding_event(HookEventType::Stop),
+        held,
+    )
+    .await
+}
+
+fn claimed_task_call(id: &str) -> observer_reads::ReadCall {
+    observer_reads::ReadCall::Task { id: id.into() }
+}
+
+// A held claim stays only while its task is open and owned by this session; an escalated
+// task stays (state_semantics.py:175-177). A missing task, a closed one and an unowned one
+// are dropped whatever the lineage (observers.py:328-363). The refresh's second task read
+// belongs to the extra-skill pair, so each held claim is read once here.
+#[tokio::test]
+async fn claimed_tasks_prune_drops_unheld_claims() {
+    let owner = claimed_owner();
+    let mut escalated = claimed_task("fixture-task-escalated", Some(&owner), false);
+    escalated.is_escalated = true;
+    escalated.escalated_at = Some(claimed_time(0));
+    let held = claimed_held(json!({
+        "claimed_tasks": {
+            "fixture-task-own": "#1",
+            "fixture-task-missing": "#2",
+            "fixture-task-closed": "#3",
+            "fixture-task-unowned": "#4",
+            "fixture-task-escalated": "#5",
+        },
+        "task_claimed": true,
+    }));
+    let (result, calls) = claimed_reconcile(
+        claimed_reads(vec![
+            claimed_task("fixture-task-own", Some(&owner), false),
+            claimed_task("fixture-task-closed", Some(&owner), true),
+            claimed_task("fixture-task-unowned", None, false),
+            escalated,
+        ]),
+        &held,
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({
+            "claimed_tasks": {"fixture-task-own": "#1", "fixture-task-escalated": "#5"},
+        }))
+    );
+    assert_eq!(
+        calls,
+        vec![
+            observer_reads::ReadCall::TaskLinks,
+            claimed_task_call("fixture-task-own"),
+            claimed_task_call("fixture-task-missing"),
+            claimed_task_call("fixture-task-closed"),
+            claimed_task_call("fixture-task-unowned"),
+            claimed_task_call("fixture-task-escalated"),
+        ]
+    );
+}
+
+/// One table row's observation: its label, result and store calls.
+type ClaimedRow = (String, ObserverResult, Vec<observer_reads::ReadCall>);
+
+/// A row's expected result: `Unchanged` for an empty write-set, else `Changed`.
+fn claimed_result(entries: serde_json::Value) -> ObserverResult {
+    let entries = entries.as_object().cloned().expect("fixture object");
+    if entries.is_empty() {
+        ObserverResult::Unchanged
+    } else {
+        ObserverResult::Changed(entries)
+    }
+}
+
+/// The store calls of a reconcile with no held claim: the links, then the owned-task list.
+fn claimed_rebuild_calls() -> Vec<observer_reads::ReadCall> {
+    vec![
+        observer_reads::ReadCall::TaskLinks,
+        observer_reads::ReadCall::ClaimedTasks,
+    ]
+}
+
+// With no claim held, the claims are rebuilt from the tasks the store says this session
+// owns: `#seq` when the sequence number is truthy, else the first eight characters of the id;
+// a sole claim becomes the active task (observers.py:364-384). Every row's result and calls
+// are collected and asserted once against the full table.
+#[tokio::test]
+async fn claimed_tasks_rebuild_from_owned_tasks() {
+    let numbered = |id: &str, seq_num: Option<i64>| observer_reads::TaskRow {
+        seq_num,
+        ..claimed_task(id, Some(&claimed_owner()), false)
+    };
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, owned, written) in [
+        (
+            "three claims",
+            vec![
+                numbered("fixture-task-a", Some(7)),
+                numbered("fixture-task-b", None),
+                numbered("other-task-c", Some(0)),
+            ],
+            json!({
+                "claimed_tasks": {
+                    "fixture-task-a": "#7",
+                    "fixture-task-b": "fixture-",
+                    "other-task-c": "other-ta",
+                },
+                "task_claimed": true,
+            }),
+        ),
+        (
+            "sole claim",
+            vec![numbered("fixture-task-a", Some(7))],
+            json!({
+                "claimed_tasks": {"fixture-task-a": "#7"},
+                "task_claimed": true,
+                "active_task_id": "fixture-task-a",
+            }),
+        ),
+    ] {
+        let (result, calls) = claimed_reconcile(
+            observer_reads::ScriptedReads {
+                claimed_tasks: observer_reads::Read::Available(owned),
+                ..claimed_reads(Vec::new())
+            },
+            &claimed_held(json!({})),
+        )
+        .await;
+        observed.push((label.into(), result, calls));
+        expected.push((
+            label.into(),
+            claimed_result(written),
+            claimed_rebuild_calls(),
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// `active_task_id` stays only when it is a string naming a held claim, else it is cleared
+// (task_claim_state.py:299-308). Every row's result and calls are collected and asserted once
+// against the full table; the row whose result is Unchanged differs at red in its calls.
+#[tokio::test]
+async fn claimed_tasks_keep_active_only_when_claimed() {
+    let owner = claimed_owner();
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (active, written) in [
+        (json!("fixture-task-gone"), json!({"active_task_id": null})),
+        (json!(7), json!({"active_task_id": null})),
+        (json!("fixture-task-own"), json!({})),
+    ] {
+        let held = claimed_held(json!({
+            "claimed_tasks": {"fixture-task-own": "#1"},
+            "task_claimed": true,
+            "active_task_id": active,
+        }));
+        let (result, calls) = claimed_reconcile(
+            claimed_reads(vec![claimed_task("fixture-task-own", Some(&owner), false)]),
+            &held,
+        )
+        .await;
+        observed.push((active.to_string(), result, calls));
+        expected.push((
+            active.to_string(),
+            claimed_result(written),
+            vec![
+                observer_reads::ReadCall::TaskLinks,
+                claimed_task_call("fixture-task-own"),
+            ],
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// The found-work arm is rehydrated from the earliest claimed or closed link that carries a
+// time, written as Python's isoformat (+00:00, microseconds only when non-zero), and only when
+// the held arm does not parse (found_work_gate.py:55-93). Every row's result and calls are
+// collected and asserted once against the full table; the row whose result is Unchanged
+// differs at red in its calls.
+#[tokio::test]
+async fn claimed_tasks_arm_found_work_from_task_links() {
+    let links = |closed_micros: i64| {
+        vec![
+            claimed_link("worked_on", Some(claimed_time(0))),
+            claimed_link("claimed", Some(claimed_time(2_000_000))),
+            claimed_link("closed", Some(claimed_time(closed_micros))),
+            claimed_link("claimed", None),
+        ]
+    };
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (held_arm, closed_micros, written) in [
+        (
+            json!(null),
+            1_123_456,
+            json!({"_found_work_gate_armed_at": "2026-01-01T00:00:01.123456+00:00"}),
+        ),
+        (
+            json!("not a time"),
+            1_000_000,
+            json!({"_found_work_gate_armed_at": "2026-01-01T00:00:01+00:00"}),
+        ),
+        (
+            json!(5),
+            1_000_000,
+            json!({"_found_work_gate_armed_at": "2026-01-01T00:00:01+00:00"}),
+        ),
+        (json!("2025-06-01T00:00:00Z"), 1_000_000, json!({})),
+    ] {
+        let (result, calls) = claimed_reconcile(
+            observer_reads::ScriptedReads {
+                task_links: observer_reads::Read::Available(links(closed_micros)),
+                ..claimed_reads(Vec::new())
+            },
+            &claimed_held(json!({"_found_work_gate_armed_at": held_arm})),
+        )
+        .await;
+        observed.push((held_arm.to_string(), result, calls));
+        expected.push((
+            held_arm.to_string(),
+            claimed_result(written),
+            claimed_rebuild_calls(),
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// A link read that raised leaves the arm unset and the reconcile going (found_work_gate
+// rehydrate, observers.py:300-311). The result is Unchanged, so the calls are asserted first.
+#[tokio::test]
+async fn claimed_tasks_link_failure_skips_the_arm() {
+    let (result, calls) = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            task_links: observer_reads::Read::Unavailable,
+            ..claimed_reads(Vec::new())
+        },
+        &claimed_held(json!({"_found_work_gate_armed_at": null})),
+    )
+    .await;
+    assert_eq!(
+        calls,
+        vec![
+            observer_reads::ReadCall::TaskLinks,
+            observer_reads::ReadCall::ClaimedTasks,
+        ]
+    );
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// A held-claim task read or the owned-task list that raised fails the observer
+// (observers.py:331-341, :365-371). Every row's result and calls are collected and asserted
+// once against the full table.
+#[tokio::test]
+async fn claimed_tasks_store_failure_fails() {
+    let held_claim = claimed_held(json!({
+        "claimed_tasks": {"fixture-task-own": "#1"},
+        "task_claimed": true,
+    }));
+    let mut unreadable = claimed_reads(Vec::new());
+    unreadable
+        .tasks
+        .insert("fixture-task-own".into(), observer_reads::Read::Unavailable);
+    let unlisted = observer_reads::ScriptedReads {
+        claimed_tasks: observer_reads::Read::Unavailable,
+        ..claimed_reads(Vec::new())
+    };
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, reads, held, calls) in [
+        (
+            "task read",
+            unreadable,
+            held_claim,
+            vec![
+                observer_reads::ReadCall::TaskLinks,
+                claimed_task_call("fixture-task-own"),
+            ],
+        ),
+        (
+            "owned list",
+            unlisted,
+            claimed_held(json!({})),
+            claimed_rebuild_calls(),
+        ),
+    ] {
+        let (result, made) = claimed_reconcile(reads, &held).await;
+        observed.push((label.into(), result, made));
+        expected.push((label.into(), ObserverResult::Failed, calls));
+    }
+    assert_eq!(observed, expected);
+}
+
+// Born passing: with no verified session id (ruling S2) nothing is asked and the kind is
+// Unchanged, as it is at red.
+#[tokio::test]
+async fn claimed_tasks_born_passing_controls() {
+    let (result, calls, asked) = observer_reads::observe_as(
+        claimed_reads(Vec::new()),
+        Kind::ClaimedTasks,
+        &task_binding_event(HookEventType::Stop),
+        &claimed_held(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert!(calls.is_empty());
+    assert!(asked.is_empty());
+}
+
+// Observer pair 4b: a held claim whose task another session owns survives when that owner
+// shares this session's lineage and terminal (workflows/observers.py:391-493). The fixture
+// owner is a second session; both sessions share one terminal unless a row says otherwise.
+
+const LINEAGE_OWNER: uuid::Uuid = uuid::Uuid::from_u128(503);
+const LINEAGE_TASK: &str = "fixture-task-lineage";
+
+/// Lineage-check answers by (ancestor, descendant).
+type LineageAncestry = Vec<((uuid::Uuid, uuid::Uuid), observer_reads::Read<bool>)>;
+
+fn lineage_terminal() -> serde_json::Value {
+    json!({"gobby_terminal_id": "fixture-terminal"})
+}
+
+fn lineage_session(
+    parent: Option<uuid::Uuid>,
+    terminal_context: serde_json::Value,
+) -> observer_reads::Read<observer_reads::SessionRow> {
+    observer_reads::Read::Available(observer_reads::SessionRow {
+        session_type: "terminal".into(),
+        parent_session_id: parent.map(|parent| parent.to_string()),
+        terminal_context: (!terminal_context.is_null()).then_some(terminal_context),
+        ..Default::default()
+    })
+}
+
+/// The held claim on the owner's open task, active in this session.
+fn lineage_held() -> Map<String, serde_json::Value> {
+    claimed_held(json!({
+        "claimed_tasks": {LINEAGE_TASK: "#9"},
+        "task_claimed": true,
+        "active_task_id": LINEAGE_TASK,
+    }))
+}
+
+/// Scripted reads for the owner's open task, with each session's row and the lineage
+/// checks that answer true.
+fn lineage_reads(
+    current: observer_reads::Read<observer_reads::SessionRow>,
+    owner: observer_reads::Read<observer_reads::SessionRow>,
+    ancestry: LineageAncestry,
+) -> observer_reads::ScriptedReads {
+    let owner_id = LINEAGE_OWNER.to_string();
+    observer_reads::ScriptedReads {
+        sessions: [
+            (observer_reads::FIXTURE_SESSION, current),
+            (LINEAGE_OWNER, owner),
+        ]
+        .into_iter()
+        .collect(),
+        ancestry: ancestry.into_iter().collect(),
+        ..claimed_reads(vec![claimed_task(LINEAGE_TASK, Some(&owner_id), false)])
+    }
+}
+
+/// Both sessions on one terminal, with no parent link between them.
+fn lineage_sessions(ancestry: LineageAncestry) -> observer_reads::ScriptedReads {
+    lineage_reads(
+        lineage_session(None, lineage_terminal()),
+        lineage_session(None, lineage_terminal()),
+        ancestry,
+    )
+}
+
+fn owner_is_ancestor() -> LineageAncestry {
+    vec![(
+        (LINEAGE_OWNER, observer_reads::FIXTURE_SESSION),
+        observer_reads::Read::Available(true),
+    )]
+}
+
+fn lineage_ancestry_call(ancestor: uuid::Uuid, descendant: uuid::Uuid) -> observer_reads::ReadCall {
+    observer_reads::ReadCall::IsAncestor {
+        ancestor,
+        descendant,
+    }
+}
+
+/// The store calls of a lineage check that compares both ways and loads both sessions,
+/// followed by `tail`.
+fn lineage_calls(tail: Vec<observer_reads::ReadCall>) -> Vec<observer_reads::ReadCall> {
+    let mut calls = vec![
+        observer_reads::ReadCall::TaskLinks,
+        claimed_task_call(LINEAGE_TASK),
+        lineage_ancestry_call(LINEAGE_OWNER, observer_reads::FIXTURE_SESSION),
+        lineage_ancestry_call(observer_reads::FIXTURE_SESSION, LINEAGE_OWNER),
+        observer_reads::ReadCall::Session,
+        observer_reads::ReadCall::Session,
+    ];
+    calls.extend(tail);
+    calls
+}
+
+/// The forced claim repair and the claimed link of a preserved claim.
+fn lineage_repair() -> Vec<observer_reads::ReadCall> {
+    vec![
+        observer_reads::ReadCall::ClaimTask {
+            id: LINEAGE_TASK.into(),
+            force: true,
+        },
+        observer_reads::ReadCall::LinkTask {
+            id: LINEAGE_TASK.into(),
+            action: "claimed".into(),
+        },
+    ]
+}
+
+/// The write-set of a dropped lineage claim: no claim is left, so none is active.
+fn lineage_dropped() -> ObserverResult {
+    observer_reads::changed(json!({
+        "claimed_tasks": {},
+        "task_claimed": false,
+        "active_task_id": null,
+    }))
+}
+
+// A claim held from an ancestor on the same terminal is kept and repaired: the task is
+// claimed for this session with force, since another session owns it, and linked as claimed
+// (observers.py:406-444). Python compares the lineage both ways, then loads this session and
+// the owner (:456-484). Nothing differs from the held values, so nothing is assigned.
+#[tokio::test]
+async fn claimed_tasks_lineage_forces_the_owners_claim() {
+    let (result, calls, asked) = observer_reads::observe_as(
+        lineage_sessions(owner_is_ancestor()),
+        Kind::ClaimedTasks,
+        &task_binding_event(HookEventType::Stop),
+        &lineage_held(),
+        Some(observer_reads::FIXTURE_SESSION),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert_eq!(calls, lineage_calls(lineage_repair()));
+    let session = observer_reads::FIXTURE_SESSION;
+    assert_eq!(
+        asked,
+        vec![
+            session,
+            LINEAGE_OWNER,
+            session,
+            session,
+            LINEAGE_OWNER,
+            session,
+            LINEAGE_OWNER,
+            session,
+            session,
+        ]
+    );
+}
+
+// The owner shares the lineage when either session is the other's ancestor or parent. A
+// lineage check that raises counts as no ancestry and skips the reverse check; a session
+// load that raises, or an owner with no row, keeps nothing (observers.py:447-493). Every
+// row's result and calls are collected and asserted once against the full table.
+#[tokio::test]
+async fn claimed_tasks_lineage_requires_a_related_owner() {
+    let session = observer_reads::FIXTURE_SESSION;
+    let raised = || vec![((LINEAGE_OWNER, session), observer_reads::Read::Unavailable)];
+    let one_check = |tail: Vec<observer_reads::ReadCall>| {
+        let mut calls = vec![
+            observer_reads::ReadCall::TaskLinks,
+            claimed_task_call(LINEAGE_TASK),
+            lineage_ancestry_call(LINEAGE_OWNER, session),
+            observer_reads::ReadCall::Session,
+            observer_reads::ReadCall::Session,
+        ];
+        calls.extend(tail);
+        calls
+    };
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, reads, result, calls) in [
+        (
+            "owner is a descendant",
+            lineage_sessions(vec![(
+                (session, LINEAGE_OWNER),
+                observer_reads::Read::Available(true),
+            )]),
+            ObserverResult::Unchanged,
+            lineage_calls(lineage_repair()),
+        ),
+        (
+            "this session's parent is the owner",
+            lineage_reads(
+                lineage_session(Some(LINEAGE_OWNER), lineage_terminal()),
+                lineage_session(None, lineage_terminal()),
+                Vec::new(),
+            ),
+            ObserverResult::Unchanged,
+            lineage_calls(lineage_repair()),
+        ),
+        (
+            "the owner's parent is this session",
+            lineage_reads(
+                lineage_session(None, lineage_terminal()),
+                lineage_session(Some(session), lineage_terminal()),
+                Vec::new(),
+            ),
+            ObserverResult::Unchanged,
+            lineage_calls(lineage_repair()),
+        ),
+        (
+            "unrelated",
+            lineage_sessions(Vec::new()),
+            lineage_dropped(),
+            lineage_calls(Vec::new()),
+        ),
+        (
+            "lineage check raised, parent link holds",
+            lineage_reads(
+                lineage_session(Some(LINEAGE_OWNER), lineage_terminal()),
+                lineage_session(None, lineage_terminal()),
+                raised(),
+            ),
+            ObserverResult::Unchanged,
+            one_check(lineage_repair()),
+        ),
+        (
+            "lineage check raised, no parent link",
+            lineage_sessions(raised()),
+            lineage_dropped(),
+            one_check(Vec::new()),
+        ),
+        (
+            "this session's row raised",
+            lineage_reads(
+                observer_reads::Read::Unavailable,
+                lineage_session(None, lineage_terminal()),
+                owner_is_ancestor(),
+            ),
+            lineage_dropped(),
+            {
+                let mut calls = lineage_calls(Vec::new());
+                calls.pop();
+                calls
+            },
+        ),
+        (
+            "owner has no row",
+            lineage_reads(
+                lineage_session(None, lineage_terminal()),
+                observer_reads::Read::Missing,
+                owner_is_ancestor(),
+            ),
+            lineage_dropped(),
+            lineage_calls(Vec::new()),
+        ),
+    ] {
+        let (made, calls_made) = claimed_reconcile(reads, &lineage_held()).await;
+        observed.push((label.into(), made, calls_made));
+        expected.push((label.into(), result, calls));
+    }
+    assert_eq!(observed, expected);
+}
+
+// A related owner keeps the claim only when the two stored sessions continue one terminal:
+// either context names the other session, or both carry the same terminal id, or the same
+// non-empty tty or parent pid. A context is a JSON object or its text; anything else, or an
+// empty one, is none (sessions/handoff_identity.py:28-66, terminal_context.py:17-31). Every
+// row's result and calls are collected and asserted once against the full table.
+#[tokio::test]
+async fn claimed_tasks_lineage_requires_terminal_continuity() {
+    let session = observer_reads::FIXTURE_SESSION.to_string();
+    let owner = LINEAGE_OWNER.to_string();
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, current, owned, kept) in [
+        (
+            "other terminal",
+            json!({"gobby_terminal_id": "fixture-terminal"}),
+            json!({"gobby_terminal_id": "fixture-other-terminal"}),
+            false,
+        ),
+        (
+            "owner's context names this session",
+            json!({"tty": "fixture-tty-a"}),
+            json!({"gobby_session_id": session, "tty": "fixture-tty-b"}),
+            true,
+        ),
+        (
+            "this context names the owner",
+            json!({"gobby_session_id": owner, "tty": "fixture-tty-a"}),
+            json!({"tty": "fixture-tty-b"}),
+            true,
+        ),
+        (
+            "same tty",
+            json!({"tty": "fixture-tty"}),
+            json!({"tty": "fixture-tty"}),
+            true,
+        ),
+        (
+            "same parent pid",
+            json!({"parent_pid": 41}),
+            json!({"parent_pid": 41}),
+            true,
+        ),
+        (
+            "zero parent pids",
+            json!({"parent_pid": 0}),
+            json!({"parent_pid": 0}),
+            false,
+        ),
+        (
+            "contexts as text",
+            json!("{\"gobby_terminal_id\": \"fixture-terminal\"}"),
+            json!("{\"gobby_terminal_id\": \"fixture-terminal\"}"),
+            true,
+        ),
+        (
+            "text that is not an object",
+            json!("[1]"),
+            json!("[1]"),
+            false,
+        ),
+        ("empty context", json!({}), lineage_terminal(), false),
+        (
+            "owner has no context",
+            lineage_terminal(),
+            json!(null),
+            false,
+        ),
+    ] {
+        let (made, calls_made) = claimed_reconcile(
+            lineage_reads(
+                lineage_session(None, current),
+                lineage_session(None, owned),
+                owner_is_ancestor(),
+            ),
+            &lineage_held(),
+        )
+        .await;
+        observed.push((label.into(), made, calls_made));
+        expected.push(if kept {
+            (
+                label.into(),
+                ObserverResult::Unchanged,
+                lineage_calls(lineage_repair()),
+            )
+        } else {
+            (label.into(), lineage_dropped(), lineage_calls(Vec::new()))
+        });
+    }
+    assert_eq!(observed, expected);
+}
+
+// A preserved claim stays even when its repair fails: Python warns on any raise from the claim
+// or the link and goes on (observers.py:406-443). Every row's result and calls are collected
+// and asserted once against the full table.
+#[tokio::test]
+async fn claimed_tasks_lineage_keeps_the_claim_when_repair_fails() {
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, claim, link) in [
+        (
+            "claim raised",
+            observer_reads::Read::Unavailable,
+            observer_reads::Read::Available(()),
+        ),
+        (
+            "link raised",
+            observer_reads::Read::Available(()),
+            observer_reads::Read::Unavailable,
+        ),
+    ] {
+        let (made, calls_made) = claimed_reconcile(
+            observer_reads::ScriptedReads {
+                claim,
+                link,
+                ..lineage_sessions(owner_is_ancestor())
+            },
+            &lineage_held(),
+        )
+        .await;
+        observed.push((label.into(), made, calls_made));
+        expected.push((
+            label.into(),
+            ObserverResult::Unchanged,
+            lineage_calls(lineage_repair()),
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// Born passing: an owner whose task is escalated is not actively claiming it, so the claim
+// drops with no lineage check, however related the owner is (observers.py:400-402,
+// state_semantics.py:166-172). Pair 4a already drops it the same way.
+#[tokio::test]
+async fn claimed_tasks_lineage_born_passing_controls() {
+    let owner_id = LINEAGE_OWNER.to_string();
+    let mut escalated = claimed_task(LINEAGE_TASK, Some(&owner_id), false);
+    escalated.is_escalated = true;
+    let (result, calls) = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            tasks: [(
+                LINEAGE_TASK.to_string(),
+                observer_reads::Read::Available(escalated),
+            )]
+            .into_iter()
+            .collect(),
+            ..lineage_sessions(owner_is_ancestor())
+        },
+        &lineage_held(),
+    )
+    .await;
+    assert_eq!(result, lineage_dropped());
+    assert_eq!(
+        calls,
+        vec![
+            observer_reads::ReadCall::TaskLinks,
+            claimed_task_call(LINEAGE_TASK),
+        ]
+    );
+}
+
+// Observer pair 5: the task-claim tracking after a successful task tool call
+// (workflows/observers.py:119-289). Each table function collects every row's result and calls
+// and asserts once against the full table.
+
+const CLAIM_TASK: &str = "fixture-task-claim";
+const CLAIM_HELD: &str = "fixture-task-held";
+const CLAIM_PROJECT: &str = "fixture-project";
+/// The fixture event's time, `HookEvent.timestamp.isoformat()` (found_work_gate.py:71-81).
+const CLAIM_ARMED: &str = "1970-01-01T00:00:00+00:00";
+
+type ClaimRow = (&'static str, ObserverResult, Vec<observer_reads::ReadCall>);
+/// A claim table case: label, tool, arguments, output, reads and starting variables.
+type ClaimCase<'a> = (
+    &'static str,
+    &'a str,
+    serde_json::Value,
+    serde_json::Value,
+    observer_reads::ScriptedReads,
+    &'a Map<String, serde_json::Value>,
+);
+/// A close table case: label, arguments, output, reads and starting variables.
+type CloseCase<'a> = (
+    &'static str,
+    serde_json::Value,
+    serde_json::Value,
+    observer_reads::ScriptedReads,
+    &'a Map<String, serde_json::Value>,
+);
+
+fn claim_event(
+    tool: &str,
+    arguments: serde_json::Value,
+    output: serde_json::Value,
+) -> gobby_workflows::event::HookEvent {
+    let mut event = hook(HookEventType::AfterTool);
+    event.project_id = Some(CLAIM_PROJECT.into());
+    event.data = json!({
+        "mcp_server": "gobby-tasks",
+        "mcp_tool": tool,
+        "tool_input": {"arguments": arguments},
+        "tool_output": output,
+    })
+    .as_object()
+    .cloned()
+    .expect("fixture object");
+    event
+}
+
+fn claim_row(seq_num: Option<i64>, owner: Option<&str>, closed: bool) -> observer_reads::TaskRow {
+    observer_reads::TaskRow {
+        seq_num,
+        ..claimed_task(CLAIM_TASK, owner, closed)
+    }
+}
+
+fn claim_owned(seq_num: Option<i64>) -> observer_reads::Read<observer_reads::TaskRow> {
+    let owner = observer_reads::FIXTURE_SESSION.to_string();
+    observer_reads::Read::Available(claim_row(seq_num, Some(&owner), false))
+}
+
+/// Scripted reads answering the ref `#7` with `by_ref` and the task id with `by_id`. Both are
+/// `get_task(ref, project_id=project_id)` (observers.py:203, :264), so both are by-ref reads.
+fn claim_reads(
+    by_ref: observer_reads::Read<observer_reads::TaskRow>,
+    by_id: observer_reads::Read<observer_reads::TaskRow>,
+) -> observer_reads::ScriptedReads {
+    observer_reads::ScriptedReads {
+        task_refs: [("#7".to_string(), by_ref), (CLAIM_TASK.to_string(), by_id)]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }
+}
+
+async fn claim_observe(
+    reads: observer_reads::ScriptedReads,
+    event: &gobby_workflows::event::HookEvent,
+    variables: &Map<String, serde_json::Value>,
+) -> (ObserverResult, Vec<observer_reads::ReadCall>) {
+    observer_reads::observe(reads, Kind::TaskClaim, event, variables).await
+}
+
+fn claim_by_ref_call() -> observer_reads::ReadCall {
+    observer_reads::ReadCall::TaskByRef {
+        project_id: Some(CLAIM_PROJECT.into()),
+        task_ref: "#7".into(),
+    }
+}
+
+/// The re-read by id within the event's project (observers.py:264; storage/tasks/_read.py:
+/// 38-48 refuses a task outside it).
+fn claim_reread_call() -> observer_reads::ReadCall {
+    observer_reads::ReadCall::TaskByRef {
+        project_id: Some(CLAIM_PROJECT.into()),
+        task_ref: CLAIM_TASK.into(),
+    }
+}
+
+fn claim_link_call() -> observer_reads::ReadCall {
+    observer_reads::ReadCall::LinkTask {
+        id: CLAIM_TASK.into(),
+        action: "worked_on".into(),
+    }
+}
+
+fn claim_observed(delta: serde_json::Value) -> ObserverResult {
+    ObserverResult::ClaimObserved {
+        delta: delta.as_object().cloned().expect("fixture object"),
+        task_id: CLAIM_TASK.into(),
+    }
+}
+
+/// `add_claimed_task` with the arm (task_claim_state.py:203-207, observers.py:273-276).
+fn claim_added(task_ref: &str) -> ObserverResult {
+    claim_observed(json!({
+        "_found_work_gate_armed_at": CLAIM_ARMED,
+        "task_claimed": true,
+        "claimed_tasks": {CLAIM_TASK: task_ref},
+        "active_task_id": CLAIM_TASK,
+    }))
+}
+
+#[tokio::test]
+async fn task_claim_resolves_claim_create_and_update() {
+    let empty = Map::new();
+    let held = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_HELD: "#3"},
+    }));
+    let by_ref = || claim_owned(Some(7));
+    let rows: Vec<ClaimCase<'_>> = vec![
+        (
+            "claim by ref",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "claim beside a held claim",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &held,
+        ),
+        (
+            "claim with a zero seq",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(claim_owned(Some(0)), claim_owned(Some(0))),
+            &empty,
+        ),
+        (
+            "claim ref not found",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(observer_reads::Read::Missing, claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "claim ref store raised",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(observer_reads::Read::Unavailable, claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "claim without a ref",
+            "claim_task",
+            json!({}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "create with claim",
+            "create_task",
+            json!({"claim": true}),
+            json!({"result": {"id": CLAIM_TASK}}),
+            claim_reads(by_ref(), claim_owned(None)),
+            &empty,
+        ),
+        (
+            // The created task sits outside the event's project, so the re-read within it
+            // finds none (storage/tasks/_read.py:38-48) and the claim is released (:263-271).
+            "create in another project",
+            "create_task",
+            json!({"claim": true}),
+            json!({"result": {"id": CLAIM_TASK}}),
+            claim_reads(by_ref(), observer_reads::Read::Missing),
+            &empty,
+        ),
+        (
+            "create without claim",
+            "create_task",
+            json!({"claim": false}),
+            json!({"result": {"id": CLAIM_TASK}}),
+            claim_reads(by_ref(), claim_owned(None)),
+            &empty,
+        ),
+        (
+            "create without an id",
+            "create_task",
+            json!({"claim": true}),
+            json!({"result": {}}),
+            claim_reads(by_ref(), claim_owned(None)),
+            &empty,
+        ),
+        (
+            "update to in progress",
+            "update_task",
+            json!({"task_id": "#7", "status": "in_progress"}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "update to another status",
+            "update_task",
+            json!({"task_id": "#7", "status": "open"}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "update ref store raised",
+            "update_task",
+            json!({"task_id": "#7", "status": "in_progress"}),
+            json!({"success": true}),
+            claim_reads(observer_reads::Read::Unavailable, claim_owned(Some(7))),
+            &empty,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, tool, arguments, output, reads, variables) in rows {
+        let (result, calls) =
+            claim_observe(reads, &claim_event(tool, arguments, output), variables).await;
+        observed.push((label, result, calls));
+    }
+    let expected: Vec<ClaimRow> = vec![
+        (
+            "claim by ref",
+            claim_added("#7"),
+            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()],
+        ),
+        (
+            "claim beside a held claim",
+            claim_observed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_HELD: "#3", CLAIM_TASK: "#7"},
+                "active_task_id": CLAIM_TASK,
+            })),
+            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()],
+        ),
+        (
+            "claim with a zero seq",
+            claim_added(CLAIM_TASK),
+            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()],
+        ),
+        (
+            "claim ref not found",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+        (
+            "claim ref store raised",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+        ("claim without a ref", ObserverResult::Unchanged, vec![]),
+        (
+            "create with claim",
+            claim_added(CLAIM_TASK),
+            vec![claim_reread_call()],
+        ),
+        (
+            "create in another project",
+            claim_observed(json!({
+                "task_claimed": false,
+                "claimed_tasks": {},
+                "active_task_id": null,
+                "task_has_commits": false,
+            })),
+            vec![claim_reread_call()],
+        ),
+        ("create without claim", ObserverResult::Unchanged, vec![]),
+        ("create without an id", ObserverResult::Unchanged, vec![]),
+        (
+            "update to in progress",
+            claim_added("#7"),
+            vec![claim_by_ref_call(), claim_reread_call()],
+        ),
+        (
+            "update to another status",
+            ObserverResult::Unchanged,
+            vec![],
+        ),
+        (
+            "update ref store raised",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// A lost claim: the task the tool named is gone or another session's when re-read by id
+// (observers.py:263-271). The claim is released and the id still observed. A store raise on
+// that read (:264, a psycopg error is not caught) writes nothing, and the id it already
+// observed (:256) still reaches the persistence fence, so it reads as an empty observed claim.
+#[tokio::test]
+async fn task_claim_releases_a_lost_claim() {
+    let held = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_TASK: "#7", CLAIM_HELD: "#3"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_TASK,
+    }));
+    let sole = red9c_vars(json!({
+        "claimed_tasks": {CLAIM_TASK: "#7"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_TASK,
+    }));
+    let other = uuid::Uuid::from_u128(504).to_string();
+    let owner = observer_reads::FIXTURE_SESSION.to_string();
+    let rows = vec![
+        (
+            "another session's task",
+            observer_reads::Read::Available(claim_row(Some(7), Some(&other), false)),
+            &held,
+        ),
+        ("the task is gone", observer_reads::Read::Missing, &sole),
+        (
+            "a closed task still owned",
+            observer_reads::Read::Available(claim_row(Some(7), Some(&owner), true)),
+            &held,
+        ),
+        (
+            "the task read raised",
+            observer_reads::Read::Unavailable,
+            &held,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, by_id, variables) in rows {
+        let event = claim_event("claim_task", json!({"task_id": "#7"}), json!({}));
+        let (result, calls) =
+            claim_observe(claim_reads(claim_owned(Some(7)), by_id), &event, variables).await;
+        observed.push((label, result, calls));
+    }
+    let read = || vec![claim_by_ref_call(), claim_reread_call()];
+    let expected: Vec<ClaimRow> = vec![
+        (
+            "another session's task",
+            claim_observed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_HELD: "#3"},
+                "active_task_id": null,
+            })),
+            read(),
+        ),
+        (
+            "the task is gone",
+            claim_observed(json!({
+                "task_claimed": false,
+                "claimed_tasks": {},
+                "active_task_id": null,
+                "task_has_commits": false,
+            })),
+            read(),
+        ),
+        (
+            "a closed task still owned",
+            claim_observed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_TASK: "#7", CLAIM_HELD: "#3"},
+                "active_task_id": CLAIM_TASK,
+            })),
+            [read(), vec![claim_link_call()]].concat(),
+        ),
+        ("the task read raised", claim_observed(json!({})), read()),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// The worked-on link after a claim_task (observers.py:282-289): a raise is logged and the
+// claim stands. Its ValueError re-raise (:286-287) is unreachable for the fixed "worked_on"
+// action, which link_task refuses only when invalid (storage/session_tasks.py:153).
+#[tokio::test]
+async fn task_claim_link_failure_keeps_the_claim() {
+    let reads = observer_reads::ScriptedReads {
+        link: observer_reads::Read::Unavailable,
+        ..claim_reads(claim_owned(Some(7)), claim_owned(Some(7)))
+    };
+    let event = claim_event("claim_task", json!({"task_id": "#7"}), json!({}));
+    let observed = claim_observe(reads, &event, &Map::new()).await;
+    assert_eq!(
+        observed,
+        (
+            claim_added("#7"),
+            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()]
+        )
+    );
+}
+
+// Born passing: an error output returns before any read (observers.py:189-194).
+#[tokio::test]
+async fn task_claim_error_outputs_return() {
+    let mut observed = Vec::new();
+    for tool in ["claim_task", "create_task", "update_task"] {
+        for output in [
+            json!({"error": "fixture failure"}),
+            json!({"status": "error"}),
+            json!({"result": {"error": "fixture failure"}}),
+        ] {
+            let event = claim_event(
+                tool,
+                json!({"task_id": "#7", "claim": true, "status": "in_progress"}),
+                output.clone(),
+            );
+            let reads = claim_reads(claim_owned(Some(7)), claim_owned(Some(7)));
+            let (result, calls) = claim_observe(reads, &event, &Map::new()).await;
+            observed.push((tool, output, result, calls));
+        }
+    }
+    assert!(
+        observed
+            .iter()
+            .all(|(_, _, result, calls)| *result == ObserverResult::Unchanged && calls.is_empty()),
+        "{observed:?}"
+    );
+}
+
+// Born passing: another server, another tool, or no event data observes nothing
+// (observers.py:128-136).
+#[tokio::test]
+async fn task_claim_born_passing_controls() {
+    let mut other_server = claim_event("claim_task", json!({"task_id": "#7"}), json!({}));
+    other_server
+        .data
+        .insert("mcp_server".into(), json!("fixture-server"));
+    let other_tool = claim_event("list_tasks", json!({"task_id": "#7"}), json!({}));
+    let mut no_data = claim_event("claim_task", json!({"task_id": "#7"}), json!({}));
+    no_data.data = Map::new();
+    let mut observed = Vec::new();
+    for (label, event) in [
+        ("another server", other_server),
+        ("another tool", other_tool),
+        ("no event data", no_data),
+    ] {
+        let reads = claim_reads(claim_owned(Some(7)), claim_owned(Some(7)));
+        let (result, calls) = claim_observe(reads, &event, &Map::new()).await;
+        observed.push((label, result, calls));
+    }
+    assert!(
+        observed
+            .iter()
+            .all(|(_, result, calls)| *result == ObserverResult::Unchanged && calls.is_empty()),
+        "{observed:?}"
+    );
+}
+
+fn close_event(
+    arguments: serde_json::Value,
+    output: serde_json::Value,
+) -> gobby_workflows::event::HookEvent {
+    claim_event("close_task", arguments, output)
+}
+
+/// The claims held when a close names one: the closed task and another, the closed one
+/// active, the gate already armed.
+fn close_held() -> Map<String, serde_json::Value> {
+    red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_TASK: "#7", CLAIM_HELD: "#3"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_TASK,
+    }))
+}
+
+/// `remove_claimed_task` of the closed task from `close_held` with no ledgers held
+/// (task_claim_state.py:279-296): `task_edited_files` is written even when not held.
+fn close_removed() -> serde_json::Value {
+    json!({
+        "task_claimed": true,
+        "claimed_tasks": {CLAIM_HELD: "#3"},
+        "active_task_id": null,
+        "task_edited_files": {},
+    })
+}
+
+fn close_changed(delta: serde_json::Value) -> ObserverResult {
+    ObserverResult::Changed(delta.as_object().cloned().expect("fixture object"))
+}
+
+fn close_root_call(raw: &str) -> observer_reads::ReadCall {
+    observer_reads::ReadCall::CheckoutRoot { raw: raw.into() }
+}
+
+// The close arm (observers.py:140-184): a successful close arms the gate and removes the
+// closed claim, found among the held refs or else through the store, with its edit ledgers.
+// A close observes no claim id.
+#[tokio::test]
+async fn task_claim_close_removes_the_closed_claim() {
+    let held = close_held();
+    let mut unarmed = close_held();
+    unarmed.remove("_found_work_gate_armed_at");
+    let other = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_HELD: "#3"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_HELD,
+    }));
+    let last = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_TASK: "#7"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_TASK,
+    }));
+    let mut ledgers = close_held();
+    ledgers.extend(red9c_vars(json!({
+        "task_edited_files": {
+            CLAIM_TASK: ["x.rs"],
+            CLAIM_HELD: ["b.rs", "b.rs", "a.rs"],
+            "fixture-task-other": "not a list",
+        },
+        "task_edited_file_checkouts": {
+            CLAIM_TASK: {"/fixture/repo": ["x.rs"]},
+            CLAIM_HELD: {
+                "/fixture/repo": ["src/./a.rs", "../out.rs", "/abs.rs", "a\\b.rs", "src//a.rs"],
+                "relative": ["c.rs"],
+                "~/fixture-root": ["d.rs"],
+            },
+            "fixture-task-other": "not a dict",
+        },
+        "task_edited_file_times": {CLAIM_TASK: {"x.rs": 1.0}, CLAIM_HELD: {"a.rs": 2.0}},
+        "task_live_edit_starts": "not a dict",
+    })));
+    let resolving = || observer_reads::ScriptedReads {
+        roots: [
+            ("relative".to_string(), observer_reads::Read::Missing),
+            (
+                "~/fixture-root".to_string(),
+                observer_reads::Read::Available("/fixture/home/fixture-root".into()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let closed = || json!({"closed": true});
+    let rows: Vec<CloseCase<'_>> = vec![
+        (
+            "close by held ref",
+            json!({"task_id": "#7"}),
+            closed(),
+            Default::default(),
+            &held,
+        ),
+        (
+            "close the last remaining claim",
+            json!({"task_id": "#7"}),
+            closed(),
+            Default::default(),
+            &last,
+        ),
+        (
+            "close by bare seq",
+            json!({"task_id": "7"}),
+            closed(),
+            Default::default(),
+            &held,
+        ),
+        (
+            "close by held id",
+            json!({"task_id": CLAIM_TASK}),
+            closed(),
+            Default::default(),
+            &held,
+        ),
+        (
+            "close inside the result",
+            json!({"task_id": "#7"}),
+            json!({"result": {"closed": true}}),
+            Default::default(),
+            &held,
+        ),
+        (
+            "close arms the gate",
+            json!({"task_id": "#7"}),
+            closed(),
+            Default::default(),
+            &unarmed,
+        ),
+        (
+            "close resolved by the store",
+            json!({"task_id": "#7"}),
+            closed(),
+            claim_reads(claim_owned(Some(7)), observer_reads::Read::Missing),
+            &other,
+        ),
+        (
+            "close ref not found",
+            json!({"task_id": "#7"}),
+            closed(),
+            claim_reads(observer_reads::Read::Missing, observer_reads::Read::Missing),
+            &other,
+        ),
+        (
+            "close ref store raised",
+            json!({"task_id": "#7"}),
+            closed(),
+            claim_reads(
+                observer_reads::Read::Unavailable,
+                observer_reads::Read::Missing,
+            ),
+            &other,
+        ),
+        (
+            "close without a ref",
+            json!({}),
+            closed(),
+            Default::default(),
+            &unarmed,
+        ),
+        (
+            "close not confirmed",
+            json!({"task_id": "#7"}),
+            json!({"closed": false}),
+            Default::default(),
+            &unarmed,
+        ),
+        (
+            "close with edit ledgers",
+            json!({"task_id": "#7"}),
+            closed(),
+            resolving(),
+            &ledgers,
+        ),
+        (
+            "close root resolve raised",
+            json!({"task_id": "#7"}),
+            closed(),
+            observer_reads::ScriptedReads {
+                roots: [(
+                    "/fixture/repo".to_string(),
+                    observer_reads::Read::Unavailable,
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            &ledgers,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, arguments, output, reads, variables) in rows {
+        let (result, calls) =
+            claim_observe(reads, &close_event(arguments, output), variables).await;
+        observed.push((label, result, calls));
+    }
+    let mut armed_removed = close_removed();
+    armed_removed["_found_work_gate_armed_at"] = json!(CLAIM_ARMED);
+    let expected: Vec<ClaimRow> = vec![
+        ("close by held ref", close_changed(close_removed()), vec![]),
+        (
+            // No claim remains, so task_has_commits is written false (task_claim_state.py:
+            // 269-275).
+            "close the last remaining claim",
+            close_changed(json!({
+                "task_claimed": false,
+                "claimed_tasks": {},
+                "active_task_id": null,
+                "task_has_commits": false,
+                "task_edited_files": {},
+            })),
+            vec![],
+        ),
+        ("close by bare seq", close_changed(close_removed()), vec![]),
+        ("close by held id", close_changed(close_removed()), vec![]),
+        (
+            "close inside the result",
+            close_changed(close_removed()),
+            vec![],
+        ),
+        ("close arms the gate", close_changed(armed_removed), vec![]),
+        (
+            "close resolved by the store",
+            close_changed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_HELD: "#3"},
+                "active_task_id": CLAIM_HELD,
+                "task_edited_files": {},
+            })),
+            vec![claim_by_ref_call()],
+        ),
+        (
+            "close ref not found",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+        (
+            "close ref store raised",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+        (
+            "close without a ref",
+            close_changed(json!({"_found_work_gate_armed_at": CLAIM_ARMED})),
+            vec![],
+        ),
+        ("close not confirmed", ObserverResult::Unchanged, vec![]),
+        (
+            "close with edit ledgers",
+            close_changed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_HELD: "#3"},
+                "active_task_id": null,
+                "task_edited_files": {CLAIM_HELD: ["a.rs", "b.rs"]},
+                "task_edited_file_checkouts": {
+                    CLAIM_HELD: {
+                        "/fixture/repo": ["a/b.rs", "src/a.rs"],
+                        "/fixture/home/fixture-root": ["d.rs"],
+                    },
+                },
+                "task_edited_file_times": {CLAIM_HELD: {"a.rs": 2.0}},
+                "task_live_edit_starts": {},
+            })),
+            vec![
+                close_root_call("/fixture/repo"),
+                close_root_call("/fixture/repo"),
+                close_root_call("relative"),
+                close_root_call("~/fixture-root"),
+            ],
+        ),
+        (
+            "close root resolve raised",
+            ObserverResult::Failed,
+            vec![close_root_call("/fixture/repo")],
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+/// The arm a close writes from an unarmed start (observers.py:145), carried by a raise after it.
+fn failed_after_arm() -> ObserverResult {
+    ObserverResult::FailedAfter(red9c_vars(
+        json!({"_found_work_gate_armed_at": CLAIM_ARMED}),
+    ))
+}
+
+// A close that raises after arming the gate (observers.py:145) keeps the arm: the dispatch keeps
+// in-place writes (observer_dispatch.py:71-89) and hooks.py:687-700 persists them. The raise
+// sites are :148, `arguments.get` on a truthy non-mapping `arguments`, and :168,
+// `remove_claimed_task` when a checkout root raises; `variables.update` at :169 never runs, so
+// none of the remove merge is kept.
+#[tokio::test]
+async fn task_claim_failed_close_keeps_the_arm() {
+    let mut unarmed = close_held();
+    unarmed.remove("_found_work_gate_armed_at");
+    let mut unarmed_ledgers = unarmed.clone();
+    unarmed_ledgers.extend(red9c_vars(json!({
+        "task_edited_files": {CLAIM_TASK: ["x.rs"]},
+        "task_edited_file_checkouts": {CLAIM_TASK: {"/fixture/repo": ["x.rs"]}},
+    })));
+    let rows: Vec<CloseCase<'_>> = vec![
+        (
+            "arguments not a mapping",
+            json!("fixture-not-a-mapping"),
+            json!({"closed": true}),
+            Default::default(),
+            &unarmed,
+        ),
+        (
+            "checkout root raised",
+            json!({"task_id": "#7"}),
+            json!({"closed": true}),
+            observer_reads::ScriptedReads {
+                roots: [(
+                    "/fixture/repo".to_string(),
+                    observer_reads::Read::Unavailable,
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            &unarmed_ledgers,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, arguments, output, reads, variables) in rows {
+        let (result, calls) =
+            claim_observe(reads, &close_event(arguments, output), variables).await;
+        observed.push((label, result, calls));
+    }
+    let expected: Vec<ClaimRow> = vec![
+        ("arguments not a mapping", failed_after_arm(), vec![]),
+        (
+            "checkout root raised",
+            failed_after_arm(),
+            vec![close_root_call("/fixture/repo")],
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// Born passing: a raise before the arm (:141, `tool_input.get` on a truthy non-mapping), a close
+// that is not confirmed, and a raise with the arm already held write nothing, so they stay plain
+// `Failed` or `Unchanged`.
+#[tokio::test]
+async fn task_claim_failed_close_born_passing_controls() {
+    let mut unarmed = close_held();
+    unarmed.remove("_found_work_gate_armed_at");
+    let held = close_held();
+    let mut tool_input_not_a_mapping = close_event(json!({}), json!({"closed": true}));
+    tool_input_not_a_mapping
+        .data
+        .insert("tool_input".into(), json!("fixture-not-a-mapping"));
+    let cases = [
+        (
+            "tool_input not a mapping",
+            tool_input_not_a_mapping,
+            &unarmed,
+        ),
+        (
+            "close not confirmed",
+            close_event(json!("fixture-not-a-mapping"), json!({"closed": false})),
+            &unarmed,
+        ),
+        (
+            "arm already held",
+            close_event(json!("fixture-not-a-mapping"), json!({"closed": true})),
+            &held,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, event, variables) in cases {
+        let (result, calls) = claim_observe(Default::default(), &event, variables).await;
+        observed.push((label, result, calls));
+    }
+    let expected: Vec<ClaimRow> = vec![
+        ("tool_input not a mapping", ObserverResult::Failed, vec![]),
+        ("close not confirmed", ObserverResult::Unchanged, vec![]),
+        ("arm already held", ObserverResult::Failed, vec![]),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// An observer that raises after writing in place keeps those writes: the dispatch keeps them
+// (observer_dispatch.py:71-89) and hooks.py:687-700 persists the post-observer diff. A later
+// observer sees the write and it is among the eager changes.
+#[tokio::test]
+async fn lifecycle_keeps_a_failed_observer_delta() {
+    let observers = Arc::new(ScriptedObservers::new([(
+        Kind::Plan,
+        ObserverResult::FailedAfter(red9c_vars(json!({"fixture_failed": "kept"}))),
+    )]));
+    let lifecycle = subject(observers.clone());
+    let mut pass = ScriptedPass::default();
+    let outcome = run_case(
+        &lifecycle,
+        &hook(HookEventType::AfterTool),
+        &Map::new(),
+        &mut pass,
+    )
+    .await
+    .expect("ordinary failure continues");
+    let seen_later = observers
+        .reads()
+        .iter()
+        .find(|read| read.kind == Kind::TaskClaim)
+        .and_then(|read| read.variables.get("fixture_failed").cloned());
+    assert_eq!(
+        (seen_later, outcome.eager_changes),
+        (
+            Some(json!("kept")),
+            red9d_after_tool_reset(json!({"fixture_failed": "kept"}))
+        )
+    );
+}
+
+/// One claim-id row: the label, the response decision, and the claim id the outcome carries.
+type ClaimIdRow = (&'static str, HookDecision, Option<String>);
+
+async fn claim_id_outcome(
+    label: &'static str,
+    claim: Option<ObserverResult>,
+    gates: Vec<NoteGate>,
+) -> ClaimIdRow {
+    let observers = ScriptedObservers::new(claim.map(|result| (Kind::TaskClaim, result)));
+    let lifecycle = subject(Arc::new(observers));
+    let mut pass = ScriptedPass {
+        gates,
+        ..Default::default()
+    };
+    let outcome = run_case(
+        &lifecycle,
+        &hook(HookEventType::AfterTool),
+        &Map::new(),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture observation");
+    (
+        label,
+        outcome.response.decision,
+        outcome.observed_claim_task_id,
+    )
+}
+
+// The id the claim observer saw reaches the persistence fence (observers.py:256 sets
+// `event.metadata["_observed_claim_task_id"]`; hooks.py:849 hands it to the merge) whatever the
+// pass decides, and even when the observer assigned nothing.
+#[tokio::test]
+async fn lifecycle_reports_the_observed_claim_id() {
+    let gate = NoteGate {
+        name: "fixture-gate".into(),
+        reason: "Fixture observation declined".into(),
+    };
+    let observed = vec![
+        claim_id_outcome(
+            "allowed",
+            Some(claim_observed(json!({"fixture_claim": "observed"}))),
+            vec![],
+        )
+        .await,
+        claim_id_outcome(
+            "blocked by a gate",
+            Some(claim_observed(json!({"fixture_claim": "observed"}))),
+            vec![gate],
+        )
+        .await,
+        claim_id_outcome("nothing assigned", Some(claim_observed(json!({}))), vec![]).await,
+    ];
+    let expected: Vec<ClaimIdRow> = vec![
+        ("allowed", HookDecision::Allow, Some(CLAIM_TASK.into())),
+        (
+            "blocked by a gate",
+            HookDecision::Block,
+            Some(CLAIM_TASK.into()),
+        ),
+        (
+            "nothing assigned",
+            HookDecision::Allow,
+            Some(CLAIM_TASK.into()),
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// Born passing: with no claim observed (the observer unscripted, an ordinary change, or a
+// failure after writes) the outcome carries no claim id.
+#[tokio::test]
+async fn lifecycle_observed_claim_id_born_passing_controls() {
+    let observed = vec![
+        claim_id_outcome("unscripted", None, vec![]).await,
+        claim_id_outcome(
+            "changed",
+            Some(note("fixture_claim", json!("changed"))),
+            vec![],
+        )
+        .await,
+        claim_id_outcome(
+            "failed after writes",
+            Some(ObserverResult::FailedAfter(red9c_vars(
+                json!({"fixture_claim": "kept"}),
+            ))),
+            vec![],
+        )
+        .await,
+    ];
+    let expected: Vec<ClaimIdRow> = vec![
+        ("unscripted", HookDecision::Allow, None),
+        ("changed", HookDecision::Allow, None),
+        ("failed after writes", HookDecision::Allow, None),
+    ];
+    assert_eq!(observed, expected);
+}
