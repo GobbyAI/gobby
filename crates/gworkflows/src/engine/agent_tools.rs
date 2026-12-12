@@ -116,7 +116,7 @@ pub fn check(
     if native_variable && let Some(reason) = native_variable_refusal(input, tool_input)? {
         return Ok(Some(denial("native-variable-authority", &reason)));
     }
-    if let Some(name) = reserved_write(tool_input, native_variable, mcp_tool_name) {
+    if let Some(name) = reserved_write(tool_input, native_variable, mcp_tool_name)? {
         return Ok(Some(denial(
             "workflow-runtime-variable",
             &format!(
@@ -267,36 +267,51 @@ fn reserved_write(
     input: Option<&Map<String, Value>>,
     native: bool,
     mcp_tool: Option<&str>,
-) -> Option<String> {
-    let input = input?;
+) -> Result<Option<String>, DriverError> {
+    let Some(input) = input else {
+        return Ok(None);
+    };
     let arguments = if mcp_tool == Some("set_variable") {
         inner_arguments(input)?
     } else if native {
-        Cow::Borrowed(input)
+        Some(Cow::Borrowed(input))
     } else {
-        return None;
+        None
+    };
+    let Some(arguments) = arguments else {
+        return Ok(None);
     };
     let name = arguments
         .get("name")
         .filter(|value| truthy(Some(value)))
         .or_else(|| arguments.get("variable"))
         .and_then(Value::as_str)
-        .filter(|name| is_reserved(name))?;
-    Some(name.to_owned())
+        .filter(|name| is_reserved(name));
+    Ok(name.map(str::to_owned))
 }
 
-fn inner_arguments(input: &Map<String, Value>) -> Option<Cow<'_, Map<String, Value>>> {
-    match (input.get("arguments"), input.get("args")) {
+fn inner_arguments(
+    input: &Map<String, Value>,
+) -> Result<Option<Cow<'_, Map<String, Value>>>, DriverError> {
+    let arguments = match (input.get("arguments"), input.get("args")) {
         (None, None) if !(input.contains_key("server_name") && input.contains_key("tool_name")) => {
             Some(Cow::Borrowed(input))
         }
         (Some(arguments), Some(args)) if !arguments.is_null() && !args.is_null() => None,
-        (arguments, args) => match arguments.filter(|value| !value.is_null()).or(args)? {
-            Value::String(text) => serde_json::from_str(text).ok().map(Cow::Owned),
-            Value::Object(fields) => Some(Cow::Borrowed(fields)),
+        (arguments, args) => match arguments.filter(|value| !value.is_null()).or(args) {
+            Some(Value::String(text)) => {
+                let decoded: Value =
+                    serde_json::from_str(text).map_err(|_| DriverError::InputUnavailable)?;
+                match decoded {
+                    Value::Object(fields) => Some(Cow::Owned(fields)),
+                    _ => None,
+                }
+            }
+            Some(Value::Object(fields)) => Some(Cow::Borrowed(fields)),
             _ => None,
         },
-    }
+    };
+    Ok(arguments)
 }
 
 fn canonical_tool(name: &str) -> Cow<'_, str> {
