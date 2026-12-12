@@ -1,10 +1,12 @@
-//! Shared services for the native rule listings.
+//! Shared services for the native rule and workflow tools.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gobby_core::family::Extensions;
 use gobby_core::mcp::ToolFamily;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use gobby_sessions::ports::DefinitionCapabilities;
 use gobby_templates::rule_digest::compute_definition_hash;
 use gobby_templates::sync::rules::bundled_rule_template_hash;
@@ -30,11 +32,40 @@ fn template_update(row: &rule_store::RuleRow) -> bool {
     compute_definition_hash(stored).ok().as_deref() != Some(template)
 }
 
-pub(crate) struct RuleServices(Arc<Pool>);
+/// Server and tool names visible to workflow linting in one project.
+#[derive(Default)]
+pub struct AgentMcpInventory {
+    pub servers: BTreeSet<String>,
+    pub tools: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl AgentMcpInventory {
+    /// Add internal server names and replace external tool lists for colliding servers.
+    pub fn with_internal(mut self, internal: Self) -> Self {
+        self.servers.extend(internal.servers);
+        self.tools.extend(internal.tools);
+        self
+    }
+}
+
+/// Read-only inventory lookup. Its callers supply a verified project ID.
+pub trait AgentMcpInventoryReader: Send + Sync {
+    fn read<'a>(&'a self, project_id: &'a str) -> BoxFut<'a, Result<AgentMcpInventory, String>>;
+}
+
+/// Services shared by the rule and workflow tool family and its routes.
+pub struct RuleServices {
+    pool: Arc<Pool>,
+    agent_mcp_inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
+}
 
 impl RuleServices {
     fn pool(&self) -> &Pool {
-        &self.0
+        &self.pool
+    }
+
+    pub fn agent_mcp_inventory(&self) -> Option<&dyn AgentMcpInventoryReader> {
+        self.agent_mcp_inventory.as_deref()
     }
 }
 
@@ -44,7 +75,19 @@ pub(crate) struct RuleServicesBag(pub(crate) Arc<RuleServices>);
 /// The rule registry's contribution to the production gateway: the rule tools, sharing
 /// their services with the routes through `services`.
 pub fn contribute(pool: Arc<Pool>, services: &mut Extensions) -> Box<dyn ToolFamily> {
-    let shared = Arc::new(RuleServices(pool));
+    contribute_with_agent_inventory(pool, services, None)
+}
+
+/// Supply the read-only inventory used by agent evaluation.
+pub fn contribute_with_agent_inventory(
+    pool: Arc<Pool>,
+    services: &mut Extensions,
+    agent_mcp_inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
+) -> Box<dyn ToolFamily> {
+    let shared = Arc::new(RuleServices {
+        pool,
+        agent_mcp_inventory,
+    });
     services.insert(RuleServicesBag(Arc::clone(&shared)));
     Box::new(tools::RuleTools(shared))
 }
