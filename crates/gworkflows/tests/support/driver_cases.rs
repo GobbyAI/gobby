@@ -1,11 +1,16 @@
 //! Test-owned driver contract over the native driver.
 
+use std::collections::HashMap;
 use std::future::{Future, pending, ready};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_core::route_family::BoxFut;
+use gobby_workflows::condition::HelperError;
+use gobby_workflows::condition::rule_queries::{
+    AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture,
+};
 use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::compiled::{CompiledRuleSource, RevisionVector};
 use gobby_workflows::engine::driver::{
@@ -31,6 +36,8 @@ pub struct Seen {
     pub budget_was_present: bool,
 }
 
+type DefinitionAnswer = Result<Option<Result<DefinitionRecord, InvalidDefinition>>, HelperError>;
+
 #[derive(Default)]
 pub struct Probe {
     pub seen: Mutex<Vec<Seen>>,
@@ -39,6 +46,10 @@ pub struct Probe {
     // session-variable and audit store seam, reading and writing this map.
     pub persisted: Mutex<Map<String, Value>>,
     pub unavailable: AtomicBool,
+    /// Scripted answers by name. An absent name has no row.
+    pub definitions: Mutex<HashMap<String, DefinitionAnswer>>,
+    /// Names and project IDs requested by the driver, in order.
+    pub named: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl Probe {
@@ -245,6 +256,32 @@ pub fn subject(
     subject_with_store(rows, probe.clone(), lifecycle, ProbeStore(probe))
 }
 
+/// A reader backed by the driver's scripted probe.
+pub struct ScriptedDefinitions(pub Arc<Probe>);
+
+impl AgentDefinitions for ScriptedDefinitions {
+    fn session_definition<'a>(
+        &'a mut self,
+        _session_id: &'a str,
+    ) -> QueryFuture<'a, Option<DefinitionRecord>> {
+        panic!("the driver reads definitions by name")
+    }
+
+    fn named_definition<'a>(
+        &'a mut self,
+        name: &'a str,
+        project_id: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
+        self.0
+            .named
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), project_id.map(str::to_owned)));
+        let answer = self.0.definitions.lock().unwrap().get(name).cloned();
+        Box::pin(ready(answer.unwrap_or(Ok(None))))
+    }
+}
+
 /// The native driver over the fixture rows with the given store.
 pub fn subject_with_store<T: DriverStore>(
     rows: Vec<StoredRule>,
@@ -252,5 +289,11 @@ pub fn subject_with_store<T: DriverStore>(
     lifecycle: Arc<dyn DriverLifecycle>,
     store: T,
 ) -> impl RuleDriver {
-    NativeRuleDriver::new(Source { rows, probe }, store, lifecycle)
+    let definitions_probe = Arc::clone(&probe);
+    NativeRuleDriver::new(
+        Source { rows, probe },
+        store,
+        Arc::new(move || Box::new(ScriptedDefinitions(Arc::clone(&definitions_probe)))),
+        lifecycle,
+    )
 }

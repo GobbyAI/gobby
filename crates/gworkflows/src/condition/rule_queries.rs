@@ -40,6 +40,18 @@ pub struct DefinitionRecord {
     pub spawner_capabilities: Vec<String>,
     pub fallback_agent: Option<String>,
     pub send_message_targets: Vec<String>,
+    pub rule_selection: RuleSelection,
+}
+
+/// The body's rule selection with defaults applied. The reader supplies `["*"]` when
+/// `include` is absent and empty lists when `rules` or `exclude` is absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleSelection {
+    /// The body's name, falling back to the row's name. Agent scopes match this name.
+    pub name: String,
+    pub rules: Vec<String>,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
 }
 
 /// A stored definition row whose body fails `AgentDefinitionBody` validation.

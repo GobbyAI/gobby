@@ -20,6 +20,7 @@ use super::driver::{
 };
 use super::pass::{HelperHost, Outcome, PassDriver, PassInput, PassOutcome};
 use super::tool_class::ToolClassPolicy;
+use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookEvent, HookEventType, SessionSource};
@@ -90,17 +91,27 @@ pub trait DriverStore: Send + Sync {
     fn audit<'a>(&'a self, session_id: Uuid, records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()>;
 }
 
+/// Opens a separate mutable definition reader for each pass.
+pub type DefinitionReads = Arc<dyn Fn() -> Box<dyn AgentDefinitions + Send> + Send + Sync>;
+
 pub struct NativeRuleDriver<S, T> {
     pass: PassDriver,
     source: S,
     store: T,
+    #[expect(dead_code, reason = "read once agent selection lands")]
+    definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     counts: Mutex<OutcomeSnapshot>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
-    pub fn new(source: S, store: T, lifecycle: Arc<dyn DriverLifecycle>) -> Self {
+    pub fn new(
+        source: S,
+        store: T,
+        definitions: DefinitionReads,
+        lifecycle: Arc<dyn DriverLifecycle>,
+    ) -> Self {
         Self {
             pass: PassDriver::new(CompiledRules::new(
                 Arc::new(rule_functions),
@@ -108,6 +119,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             )),
             source,
             store,
+            definitions,
             lifecycle,
             sessions: Mutex::default(),
             counts: Mutex::default(),
