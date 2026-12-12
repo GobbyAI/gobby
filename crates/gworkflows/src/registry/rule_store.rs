@@ -104,7 +104,8 @@ fn decode_tags(raw: Option<&str>) -> Result<Option<Vec<String>>, ReadError> {
             if let Value::String(tag) = tag {
                 return Ok(tag);
             }
-            match call_builtin(Builtin::Str, vec![PyValue::from_json(&tag)], Vec::new()) {
+            let tag = PyValue::from_json(&tag).map_err(|_| ReadError::TagFormat)?;
+            match call_builtin(Builtin::Str, vec![tag], Vec::new()) {
                 Ok(PyValue::Str(tag)) => Ok(tag.to_string()),
                 _ => Err(ReadError::TagFormat),
             }

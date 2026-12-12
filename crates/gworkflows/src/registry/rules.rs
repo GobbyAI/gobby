@@ -177,7 +177,7 @@ async fn facets(services: &RuleServices, parts: &Parts, facet: Facet) -> Reply {
                 let Some(group) = body.get("group") else {
                     continue;
                 };
-                let group = PyValue::from_json(group);
+                let group = PyValue::from_json(group).map_err(|_| internal_error())?;
                 if !truthy(&group) {
                     continue;
                 }
