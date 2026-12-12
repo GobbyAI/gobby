@@ -190,7 +190,12 @@ async fn current_step_context_reaches_observers_and_rules_with_event_specific_re
             observed,
             saw_pass,
         ));
-        let expected_outcome = expected_values.clone().ok_or(DriverError::DeadlineExceeded);
+        // hooks.py snapshots the projected values before observers and rules run.
+        // The projection alone must not become a persisted variable change.
+        let expected_outcome = expected_values
+            .as_ref()
+            .map(|_| stored.clone())
+            .ok_or(DriverError::DeadlineExceeded);
         expected.push((
             calls,
             expected_outcome,
