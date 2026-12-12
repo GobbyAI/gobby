@@ -41,6 +41,8 @@ dormant_modules!(
     tool_input,
     tools,
 );
+pub(crate) mod command_match;
+mod launch;
 #[cfg(feature = "test-support")]
 pub use canonical::cwd_scoped_segments;
 #[cfg(feature = "test-support")]
@@ -53,6 +55,8 @@ pub mod interpreter_probes;
 pub(crate) mod probe_json;
 pub(crate) mod pyre;
 pub mod python_source;
+#[cfg(feature = "test-support")]
+pub mod regex_probes;
 #[cfg(feature = "test-support")]
 pub mod tool_probes;
 // Segment and rule-normalization callers arrive in the next port pair.
@@ -85,6 +89,7 @@ pub use shell::{
 };
 
 pub use canonical::ShellError;
+pub use launch::{LaunchVerdict, PythonParser, provider_launch_verdict};
 pub use mcp::normalize_mcp_fields;
 pub use notifications::normalize_notification_input;
 pub use tools::{

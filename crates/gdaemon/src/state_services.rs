@@ -1,6 +1,8 @@
 //! Terminal authority and retention exist only while the native runtime is active.
 
 #[cfg(test)]
+mod after_admission_tests;
+#[cfg(test)]
 #[path = "../tests/fixtures/host_process.rs"]
 mod host_process_fixture;
 pub(crate) mod terminal_effects;
@@ -11,6 +13,8 @@ use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::stop::budget::{T4_SERVICES, by_end};
 use crate::nodes::NativeRoutes;
+use crate::startup::StartForm;
+use crate::startup::sequence::AfterAdmissionStep;
 use crate::websocket::transport::NativeWs;
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::HubDatabaseBootstrap;
@@ -123,6 +127,7 @@ impl ActiveServices {
         if terminal_ws {
             services.terminal_ws = bind_terminal_ws(families, host);
         }
+        run_after_admission(&families.ctx, fence).await;
         Ok(services)
     }
 
@@ -283,6 +288,21 @@ async fn start_terminal_host(
     Ok(Some(family))
 }
 
+/// Runs the no-worker form's [`AfterAdmissionStep`] under the lifetime's admitted fence. A
+/// worker-form start, a context with no form or step, and a lifetime with no fence run nothing.
+/// The step's error is logged and never ends the lifetime.
+async fn run_after_admission(ctx: &FamilyContext, fence: Option<WriteFence>) {
+    if ctx.extension::<StartForm>().as_deref() != Some(&StartForm::NoWorker) {
+        return;
+    }
+    let (Some(step), Some(fence)) = (ctx.extension::<AfterAdmissionStep>(), fence) else {
+        return;
+    };
+    if let Err(error) = (step.0)(fence).await {
+        tracing::warn!(target: "gobby.daemon", "after-admission step failed: {error:#}");
+    }
+}
+
 /// Marks the terminal host degraded after its start failed and returns the line that
 /// reports the failure.
 pub(crate) fn report_terminal_host_failure(ctx: &FamilyContext, error: &str) -> String {
@@ -325,8 +345,15 @@ pub(crate) mod tests {
     /// A process with a terminal handle, a serve pool that is never connected, and the
     /// terminal family activated as `backend`.
     fn terminal_process(backend: RouteBackend) -> Result<ProcessFamilies> {
-        use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
-        let mut extensions = Extensions::new();
+        terminal_process_with(backend, gobby_core::family::Extensions::new())
+    }
+
+    /// [`terminal_process`] with `extensions` in its context beside the terminal handle.
+    pub(super) fn terminal_process_with(
+        backend: RouteBackend,
+        mut extensions: gobby_core::family::Extensions,
+    ) -> Result<ProcessFamilies> {
+        use gobby_core::family::{ConfigEpoch, ContextParts, config_channel};
         extensions.insert(TerminalHandle::default());
         let pool = Pool::build(
             "postgresql://fixture@127.0.0.1:1/fixture",

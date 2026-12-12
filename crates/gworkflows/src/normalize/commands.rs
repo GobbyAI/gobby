@@ -79,6 +79,16 @@ pub(crate) struct CommandInputs<'a, 'r, B: NodeCheckoutBackend> {
     pub(crate) apply_scope: ApplyRewriteScope,
 }
 
+/// Whether a plain-command fixed pattern accepts `subject`; `None` for another id.
+#[cfg(feature = "test-support")]
+pub(in crate::normalize) fn fixed_regex(id: &str, subject: &str) -> Option<bool> {
+    match id {
+        "uv_python_executable" => Some(PYTHON.is_match(subject)),
+        "uv_quiet_flags" => Some(subject.starts_with('-') && uv::verbosity(subject)),
+        _ => bindings::binding_fixed_regex(id, subject),
+    }
+}
+
 /// `code_navigation.shell_command_name`.
 pub(crate) fn shell_command_name(command: &str) -> &str {
     command.rsplit('/').next().unwrap_or(command)

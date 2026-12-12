@@ -132,6 +132,8 @@ mod http_contracts;
 
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
+mod sessions_readonly;
+mod sessions_reads;
 
 #[path = "sessions_transcripts.rs"]
 mod sessions_transcripts;

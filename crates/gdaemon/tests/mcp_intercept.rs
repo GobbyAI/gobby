@@ -152,7 +152,10 @@ impl ToolFamily for FixtureSessionsTool {
             "Fixture Sessions server",
             SESSION_TOOLS
                 .iter()
-                .map(|&tool| self.0.tool(tool, |_| Some(Ok(echo_result()))))
+                .map(|&tool| {
+                    self.0
+                        .tool_taking::<SessionArgs, _>(tool, |_| Some(Ok(echo_result())))
+                })
                 .collect(),
         )
     }
@@ -164,12 +167,45 @@ fn echo_result() -> Value {
 }
 
 fixture_args!(FixtureArgs {
-    "a", "b", "c", "n", "error", "hint", "message", "panic", "stall", "timeout", "timeout_seconds",
+    "a", "b", "c", "n", "error", "hint", "marker", "message", "other", "panic", "stall", "timeout",
+    "timeout_seconds",
 });
+
+// The keys the sessions tests send to the fixture sessions tools.
+fixture_args!(SessionArgs {
+    "current_state", "external_id", "failed_attempt_id", "next_steps", "observations",
+    "project_id", "reason", "reconcile_late_compact", "session_id", "status_line",
+});
+
+/// A fixture tool's raw arguments, whichever key set its schema publishes.
+trait RawArguments: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static {
+    fn into_value(self) -> Value;
+}
+
+impl RawArguments for FixtureArgs {
+    fn into_value(self) -> Value {
+        self.0
+    }
+}
+
+impl RawArguments for SessionArgs {
+    fn into_value(self) -> Value {
+        self.0
+    }
+}
 
 impl FixtureFamily {
     fn tool<F>(&self, name: &'static str, answer: F) -> ToolDefinition
     where
+        F: Fn(&Value) -> Option<Result<Value, ToolError>> + Send + Sync + 'static,
+    {
+        self.tool_taking::<FixtureArgs, F>(name, answer)
+    }
+
+    /// [`FixtureFamily::tool`] with the schema of the raw arguments `A`.
+    fn tool_taking<A, F>(&self, name: &'static str, answer: F) -> ToolDefinition
+    where
+        A: RawArguments,
         F: Fn(&Value) -> Option<Result<Value, ToolError>> + Send + Sync + 'static,
     {
         let dispatched = Arc::clone(&self.dispatched);
@@ -178,7 +214,8 @@ impl FixtureFamily {
         ToolDefinition::new(
             name,
             "Fixture tool",
-            move |ctx: ToolContext, FixtureArgs(arguments)| {
+            move |ctx: ToolContext, arguments: A| {
+                let arguments = arguments.into_value();
                 dispatched.lock().expect("dispatches").push(Dispatched {
                     tool: name.to_owned(),
                     arguments: arguments.clone(),

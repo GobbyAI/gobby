@@ -146,10 +146,8 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
         let wake = Arc::clone(&self.0);
         let terminate = Arc::clone(&self.0);
         ToolServer::new(
-            "gobby-sessions",
-            // Python's one gobby-sessions server description, which the session tools also
-            // declare: the registry refuses contributors that disagree.
-            "Session management and message querying - CRUD, retrieval, search",
+            gobby_sessions::mcp::SERVER,
+            gobby_sessions::mcp::SERVER_DESCRIPTION,
             vec![
                 ToolDefinition::new(
                     "capture_output",

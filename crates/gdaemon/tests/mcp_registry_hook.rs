@@ -98,25 +98,60 @@ fn task_tool_count() -> usize {
     task_fragments().iter().map(|(_, tools)| tools.len()).sum()
 }
 
-/// The Sessions MCP tools, in the order the gobby-sessions server lists them.
-fn session_tools() -> Vec<String> {
-    [
-        "get_session",
-        "get_current_session",
-        "register_session",
-        "set_status_line",
-        "hold_session_claims",
-        "release_session_claims_hold",
-        "feedback",
-        "get_handoff",
-        "set_handoff",
+/// The session reads `production_families` lists on gobby-sessions, in listing order.
+const SESSION_READS: [&str; 7] = [
+    "get_session",
+    "get_current_session",
+    "list_sessions",
+    "session_stats",
+    "get_usage_breakdown",
+    "get_session_commits",
+    "query_readonly",
+];
+
+/// The session write, handoff, control and transcript tools gobby-sessions lists after its reads.
+const SESSION_WRITES: [&str; 11] = [
+    "register_session",
+    "set_status_line",
+    "hold_session_claims",
+    "release_session_claims_hold",
+    "feedback",
+    "get_handoff",
+    "set_handoff",
+    "release_composer",
+    "mark_loop_complete",
+    "get_transcript_status",
+    "restore_session_transcript",
+];
+
+/// The session fragments `production_families` composes after the task reads.
+fn session_fragments() -> Vec<(String, Vec<String>)> {
+    vec![
+        (
+            "gobby-hub".to_owned(),
+            vec!["list_cross_project_sessions".to_owned()],
+        ),
+        (
+            "gobby-sessions".to_owned(),
+            SESSION_READS
+                .into_iter()
+                .chain(SESSION_WRITES)
+                .map(str::to_owned)
+                .collect(),
+        ),
     ]
-    .map(str::to_owned)
-    .to_vec()
+}
+
+/// How many tools the session read fragments list.
+fn session_tool_count() -> usize {
+    session_fragments()
+        .iter()
+        .map(|(_, tools)| tools.len())
+        .sum()
 }
 
 #[test]
-fn the_production_hook_contributes_the_task_reads_and_session_tools_on_proxy() {
+fn the_production_hook_contributes_the_task_and_session_reads_on_proxy() {
     let mut services = Extensions::new();
     let mut deps = serve_deps(&mut services);
     let fragments: Vec<(String, Vec<String>)> = production_families(&mut deps)
@@ -129,7 +164,7 @@ fn the_production_hook_contributes_the_task_reads_and_session_tools_on_proxy() {
         })
         .collect();
     let mut expected = task_fragments();
-    expected.push(("gobby-sessions".to_owned(), session_tools()));
+    expected.extend(session_fragments());
     #[cfg(unix)]
     expected.push((
         "gobby-sessions".to_owned(),
@@ -145,6 +180,15 @@ fn the_production_hook_contributes_the_task_reads_and_session_tools_on_proxy() {
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
+    // Python declares the hub's task listing before its session listing (hub.py).
+    let hub: Vec<&str> = registry
+        .tools("gobby-hub")
+        .map(|tool| tool.name())
+        .collect();
+    assert_eq!(
+        hub,
+        ["list_cross_project_tasks", "list_cross_project_sessions"]
+    );
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
         .entries()
         .map(|(key, backend)| (key.clone(), backend))
@@ -158,6 +202,23 @@ fn the_production_hook_contributes_the_task_reads_and_session_tools_on_proxy() {
     assert_eq!(routed, proxied);
 }
 
+#[test]
+fn the_production_registry_serves_the_python_sessions_description() {
+    let mut services = Extensions::new();
+    let mut deps = serve_deps(&mut services);
+    let registry = production_registry(&mut deps).expect("registry");
+    // Python's sessions registry (src/gobby/mcp_proxy/tools/sessions/_factory.py).
+    assert_eq!(
+        registry
+            .servers()
+            .find(|(server, _)| *server == "gobby-sessions"),
+        Some((
+            "gobby-sessions",
+            "Session management and message querying - CRUD, retrieval, search"
+        ))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn the_production_hook_registers_terminal_tools_without_activating_them() {
@@ -165,7 +226,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + 2
+        task_fragments().len() + session_fragments().len() + 1
     );
     let registry = production_registry(&mut deps).expect("registry");
     let terminal_tools = [
@@ -179,7 +240,10 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
         registry
             .tools("gobby-sessions")
             .map(|tool| tool.name())
-            .eq(session_tools().iter().map(String::as_str).chain(terminal_tools))
+            .eq(SESSION_READS
+                .into_iter()
+                .chain(SESSION_WRITES)
+                .chain(terminal_tools))
     );
 
     let recorded_schemas = [
@@ -210,15 +274,18 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let table = BackendTable::compiled_default(&registry);
     assert_eq!(
         table.entries().count(),
-        task_tool_count() + session_tools().len() + terminal_tools.len()
+        task_tool_count() + session_tool_count() + terminal_tools.len()
     );
-    for tool in terminal_tools {
-        assert_eq!(table.backend("gobby-sessions", tool), Backend::Proxy);
-    }
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
     ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services,
         #[cfg(unix)]
@@ -235,21 +302,21 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + 1
+        task_fragments().len() + session_fragments().len()
     );
     let registry = production_registry(&mut deps).expect("registry");
-    // The task fragments list three servers (gobby-tasks, gobby-tasks-ops and gobby-hub);
-    // the session tools add gobby-sessions.
+    // The read fragments list four servers: gobby-tasks, gobby-tasks-ops, gobby-hub and
+    // gobby-sessions.
     assert_eq!(registry.servers().count(), 4);
     assert!(
         registry
             .tools("gobby-sessions")
-            .map(|tool| tool.name().to_owned())
-            .eq(session_tools())
+            .map(|tool| tool.name())
+            .eq(SESSION_READS.into_iter().chain(SESSION_WRITES))
     );
     assert_eq!(
         BackendTable::compiled_default(&registry).entries().count(),
-        task_tool_count() + session_tools().len()
+        task_tool_count() + session_tool_count()
     );
 }
 

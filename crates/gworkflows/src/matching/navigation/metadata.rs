@@ -88,6 +88,21 @@ static SED_KEEP_LINE: LazyLock<Regex> =
 static NUMERIC_OPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A-\d+\z").expect("numeric option pattern"));
 
+/// Whether a navigation-window fixed pattern accepts `subject`; `None` for another id.
+#[cfg(feature = "test-support")]
+pub(crate) fn fixed_regex(id: &str, subject: &str) -> Option<bool> {
+    let owner: &Regex = match id {
+        "navigation_sed_line" => &SED_QUIET_LINE,
+        "navigation_sed_range" => &SED_QUIET_RANGE,
+        "navigation_sed_relative" => &SED_QUIET_OFFSET,
+        "navigation_sed_delete_range" => &SED_KEEP_RANGE,
+        "navigation_sed_delete_line" => &SED_KEEP_LINE,
+        "navigation_numeric_flag" => &NUMERIC_OPTION,
+        _ => return None,
+    };
+    Some(owner.is_match(subject))
+}
+
 /// `code_navigation.shell_command_name`.
 fn shell_command_name(command: &str) -> &str {
     command.rsplit('/').next().unwrap_or(command)
@@ -136,22 +151,54 @@ pub(crate) fn sed_line_count(parts: &[String], positional: &[String]) -> Option<
 
 fn literal_sed_window_line_count(token: &str, quiet: bool) -> Option<u64> {
     let number = |captures: &regex::Captures<'_>, group: usize| decimal(&captures[group]);
-    let range = |start: u64, end: u64| (end >= start).then(|| end - start + 1);
+    let range = |captures: &regex::Captures<'_>| window_size(&captures[1], &captures[2]);
     if quiet {
         if SED_QUIET_LINE.is_match(token) {
             return Some(1);
         }
         if let Some(captures) = SED_QUIET_RANGE.captures(token) {
-            return range(number(&captures, 1)?, number(&captures, 2)?);
+            return range(&captures);
         }
         if let Some(captures) = SED_QUIET_OFFSET.captures(token) {
             return Some(number(&captures, 2)?.saturating_add(1));
         }
     }
     if let Some(captures) = SED_KEEP_RANGE.captures(token) {
-        return range(number(&captures, 1)?, number(&captures, 2)?);
+        return range(&captures);
     }
     SED_KEEP_LINE.is_match(token).then_some(1)
+}
+
+/// `end - start + 1` over decimal numerals of any length, as Python's integers compute it;
+/// `None` when `end < start`. A size past `u64::MAX` saturates there.
+fn window_size(start: &str, end: &str) -> Option<u64> {
+    let digits = |text: &str| -> Option<Vec<u64>> {
+        let values = text
+            .chars()
+            .map(digit_value)
+            .collect::<Option<Vec<u64>>>()?;
+        let first = values.iter().position(|&digit| digit != 0);
+        Some(first.map_or_else(Vec::new, |first| values[first..].to_vec()))
+    };
+    let (start, end) = (digits(start)?, digits(end)?);
+    if (end.len(), &end) < (start.len(), &start) {
+        return None;
+    }
+    let mut borrow = 0;
+    let mut difference = Vec::with_capacity(end.len());
+    for (place, &digit) in end.iter().rev().enumerate() {
+        let below = start
+            .len()
+            .checked_sub(place + 1)
+            .map_or(0, |index| start[index])
+            + borrow;
+        borrow = u64::from(digit < below);
+        difference.push(digit + 10 * borrow - below);
+    }
+    let size = difference.iter().rev().fold(0u64, |total, &digit| {
+        total.saturating_mul(10).saturating_add(digit)
+    });
+    Some(size.saturating_add(1))
 }
 
 fn sed_has_quiet_option(parts: &[String]) -> bool {

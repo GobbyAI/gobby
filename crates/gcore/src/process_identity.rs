@@ -216,17 +216,9 @@ mod macos {
     /// The parent pid and short name the kernel reports for one process.
     pub(super) fn bsd_info(pid: u32) -> Option<(Option<u32>, String)> {
         let info = basic_info(pid).ok()?;
-        let comm = info.pbi_comm;
-        // SAFETY: pbi_comm is an inline array of MAXCOMLEN one-byte c_char values, so
-        // viewing its bytes as u8 stays in bounds and every byte is initialized.
-        let bytes = unsafe { std::slice::from_raw_parts(comm.as_ptr().cast::<u8>(), comm.len()) };
-        let end = bytes
-            .iter()
-            .position(|&byte| byte == 0)
-            .unwrap_or(bytes.len());
         Some((
             Some(info.pbi_ppid),
-            String::from_utf8_lossy(&bytes[..end]).into_owned(),
+            c_text(&info.pbi_comm, info.pbi_comm.len()),
         ))
     }
 
