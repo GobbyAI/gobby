@@ -121,8 +121,19 @@ def test_refused_project_policy_write_leaves_variables_unchanged() -> None:
 
 
 @pytest.mark.parametrize("writer", ["set_variable", "success_variable", "acknowledge_variable"])
-def test_gobby_internal_rules_keep_runtime_write_authority(writer: str) -> None:
-    assert _writable(INTERNAL_RUNTIME_VARIABLE, _rule(tags=["gobby"]), writer) is True
+@pytest.mark.parametrize(
+    "name",
+    [
+        INTERNAL_RUNTIME_VARIABLE,
+        "_agent_blocked_tools",
+        "_agent_blocked_mcp_tools",
+        "is_subagent",
+        "subagent_count",
+        "is_spawned_agent",
+    ],
+)
+def test_gobby_internal_rules_keep_runtime_write_authority(name: str, writer: str) -> None:
+    assert _writable(name, _rule(tags=["gobby"]), writer) is True
 
 
 def test_native_reserved_refusal_keeps_set_variable_recovery_guidance() -> None:
