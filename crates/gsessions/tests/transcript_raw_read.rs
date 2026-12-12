@@ -670,6 +670,40 @@ fn a_primary_with_a_second_name_is_unreadable() -> Result<()> {
     Ok(())
 }
 
+/// A root that is itself a link holds no transcript, however it or the transcript is named. A
+/// link above a root is still resolved.
+#[cfg(unix)]
+#[test]
+fn a_linked_root_is_refused() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let receipt = reference_cases()?;
+    let mut fixture = ReferenceFixture::new(&receipt)?;
+    let name = fixture.primary.file_name().context("primary name")?;
+    let folder = fixture.transcript_roots[0].clone();
+    let folder_name = folder.file_name().context("root name")?;
+    let linked = fixture.path("linked");
+    symlink(&folder, &linked)?;
+    let above = fixture.path("above");
+    symlink(fixture.directory.path(), &above)?;
+
+    let cases = [
+        (linked.clone(), linked.join(name)),
+        (linked.clone(), folder.join(name)),
+        (linked.join(""), linked.join(name)),
+        (above.join(folder_name), folder.join(name)),
+    ];
+    let mut actual = Vec::new();
+    for (root, primary) in cases {
+        fixture.transcript_roots = [root];
+        let session = row(receipt.local, Some(&primary), "sample");
+        actual.push(from_row(&fixture, &receipt, &session).map(|_| ()));
+    }
+    let refused = || Err(ReferenceFailure::OutsideRoots);
+    assert_eq!(actual, [refused(), refused(), refused(), Ok(())]);
+    Ok(())
+}
+
 #[test]
 fn primary_and_archive_open_report_missing_and_unreadable() -> Result<()> {
     let receipt = reference_cases()?;
