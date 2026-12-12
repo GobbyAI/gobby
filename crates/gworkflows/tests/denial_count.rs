@@ -247,7 +247,7 @@ fn another_scope_starts_the_count_over() {
     assert_eq!(actual, expected);
 }
 
-/// A stored count that is not a whole number, or has no successor, gives the call no answer and
+/// A stored count that is not an integer, or has no successor, gives the call no answer and
 /// changes nothing. Python's `int()` (:261) reads some of these and raises on the rest.
 #[test]
 fn unreadable_count_has_no_answer() {
@@ -256,6 +256,7 @@ fn unreadable_count_has_no_answer() {
     for count in [
         json!("2"),
         json!(2.5),
+        json!(2.0),
         json!(true),
         json!(null),
         json!([2]),
@@ -297,6 +298,12 @@ fn admitted_target_drops_only_its_own_counts() {
         ),
         // The last count takes the variable with it.
         (counted([edit(), edit_unlisted()]), true, plain()),
+        // A count that cannot be read is dropped like any other.
+        (
+            counted([(key(RULE, TARGET), json!(null)), write()]),
+            true,
+            counted([write()]),
+        ),
         // A key that names no target stays.
         (
             counted([text(), edit(), list()]),
