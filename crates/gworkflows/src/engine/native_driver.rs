@@ -25,8 +25,8 @@ use super::driver::{
 use super::lifecycle::tool_identity;
 pub use super::pass::PassMode;
 use super::pass::{
-    AllowEvaluation, BlockGate, GATE_HEADER, HelperHost, Outcome, PassDriver, PassInput,
-    PassOutcome,
+    AllowEvaluation, BlockGate, GATE_HEADER, HelperContext, HelperHost, Outcome, PassDriver,
+    PassInput, PassOutcome,
 };
 use super::tool_class::ToolClassPolicy;
 use crate::condition::rule_queries::AgentDefinitions;
@@ -492,6 +492,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             let input = PassInput {
                 event: *trigger,
                 project_id,
+                project_path: None,
                 data: &data,
                 metadata: self.metadata,
                 variables: &scope,
@@ -602,7 +603,12 @@ impl HelperHost for NoHelpers {
         false
     }
 
-    fn call<'a>(&'a self, _name: &'a str, _args: Args) -> HelperFuture<'a> {
+    fn call<'a>(
+        &'a self,
+        _context: HelperContext<'a>,
+        _name: &'a str,
+        _args: Args,
+    ) -> HelperFuture<'a> {
         Box::pin(async { Err(HelperError::Exception) })
     }
 }
