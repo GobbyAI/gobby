@@ -29,6 +29,7 @@ fn completed_note(audit_records: Vec<RuleAuditRecord>) -> DriverOutcome {
         staged_effects: Default::default(),
         outcome: Outcome::MatchedAllow,
         audit_records,
+        observed_claim_task_id: None,
     }
 }
 
