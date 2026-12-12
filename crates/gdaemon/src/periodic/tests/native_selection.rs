@@ -1264,3 +1264,163 @@ async fn registration_survives_relocation_without_restarting_the_job() {
     assert_eq!([probes()[0].run_count(), probes()[1].run_count()], [2, 2]);
     assert!(probes()[0].ended().last().unwrap() < probes()[1].began().first().unwrap());
 }
+
+#[tokio::test(start_paused = true)]
+async fn timed_results_are_per_native_step() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    use crate::periodic::registry::{StepOutcome, StepResult};
+
+    let row = GroupSpec {
+        iteration_timeout: Some(10 * SECOND),
+        cadence: Cadence {
+            first_run: Duration::ZERO,
+            next: 20 * SECOND,
+        },
+        ..group(
+            "alpha",
+            vec![
+                native_in("gate", true, "shared"),
+                native_in("work", false, "shared"),
+                native_in("slow", false, "independent"),
+            ],
+        )
+    };
+    let registry = Arc::new(Registry::new(vec![row]));
+    let gate = CaptureProbe {
+        outcomes: vec![
+            NativeOutcome {
+                ok: true,
+                error: None,
+                next_delay: None,
+            },
+            failure("synthetic native failure"),
+        ],
+        ..CaptureProbe::default()
+    };
+    let work = ProbeNative::new("work", 2 * SECOND);
+    let slow = ProbeNative::new("slow", 30 * SECOND);
+    for (name, step) in [
+        ("gate", Arc::new(gate) as Arc<dyn NativeStep>),
+        ("work", Arc::new(work.clone())),
+        ("slow", Arc::new(slow)),
+    ] {
+        registry.bind_native(name, step).unwrap();
+    }
+    let worker =
+        FakeWorker::scheduling(&[("alpha", 0, &["native:gate", "native:work", "native:slow"])]);
+    let handle = driver(&registry);
+    let results = || {
+        registry
+            .statuses()
+            .group("alpha")
+            .unwrap()
+            .native_results
+            .clone()
+    };
+    attach(&handle, GENERATION, &worker);
+    sleep(12 * SECOND).await;
+    let first = results();
+    sleep(30 * SECOND).await;
+    let second = results();
+    handle.detach(GENERATION);
+    sleep(SECOND).await;
+    assert_eq!(registry.generation(), None);
+    registry.update(0, Some(GENERATION), |status| status.native_results.clear());
+    let after_stale_update = results();
+    handle.drain().await;
+
+    let step_result = |elapsed, outcome| StepResult { elapsed, outcome };
+    assert_eq!(
+        first,
+        BTreeMap::from([
+            (
+                "gate".to_owned(),
+                step_result(Duration::ZERO, StepOutcome::Succeeded)
+            ),
+            (
+                "work".to_owned(),
+                step_result(2 * SECOND, StepOutcome::Succeeded)
+            ),
+            (
+                "slow".to_owned(),
+                step_result(8 * SECOND, StepOutcome::TimedOut)
+            ),
+        ]),
+        "each attempted step records its own monotonic duration and outcome"
+    );
+    assert_eq!(work.run_count(), 1, "the second attempt skips shared work");
+    assert_eq!(
+        second,
+        BTreeMap::from([
+            (
+                "gate".to_owned(),
+                step_result(Duration::ZERO, StepOutcome::Failed)
+            ),
+            (
+                "work".to_owned(),
+                step_result(2 * SECOND, StepOutcome::Succeeded)
+            ),
+            (
+                "slow".to_owned(),
+                step_result(10 * SECOND, StepOutcome::TimedOut)
+            ),
+        ]),
+        "scope skip retains the previous result while attempted steps replace theirs"
+    );
+    assert_eq!(
+        after_stale_update, second,
+        "detached generation cannot update results"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_native_step_result_reaches_only_its_lease() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    use crate::periodic::registry::{StepOutcome, StepResult};
+
+    let lease = |first_run| {
+        let row = GroupSpec {
+            origin: GroupOrigin::LeaseNative,
+            cadence: Cadence {
+                first_run,
+                next: 60 * SECOND,
+            },
+            ..group("sweep-fixture", vec![native("lease-step", false)])
+        };
+        let registry = Arc::new(Registry::new(vec![row]));
+        registry
+            .bind_native(
+                "lease-step",
+                Arc::new(ProbeNative::new("lease-step", SECOND)),
+            )
+            .unwrap();
+        let handle = driver(&registry);
+        (registry, handle)
+    };
+    let (first, first_handle) = lease(Duration::ZERO);
+    let (other, other_handle) = lease(30 * SECOND);
+    sleep(2 * SECOND).await;
+    first_handle.drain().await;
+    other_handle.drain().await;
+
+    let first_status = first.statuses();
+    let other_status = other.statuses();
+    let first_group = first_status.group("sweep-fixture").unwrap();
+    let other_group = other_status.group("sweep-fixture").unwrap();
+    assert!(
+        first_group
+            .last_result
+            .as_ref()
+            .is_some_and(|result| result.ok)
+    );
+    assert!(other_group.last_result.is_none());
+    assert_eq!(
+        first_group.native_results.get("lease-step"),
+        Some(&StepResult {
+            elapsed: SECOND,
+            outcome: StepOutcome::Succeeded
+        }),
+        "the lease that ran the native receives its result"
+    );
+    assert!(other_group.native_results.is_empty());
+}

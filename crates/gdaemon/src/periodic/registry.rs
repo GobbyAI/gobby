@@ -189,6 +189,21 @@ pub struct SegmentSkew {
     pub bound: Duration,
 }
 
+/// The latest completed outcome for an attempted native step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepResult {
+    pub elapsed: Duration,
+    pub outcome: StepOutcome,
+}
+
+/// Fixed categories for native results exposed in status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    Succeeded,
+    Failed,
+    TimedOut,
+}
+
 /// One group's status for the current lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupStatus {
@@ -196,6 +211,7 @@ pub struct GroupStatus {
     pub enabled: bool,
     pub interval: Option<Duration>,
     pub last_result: Option<LastResult>,
+    pub native_results: BTreeMap<String, StepResult>,
     /// `withheld:<slot>` or `withheld:not_built`.
     pub withheld: Option<String>,
     /// `refused:<reason>`.
@@ -211,6 +227,7 @@ impl GroupStatus {
             enabled: false,
             interval: Some(spec.cadence.next),
             last_result: None,
+            native_results: BTreeMap::new(),
             withheld: None,
             refused: None,
             held: Vec::new(),
