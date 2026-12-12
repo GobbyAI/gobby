@@ -9,14 +9,24 @@ use gobby_workflows::condition::rule_queries::{
     QueryFuture, SessionQueries, SessionRecord,
 };
 use gobby_workflows::engine::agent_tools::AuthorityQueries;
+use gobby_workflows::engine::step_tools::{BoundTask, StepQueries};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 /// The calling session of every scripted tool call.
 pub const CALLER: Uuid = Uuid::from_u128(5);
-const PROJECT: Uuid = Uuid::from_u128(77);
+/// The project of every scripted session.
+pub const PROJECT: Uuid = Uuid::from_u128(77);
 /// Every read [`StoredSeat`] can fail.
-pub const READS: [&str; 5] = ["session", "seated", "role", "definition", "target"];
+pub const READS: [&str; 7] = [
+    "session",
+    "seated",
+    "role",
+    "definition",
+    "target",
+    "registration",
+    "task",
+];
 
 /// What the hub holds about [`CALLER`].
 #[derive(Clone, Debug, Default)]
@@ -28,6 +38,10 @@ pub struct StoredSeat {
     pub seated: bool,
     /// The capabilities of the session's enabled definition; `None` without one.
     pub capabilities: Option<&'static [&'static str]>,
+    /// The called tool is registered as read-only.
+    pub read_only: bool,
+    /// The task the session's active run is bound to.
+    pub task: Option<BoundTask>,
     /// The reads that fail, by name.
     pub failures: BTreeMap<&'static str, HelperError>,
 }
@@ -88,6 +102,17 @@ impl AuthorityQueries for StoredSeat {
     fn holds_seat<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
         assert_eq!(session_id, CALLER.to_string(), "only the caller's seat");
         self.answer("seated", self.seated)
+    }
+}
+
+impl StepQueries for StoredSeat {
+    fn is_read_only_tool<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
+        self.answer("registration", self.read_only)
+    }
+
+    fn bound_task<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<BoundTask>> {
+        assert_eq!(session_id, CALLER.to_string(), "only the caller's task");
+        self.answer("task", self.task.clone())
     }
 }
 
