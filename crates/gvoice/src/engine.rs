@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::stream::BoxStream;
 use gobby_core::route_family::BoxFut;
 
-use crate::crane::CraneSettings;
+use crate::crane::{CraneEngine, CraneSettings};
 
 /// Mono signed 16-bit little-endian PCM and the sample rate it plays at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,10 +48,13 @@ pub trait SpeechEngine: Send + Sync {
     fn unload(&self) -> BoxFut<'_, ()>;
 }
 
-/// Selects the engine from operator configuration. Until provider binding lands, it answers unavailable.
+/// Selects the configured speech engine. Only `crane` is currently registered.
 pub fn select_speech_engine(
-    _provider: &str,
-    _crane: CraneSettings,
+    provider: &str,
+    crane: CraneSettings,
 ) -> Result<Box<dyn SpeechEngine>, EngineError> {
-    Err(EngineError::Unavailable)
+    match provider {
+        "crane" => Ok(Box::new(CraneEngine::new(crane))),
+        _ => Err(EngineError::UnknownProvider),
+    }
 }

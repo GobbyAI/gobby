@@ -3177,10 +3177,12 @@ dependencies = [
  "bytes",
  "futures-util",
  "gobby-core",
+ "reqwest",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -6526,6 +6528,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]
