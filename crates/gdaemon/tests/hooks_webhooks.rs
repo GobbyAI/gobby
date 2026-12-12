@@ -375,7 +375,6 @@ fn temporary_home() -> tempfile::TempDir {
 /// configuration is global, so a confined browser session reads the same list
 /// (`browser_route_allowed` admits GET, browser_sessions.py:81-87).
 #[tokio::test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 async fn global_list_returns_configured_url_verbatim() {
     let home = temporary_home();
     let config = webhooks(
@@ -454,7 +453,6 @@ fn proxy_answer(exchange: &Exchange) -> &'static str {
 /// so only the proxy can answer them. A 302 and a 503 each reach the proxy once and come
 /// back as Python's failure body.
 #[test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 fn test_route_uses_ambient_proxy_single_attempt_and_no_redirect() {
     let proxy = Listener::bind();
     let proxy_url = format!("http://{}", proxy.local_addr().expect("the proxy address"));
@@ -723,7 +721,6 @@ fn sentinel_case(
 /// raises `LocalProtocolError` after connecting, and h11's message quotes the value
 /// (`h11/_headers.py:166`). Python answers "Request failed" and logs the exception.
 #[test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 fn test_route_diagnostics_omit_request_exception_sentinel() {
     let sentinel = "webhook-request-sentinel-4b1d";
     sentinel_case(
@@ -748,7 +745,6 @@ fn test_route_diagnostics_omit_request_exception_sentinel() {
 /// exception. The sentinel is the host itself, so neither the exception text nor the URL
 /// may reach a log line.
 #[test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 fn test_route_diagnostics_omit_unexpected_exception_sentinel() {
     let sentinel = "999.431.867.255";
     sentinel_case(
@@ -769,7 +765,6 @@ fn test_route_diagnostics_omit_unexpected_exception_sentinel() {
 /// as `ConnectError`, a `RequestError` (webhooks.py:153-160). Python answers "Request failed",
 /// and no request reaches the endpoint's handler.
 #[tokio::test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 async fn test_route_rejects_untrusted_loopback_certificate() {
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
@@ -860,7 +855,6 @@ fn silent(listener: std::net::TcpListener) -> (SocketAddr, Arc<AtomicUsize>) {
 /// that never answers times out after its own timeout (1 s, the minimum, extensions.py:66-71)
 /// with one connection.
 #[tokio::test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 async fn test_route_fixed_failure_bodies_match_python() {
     let home = temporary_home();
     let (silent_addr, silent_connections) = silent(Listener::bind());

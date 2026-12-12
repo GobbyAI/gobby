@@ -566,8 +566,8 @@ fn excluded_cases_are_listed_with_their_reason() {
     let (_, excluded) = partition(&cases, SOAK_FIXTURE_FAMILIES);
     assert_eq!(
         excluded.len(),
-        23,
-        "26 v2 cases minus the two health cases and cron_list_missing_auth"
+        24,
+        "27 v2 cases minus the two health cases and cron_list_missing_auth"
     );
     let expected: BTreeMap<_, _> = cases
         .iter()
