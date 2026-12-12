@@ -14,7 +14,7 @@ use super::index::build_index;
 use super::normalize::normalize_transcript_records;
 use super::parser::{CliFormat, TranscriptParser};
 use super::protocol::{ParsedMessage, TranscriptRecord};
-use super::raw_read::open_regular_io;
+use super::raw_read::{TranscriptFile, open_regular_io};
 use super::render_blocks::skip_render;
 use super::source::resolve_effective_source;
 
@@ -163,10 +163,11 @@ pub(super) enum LineSource {
 }
 
 impl LineSource {
-    pub(super) fn open(path: &Path) -> io::Result<(Self, Metadata)> {
-        let metadata = open_regular_io(path)?.metadata()?;
-        if is_archive(path) {
-            let index = load_gzip_block_index_for(path, &metadata)?;
+    pub(super) fn open<'a>(file: impl Into<TranscriptFile<'a>>) -> io::Result<(Self, Metadata)> {
+        let file = file.into();
+        let metadata = file.open()?.metadata()?;
+        if is_archive(file.path) {
+            let index = load_gzip_block_index_for(file, &metadata)?;
             Ok((Self::Archive(index), metadata))
         } else {
             Ok((
@@ -178,20 +179,20 @@ impl LineSource {
         }
     }
 
-    pub(super) fn visit(
+    pub(super) fn visit<'a>(
         &self,
-        path: &Path,
+        file: impl Into<TranscriptFile<'a>>,
         start_byte: u64,
         start_line: usize,
         mut visit: impl FnMut(PositionedLine) -> bool,
     ) -> io::Result<u64> {
         let size = match self {
             Self::Archive(index) => {
-                return visit_gzip_lines(path, index.as_ref(), start_byte, start_line, visit);
+                return visit_gzip_lines(file, index.as_ref(), start_byte, start_line, visit);
             }
             Self::Live { size } => *size,
         };
-        let mut file = open_regular_io(path)?;
+        let mut file = file.into().open()?;
         file.seek(SeekFrom::Start(start_byte))?;
         let mut reader = BufReader::new(file.take(size.saturating_sub(start_byte)));
         let mut offset = start_byte;

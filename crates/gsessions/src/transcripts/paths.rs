@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
@@ -9,7 +10,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::parser::truthy;
-use super::raw_read::{open_regular_io, regular_file_metadata};
+use super::raw_read::{TranscriptFile, open_regular_io, regular_file_metadata};
 
 const MAX_DROID_PARENTS: usize = 256;
 const MAX_DROID_START_BYTES: usize = 1024 * 1024;
@@ -197,34 +198,23 @@ pub fn find_supplemental_transcripts(source: &str, path: &Path) -> Vec<PathBuf> 
     match source {
         "claude" => sorted_children(&path.with_extension("").join("subagents"), false)
             .into_iter()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("agent-") && name.ends_with(".jsonl"))
-            })
+            .filter(|entry| entry.file_name().is_some_and(is_subagent_name))
             .collect(),
-        "droid" => droid_parents(path).unwrap_or_default(),
+        "droid" => droid_parents(path.into()).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
 
-fn droid_parents(path: &Path) -> Option<Vec<PathBuf>> {
-    let parent_dir = path.parent()?;
-    let directory = if parent_dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent_dir
-    }
-    .canonicalize()
-    .ok()?;
-    let primary = path.canonicalize().ok()?;
-    if primary.parent() != Some(&directory) {
-        return None;
-    }
-    let mut start = droid_start(path)?;
-    let mut seen_ids = HashSet::from([path.file_stem()?.to_str()?.to_owned()]);
-    let mut seen_paths = HashSet::from([primary]);
+pub(super) fn is_subagent_name(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with("agent-") && name.ends_with(".jsonl"))
+}
+
+/// A Droid transcript's recorded ancestry, oldest first. Each parent is the file its ID names
+/// beside `file`; a link is refused when it is opened.
+pub(super) fn droid_parents(file: TranscriptFile<'_>) -> Option<Vec<PathBuf>> {
+    let mut start = droid_start(file, file.path)?;
+    let mut seen_ids = HashSet::from([file.path.file_stem()?.to_str()?.to_owned()]);
     let mut ancestry = Vec::new();
     for _ in 0..MAX_DROID_PARENTS {
         let Some(id) = start["parent"].as_str() else {
@@ -233,14 +223,8 @@ fn droid_parents(path: &Path) -> Option<Vec<PathBuf>> {
         if !DROID_PARENT_ID.is_match(id) || seen_ids.contains(id) {
             break;
         }
-        let candidate = parent_dir.join(format!("{id}.jsonl"));
-        let Ok(resolved) = candidate.canonicalize() else {
-            break;
-        };
-        if resolved.parent() != Some(&directory) || !seen_paths.insert(resolved) {
-            break;
-        }
-        let Some(parent_start) = droid_start(&candidate) else {
+        let candidate = file.path.with_file_name(format!("{id}.jsonl"));
+        let Some(parent_start) = droid_start(file, &candidate) else {
             break;
         };
         seen_ids.insert(id.to_owned());
@@ -251,10 +235,10 @@ fn droid_parents(path: &Path) -> Option<Vec<PathBuf>> {
     Some(ancestry)
 }
 
-fn droid_start(path: &Path) -> Option<Value> {
-    let file = open_regular_io(path).ok()?;
+fn droid_start(file: TranscriptFile<'_>, path: &Path) -> Option<Value> {
+    let opened = file.open_beside(path).ok()?;
     let mut line = Vec::new();
-    BufReader::new(file)
+    BufReader::new(opened)
         .take((MAX_DROID_START_BYTES + 1) as u64)
         .read_until(b'\n', &mut line)
         .ok()?;

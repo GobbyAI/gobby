@@ -20,6 +20,7 @@ use super::{
     Identity, Published, RelName, RelPath, Unlinked, Untrusted,
 };
 
+pub(super) mod held;
 mod tree;
 
 /// The size of one streamed read or write.

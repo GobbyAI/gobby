@@ -1,38 +1,63 @@
 //! A read-only folder held open by descriptor or handle.
-//!
-//! Interface only: every read answers [`FilesHomeError::Unsupported`].
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::Path;
 
 use super::FilesHomeError;
+#[cfg(unix)]
+use super::unix::held::Folder;
+#[cfg(windows)]
+use super::windows::held::Folder;
 
 /// A folder held open, so every read below it starts from the folder itself.
 ///
 /// Unlike [`super::FilesHome`] it takes a folder of any owner or mode and creates nothing.
 #[derive(Debug)]
-pub struct HeldFolder;
+pub struct HeldFolder(Folder);
 
 impl HeldFolder {
     /// Holds the folder at `path`, an absolute path that names no link.
-    pub fn hold(_path: &Path) -> Result<Self, FilesHomeError> {
-        Ok(Self)
+    pub fn hold(path: &Path) -> Result<Self, FilesHomeError> {
+        Folder::hold(path).map(Self)
     }
 
     /// Holds the folder `name` in this folder.
-    pub fn folder(&self, _name: &OsStr) -> Result<Self, FilesHomeError> {
-        Err(FilesHomeError::Unsupported)
+    pub fn folder(&self, name: &OsStr) -> Result<Self, FilesHomeError> {
+        self.0.folder(name).map(Self)
     }
 
     /// Opens `name` in this folder for reading: a regular file with one link. Each call is a
     /// new open with its own offset.
-    pub fn open(&self, _name: &OsStr) -> Result<File, FilesHomeError> {
-        Err(FilesHomeError::Unsupported)
+    pub fn open(&self, name: &OsStr) -> Result<File, FilesHomeError> {
+        self.0.open(name)
     }
 
     /// The names in this folder, in no particular order.
     pub fn names(&self) -> Result<Vec<OsString>, FilesHomeError> {
+        self.0.names()
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+#[derive(Debug)]
+struct Folder;
+
+#[cfg(not(any(unix, windows)))]
+impl Folder {
+    fn hold(_path: &Path) -> Result<Self, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn folder(&self, _name: &OsStr) -> Result<Self, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn open(&self, _name: &OsStr) -> Result<File, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn names(&self) -> Result<Vec<OsString>, FilesHomeError> {
         Err(FilesHomeError::Unsupported)
     }
 }

@@ -1,0 +1,98 @@
+//! The Windows folder behind [`HeldFolder`](crate::files_home::held_folder::HeldFolder). Its
+//! handles share deletion, so holding a folder never blocks a rename.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::os::windows::io::OwnedHandle;
+use std::path::{Component, Path};
+
+use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN};
+use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+use super::super::FilesHomeError;
+use super::super::windows_grammar::split_root;
+use super::nt::{self, DIRECTORY_ACCESS, SHARE_ALL};
+use super::refuse_leaf;
+
+#[derive(Debug)]
+pub(in crate::files_home) struct Folder(OwnedHandle);
+
+impl Folder {
+    pub(in crate::files_home) fn hold(path: &Path) -> Result<Self, FilesHomeError> {
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return Err(FilesHomeError::InvalidPath);
+        }
+        let (prefix, names) =
+            split_root(&nt::full_path(path)?).ok_or(FilesHomeError::InvalidPath)?;
+        let mut folder = Self::admit(nt::open_prefix(&prefix)?)?;
+        for name in &names {
+            folder = folder.child(name)?;
+        }
+        Ok(folder)
+    }
+
+    pub(in crate::files_home) fn folder(&self, name: &OsStr) -> Result<Self, FilesHomeError> {
+        self.child(&entry_name(name)?)
+    }
+
+    pub(in crate::files_home) fn open(&self, name: &OsStr) -> Result<File, FilesHomeError> {
+        let name = entry_name(name)?;
+        let handle = nt::open_at(
+            &self.0,
+            &name,
+            FILE_GENERIC_READ,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+        )
+        .map_err(|error| refuse_leaf(&self.0, &name, error))?;
+        let info = nt::info(&handle)?;
+        if info.is_reparse() {
+            return Err(FilesHomeError::Symlink);
+        }
+        if info.is_directory() {
+            return Err(FilesHomeError::NotRegular);
+        }
+        if info.links > 1 {
+            return Err(FilesHomeError::HardLinked);
+        }
+        Ok(File::from(handle))
+    }
+
+    pub(in crate::files_home) fn names(&self) -> Result<Vec<OsString>, FilesHomeError> {
+        let mut listing = nt::Listing::open(&self.0)?;
+        let mut names = Vec::new();
+        while let Some(name) = listing.next_name()? {
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    fn child(&self, name: &[u16]) -> Result<Self, FilesHomeError> {
+        Self::admit(nt::open_at(
+            &self.0,
+            name,
+            DIRECTORY_ACCESS,
+            SHARE_ALL,
+            FILE_OPEN,
+            0,
+        )?)
+    }
+
+    /// Admits a handle opened without reparse processing when it is a plain directory.
+    fn admit(handle: OwnedHandle) -> Result<Self, FilesHomeError> {
+        let info = nt::info(&handle)?;
+        if info.is_reparse() {
+            return Err(FilesHomeError::Symlink);
+        }
+        if !info.is_directory() {
+            return Err(io::Error::from(ErrorKind::NotADirectory).into());
+        }
+        Ok(Self(handle))
+    }
+}
+
+fn entry_name(name: &OsStr) -> Result<Vec<u16>, FilesHomeError> {
+    nt::entry_name(name).map_err(|_| FilesHomeError::InvalidPath)
+}

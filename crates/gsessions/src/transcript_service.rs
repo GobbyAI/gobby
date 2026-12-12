@@ -23,16 +23,16 @@ use crate::model::SessionRow;
 use crate::refs::python_uuid;
 use crate::transcript_restore::{RestoreError, RestoreOutcome, StdPublishOps, restore_transcript};
 use crate::transcript_store::literal_row;
-use crate::transcripts::index::build_index;
+use crate::transcripts::index::{build_index, build_index_with_clock};
 use crate::transcripts::paths::{DiscoveryContext, DiscoveryOptions, find_transcript_on_disk};
 use crate::transcripts::raw_read::{
-    TranscriptReference, TranscriptReferenceError, TranscriptRoots, archive_file_name,
-    archive_lines, open_regular_io, regular_file_metadata,
+    TranscriptFile, TranscriptReference, TranscriptReferenceError, TranscriptRoots,
+    archive_file_name, archive_lines, open_regular_io, regular_file_metadata,
 };
 use crate::transcripts::reader::{TranscriptCounts, cli_format, strict_live_counts};
 use crate::transcripts::render::RenderedMessage;
 use crate::transcripts::source::resolve_effective_source;
-use crate::transcripts::window::{WindowOrder, WindowRequest, render_window_with_clock};
+use crate::transcripts::window::{WindowOrder, WindowRequest, render_indexed_window};
 
 /// Blocking steps the transcript surfaces may run at once, across both transports.
 const BLOCKING_PERMITS: usize = 4;
@@ -394,27 +394,34 @@ fn render_reference(
     session: &str,
     request: WindowRequest,
 ) -> io::Result<Vec<RenderedMessage>> {
-    let path = reference
-        .map(|reference| reference.primary)
-        .filter(|path| regular_file_metadata(path).is_some())
-        .or_else(|| archive.filter(|path| regular_file_metadata(path).is_some()));
-    let Some(path) = path else {
+    let live = match &reference {
+        Some(reference) => reference.live()?,
+        None => None,
+    };
+    let archive = archive.filter(|path| regular_file_metadata(path).is_some());
+    let Some(file) = live.or_else(|| archive.as_deref().map(TranscriptFile::from)) else {
         return Ok(Vec::new());
     };
-    let format = cli_format(&effective_source(&path, source)?);
-    render_window_with_clock(&path, format, session, request, None, chrono::Utc::now)
-        .map(|window| window.groups)
+    let format = cli_format(&effective_source(file, source)?);
+    let clock = chrono::Utc::now;
+    let index = build_index_with_clock(file, format, session, clock)?;
+    render_indexed_window(file, format, session, &index, request, clock).map(|window| window.groups)
 }
 
-pub(crate) fn effective_source(path: &Path, stored_source: &str) -> io::Result<String> {
-    let file = open_regular_io(path)?;
+pub(crate) fn effective_source<'a>(
+    file: impl Into<TranscriptFile<'a>>,
+    stored_source: &str,
+) -> io::Result<String> {
+    let file = file.into();
+    let path = file.path;
+    let opened = file.open()?;
     let sample = if path.extension().is_some_and(|extension| extension == "gz") {
-        archive_lines(file)
+        archive_lines(opened)
             .take(SOURCE_SAMPLE_LINES)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?
     } else {
-        BufReader::new(file)
+        BufReader::new(opened)
             .lines()
             .take(SOURCE_SAMPLE_LINES)
             .collect::<io::Result<Vec<_>>>()?

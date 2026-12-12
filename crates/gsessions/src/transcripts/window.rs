@@ -11,6 +11,7 @@ use super::index::{
 };
 use super::normalize::normalize_transcript_records;
 use super::parser::{CliFormat, TranscriptParser};
+use super::raw_read::TranscriptFile;
 use super::reader::LineSource;
 use super::render::{RenderState, RenderedMessage};
 
@@ -70,17 +71,17 @@ pub fn render_window_with_clock(
     render_indexed_window(path, format, session_id, &index, request, clock)
 }
 
-/// Render a page from an index already built for `path`, so a scan over one snapshot
+/// Render a page from an index already built for `file`, so a scan over one snapshot
 /// indexes it once. A file that changed since the index was built is refused.
-pub(crate) fn render_indexed_window(
-    path: &Path,
+pub(crate) fn render_indexed_window<'a>(
+    file: impl Into<TranscriptFile<'a>>,
     format: CliFormat,
     session_id: &str,
     index: &TranscriptIndex,
     request: WindowRequest,
     clock: impl Fn() -> DateTime<Utc> + Clone + Send + 'static,
 ) -> io::Result<WindowResult> {
-    render_covered_window(path, format, session_id, index, request, false, clock)
+    render_covered_window(file, format, session_id, index, request, false, clock)
 }
 
 /// Renders the last group from a byte index whose transcript may have grown since, reading
@@ -101,8 +102,8 @@ pub(super) fn render_resumable_tail(
     render_covered_window(path, format, session_id, index, request, true, clock)
 }
 
-fn render_covered_window(
-    path: &Path,
+fn render_covered_window<'a>(
+    file: impl Into<TranscriptFile<'a>>,
     format: CliFormat,
     session_id: &str,
     index: &TranscriptIndex,
@@ -110,6 +111,7 @@ fn render_covered_window(
     allow_growth: bool,
     clock: impl Fn() -> DateTime<Utc> + Clone + Send + 'static,
 ) -> io::Result<WindowResult> {
+    let file = file.into();
     let mut result = WindowResult {
         groups: Vec::new(),
         returned_count: 0,
@@ -127,7 +129,8 @@ fn render_covered_window(
     let resume = resume_group(index, start);
     let boundary = &index.boundaries[resume];
     let window_start = index.boundaries[start].parsed_index_start;
-    let mut parser = TranscriptParser::new(format, Some(session_id), Some(path), clock);
+    let mut parser = TranscriptParser::new(format, Some(session_id), Some(file.path), clock)
+        .in_folder(file.folder);
     parser.hydrate_state(&index.parser_state);
     parser.start_positioned();
     let mut parser_index = boundary.parsed_index_start;
@@ -136,7 +139,7 @@ fn render_covered_window(
     let mut extension: Option<Vec<ToolPosition>> = None;
     let mut stopped = false;
     let mut last_completed = None;
-    let (lines, metadata) = LineSource::open(path)?;
+    let (lines, metadata) = LineSource::open(file)?;
     let mtime = mtime_ns(&metadata)?;
     let unchanged = metadata.len() == index.size && mtime == index.mtime_ns;
     let grown = allow_growth && metadata.len() >= index.size && mtime >= index.mtime_ns;
@@ -146,7 +149,7 @@ fn render_covered_window(
             "transcript changed before window replay",
         ));
     }
-    lines.visit(path, boundary.byte_start, boundary.raw_line_start, |line| {
+    lines.visit(file, boundary.byte_start, boundary.raw_line_start, |line| {
         if allow_growth && line.byte_offset >= index.size {
             return false;
         }
@@ -187,7 +190,7 @@ fn render_covered_window(
         }
         !stopped
     })?;
-    check_snapshot(path, &metadata)?;
+    check_snapshot(file, &metadata)?;
     if !stopped && let Some(message) = renderer.finish() {
         let group = last_completed.map_or(resume, |group| group + 1);
         if (start..end).contains(&group) {
