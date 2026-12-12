@@ -1,14 +1,14 @@
 //! The native rule driver: one pass per hook event, serialized per session, bounded by the
 //! caller's deadline, with session variables loaded and merged through a store.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
-use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -20,9 +20,11 @@ use super::driver::{
 };
 use super::pass::{HelperHost, Outcome, PassDriver, PassInput, PassOutcome};
 use super::tool_class::ToolClassPolicy;
+use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookEvent, HookEventType, SessionSource};
+use crate::matching::selectors::Selection;
 use crate::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
@@ -90,17 +92,26 @@ pub trait DriverStore: Send + Sync {
     fn audit<'a>(&'a self, session_id: Uuid, records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()>;
 }
 
+/// Opens a separate mutable definition reader for each pass.
+pub type DefinitionReads = Arc<dyn Fn() -> Box<dyn AgentDefinitions + Send> + Send + Sync>;
+
 pub struct NativeRuleDriver<S, T> {
     pass: PassDriver,
     source: S,
     store: T,
+    definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     counts: Mutex<OutcomeSnapshot>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
-    pub fn new(source: S, store: T, lifecycle: Arc<dyn DriverLifecycle>) -> Self {
+    pub fn new(
+        source: S,
+        store: T,
+        definitions: DefinitionReads,
+        lifecycle: Arc<dyn DriverLifecycle>,
+    ) -> Self {
         Self {
             pass: PassDriver::new(CompiledRules::new(
                 Arc::new(rule_functions),
@@ -108,6 +119,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             )),
             source,
             store,
+            definitions,
             lifecycle,
             sessions: Mutex::default(),
             counts: Mutex::default(),
@@ -149,12 +161,13 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             },
             None => (Map::new(), true),
         };
-        // rule_selection.py:98-100 and _load_active_agent_definition: a non-empty string names
-        // a definition, whose reader the agent selection pair owes.
-        if snapshot
-            .get("_agent_type")
-            .and_then(Value::as_str)
-            .is_some_and(|name| !name.is_empty())
+        // core.py:539-584: named sessions require the agent and step tool enforcement seam
+        // before running a tool. Until it is wired, refuse before reading the definition.
+        if event.event_type == HookEventType::BeforeTool
+            && snapshot
+                .get("_agent_type")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
         {
             return Err(DriverError::SeamUnavailable);
         }
@@ -206,8 +219,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         if let Some(id) = session_id {
             self.store.audit(id, &outcome.audit_records).await;
             if !outcome.eager_changes.is_empty() {
-                // Pass-through until the claim projection pair routes the claim inputs.
-                let claims = ClaimMerge::default();
+                let claims = ClaimMerge {
+                    reconcile: matches!(
+                        event.event_type,
+                        HookEventType::SessionStart
+                            | HookEventType::AfterAgent
+                            | HookEventType::Stop
+                    ),
+                    observed_claim_task_id: outcome.observed_claim_task_id.clone(),
+                };
                 self.store
                     .merge(id, &outcome.eager_changes, &claims)
                     .await?;
@@ -298,6 +318,33 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
+            // Resolve selection only when the lifecycle requests a pass, after its observers.
+            let driver = self.driver;
+            let definition = match scope.get("_agent_type").and_then(Value::as_str) {
+                Some(name) if !name.is_empty() => {
+                    let mut reader = (driver.definitions)();
+                    let definition_project = project_id.map(|id| id.to_string());
+                    match reader
+                        .named_definition(name, definition_project.as_deref())
+                        .await
+                    {
+                        Ok(Some(Ok(record))) if record.enabled => Some(record.rule_selection),
+                        Ok(Some(Err(_))) => return Err(DriverError::DefinitionsUnavailable),
+                        Ok(_) => None,
+                        Err(HelperError::Deadline | HelperError::Cancelled) => {
+                            return Err(DriverError::DeadlineExceeded);
+                        }
+                        Err(_) => return Err(DriverError::SeamUnavailable),
+                    }
+                }
+                _ => None,
+            };
+            let agent = definition.as_ref().map(|selection| Selection {
+                name: &selection.name,
+                explicit: selection.rules.iter().map(String::as_str).collect(),
+                include: selection.include.iter().map(String::as_str).collect(),
+                exclude: selection.exclude.iter().map(String::as_str).collect(),
+            });
             // Local checkout only: a remote-origin event fails closed until the node reader.
             let local = LocalCheckout::default();
             let mut node = NoNode;
@@ -309,12 +356,11 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 metadata: self.metadata,
                 variables: &scope,
                 is_spawned_agent: self.is_spawned_agent,
-                agent: None,
+                agent: agent.as_ref(),
                 tool_classes: self.classes,
                 host: &NoHelpers,
                 can_rewrite_input: self.can_rewrite_input,
             };
-            let driver = self.driver;
             let outcome = driver
                 .pass
                 .evaluate(&driver.source, &input, &mut reads)
@@ -398,10 +444,117 @@ impl<'p> HubDriverStore<'p> {
     pub fn new(pool: &'p Pool) -> Self {
         Self { pool }
     }
+
+    /// task_claim_projection.py:29-113: rewrite the claim keys from the task rows the session
+    /// owns. The rows are locked before `mutate_in` takes the variable lock and never while it
+    /// is held, so a claim stored in between ends the transaction and retries with its row.
+    async fn merge_claims(
+        &self,
+        session_id: Uuid,
+        changes: &Map<String, Value>,
+        claims: &ClaimMerge,
+    ) -> Result<(), DriverError> {
+        let mut keys: Vec<&str> = changes.keys().map(String::as_str).collect();
+        keys.extend(["claimed_tasks", "task_claimed", "task_has_commits"]);
+        let mut task_ids = claim_ids(changes);
+        task_ids.extend(claim_ids(&self.load(session_id).await?));
+        task_ids.extend(claims.observed_claim_task_id.clone());
+        loop {
+            let locked: Vec<&String> = task_ids.iter().collect();
+            let uncovered = self
+                .pool
+                .transaction(None, async |txn| -> Result<_, SessionVariableError> {
+                    let rows = txn
+                        .query(LOCK_CLAIMS, &[&locked, &session_id.to_string()])
+                        .await?;
+                    let mut covered = task_ids.clone();
+                    let mut owned = Map::new();
+                    for row in rows {
+                        let id: String = row.get(0);
+                        covered.insert(id.clone());
+                        if row.get(2) {
+                            // :60: Python reads a zero seq_num as absent.
+                            let label = match row.get::<_, Option<i32>>(1) {
+                                Some(seq) if seq != 0 => format!("#{seq}"),
+                                _ => id[..8].to_owned(),
+                            };
+                            owned.insert(id, Value::String(label));
+                        }
+                    }
+                    mutate_in(txn, session_id, &keys, false, |variables| {
+                        let current = claim_ids(variables);
+                        if !current.is_subset(&covered) {
+                            return (Some(current), false);
+                        }
+                        // :89-93: the stored selection survives the changes while it is still
+                        // owned; with no claim state, a sole claim is the active one.
+                        let mut active = variables
+                            .get("active_task_id")
+                            .and_then(Value::as_str)
+                            .filter(|id| owned.contains_key(*id))
+                            .map(str::to_owned);
+                        if active.is_none() && owned.len() == 1 && current.is_empty() {
+                            active = owned.keys().next().cloned();
+                        }
+                        variables.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+                        variables.insert("active_task_id".to_owned(), active.into());
+                        variables.insert("task_claimed".to_owned(), (!owned.is_empty()).into());
+                        if owned.is_empty() {
+                            variables.insert("task_has_commits".to_owned(), false.into());
+                        }
+                        variables.insert("claimed_tasks".to_owned(), Value::Object(owned));
+                        (None, true)
+                    })
+                    .await
+                })
+                .await
+                .map_err(merge_error)?;
+            match uncovered {
+                Some(current) => task_ids.extend(current),
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+/// task_claim_projection.py:16-26 `_claim_ids`: a malformed id is not a claim.
+fn claim_ids(variables: &Map<String, Value>) -> BTreeSet<String> {
+    variables
+        .get("claimed_tasks")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::keys)
+        .filter_map(|id| Uuid::parse_str(id).ok())
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// hooks.py:62, :385-386, :864-865: a canceled statement (SQLSTATE 57014, psycopg
+/// `QueryCanceled`) is a database timeout, which re-raises.
+fn statement_error(sqlstate: Option<&str>) -> DriverError {
+    match sqlstate {
+        Some("57014") => DriverError::DeadlineExceeded,
+        _ => DriverError::SeamUnavailable,
+    }
+}
+
+fn merge_error(error: SessionVariableError) -> DriverError {
+    match error {
+        SessionVariableError::Transaction(TransactionError::Server(error)) => {
+            statement_error(error.code().map(|code| code.code()))
+        }
+        _ => DriverError::SeamUnavailable,
+    }
 }
 
 const LOAD_VARIABLES: &str =
     "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid";
+/// task_claim_projection.py:53-55. `tasks.id` sorts by uuid; a bare `id` would name the text
+/// output column.
+const LOCK_CLAIMS: &str = "SELECT id::text, seq_num, \
+     claimed_by_session_id IS NOT DISTINCT FROM $2::text::uuid AND closed_at IS NULL \
+     FROM tasks WHERE id = ANY($1::text[]::uuid[]) OR claimed_by_session_id = $2::text::uuid \
+     ORDER BY tasks.id FOR UPDATE";
 const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \
      result) VALUES ($1::text::uuid, '-', 'rule_eval', $2, 'block')";
 
@@ -413,18 +566,10 @@ impl DriverStore for HubDriverStore<'_> {
                 .get()
                 .await
                 .map_err(|_| DriverError::SeamUnavailable)?;
-            // hooks.py:62,385-386: a canceled statement (SQLSTATE 57014, psycopg
-            // `QueryCanceled`) is a database timeout, which re-raises.
             let row = client
                 .query_opt(LOAD_VARIABLES, &[&session_id.to_string()])
                 .await
-                .map_err(|error| {
-                    if error.code().map(|code| code.code()) == Some("57014") {
-                        DriverError::DeadlineExceeded
-                    } else {
-                        DriverError::SeamUnavailable
-                    }
-                })?;
+                .map_err(|error| statement_error(error.code().map(|code| code.code())))?;
             let Some(row) = row else {
                 return Ok(Map::new());
             };
@@ -436,14 +581,18 @@ impl DriverStore for HubDriverStore<'_> {
         })
     }
 
-    /// state_manager.py:570-574 `merge_variables`: the scoped update under the session's lock.
+    /// state_manager.py:563-574 `merge_variables`: a merge that reconciles or carries an observed
+    /// claim projects the owned claims; any other is the scoped update under the session's lock.
     fn merge<'a>(
         &'a self,
         session_id: Uuid,
         changes: &'a Map<String, Value>,
-        _claims: &'a ClaimMerge,
+        claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
+            if claims.reconcile || claims.observed_claim_task_id.is_some() {
+                return self.merge_claims(session_id, changes, claims).await;
+            }
             let keys: Vec<&str> = changes.keys().map(String::as_str).collect();
             let lock = SessionVariableMutation { session_id };
             self.pool
@@ -455,7 +604,7 @@ impl DriverStore for HubDriverStore<'_> {
                     .await
                 })
                 .await
-                .map_err(|_| DriverError::SeamUnavailable)
+                .map_err(merge_error)
         })
     }
 

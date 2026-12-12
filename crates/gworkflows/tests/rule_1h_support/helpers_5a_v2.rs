@@ -184,6 +184,7 @@ fn definition(record: &Value) -> DefinitionRecord {
         fallback_agent: text(record, "fallback_agent"),
         send_message_targets: strings(record, "send_message_targets")
             .unwrap_or_else(|| vec!["parent".to_owned()]),
+        rule_selection: Default::default(),
     }
 }
 

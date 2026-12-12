@@ -7,7 +7,9 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use driver_cases::{Admission, ObserveNote, Probe, event, input, note_row, subject_with_store};
+use driver_cases::{
+    Admission, ClaimMerge, ObserveNote, Probe, event, input, note_row, subject_with_store,
+};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
 use gobby_workflows::definitions::StoredRule;
@@ -16,7 +18,7 @@ use gobby_workflows::engine::{
     native_driver::{DriverStore, HubDriverStore},
     tool_class::ToolClassPolicy,
 };
-use gobby_workflows::event::{HookDecision, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
 use serde_json::{Value, json};
 use step_state_fixtures::seed_step_fixture;
 use support::{fixture_pool, fixture_runtime, migrated_database};
@@ -31,11 +33,10 @@ fn hub_subject(pool: &Pool, probe: Arc<Probe>, rows: Vec<StoredRule>) -> impl Ru
     )
 }
 
-#[test]
-fn isolated_variable_merge_preserves_unrelated_keys() {
-    let Some(db) = migrated_database() else {
-        return;
-    };
+/// Run one pass whose merge waits on the session's variable lock while another writer changes
+/// an unrelated key, and return the variables it leaves.
+fn merge_after_lock_wait(event_type: HookEventType) -> Option<Value> {
+    let db = migrated_database()?;
     let session = Uuid::from_u128(42);
     seed_step_fixture(db.url(), session);
     let pool = fixture_pool(db.url());
@@ -46,12 +47,13 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
         session_id: session,
     })
     .remove(0);
-    fixture_runtime().block_on(async {
+    let after = fixture_runtime().block_on(async {
         let holder = pool.get().await.expect("fixture lock holder");
         holder.execute("INSERT INTO session_variables (session_id, variables, updated_at) VALUES ($1::text::uuid, '{\"fixture_other\":\"original\"}'::jsonb, CURRENT_TIMESTAMP)", &[&id]).await.expect("seed disjoint key");
         holder.execute("SELECT pg_advisory_lock(hashtext($1))", &[&key]).await.expect("hold fixture variable lock");
         let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
         let mut hook = event(SessionSource::Codex);
+        hook.event_type = event_type;
         let mut admission = Admission(0);
         let write = driver.evaluate(input(&mut hook, Some(session), &classes, &mut admission));
         tokio::pin!(write);
@@ -80,8 +82,40 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
         assert_eq!(outcome.eager_changes.get("fixture_seen"), Some(&json!(true)));
         assert_eq!(waiting, Some(1));
         assert_eq!(before, json!({"fixture_other":"original"}));
-        assert_eq!(after, json!({"fixture_other":"concurrent","fixture_seen":true}));
+        after
     });
+    Some(after)
+}
+
+// A Stop reconciles claims (hooks.py:844-852), and this session owns none.
+#[test]
+fn isolated_variable_merge_preserves_unrelated_keys() {
+    let Some(after) = merge_after_lock_wait(HookEventType::Stop) else {
+        return;
+    };
+    assert_eq!(
+        after,
+        json!({
+            "fixture_other": "concurrent",
+            "fixture_seen": true,
+            "claimed_tasks": {},
+            "task_claimed": false,
+            "active_task_id": null,
+            "task_has_commits": false,
+        })
+    );
+}
+
+// An AfterTool does not reconcile claims, so the plain merge writes only its change.
+#[test]
+fn isolated_plain_variable_merge_preserves_unrelated_keys() {
+    let Some(after) = merge_after_lock_wait(HookEventType::AfterTool) else {
+        return;
+    };
+    assert_eq!(
+        after,
+        json!({"fixture_other": "concurrent", "fixture_seen": true})
+    );
 }
 
 // hooks.py:62,385-386: a canceled statement (SQLSTATE 57014, psycopg `QueryCanceled`) during
@@ -166,4 +200,653 @@ fn isolated_workflow_audit_records_only_the_blocking_rule() {
         assert_eq!(rows[0].get::<_, String>(1), "block");
         assert_eq!(rows[0].get::<_, String>(2), "rule_eval");
     });
+}
+
+/// The claim keys task_claim_projection.py:84-95 writes, plus the change-set note; the
+/// extra-skill keys (:96) stay unpinned.
+const CLAIM_KEYS: [&str; 5] = [
+    "fixture_claim_note",
+    "claimed_tasks",
+    "task_claimed",
+    "active_task_id",
+    "task_has_commits",
+];
+
+/// A session that claims fixture tasks it does not own.
+const OTHER_SESSION: u128 = 131;
+
+/// A fixture task id whose first 8 characters are `a1b2c3` and two hex digits of `n`.
+fn task(n: u128) -> Uuid {
+    Uuid::from_u128(((0xa1b2_c300 + n) << 96) | n)
+}
+
+struct ClaimCase {
+    label: &'static str,
+    session: u128,
+    /// (task, claimed by, closed, seq_num)
+    tasks: Vec<(Uuid, Option<u128>, bool, Option<i32>)>,
+    stored: Option<Value>,
+    changes: Value,
+    claims: ClaimMerge,
+}
+
+/// Seed each case's session, tasks and stored variables, merge its changes through the hub
+/// store, and project the claim keys it leaves (absent and null alike read as null).
+fn claim_projection(cases: Vec<ClaimCase>) -> Vec<(&'static str, Value)> {
+    let Some(db) = migrated_database() else {
+        return Vec::new();
+    };
+    seed_step_fixture(db.url(), Uuid::from_u128(130));
+    let pool = fixture_pool(db.url());
+    let store = HubDriverStore::new(&pool);
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        let machine = Uuid::from_u128(44).to_string();
+        let project = Uuid::from_u128(45).to_string();
+        let mut sessions: Vec<u128> = cases.iter().map(|case| case.session).collect();
+        sessions.push(OTHER_SESSION);
+        for session in sessions {
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num) VALUES ($1::text::uuid, $2, $3::text::uuid, 'codex', $4::text::uuid, $5)",
+                    &[
+                        &Uuid::from_u128(session).to_string(),
+                        &format!("claim-fixture-{session}"),
+                        &machine,
+                        &project,
+                        &i32::try_from(session).expect("fixture seq"),
+                    ],
+                )
+                .await
+                .expect("seed claim fixture session");
+        }
+        let mut projected = Vec::new();
+        for case in cases {
+            let id = Uuid::from_u128(case.session);
+            for (task_id, claimed_by, closed, seq) in &case.tasks {
+                let claimed_by = claimed_by.map(|s| Uuid::from_u128(s).to_string());
+                client
+                    .execute(
+                        "INSERT INTO tasks (id, project_id, title, claimed_by_session_id, closed_at, closed_reason, seq_num) VALUES ($1::text::uuid, $2::text::uuid, 'claim fixture', $3::text::uuid, CASE WHEN $4 THEN now() END, CASE WHEN $4 THEN 'fixture' END, $5)",
+                        &[&task_id.to_string(), &project, &claimed_by, closed, seq],
+                    )
+                    .await
+                    .expect("seed claim fixture task");
+            }
+            if let Some(stored) = &case.stored {
+                client
+                    .execute(
+                        "INSERT INTO session_variables (session_id, variables, updated_at) VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP)",
+                        &[&id.to_string(), &stored.to_string()],
+                    )
+                    .await
+                    .expect("seed stored claim variables");
+            }
+            let changes = case.changes.as_object().expect("fixture changes").clone();
+            store
+                .merge(id, &changes, &case.claims)
+                .await
+                .expect("fixture claim merge");
+            let text: String = client
+                .query_one(
+                    "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid",
+                    &[&id.to_string()],
+                )
+                .await
+                .expect("read merged claim variables")
+                .get(0);
+            let variables: Value = serde_json::from_str(&text).expect("decode claim variables");
+            let keys = CLAIM_KEYS.iter().map(|key| {
+                let value = variables.get(*key).cloned().unwrap_or(Value::Null);
+                ((*key).to_owned(), value)
+            });
+            projected.push((case.label, Value::Object(keys.collect())));
+        }
+        projected
+    })
+}
+
+fn short(id: Uuid) -> String {
+    id.to_string()[..8].to_owned()
+}
+
+// task_claim_projection.py:29-113 via state_manager.py:563-568: a merge that reconciles or
+// carries an observed claim rewrites the claim keys from the task rows the session owns
+// (claimed by it, not closed): `#seq`, else the id's first 8 characters (:60-62).
+// Unpinned: the UUID order of the row locks (:55), the inherited active task (:77-83) and the
+// extra-skill refresh (:96).
+#[test]
+fn isolated_claim_merge_projects_the_owned_claims() {
+    let s1 = 132;
+    let s2 = 133;
+    let s3 = 134;
+    let s4 = 135;
+    let (t1, t2, t3, t4, t5, t6, t7, t8) = (
+        task(1),
+        task(2),
+        task(3),
+        task(4),
+        task(5),
+        task(6),
+        task(7),
+        task(8),
+    );
+    let reconcile = ClaimMerge {
+        reconcile: true,
+        observed_claim_task_id: None,
+    };
+    let note = json!({"fixture_claim_note": "set"});
+    let cases = vec![
+        ClaimCase {
+            label: "reconcile drops lost claims and keeps owned ones",
+            session: s1,
+            tasks: vec![
+                (t1, Some(s1), false, Some(101)),
+                (t2, Some(s1), false, None),
+                (t3, Some(OTHER_SESSION), false, Some(103)),
+                (t4, Some(s1), true, Some(104)),
+            ],
+            stored: Some(json!({
+                "claimed_tasks": {t3.to_string(): "#103", t4.to_string(): "#104"},
+                "task_claimed": true,
+                "active_task_id": t3.to_string(),
+                "task_has_commits": true,
+            })),
+            changes: note.clone(),
+            claims: reconcile.clone(),
+        },
+        ClaimCase {
+            label: "an observed claim without reconcile selects the sole claim",
+            session: s2,
+            tasks: vec![(t5, Some(s2), false, Some(105))],
+            stored: None,
+            changes: note.clone(),
+            claims: ClaimMerge {
+                reconcile: false,
+                observed_claim_task_id: Some(t5.to_string()),
+            },
+        },
+        ClaimCase {
+            label: "nothing owned clears the claim and the commit flag",
+            session: s3,
+            tasks: vec![(t6, Some(s3), true, Some(106))],
+            stored: Some(json!({
+                "claimed_tasks": {t6.to_string(): "#106"},
+                "task_claimed": true,
+                "active_task_id": t6.to_string(),
+                "task_has_commits": true,
+            })),
+            changes: note.clone(),
+            claims: reconcile.clone(),
+        },
+        ClaimCase {
+            label: "a change set's claim keys do not replace the owned claims",
+            session: s4,
+            tasks: vec![
+                (t7, Some(s4), false, Some(107)),
+                (t8, Some(OTHER_SESSION), false, Some(108)),
+            ],
+            stored: Some(json!({
+                "claimed_tasks": {t7.to_string(): "#107"},
+                "active_task_id": t7.to_string(),
+            })),
+            changes: json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t8.to_string(): "#108"},
+                "active_task_id": t8.to_string(),
+            }),
+            claims: reconcile,
+        },
+    ];
+    let observed = claim_projection(cases);
+    if observed.is_empty() {
+        return;
+    }
+    let expected = vec![
+        (
+            "reconcile drops lost claims and keeps owned ones",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t1.to_string(): "#101", t2.to_string(): short(t2)},
+                "task_claimed": true,
+                "active_task_id": null,
+                "task_has_commits": true,
+            }),
+        ),
+        (
+            "an observed claim without reconcile selects the sole claim",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t5.to_string(): "#105"},
+                "task_claimed": true,
+                "active_task_id": t5.to_string(),
+                "task_has_commits": null,
+            }),
+        ),
+        (
+            "nothing owned clears the claim and the commit flag",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {},
+                "task_claimed": false,
+                "active_task_id": null,
+                "task_has_commits": false,
+            }),
+        ),
+        (
+            "a change set's claim keys do not replace the owned claims",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t7.to_string(): "#107"},
+                "task_claimed": true,
+                "active_task_id": t7.to_string(),
+                "task_has_commits": null,
+            }),
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// Born passing. state_manager.py:570-574: a merge that neither reconciles nor carries an
+// observed claim writes only its changes, so a lost claim stays as stored.
+#[test]
+fn born_passing_isolated_plain_merge_leaves_the_claim_keys() {
+    let s1 = 136;
+    let t3 = task(9);
+    let stored = json!({
+        "claimed_tasks": {t3.to_string(): "#109"},
+        "task_claimed": true,
+        "active_task_id": t3.to_string(),
+        "task_has_commits": true,
+    });
+    let observed = claim_projection(vec![ClaimCase {
+        label: "plain merge",
+        session: s1,
+        tasks: vec![(t3, Some(OTHER_SESSION), false, Some(109))],
+        stored: Some(stored),
+        changes: json!({"fixture_claim_note": "set"}),
+        claims: ClaimMerge::default(),
+    }]);
+    if observed.is_empty() {
+        return;
+    }
+    assert_eq!(
+        observed,
+        vec![(
+            "plain merge",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t3.to_string(): "#109"},
+                "task_claimed": true,
+                "active_task_id": t3.to_string(),
+                "task_has_commits": true,
+            }),
+        )]
+    );
+}
+
+/// What another writer met, and what the merge left, when the writer ran between the merge's
+/// task read and its variable lock.
+struct ClaimGap {
+    /// SQLSTATE from probing each task row the merge must hold: owned, stored, observed, change.
+    row_locks: Vec<Option<String>>,
+    /// SQLSTATE of each statement the writer ran.
+    writes: Vec<Option<String>>,
+    /// The `claimed_tasks` the merge stored.
+    claimed: Value,
+    /// The open claims the task rows show afterwards, in the same shape.
+    owned: Value,
+}
+
+const WAITING_FOR_VARIABLES: &str = "SELECT EXISTS (SELECT 1 FROM pg_locks \
+     WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 \
+     AND ((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint \
+     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
+
+/// Run one claim merge for a session that owns `task(10)`, holding its variable lock so that
+/// `writes` (each takes the session as `$1` and its task as `$2`) run in the gap.
+fn merge_across_a_gap(writes: &[(&str, Uuid)]) -> Option<ClaimGap> {
+    let db = migrated_database()?;
+    let session = Uuid::from_u128(137);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let store = HubDriverStore::new(&pool);
+    let id = session.to_string();
+    let project = Uuid::from_u128(45).to_string();
+    let key = advisory_lock_keys(&SessionVariableMutation {
+        session_id: session,
+    })
+    .remove(0);
+    let (owned, stored, observed, change) = (task(10), task(12), task(13), task(14));
+    let changes = json!({"claimed_tasks": {change.to_string(): "#114"}});
+    let changes = changes.as_object().expect("fixture changes");
+    let claims = ClaimMerge {
+        reconcile: true,
+        observed_claim_task_id: Some(observed.to_string()),
+    };
+    let gap = fixture_runtime().block_on(async {
+        let writer = pool.get().await.expect("fixture writer");
+        for n in 10..=14 {
+            let claimed_by = (n == 10).then_some(&id);
+            let seq = i32::try_from(100 + n).expect("fixture seq");
+            writer
+                .execute(
+                    "INSERT INTO tasks (id, project_id, title, claimed_by_session_id, seq_num) \
+                     VALUES ($1::text::uuid, $2::text::uuid, 'claim fixture', $3::text::uuid, $4)",
+                    &[&task(n).to_string(), &project, &claimed_by, &seq],
+                )
+                .await
+                .expect("seed claim fixture task");
+        }
+        let variables = json!({
+            "claimed_tasks": {owned.to_string(): "#110", stored.to_string(): "#112"},
+        });
+        writer
+            .execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) \
+                 VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP)",
+                &[&id, &variables.to_string()],
+            )
+            .await
+            .expect("seed stored claims");
+        writer
+            .execute("SELECT pg_advisory_lock(hashtext($1))", &[&key])
+            .await
+            .expect("hold fixture variable lock");
+        let merge = store.merge(session, changes, &claims);
+        tokio::pin!(merge);
+        let wait_for_lock = async {
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                interval.tick().await;
+                let row = writer.query_one(WAITING_FOR_VARIABLES, &[&key]).await;
+                let waiting: bool = row.expect("observe fixture lock").get(0);
+                if waiting {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                merged = &mut merge => panic!("the merge never waited: {merged:?}"),
+                () = wait_for_lock => (),
+            }
+        })
+        .await
+        .expect("merge reaches the variable lock");
+
+        let mut row_locks = Vec::new();
+        for task_id in [owned, stored, observed, change] {
+            let probe = writer
+                .execute(
+                    "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE NOWAIT",
+                    &[&task_id.to_string()],
+                )
+                .await;
+            row_locks.push(probe.err().map(|error| {
+                let code = error.code().expect("a server error");
+                code.code().to_owned()
+            }));
+        }
+        writer
+            .batch_execute("SET lock_timeout = '250ms'")
+            .await
+            .expect("bound the writer's lock waits");
+        let mut written = Vec::new();
+        for (sql, task_id) in writes {
+            let write = writer.execute(*sql, &[&id, &task_id.to_string()]).await;
+            written.push(write.err().map(|error| {
+                let code = error.code().expect("a server error");
+                code.code().to_owned()
+            }));
+        }
+        writer
+            .execute("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
+            .await
+            .expect("release fixture variable lock");
+        tokio::time::timeout(Duration::from_secs(3), &mut merge)
+            .await
+            .expect("finish after release")
+            .expect("fixture claim merge");
+        let row = writer
+            .query_one(
+                "SELECT (SELECT (variables->'claimed_tasks')::text FROM session_variables \
+                 WHERE session_id = $1::text::uuid), \
+                 (SELECT coalesce(jsonb_object_agg(id::text, '#' || seq_num), '{}')::text \
+                 FROM tasks WHERE claimed_by_session_id = $1::text::uuid AND closed_at IS NULL)",
+                &[&id],
+            )
+            .await
+            .expect("read merged claims");
+        let decode = |column: usize| -> Value {
+            let text: String = row.get(column);
+            serde_json::from_str(&text).expect("decode claims")
+        };
+        ClaimGap {
+            row_locks,
+            writes: written,
+            claimed: decode(0),
+            owned: decode(1),
+        }
+    });
+    Some(gap)
+}
+
+// task_claim_projection.py:43-57, :72-75: the merge holds every task row it may project before it
+// waits for the variable lock, and a claim stored during that wait widens the set and retries.
+#[test]
+fn isolated_claim_merge_keeps_a_claim_stored_in_the_gap() {
+    let arriving = task(11);
+    let Some(gap) = merge_across_a_gap(&[
+        (
+            "UPDATE tasks SET claimed_by_session_id = $1::text::uuid WHERE id = $2::text::uuid",
+            arriving,
+        ),
+        (
+            "UPDATE session_variables SET variables = \
+             jsonb_set(variables, ARRAY['claimed_tasks', $2::text], '\"#111\"') \
+             WHERE session_id = $1::text::uuid",
+            arriving,
+        ),
+    ]) else {
+        return;
+    };
+    let both = json!({task(10).to_string(): "#110", arriving.to_string(): "#111"});
+    let held = Some("55P03".to_owned());
+    assert_eq!(
+        (gap.row_locks, gap.writes, gap.claimed, gap.owned),
+        (vec![held; 4], vec![None, None], both.clone(), both)
+    );
+}
+
+// task_claim_projection.py:51-57: a claim cannot be closed, released or transferred between the
+// task read and the variable lock, so the merge never writes a lost claim back as owned.
+#[test]
+fn isolated_claim_merge_never_restores_a_claim_closed_in_the_gap() {
+    let Some(gap) = merge_across_a_gap(&[(
+        "UPDATE tasks SET closed_at = now(), closed_reason = 'fixture' \
+         WHERE id = $2::text::uuid AND claimed_by_session_id = $1::text::uuid",
+        task(10),
+    )]) else {
+        return;
+    };
+    let sole = json!({task(10).to_string(): "#110"});
+    assert_eq!(
+        (gap.writes, gap.claimed, gap.owned),
+        (vec![Some("55P03".to_owned())], sole.clone(), sole)
+    );
+}
+
+// task_claim_projection.py:46-57: the observed id is bound as a uuid, so a malformed one fails
+// the merge and nothing is written.
+#[test]
+fn isolated_malformed_observed_claim_fails_the_merge() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(138);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let store = HubDriverStore::new(&pool);
+    let id = session.to_string();
+    let changes = json!({"fixture_claim_note": "set"});
+    let changes = changes.as_object().expect("fixture changes");
+    let claims = ClaimMerge {
+        reconcile: false,
+        observed_claim_task_id: Some("fixture-not-a-uuid".to_owned()),
+    };
+    let stored = json!({"fixture_claim_note": "original"});
+    let (merged, after) = fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) \
+                 VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP)",
+                &[&id, &stored.to_string()],
+            )
+            .await
+            .expect("seed fixture variables");
+        let merged = store.merge(session, changes, &claims).await;
+        let after: String = client
+            .query_one(
+                "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("read fixture variables")
+            .get(0);
+        let after: Value = serde_json::from_str(&after).expect("decode fixture variables");
+        (merged, after)
+    });
+    assert_eq!((merged, after), (Err(DriverError::SeamUnavailable), stored));
+}
+
+// hooks.py:864-865, :889-895: a canceled statement (SQLSTATE 57014, psycopg `QueryCanceled`)
+// during a merge is a database timeout, wherever the merge waits: the plain path on the variable
+// lock, the claim path on a task row or on the variable lock.
+#[test]
+fn isolated_canceled_merges_are_deadlines() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(139);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let store = HubDriverStore::new(&pool);
+    let id = session.to_string();
+    let key = advisory_lock_keys(&SessionVariableMutation {
+        session_id: session,
+    })
+    .remove(0);
+    let changes = json!({"fixture_claim_note": "set"});
+    let changes = changes.as_object().expect("fixture changes");
+    let stored = json!({"fixture_claim_note": "original"});
+    let reconcile = ClaimMerge {
+        reconcile: true,
+        observed_claim_task_id: None,
+    };
+    let owned = task(15).to_string();
+    let variable_lock = format!("SELECT pg_advisory_xact_lock(hashtext('{key}'))");
+    let row_lock = format!("SELECT 1 FROM tasks WHERE id = '{owned}' FOR UPDATE");
+    let cases = [
+        (
+            "plain, variable lock",
+            ClaimMerge::default(),
+            &variable_lock,
+        ),
+        ("claim, task row", reconcile.clone(), &row_lock),
+        ("claim, variable lock", reconcile, &variable_lock),
+    ];
+    let observed = fixture_runtime().block_on(async {
+        let holder = pool.get().await.expect("fixture lock holder");
+        // Only the login role may cancel the merge's backend.
+        holder
+            .batch_execute("RESET ROLE")
+            .await
+            .expect("use the login role");
+        holder
+            .execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) \
+                 VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP)",
+                &[&id, &stored.to_string()],
+            )
+            .await
+            .expect("seed fixture variables");
+        holder
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, claimed_by_session_id, seq_num) \
+                 VALUES ($1::text::uuid, $2::text::uuid, 'claim fixture', $3::text::uuid, 115)",
+                &[&owned, &Uuid::from_u128(45).to_string(), &id],
+            )
+            .await
+            .expect("seed claim fixture task");
+        let mut observed = Vec::new();
+        for (path, claims, lock) in cases {
+            holder
+                .batch_execute(&format!("BEGIN; {lock}"))
+                .await
+                .expect("hold fixture lock");
+            let merge = store.merge(session, changes, &claims);
+            tokio::pin!(merge);
+            let wait_for_lock = async {
+                let mut interval = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    interval.tick().await;
+                    let waiter = holder
+                        .query_opt(
+                            "SELECT pid FROM pg_locks WHERE NOT granted \
+                             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                            &[],
+                        )
+                        .await
+                        .expect("observe fixture lock");
+                    if let Some(row) = waiter {
+                        break row.get::<_, i32>(0);
+                    }
+                }
+            };
+            let waiter = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    merged = &mut merge => panic!("{path}: the merge never waited: {merged:?}"),
+                    waiter = wait_for_lock => waiter,
+                }
+            })
+            .await
+            .expect("merge reaches the fixture lock");
+            let canceled: bool = holder
+                .query_one("SELECT pg_cancel_backend($1)", &[&waiter])
+                .await
+                .expect("cancel fixture merge")
+                .get(0);
+            assert!(canceled);
+            let merged = tokio::time::timeout(Duration::from_secs(3), &mut merge)
+                .await
+                .expect("merge returns after cancel");
+            holder
+                .batch_execute("ROLLBACK")
+                .await
+                .expect("release fixture lock");
+            let after: String = holder
+                .query_one(
+                    "SELECT variables::text FROM session_variables \
+                     WHERE session_id = $1::text::uuid",
+                    &[&id],
+                )
+                .await
+                .expect("read fixture variables")
+                .get(0);
+            let after: Value = serde_json::from_str(&after).expect("decode fixture variables");
+            observed.push((path, merged, after));
+        }
+        observed
+    });
+    let deadline: Result<(), DriverError> = Err(DriverError::DeadlineExceeded);
+    assert_eq!(
+        observed,
+        vec![
+            ("plain, variable lock", deadline, stored.clone()),
+            ("claim, task row", deadline, stored.clone()),
+            ("claim, variable lock", deadline, stored),
+        ]
+    );
 }
