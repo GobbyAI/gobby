@@ -6,8 +6,9 @@ use gobby_agents::runs::{
     completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult},
 };
 use gobby_agents::termination::{
-    CaptureState, EndedRunAction, EndedRunOutcome, EndedSessionRun, IntentOutcome, TerminalCapture,
-    TerminationIntent, record_termination_intent, store_capture, terminate_ended_session_run,
+    CaptureState, EndedRunAction, EndedRunOutcome, EndedSessionRun, IntentOutcome,
+    SandboxViolations, TerminalCapture, TerminationIntent, record_termination_intent,
+    store_capture, terminate_ended_session_run,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
@@ -1396,5 +1397,204 @@ fn capture_is_refused_without_live_fence_authority() {
     for (_, [before, after]) in [from_unarmed, from_stale, from_revoked] {
         assert!(before.is_some());
         assert_eq!(after, before);
+    }
+}
+
+const COUNTED: SandboxViolations = SandboxViolations {
+    count: 5,
+    truncated: true,
+};
+
+/// Run metadata whose sandbox record also holds `extra`.
+fn sandboxed(extra: &Value) -> Value {
+    let mut metadata = json!({
+        "provider_cli_mode": "synthetic",
+        "sandbox": {"backend": "synthetic", "enforced": true, "violation_path": "synthetic.log"},
+    });
+    metadata["sandbox"]
+        .as_object_mut()
+        .expect("sandbox record")
+        .extend(extra.as_object().expect("extra keys").clone());
+    metadata
+}
+
+/// Stores `metadata` on a seeded run, ends the run on its own pool and returns the outcome
+/// with the row before and after.
+fn end_with_metadata(
+    fixture: &Fixture,
+    metadata: &Value,
+    request: &EndedSessionRun<'_>,
+) -> (EndedRunOutcome, Value, Value) {
+    let run_id = request.run_id;
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET resume_metadata_json = '{metadata}' WHERE id = '{run_id}'"
+    ));
+    runtime().block_on(async {
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
+        let before = read_row(&pool, run_id).await.expect("stored run");
+        let recorder = Recorder::new(fixture, run_id, false);
+        let outcome = terminate_ended_session_run(&pool, &recorder, request)
+            .await
+            .expect("end run with metadata");
+        let after = read_row(&pool, run_id).await.expect("stored run");
+        (outcome, before, after)
+    })
+}
+
+/// The count patch in `src/gobby/storage/agents/_lifecycle.py:79-98`.
+#[test]
+fn ending_a_run_freezes_the_supplied_violation_count() {
+    let fixture = Fixture::new();
+    let complete = EndedRunAction::Complete;
+    let fail = EndedRunAction::Fail {
+        reason: FAIL_REASON,
+    };
+    let older = json!({"violation_count": 9, "violation_count_truncated": true});
+    let cases = [
+        (701, complete, json!({}), 3, false),
+        (702, fail, json!({"violation_count": 1}), 10_000, true),
+        (703, complete, older, 0, false),
+    ];
+    let mut actual = Vec::new();
+    for (id, action, extra, count, truncated) in cases {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, "running", None);
+        let request = EndedSessionRun {
+            action,
+            sandbox_violations: Some(SandboxViolations { count, truncated }),
+            ..complete_request(run_id)
+        };
+        let (outcome, _, after) = end_with_metadata(&fixture, &sandboxed(&extra), &request);
+        let frozen = json!({"violation_count": count, "violation_count_truncated": truncated});
+        actual.push((id, outcome, after, sandboxed(&frozen)));
+    }
+    fixture.teardown();
+    for (id, outcome, after, expected) in actual {
+        assert!(
+            matches!(outcome, EndedRunOutcome::Terminated { .. }),
+            "{id}: {outcome:?}"
+        );
+        assert_eq!(after["resume_metadata_json"], expected, "{id}");
+    }
+}
+
+/// `sandbox_record` in `src/gobby/storage/agents/_sandbox_records.py:105-116`: without a log,
+/// a stored count that is a whole number is kept, and anything else becomes zero.
+#[test]
+fn ending_a_run_without_a_log_keeps_a_valid_stored_count() {
+    let fixture = Fixture::new();
+    let cases = [
+        (
+            json!({"violation_count": 4, "violation_count_truncated": true}),
+            4,
+            true,
+        ),
+        (json!({"violation_count": 4}), 4, false),
+        (
+            json!({"violation_count": 4, "violation_count_truncated": "true"}),
+            4,
+            false,
+        ),
+        (json!({}), 0, false),
+        (json!({"violation_count_truncated": true}), 0, false),
+        (
+            json!({"violation_count": -1, "violation_count_truncated": true}),
+            0,
+            false,
+        ),
+        (json!({"violation_count": 1.0}), 0, false),
+        (json!({"violation_count": true}), 0, false),
+        (json!({"violation_count": "4"}), 0, false),
+        (json!({"violation_count": null}), 0, false),
+    ];
+    let mut actual = Vec::new();
+    for (id, (extra, count, truncated)) in (711..).zip(cases) {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, "running", None);
+        let request = complete_request(run_id);
+        let (_, _, after) = end_with_metadata(&fixture, &sandboxed(&extra), &request);
+        let frozen = json!({"violation_count": count, "violation_count_truncated": truncated});
+        actual.push((extra, after, sandboxed(&frozen)));
+    }
+    fixture.teardown();
+    for (extra, after, expected) in actual {
+        assert_eq!(after["resume_metadata_json"], expected, "{extra}");
+    }
+}
+
+#[test]
+fn ending_a_run_without_a_sandbox_record_keeps_its_metadata() {
+    let fixture = Fixture::new();
+    let cases = [
+        json!(null),
+        json!([]),
+        json!({"provider_cli_mode": "synthetic"}),
+        json!({"sandbox": null}),
+        json!({"sandbox": ["synthetic"]}),
+        json!({"sandbox": "synthetic"}),
+    ];
+    let mut actual = Vec::new();
+    for (id, metadata) in (731..).zip(cases) {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, "running", None);
+        let request = EndedSessionRun {
+            sandbox_violations: Some(COUNTED),
+            ..complete_request(run_id)
+        };
+        let (_, _, after) = end_with_metadata(&fixture, &metadata, &request);
+        actual.push((metadata, after));
+    }
+    fixture.teardown();
+    for (metadata, after) in actual {
+        assert_completed_row(&after);
+        assert_eq!(after["resume_metadata_json"], metadata);
+    }
+}
+
+#[test]
+fn a_run_the_entry_does_not_end_keeps_its_sandbox_record() {
+    let fixture = Fixture::new();
+    let cases = [
+        (
+            741,
+            "success",
+            None,
+            session_for(Uuid::from_u128(741)),
+            EndedRunOutcome::AlreadyTerminal {
+                status: RunStatus::Success,
+            },
+        ),
+        (
+            742,
+            "running",
+            Some("fail"),
+            session_for(Uuid::from_u128(742)),
+            EndedRunOutcome::OwnedByTerminator,
+        ),
+        (
+            743,
+            "running",
+            None,
+            PARENT,
+            EndedRunOutcome::SessionNotBound,
+        ),
+    ];
+    let metadata = sandboxed(&json!({"violation_count": 1}));
+    let mut actual = Vec::new();
+    for (id, status, pending_action, session_id, expected) in cases {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, status, pending_action);
+        let request = EndedSessionRun {
+            session_id,
+            sandbox_violations: Some(COUNTED),
+            ..complete_request(run_id)
+        };
+        actual.push((expected, end_with_metadata(&fixture, &metadata, &request)));
+    }
+    fixture.teardown();
+    for (expected, (outcome, before, after)) in actual {
+        assert_eq!(outcome, expected);
+        assert_eq!(before["resume_metadata_json"], metadata, "{expected:?}");
+        assert_eq!(after, before, "{expected:?}");
     }
 }
