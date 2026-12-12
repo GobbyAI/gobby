@@ -7604,6 +7604,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 
 <!-- gport:kept found:SES-3B -->
 - WorkflowAuditRead::audit_events and StepInstancesRead::active_step_instances (`crates/gsessions/src/ports.rs:216`, `:220`) leave SES-3B unimplemented: the audit read goes to `audit_rules` in `crates/gworkflows/src/registry/audit.rs` on RULE1B_AUDIT_READ_SHA, and the step read goes to the chunk porting the `get_step_status` MCP tool. Their Python callers are `src/gobby/cli/rules.py:367` and `src/gobby/mcp_proxy/tools/workflows/_query.py:42`. Coordinator ruling afbb4205.
+- `GET /api/sessions/{session_id}/token-events` and `POST /api/sessions/update_summary` have native handlers (`crates/gsessions/src/http/session_artifacts.rs`), but `claims` in `crates/gsessions/src/http.rs` omits both. Under Native the family declines them and they still proxy to Python. SES-3B adds the two claims as their own red and green pair before the sessions family activates at CP-WAVE2-CUT. The control in `update_summary_confined_post_refused_at_door` (`crates/gdaemon/tests/sessions_artifact_dispatch.rs`) asserts only that an admitted key's answer differs from the confined refusal, so a proxied call passes it. The claims pair must replace it with a control that runs with no Python backend and asserts the admitted status, the row change and the notification. Coordinator rulings a5225f72 and 61c544d2.
 <!-- gport:end found:SES-3B -->
 
 ### AG-4
