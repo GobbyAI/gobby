@@ -25,22 +25,25 @@ use crate::definition_store::{self, StoredRow};
 use crate::yaml;
 
 /// The directory of the bundled agent templates.
-const AGENT_TEMPLATES: &str = "workflows/agents";
+pub(crate) const AGENT_TEMPLATES: &str = "workflows/agents";
 
 /// Python's catch-all answer (`agents.py:211-213,252-254,277-279`).
 const INTERNAL: &str = "Internal server error";
 
-/// What the read routes need: the serve pool and the bundled templates, read once.
+/// What the routes need: the serve pool, the bundled templates an import copies, and those
+/// templates by declared name, read once.
 #[derive(Clone)]
 pub(crate) struct Services {
-    pool: Arc<Pool>,
+    pub(crate) pool: Arc<Pool>,
+    pub(crate) assets: &'static AssetTree,
     templates: Arc<Templates>,
 }
 
 impl Services {
-    pub(crate) fn new(pool: Arc<Pool>, assets: &AssetTree) -> Self {
+    pub(crate) fn new(pool: Arc<Pool>, assets: &'static AssetTree) -> Self {
         Self {
             pool,
+            assets,
             templates: Arc::new(Templates::load(assets)),
         }
     }
@@ -118,14 +121,7 @@ pub(crate) async fn serve(
     read: Read<'_>,
     query: Option<&str>,
 ) -> Response<Body> {
-    // FastAPI reads a repeated scalar parameter's last value.
-    let query: HashMap<String, String> = query
-        .map(|query| {
-            form_urlencoded::parse(query.as_bytes())
-                .into_owned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let query = parameters(query);
     let project_id = query.get("project_id").map(String::as_str);
     let answer = match read {
         Read::List => list(services, &query, project_id).await,
@@ -133,6 +129,17 @@ pub(crate) async fn serve(
         Read::Export(name) => export(services, name, project_id).await,
     };
     answer.unwrap_or_else(|refusal| *refusal)
+}
+
+/// The query's parameters; FastAPI reads a repeated scalar parameter's last value.
+pub(crate) fn parameters(query: Option<&str>) -> HashMap<String, String> {
+    query
+        .map(|query| {
+            form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A read's early answer, boxed so each `Result` stays small; `?` boxes a bare response.
@@ -292,14 +299,16 @@ fn bool_parsing(field: &str, raw: &str) -> Response<Body> {
     )
 }
 
-fn internal() -> Response<Body> {
+/// Python's catch-all 500.
+pub(crate) fn internal() -> Response<Body> {
     json_answer(
         StatusCode::INTERNAL_SERVER_ERROR,
         &json!({"detail": INTERNAL}),
     )
 }
 
-fn json_answer(status: StatusCode, body: &Value) -> Response<Body> {
+/// `body` as a JSON answer with `status`.
+pub(crate) fn json_answer(status: StatusCode, body: &Value) -> Response<Body> {
     let mut response = Response::new(Body::from(body.to_string()));
     *response.status_mut() = status;
     response

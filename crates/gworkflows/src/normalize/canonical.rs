@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use self::commands::{preserves_directory, starts_elsewhere};
+use self::commands::preserves_directory;
+pub(crate) use self::commands::starts_elsewhere;
+use super::commands::uv::apply_uv_project_redirect;
 use super::commands::{
     CommandInputs, execution_context_is_read_only, literal_assignment_bindings,
     literal_assignment_values, loop_binding_variable_is_stable, raw_shell_word_is_literal,
 };
-use super::commands::uv::apply_uv_project_redirect;
 use super::compound::{
     SpannedToken, case_pattern_process_bodies, command_substitution_bodies,
     heredoc_substitution_bodies, process_substitution_bodies, scan_function_program,
@@ -30,7 +31,9 @@ use super::git::apply::ApplyRewriteScope;
 use super::git::git_selector_setup;
 use super::interpreter_segments::InterpreterSource;
 use super::interpreters::classify_stdin_python;
-use super::metadata::{gate_rewritable_scripts, merge_shell_segment_metadata, unknown_write_metadata};
+use super::metadata::{
+    gate_rewritable_scripts, merge_shell_segment_metadata, unknown_write_metadata,
+};
 use super::navigation::Navigation;
 use super::pipeline::is_read_only_pipeline_stage;
 use super::redirects::{
@@ -383,7 +386,10 @@ impl<'a, 'r, B: NodeCheckoutBackend> Shell<'a, 'r, B> {
             let start = segment.positions.first().copied().unwrap_or(previous_end);
             // The scanner has already removed comments and joined line continuations.
             let gap = gap_between(previous_end, start);
-            previous_end = segment.positions.last().map_or(previous_end, |last| last + 1);
+            previous_end = segment
+                .positions
+                .last()
+                .map_or(previous_end, |last| last + 1);
             // Case subjects and patterns can execute substitutions before arm syntax is stripped.
             let segment_start = spanned[index].iter().map(|token| token.span.0).min();
             let segment_end = spanned[index].iter().map(|token| token.span.1).max();
@@ -452,7 +458,9 @@ impl<'a, 'r, B: NodeCheckoutBackend> Shell<'a, 'r, B> {
             let assignment_bindings = (leading_assignments
                 && SETUP_SEPARATORS.contains(&before)
                 && !separates_next)
-                .then(|| literal_assignment_bindings(&raw_parts, &source_parts, Some(&literal_values)))
+                .then(|| {
+                    literal_assignment_bindings(&raw_parts, &source_parts, Some(&literal_values))
+                })
                 .flatten();
             leading_assignments = assignment_bindings.is_some();
             // Leading literal assignments reach only the first command, before anything rebinds them.
@@ -541,10 +549,7 @@ impl<'a, 'r, B: NodeCheckoutBackend> Shell<'a, 'r, B> {
                 continue;
             }
             let owner_shell_tokens = shell_tokens(&owner_tokens);
-            if matches!(
-                parts[0].rsplit('/').next(),
-                Some("cd" | "pushd" | "popd")
-            ) {
+            if matches!(parts[0].rsplit('/').next(), Some("cd" | "pushd" | "popd")) {
                 compound_directory_change |= directory.compound_pipeline();
                 if before == Some("|")
                     && !directory.group_entry
@@ -596,7 +601,8 @@ impl<'a, 'r, B: NodeCheckoutBackend> Shell<'a, 'r, B> {
                     segment_base.as_deref(),
                     &mut self.inputs(),
                 )?;
-            let final_pipeline_stage = next.is_none_or(|next| next.separator_before.as_deref() != Some("|"));
+            let final_pipeline_stage =
+                next.is_none_or(|next| next.separator_before.as_deref() != Some("|"));
             let output_bound = if pipeline_filter {
                 pipeline_filter_output_line_bound(&parts, &mut *self.navigation)
             } else {
@@ -680,9 +686,11 @@ impl<'a, 'r, B: NodeCheckoutBackend> Shell<'a, 'r, B> {
             let mut metadata = classified?;
             metadata.shell_words.clone_from(&raw_parts);
             metadata.shell_raw_words.clone_from(&source_parts);
-            metadata.literal_path_root = base_text
-                .clone()
-                .filter(|_| source_parts.iter().all(|word| raw_shell_word_is_literal(word)));
+            metadata.literal_path_root = base_text.clone().filter(|_| {
+                source_parts
+                    .iter()
+                    .all(|word| raw_shell_word_is_literal(word))
+            });
             loop_state.metadata.push(metadata);
             directory.apply_opaque_change(&parts);
         }

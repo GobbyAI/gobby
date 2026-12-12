@@ -2610,12 +2610,15 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "gobby-core",
  "gobby-sessions",
  "gobby-templates",
  "gobby-test-support",
+ "gobby-workflows",
  "serde_json",
  "tokio",
+ "tokio-postgres",
  "uuid",
 ]
 
@@ -2778,6 +2781,7 @@ dependencies = [
  "deadpool-postgres",
  "dirs",
  "fernet",
+ "flate2",
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",
@@ -2863,6 +2867,7 @@ dependencies = [
  "gobby-codeindex",
  "gobby-core",
  "gobby-cron",
+ "gobby-ingress",
  "gobby-obs",
  "gobby-projects",
  "gobby-runtime",
@@ -2932,10 +2937,24 @@ dependencies = [
 name = "gobby-ingress"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
+ "axum",
  "chrono",
+ "gobby-agents",
+ "gobby-core",
+ "gobby-sessions",
+ "gobby-test-support",
+ "gobby-workflows",
+ "regex",
  "serde",
  "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
  "unicase",
+ "uuid",
+ "winapi-util",
 ]
 
 [[package]]
@@ -3043,12 +3062,18 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
+ "flate2",
+ "futures-util",
  "gobby-core",
  "gobby-tasks",
  "gobby-test-support",
+ "httpdate",
  "libc",
+ "md-5",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
@@ -3194,10 +3219,18 @@ dependencies = [
  "fancy-regex",
  "gobby-assets",
  "gobby-core",
+ "gobby-runtime",
+ "gobby-sessions",
  "gobby-templates",
  "gobby-test-support",
  "gobby-workflows",
+ "icu_casemap",
+ "minijinja",
+ "minijinja-contrib",
  "nix 0.29.0",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
  "rand 0.8.6",
  "regex",
  "regex-syntax",
@@ -3206,6 +3239,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "stacker",
  "tempfile",
  "time",
  "tokio",
@@ -3214,6 +3248,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -4078,6 +4113,25 @@ checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
 dependencies = [
  "mime",
  "unicase",
+]
+
+[[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
+dependencies = [
+ "indexmap",
+ "percent-encoding",
+]
+
+[[package]]
+name = "minijinja-contrib"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64b62a39daf92d02b89f7888ab57f08d15d22dab862e5c95353253f91e9344f0"
+dependencies = [
+ "minijinja",
 ]
 
 [[package]]

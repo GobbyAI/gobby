@@ -23,6 +23,7 @@ pub mod acp;
 pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
+pub mod casefold;
 #[cfg(feature = "child-process")]
 pub mod child;
 pub mod config;
@@ -135,6 +136,9 @@ pub mod session_ref;
 
 #[cfg(any(test, feature = "vite-process"))]
 pub mod vite_process;
+
+#[cfg(feature = "webhook-transport")]
+pub mod webhook_transport;
 
 #[cfg(test)]
 pub(crate) mod test_http;

@@ -193,6 +193,16 @@ pub fn provider_capabilities(source: &str) -> Option<&'static ProviderCapabiliti
     })
 }
 
+/// The event types a tool decision delivers (Python's `TOOL_DECISION_EVENTS`).
+const TOOL_DECISION_EVENTS: [&str; 2] = ["before_tool", "permission_request"];
+
+/// Whether `hook_type` from `source` is a tool decision (Python's `is_tool_decision`).
+pub fn is_tool_decision(source: &str, hook_type: &str) -> bool {
+    provider_capabilities(source)
+        .and_then(|capabilities| capabilities.get_hook(hook_type))
+        .is_some_and(|hook| TOOL_DECISION_EVENTS.contains(&hook.event_type))
+}
+
 pub fn hook_supports_model_context(source: &str, event_type: &str, metadata: &Value) -> bool {
     let Some(provider) = provider_capabilities(source) else {
         return false;

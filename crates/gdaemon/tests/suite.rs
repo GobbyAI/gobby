@@ -11,6 +11,7 @@ mod common;
 #[cfg(unix)]
 mod admin_lifecycle;
 mod fixture_database;
+mod hook_session_end_termination;
 
 #[path = "fixtures/host_process.rs"]
 mod host_process_fixture;
@@ -127,13 +128,34 @@ mod full_daemon_session_token;
 #[path = "heartbeat.rs"]
 mod heartbeat;
 
+#[path = "hook_execution.rs"]
+mod hook_execution;
+
+#[path = "hooks_ingress.rs"]
+mod hooks_ingress;
+
+#[path = "hooks_webhooks.rs"]
+mod hooks_webhooks;
+
 #[path = "http_contracts.rs"]
 mod http_contracts;
+
+#[path = "sessions_artifact_dispatch.rs"]
+mod sessions_artifact_dispatch;
+
+#[path = "sessions_message_dispatch.rs"]
+mod sessions_message_dispatch;
 
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
 mod sessions_readonly;
 mod sessions_reads;
+
+#[path = "sessions_ports.rs"]
+mod sessions_ports;
+
+#[path = "sessions_transcripts.rs"]
+mod sessions_transcripts;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;

@@ -1,4 +1,5 @@
-//! Shell command and Python source normalization shared by rule evaluation.
+//! Shell command and source normalization shared by rule evaluation, and the Python text
+//! semantics they depend on.
 
 mod ansi_c;
 // Segment classification is wired into canonical normalization by RULE-N2.
@@ -25,7 +26,7 @@ dormant_modules!(
     interpreter_segments,
     interpreters,
     mcp,
-    metadata,
+    pub(crate) metadata,
     pub(crate) navigation,
     notifications,
     operands,
@@ -42,9 +43,11 @@ dormant_modules!(
     tools,
 );
 pub(crate) mod command_match;
+pub(crate) mod git_commit;
 mod launch;
 #[cfg(feature = "test-support")]
 pub use canonical::cwd_scoped_segments;
+pub(crate) use commands::{shell_command_name, uv::UV_VALUE_OPTIONS};
 #[cfg(feature = "test-support")]
 pub mod scope_probes;
 #[cfg(feature = "test-support")]
@@ -68,6 +71,7 @@ pub mod tool_probes;
     )
 )]
 mod shell;
+mod shell_workdir;
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "stdin consumers arrive with segments")
@@ -96,6 +100,7 @@ pub use tools::{
     canonicalize_shell_tool_name, is_shell_tool, normalize_tool_display_fields,
     normalize_tool_fields,
 };
+pub use {path_scope::current_tool_cwd, shell_workdir::literal_shell_workdir};
 
 #[cfg(test)]
 #[path = "normalize/tests.rs"]
