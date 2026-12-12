@@ -1,6 +1,7 @@
 //! Ordinary run metadata projections over rows already selected by the owning reader.
 
 use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use gobby_core::postgres_pool::Pool;
@@ -31,17 +32,17 @@ pub fn select_run_summaries(
         .filter(|row| status.is_none_or(|status| row.status == status))
         .collect();
     selected.sort_by_key(|row| Reverse(row.created_at));
-    selected
-        .into_iter()
-        .take(limit)
-        .map(|row| RunSummary {
-            id: row.id,
-            parent_session_id: row.parent_session_id,
-            child_session_id: row.child_session_id,
-            status: row.status,
-            created_at: row.created_at,
-        })
-        .collect()
+    selected.into_iter().take(limit).map(summary).collect()
+}
+
+fn summary(row: &AgentRunRow) -> RunSummary {
+    RunSummary {
+        id: row.id,
+        parent_session_id: row.parent_session_id,
+        child_session_id: row.child_session_id,
+        status: row.status,
+        created_at: row.created_at,
+    }
 }
 
 /// Count statuses over an already-scoped run list.
@@ -83,13 +84,7 @@ pub async fn read_run_summary(
             None => None,
         };
         Ok(Some(JoinedRunSummary {
-            run: RunSummary {
-                id: row.id,
-                parent_session_id: row.parent_session_id,
-                child_session_id: row.child_session_id,
-                status: row.status,
-                created_at: row.created_at,
-            },
+            run: summary(&row),
             child_status,
         }))
     })
@@ -100,11 +95,43 @@ pub async fn read_run_summary(
 /// sessions from one snapshot, the parent session's project applied before the newest-first
 /// order and the limit.
 pub async fn read_run_list(
-    _pool: &Pool,
-    _candidates: &impl RunCandidateRead,
-    _selector: &RunCandidates,
-    _project: Option<Uuid>,
-    _limit: usize,
+    pool: &Pool,
+    candidates: &impl RunCandidateRead,
+    selector: &RunCandidates,
+    project: Option<Uuid>,
+    limit: usize,
 ) -> Result<Vec<JoinedRunSummary>, RunReadError> {
-    Ok(Vec::new())
+    pool.read_snapshot(async |tx| {
+        let mut rows = candidates.run_candidates(tx, selector).await?;
+        if let Some(project) = project {
+            let parents: Vec<Uuid> = rows.iter().map(|row| row.parent_session_id).collect();
+            let in_project: HashSet<Uuid> =
+                session_rows(tx, SessionSelector::SessionIds(&parents), RowLock::None)
+                    .await?
+                    .into_iter()
+                    .filter(|session| session.project_id == project)
+                    .map(|session| session.id)
+                    .collect();
+            rows.retain(|row| in_project.contains(&row.parent_session_id));
+        }
+        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        rows.truncate(limit);
+        let children: Vec<Uuid> = rows.iter().filter_map(|row| row.child_session_id).collect();
+        let statuses: HashMap<Uuid, Option<String>> =
+            session_rows(tx, SessionSelector::SessionIds(&children), RowLock::None)
+                .await?
+                .into_iter()
+                .map(|session| (session.id, session.status))
+                .collect();
+        Ok(rows
+            .iter()
+            .map(|row| JoinedRunSummary {
+                run: summary(row),
+                child_status: row
+                    .child_session_id
+                    .and_then(|child| statuses.get(&child).cloned().flatten()),
+            })
+            .collect())
+    })
+    .await
 }
