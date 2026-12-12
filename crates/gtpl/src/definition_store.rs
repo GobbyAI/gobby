@@ -18,6 +18,7 @@ use crate::agent_model::format_deleted_at;
 use crate::agent_store::{StoreError, decode_tags, stored_parent, write_child};
 use crate::sync::python_value::value_repr;
 use crate::sync::revisions::touch_revision_in_pool;
+use crate::sync::rule_store::{PublishError, validate_regex_cap};
 
 /// Python's `_SELECT_HYDRATED` (`agents.py:46-57`). Every JSON column is read as its text,
 /// and each time as UTC at microsecond precision, whatever the session's settings.
@@ -269,6 +270,17 @@ impl From<StoreError> for WriteFailed {
     }
 }
 
+/// A regex over the cap and an invalid cap are `ValueError`s; a stored cap that is not JSON
+/// is not (`storage/config_repository.py:78-83`).
+impl From<PublishError> for WriteFailed {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::RegexCap(text) => Self::Invalid(text),
+            _ => Self::Failed,
+        }
+    }
+}
+
 /// A row a create or an import writes: the validated body's `model_dump(mode="json")` and
 /// the row columns Python passes beside it.
 pub(crate) struct NewRow {
@@ -280,9 +292,10 @@ pub(crate) struct NewRow {
     pub dumped: Map<String, Value>,
 }
 
-/// `upsert_with_steps(..., create_only=True)` (`agents.py:641-718`): refuse a widened
-/// `network` coming in, then, under the live row's lock, one already holding the name in the
-/// row's scope; else insert the row and its step workflow. Returns the row as `get` reads it.
+/// `upsert_with_steps(..., create_only=True)` (`agents.py:641-718`): refuse a regex field
+/// over the configured cap, then a widened `network` coming in, then, under the live row's
+/// lock, one already holding the name in the row's scope; else insert the row and its step
+/// workflow. Returns the row as `get` reads it.
 pub(crate) async fn create_only(pool: &Pool, row: NewRow) -> Result<StoredRow, WriteFailed> {
     let NewRow {
         name,
@@ -292,6 +305,7 @@ pub(crate) async fn create_only(pool: &Pool, row: NewRow) -> Result<StoredRow, W
         tags,
         mut dumped,
     } = row;
+    validate_regex_cap(pool, &name, &Value::Object(dumped.clone())).await?;
     let step_workflow = dumped
         .shift_remove("step_workflow")
         .filter(|workflow| !workflow.is_null());

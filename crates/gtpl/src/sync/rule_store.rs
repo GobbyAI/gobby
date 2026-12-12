@@ -50,12 +50,14 @@ pub(super) enum Publication {
     Skipped,
 }
 
-/// A database failure or a rejected regex cap during rule publication.
+/// A database failure or a rejected regex cap during publication.
 #[derive(Debug)]
 pub enum PublishError {
     Database(Error),
     Pool(TransactionError),
     RegexCap(String),
+    /// The stored cap is not JSON.
+    CapNotJson,
 }
 
 impl From<Error> for PublishError {
@@ -77,6 +79,9 @@ impl fmt::Display for PublishError {
             Self::Pool(TransactionError::Server(error)) => f.write_str(&database_error(error)),
             Self::Pool(error) => error.fmt(f),
             Self::RegexCap(message) => f.write_str(message),
+            Self::CapNotJson => {
+                write!(f, "Invalid value for {REGEX_CAP_KEY}: invalid JSON value")
+            }
         }
     }
 }
@@ -95,7 +100,7 @@ impl std::error::Error for PublishError {
         match self {
             Self::Database(error) => Some(error),
             Self::Pool(error) => Some(error),
-            Self::RegexCap(_) => None,
+            Self::RegexCap(_) | Self::CapNotJson => None,
         }
     }
 }
@@ -288,7 +293,7 @@ pub async fn validate_regex_cap_in_pool(
     existing_id: Option<&str>,
     extract: &(dyn Fn(&str) -> Vec<String> + Sync),
 ) -> Result<(), PublishError> {
-    validate_regex_cap_with(rule, extract, async || {
+    validate_regex_cap_with(rule.name, &rule.definition.body, extract, async || {
         Ok(txn
             .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &existing_id, &body])
             .await?)
@@ -296,13 +301,32 @@ pub async fn validate_regex_cap_in_pool(
     .await
 }
 
+/// Enforce the regex cap on the regex fields of a definition's body ahead of its write
+/// (`storage/definition_validation.py:12-28`). Regexes inside strings are not extracted.
+pub(crate) async fn validate_regex_cap(
+    pool: &Pool,
+    name: &str,
+    body: &Value,
+) -> Result<(), PublishError> {
+    validate_regex_cap_with(name, body, &|_| Vec::new(), async || {
+        Ok(pool
+            .transaction(None, async |txn| {
+                txn.query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &None::<&str>, &"null"])
+                    .await
+            })
+            .await?)
+    })
+    .await
+}
+
 async fn validate_regex_cap_with(
-    rule: &RuleWrite<'_>,
+    name: &str,
+    body: &Value,
     extract: &(dyn Fn(&str) -> Vec<String> + Sync),
     load_cap: impl AsyncFnOnce() -> Result<Option<Row>, PublishError>,
 ) -> Result<(), PublishError> {
     let mut patterns = Vec::new();
-    collect_regex_fields(&rule.definition.body, "", &mut patterns, extract);
+    collect_regex_fields(body, "", &mut patterns, extract);
     if patterns.is_empty() {
         return Ok(());
     }
@@ -313,16 +337,19 @@ async fn validate_regex_cap_with(
     let raw: Option<String> = row.get(0);
     let cap = match raw {
         None => DEFAULT_REGEX_CAP,
-        Some(raw) => parse_regex_cap(&raw).map_err(|reason| {
-            PublishError::RegexCap(format!("Invalid value for {REGEX_CAP_KEY}: {reason}"))
-        })?,
+        Some(raw) => {
+            let raw = serde_json::from_str(&raw).map_err(|_| PublishError::CapNotJson)?;
+            parse_regex_cap(raw).map_err(|reason| {
+                PublishError::RegexCap(format!("Invalid value for {REGEX_CAP_KEY}: {reason}"))
+            })?
+        }
     };
     for (field, pattern) in patterns {
         let length = pattern.chars().count();
         if length > cap {
             return Err(PublishError::RegexCap(format!(
                 "Definition {} field {}: regex length {length} exceeds configured cap {cap}",
-                repr(rule.name),
+                repr(name),
                 repr(&field)
             )));
         }
@@ -330,9 +357,8 @@ async fn validate_regex_cap_with(
     Ok(())
 }
 
-fn parse_regex_cap(raw: &str) -> Result<usize, &'static str> {
+fn parse_regex_cap(raw: &RawValue) -> Result<usize, &'static str> {
     const INVALID_INTEGER: &str = "expected a positive integer";
-    let raw: &RawValue = serde_json::from_str(raw).map_err(|_| "invalid JSON value")?;
     let text = raw.get();
     let digits = text.strip_prefix('-').unwrap_or(text);
     if digits.bytes().all(|byte| byte.is_ascii_digit()) {
