@@ -31,6 +31,8 @@ use super::{DETAIL, HOST, PROJECT, UNWIRED, agent, peer, refused};
 use crate::admission_local::{BREAK_GLASS, CredentialHome};
 use crate::{common, fixture_database};
 
+#[path = "writes/requests.rs"]
+mod requests;
 #[path = "writes/steps.rs"]
 mod steps;
 
