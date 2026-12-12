@@ -222,6 +222,7 @@ impl SessionPreparation for Script {
     fn post_activation<'a>(
         &'a self,
         _event: &'a mut HookEvent,
+        _scope: EpochScope,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async {
             self.call(Action::PostActivation);

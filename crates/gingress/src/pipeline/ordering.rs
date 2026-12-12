@@ -38,6 +38,7 @@ pub trait SessionPreparation: Send + Sync {
     fn post_activation<'a>(
         &'a self,
         event: &'a mut HookEvent,
+        scope: EpochScope,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>>;
     fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>>;
     fn tool_classes<'a>(
@@ -199,7 +200,7 @@ async fn dispatch_routed(
             return Ok(response);
         }
     }
-    if let Some(response) = ports.sessions.post_activation(event).await? {
+    if let Some(response) = ports.sessions.post_activation(event, scope).await? {
         return Ok(response);
     }
     if !ports.handlers.has_handler(event.event_type) {
