@@ -1021,3 +1021,153 @@ fn reads_without_an_archive_directory_create_nothing() -> Result<()> {
     assert!(!created, "a read created the archive directory");
     Ok(())
 }
+
+#[test]
+fn status_cases_match_the_recorded_oracle() -> Result<()> {
+    const CHILD_HOME: &str = "GOBBY_STATUS_ORACLE_CHILD_HOME";
+    if std::env::var_os(CHILD_HOME).is_none() {
+        let home = tempfile::tempdir()?;
+        let name = format!(
+            "{}::status_cases_match_the_recorded_oracle",
+            module_path!().split_once("::").context("test module")?.1
+        );
+        // Clear the rehearsal profile so the child accepts only the fixed test hub.
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD_HOME, home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("GOBBY_HOME", home.path().join(".gobby"))
+            .env_remove("GOBBY_HUB_REHEARSAL_PROFILE")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated status oracle: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/sessions_transcripts/cases/status.json"
+    )))?;
+    for case in corpus["cases"].as_array().context("status cases")? {
+        row_fixture("", async |home, pool, _, url| {
+            let gobby_home = home.join(".gobby");
+            fs::create_dir(&gobby_home)?;
+            fs::copy(home.join("machine_id"), gobby_home.join("machine_id"))?;
+            if let Some(files) = case["files"].as_array() {
+                for file in files {
+                    let path = home.join(file["path"].as_str().context("status file path")?);
+                    fs::create_dir_all(path.parent().context("status file parent")?)?;
+                    if let Some(text) = file["gzip_text"].as_str() {
+                        write_blocked_gzip(
+                            &mut Cursor::new(text.as_bytes()),
+                            &path,
+                            8 * 1024 * 1024,
+                        )?;
+                        fs::remove_file(path.with_extension("gz.gobby-gzip-index.json"))?;
+                    } else {
+                        let text = file["text"]
+                            .as_str()
+                            .or_else(|| file["raw_text"].as_str())
+                            .context("status file contents")?;
+                        fs::write(path, text)?;
+                    }
+                }
+            }
+            let archive = gobby_home.join("session_transcripts");
+            assert_eq!(
+                archive.strip_prefix(home)?,
+                Path::new(
+                    case["expect"]["archive_dir"]
+                        .as_str()
+                        .and_then(|path| path.strip_prefix("<home>/"))
+                        .context("recorded archive path")?
+                )
+            );
+            let archive_existed = archive.try_exists()?;
+            let door = front_door(&gobby_home, pool, RouteBackend::Native)?;
+            let queries = case["queries"].as_array().context("status queries")?;
+            let answers = case["expect"]["answers"]
+                .as_array()
+                .context("status answers")?;
+            assert_eq!(queries.len(), answers.len());
+            assert_eq!(case["expect"]["session_writes"], json!([]));
+            for (query, answer) in queries.iter().zip(answers) {
+                assert_eq!(*query, answer["session_id"]);
+                let reference = query.as_str().context("status reference")?;
+                let row = &case["sessions"][reference];
+                let id = if row.is_null() {
+                    // The absent Python label maps to an absent, valid native UUID.
+                    MISSING_SESSION
+                } else {
+                    SESSION
+                };
+                let remote = row["machine_id"] == "remote";
+                if !row.is_null() {
+                    let machine = if remote { REMOTE_MACHINE } else { MACHINE };
+                    let source = row["source"].as_str().unwrap_or_default().to_owned();
+                    let external_id = row["external_id"].as_str().unwrap_or_default().to_owned();
+                    let path = row["transcript"]
+                        .as_str()
+                        .map(|path| home.join(path).to_string_lossy().into_owned());
+                    let url = url.to_owned();
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        connect_readwrite_without_grant(&url)?.execute(
+                            "UPDATE sessions SET source = $2, external_id = $3, transcript_path = $4, machine_id = $5 WHERE id = $1",
+                            &[&SESSION, &source, &external_id, &path, &machine],
+                        )?;
+                        Ok(())
+                    })
+                    .await??;
+                }
+                let before = status_case_row_snapshot(url).await?;
+                let (status, mut actual) =
+                    response_json(request(&door, "GET", id, "transcript/status").await?)?;
+                assert_eq!(
+                    status_case_row_snapshot(url).await?,
+                    before,
+                    "{reference} wrote a session"
+                );
+                let mut expected = answer["status"].clone();
+                if remote {
+                    // The native transport maps the reader's ownership error to HTTP 500.
+                    assert_eq!(expected["error"], "RemoteSessionOwnershipError");
+                    assert_eq!(status, 500, "{reference}");
+                } else {
+                    assert_eq!(status, 200, "{reference}");
+                    assert_eq!(actual["session_id"], json!(id));
+                    actual["session_id"] = query.clone();
+                    if !row.is_null() && row["source"].is_null() {
+                        // The recorder double permits null. The sessions table requires a string.
+                        assert!(expected["session_source"].is_null());
+                        expected["session_source"] = json!("");
+                    }
+                    assert_eq!(actual, expected, "{reference}");
+                }
+            }
+            assert_eq!(
+                archive.try_exists()?,
+                archive_existed,
+                "archive directory changed during status"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+async fn status_case_row_snapshot(url: &str) -> Result<String> {
+    let url = url.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let row = connect_readwrite_without_grant(&url)?.query_one(
+            "SELECT to_jsonb(s)::text FROM sessions s WHERE id = $1",
+            &[&SESSION],
+        )?;
+        Ok(row.try_get(0)?)
+    })
+    .await?
+}
