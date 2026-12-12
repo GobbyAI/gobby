@@ -131,10 +131,22 @@ mod heartbeat;
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
+#[path = "sessions_artifact_dispatch.rs"]
+mod sessions_artifact_dispatch;
+
+#[path = "sessions_message_dispatch.rs"]
+mod sessions_message_dispatch;
+
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
 mod sessions_readonly;
 mod sessions_reads;
+
+#[path = "sessions_ports.rs"]
+mod sessions_ports;
+
+#[path = "sessions_transcripts.rs"]
+mod sessions_transcripts;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;

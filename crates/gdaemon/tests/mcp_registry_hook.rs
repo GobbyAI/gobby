@@ -109,8 +109,8 @@ const SESSION_READS: [&str; 7] = [
     "query_readonly",
 ];
 
-/// The session write, handoff and control tools gobby-sessions lists after its reads.
-const SESSION_WRITES: [&str; 9] = [
+/// The session write, handoff, control, message and transcript tools gobby-sessions lists after its reads.
+const SESSION_WRITES: [&str; 13] = [
     "register_session",
     "set_status_line",
     "hold_session_claims",
@@ -120,6 +120,10 @@ const SESSION_WRITES: [&str; 9] = [
     "set_handoff",
     "release_composer",
     "mark_loop_complete",
+    "get_session_messages",
+    "search_session_messages",
+    "get_transcript_status",
+    "restore_session_transcript",
 ];
 
 /// The session fragments `production_families` composes after the task reads.

@@ -23,6 +23,7 @@ pub mod acp;
 pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
+pub mod casefold;
 #[cfg(feature = "child-process")]
 pub mod child;
 pub mod config;

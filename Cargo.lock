@@ -2936,11 +2936,13 @@ dependencies = [
  "gobby-core",
  "gobby-sessions",
  "gobby-workflows",
+ "regex",
  "serde",
  "serde_json",
  "time",
  "unicase",
  "uuid",
+ "winapi-util",
 ]
 
 [[package]]
@@ -3048,12 +3050,18 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
+ "flate2",
+ "futures-util",
  "gobby-core",
  "gobby-tasks",
  "gobby-test-support",
+ "httpdate",
  "libc",
+ "md-5",
+ "regex",
  "schemars",
  "serde",
  "serde_json",

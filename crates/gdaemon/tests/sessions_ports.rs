@@ -1,0 +1,113 @@
+//! Sessions owner reads backed by synthetic rows in an isolated hub database.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::sessions_ports::{PoolMemoryRead, PoolPipelinesRead};
+use gobby_sessions::ports::{MemoryRead, PipelinesRead, ProjectScope};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use uuid::Uuid;
+
+use super::fixture_database::migrated_database;
+
+const HOME: &str = "81000000-0000-4000-8000-000000000001";
+const AWAY: &str = "81000000-0000-4000-8000-000000000002";
+const USER: &str = "82000000-0000-4000-8000-000000000001";
+const MACHINE: &str = "83000000-0000-4000-8000-000000000001";
+const FIRST: &str = "84000000-0000-4000-8000-000000000001";
+const SECOND: &str = "84000000-0000-4000-8000-000000000002";
+const INACTIVE: &str = "84000000-0000-4000-8000-000000000003";
+const FOREIGN: &str = "84000000-0000-4000-8000-000000000004";
+const EMPTY: &str = "84000000-0000-4000-8000-000000000005";
+
+#[test]
+fn sessions_ports_preserve_owner_reads() -> anyhow::Result<()> {
+    let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    {
+        let mut client = connect_readwrite_without_grant(database.url())?;
+        client.batch_execute(&format!(r#"
+            INSERT INTO users (id, email, name, password_hash)
+            VALUES ('{USER}', 'sessions-ports@example.test', 'Synthetic', 'synthetic');
+            INSERT INTO machines (id, hostname, owner_user_id)
+            VALUES ('{MACHINE}', 'sessions-ports', '{USER}');
+            INSERT INTO projects (id, name)
+            VALUES ('{HOME}', 'ports-home'), ('{AWAY}', 'ports-away');
+            INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+            SELECT row_id::uuid, row_id, '{MACHINE}', 'claude', project_id::uuid, seq
+            FROM (VALUES ('{FIRST}', '{HOME}', 1), ('{SECOND}', '{HOME}', 2),
+                         ('{INACTIVE}', '{HOME}', 3), ('{FOREIGN}', '{AWAY}', 1),
+                         ('{EMPTY}', '{HOME}', 4)) AS rows(row_id, project_id, seq);
+
+            INSERT INTO memories (id, project_id, content, source_session_id, deleted_at)
+            SELECT gen_random_uuid(), project_id::uuid, 'synthetic memory', session_id::uuid, deleted_at
+            FROM (VALUES ('{HOME}', '{FIRST}', NULL::timestamptz),
+                         ('{HOME}', '{FIRST}', now()),
+                         ('{AWAY}', '{FIRST}', NULL),
+                         ('{HOME}', '{SECOND}', NULL),
+                         ('{HOME}', NULL, NULL)) AS rows(project_id, session_id, deleted_at);
+
+            INSERT INTO pipeline_executions (id, pipeline_name, project_id, status, session_id)
+            SELECT gen_random_uuid(), 'synthetic-flow', project_id::uuid, status, session_id::uuid
+            FROM (VALUES ('{HOME}', 'pending', '{FIRST}'),
+                         ('{HOME}', 'running', '{FIRST}'),
+                         ('{HOME}', 'waiting_approval', '{SECOND}'),
+                         ('{HOME}', 'completed', '{INACTIVE}'),
+                         ('{HOME}', 'failed', '{INACTIVE}'),
+                         ('{HOME}', 'cancelled', '{INACTIVE}'),
+                         ('{AWAY}', 'running', '{FOREIGN}'),
+                         ('{HOME}', 'pending', NULL)) AS rows(project_id, status, session_id);
+        "#))?;
+    }
+
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-sessions-ports".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?);
+    let first = Uuid::parse_str(FIRST)?;
+    let second = Uuid::parse_str(SECOND)?;
+    let inactive = Uuid::parse_str(INACTIVE)?;
+    let empty = Uuid::parse_str(EMPTY)?;
+    let home = ProjectScope::Confined(Uuid::parse_str(HOME)?);
+    let away = ProjectScope::Confined(Uuid::parse_str(AWAY)?);
+
+    let actual = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let memory = PoolMemoryRead(Arc::clone(&pool));
+            let pipelines = PoolPipelinesRead(pool);
+            let counts = [
+                memory
+                    .memories_created(first, ProjectScope::Unconfined)
+                    .await,
+                memory.memories_created(first, home).await,
+                memory.memories_created(first, away).await,
+                memory.memories_created(second, home).await,
+                memory.memories_created(empty, home).await,
+            ];
+            let active = pipelines
+                .active_execution_sessions(&[second, inactive, first, empty, first])
+                .await;
+            let no_sessions = pipelines.active_execution_sessions(&[]).await;
+            (counts, active, no_sessions)
+        });
+    database.teardown()?;
+
+    let (counts, active, no_sessions) = actual;
+    let counts = counts.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let mut active = active?;
+    active.sort_unstable(); // Python reduces these rows to a set, without SQL ordering.
+    assert_eq!(
+        (counts, active, no_sessions?),
+        (vec![3, 2, 1, 1, 0], vec![first, second], vec![])
+    );
+    Ok(())
+}

@@ -1,0 +1,197 @@
+//! Pool-free transcript restore: decompress a session's archive beside its destination and
+//! publish it without replacing anything already there.
+//!
+//! The order is fixed: destination refusals, archive lookup, missing parent directories,
+//! staging, publication. Owner and caller authority are checked by the transport before
+//! this module touches a path. Publication hard-links the staged file to the destination,
+//! which fails when the destination exists, and falls back to an exclusive copy only when
+//! the filesystem does not support hard links.
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use uuid::Uuid;
+
+use crate::transcripts::archive::decompress_archive;
+use crate::transcripts::raw_read::open_regular_io;
+
+/// The two filesystem calls publication makes, so a test can inject a filesystem without
+/// hard links, a racing writer or a failing copy.
+pub trait PublishOps {
+    /// Create `destination` as a hard link to `staged`; fails when `destination` exists.
+    fn hard_link(&self, staged: &Path, destination: &Path) -> io::Result<()>;
+    /// Create `destination` exclusively and copy `staged` into it, returning the bytes
+    /// written. On an error after creation it removes the destination it created.
+    fn copy_new(&self, staged: &Path, destination: &Path) -> io::Result<u64>;
+}
+
+/// The standard-library publication used in production.
+pub struct StdPublishOps;
+
+impl PublishOps for StdPublishOps {
+    fn hard_link(&self, staged: &Path, destination: &Path) -> io::Result<()> {
+        fs::hard_link(staged, destination)
+    }
+
+    fn copy_new(&self, staged: &Path, destination: &Path) -> io::Result<u64> {
+        let mut input = open_regular_io(staged)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut output = options.open(destination)?;
+        let copied = io::copy(&mut input, &mut output).and_then(|bytes| {
+            output.sync_all()?;
+            Ok(bytes)
+        });
+        if copied.is_err() {
+            drop(output);
+            let _ = fs::remove_file(destination);
+        }
+        copied
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    pub bytes: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreError {
+    #[error("transcript archive not found")]
+    ArchiveMissing,
+    #[error("destination already exists")]
+    DestinationExists,
+    #[error("destination is a symbolic link or not a regular file")]
+    UnsafeDestination,
+    #[error("corrupt transcript archive")]
+    CorruptArchive,
+    #[error("transcript restore failed")]
+    Io(#[source] io::Error),
+}
+
+/// Restore `archive` to `destination`, leaving no partial or staged file on any failure.
+pub fn restore_transcript(
+    archive: &Path,
+    destination: &Path,
+    ops: &impl PublishOps,
+) -> Result<RestoreOutcome, RestoreError> {
+    refuse_destination(destination)?;
+    let source = open_regular_io(archive).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => RestoreError::ArchiveMissing,
+        _ => RestoreError::Io(error),
+    })?;
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(RestoreError::Io)?;
+    let staged = Staged::create(parent, destination)?;
+    let bytes = staged.fill(source)?;
+    staged.publish(destination, ops)?;
+    Ok(RestoreOutcome { bytes })
+}
+
+/// Refuse an existing, symbolic-link or non-regular destination. A dangling symbolic link
+/// is refused too; following it would write outside the recorded path.
+fn refuse_destination(destination: &Path) -> Result<(), RestoreError> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            Err(RestoreError::UnsafeDestination)
+        }
+        Ok(_) => Err(RestoreError::DestinationExists),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(RestoreError::Io(error)),
+    }
+}
+
+/// A private file in the destination's directory, removed when dropped.
+struct Staged {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Staged {
+    fn create(parent: &Path, destination: &Path) -> Result<Self, RestoreError> {
+        let stem = destination
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path = parent.join(format!(".{stem}.restore-{}", Uuid::new_v4().simple()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path).map_err(RestoreError::Io)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    /// Decompress the whole archive into the staged file before anything is published.
+    fn fill(&self, mut source: File) -> Result<u64, RestoreError> {
+        let Some(mut file) = self.file.as_ref() else {
+            return Err(RestoreError::Io(io::Error::other("staged file closed")));
+        };
+        // flate2 reports a bad header as InvalidInput and a bad body or trailer as
+        // InvalidData; a truncated stream ends in UnexpectedEof.
+        let bytes =
+            decompress_archive(&mut source, &mut file).map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidInput
+                | io::ErrorKind::InvalidData
+                | io::ErrorKind::UnexpectedEof => RestoreError::CorruptArchive,
+                _ => RestoreError::Io(error),
+            })?;
+        file.sync_all().map_err(RestoreError::Io)?;
+        Ok(bytes)
+    }
+
+    fn publish(mut self, destination: &Path, ops: &impl PublishOps) -> Result<(), RestoreError> {
+        drop(self.file.take());
+        match ops.hard_link(&self.path, destination) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(RestoreError::DestinationExists)
+            }
+            Err(error) if link_unsupported(&error) => match ops.copy_new(&self.path, destination) {
+                Ok(_) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(RestoreError::DestinationExists)
+                }
+                Err(error) => Err(RestoreError::Io(error)),
+            },
+            Err(error) => Err(RestoreError::Io(error)),
+        }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Whether a hard-link failure means the filesystem cannot link, the one case that takes
+/// the copy fallback. Every other link error fails the restore.
+fn link_unsupported(error: &io::Error) -> bool {
+    match error.raw_os_error() {
+        #[cfg(target_os = "macos")]
+        Some(code) => code == libc::ENOTSUP || code == libc::EOPNOTSUPP,
+        #[cfg(target_os = "linux")]
+        Some(code) => code == libc::EPERM || code == libc::EOPNOTSUPP || code == libc::ENOSYS,
+        // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
+        #[cfg(windows)]
+        Some(code) => code == 1 || code == 50,
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        Some(_) => false,
+        None => error.kind() == io::ErrorKind::Unsupported,
+    }
+}
+
+#[cfg(test)]
+#[path = "transcript_restore/tests.rs"]
+mod tests;
