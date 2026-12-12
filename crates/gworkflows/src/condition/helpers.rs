@@ -178,7 +178,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("has_open_tool_error", Evidence),
         ("has_stop_signal", Gates),
         ("is_argumentless_proxy_tool", Unwired),
-        ("is_current_plan_artifact", Unwired),
         ("is_discovery_tool", Unwired),
         ("is_tool_unlocked", Unwired),
         ("is_validation_command", Evidence),
@@ -191,7 +190,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("outstanding_monolith_paths", Gates),
         ("paths_written_this_turn", Unwired),
         ("pending_selection_fence_calls", Unwired),
-        ("plan_write_paths_allowed", Unwired),
         ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
@@ -420,7 +418,8 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         )
     };
     Some(match name {
-        "is_current_plan_artifact" | "plan_write_paths_allowed" => Ok(Value::Bool(false)),
+        "is_current_plan_artifact" => paths::plan_write::current_artifact(host, args),
+        "plan_write_paths_allowed" => paths::plan_write::allowed(reads, host, args),
         "credential_file_access" => bind(args, &event_tool).and_then(|[event, tool]| {
             credential_file::credential_file_access(reads, host, &event, &tool).map(Value::Bool)
         }),

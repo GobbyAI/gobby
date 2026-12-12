@@ -142,11 +142,19 @@ fn is_project_plan_artifact<B: NodeCheckoutBackend>(
     let Some(candidate) = resolve_plan_path(reads, py_strip(path), Some(&root))? else {
         return Ok(false);
     };
+    Ok(is_resolved_plan_artifact(&candidate, &root, true))
+}
+
+pub(super) fn is_resolved_plan_artifact(
+    candidate: &Path,
+    root: &Path,
+    include_coverage: bool,
+) -> bool {
     let Ok(relative) = candidate.strip_prefix(root) else {
-        return Ok(false);
+        return false;
     };
     let Ok(artifact) = relative.strip_prefix(".gobby/plans") else {
-        return Ok(false);
+        return false;
     };
     let markdown = artifact
         .file_name()
@@ -155,10 +163,10 @@ fn is_project_plan_artifact<B: NodeCheckoutBackend>(
     let mut parts = artifact.components();
     let coverage =
         parts.next() == Some(Component::Normal(OsStr::new("coverage"))) && parts.next().is_some();
-    Ok(markdown || coverage)
+    markdown || (include_coverage && coverage)
 }
 
-fn resolve_plan_path<B: NodeCheckoutBackend>(
+pub(super) fn resolve_plan_path<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     path: &str,
     base: Option<&Path>,

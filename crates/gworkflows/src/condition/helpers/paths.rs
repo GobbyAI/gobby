@@ -21,6 +21,7 @@ use crate::normalize::paths::{join, normpath, pure_path};
 use crate::normalize::python_source::{DepthLimit, PythonSourceError, parse_module};
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
 
+pub(super) mod plan_write;
 pub(super) mod task_requirement;
 
 /// `_PROVIDER_TEMP_ROOT`: the per-user macOS temp tree.
@@ -498,19 +499,24 @@ const SOURCE_CODE_FILENAMES: &[&str] = &[
 
 pub(super) fn claimed_task_source_code_write(args: &Args) -> Result<Value, HelperError> {
     let [tool_input, event_data] = bind_with(args, &["tool_input", "event_data"], 1)?;
-    let paths = touched_file_paths(&tool_input);
-    if !paths.is_empty() {
-        return Ok(Value::Bool(
-            paths.iter().any(|path| is_source_code_path(path)),
-        ));
+    let canonical = match field(&event_data, "canonical_file_path") {
+        Some(Value::Str(path)) => Some(path.as_ref()),
+        _ => None,
+    };
+    let paths = write_file_paths(&tool_input, canonical);
+    Ok(Value::Bool(
+        paths.is_empty() || paths.iter().any(|path| is_source_code_path(path)),
+    ))
+}
+
+fn write_file_paths(tool_input: &Value, canonical: Option<&str>) -> Vec<String> {
+    let mut paths = touched_file_paths(tool_input);
+    if paths.is_empty()
+        && let Some(path) = canonical.map(py_strip).filter(|path| !path.is_empty())
+    {
+        paths.push(path.to_owned());
     }
-    if let Some(Value::Str(path)) = field(&event_data, "canonical_file_path") {
-        let path = py_strip(path);
-        if !path.is_empty() {
-            return Ok(Value::Bool(is_source_code_path(path)));
-        }
-    }
-    Ok(Value::Bool(true))
+    paths
 }
 
 fn is_source_code_path(path: &str) -> bool {
