@@ -2,6 +2,8 @@
 pub mod driver_cases;
 #[path = "support/step_fixtures.rs"]
 pub mod step_fixtures;
+#[path = "support/stored_seat.rs"]
+pub mod stored_seat;
 
 use std::sync::Arc;
 
@@ -17,6 +19,7 @@ use serde_json::{Map, Value, json};
 use step_fixtures::{
     Decision, Denial, EnforcementSubject, Request, agent_tools, subject, unresolved_definition,
 };
+use stored_seat::{CALLER, StoredSeat};
 use uuid::Uuid;
 
 fn observation() -> Request<'static> {
@@ -267,15 +270,19 @@ struct Call {
     data: Value,
     variables: Value,
     base_merge_write: bool,
+    stored: StoredSeat,
 }
 
+/// A call whose stored state cannot be read, so an answer comes from the call and the live
+/// variables alone.
 fn call(tool: &str, input: Value, variables: Value) -> Call {
     Call {
         source: SessionSource::Claude,
-        session_id: Some(Uuid::from_u128(5)),
+        session_id: Some(CALLER),
         data: json!({"tool_name": tool, "tool_input": input}),
         variables,
         base_merge_write: false,
+        stored: StoredSeat::unreadable(),
     }
 }
 
@@ -299,7 +306,8 @@ fn assert_agent_answers(rows: Vec<(Call, Answer)>) {
     let classes = ToolClassPolicy::new([TERMINAL_TOOL]);
     let mut actual = Vec::new();
     let mut expected = Vec::new();
-    for (call, answer) in rows {
+    for (mut call, answer) in rows {
+        let case = format!("{call:?}");
         let mut hook = event(call.source);
         hook.event_type = HookEventType::BeforeTool;
         let input = EnforcementInput {
@@ -310,8 +318,8 @@ fn assert_agent_answers(rows: Vec<(Call, Answer)>) {
             data: call.data.as_object().expect("fixture data"),
             variables: call.variables.as_object().expect("fixture variables"),
         };
-        let case = format!("{call:?}");
-        actual.push((case.clone(), agent_tools(input, call.base_merge_write)));
+        let checked = agent_tools(&mut call.stored, input, call.base_merge_write);
+        actual.push((case.clone(), checked));
         expected.push((case, answer));
     }
     assert_eq!(actual, expected);
@@ -336,8 +344,8 @@ fn agent_denied(agent: &str, detail: &str) -> Answer {
 }
 
 /// idle_declaration.py:58-78: the refusals of a native variable write that need no stored state,
-/// in Python's order. Every other native write needs the caller's capabilities, which are not read
-/// yet, so it has no answer.
+/// in Python's order. Every other native write needs the caller's stored state, which cannot be
+/// read here, so it has no answer.
 #[test]
 fn native_variable_write_is_refused_without_stored_authority() {
     let refused = |detail: &str| denied(&format!("[native-variable-authority]\n{detail}"));
@@ -412,6 +420,276 @@ fn native_variable_write_is_refused_without_stored_authority() {
         },
         refused("Native set_variable requires a resolved calling session."),
     ));
+    assert_agent_answers(rows);
+}
+
+/// A native variable write by a session with this stored state.
+fn native_write(stored: StoredSeat, input: Value, variables: Value) -> Call {
+    Call {
+        stored,
+        ..call("set_variable", input, variables)
+    }
+}
+
+fn authority_refused(detail: &str) -> Answer {
+    denied(&format!("[native-variable-authority]\n{detail}"))
+}
+
+fn ungranted() -> Answer {
+    authority_refused(&format!(
+        "The calling definition for session {CALLER} does not grant write_session_variables."
+    ))
+}
+
+/// idle_declaration.py:79-94, :102-104, agent_resolver.py:68-82: a write needs a session row, a
+/// role when the session is a seat, and the capability or the operator's own terminal. The live
+/// variables decide whether the role is missing; the stored role decides who the operator is.
+#[test]
+fn native_variable_write_needs_stored_authority() {
+    const WRITE: &[&str] = &["write_session_variables"];
+    let seatless = authority_refused("The calling seat has no protected active agent definition.");
+    let operator = StoredSeat::operator;
+    let spawned = StoredSeat::spawned;
+    let mut deep = operator();
+    deep.session.as_mut().expect("fixture session").agent_depth = 1;
+    let mut launched = operator();
+    launched
+        .session
+        .as_mut()
+        .expect("fixture session")
+        .agent_run_id = Some(Uuid::from_u128(6).to_string());
+    let role = |name: &str| json!({"_agent_type": name});
+    let mut rows = Vec::new();
+    for (stored, variables, answer) in [
+        // No session row, whatever else is stored.
+        (
+            StoredSeat {
+                session: None,
+                ..spawned(WRITE)
+            },
+            json!({}),
+            authority_refused("Native set_variable requires a resolved calling session."),
+        ),
+        // A seat whose live role is missing, even where the write would be allowed.
+        (spawned(WRITE), json!({}), seatless.clone()),
+        (
+            StoredSeat {
+                seated: true,
+                ..operator()
+            },
+            json!({}),
+            seatless,
+        ),
+        // The operator's own terminal.
+        (operator(), json!({}), Ok(None)),
+        (
+            StoredSeat {
+                role: Some(json!("default")),
+                ..operator()
+            },
+            role("default"),
+            Ok(None),
+        ),
+        (
+            StoredSeat {
+                seated: true,
+                ..operator()
+            },
+            role("default"),
+            Ok(None),
+        ),
+        // Each mark of a spawned session ends the operator's authority.
+        (launched, json!({}), ungranted()),
+        (deep, json!({}), ungranted()),
+        // The stored role, where it differs from the live one.
+        (operator(), role("quartz"), Ok(None)),
+        (
+            StoredSeat {
+                role: Some(json!("quartz")),
+                ..operator()
+            },
+            role("default"),
+            ungranted(),
+        ),
+        // The definition's grant.
+        (spawned(WRITE), role("quartz"), Ok(None)),
+        (
+            StoredSeat {
+                seated: false,
+                ..spawned(WRITE)
+            },
+            json!({}),
+            Ok(None),
+        ),
+        (spawned(&["*"]), role("quartz"), Ok(None)),
+        (spawned(&["sample_grant"]), role("quartz"), ungranted()),
+        (
+            StoredSeat {
+                capabilities: None,
+                ..spawned(WRITE)
+            },
+            role("quartz"),
+            ungranted(),
+        ),
+    ] {
+        rows.push((
+            native_write(
+                stored,
+                json!({"name": "sample_note", "value": 1}),
+                variables,
+            ),
+            answer,
+        ));
+    }
+    assert_agent_answers(rows);
+}
+
+/// idle_declaration.py:32-47, :95-101: the narrower grant admits only the caller's own `phase`, at
+/// scope `step`. The target is resolved in the caller's project, and one that does not resolve is
+/// not the caller's own. The wider grant is asked first.
+#[test]
+fn own_step_phase_grant_covers_one_write() {
+    const OWN_PHASE: &[&str] = &["write_own_step_phase"];
+    let caller = CALLER.to_string();
+    let refused = || {
+        authority_refused(&format!(
+            "The calling definition for session {CALLER} may write only its own step variable \
+             'phase', at scope 'step'."
+        ))
+    };
+    let phase = |target: Value| json!({"name": "phase", "value": "review", "scope": "step", "session_id": target});
+    let mut rows = Vec::new();
+    for (input, admitted) in [
+        (phase(json!(caller)), true),
+        (phase(json!("#12")), true),
+        (phase(json!("#13")), false),
+        (phase(json!("#99")), false),
+        (phase(json!("abc")), false),
+        (phase(json!("")), false),
+        (phase(json!(12)), false),
+        (
+            json!({"name": "phase", "value": "review", "scope": "step"}),
+            false,
+        ),
+        (
+            json!({"name": "phase", "value": "review", "session_id": caller}),
+            false,
+        ),
+        (
+            json!({"name": "phase", "value": "review", "scope": "session", "session_id": caller}),
+            false,
+        ),
+        (
+            json!({"name": "sample_note", "value": 1, "scope": "step", "session_id": caller}),
+            false,
+        ),
+        (
+            json!({"variable": "phase", "value": 1, "scope": "step", "session_id": caller}),
+            false,
+        ),
+        (json!("phase"), false),
+    ] {
+        rows.push((
+            native_write(
+                StoredSeat::spawned(OWN_PHASE),
+                input,
+                json!({"_agent_type": "quartz"}),
+            ),
+            if admitted { Ok(None) } else { refused() },
+        ));
+    }
+    rows.push((
+        native_write(
+            StoredSeat::spawned(&["write_own_step_phase", "write_session_variables"]),
+            json!({"name": "sample_note", "value": 1}),
+            json!({"_agent_type": "quartz"}),
+        ),
+        Ok(None),
+    ));
+    assert_agent_answers(rows);
+}
+
+/// enforcement_checks.py:395-403, :438-482: the runtime-variable check and the block lists apply to
+/// a write the caller may make. The authority check reads `name` only, so a reserved name under
+/// `variable` reaches the runtime-variable check, and only with authority.
+#[test]
+fn admitted_native_write_meets_the_later_checks() {
+    let alias = || json!({"variable": "project_policy", "value": 1});
+    let note = || json!({"name": "sample_note", "value": 1});
+    let quartz = || json!({"_agent_type": "quartz"});
+    assert_agent_answers(vec![
+        (
+            native_write(StoredSeat::spawned(&[]), alias(), quartz()),
+            ungranted(),
+        ),
+        (
+            native_write(
+                StoredSeat::spawned(&["write_session_variables"]),
+                alias(),
+                quartz(),
+            ),
+            denied(
+                "[workflow-runtime-variable]\n\
+                 Variable 'project_policy' is managed by the workflow runtime.\n\
+                 Abandon only this write to variable 'project_policy'; set_variable remains \
+                 available for other permitted variables. Continue with an allowed operation and \
+                 do not retry this variable write. Repeating an identical denial three times ends \
+                 an autonomous run in a terminal blocked state.",
+            ),
+        ),
+        (
+            native_write(
+                StoredSeat::spawned(&["write_session_variables"]),
+                note(),
+                json!({"_agent_type": "quartz", "_agent_blocked_tools": ["mcp__gobby__set_variable"]}),
+            ),
+            agent_denied(
+                "quartz",
+                "Tool 'set_variable' is blocked for the 'quartz' agent.",
+            ),
+        ),
+        (
+            native_write(
+                StoredSeat::spawned(&["write_session_variables"]),
+                note(),
+                json!({"_agent_type": "quartz", "_agent_blocked_mcp_tools": ["notes:*"]}),
+            ),
+            Ok(None),
+        ),
+    ]);
+}
+
+/// A failed read is never taken as a missing grant or a missing session, so the call is refused
+/// with the errors the definition check gives.
+#[test]
+fn unreadable_native_authority_is_a_typed_error() {
+    let mut rows = Vec::new();
+    for (read, variables) in [
+        ("session", json!({})),
+        ("seated", json!({})),
+        ("role", json!({"_agent_type": "quartz"})),
+        ("definition", json!({"_agent_type": "quartz"})),
+        ("target", json!({"_agent_type": "quartz"})),
+    ] {
+        for (failure, error) in [
+            (HelperError::Deadline, DriverError::DeadlineExceeded),
+            (HelperError::Cancelled, DriverError::DeadlineExceeded),
+            (HelperError::Seam, DriverError::SeamUnavailable),
+            (HelperError::UnavailableReader, DriverError::SeamUnavailable),
+        ] {
+            rows.push((
+                native_write(
+                    StoredSeat {
+                        failures: [(read, failure)].into(),
+                        ..StoredSeat::spawned(&["write_own_step_phase"])
+                    },
+                    json!({"name": "phase", "value": 1, "scope": "step", "session_id": "#12"}),
+                    variables.clone(),
+                ),
+                Err(error),
+            ));
+        }
+    }
     assert_agent_answers(rows);
 }
 

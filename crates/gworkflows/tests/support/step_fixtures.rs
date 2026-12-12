@@ -5,6 +5,8 @@ use gobby_workflows::engine::lifecycle::{EnforcementDenial, EnforcementInput};
 use gobby_workflows::engine::native_driver::DefinitionReads;
 use gobby_workflows::engine::{agent_tools, definition_binding};
 
+use crate::stored_seat::StoredSeat;
+
 /// Exercise the native definition check through the test's scripted reader.
 pub async fn unresolved_definition(
     definitions: &DefinitionReads,
@@ -13,8 +15,10 @@ pub async fn unresolved_definition(
     definition_binding::unresolved_definition(definitions, input).await
 }
 
-/// Exercise the native agent-level checks without binding a driver.
+/// Exercise the native agent-level checks without binding a driver. The checks do not read the
+/// caller's stored state yet.
 pub fn agent_tools(
+    _stored: &mut StoredSeat,
     input: EnforcementInput<'_>,
     base_merge_write: bool,
 ) -> Result<Option<EnforcementDenial>, DriverError> {
