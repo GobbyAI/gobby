@@ -2,6 +2,7 @@
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use serde::Deserialize;
+use serde_json::{Map, Value};
 use tokio_postgres::types::Json;
 use uuid::Uuid;
 
@@ -30,6 +31,24 @@ pub struct ActiveStepInstance {
     pub current_step: Option<String>,
     pub snapshot: StepWorkflowMetadata,
     pub installed: Option<StepWorkflowMetadata>,
+}
+
+/// Whether the session's projected claims can establish that the binding still holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingCheck {
+    Projected,
+    Authoritative,
+}
+
+/// Rewind a lost task binding. The caller must hold the session's `StepInstanceMutation`
+/// lock in `txn`.
+pub async fn release_lost_binding(
+    _txn: &Transaction<'_>,
+    _session_id: Uuid,
+    _session_variables: &Map<String, Value>,
+    _check: BindingCheck,
+) -> Result<bool, TransactionError> {
+    Ok(false)
 }
 
 /// Load an enabled step instance and its resolved step metadata in one transaction.
