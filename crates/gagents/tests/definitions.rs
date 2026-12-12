@@ -181,6 +181,35 @@ fn activation_superseded_when_agent_moved() {
 }
 
 #[test]
+fn activation_supersedes_malformed_stored_agent() {
+    for stored in [json!(7), json!(false)] {
+        assert_eq!(
+            transition(
+                json!({
+                    "_agent_type": stored,
+                    "_agent_definition_keys": ["withdrawn"],
+                    "withdrawn": "old"
+                }),
+                json!({
+                    "_agent_type": AGENT,
+                    "_agent_definition_hash": PIN,
+                    "_agent_definition_keys": []
+                }),
+                &[],
+                json!({}),
+                None,
+                false,
+                ActivationPolicy {
+                    relaunch: true,
+                    ..POLICY
+                },
+            ),
+            ActivationTransition::Superseded { current: None }
+        );
+    }
+}
+
+#[test]
 fn identity_change_withdraws_previous_definition_keys() {
     assert_eq!(
         transition(
