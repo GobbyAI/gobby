@@ -38,7 +38,7 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
 use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookEvent, HookResponse};
+use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
 use gobby_workflows::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
@@ -140,10 +140,37 @@ impl HookExecution {
             ),
             _ => None,
         };
+        let rows = HookRows::new(&pool, &sink.0, None, hub);
+        let admitted_machine = match delivery.scope {
+            EpochScope::Local => hub,
+            EpochScope::Remote(machine) => machine,
+        };
+        let header = delivery.platform_session_id.clone();
+        // Codex observations are built to translate, so a Codex row is checked before the
+        // event exists, on the id the adapter copies into it.
+        let codex_row = if codex.is_some() {
+            let external_id = delivery
+                .envelope
+                .input_data
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            bound_session(
+                &rows,
+                header.as_deref(),
+                admitted_machine,
+                &external_id,
+                SessionSource::Codex,
+            )
+            .await
+        } else {
+            None
+        };
         let adapter = Translator {
             codex: codex.as_deref(),
             hub,
-            row: None,
+            row: codex_row.as_ref(),
         };
         let Some(mut event) = adapter.translate(&delivery)? else {
             return Ok(AdapterOutcome {
@@ -152,7 +179,6 @@ impl HookExecution {
             });
         };
 
-        let rows = HookRows::new(&pool, &sink.0, None, hub);
         let reads = BindingReads {
             rows: &rows,
             pool: &pool,
@@ -185,12 +211,19 @@ impl HookExecution {
             }
         };
 
-        let admitted_machine = match delivery.scope {
-            EpochScope::Local => hub,
-            EpochScope::Remote(machine) => machine,
+        let session_id = if codex.is_some() {
+            codex_row.as_ref().map(|row| row.id)
+        } else {
+            bound_session(
+                &rows,
+                header.as_deref(),
+                admitted_machine,
+                &event.session_id,
+                event.source,
+            )
+            .await
+            .map(|row| row.id)
         };
-        let header = delivery.platform_session_id.clone();
-        let session_id = bound_session(&rows, header.as_deref(), admitted_machine, &event).await;
         let outcome = pass
             .driver
             .evaluate(DriverInput {
@@ -341,19 +374,18 @@ where
 }
 
 /// The pass's session: the header's row, only when it belongs to the admitted machine
-/// and carries this event's CLI session id and source.
+/// and carries this hook's CLI session id and source.
 async fn bound_session(
     rows: &HookRows<'_>,
     header: Option<&str>,
     machine: Uuid,
-    event: &HookEvent,
-) -> Option<Uuid> {
+    external_id: &str,
+    source: SessionSource,
+) -> Option<SessionRow> {
     let id = Uuid::parse_str(header?).ok()?;
     let row = rows.get(id).await.ok().flatten()?;
-    (row.machine_id == machine
-        && row.external_id == event.session_id
-        && row.source == event.source.as_str())
-    .then_some(row.id)
+    (row.machine_id == machine && row.external_id == external_id && row.source == source.as_str())
+        .then_some(row)
 }
 
 /// The hub reads resolution runs on. A failed session read answers `None`, as Python's
