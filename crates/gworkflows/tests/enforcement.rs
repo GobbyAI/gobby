@@ -535,7 +535,7 @@ fn reserved_variable_write_is_refused() {
         ),
         (
             CALL_TOOL,
-            json!({"tool_name": "set_variable", "arguments": "{"}),
+            json!({"tool_name": "set_variable", "arguments": "[1]"}),
             false,
         ),
         (
@@ -566,6 +566,34 @@ fn reserved_variable_write_is_refused() {
         ),
         refused("project_policy"),
     ));
+    assert_agent_answers(rows);
+}
+
+/// step_tool_input.py:23-28: a variable write whose argument text does not decode has no answer, so
+/// the call cannot pass unchecked. Python decodes every text here except the truncated one, which
+/// it reads as no arguments and admits. Other tools' argument text is not read.
+#[test]
+fn undecodable_variable_write_has_no_answer() {
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let mut texts = vec!["{".to_owned()];
+    for value in ["NaN", "Infinity", "-Infinity", "1e999", nested.as_str()] {
+        for name in ["project_policy", "sample_note"] {
+            texts.push(format!(r#"{{"name": "{name}", "value": {value}}}"#));
+        }
+    }
+    let mut rows = Vec::new();
+    for text in texts {
+        for key in ["arguments", "args"] {
+            for (tool, answer) in [
+                ("set_variable", Err(DriverError::InputUnavailable)),
+                ("read_note", Ok(None)),
+            ] {
+                let mut input = json!({"server_name": "notes", "tool_name": tool});
+                input[key] = json!(text);
+                rows.push((call(CALL_TOOL, input, json!({})), answer));
+            }
+        }
+    }
     assert_agent_answers(rows);
 }
 
