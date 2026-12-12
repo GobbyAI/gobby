@@ -37,7 +37,7 @@ const SKILL_LISTS: [&str; 3] = [
     "additional_skills",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLES`: only trusted runtime code writes these.
-pub const RESERVED: [&str; 38] = [
+pub const RESERVED: [&str; 39] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
@@ -76,6 +76,7 @@ pub const RESERVED: [&str; 38] = [
     "is_subagent",
     "subagent_count",
     "is_spawned_agent",
+    "_enforcement_denial_counts",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLE_PREFIXES`.
 pub const RESERVED_PREFIXES: [&str; 4] = [

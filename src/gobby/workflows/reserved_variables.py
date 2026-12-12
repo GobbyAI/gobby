@@ -72,6 +72,8 @@ RESERVED_WORKFLOW_VARIABLES = frozenset(
         "is_subagent",
         "subagent_count",
         "is_spawned_agent",
+        # A step instance's denial counts; only denial counting writes them.
+        "_enforcement_denial_counts",
     }
 )
 
