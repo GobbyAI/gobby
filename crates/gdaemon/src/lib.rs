@@ -9,6 +9,7 @@ pub mod cron_runtime;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
+pub mod hook_session_end;
 pub mod lease;
 pub mod lifecycle;
 pub mod logging;
