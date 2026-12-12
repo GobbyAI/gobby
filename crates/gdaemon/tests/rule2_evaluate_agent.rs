@@ -453,3 +453,54 @@ async fn evaluate_agent_refuses_missing_verified_caller() -> Result<()> {
     assert!(revisions.through_fence().await?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn evaluate_agent_normalizes_multiline_condition_for_lint_only() -> Result<()> {
+    let project_queries = Mutex::new(Vec::new());
+    let fixture = open_inventory_fixture(None, &project_queries).await?;
+    let condition = "unknown_context\nand True";
+    seed_agent(
+        &fixture,
+        INLINE,
+        &json!({
+            "name": INLINE,
+            "prompts": {"agent": "Synthetic fixture."},
+            "step_workflow": {
+                "exit_condition": "current_step == 'done'",
+                "steps": [
+                    {"name": "start", "transitions": [{"to": "done", "when": condition}]},
+                    {"name": "done"}
+                ]
+            }
+        }),
+    )
+    .await?;
+
+    let evaluated = fixture
+        .registry
+        .call(SERVER, TOOL, operator(), json!({"name": INLINE}))
+        .await;
+    assert!(evaluated.is_ok(), "native evaluation: {evaluated:?}");
+    let evaluated = evaluated?;
+    assert_eq!(evaluated["valid"], true);
+    let items = evaluated["items"].as_array().context("evaluation items")?;
+    let diagnostic = items
+        .iter()
+        .find(|item| item["code"] == "CONDITION_UNKNOWN_NAME")
+        .context("normalized transition must produce an unknown-name diagnostic")?;
+    assert_eq!(diagnostic["level"], "warning");
+    assert_eq!(
+        diagnostic["detail"],
+        json!({
+            "condition": condition,
+            "condition_type": "transition",
+            "step": "start",
+            "names": ["unknown_context"],
+        })
+    );
+    assert_eq!(
+        evaluated["step_trace"][0]["transitions"],
+        json!([{"to": "done", "when": condition}])
+    );
+    Ok(())
+}
