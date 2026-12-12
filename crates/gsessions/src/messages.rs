@@ -6,7 +6,6 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Body;
@@ -23,17 +22,18 @@ use uuid::Uuid;
 
 use crate::SESSIONS;
 use crate::family::{SessionServices, SessionsHost};
-use crate::mcp::{context_project, failed};
+use crate::mcp::{Transcripts, context_project, failed};
 use crate::model::SessionRow;
 use crate::refs::{python_uuid, resolve_session_ref};
 use crate::rendered::{Snapshot, empty, require_local};
-use crate::transcript_service::{RENDERED_LIMIT_MAX, archive_root};
+use crate::transcript_service::{RENDERED_LIMIT_MAX, TranscriptHost};
 use crate::transcript_store::literal_row;
 use crate::transcripts::window::{WindowOrder, WindowRequest, WindowResult};
 
 /// The refusal for a call that reached the handler without a verified caller, which no
 /// production ingress delivers (ruling C).
 const NO_CALLER: &str = "Session messages require authenticated request context";
+pub(crate) const NO_READER: &str = "Transcript reader not available";
 
 #[derive(Deserialize, JsonSchema)]
 pub struct MessageArgs {
@@ -87,13 +87,6 @@ pub(crate) fn local_machine(ctx: &ToolContext) -> Option<Uuid> {
     text.and_then(|machine| python_uuid(machine.trim()))
 }
 
-/// The archive root the tools read, when the family runs.
-pub(crate) fn tool_archive_root() -> Option<PathBuf> {
-    SESSIONS
-        .services()
-        .map(|services| archive_root(services.home(), Some(&services.config_epoch())))
-}
-
 /// Resolve a tool's session reference to its id. `Err` carries Python's envelope.
 pub(crate) async fn tool_ref(
     pool: &Pool,
@@ -125,18 +118,18 @@ pub(crate) async fn tool_row(
     }
 }
 
-/// Open `row`'s snapshot and render one window, off the async runtime.
+/// Open `row`'s snapshot and render one window under a shared blocking permit.
 async fn read_window(
+    host: &TranscriptHost,
     row: SessionRow,
-    archive: Option<PathBuf>,
+    archive: PathBuf,
     request: WindowRequest,
 ) -> io::Result<WindowResult> {
-    tokio::task::spawn_blocking(move || match Snapshot::open(&row, archive.as_deref())? {
+    host.blocking(move || match Snapshot::open(&row, &archive)? {
         Some(snapshot) => snapshot.window(request),
         None => Ok(empty()),
     })
-    .await
-    .map_err(io::Error::other)?
+    .await?
 }
 
 fn clamp(limit: i64) -> i64 {
@@ -152,15 +145,15 @@ fn request(order: WindowOrder, limit: i64, offset: i64) -> WindowRequest {
     }
 }
 
-pub async fn get_session_messages(
-    pool: Arc<Pool>,
+pub(crate) async fn get_session_messages(
+    transcripts: Transcripts,
     ctx: ToolContext,
     args: MessageArgs,
 ) -> Result<Value, ToolError> {
     if let Some(refusal) = caller_refusal(&ctx) {
         return Ok(refusal);
     }
-    let row = match tool_row(&pool, &ctx, &args.session_id).await? {
+    let row = match tool_row(&transcripts.pool, &ctx, &args.session_id).await? {
         Ok(row) => row,
         Err(envelope) => return Ok(envelope),
     };
@@ -171,8 +164,10 @@ pub async fn get_session_messages(
             if let Err(error) = require_local(&row, local_machine(&ctx)) {
                 return Ok(refused(error));
             }
+            let (host, config) = transcripts.host().ok_or_else(|| failed(NO_READER))?;
+            let archive = host.archive_root(config.as_ref());
             let request = request(WindowOrder::Head, limit, args.offset);
-            match read_window(row, tool_archive_root(), request).await {
+            match read_window(&host, row, archive, request).await {
                 Ok(window) => window,
                 Err(error) => return Ok(refused(error.to_string())),
             }
@@ -258,10 +253,7 @@ pub(crate) async fn rendered<S: SessionsHost>(
     let started = Instant::now();
     let (parts, _) = http_request.into_parts();
     let Some(services) = host.session_services() else {
-        return detail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Transcript reader not available",
-        );
+        return detail(StatusCode::SERVICE_UNAVAILABLE, NO_READER);
     };
     let Some(query) = RenderedQuery::parse(parts.uri.query()) else {
         return detail(StatusCode::UNPROCESSABLE_ENTITY, "Invalid query");
@@ -293,8 +285,11 @@ pub(crate) async fn rendered<S: SessionsHost>(
             if let Err(error) = require_local(&row, home_machine(&services)) {
                 return detail(StatusCode::FORBIDDEN, &error);
             }
-            let archive = archive_root(services.home(), Some(&services.config_epoch()));
-            match read_window(row, Some(archive), request(order, limit, query.offset)).await {
+            let Some(host) = services.transcripts() else {
+                return detail(StatusCode::SERVICE_UNAVAILABLE, NO_READER);
+            };
+            let archive = host.archive_root(Some(&services.config_epoch()));
+            match read_window(&host, row, archive, request(order, limit, query.offset)).await {
                 Ok(window) => window,
                 Err(_) => return internal_error(),
             }

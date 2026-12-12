@@ -14,7 +14,7 @@ use crate::model::SessionRow;
 use crate::transcript_service::effective_source;
 use crate::transcripts::index::{TranscriptIndex, build_index};
 use crate::transcripts::parser::CliFormat;
-use crate::transcripts::raw_read::archive_file_name;
+use crate::transcripts::raw_read::{archive_file_name, regular_file_metadata};
 use crate::transcripts::reader::cli_format;
 use crate::transcripts::window::{WindowRequest, WindowResult, render_indexed_window};
 
@@ -42,18 +42,19 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    /// The live transcript, else the archive, of a row whose ownership the caller proved.
-    /// `None` when neither is a file. Blocking.
-    pub(crate) fn open(row: &SessionRow, archive_root: Option<&Path>) -> io::Result<Option<Self>> {
+    /// The regular live transcript, else the regular archive, of a locally owned row.
+    /// Returns `None` when neither path selects a regular file. A selected live file's
+    /// read error is returned without consulting the archive. Blocking.
+    pub(crate) fn open(row: &SessionRow, archive_root: &Path) -> io::Result<Option<Self>> {
         let live = row
             .transcript_path
             .as_deref()
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
-            .filter(|path| path.is_file());
+            .filter(|path| regular_file_metadata(path).is_some());
         let archive = || {
             let name = archive_file_name(&row.external_id)?;
-            Some(archive_root?.join(name)).filter(|path| path.is_file())
+            Some(archive_root.join(name)).filter(|path| regular_file_metadata(path).is_some())
         };
         let (path, archived) = match live {
             Some(path) => (path, false),

@@ -2,8 +2,7 @@
 //! groups, bounded per call and resumed through an opaque cursor.
 
 use std::io;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
@@ -14,9 +13,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::mcp::failed;
+use crate::mcp::{Transcripts, failed};
 use crate::messages::{
-    caller_refusal, default_full_content, local_machine, refused, tool_archive_root, tool_ref,
+    NO_READER, caller_refusal, default_full_content, local_machine, refused, tool_ref,
 };
 use crate::model::SessionRow;
 use crate::rendered::{Snapshot, require_local};
@@ -95,7 +94,6 @@ struct Search {
     budget: usize,
     results: Vec<SearchMatch>,
     local: Option<Uuid>,
-    archive: Option<PathBuf>,
 }
 
 /// One session's scan, off the async runtime.
@@ -111,25 +109,25 @@ impl Search {
     /// refusal, a remote session or an unreadable transcript.
     async fn session(
         &mut self,
-        pool: &Pool,
+        transcripts: &Transcripts,
         id: Uuid,
         start: usize,
     ) -> Result<Result<Option<usize>, String>, ToolError> {
-        let Some(row) = literal_row(pool, id).await.map_err(failed)? else {
+        let Some(row) = literal_row(&transcripts.pool, id).await.map_err(failed)? else {
             return Ok(Ok(None));
         };
         if let Err(error) = require_local(&row, self.local) {
             return Ok(Err(error));
         }
-        let archive = self.archive.clone();
+        let (host, config) = transcripts.host().ok_or_else(|| failed(NO_READER))?;
+        let archive = host.archive_root(config.as_ref());
         let query = self.query.clone();
         let remaining = self.limit.saturating_sub(self.results.len());
         let budget = self.budget;
-        let scanned = tokio::task::spawn_blocking(move || {
-            scan(&row, archive, start, budget, &query, remaining)
-        })
-        .await
-        .map_err(failed)?;
+        let scanned = host
+            .blocking(move || scan(&row, &archive, start, budget, &query, remaining))
+            .await
+            .map_err(failed)?;
         match scanned {
             Ok(scanned) => {
                 self.budget = scanned.budget;
@@ -156,7 +154,7 @@ impl Search {
 /// Page one snapshot's groups head first from `start` within `budget`, matching each.
 fn scan(
     row: &SessionRow,
-    archive: Option<PathBuf>,
+    archive: &Path,
     start: usize,
     budget: usize,
     query: &str,
@@ -167,7 +165,7 @@ fn scan(
         budget,
         resume: None,
     };
-    let Some(snapshot) = Snapshot::open(row, archive.as_deref())? else {
+    let Some(snapshot) = Snapshot::open(row, archive)? else {
         return Ok(scanned);
     };
     let session = row.id.to_string();
@@ -230,8 +228,8 @@ async fn newest_created(
     .await
 }
 
-pub async fn search_session_messages(
-    pool: Arc<Pool>,
+pub(crate) async fn search_session_messages(
+    transcripts: Transcripts,
     ctx: ToolContext,
     args: SearchArgs,
 ) -> Result<Value, ToolError> {
@@ -249,17 +247,17 @@ pub async fn search_session_messages(
         Ok(resume) => resume,
         Err(error) => return Ok(refused(error)),
     };
+    let pool = &transcripts.pool;
     let mut search = Search {
         query: query.to_owned(),
         limit: usize::try_from(args.limit).unwrap_or(usize::MAX),
         budget: SEARCH_GROUP_BUDGET,
         results: Vec::new(),
         local: local_machine(&ctx),
-        archive: tool_archive_root(),
     };
 
     if let Some(reference) = filter(args.session_id.as_deref()) {
-        let id = match tool_ref(&pool, &ctx, reference).await? {
+        let id = match tool_ref(pool, &ctx, reference).await? {
             Ok(id) => id,
             Err(envelope) => return Ok(envelope),
         };
@@ -271,7 +269,7 @@ pub async fn search_session_messages(
             }
             start = *group;
         }
-        let next_cursor = match search.session(&pool, id, start).await? {
+        let next_cursor = match search.session(&transcripts, id, start).await? {
             Ok(resume) => resume.map(|group| encode_cursor(&session, group)),
             Err(error) => return Ok(refused(error)),
         };
@@ -284,7 +282,7 @@ pub async fn search_session_messages(
         None => None,
         Some((session, _)) => {
             let row = match Uuid::parse_str(session) {
-                Ok(id) => literal_row(&pool, id).await.map_err(failed)?,
+                Ok(id) => literal_row(pool, id).await.map_err(failed)?,
                 Err(_) => None,
             };
             match row {
@@ -293,7 +291,7 @@ pub async fn search_session_messages(
             }
         }
     };
-    let ids = newest_created(&pool, &args, anchor.as_ref())
+    let ids = newest_created(pool, &args, anchor.as_ref())
         .await
         .map_err(failed)?;
     let mut start = match (&resume, ids.first()) {
@@ -311,7 +309,7 @@ pub async fn search_session_messages(
             break;
         }
         searched_sessions += 1;
-        let resumed = match search.session(&pool, id, start).await? {
+        let resumed = match search.session(&transcripts, id, start).await? {
             Ok(resumed) => resumed,
             Err(error) => return Ok(refused(error)),
         };

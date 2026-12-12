@@ -44,13 +44,17 @@ pub(super) struct RestoreSessionTranscriptArgs {
 
 /// The host the tools use: the one the registry was given, else the family's.
 #[derive(Clone)]
-pub(super) struct Transcripts {
-    pool: Arc<Pool>,
+pub(crate) struct Transcripts {
+    pub(crate) pool: Arc<Pool>,
     host: Option<Arc<TranscriptHost>>,
 }
 
 impl Transcripts {
-    fn host(&self) -> Option<(Arc<TranscriptHost>, Option<ConfigEpoch>)> {
+    pub(super) fn new(pool: Arc<Pool>, host: Option<Arc<TranscriptHost>>) -> Self {
+        Self { pool, host }
+    }
+
+    pub(crate) fn host(&self) -> Option<(Arc<TranscriptHost>, Option<ConfigEpoch>)> {
         let services = SESSIONS.services();
         let host = self
             .host
@@ -60,11 +64,7 @@ impl Transcripts {
     }
 }
 
-pub(super) fn tools(pool: &Arc<Pool>, host: Option<Arc<TranscriptHost>>) -> Vec<ToolDefinition> {
-    let transcripts = Transcripts {
-        pool: Arc::clone(pool),
-        host,
-    };
+pub(super) fn tools(transcripts: Transcripts) -> Vec<ToolDefinition> {
     let status = transcripts.clone();
     vec![
         ToolDefinition::new(

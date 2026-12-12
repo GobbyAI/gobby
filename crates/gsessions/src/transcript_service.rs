@@ -72,6 +72,10 @@ impl TranscriptHost {
         &self.permits
     }
 
+    pub(crate) fn archive_root(&self, config: Option<&ConfigEpoch>) -> PathBuf {
+        archive_root(&self.home, config)
+    }
+
     /// Run one blocking step under a permit.
     pub(crate) async fn blocking<T: Send + 'static>(
         &self,
