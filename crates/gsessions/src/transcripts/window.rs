@@ -93,8 +93,8 @@ pub(crate) fn render_indexed_window(
         return Ok(result);
     }
     let max_span = request.max_span.unwrap_or(MAX_SPAN_BYTES);
-    let (start, end) = select_range(&index, start, end, request.order, max_span);
-    let resume = resume_group(&index, start);
+    let (start, end) = select_range(index, start, end, request.order, max_span);
+    let resume = resume_group(index, start);
     let boundary = &index.boundaries[resume];
     let window_start = index.boundaries[start].parsed_index_start;
     let mut parser = TranscriptParser::new(format, Some(session_id), Some(path), clock);

@@ -270,7 +270,7 @@ pub(crate) async fn rendered<S: SessionsHost>(
     // the unconfined caller reads a missing session as an empty window, as Python does.
     let scoped = admission::scoped_get(&parts, || async {
         let row = match python_uuid(&session_id) {
-            Some(id) => literal_row(&services.pool(), id).await?,
+            Some(id) => literal_row(services.pool(), id).await?,
             None => None,
         };
         let project = row.as_ref().map(|row| row.project_id.to_string());
