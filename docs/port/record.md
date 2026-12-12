@@ -4025,6 +4025,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Workspace refusal text (D84). Rust returns `Agent workspace is unavailable`. Python returns exception text, which can contain another session's ID or a local path. The error code `workspace_unavailable` and response fields match.
 - Default agent configuration. The Rust caller reads `default_agent` before the activation commit. Python reads it while holding the step lock.
 - Malformed stored agent type. Rust treats activation as superseded when the caller observed a malformed stored agent type, including on relaunch. Python replaces the value.
+- Integers wider than 64 bits in a definition. Python preserves JSON integers exactly. Rust parses integers above `u64::MAX` or below `i64::MIN` as binary64 before validating the body, so the pin differs. Rust rejects numbers outside the finite binary64 range.
 <!-- gport:end debt:AG-1 -->
 
 ### AG-2: Agents 2: runs lifecycle and watchdog
