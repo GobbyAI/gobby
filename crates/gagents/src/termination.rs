@@ -57,13 +57,16 @@ pub enum EndedRunOutcome {
 ///
 /// Python decides from an unlocked read. Deciding under the lock is stricter: an owner
 /// that records its decision before this call gets the lock keeps the run.
+///
+/// The write holds the terminal fence, as Python's does: a pool with no live fence
+/// refuses before anything is written or delivered.
 pub async fn terminate_ended_session_run(
     pool: &Pool,
     delivery: &dyn CompletionDelivery,
     request: &EndedSessionRun<'_>,
 ) -> Result<EndedRunOutcome, RunReadError> {
     let outcome = pool
-        .transaction(None, async |tx| settle(tx, request).await)
+        .fenced_transaction(None, async |tx| settle(tx, request).await)
         .await?;
     let status = match outcome {
         EndedRunOutcome::Terminated { status } | EndedRunOutcome::AlreadyTerminal { status } => {

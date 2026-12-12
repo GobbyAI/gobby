@@ -215,7 +215,8 @@ impl Pool {
         self.transaction_with_local(None, lock, f).await
     }
 
-    /// [`Pool::transaction`] for writes that must hold the write fence.
+    /// [`Pool::transaction`] for writes that must hold the write fence: a pool that was
+    /// never armed refuses before its checkout too, with [`TransactionError::Unfenced`].
     pub async fn fenced_transaction<T, E, F>(
         &self,
         lock: Option<&dyn LockTarget>,
@@ -225,7 +226,7 @@ impl Pool {
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        self.transaction(lock, f).await
+        self.run_transaction(None, lock, true, f).await
     }
 
     /// Run an observational snapshot against a consistent database view.
@@ -312,8 +313,27 @@ impl Pool {
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
+        self.run_transaction(local, lock, false, f).await
+    }
+
+    /// The one path every guarded transaction takes. The binding is read once, so the
+    /// fence `fence_required` was checked against is the one the prelude runs with.
+    async fn run_transaction<T, E, F>(
+        &self,
+        local: Option<&str>,
+        lock: Option<&dyn LockTarget>,
+        fence_required: bool,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
         // Bound before the checkout wait: work admitted under one binding keeps it.
         let fence = match self.binding() {
+            Binding::Dormant if fence_required => {
+                return Err(TransactionError::Unfenced.into());
+            }
             Binding::Dormant => None,
             Binding::Armed(fence) => Some(fence),
             Binding::Revoked => {
