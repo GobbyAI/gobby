@@ -313,8 +313,8 @@ fn short(id: Uuid) -> String {
 // task_claim_projection.py:29-113 via state_manager.py:563-568: a merge that reconciles or
 // carries an observed claim rewrites the claim keys from the task rows the session owns
 // (claimed by it, not closed): `#seq`, else the id's first 8 characters (:60-62).
-// Unpinned: the task-row lock order and the widen-and-retry arm (:51-57, :72-75), the inherited
-// active task (:77-83), the extra-skill keys (:96), and a malformed observed id.
+// Unpinned: the UUID order of the row locks (:55), the inherited active task (:77-83) and the
+// extra-skill refresh (:96).
 #[test]
 fn isolated_claim_merge_projects_the_owned_claims() {
     let s1 = 132;
@@ -483,4 +483,240 @@ fn born_passing_isolated_plain_merge_leaves_the_claim_keys() {
             }),
         )]
     );
+}
+
+/// What another writer met, and what the merge left, when the writer ran between the merge's
+/// task read and its variable lock.
+struct ClaimGap {
+    /// SQLSTATE from probing each task row the merge must hold: owned, stored, observed, change.
+    row_locks: Vec<Option<String>>,
+    /// SQLSTATE of each statement the writer ran.
+    writes: Vec<Option<String>>,
+    /// The `claimed_tasks` the merge stored.
+    claimed: Value,
+    /// The open claims the task rows show afterwards, in the same shape.
+    owned: Value,
+}
+
+const WAITING_FOR_VARIABLES: &str = "SELECT EXISTS (SELECT 1 FROM pg_locks \
+     WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 \
+     AND ((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint \
+     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
+
+/// Run one claim merge for a session that owns `task(10)`, holding its variable lock so that
+/// `writes` (each takes the session as `$1` and its task as `$2`) run in the gap.
+fn merge_across_a_gap(writes: &[(&str, Uuid)]) -> Option<ClaimGap> {
+    let db = migrated_database()?;
+    let session = Uuid::from_u128(137);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let store = HubDriverStore::new(&pool);
+    let id = session.to_string();
+    let project = Uuid::from_u128(45).to_string();
+    let key = advisory_lock_keys(&SessionVariableMutation {
+        session_id: session,
+    })
+    .remove(0);
+    let (owned, stored, observed, change) = (task(10), task(12), task(13), task(14));
+    let changes = json!({"claimed_tasks": {change.to_string(): "#114"}});
+    let changes = changes.as_object().expect("fixture changes");
+    let claims = ClaimMerge {
+        reconcile: true,
+        observed_claim_task_id: Some(observed.to_string()),
+    };
+    let gap = fixture_runtime().block_on(async {
+        let writer = pool.get().await.expect("fixture writer");
+        for n in 10..=14 {
+            let claimed_by = (n == 10).then_some(&id);
+            let seq = i32::try_from(100 + n).expect("fixture seq");
+            writer
+                .execute(
+                    "INSERT INTO tasks (id, project_id, title, claimed_by_session_id, seq_num) \
+                     VALUES ($1::text::uuid, $2::text::uuid, 'claim fixture', $3::text::uuid, $4)",
+                    &[&task(n).to_string(), &project, &claimed_by, &seq],
+                )
+                .await
+                .expect("seed claim fixture task");
+        }
+        let variables = json!({
+            "claimed_tasks": {owned.to_string(): "#110", stored.to_string(): "#112"},
+        });
+        writer
+            .execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) \
+                 VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP)",
+                &[&id, &variables.to_string()],
+            )
+            .await
+            .expect("seed stored claims");
+        writer
+            .execute("SELECT pg_advisory_lock(hashtext($1))", &[&key])
+            .await
+            .expect("hold fixture variable lock");
+        let merge = store.merge(session, changes, &claims);
+        tokio::pin!(merge);
+        let wait_for_lock = async {
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                interval.tick().await;
+                let row = writer.query_one(WAITING_FOR_VARIABLES, &[&key]).await;
+                let waiting: bool = row.expect("observe fixture lock").get(0);
+                if waiting {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                merged = &mut merge => panic!("the merge never waited: {merged:?}"),
+                () = wait_for_lock => (),
+            }
+        })
+        .await
+        .expect("merge reaches the variable lock");
+
+        let mut row_locks = Vec::new();
+        for task_id in [owned, stored, observed, change] {
+            let probe = writer
+                .execute(
+                    "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE NOWAIT",
+                    &[&task_id.to_string()],
+                )
+                .await;
+            row_locks.push(probe.err().map(|error| {
+                let code = error.code().expect("a server error");
+                code.code().to_owned()
+            }));
+        }
+        writer
+            .batch_execute("SET lock_timeout = '250ms'")
+            .await
+            .expect("bound the writer's lock waits");
+        let mut written = Vec::new();
+        for (sql, task_id) in writes {
+            let write = writer.execute(*sql, &[&id, &task_id.to_string()]).await;
+            written.push(write.err().map(|error| {
+                let code = error.code().expect("a server error");
+                code.code().to_owned()
+            }));
+        }
+        writer
+            .execute("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
+            .await
+            .expect("release fixture variable lock");
+        tokio::time::timeout(Duration::from_secs(3), &mut merge)
+            .await
+            .expect("finish after release")
+            .expect("fixture claim merge");
+        let row = writer
+            .query_one(
+                "SELECT (SELECT (variables->'claimed_tasks')::text FROM session_variables \
+                 WHERE session_id = $1::text::uuid), \
+                 (SELECT coalesce(jsonb_object_agg(id::text, '#' || seq_num), '{}')::text \
+                 FROM tasks WHERE claimed_by_session_id = $1::text::uuid AND closed_at IS NULL)",
+                &[&id],
+            )
+            .await
+            .expect("read merged claims");
+        let decode = |column: usize| -> Value {
+            let text: String = row.get(column);
+            serde_json::from_str(&text).expect("decode claims")
+        };
+        ClaimGap {
+            row_locks,
+            writes: written,
+            claimed: decode(0),
+            owned: decode(1),
+        }
+    });
+    Some(gap)
+}
+
+// task_claim_projection.py:43-57, :72-75: the merge holds every task row it may project before it
+// waits for the variable lock, and a claim stored during that wait widens the set and retries.
+#[test]
+fn isolated_claim_merge_keeps_a_claim_stored_in_the_gap() {
+    let arriving = task(11);
+    let Some(gap) = merge_across_a_gap(&[
+        (
+            "UPDATE tasks SET claimed_by_session_id = $1::text::uuid WHERE id = $2::text::uuid",
+            arriving,
+        ),
+        (
+            "UPDATE session_variables SET variables = \
+             jsonb_set(variables, ARRAY['claimed_tasks', $2::text], '\"#111\"') \
+             WHERE session_id = $1::text::uuid",
+            arriving,
+        ),
+    ]) else {
+        return;
+    };
+    let both = json!({task(10).to_string(): "#110", arriving.to_string(): "#111"});
+    let held = Some("55P03".to_owned());
+    assert_eq!(
+        (gap.row_locks, gap.writes, gap.claimed, gap.owned),
+        (vec![held; 4], vec![None, None], both.clone(), both)
+    );
+}
+
+// task_claim_projection.py:51-57: a claim cannot be closed, released or transferred between the
+// task read and the variable lock, so the merge never writes a lost claim back as owned.
+#[test]
+fn isolated_claim_merge_never_restores_a_claim_closed_in_the_gap() {
+    let Some(gap) = merge_across_a_gap(&[(
+        "UPDATE tasks SET closed_at = now(), closed_reason = 'fixture' \
+         WHERE id = $2::text::uuid AND claimed_by_session_id = $1::text::uuid",
+        task(10),
+    )]) else {
+        return;
+    };
+    let sole = json!({task(10).to_string(): "#110"});
+    assert_eq!(
+        (gap.writes, gap.claimed, gap.owned),
+        (vec![Some("55P03".to_owned())], sole.clone(), sole)
+    );
+}
+
+// task_claim_projection.py:46-57: the observed id is bound as a uuid, so a malformed one fails
+// the merge and nothing is written.
+#[test]
+fn isolated_malformed_observed_claim_fails_the_merge() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(138);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let store = HubDriverStore::new(&pool);
+    let id = session.to_string();
+    let changes = json!({"fixture_claim_note": "set"});
+    let changes = changes.as_object().expect("fixture changes");
+    let claims = ClaimMerge {
+        reconcile: false,
+        observed_claim_task_id: Some("fixture-not-a-uuid".to_owned()),
+    };
+    let stored = json!({"fixture_claim_note": "original"});
+    let (merged, after) = fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables, updated_at) \
+                 VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP)",
+                &[&id, &stored.to_string()],
+            )
+            .await
+            .expect("seed fixture variables");
+        let merged = store.merge(session, changes, &claims).await;
+        let after: String = client
+            .query_one(
+                "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("read fixture variables")
+            .get(0);
+        let after: Value = serde_json::from_str(&after).expect("decode fixture variables");
+        (merged, after)
+    });
+    assert_eq!((merged, after), (Err(DriverError::SeamUnavailable), stored));
 }
