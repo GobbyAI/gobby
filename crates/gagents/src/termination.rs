@@ -25,6 +25,14 @@ pub enum EndedRunAction<'a> {
     },
 }
 
+/// What the run's sandbox violation log held. The caller reads it before the run is locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxViolations {
+    pub count: u32,
+    /// The log held more than was counted.
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct EndedSessionRun<'a> {
     pub run_id: Uuid,
@@ -34,6 +42,8 @@ pub struct EndedSessionRun<'a> {
     pub result: Option<&'a str>,
     pub tool_calls_count: i32,
     pub turns_used: i32,
+    /// `None` when the run has no trusted violation log, which keeps a stored count.
+    pub sandbox_violations: Option<SandboxViolations>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -252,6 +252,7 @@ fn complete_request(run_id: Uuid) -> EndedSessionRun<'static> {
         result: Some(SUMMARY),
         tool_calls_count: 7,
         turns_used: 3,
+        sandbox_violations: None,
     }
 }
 
