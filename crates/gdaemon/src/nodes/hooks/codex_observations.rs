@@ -44,6 +44,7 @@ impl CodexObservations for SessionCodexObservations {
 mod tests {
     use super::*;
     use chrono::DateTime;
+    use std::io::Write;
     use std::path::Path;
 
     const MACHINE: Uuid = Uuid::from_u128(1);
@@ -230,6 +231,65 @@ mod tests {
             assert_eq!(observations.command_execution_result(&data), None);
             assert_eq!(observations.pending_shell_call(&data, "printf hello"), None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn large_rollout_keeps_completed_and_reasoning_tail_observations() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("session.jsonl");
+        let mut rollout = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        let padding = serde_json::json!({"type": "fixture_padding", "payload": "a".repeat(16_384)});
+        let padding = format!("{padding}\n");
+        for _ in 0..1024 {
+            rollout.write_all(padding.as_bytes())?;
+        }
+        writeln!(
+            rollout,
+            "{}",
+            serde_json::json!({"type": "turn_context", "payload": {"effort": "medium"}})
+        )?;
+        writeln!(
+            rollout,
+            "{}",
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": {"type": "item_completed", "item": {
+                    "id": "tail-command",
+                    "type": "CommandExecution",
+                    "command": ["printf", "tail"],
+                    "exit_code": 0,
+                    "aggregated_output": "tail"
+                }}
+            })
+        )?;
+        rollout.write_all(b"{")?;
+        rollout.flush()?;
+        assert!(rollout.get_ref().metadata()?.len() > 16 * 1024 * 1024);
+
+        let roots = TranscriptRoots {
+            transcript_roots: &[directory.path().to_path_buf()],
+            archive_dir: directory.path(),
+        };
+        let row = session(&path);
+        let observations =
+            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
+        let data = Map::from_iter([("tool_use_id".into(), Value::from("tail-command"))]);
+        let result = observations.command_execution_result(&data);
+        let effort = observations.observed_reasoning_effort(&Map::new());
+        assert_eq!(
+            (result, effort),
+            (
+                Some(CommandExecutionResult {
+                    command: "printf tail".into(),
+                    cwd: None,
+                    exit_code: 0,
+                    success: true,
+                    output: "tail".into(),
+                }),
+                Some("medium".into()),
+            )
+        );
         Ok(())
     }
 }
