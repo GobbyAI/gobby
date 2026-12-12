@@ -102,8 +102,6 @@ pub struct PassOutcome {
     pub proxy_hooks: Vec<DeferredProxyHook>,
     /// The rendered denials with their delivery metadata, in gate order.
     pub gates: Vec<BlockGate>,
-    /// Rules whose block gate this pass set, in evaluation order.
-    pub gated: Vec<Uuid>,
 }
 
 pub(super) struct AllowEvaluation {
@@ -173,7 +171,6 @@ impl PassDriver {
             eager_changes: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
-            gated: Vec::new(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -197,7 +194,6 @@ pub(super) struct Run<'p, 'i> {
     pub(super) eager_changes: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
-    gated: Vec<Uuid>,
 }
 
 impl Run<'_, '_> {
@@ -235,7 +231,6 @@ impl Run<'_, '_> {
                     // The replay keeps effect metadata. A later inline gate in a full pass
                     // carries no delivery metadata (evaluation.py:778-783).
                     gates.push(self.gate(rule, effect, replay)?);
-                    self.gated.push(rule.id);
                     return Ok(true);
                 }
             }
@@ -262,7 +257,6 @@ impl Run<'_, '_> {
         }
         if let Some(effect) = deferred {
             gates.push(self.gate(rule, effect, true)?);
-            self.gated.push(rule.id);
             applied = true;
         } else if let Some((evaluations, started)) = allow_evaluations.zip(started) {
             // Telemetry records evaluated rules even when all effect conditions miss.
@@ -303,7 +297,6 @@ impl Run<'_, '_> {
             eager_changes: self.eager_changes,
             proxy_hooks: Vec::new(),
             gates,
-            gated: self.gated,
         }
     }
 
