@@ -61,7 +61,6 @@ const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 const EXTERNAL: &str = "claude-external-1";
 const DENY_REASON: &str = "blocked by a synthetic rule";
 const ENVELOPE: &str = "n-1767225600000-door";
-const UNBOUND_SESSION: &str = "22222222-3333-4444-8555-666666666666";
 
 /// One migrated run database, a hub home, and a project checkout on the hub's disk.
 struct Hub {
@@ -1010,52 +1009,50 @@ fn a_receipt_store_error_still_renders_the_decision() -> Result<()> {
 #[test]
 fn staged_receipt_effects_render_without_a_receipt_while_no_store_is_bound() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let pass = Recorder::new(staging_deny);
     let delivery = Delivery::claude(
         "pre-tool-use",
         EpochScope::Local,
         hub_tool_call(&hub.project_dir),
     )
+    .header(SESSION)
     .envelope(ENVELOPE);
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
     assert_eq!(
         outcome,
         Ok(AdapterOutcome {
             response: rendered_deny(),
-            evaluated: false,
+            evaluated: true,
         })
     );
     Ok(())
 }
 
-/// receipt_redelivery.py:35-60: with no bound session row, the receipt's session is the UUID
-/// the platform session header carries.
+/// The header and a payload hint name a session row this delivery does not own. The store
+/// picks receipts by session id alone, so it is never asked, and the deny still renders. A
+/// departure from receipt_redelivery.py:35-60, which takes either id. Renamed from
+/// `an_unbound_session_takes_the_receipt_session_from_the_header`.
 #[test]
-fn an_unbound_session_takes_the_receipt_session_from_the_header() -> Result<()> {
+fn an_unbound_session_prepares_no_receipt() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
-    let pass = Recorder::new(staging);
+    hub.session(SESSION, "claude-external-other", HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(staging_deny);
     let receipts = Receipts::new(prepared);
-    let delivery = Delivery::claude(
-        "pre-tool-use",
-        EpochScope::Local,
-        hub_tool_call(&hub.project_dir),
-    )
-    .header(UNBOUND_SESSION)
-    .envelope(ENVELOPE);
+    let mut input = hub_tool_call(&hub.project_dir);
+    input["conversation_id"] = json!(SESSION);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, input)
+        .header(SESSION)
+        .envelope(ENVELOPE);
     let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
     assert_eq!(
         (outcome, receipts.seen()),
         (
             Ok(AdapterOutcome {
-                response: with_receipt(HookResponse::default()),
+                response: rendered_deny(),
                 evaluated: false,
             }),
-            vec![asked(
-                UNBOUND_SESSION,
-                ENVELOPE,
-                serde_json::to_value(staged())?,
-                true,
-            )],
+            Vec::new(),
         )
     );
     Ok(())
