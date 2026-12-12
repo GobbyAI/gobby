@@ -4,12 +4,12 @@
     {
       "row": "HTTP GET /api/sessions/{session_id}/token-events",
       "status": "partial",
-      "evidence": "Handler built, not claimed: `claims` in crates/gsessions/src/http.rs omits the route, so it proxies to Python even under Native. Red 54d1b49237e4d039ce84b099518679b268618f32 and e0fc65e23c0397d01522c8ac4b9c9ad2c60df8ef; green 6ec314296b8b085026f91bca997496ff5631655b. The claim lands with the update_summary claim in its own red and green pair before activation (docs/port/record.md, Found Work, SES-3B). Proof of the handler: cargo nextest run -p gobby-sessions --test session_artifacts."
+      "evidence": "The native GET claim covers callers other than confined browsers (claims red 9171135e34f92305998c8f363decdb4c591f66b0). Confined browsers stay on Python until the scoped-404 pair removes the exclusion (docs/port/record.md, Found Work, SES-3B). Handler red 54d1b49237e4d039ce84b099518679b268618f32 and e0fc65e23c0397d01522c8ac4b9c9ad2c60df8ef; green 6ec314296b8b085026f91bca997496ff5631655b. Proof of the handler: cargo nextest run -p gobby-sessions --test session_artifacts."
     },
     {
       "row": "HTTP POST /api/sessions/update_summary",
       "status": "partial",
-      "evidence": "Handler built, not claimed: `claims` in crates/gsessions/src/http.rs omits the route, so it proxies to Python even under Native. Red 54d1b49237e4d039ce84b099518679b268618f32 and e0fc65e23c0397d01522c8ac4b9c9ad2c60df8ef; green 6ec314296b8b085026f91bca997496ff5631655b. Open: the claims pair must assert the admitted status, the row change and the notification with no Python backend, because the current door control asserts only that the admitted answer differs from the confined refusal (docs/port/record.md, Found Work, SES-3B). Proof of the handler: cargo nextest run -p gobby-sessions --test session_artifacts and cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_artifact_dispatch::/)'."
+      "evidence": "The native POST claim covers every caller. The front door still refuses confined browsers. Claims red 9171135e34f92305998c8f363decdb4c591f66b0 pins the admitted status, row change and notification with no Python backend (docs/port/record.md, Found Work, SES-3B). Handler red 54d1b49237e4d039ce84b099518679b268618f32 and e0fc65e23c0397d01522c8ac4b9c9ad2c60df8ef; green 6ec314296b8b085026f91bca997496ff5631655b. Proof of the handler: cargo nextest run -p gobby-sessions --test session_artifacts and cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_artifact_dispatch::/)'."
     },
     {
       "row": "HTTP GET /api/sessions/{session_id}/messages",

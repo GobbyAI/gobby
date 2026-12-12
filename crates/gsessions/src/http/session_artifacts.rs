@@ -4,7 +4,8 @@
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
-use axum::http::{Response, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{Method, Response, StatusCode};
 use axum::routing::{get, post};
 use chrono::Utc;
 use gobby_core::admission::{self, Admission, Caller, Refusal, query_pairs};
@@ -23,8 +24,27 @@ use crate::store::session_row;
 use crate::token_events::{TokenEventClock, list_session_events};
 
 const TOKEN_EVENTS: &str = "/token-events";
+const UPDATE_SUMMARY: &str = "/api/sessions/update_summary";
 const DEFAULT_LIMIT: i64 = 500;
 const MAX_LIMIT: i64 = 2000;
+
+pub(super) fn claims(parts: &Parts) -> bool {
+    let path = parts.uri.path();
+    if parts.method == Method::POST {
+        return path == UPDATE_SUMMARY;
+    }
+
+    // Confined browser reads stay on Python until the scoped-404 pair removes the exclusion.
+    parts.method == Method::GET
+        && path
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.strip_suffix(TOKEN_EVENTS))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        && !matches!(
+            admission::of(parts),
+            Admission::Admitted(Caller::BrowserConfined(_))
+        )
+}
 
 pub(super) fn router<S: SessionsHost>() -> Router<S> {
     Router::new()
@@ -32,7 +52,7 @@ pub(super) fn router<S: SessionsHost>() -> Router<S> {
             "/api/sessions/{session_id}/token-events",
             get(token_events::<S>),
         )
-        .route("/api/sessions/update_summary", post(update_summary::<S>))
+        .route(UPDATE_SUMMARY, post(update_summary::<S>))
 }
 
 fn not_found() -> Response<Body> {
