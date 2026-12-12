@@ -1,5 +1,7 @@
 //! Session records and the Sessions route family.
 
+pub mod analyzer;
+pub mod analyzer_turns;
 mod browser;
 mod claim_hold;
 pub mod clear_lineage;
@@ -44,6 +46,8 @@ pub mod status_line;
 pub mod stop;
 mod stop_ws;
 pub mod store;
+pub mod summary_context;
+pub mod summary_format;
 pub mod tail_cursor;
 pub mod terminal_kill;
 pub mod token_events;
