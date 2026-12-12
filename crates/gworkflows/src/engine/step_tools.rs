@@ -26,7 +26,7 @@ const END_RUN_TOOL: &str = "end_agent_run";
 /// A poll for the result of a call already judged; it grants nothing of its own.
 const NEUTRAL_NATIVE_TOOL: &str = "get_command_or_subagent_output";
 const IDLE_VARIABLE: &str = "seat_idle";
-const CLAIM_TASK: &str = "gobby-tasks:claim_task";
+pub(super) const CLAIM_TASK: &str = "gobby-tasks:claim_task";
 const SEND_MESSAGE: &str = "gobby-agents:send_message";
 /// Calls that keep handoff and memory duties reachable in every step
 /// (`enforcement_checks.py:55-67`).
@@ -333,8 +333,8 @@ async fn proxy_call(
             ));
         }
         if key == CLAIM_TASK && claims_own_task(queries, input, call).await? {
-            return Ok(StepOutcome::Admit {
-                clears: Some(mcp_target(&key)),
+            return Ok(StepOutcome::OwnClaim {
+                clears: mcp_target(&key),
             });
         }
         if NEUTRAL_MCP_TOOLS.contains(&key.as_str())
