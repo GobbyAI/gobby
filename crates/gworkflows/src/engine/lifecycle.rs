@@ -96,11 +96,13 @@ pub struct NativeLifecycle {
     enforcement: Arc<dyn ToolEnforcement>,
     proxies: Arc<dyn ProxyHooks>,
     process: Arc<dyn ProcessIdentity>,
+    active_step: Option<Arc<dyn ActiveStepRead>>,
 }
 
 impl NativeLifecycle {
     /// Attach the active-step owner to this lifecycle.
-    pub fn with_active_step_read(self, _reader: Arc<dyn ActiveStepRead>) -> Self {
+    pub fn with_active_step_read(mut self, reader: Arc<dyn ActiveStepRead>) -> Self {
+        self.active_step = Some(reader);
         self
     }
 
@@ -115,6 +117,7 @@ impl NativeLifecycle {
             enforcement,
             proxies,
             process,
+            active_step: None,
         }
     }
 
@@ -126,6 +129,9 @@ impl NativeLifecycle {
         let event = context.event;
         let mut data = event.data.clone();
         let mut state = State::new(context.variables.clone(), &data);
+        if let Some(reader) = self.active_step.as_deref() {
+            current_step::inject(reader, &context, &mut state).await?;
+        }
 
         // Observers run first, each over the variables the previous one left
         // (observer_dispatch.py:74-191). An ordinary failure is recorded and skipped; a
@@ -293,7 +299,10 @@ impl DriverLifecycle for NativeLifecycle {
     }
 }
 
-fn outcome(response: HookResponse, state: State, outcome: Outcome) -> DriverOutcome {
+fn outcome(response: HookResponse, mut state: State, outcome: Outcome) -> DriverOutcome {
+    state
+        .eager
+        .retain(|key, value| state.step_baseline.get(key) != Some(value));
     DriverOutcome {
         response,
         eager_changes: state.eager,

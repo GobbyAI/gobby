@@ -1,16 +1,22 @@
+use std::future::ready;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::step_instances::{ActiveStepInstance, StepMetadata, StepWorkflowMetadata};
-use gobby_workflows::engine::driver::{DriverError, PassProject};
+use gobby_workflows::definitions::StoredRule;
+use gobby_workflows::engine::driver::{DriverError, PassProject, RuleDriver};
 use gobby_workflows::engine::lifecycle::{ActiveStepRead, HubActiveStepRead};
-use gobby_workflows::engine::native_driver::{DriverLifecycle, LifecycleContext};
-use gobby_workflows::event::HookEventType;
+use gobby_workflows::engine::native_driver::{
+    BlockAuditRow, ClaimMerge, DriverLifecycle, DriverStore, LifecycleContext,
+};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::{HookDecision, HookEventType};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use super::driver_cases::{Admission, Probe, ProbeStore, input, subject_with_store};
 use super::lifecycle_fixtures::{ScriptedObservers, ScriptedPass, hook};
 use super::lifecycle_rewrite::{Seams, object, subject};
 
@@ -222,4 +228,81 @@ async fn hub_active_step_reconciliation_reports_unavailable_without_querying() {
         reader.read(SESSION, Some(&Map::new())).await,
         Err(DriverError::SeamUnavailable)
     );
+}
+
+struct StepAuditStore {
+    store: ProbeStore,
+    audited: Arc<Mutex<Vec<String>>>,
+}
+
+impl DriverStore for StepAuditStore {
+    fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        self.store.load(session_id)
+    }
+
+    fn merge<'a>(
+        &'a self,
+        session_id: Uuid,
+        changes: &'a Map<String, Value>,
+        claims: &'a ClaimMerge,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        self.store.merge(session_id, changes, claims)
+    }
+
+    fn audit<'a>(
+        &'a self,
+        _session_id: Uuid,
+        step: &'a str,
+        _tool_name: &'a str,
+        _rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
+        self.audited.lock().unwrap().push(step.to_owned());
+        Box::pin(ready(()))
+    }
+}
+
+#[tokio::test]
+async fn block_audit_reads_stored_step_until_rule_driver_captures_the_projection() {
+    let probe = Arc::new(Probe::default());
+    *probe.persisted.lock().unwrap() = object(json!({
+        "is_spawned_agent": true,
+        "assigned_task_id": "fixture-claim",
+        "current_step": "stored"
+    }));
+    let audited = Arc::new(Mutex::new(Vec::new()));
+    let store = StepAuditStore {
+        store: ProbeStore(probe.clone()),
+        audited: audited.clone(),
+    };
+    let reader = Arc::new(StepReader {
+        result: Mutex::new(Some(Ok(Some(instance(Some("working")))))),
+        calls: Mutex::default(),
+    });
+    let lifecycle = subject(Seams::default()).with_active_step_read(reader);
+    let rule = StoredRule {
+        id: Uuid::from_u128(601),
+        project_id: None,
+        name: "fixture-projected-step".into(),
+        priority: 10,
+        definition: Some(json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "when": "current_step == 'working'",
+            "effects": [{"type": "block", "reason": "Fixture working step declines this tool"}]
+        })),
+        tags: Vec::new(),
+        source: "installed".into(),
+    };
+    let driver = subject_with_store(vec![rule], probe.clone(), Arc::new(lifecycle), store);
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut admission = Admission(0);
+    let mut event = hook(HookEventType::BeforeTool);
+    event.data = object(json!({"tool_name": "fixture_tool"}));
+    let outcome = driver
+        .evaluate(input(&mut event, Some(SESSION), &classes, &mut admission))
+        .await
+        .unwrap();
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    assert_eq!(*audited.lock().unwrap(), ["stored"]);
+    assert_eq!(probe.persisted.lock().unwrap()["current_step"], "stored");
 }
