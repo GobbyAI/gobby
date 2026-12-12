@@ -37,7 +37,7 @@ const GOBBY_PROXY_TOOLS: &[&str] = &[
     "search_tools",
     "set_variable",
 ];
-const DISCOVERY_TOOLS: &[&str] = &[
+pub(super) const DISCOVERY_TOOLS: &[&str] = &[
     "list_mcp_servers",
     "list_tools",
     "get_tool_schema",
@@ -413,7 +413,7 @@ fn block_list(value: Option<&Value>) -> Result<Vec<&str>, DriverError> {
         .ok_or(DriverError::InputUnavailable)
 }
 
-fn python_text(value: Option<&Value>, missing: &str) -> Result<String, DriverError> {
+pub(super) fn python_text(value: Option<&Value>, missing: &str) -> Result<String, DriverError> {
     let Some(value) = value else {
         return Ok(missing.to_owned());
     };

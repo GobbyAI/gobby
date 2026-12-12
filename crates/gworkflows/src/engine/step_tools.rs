@@ -7,12 +7,14 @@ use uuid::Uuid;
 
 use crate::condition::helpers::sessions::{HelperQueries, Reads};
 use crate::condition::rule_queries::QueryFuture;
+use crate::normalize::tool_input_error;
 
 use super::agent_tools::{
-    SET_VARIABLE_TOOL, canonical_tool, inner_arguments, is_open_proxy_tool, is_provider_discovery,
-    matches_target, read_error, reserved_write, targets_own_session,
+    DISCOVERY_TOOLS, SET_VARIABLE_TOOL, canonical_tool, inner_arguments, is_open_proxy_tool,
+    is_provider_discovery, matches_target, python_text, read_error, reserved_write,
+    targets_own_session,
 };
-use super::driver::DriverError;
+use super::driver::{DriverError, PassProject};
 use super::lifecycle::{EnforcementDenial, EnforcementInput, is_gobby_call_tool, truthy};
 use super::pass::GATE_HEADER;
 
@@ -21,6 +23,18 @@ const END_RUN_TOOL: &str = "end_agent_run";
 /// A poll for the result of a call already judged; it grants nothing of its own.
 const NEUTRAL_NATIVE_TOOL: &str = "get_command_or_subagent_output";
 const IDLE_VARIABLE: &str = "seat_idle";
+const CLAIM_TASK: &str = "gobby-tasks:claim_task";
+const SEND_MESSAGE: &str = "gobby-agents:send_message";
+/// Calls that keep handoff and memory duties reachable in every step
+/// (`enforcement_checks.py:55-67`).
+const NEUTRAL_MCP_TOOLS: &[&str] = &[
+    "gobby-sessions:set_handoff",
+    "gobby-sessions:get_handoff",
+    "gobby-sessions:feedback",
+    "gobby-memory:search_memories",
+    "gobby-memory:get_memory",
+    "gobby-memory:review_task_memories",
+];
 
 /// The tools a step allows: Python's `"all"`, or the declared names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -82,6 +96,17 @@ impl ActiveStep {
             ),
         })
     }
+
+    fn deny_runtime_variable(&self, name: &str) -> StepOutcome {
+        self.deny(&format!(
+            "Variable '{name}' is managed by the step workflow runtime.\n\
+             Abandon only this write to variable '{name}' in the '{}' step; set_variable remains \
+             available for other permitted variables. Continue with an allowed operation and do \
+             not retry this variable write. Repeating an identical denial three times ends an \
+             autonomous run in a terminal blocked state.",
+            self.rules.name
+        ))
+    }
 }
 
 /// The task the session's active agent run is bound to.
@@ -136,14 +161,7 @@ pub async fn check(
 
     let native_variable = canonical == SET_VARIABLE_TOOL;
     if native_variable && let Some(name) = reserved_write(tool_input, true, None)? {
-        return Ok(step.deny(&format!(
-            "Variable '{name}' is managed by the step workflow runtime.\n\
-             Abandon only this write to variable '{name}' in the '{}' step; set_variable remains \
-             available for other permitted variables. Continue with an allowed operation and do \
-             not retry this variable write. Repeating an identical denial three times ends an \
-             autonomous run in a terminal blocked state.",
-            rules.name
-        )));
+        return Ok(step.deny_runtime_variable(&name));
     }
     // An idle step holds native set_variable to its lists.
     let idle_write = rules.idle && native_variable;
@@ -186,10 +204,141 @@ pub async fn check(
         )));
     }
     if proxy {
-        // The step's MCP lists are not judged yet, so no other proxy call is admitted.
+        return proxy_call(queries, input, tool_input, step).await;
+    }
+    Ok(StepOutcome::Admit)
+}
+
+/// Judge a proxy call the native lists admit (`enforcement_checks.py:698-889`).
+async fn proxy_call(
+    queries: &mut (impl StepQueries + ?Sized),
+    input: EnforcementInput<'_>,
+    call: Option<&Map<String, Value>>,
+    step: &ActiveStep,
+) -> Result<StepOutcome, DriverError> {
+    let rules = &step.rules;
+    if tool_input_error(input.data).is_some()
+        && (!rules.blocked_mcp_tools.is_empty() || rules.allowed_mcp_tools != ToolList::All)
+    {
+        return Ok(step.deny(&format!(
+            "call_tool arguments arrived as undecodable JSON, so the MCP target can't be checked \
+             against the '{}' step's MCP restrictions.{}",
+            rules.name,
+            rules.block_guidance()
+        )));
+    }
+    let Some(call) = call else {
+        return Ok(StepOutcome::Admit);
+    };
+    let (server, tool) = (call.get("server_name"), call.get("tool_name"));
+    let tool_name = tool.and_then(Value::as_str);
+    if tool_name.is_some_and(|name| DISCOVERY_TOOLS.contains(&name))
+        || input.tool_classes.is_operator_tool(tool_name)
+    {
+        return Ok(StepOutcome::Admit);
+    }
+    // A call without a server or a tool names no target; the proxy refuses it.
+    let named = truthy(server) && truthy(tool);
+    if named {
+        let (server, tool) = (python_text(server, "")?, python_text(tool, "")?);
+        let key = format!("{server}:{tool}");
+        if matches_target(&key, rules.blocked_mcp_tools.iter().map(String::as_str)) {
+            return Ok(step.deny(&format!(
+                "MCP tool '{key}' is blocked in the '{}' step.{}",
+                rules.name,
+                rules.block_guidance()
+            )));
+        }
+        if (key == CLAIM_TASK && claims_own_task(queries, input, call).await?)
+            || NEUTRAL_MCP_TOOLS.contains(&key.as_str())
+            || (key == SEND_MESSAGE && messages_parent(call)?)
+            || queries
+                .is_read_only_tool(&server, &tool)
+                .await
+                .map_err(read_error)?
+        {
+            return Ok(StepOutcome::Admit);
+        }
+        if let ToolList::Only(allowed) = &rules.allowed_mcp_tools
+            && !matches_target(&key, allowed.iter().map(String::as_str))
+        {
+            return Ok(step.deny(&format!(
+                "MCP tool '{key}' is not allowed in the '{}' step.\nAllowed MCP tools: {}{}",
+                rules.name,
+                allowed.join(", "),
+                rules.block_guidance()
+            )));
+        }
+    }
+    if let Some(name) = reserved_write(Some(call), false, tool_name)? {
+        return Ok(step.deny_runtime_variable(&name));
+    }
+    // The proxy marks its second check of one call; the handlers ran on the first.
+    let duplicate =
+        input.event.metadata.get("_mcp_proxy_duplicate_before_tool") == Some(&Value::Bool(true));
+    if named
+        && !duplicate
+        && rules
+            .on_mcp_before
+            .iter()
+            .any(|handler| handler.get("server") == server && handler.get("tool") == tool)
+    {
+        // The step's before-call handlers are not ported, so this call has no answer.
         return Err(DriverError::SeamUnavailable);
     }
     Ok(StepOutcome::Admit)
+}
+
+/// Whether the claim names the run's own task, free or already the caller's
+/// (`enforcement_checks.py:157-204`). A short reference is read in the wrapper's project, or else
+/// the call's, and counts only in that task's project.
+async fn claims_own_task(
+    queries: &mut (impl StepQueries + ?Sized),
+    input: EnforcementInput<'_>,
+    call: &Map<String, Value>,
+) -> Result<bool, DriverError> {
+    // Arguments that cannot be read name no task.
+    let arguments = inner_arguments(call).ok().flatten();
+    let reference = arguments
+        .as_ref()
+        .and_then(|fields| fields.get("task_id"))
+        .and_then(Value::as_str)
+        .filter(|reference| !reference.is_empty());
+    let (Some(reference), Some(session)) = (reference, input.session_id) else {
+        return Ok(false);
+    };
+    let session = session.to_string();
+    let Some(task) = queries.bound_task(&session).await.map_err(read_error)? else {
+        return Ok(false);
+    };
+    if task.claimed_by.is_some_and(|holder| holder != session) {
+        return Ok(false);
+    }
+    if reference == task.id {
+        return Ok(true);
+    }
+    let project = match (call.get("project_id"), input.project) {
+        (Some(project), _) if truthy(Some(project)) => project.as_str().map(str::to_owned),
+        (_, PassProject::Project(id)) => Some(id.to_string()),
+        (_, PassProject::GlobalOnly) => None,
+    };
+    let short = task.seq_num.is_some_and(|number| {
+        reference.strip_prefix('#').unwrap_or(reference) == number.to_string()
+    }) || task.path.as_deref() == Some(reference);
+    Ok(short && project.as_deref() == Some(task.project_id.as_str()))
+}
+
+/// Whether the message goes to the parent, named or by default (`enforcement_checks.py:74-83`).
+fn messages_parent(call: &Map<String, Value>) -> Result<bool, DriverError> {
+    let arguments = inner_arguments(call)?;
+    let target = arguments.as_ref().and_then(|fields| fields.get("target"));
+    Ok(match target {
+        None | Some(Value::Null) => true,
+        Some(Value::String(target)) => {
+            matches!(pystr::lower(pystr::strip(target)).as_str(), "" | "parent")
+        }
+        Some(_) => false,
+    })
 }
 
 /// An exit the step does not grant must list blockers, unless the run's task is closed.
