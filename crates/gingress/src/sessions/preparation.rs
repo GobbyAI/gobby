@@ -5,17 +5,20 @@ use std::time::Instant;
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
     engine::tool_class::ToolClassPolicy,
-    event::{HookEvent, HookResponse},
+    event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
 };
 use serde_json::Value;
 
 use crate::pipeline::{DispatchError, ordering::SessionPreparation};
 
 use super::{
-    coordinator::{SessionCoordinator, StartupRegistration},
-    lookup::{BindingRow, BoundSession, TerminalChecks},
-    managed::ManagedRunOwner,
-    refs::SessionRefResolver,
+    coordinator::{SessionCoordinator, StartupRegistration, register_startup},
+    lookup::{
+        BindingOrigin, BindingRow, BoundSession, TerminalChecks, TerminalDisposition,
+        bind_lookup_row, terminal_disposition,
+    },
+    managed::{ManagedDisposition, ManagedIdentity, ManagedRunOwner, managed_run_gate},
+    refs::{SessionRefResolver, prepare_session_refs},
 };
 
 #[cfg(test)]
@@ -67,6 +70,8 @@ pub enum PreparationEffect {
 
 /// The dormant dispatcher composes these operations without owning their persistence.
 pub trait PreparationOwner: StartupRegistration {
+    /// The owner reads only within the admitted scope and validates each selection's
+    /// eligibility before returning a candidate. Selection performs no durable writes.
     fn select<'a>(
         &'a self,
         event: &'a HookEvent,
@@ -74,6 +79,8 @@ pub trait PreparationOwner: StartupRegistration {
         how: Selection<'a>,
     ) -> BoxFut<'a, Result<SelectedSession, DispatchError>>;
 
+    /// Effects take the validated row identity. An operation that depends on an
+    /// earlier write must use the owner's current row, not the selection snapshot.
     fn effect<'a>(
         &'a self,
         event: &'a mut HookEvent,
@@ -100,22 +107,367 @@ pub struct CoordinatedPreparation<'p> {
     pub refs: Option<&'p dyn SessionRefResolver>,
 }
 
+enum Resolution {
+    Candidate(SessionCandidate, BindingOrigin),
+    CompactRefusal(Value),
+    Registered(BindingRow),
+}
+
+impl SelectedSession {
+    fn at_origin(self, origin: BindingOrigin) -> Option<Resolution> {
+        match self {
+            Self::Miss => None,
+            Self::Candidate(candidate) => Some(Resolution::Candidate(candidate, origin)),
+            Self::CompactRefusal(detail) => Some(Resolution::CompactRefusal(detail)),
+        }
+    }
+}
+
+impl CoordinatedPreparation<'_> {
+    async fn validate_platform_id(
+        &self,
+        event: &mut HookEvent,
+        scope: EpochScope,
+        origin: BindingOrigin,
+    ) -> Result<Option<(BoundSession, Option<String>)>, DispatchError> {
+        let candidate = if let Some(id) = event
+            .metadata
+            .get("_platform_session_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            match self
+                .owner
+                .select(event, scope, Selection::PlatformId(id))
+                .await?
+            {
+                SelectedSession::Candidate(candidate) if candidate.row.id == id => Some(candidate),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (row, expected_run_id) = match candidate {
+            Some(candidate) => (Some(candidate.row), candidate.expected_run_id),
+            None => (None, None),
+        };
+        Ok(bind_lookup_row(event, scope, self.hub_machine, row, origin)
+            .map(|binding| (binding, expected_run_id)))
+    }
+
+    async fn select_ordinary(
+        &self,
+        event: &HookEvent,
+        scope: EpochScope,
+        selection: Selection<'_>,
+    ) -> Result<Option<Resolution>, DispatchError> {
+        Ok(self
+            .owner
+            .select(event, scope, selection)
+            .await?
+            .at_origin(BindingOrigin::Ordinary))
+    }
+
+    async fn resolve_non_start(
+        &self,
+        event: &HookEvent,
+        scope: EpochScope,
+    ) -> Result<Option<Resolution>, DispatchError> {
+        if event.session_id.is_empty() {
+            return Ok(None);
+        }
+        for selection in [Selection::ProjectCache, Selection::Mapping] {
+            if let Some(resolved) = self.select_ordinary(event, scope, selection).await? {
+                return Ok(Some(resolved));
+            }
+        }
+        if event.source == SessionSource::Grok
+            && matches!(scope, EpochScope::Local)
+            && let Some(child) = self
+                .owner
+                .select(event, scope, Selection::NativeGrokChild)
+                .await?
+                .at_origin(BindingOrigin::NativeChild)
+        {
+            return Ok(Some(child));
+        }
+        if event.source == SessionSource::Git {
+            return self
+                .select_ordinary(event, scope, Selection::NamedLiveGit)
+                .await;
+        }
+        self.coordinator
+            .lookup_after_miss(
+                &event.session_id,
+                event.source,
+                async { self.select_ordinary(event, scope, Selection::Mapping).await },
+                self.resolve_uncached(event, scope),
+            )
+            .await
+    }
+
+    async fn resolve_uncached(
+        &self,
+        event: &HookEvent,
+        scope: EpochScope,
+    ) -> Result<Option<Resolution>, DispatchError> {
+        for selection in [Selection::Exact, Selection::Recover, Selection::Compact] {
+            if let Some(resolved) = self.select_ordinary(event, scope, selection).await? {
+                return Ok(Some(resolved));
+            }
+        }
+        if no_auto_registration(event.event_type) {
+            return Ok(None);
+        }
+        if event
+            .data
+            .get("terminal_context")
+            .and_then(|context| context.get("gobby_acp_child"))
+            .and_then(Value::as_str)
+            == Some("1")
+        {
+            return self
+                .select_ordinary(event, scope, Selection::AcpParent)
+                .await;
+        }
+        Ok(register_startup(self.owner, event, scope, self.hub_machine)
+            .await?
+            .map(Resolution::Registered))
+    }
+
+    async fn run_effects(
+        &self,
+        event: &mut HookEvent,
+        scope: EpochScope,
+        session: Option<&BoundSession>,
+        effects: &[PreparationEffect],
+    ) -> Result<Option<HookResponse>, DispatchError> {
+        for &effect in effects {
+            if let Some(response) = self.owner.effect(event, scope, session, effect).await? {
+                return Ok(Some(response));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn prepare_bound(
+        &self,
+        event: &mut HookEvent,
+        scope: EpochScope,
+        binding: &BoundSession,
+        expected_run_id: Option<&str>,
+    ) -> Result<Option<HookResponse>, DispatchError> {
+        use PreparationEffect::*;
+
+        let gated = matches!(
+            event.event_type,
+            HookEventType::SessionEnd | HookEventType::Stop | HookEventType::AfterAgent
+        );
+        let session = Some(binding);
+        if gated {
+            if let Some(response) = self
+                .run_effects(event, scope, session, &[EnrichTaskContext])
+                .await?
+            {
+                return Ok(Some(response));
+            }
+            match terminal_disposition(event, scope, self.hub_machine, session, self.terminal).await
+            {
+                TerminalDisposition::SkipNativeChild => {
+                    tracing::debug!(
+                        event_type = event.event_type.as_str(),
+                        "Ignoring process-bound native child terminal hook"
+                    );
+                    return Ok(Some(HookResponse::default()));
+                }
+                TerminalDisposition::SkipLiveCli => {
+                    tracing::info!("Ignoring SESSION_END for live terminal CLI session");
+                    return Ok(Some(HookResponse::default()));
+                }
+                TerminalDisposition::Continue => {}
+            }
+            let identity = expected_run_id.map(|expected_run_id| ManagedIdentity {
+                session: binding,
+                expected_run_id,
+            });
+            match managed_run_gate(event, identity, self.managed).await? {
+                ManagedDisposition::SkipAmbiguous => {
+                    tracing::warn!(
+                        event_type = event.event_type.as_str(),
+                        "Discarding ambiguous managed terminal hook envelope"
+                    );
+                    return Ok(Some(HookResponse::default()));
+                }
+                ManagedDisposition::SkipStale => {
+                    tracing::info!(
+                        event_type = event.event_type.as_str(),
+                        "Ignoring stale managed hook"
+                    );
+                    return Ok(Some(HookResponse::default()));
+                }
+                ManagedDisposition::ContinueUnmanaged | ManagedDisposition::ContinueManaged => {}
+            }
+        }
+
+        if let Some(response) = self
+            .run_effects(event, scope, session, &[BackfillTerminal, ReviveExpired])
+            .await?
+        {
+            return Ok(Some(response));
+        }
+        if matches!(scope, EpochScope::Local)
+            && event.source == SessionSource::Codex
+            && event.event_type != HookEventType::SessionEnd
+            && let Some(response) = self
+                .run_effects(event, scope, session, &[RepairCodexSeat])
+                .await?
+        {
+            return Ok(Some(response));
+        }
+        let effects: &[PreparationEffect] = if gated {
+            &[SettleReceipts]
+        } else {
+            &[EnrichTaskContext, SettleReceipts]
+        };
+        self.run_effects(event, scope, session, effects).await
+    }
+}
+
+fn no_auto_registration(kind: HookEventType) -> bool {
+    use HookEventType::*;
+    matches!(
+        kind,
+        SessionEnd
+            | Notification
+            | Setup
+            | InstructionsLoaded
+            | ConfigChange
+            | CwdChanged
+            | FileChanged
+            | DirectoryAdded
+            | MessageDisplay
+            | TeammateIdle
+            | PreModelSwitch
+            | PostModelSwitch
+            | SubagentStart
+            | SubagentStop
+    )
+}
+
 impl SessionPreparation for CoordinatedPreparation<'_> {
     fn prepare<'a>(
         &'a self,
-        _event: &'a mut HookEvent,
-        _scope: EpochScope,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
         _deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            let explicit = self
+                .validate_platform_id(event, scope, BindingOrigin::Ordinary)
+                .await?;
+            if event.event_type == HookEventType::SessionStart {
+                return Ok(None);
+            }
+            if let Some((binding, expected_run_id)) = explicit {
+                return self
+                    .prepare_bound(event, scope, &binding, expected_run_id.as_deref())
+                    .await;
+            }
+            let Some(resolved) = self.resolve_non_start(event, scope).await? else {
+                return Ok(None);
+            };
+            let (row, origin, expected_run_id, materialized) = match resolved {
+                Resolution::Candidate(candidate, origin) => {
+                    (candidate.row, origin, candidate.expected_run_id, false)
+                }
+                Resolution::Registered(row) => (row, BindingOrigin::Ordinary, None, true),
+                Resolution::CompactRefusal(detail) => {
+                    event
+                        .metadata
+                        .insert("_session_resolution_error".into(), detail);
+                    return Ok(None);
+                }
+            };
+            let Some(binding) = bind_lookup_row(event, scope, self.hub_machine, Some(row), origin)
+            else {
+                return Ok(None);
+            };
+            if materialized {
+                event
+                    .metadata
+                    .insert("_session_just_materialized".into(), Value::Bool(true));
+            }
+            self.prepare_bound(event, scope, &binding, expected_run_id.as_deref())
+                .await
+        })
     }
 
     fn post_activation<'a>(
         &'a self,
-        _event: &'a mut HookEvent,
-        _scope: EpochScope,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            use PreparationEffect::*;
+
+            // prepare cleared provider-supplied native markers. Carry a marker
+            // produced by a verified lookup only if the canonical row still binds.
+            let origin = if event.source == SessionSource::Grok
+                && event.metadata.get("_native_subagent_binding") == Some(&Value::Bool(true))
+            {
+                BindingOrigin::NativeChild
+            } else {
+                BindingOrigin::Ordinary
+            };
+            let binding = self
+                .validate_platform_id(event, scope, origin)
+                .await?
+                .map(|(binding, _)| binding);
+            let session = binding.as_ref();
+            let effects: &[PreparationEffect] =
+                if session.is_some() && event.event_type != HookEventType::SessionStart {
+                    &[ActivityPulse, MachineIngress]
+                } else {
+                    &[MachineIngress]
+                };
+            if let Some(response) = self.run_effects(event, scope, session, effects).await? {
+                return Ok(Some(response));
+            }
+            if let Some(reason) = prepare_session_refs(
+                event,
+                session.map(|binding| binding.row().id.as_str()),
+                self.refs,
+            )
+            .await
+            {
+                return Ok(Some(HookResponse {
+                    decision: HookDecision::Block,
+                    reason: Some(reason),
+                    ..Default::default()
+                }));
+            }
+            if session.is_none() {
+                return Ok(None);
+            }
+            let native_tool = event.source == SessionSource::Codex
+                && matches!(
+                    (
+                        event.event_type,
+                        event
+                            .metadata
+                            .get("_native_hook_type")
+                            .and_then(Value::as_str)
+                    ),
+                    (HookEventType::BeforeTool, Some("PreToolUse"))
+                        | (HookEventType::AfterTool, Some("PostToolUse"))
+                );
+            let remaining: &[PreparationEffect] = if native_tool {
+                &[RecheckTranscript, ReconcileNativeBindings]
+            } else {
+                &[RecheckTranscript]
+            };
+            self.run_effects(event, scope, session, remaining).await
+        })
     }
 
     fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
