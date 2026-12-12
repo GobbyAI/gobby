@@ -702,6 +702,7 @@ struct GenerationProbe {
     registry: std::sync::Weak<Registry>,
     trace: GenerationTrace,
     first_duration: Duration,
+    stop_delay: Option<Duration>,
 }
 
 impl GenerationProbe {
@@ -710,6 +711,7 @@ impl GenerationProbe {
             registry: Arc::downgrade(registry),
             trace: Arc::default(),
             first_duration,
+            stop_delay: None,
         }
     }
 
@@ -741,6 +743,9 @@ impl NativeStep for GenerationProbe {
                 tokio::select! {
                     _ = stop.stopped() => {
                         probe.trace.lock().unwrap().push((Instant::now(), GenerationEvent::Stopped(generation)));
+                        if let Some(delay) = probe.stop_delay {
+                            sleep(delay).await;
+                        }
                     }
                     _ = sleep(probe.first_duration) => {}
                 }
@@ -1423,4 +1428,358 @@ async fn lease_native_step_result_reaches_only_its_lease() {
         "the lease that ran the native receives its result"
     );
     assert!(other_group.native_results.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn loop_progress_cleanup_runs_once_on_each_worker_admission() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    use crate::periodic::natives::LOOP_PROGRESS_CLEANUP;
+
+    let step = LOOP_PROGRESS_CLEANUP;
+    let row = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|row| row.group == step)
+        .expect("cleanup row from the static step table");
+    assert_eq!(row.origin, GroupOrigin::WorkerRow);
+    assert_eq!(row.cadence.first_run, Duration::ZERO);
+    let registry = Arc::new(Registry::new(vec![row]));
+    let probe = ProbeNative::new(step, SECOND);
+    registry.bind_native(step, Arc::new(probe.clone())).unwrap();
+    let segment = format!("native:{step}");
+    let old = FakeWorker::scheduling(&[(step, 0, &[&segment])]);
+    let new = FakeWorker::scheduling(&[(step, 0, &[&segment])]);
+    let handle = driver(&registry);
+
+    sleep(5 * SECOND).await;
+    assert!(
+        probe.began().is_empty(),
+        "cleanup waits for worker admission"
+    );
+    let first_attach = Instant::now();
+    attach(&handle, GENERATION, &old);
+    sleep(2 * SECOND).await;
+    assert_eq!(probe.began(), [first_attach]);
+    assert_eq!(probe.ended(), [first_attach + SECOND]);
+    handle.detach(GENERATION);
+    sleep(5 * SECOND).await;
+    assert_eq!(probe.began(), [first_attach], "cleanup waits during detach");
+
+    let second_attach = Instant::now();
+    attach(&handle, GENERATION + 1, &new);
+    sleep(2 * SECOND).await;
+    handle.drain().await;
+    assert_eq!(probe.began(), [first_attach, second_attach]);
+    assert_eq!(
+        probe.ended(),
+        [first_attach + SECOND, second_attach + SECOND]
+    );
+    assert!(old.starts(step).is_empty());
+    assert!(new.starts(step).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_row_replacement_joins_before_native_successor() {
+    worker_row_replacement_joins_before_successor(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_row_replacement_joins_before_python_successor() {
+    worker_row_replacement_joins_before_successor(false).await;
+}
+
+async fn worker_row_replacement_joins_before_successor(successor_native: bool) {
+    // test-quality: allow SLEEP_IN_TEST -- callers use the paused Tokio clock
+    use crate::periodic::driver::NATIVE_STOP_BOUND;
+    use crate::periodic::registry::StepOutcome;
+
+    const ROW: &str = "retiring-row";
+    const STEP: &str = "retiring-step";
+    let registry = Arc::new(Registry::new(vec![group(ROW, vec![python(STEP)])]));
+    if !successor_native {
+        registry.set_step_ready(ROW, STEP, |generation| generation == GENERATION);
+    }
+    let stop_delay = 2 * SECOND;
+    let probe = GenerationProbe {
+        stop_delay: Some(stop_delay),
+        ..GenerationProbe::new(&registry, 30 * SECOND)
+    };
+    registry.bind_native(STEP, Arc::new(probe.clone())).unwrap();
+    let native_plan = ["native:retiring-step"];
+    let old = FakeWorker::scheduling(&[(ROW, 0, &native_plan)]);
+    let successor_plan = if successor_native {
+        native_plan
+    } else {
+        ["python"]
+    };
+    let new = FakeWorker::scheduling(&[(ROW, 0, &successor_plan)]);
+    new.script(
+        ROW,
+        0,
+        SegScript {
+            elapsed: 2 * SECOND,
+            ..SegScript::default()
+        },
+    );
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &old);
+    sleep(SECOND).await;
+    let before = probe.events();
+
+    let replaced_at = Instant::now();
+    attach(&handle, GENERATION + 1, &new);
+    sleep(3 * SECOND).await;
+    let at_join = registry.statuses();
+    sleep(5 * SECOND).await;
+    let after = registry.statuses();
+    let trace = probe.trace.lock().unwrap().clone();
+    let python_starts = new.starts(ROW);
+    let schedule_at = new
+        .frames()
+        .into_iter()
+        .find(|frame| frame.op == "periodic.schedule")
+        .map(|frame| frame.at);
+    handle.drain().await;
+
+    assert_eq!(before, [GenerationEvent::Started(Some(GENERATION))]);
+    assert_eq!(advertised(&old), [STEP]);
+    assert_eq!(
+        advertised(&new),
+        if successor_native { vec![STEP] } else { vec![] }
+    );
+    assert_eq!(python_starts.len(), usize::from(!successor_native));
+    let event_time = |target| {
+        trace
+            .iter()
+            .find_map(|(at, event)| (*event == target).then_some(*at))
+    };
+    let stopped = event_time(GenerationEvent::Stopped(Some(GENERATION)));
+    let finished = event_time(GenerationEvent::Finished(Some(GENERATION)));
+    let incoming = if successor_native {
+        event_time(GenerationEvent::Started(Some(GENERATION + 1)))
+    } else {
+        python_starts.first().map(|frame| frame.at)
+    };
+    assert!(
+        incoming.is_some(),
+        "the successor dispatches its agreed row"
+    );
+    assert!(
+        matches!((stopped, finished, schedule_at, incoming),
+            (Some(stopped), Some(finished), Some(schedule), Some(incoming))
+            if replaced_at <= stopped && stopped + stop_delay == finished
+                && finished <= replaced_at + NATIVE_STOP_BOUND
+                && finished <= schedule && schedule <= incoming),
+        "replacement must stop and join the outgoing native within its bound before admitting: \
+         stopped={stopped:?}, finished={finished:?}, schedule={schedule_at:?}, incoming={incoming:?}"
+    );
+    let during = at_join.group(ROW).unwrap();
+    assert!(
+        during.last_result.is_none(),
+        "the outgoing result is fenced after replacement"
+    );
+    assert!(
+        during.native_results.is_empty(),
+        "the outgoing step result is fenced too"
+    );
+    let final_row = after.group(ROW).unwrap();
+    assert!(
+        final_row
+            .last_result
+            .as_ref()
+            .is_some_and(|result| result.ok)
+    );
+    assert_eq!(
+        final_row
+            .native_results
+            .get(STEP)
+            .map(|result| result.outcome),
+        successor_native.then_some(StepOutcome::Succeeded)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_row_successor_starts_after_forced_cancel_is_joined() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    use crate::periodic::driver::NATIVE_STOP_BOUND;
+
+    struct ScheduleAfterDrop {
+        worker: FakeWorker,
+        outgoing: ProbeNative,
+        drop_preceded_schedule: Arc<AtomicBool>,
+    }
+
+    impl WorkerPort for ScheduleAfterDrop {
+        fn request(&self, request: PeriodicRequest) -> PortFuture {
+            if matches!(&request, PeriodicRequest::Schedule { .. }) {
+                self.drop_preceded_schedule
+                    .fetch_and(!self.outgoing.dropped().is_empty(), Ordering::SeqCst);
+            }
+            self.worker.request(request)
+        }
+    }
+
+    const ROW: &str = "bounded-cancel-row";
+    const STEP: &str = "bounded-cancel-step";
+    // Pin the existing abort-join allowance without changing its production visibility.
+    let join_allowance = Duration::from_millis(250);
+    let registry = Arc::new(Registry::new(vec![group(ROW, vec![python(STEP)])]));
+    let probe = ProbeNative::new(STEP, 30 * SECOND);
+    registry.bind_native(STEP, Arc::new(probe.clone())).unwrap();
+    let worker = || FakeWorker::scheduling(&[(ROW, 0, &["native:bounded-cancel-step"])]);
+    let old = worker();
+    let drop_preceded_schedule = Arc::new(AtomicBool::new(true));
+    let new = ScheduleAfterDrop {
+        worker: worker(),
+        outgoing: probe.clone(),
+        drop_preceded_schedule: Arc::clone(&drop_preceded_schedule),
+    };
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &old);
+    sleep(SECOND).await;
+    let before = (probe.run_count(), probe.dropped());
+    let replaced_at = Instant::now();
+    handle.attach(Attachment {
+        generation: GENERATION + 1,
+        port: Arc::new(new),
+        succeeded: BTreeSet::new(),
+        held: BTreeMap::new(),
+    });
+    sleep(NATIVE_STOP_BOUND + join_allowance + SECOND).await;
+    let ended = probe.dropped();
+    let began = probe.began();
+    let status = registry.statuses();
+    handle.lease_lost().await;
+
+    assert_eq!(before, (1, vec![]), "the outgoing native was in flight");
+    let deadline = replaced_at + NATIVE_STOP_BOUND;
+    assert_eq!(
+        ended,
+        [deadline],
+        "the old future gets the full stop window"
+    );
+    assert!(
+        drop_preceded_schedule.load(Ordering::SeqCst),
+        "the successor's schedule is requested only after the old future drops"
+    );
+    assert!(
+        matches!(began.as_slice(), [_, next] if (deadline..=deadline + join_allowance).contains(next)),
+        "the successor starts only after the old future drops, within the join allowance"
+    );
+    let row = status.group(ROW).unwrap();
+    assert!(row.enabled);
+    assert_eq!(row.withheld, None);
+    assert!(row.last_result.is_none());
+    assert!(row.native_results.is_empty());
+}
+
+struct HeldWorkerDrop {
+    releasing: std::sync::mpsc::Receiver<()>,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for HeldWorkerDrop {
+    fn drop(&mut self) {
+        self.entered.notify_one();
+        // The test owns the only sender. Unwinding the test also releases this drop.
+        let _ = self.releasing.recv();
+    }
+}
+
+#[derive(Clone)]
+struct HeldWorkerNative {
+    drop_guard: Arc<Mutex<Option<HeldWorkerDrop>>>,
+    started: Arc<tokio::sync::Notify>,
+    runs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl NativeStep for HeldWorkerNative {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let probe = self.clone();
+        Box::pin(async move {
+            probe.runs.fetch_add(1, Ordering::SeqCst);
+            let held = probe.drop_guard.lock().unwrap().take();
+            if let Some(_held) = held {
+                probe.started.notify_one();
+                std::future::pending::<NativeOutcome>().await
+            } else {
+                NativeOutcome {
+                    ok: true,
+                    error: None,
+                    next_delay: None,
+                }
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_worker_native_drop_withholds_only_its_successor_row() {
+    // test-quality: allow SLEEP_IN_TEST -- bounded polling on the live clock while a drop is held
+    use crate::periodic::driver::{LEASE_LOSS_BOUND, NATIVE_STOP_BOUND};
+    use tokio::time::timeout;
+
+    const HELD: &str = "blocked-drop-row";
+    const STEP: &str = "blocked-drop-step";
+    const OTHER: &str = "independent-row";
+    let registry = Arc::new(Registry::new(vec![
+        group(HELD, vec![python(STEP)]),
+        group(OTHER, vec![python("independent-step")]),
+    ]));
+    registry.set_step_ready(HELD, STEP, |generation| generation == GENERATION);
+    let (release, releasing) = std::sync::mpsc::channel();
+    let dropping = Arc::new(tokio::sync::Notify::new());
+    let probe = HeldWorkerNative {
+        drop_guard: Arc::new(Mutex::new(Some(HeldWorkerDrop {
+            releasing,
+            entered: Arc::clone(&dropping),
+        }))),
+        started: Arc::new(tokio::sync::Notify::new()),
+        runs: Arc::default(),
+    };
+    // On unwind, release the receiver before dropping the last probe that owns it.
+    let release_on_unwind = release;
+    registry.bind_native(STEP, Arc::new(probe.clone())).unwrap();
+    let old = FakeWorker::scheduling(&[(HELD, 0, &["native:blocked-drop-step"])]);
+    let new = FakeWorker::scheduling(&[(HELD, 0, &["python"]), (OTHER, 0, &["python"])]);
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &old);
+    timeout(3 * NATIVE_STOP_BOUND, probe.started.notified())
+        .await
+        .unwrap();
+    attach(&handle, GENERATION + 1, &new);
+    let unrelated_started = timeout(3 * NATIVE_STOP_BOUND, async {
+        dropping.notified().await;
+        while new.starts(OTHER).is_empty() {
+            sleep(20 * MS).await;
+        }
+    })
+    .await;
+    let status_while_held = registry.statuses();
+    let python_starts_while_held = new.starts(HELD);
+    let native_runs_while_held = probe.runs.load(Ordering::SeqCst);
+    drop(release_on_unwind);
+    let joined = timeout(
+        LEASE_LOSS_BOUND + Duration::from_millis(250),
+        handle.lease_lost(),
+    )
+    .await;
+
+    assert!(
+        unrelated_started.is_ok(),
+        "the unrelated row dispatches while the old drop is held"
+    );
+    let row = status_while_held.group(HELD).unwrap();
+    assert_eq!(
+        (
+            row.withheld.as_deref(),
+            python_starts_while_held.len(),
+            native_runs_while_held
+        ),
+        (Some("withheld:previous_owner_unsettled"), 0, 1),
+        "only the row whose outgoing native still has a blocked drop is withheld"
+    );
+    assert!(
+        joined.is_ok(),
+        "lease teardown joins after the held drop is released"
+    );
 }
