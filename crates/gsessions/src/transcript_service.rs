@@ -24,7 +24,9 @@ use crate::refs::python_uuid;
 use crate::transcript_restore::{RestoreError, RestoreOutcome, StdPublishOps, restore_transcript};
 use crate::transcript_store::literal_row;
 use crate::transcripts::index::{build_index, build_index_with_clock};
-use crate::transcripts::paths::{DiscoveryContext, DiscoveryOptions, find_transcript_on_disk};
+use crate::transcripts::paths::{
+    DiscoveryContext, DiscoveryOptions, TranscriptFolders, find_transcript_on_disk,
+};
 use crate::transcripts::raw_read::{
     TranscriptFile, TranscriptReference, TranscriptReferenceError, TranscriptRoots,
     archive_file_name, archive_lines, open_regular_io, regular_file_metadata,
@@ -96,6 +98,7 @@ impl TranscriptHost {
         match local {
             Some(machine) if !machine.is_nil() && machine == row.machine_id => Ok(Owned {
                 archive_root: archive_root(&self.home, config),
+                folders: std::env::home_dir().map(|home| TranscriptFolders::new(&home, config)),
                 row,
             }),
             _ => Err(NotOwned),
@@ -125,10 +128,12 @@ pub(crate) async fn blocking_step<T: Send + 'static>(
 #[derive(Debug)]
 pub(crate) struct NotOwned;
 
-/// A session row this machine owns, and the archive root its surfaces use.
+/// A session row this machine owns, and the folders its surfaces use. Without a user home
+/// there are no transcript folders to search.
 pub(crate) struct Owned {
     pub(crate) row: SessionRow,
     pub(crate) archive_root: PathBuf,
+    folders: Option<TranscriptFolders>,
 }
 
 impl Owned {
@@ -220,7 +225,7 @@ fn missing_status(session_id: &str) -> Value {
 }
 
 fn inspect(owned: &Owned, session_id: &str) -> Value {
-    let live = live_path(&owned.row);
+    let live = live_path(&owned.row, owned.folders.as_ref());
     let archive = owned
         .archive_file()
         .filter(|path| regular_file_metadata(path).is_some());
@@ -242,7 +247,7 @@ fn inspect(owned: &Owned, session_id: &str) -> Value {
 /// The recorded live transcript, else one re-derived on disk. A re-derived path counts only
 /// when it resolves to a regular file, and it is not persisted: Compare mode runs this read
 /// too and must not write.
-fn live_path(row: &SessionRow) -> Option<PathBuf> {
+fn live_path(row: &SessionRow, folders: Option<&TranscriptFolders>) -> Option<PathBuf> {
     let recorded = row
         .transcript_path
         .as_deref()
@@ -259,10 +264,9 @@ fn live_path(row: &SessionRow) -> Option<PathBuf> {
         cwd: None,
         max_age_days: RECOVERY_MAX_AGE_DAYS,
     };
-    let derived =
-        find_transcript_on_disk(&std::env::home_dir()?, source, &row.external_id, options)
-            .ok()
-            .flatten()?;
+    let derived = find_transcript_on_disk(folders?, source, &row.external_id, options)
+        .ok()
+        .flatten()?;
     regular_file_metadata(&derived).map(|_| derived)
 }
 

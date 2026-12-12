@@ -30,7 +30,7 @@ use gobby_sessions::transcript_service::{
 };
 use gobby_sessions::transcripts::gzip_seek::write_blocked_gzip;
 use gobby_sessions::transcripts::paths::{
-    DiscoveryContext, DiscoveryOptions, find_transcript_on_disk,
+    DiscoveryContext, DiscoveryOptions, TranscriptFolders, find_transcript_on_disk,
 };
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -543,7 +543,7 @@ fn admission_and_owner_fail_before_io() -> Result<()> {
             fs::create_dir_all(discovery_path.parent().context("discovery root")?)?;
             fs::copy(primary, &discovery_path)?;
             let discovered = find_transcript_on_disk(
-                home,
+                &TranscriptFolders::new(home, None),
                 "claude",
                 "synthetic-session",
                 DiscoveryOptions {
