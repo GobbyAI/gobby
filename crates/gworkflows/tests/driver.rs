@@ -10,6 +10,7 @@ use gobby_workflows::{
     },
     definitions::{RuleTriggerEvent, StoredRule},
     engine::{
+        allow_audit,
         driver::{DriverError, DriverInput, PassProject, RuleDriver},
         tool_class::ToolClassPolicy,
     },
@@ -242,6 +243,61 @@ async fn completed_pass_persists_note_and_counts_once() {
         .map(|c| c.zero_match + c.matched_allow + c.mutating + c.block)
         .sum();
     assert_eq!(total, 2);
+}
+
+#[tokio::test]
+async fn completed_driver_pass_offers_its_allow_audit_line() {
+    let probe = Arc::new(Probe::default());
+    let driver = subject(
+        vec![
+            note_row(),
+            StoredRule {
+                id: Uuid::from_u128(2),
+                name: "fixture-skipped".into(),
+                ..fact_row()
+            },
+        ],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe.clone())),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let session = Uuid::from_u128(108);
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+        .await
+        .expect("fixture pass");
+    let timestamp = "2026-01-02T03:04:05+00:00";
+    let mut lines = Vec::new();
+    let outcome = allow_audit::complete(outcome, timestamp, |line| {
+        lines.push(line);
+        Ok(())
+    });
+
+    assert_eq!(
+        outcome.eager_changes.get("fixture_seen"),
+        Some(&json!(true))
+    );
+    assert_eq!(admission.0, 1);
+    assert_eq!(lines.len(), 1, "one matched rule offers one allow line");
+    let mut line: Value = serde_json::from_str(&lines[0]).expect("audit line is JSON");
+    let latency = line
+        .as_object_mut()
+        .and_then(|row| row.remove("latency_ms"))
+        .and_then(|value| value.as_f64())
+        .expect("audit line has numeric latency");
+    assert!(latency.is_finite() && latency >= 0.0);
+    assert_eq!(
+        line,
+        json!({
+            "event": hook.event_type.as_str(),
+            "result": "allow",
+            "rule_name": "fixture-note",
+            "session_id": session.to_string(),
+            "timestamp": timestamp,
+        })
+    );
 }
 
 #[tokio::test]
