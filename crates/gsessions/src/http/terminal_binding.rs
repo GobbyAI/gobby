@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::mutations::{PREFIX, body_fields, body_value, error, unavailable, unprocessable};
-use super::{admit, detail, internal_error, json_response};
+use super::{Stopped, admit, detail, internal_error, json_response};
 use crate::family::SessionsHost;
 use crate::refs::resolve_session_ref;
 
@@ -100,7 +100,7 @@ async fn attach_answer<S: SessionsHost>(
     reference: &str,
     parts: &Parts,
     body: Body,
-) -> Result<Response<Body>, Box<Response<Body>>> {
+) -> Result<Response<Body>, Stopped> {
     admit(admission::of(parts)).map_err(Refusal::into_response)?;
     let bytes = to_bytes(body, usize::MAX)
         .await

@@ -493,14 +493,14 @@
     {
       "group": "code-index-maintenance",
       "module": "families",
-      "starter": "src/gobby/runner_startup_code_index.py:85-135",
-      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 3600000, "config_key": "code_index.maintenance_interval_seconds", "config_unit": "seconds", "cite": "src/gobby/code_index/maintenance.py:36-97"},
+      "starter": "src/gobby/runner_startup_code_index.py:85-139",
+      "cadence": {"first_run": "delay", "first_run_ms": 3600000, "next": "after_finish", "next_ms": 3600000, "config_key": "code_index.maintenance_interval_seconds", "config_unit": "seconds", "cite": "src/gobby/code_index/maintenance.py:37-100"},
       "iteration_timeout_ms": null,
-      "gates": {"slots": [], "hub_only": true, "config": [{"key": "code_index.enabled", "default": true, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:24"}, {"key": "runner.code_indexer present", "default": null, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:85"}, {"key": "code_index_bm25 verification healthy (the hub-only BM25 startup phase; with no record yet the first attempt runs its verify-and-repair once)", "default": null, "checked": "at_start", "cite": "src/gobby/runner_lifecycle_subsystems.py:837-850"}], "run_changing": false},
-      "seams": {"clocks": ["asyncio.sleep or shutdown_flag wait"], "effects": ["table_delta", "code index graph and vector edges"], "state": ["missing_root_observations carried across iterations (code_index/maintenance.py:59)"]},
+      "gates": {"slots": [], "hub_only": true, "config": [{"key": "code_index.enabled", "default": true, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:24"}, {"key": "runner.code_indexer present", "default": null, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:91"}, {"key": "worker/gate.py in_worker() skips the create-time start", "default": false, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:87-91"},{"key": "code_index_bm25 verification healthy (the hub-only BM25 startup phase; with no record yet the first attempt runs its verify-and-repair once)", "default": null, "checked": "at_start", "cite": "src/gobby/runner_lifecycle_subsystems.py:837-850"}], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep or shutdown_flag wait"], "effects": ["table_delta", "code index graph and vector edges"], "state": ["missing_root_observations carried across iterations (code_index/maintenance.py:60)"]},
       "segments": [
         {"segment": 0, "kind": "python", "steps": [
-          {"step": "code-index-maintenance", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/code_index/maintenance.py:75-85", "census": "unobserved|code-index-maintenance", "skip_rest_on_error": false, "error_scope": "pass"}
+          {"step": "code-index-maintenance", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/code_index/maintenance.py:88-98", "census": "unobserved|code-index-maintenance", "skip_rest_on_error": false, "error_scope": "pass"}
         ]}
       ]
     }

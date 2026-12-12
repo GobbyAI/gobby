@@ -94,7 +94,7 @@ static ROWS: &[Row] = &[
     Row("model-metadata-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["fetch-models", "replace-model-metadata", "coverage-audit"])]),
     Row("provider-capability-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["provider-capability-refresh"])]),
     Row("mcp-oauth-keepalive", 0, MINUTE, None, &[], None, false, &[Seg::Python(&["oauth-keepalive"])]),
-    Row("code-index-maintenance", 0, HOUR, None, &[], None, true, &[Seg::Python(&["code-index-maintenance"])]),
+    Row("code-index-maintenance", HOUR, HOUR, None, &[], None, true, &[Seg::Python(&["code-index-maintenance"])]),
 ];
 
 impl Row {

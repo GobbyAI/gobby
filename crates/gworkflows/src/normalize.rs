@@ -70,6 +70,7 @@ pub mod tool_probes;
     )
 )]
 mod shell;
+mod shell_workdir;
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "stdin consumers arrive with segments")
@@ -91,12 +92,14 @@ pub use shell::{
 };
 
 pub use canonical::ShellError;
+pub use launch::{LaunchVerdict, PythonParser, provider_launch_verdict};
 pub use mcp::normalize_mcp_fields;
 pub use notifications::normalize_notification_input;
 pub use tools::{
     canonicalize_shell_tool_name, is_shell_tool, normalize_tool_display_fields,
     normalize_tool_fields,
 };
+pub use {path_scope::current_tool_cwd, shell_workdir::literal_shell_workdir};
 
 #[cfg(test)]
 #[path = "normalize/tests.rs"]

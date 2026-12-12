@@ -12,6 +12,15 @@ filter = '''package(gobby-client) & binary(suite) & (
 )'''
 setup = 'gclient-test-gterm'
 
+# The child-process tests launch gobby-core's harness-free test binaries by the paths these
+# variables name. A variable already set overrides its build.
+[scripts.setup.gcore-child-fixtures]
+command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "acp-client,fake-child", "GOBBY_TEST_CHILD_FIXTURE=child_tree_fixture", "GOBBY_TEST_ACP_SUPERVISOR=acp_supervisor_fixture", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
+
+[[profile.default.scripts]]
+filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire))'
+setup = 'gcore-child-fixtures'
+
 [store]
 dir = ".nextest"
 
@@ -235,7 +244,7 @@ filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
-filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/))'
+filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/) | test(/^terminal_tools::tests::/))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]

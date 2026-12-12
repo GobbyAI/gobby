@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
+use gobby_daemon::mcp::routing::ToolKey;
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
@@ -37,6 +38,9 @@ pub const SEED_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000e2e";
 pub const SEED_MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
 /// The variable the launcher sets to serve `/mcp` through the native gateway mount.
 const MOUNT_VARIABLE: &str = "GOBBY_FIXTURE_NATIVE_MOUNT";
+/// The variable the launcher sets to the `server:tool` keys to compile Native, comma-separated.
+/// Only this test binary reads it; the serve entry takes the keys as an argument.
+const NATIVE_TOOLS_VARIABLE: &str = "GOBBY_FIXTURE_NATIVE_TOOLS";
 /// The worker bootstrap that records every policy op and before-tool pass.
 pub const POLICY_PROBE_BOOTSTRAP: &str = "tests/fixtures/gw2_policy_probe_bootstrap.py";
 /// The file that bootstrap writes once a periodic op reaches a ready worker. The daemon sends
@@ -87,6 +91,11 @@ pub struct GatewayHarness {
 
 impl GatewayHarness {
     pub fn start(options: HarnessOptions) -> Self {
+        Self::start_with_native_tools(options, &[])
+    }
+
+    /// [`GatewayHarness::start`] with each `server:tool` key in `native_tools` compiled Native.
+    pub fn start_with_native_tools(options: HarnessOptions, native_tools: &[&str]) -> Self {
         if let Some(dir) = std::env::var_os(RECORDING_VARIABLE) {
             run_recording_server(Path::new(&dir));
         }
@@ -103,11 +112,13 @@ impl GatewayHarness {
         } else {
             String::new()
         };
+        let native_tools = native_tools.join(",");
         let script = launcher.path().join("serve");
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\n{mount}GOBBY_FIXTURE_RUNNER=1 exec '{quoted}' --exact {RUNNER_TEST} --nocapture\n"
+                "#!/bin/sh\n{mount}{NATIVE_TOOLS_VARIABLE}='{native_tools}' GOBBY_FIXTURE_RUNNER=1 \
+                 exec '{quoted}' --exact {RUNNER_TEST} --nocapture\n"
             ),
         )
         .expect("write the Rust runner launcher");
@@ -417,6 +428,16 @@ impl GatewayHarness {
             .unwrap_or_default()
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// Every MCP request the Python backend received and every internal tool it ran, as the
+    /// policy probe bootstrap recorded them, in order.
+    pub fn backend_log(&self) -> Vec<Value> {
+        fs::read_to_string(self.gobby_home().join("gw2-backend.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON backend record"))
             .collect()
     }
 
@@ -1524,7 +1545,7 @@ fn run_recording_server(dir: &Path) -> ! {
 }
 
 // The integration binary supplies the Rust runner to the isolated daemon process; the
-// launcher's variable chooses the gateway mount it passes to the serve entry.
+// launcher's variables choose the gateway mount and the Native tools it passes to the serve entry.
 fn run_rust_daemon() -> ! {
     assert_eq!(std::env::var("GOBBY_TEST_PROTECT").as_deref(), Ok("1"));
     gobby_daemon::logging::install_pre_config();
@@ -1533,10 +1554,20 @@ fn run_rust_daemon() -> ! {
     } else {
         GatewayMount::default()
     };
-    gobby_daemon::serve::run_form_with_runner_and_mount(
+    let native_tools: Vec<ToolKey> = std::env::var(NATIVE_TOOLS_VARIABLE)
+        .unwrap_or_default()
+        .split(',')
+        .filter(|key| !key.is_empty())
+        .map(|key| {
+            let (server, tool) = key.split_once(':').expect("a server:tool key");
+            ToolKey::new(server, tool)
+        })
+        .collect();
+    gobby_daemon::serve::run_form_with_native_tools(
         StartForm::Worker,
         RunnerMode::Rust,
         mount,
+        &native_tools,
         |_| FixtureProbes,
     )
     .expect("serve the isolated Rust runner");

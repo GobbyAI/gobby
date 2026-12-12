@@ -1,4 +1,4 @@
-use std::fs::{File, Metadata};
+use std::fs::Metadata;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use super::index::{TranscriptIndex, file_identity, mtime_ns};
 use super::parser::CliFormat;
 use super::paths::absolute_path;
+use super::raw_read::open_regular_io;
 
 const SCHEMA_VERSION: u32 = 6;
 const SOURCE_WINDOW_BYTES: u64 = 4096;
@@ -75,7 +76,7 @@ pub(super) fn invalid_data(
 
 impl Identity {
     pub(super) fn capture(path: &Path, size: u64, generation: String) -> io::Result<Self> {
-        let mut file = File::open(path)?;
+        let mut file = open_regular_io(path)?;
         let metadata = file.metadata()?;
         if size > metadata.len() {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -201,7 +202,7 @@ fn valid_layout(index: &TranscriptIndex) -> bool {
 }
 
 pub(super) fn source_prefix(path: &Path, size: u64) -> io::Result<String> {
-    let mut reader = File::open(path)?.take(size);
+    let mut reader = open_regular_io(path)?.take(size);
     let mut hash = Sha256::new();
     let mut buffer = [0; 65_536];
     loop {

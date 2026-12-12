@@ -45,24 +45,41 @@ pub fn render_window(
     format: CliFormat,
     session_id: &str,
     request: WindowRequest,
+    cache: Option<&Path>,
 ) -> io::Result<WindowResult> {
-    render_window_with_clock(path, format, session_id, request, Utc::now)
+    render_window_with_clock(path, format, session_id, request, cache, Utc::now)
 }
 
-/// Render a page with the same fallback clock for indexing and replay.
+/// Render a page with the same fallback clock for indexing and replay, keeping the index in
+/// `cache` when one is given and building it in memory otherwise. The caller names the
+/// cache directory, so nothing here writes under the Gobby home unasked.
 pub fn render_window_with_clock(
     path: &Path,
     format: CliFormat,
     session_id: &str,
     request: WindowRequest,
+    cache: Option<&Path>,
     clock: impl Fn() -> DateTime<Utc> + Clone + Send + 'static,
 ) -> io::Result<WindowResult> {
-    let index = if let Ok(home) = gobby_core::gobby_home() {
-        let cache = home.join("cache/transcript-indexes");
-        get_or_build_index_with_clock(path, &cache, format, session_id, clock.clone())?
-    } else {
-        build_index_with_clock(path, format, session_id, clock.clone())?
+    let index = match cache {
+        Some(cache) => {
+            get_or_build_index_with_clock(path, cache, format, session_id, clock.clone())?
+        }
+        None => build_index_with_clock(path, format, session_id, clock.clone())?,
     };
+    render_indexed_window(path, format, session_id, &index, request, clock)
+}
+
+/// Render a page from an index already built for `path`, so a scan over one snapshot
+/// indexes it once. A file that changed since the index was built is refused.
+pub(crate) fn render_indexed_window(
+    path: &Path,
+    format: CliFormat,
+    session_id: &str,
+    index: &TranscriptIndex,
+    request: WindowRequest,
+    clock: impl Fn() -> DateTime<Utc> + Clone + Send + 'static,
+) -> io::Result<WindowResult> {
     let mut result = WindowResult {
         groups: Vec::new(),
         returned_count: 0,
@@ -76,8 +93,8 @@ pub fn render_window_with_clock(
         return Ok(result);
     }
     let max_span = request.max_span.unwrap_or(MAX_SPAN_BYTES);
-    let (start, end) = select_range(&index, start, end, request.order, max_span);
-    let resume = resume_group(&index, start);
+    let (start, end) = select_range(index, start, end, request.order, max_span);
+    let resume = resume_group(index, start);
     let boundary = &index.boundaries[resume];
     let window_start = index.boundaries[start].parsed_index_start;
     let mut parser = TranscriptParser::new(format, Some(session_id), Some(path), clock);

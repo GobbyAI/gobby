@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::durable_file::exclusive_lock_file;
 use uuid::Uuid;
 
+use super::gzip_seek::{DEFAULT_BLOCK_SIZE, ensure_gzip_block_index};
 use super::index::{TranscriptIndex, check_snapshot, mtime_ns, scan_index};
 use super::index_journal::{load, publish_append, publish_base};
 use super::index_resume::can_resume;
@@ -13,6 +14,7 @@ use super::index_sidecar_codec::{
     Checkpoint, Identity, Payload, append_suffix, sidecar_path, source_prefix,
 };
 use super::parser::CliFormat;
+use super::raw_read::open_regular_io;
 use super::reader::LineSource;
 
 pub fn load_index_sidecar(
@@ -26,7 +28,7 @@ pub fn load_index_sidecar(
         return Ok(None);
     }
     let _guard = exclusive_lock_file(&append_suffix(&sidecar, ".lock"))?;
-    let metadata = path.metadata()?;
+    let metadata = open_regular_io(path)?.metadata()?;
     let loaded = load_matching(&sidecar, path, &metadata, format, session_id, false)?;
     Ok(loaded.map(|(payload, _)| payload.index))
 }
@@ -40,7 +42,11 @@ pub(super) fn get_or_build(
 ) -> io::Result<TranscriptIndex> {
     let sidecar = sidecar_path(path, cache_dir)?;
     let _guard = exclusive_lock_file(&append_suffix(&sidecar, ".lock"))?;
-    let (lines, metadata) = LineSource::open(path)?;
+    let (mut lines, mut metadata) = LineSource::open(path)?;
+    if matches!(lines, LineSource::Archive(None)) {
+        ensure_gzip_block_index(path, DEFAULT_BLOCK_SIZE)?;
+        (lines, metadata) = LineSource::open(path)?;
+    }
     if let Some((prior, checkpoint)) =
         load_matching(&sidecar, path, &metadata, format, session_id, true)?
     {
