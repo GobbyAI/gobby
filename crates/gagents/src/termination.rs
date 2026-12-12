@@ -19,7 +19,10 @@ use crate::runs::{RunReadError, RunStatus};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndedRunAction<'a> {
     Complete,
-    Fail { reason: &'a str },
+    Fail {
+        /// An empty reason is stored as `Agent failed`.
+        reason: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,7 +131,14 @@ async fn settle(
     }
     let (status, error) = match request.action {
         EndedRunAction::Complete => (RunStatus::Success, None),
-        EndedRunAction::Fail { reason } => (RunStatus::Error, Some(reason)),
+        EndedRunAction::Fail { reason } => (
+            RunStatus::Error,
+            Some(if reason.is_empty() {
+                "Agent failed"
+            } else {
+                reason
+            }),
+        ),
     };
     let result = request.result.filter(|result| !result.is_empty());
     // The pending action is already NULL here; its reason and time are cleared with it.
