@@ -4511,6 +4511,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:RULE-2 -->
+- Owed (RULE-2 pair 8, #26021). Revisit snapshot consistency for the direct variable shortcuts after the AG-2 read-only snapshot entry lands. Session reference resolution and reciprocal-child authorization can span statements, as can the layered read of variable defaults and stored overrides. Both currently use the landed SES-2 Read Committed pattern. The step-variable read uses one statement.
 <!-- gport:end debt:RULE-2 -->
 
 ### HOOK-ADAPT-1: HOOK-ADAPT-1: Claude Code and Codex hook adapters

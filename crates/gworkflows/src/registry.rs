@@ -5,11 +5,13 @@ use std::sync::Arc;
 use gobby_core::family::Extensions;
 use gobby_core::mcp::ToolFamily;
 use gobby_core::postgres_pool::Pool;
+use gobby_sessions::ports::DefinitionCapabilities;
 use gobby_templates::rule_digest::compute_definition_hash;
 use gobby_templates::sync::rules::bundled_rule_template_hash;
 
 mod rule_store;
 pub(crate) mod rules;
+mod session_tools;
 mod tools;
 mod views;
 
@@ -45,4 +47,12 @@ pub fn contribute(pool: Arc<Pool>, services: &mut Extensions) -> Box<dyn ToolFam
     let shared = Arc::new(RuleServices(pool));
     services.insert(RuleServicesBag(Arc::clone(&shared)));
     Box::new(tools::RuleTools(shared))
+}
+
+/// Contribute the dormant top-level session-variable tools to the gateway registry.
+pub fn contribute_session_tools(
+    pool: Arc<Pool>,
+    definitions: Arc<dyn DefinitionCapabilities>,
+) -> Box<dyn ToolFamily> {
+    Box::new(session_tools::SessionTools { pool, definitions })
 }

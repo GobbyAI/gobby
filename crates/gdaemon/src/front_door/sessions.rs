@@ -41,8 +41,7 @@ impl SessionsHost for FrontDoorState {
     }
 
     fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>> {
-        let pool = self.context.serve_pool()?;
-        Some(Arc::new(InstalledDefinitions { pool }))
+        self.context.serve_pool().map(definition_capabilities)
     }
 
     /// Admission names an API key before a recovery key, so the caller class cannot answer.
@@ -61,6 +60,10 @@ impl SessionsHost for FrontDoorState {
             )
         })
     }
+}
+
+pub(crate) fn definition_capabilities(pool: Arc<Pool>) -> Arc<dyn DefinitionCapabilities> {
+    Arc::new(InstalledDefinitions { pool })
 }
 
 /// The agent definitions installed in the hub.

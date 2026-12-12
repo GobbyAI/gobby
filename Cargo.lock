@@ -3190,6 +3190,7 @@ dependencies = [
  "gobby-assets",
  "gobby-core",
  "gobby-runtime",
+ "gobby-sessions",
  "gobby-templates",
  "gobby-test-support",
  "gobby-workflows",
