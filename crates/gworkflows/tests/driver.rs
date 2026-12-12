@@ -217,6 +217,55 @@ async fn separate_fact_is_visible_to_condition_without_persistence() {
 }
 
 #[tokio::test]
+async fn native_driver_binds_argument_only_condition_helpers() {
+    let probe = Arc::new(Probe::default());
+    let cases = [
+        (
+            "review_consumed",
+            "shell_command_consumes_code_review('git -C fixture commit')",
+        ),
+        (
+            "index_used",
+            "shell_command_invokes_gcode(command='gcode outline fixture.rs')",
+        ),
+        (
+            "review_run",
+            "shell_command_runs_ocr_review('ocr delegate rule fixture.rs')",
+        ),
+        (
+            "preview_only",
+            "not shell_command_runs_ocr_review('ocr delegate preview')",
+        ),
+    ];
+    let rows = (200u128..)
+        .zip(&cases)
+        .map(|(id, (variable, when))| {
+            marker(id, variable, &[], json!({"mandatory": true, "when": when}))
+        })
+        .collect();
+    let driver = subject(rows, probe.clone(), Arc::new(ObserveNote::standard(probe)));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(121)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("fixture pass");
+    for (variable, _) in cases {
+        assert_eq!(
+            outcome.eager_changes.get(variable),
+            Some(&json!(true)),
+            "{variable}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn completed_pass_persists_note_and_counts_once() {
     let probe = Arc::new(Probe::default());
     let driver = subject(
