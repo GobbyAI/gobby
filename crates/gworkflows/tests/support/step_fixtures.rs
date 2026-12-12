@@ -13,6 +13,14 @@ pub async fn unresolved_definition(
     definition_binding::unresolved_definition(definitions, input).await
 }
 
+/// The agent-level tool checks (`enforcement_checks.py:378-527`). Unbound: it admits every call.
+pub fn agent_tools(
+    _input: EnforcementInput<'_>,
+    _base_merge_write: bool,
+) -> Result<Option<EnforcementDenial>, DriverError> {
+    Ok(None)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
     pub tool: &'a str,
