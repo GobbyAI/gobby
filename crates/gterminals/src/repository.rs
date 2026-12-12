@@ -88,6 +88,14 @@ pub async fn get(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Terminal>, Rep
     read(tx, id, false).await
 }
 
+pub async fn exit_run_terminal_in(
+    _tx: &Transaction<'_>,
+    _terminal_id: Uuid,
+    _held: &[Uuid],
+) -> Result<bool, RepositoryError> {
+    Ok(false)
+}
+
 pub async fn get_for_update(
     tx: &Transaction<'_>,
     id: Uuid,
