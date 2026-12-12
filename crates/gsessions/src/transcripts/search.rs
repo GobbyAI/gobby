@@ -23,9 +23,28 @@ pub fn search_messages(
     if limit == 0 || query.is_empty() {
         return Vec::new();
     }
+    search_rendered(
+        session_id,
+        render_transcript(format, session_id, records),
+        query,
+        limit,
+    )
+}
+
+/// Python's `search_rendered_messages` over groups already rendered: the first `limit`
+/// matches of `query`, casefolded, in the order given.
+pub fn search_rendered(
+    session_id: &str,
+    messages: impl IntoIterator<Item = RenderedMessage>,
+    query: &str,
+    limit: usize,
+) -> Vec<SearchMatch> {
     let needle = casefold(query);
+    if limit == 0 || needle.is_empty() {
+        return Vec::new();
+    }
     let needle_len = needle.chars().count();
-    render_transcript(format, session_id, records)
+    messages
         .into_iter()
         .filter_map(|message| {
             let text = std::iter::once(message.content.as_str())

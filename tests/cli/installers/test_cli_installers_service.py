@@ -88,6 +88,7 @@ class TestTemplateRendering:
         assert "<string>serve</string>" in content
         assert "<key>RunAtLoad</key>" in content
         assert "<key>KeepAlive</key>" in content
+        assert plistlib.loads(content.encode())["ProcessType"] == "Interactive"
         assert "--verbose" not in content
 
     def test_render_plist_template_verbose(self) -> None:

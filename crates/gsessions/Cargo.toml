@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"

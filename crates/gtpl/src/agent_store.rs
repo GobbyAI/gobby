@@ -3,13 +3,14 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde_json::{Map, Value};
-use tokio_postgres::{Client, Row, Transaction};
+use tokio_postgres::Row;
 
 use crate::rule_digest::canonical_rule_json;
 use crate::sync::BUNDLED_TAG;
 use crate::sync::python_value::{value_repr, values_equal};
-use crate::sync::revisions::{database_error, touch_revision};
+use crate::sync::revisions::{database_error, touch_revision_in_pool};
 
 const AGENTS: &str = "agents";
 const STEPS: &str = "agent_step_workflows";
@@ -33,13 +34,13 @@ pub(crate) enum Publication {
 
 #[derive(Debug)]
 pub(crate) enum StoreError {
-    Database(tokio_postgres::Error),
+    Database(TransactionError),
     Json(serde_json::Error),
     RetiredTerminalBackend,
 }
 
-impl From<tokio_postgres::Error> for StoreError {
-    fn from(error: tokio_postgres::Error) -> Self {
+impl From<TransactionError> for StoreError {
+    fn from(error: TransactionError) -> Self {
         Self::Database(error)
     }
 }
@@ -53,7 +54,10 @@ impl From<serde_json::Error> for StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Database(error) => formatter.write_str(&database_error(error)),
+            Self::Database(TransactionError::Server(error)) => {
+                formatter.write_str(&database_error(error))
+            }
+            Self::Database(error) => error.fmt(formatter),
             Self::Json(error) => write!(formatter, "Invalid agent registry JSON: {error}"),
             Self::RetiredTerminalBackend => formatter.write_str(
                 "terminal_backend is not accepted: terminal backends are not selectable; remove it from the agent definition",
@@ -75,17 +79,7 @@ struct Existing {
 
 impl Existing {
     fn from_row(row: Row) -> Result<Self, StoreError> {
-        let mut parent: Map<String, Value> = serde_json::from_str(row.get("body"))?;
-        for field in CHILD_FIELDS {
-            parent.shift_remove(*field);
-        }
-        if parent
-            .get("skills")
-            .and_then(Value::as_object)
-            .is_some_and(Map::is_empty)
-        {
-            parent.shift_remove("skills");
-        }
+        let parent = stored_parent(serde_json::from_str(row.get("body"))?);
         let tags = decode_tags(row.get("tags"))?;
         Ok(Self {
             id: row.get("id"),
@@ -120,7 +114,25 @@ fn has_tag(tags: &Value, tag: &str) -> bool {
         .is_some_and(|tags| tags.iter().any(|value| value.as_str() == Some(tag)))
 }
 
-fn decode_tags(raw: Option<&str>) -> Result<Value, serde_json::Error> {
+/// Python's `_stored_parent_body` on a decoded body (`storage/definitions/agents.py:124-138`):
+/// the step-workflow fields belong to the child row, and a retired empty `skills` map is
+/// dropped.
+pub(crate) fn stored_parent(mut parent: Map<String, Value>) -> Map<String, Value> {
+    for field in CHILD_FIELDS {
+        parent.shift_remove(*field);
+    }
+    if parent
+        .get("skills")
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty)
+    {
+        parent.shift_remove("skills");
+    }
+    parent
+}
+
+/// Python's `decode_json_list`: a JSON array's items, each a string or its Python text.
+pub(crate) fn decode_tags(raw: Option<&str>) -> Result<Value, serde_json::Error> {
     let Some(raw) = raw else {
         return Ok(Value::Null);
     };
@@ -171,20 +183,11 @@ async fn lock_global(
 }
 
 pub(crate) async fn publish(
-    client: &mut Client,
+    pool: &Pool,
     template: Template<'_>,
 ) -> Result<Publication, StoreError> {
-    let txn = client.transaction().await?;
-    match reconcile(&txn, template).await {
-        Ok(publication) => {
-            txn.commit().await?;
-            Ok(publication)
-        }
-        Err(error) => {
-            let _ = txn.rollback().await;
-            Err(error)
-        }
-    }
+    pool.transaction(None, async move |txn| reconcile(txn, template).await)
+        .await
 }
 
 async fn reconcile(
@@ -270,15 +273,16 @@ async fn reconcile(
         false
     };
     if changed || child_changed {
-        touch_revision(txn, AGENTS).await?;
+        touch_revision_in_pool(txn, AGENTS).await?;
     }
     if child_changed {
-        touch_revision(txn, STEPS).await?;
+        touch_revision_in_pool(txn, STEPS).await?;
     }
     Ok(publication)
 }
 
-async fn write_child(
+/// Writes, replaces or removes a definition's step-workflow child; true when it changed.
+pub(crate) async fn write_child(
     txn: &Transaction<'_>,
     parent_id: &str,
     workflow: Option<&Value>,
@@ -326,10 +330,17 @@ async fn write_child(
 }
 
 pub(crate) async fn retire_missing(
-    client: &mut Client,
+    pool: &Pool,
     on_disk: &HashSet<String>,
 ) -> Result<usize, StoreError> {
-    let txn = client.transaction().await?;
+    pool.transaction(None, async |txn| retire_locked(txn, on_disk).await)
+        .await
+}
+
+async fn retire_locked(
+    txn: &Transaction<'_>,
+    on_disk: &HashSet<String>,
+) -> Result<usize, StoreError> {
     let rows = txn
         .query(
             "SELECT id::text, name, tags::text FROM agent_definitions
@@ -358,9 +369,8 @@ pub(crate) async fn retire_missing(
             &[&row.get::<_, &str>(0), &Value::Array(tags).to_string()],
         )
         .await?;
-        touch_revision(&txn, AGENTS).await?;
+        touch_revision_in_pool(txn, AGENTS).await?;
         orphaned += 1;
     }
-    txn.commit().await?;
     Ok(orphaned)
 }

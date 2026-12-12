@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gobby_core::recovery_step::RecoverySlot as S;
 
+use crate::periodic::natives::DEFINITION_PURGE;
 use crate::periodic::registry::{Cadence, GroupSpec, SegmentSpec};
 use crate::periodic::sweep::sweep_group;
 
@@ -64,13 +65,15 @@ static ROWS: &[Row] = &[
         "expired-worktrees", "expired-clones", "remote-workspace-expiry",
         "missing-isolation-records", "isolation-registry-reconcile",
     ])]),
-    Row("session-expire", 0, HOUR, None, &[S::CoreServices], Some(&[S::NodeMachineLocalLifecycle]), false, &[Seg::Python(&[
-        "idle-inactive-sessions", "expire-orphaned-handoffs", "compact-workflow-prune",
-        "expired-session-state", "expire-stale-sessions", "retire-hook-effects",
-        "prune-startup-marks", "prune-thread-hosts", "expire-empty-sessions",
-        "prune-empty-sessions", "soft-deleted-definition-purge", "dream-hidden-purge",
-        "dream-run-history-prune", "prompt-file-cleanup",
-    ])]),
+    Row("session-expire", 0, HOUR, None, &[S::CoreServices], Some(&[S::NodeMachineLocalLifecycle]), false, &[
+        Seg::Python(&[
+            "idle-inactive-sessions", "expire-orphaned-handoffs", "compact-workflow-prune",
+            "expired-session-state", "expire-stale-sessions", "retire-hook-effects",
+            "prune-startup-marks", "prune-thread-hosts", "expire-empty-sessions", "prune-empty-sessions",
+        ]),
+        Seg::Native(DEFINITION_PURGE, false, "definition-purge"),
+        Seg::Python(&["dream-hidden-purge", "dream-run-history-prune", "prompt-file-cleanup"]),
+    ]),
     Row("session-process", 0, 5 * MINUTE, None, &[S::CoreServices], Some(&[S::NodeMachineLocalLifecycle]), false, &[Seg::Python(&["transcript-processing"])]),
     Row("session-kg", 0, 30 * MINUTE, None, &[S::CoreServices], None, true, &[Seg::Python(&["graph-queue"])]),
     Row("agent-monitor", 5_000, 30_000, None, &[S::AgentLifecycleMonitor], None, false, &[

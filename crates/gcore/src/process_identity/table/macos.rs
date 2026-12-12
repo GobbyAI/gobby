@@ -11,6 +11,19 @@ use std::ptr;
 
 use crate::process_identity::macos::{argv, basic_info, pid_info};
 
+pub(super) fn process_facts(pid: u32) -> Option<super::ProcessFacts> {
+    super::collect_process_facts(pid, |pid| basic_info(pid).ok().map(|info| info.pbi_ppid))
+}
+
+pub(super) fn process_ids() -> Option<Vec<u32>> {
+    Some(
+        all_pids()?
+            .into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok())
+            .collect(),
+    )
+}
+
 pub(super) fn start_time(pid: u32) -> Option<f64> {
     let info = basic_info(pid).ok()?;
     Some(info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6)

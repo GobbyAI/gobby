@@ -23,7 +23,7 @@ pub(super) struct Manifest {
 impl Manifest {
     pub(super) fn parse(contents: &str) -> Result<Self, String> {
         let table: Table = contents.parse().map_err(|error| format!("TOML: {error}"))?;
-        check_python_dialect(contents)?;
+        check_python_dialect(contents, &table)?;
         check_keys(&table, &["id", "version", "engine", "rules"])?;
         let id = text(&table, "id")?;
         if !is_identifier(id) {

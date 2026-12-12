@@ -16,11 +16,13 @@ use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
+use gobby_ingress::family::HooksFamily;
 use gobby_obs::OBS;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
 use gobby_source::SOURCE_CONTROL;
+use gobby_templates::http::TEMPLATES;
 use gobby_workflows::RULES;
 
 #[cfg(unix)]
@@ -50,6 +52,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &CRON,
     &CodeIndexFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &HealthFamily,
+    &HooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &OBS,
     &PROJECTS,
     &PROVIDERS,
@@ -58,6 +61,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &SESSIONS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
+    &TEMPLATES,
     &TerminalFamily,
     &UI,
 ];
