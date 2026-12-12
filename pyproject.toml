@@ -106,9 +106,10 @@ constraint-dependencies = [
     "joserfc>=1.6.8",
     # h2 <4.4.1 has PYSEC-2026-3628 / CVE-2026-71554 (duplicate Host header).
     "h2>=4.4.1",
-    # brotli <1.2.1 and filelock <4.2.1 carry October 2026 security advisories.
+    # brotli <1.2.1 carries October 2026 security advisories; filelock <4.3.0
+    # carries December 2026 advisories.
     "brotli>=1.2.1",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
 ]
 
 [build-system]

@@ -22,6 +22,7 @@ use gobby_core::family::{
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::mcp::{SERVER, SessionsTools};
 use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
@@ -241,6 +242,25 @@ fn message_windows_match_corpus() -> Result<()> {
     Ok(())
 }
 
+struct NoCheckouts;
+
+impl CheckoutRead for NoCheckouts {
+    fn isolated_workspace(
+        &self,
+        _: CheckoutSession,
+        _: ProjectScope,
+    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn primary_checkout(
+        &self,
+        _: Uuid,
+        _: Uuid,
+    ) -> BoxFut<'_, Result<Option<PathBuf>, DomainError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
 struct NoTaskReads;
 
 impl TaskRead for NoTaskReads {
@@ -316,6 +336,8 @@ fn message_search_matches_python() -> Result<()> {
         let registry = ToolRegistry::new(vec![Box::new(SessionsTools::new(
             Arc::new(pool),
             Arc::new(NoTaskReads),
+            Arc::new(NoCheckouts),
+            || Ok(MACHINE.to_string()),
         ))])?;
         let full = search(&registry, tied["request"]["body"].clone()).await;
         let page = search(&registry, first["request"]["body"].clone()).await;
@@ -696,6 +718,8 @@ fn message_read_checks_scope_before_reader_io() -> Result<()> {
         let registry = ToolRegistry::new(vec![Box::new(SessionsTools::new(
             Arc::new(pool),
             Arc::new(NoTaskReads),
+            Arc::new(NoCheckouts),
+            || Ok(MACHINE.to_string()),
         ))])?;
         let mut foreign = foreign_cursor.clone();
         // The recorded cursor names another session; this session's transcript is the probe.

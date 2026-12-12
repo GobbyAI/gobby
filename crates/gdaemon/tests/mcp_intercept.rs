@@ -152,7 +152,10 @@ impl ToolFamily for FixtureSessionsTool {
             "Fixture Sessions server",
             SESSION_TOOLS
                 .iter()
-                .map(|&tool| self.0.tool(tool, |_| Some(Ok(echo_result()))))
+                .map(|&tool| {
+                    self.0
+                        .tool_taking::<SessionArgs, _>(tool, |_| Some(Ok(echo_result())))
+                })
                 .collect(),
         )
     }
@@ -164,12 +167,45 @@ fn echo_result() -> Value {
 }
 
 fixture_args!(FixtureArgs {
-    "a", "b", "c", "n", "error", "hint", "message", "panic", "stall", "timeout", "timeout_seconds",
+    "a", "b", "c", "n", "error", "hint", "marker", "message", "other", "panic", "stall", "timeout",
+    "timeout_seconds",
 });
+
+// The keys the sessions tests send to the fixture sessions tools.
+fixture_args!(SessionArgs {
+    "current_state", "external_id", "failed_attempt_id", "next_steps", "observations",
+    "project_id", "reason", "reconcile_late_compact", "session_id", "status_line",
+});
+
+/// A fixture tool's raw arguments, whichever key set its schema publishes.
+trait RawArguments: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static {
+    fn into_value(self) -> Value;
+}
+
+impl RawArguments for FixtureArgs {
+    fn into_value(self) -> Value {
+        self.0
+    }
+}
+
+impl RawArguments for SessionArgs {
+    fn into_value(self) -> Value {
+        self.0
+    }
+}
 
 impl FixtureFamily {
     fn tool<F>(&self, name: &'static str, answer: F) -> ToolDefinition
     where
+        F: Fn(&Value) -> Option<Result<Value, ToolError>> + Send + Sync + 'static,
+    {
+        self.tool_taking::<FixtureArgs, F>(name, answer)
+    }
+
+    /// [`FixtureFamily::tool`] with the schema of the raw arguments `A`.
+    fn tool_taking<A, F>(&self, name: &'static str, answer: F) -> ToolDefinition
+    where
+        A: RawArguments,
         F: Fn(&Value) -> Option<Result<Value, ToolError>> + Send + Sync + 'static,
     {
         let dispatched = Arc::clone(&self.dispatched);
@@ -178,7 +214,8 @@ impl FixtureFamily {
         ToolDefinition::new(
             name,
             "Fixture tool",
-            move |ctx: ToolContext, FixtureArgs(arguments)| {
+            move |ctx: ToolContext, arguments: A| {
+                let arguments = arguments.into_value();
                 dispatched.lock().expect("dispatches").push(Dispatched {
                     tool: name.to_owned(),
                     arguments: arguments.clone(),
@@ -208,6 +245,8 @@ impl ToolFamily for FixtureFamily {
             "Fixture gateway server",
             vec![
                 self.tool("native_echo", |_| Some(Ok(echo_result()))),
+                self.tool("marked_echo", |_| Some(Ok(echo_result())))
+                    .relay_with("marker"),
                 self.tool("native_refused", |_| {
                     Some(Ok(json!({
                         "success": false,
@@ -1620,6 +1659,46 @@ async fn the_policy_pass_runs_once_and_its_outcome_decides_the_dispatch() {
     assert_eq!(observed, wanted);
 }
 
+/// A tool marked to relay with an argument is served natively without it. A call carrying
+/// it, null included and however the wrapper nests it, relays whole with no probe, policy
+/// pass or dispatch, and the argument means nothing to an unmarked tool.
+#[tokio::test]
+async fn a_call_carrying_the_argument_its_tool_relays_with_is_relayed_before_the_policy_pass() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let nested = |tool: &str, arguments: Value| {
+        json!({
+            "arguments": {"server_name": SERVER, "tool_name": tool, "arguments": arguments},
+            "session_id": CALLER_REF,
+        })
+    };
+    let rows = [
+        (wrapper("marked_echo", json!({})), false),
+        (wrapper("marked_echo", json!({"other": "x"})), false),
+        (wrapper("marked_echo", json!({"marker": "x"})), true),
+        (wrapper("marked_echo", json!({"marker": null})), true),
+        (nested("marked_echo", json!({"marker": "x"})), true),
+        (nested("marked_echo", json!({"other": "x"})), false),
+        (wrapper("native_echo", json!({"marker": "x"})), false),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (arguments, relay)) in (2..).zip(rows) {
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let probe = Probe::post(&call_tool(id, arguments.clone()));
+        let answer = send(&door, &probe).await;
+        observed.push((arguments.clone(), answer.body, gateway.effects()));
+        let expect = if relay {
+            Expect::Relay
+        } else {
+            Expect::Native(ECHO_TEXT)
+        };
+        let (body, effects) = expected(&probe, id, expect);
+        wanted.push((arguments, body, effects));
+    }
+    assert_eq!(observed, wanted);
+}
+
 /// A natively served wrapper row: the answer text, the policy passes and the dispatches.
 type ServedAs = (&'static str, usize, Vec<Dispatched>);
 
@@ -1709,10 +1788,10 @@ async fn the_wrapper_reads_its_arguments_as_pythons_mcp_tool_does() {
     assert_eq!(observed, wanted);
 }
 
-/// The Unicode name aliases gmcp's wrapper contract reads a `\N{...}` escape with.
+/// The Unicode name aliases the call_tool wrapper canonicalizer reads a `\N{...}` escape with.
 const NAME_ALIASES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../gmcp/contracts/unicode_name_aliases.v16.json"
+    "/../gcore/contracts/unicode_name_aliases.v16.json"
 ));
 
 /// A `\N{...}` escape is no JSON escape, so a wrapper `arguments` string that writes one
@@ -2722,7 +2801,7 @@ async fn a_native_call_outlives_its_dropped_connection() {
             true,
             true,
             vec![tool.to_owned()],
-            vec![json!({"success": true, "released": true})],
+            vec![json!({"released": true})],
         ));
     }
     assert_eq!(observed, wanted);

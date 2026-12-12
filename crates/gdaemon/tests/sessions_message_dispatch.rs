@@ -204,6 +204,10 @@ fn message_native_without_caller_refuses() -> anyhow::Result<()> {
         // verified caller, has no relay path; it must refuse before reading the probe.
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut Extensions::new(),
             pool,
         })?;

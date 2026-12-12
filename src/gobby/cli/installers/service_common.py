@@ -21,7 +21,7 @@ from psycopg_pool import PoolTimeout
 
 from gobby.config.bootstrap import BootstrapConfigError
 from gobby.config.logging import RUNTIME_LOG_FILENAME, resolved_log_path
-from gobby.paths import get_gobby_home
+from gobby.paths import get_gobby_home, get_package_root
 from gobby.storage.config_repository import ConfigRepositoryError
 from gobby.utils.native_bin import resolve_native_bin_or_default
 
@@ -46,15 +46,16 @@ LAUNCHD_LABEL = "com.gobby.daemon"
 LAUNCHD_PLIST_NAME = f"{LAUNCHD_LABEL}.plist"
 SYSTEMD_UNIT_NAME = "gobby-daemon.service"
 _LAUNCH_ENV_NAMES = frozenset(
-    {"GOBBY_SERVICE_LAUNCH", "GOBBY_SERVICE_NONCE", "GOBBY_BACKEND_COMMAND"}
+    {
+        "GOBBY_SERVICE_LAUNCH",
+        "GOBBY_SERVICE_NONCE",
+        "GOBBY_BACKEND_COMMAND",
+    }
 )
+_LAUNCH_ENV_PATTERN = "|".join(sorted(_LAUNCH_ENV_NAMES))
 _SYSTEMD_ENVIRONMENT_LINE = re.compile(r"^Environment=(.*)$", re.MULTILINE)
-_PLIST_ENV_KEY = re.compile(
-    r"<key>(GOBBY_SERVICE_LAUNCH|GOBBY_SERVICE_NONCE|GOBBY_BACKEND_COMMAND)</key>"
-)
-_CMD_SET_ASSIGNMENT = re.compile(
-    r'(?im)^set\s+"?(GOBBY_SERVICE_LAUNCH|GOBBY_SERVICE_NONCE|GOBBY_BACKEND_COMMAND)='
-)
+_PLIST_ENV_KEY = re.compile(rf"<key>({_LAUNCH_ENV_PATTERN})</key>")
+_CMD_SET_ASSIGNMENT = re.compile(rf'(?im)^set\s+"?({_LAUNCH_ENV_PATTERN})=')
 
 
 def _systemd_environment_keys(payload: str) -> set[str]:
@@ -87,6 +88,7 @@ def _render_template(template_name: str, **context: Any) -> str:
     env.filters["systemd_quote"] = _systemd_quote
     env.filters["cmd_env"] = _cmd_env
     template = env.get_template(template_name)
+    context["package_web_dir"] = str(get_package_root() / "ui" / "web")
     return template.render(**context)
 
 

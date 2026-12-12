@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "tasks.http-detail.foreign-object",
+      "surface": "HTTP GET /api/tasks/{task_id}",
+      "behaviour": "A browser confined to one project can read the detail of a task in another project in Python.",
+      "decision": "#25970",
+      "replacement": "HTTP 404 with {\"detail\":\"Not Found\"} for the foreign task."
+    },
+    {
+      "id": "tasks.http-comments.foreign-object",
+      "surface": "HTTP GET /api/tasks/{task_id}/comments",
+      "behaviour": "A browser confined to one project can list comments on a task in another project in Python.",
+      "decision": "#25970",
+      "replacement": "HTTP 404 with {\"detail\":\"Not Found\"} for the foreign task."
+    },
+    {
+      "id": "tasks.http-dependencies.foreign-root",
+      "surface": "HTTP GET /api/tasks/{task_id}/dependencies",
+      "behaviour": "A browser confined to one project can read dependencies rooted at a task in another project in Python.",
+      "decision": "#25970",
+      "replacement": "HTTP 404 with {\"detail\":\"Not Found\"} for the foreign root."
+    },
+    {
+      "id": "tasks.http-dependencies.foreign-branch",
+      "surface": "HTTP GET /api/tasks/{task_id}/dependencies",
+      "behaviour": "Python includes foreign nodes reachable from a local root through dependency edges when the browser is confined to the local project.",
+      "decision": "#25970",
+      "replacement": "HTTP 200 with the local root and the locally reachable nodes. Foreign nodes and their incident edges are excluded before traversal."
+    }
+  ]
+}

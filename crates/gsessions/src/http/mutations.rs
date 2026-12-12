@@ -20,8 +20,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
-    admit, admitted_body, control, detail, internal_error, json_response, project_from_cwd,
-    session_reply, truthy,
+    Stopped, admit, admitted_body, control, detail, internal_error, json_response,
+    project_from_cwd, session_reply, truthy,
 };
 use crate::events::StatusEffects;
 use crate::family::{SessionServices, SessionsHost};
@@ -420,7 +420,7 @@ fn text<'a>(body: &'a Map<String, Value>, field: &str) -> Option<&'a str> {
 }
 
 /// The project whose `.gobby/project.json` covers `cwd`, or the daemon's own directory.
-async fn project_of_directory(cwd: Option<&str>) -> Result<String, Box<Response<Body>>> {
+async fn project_of_directory(cwd: Option<&str>) -> Result<String, Stopped> {
     let directory = match cwd {
         Some(cwd) => PathBuf::from(cwd),
         None => std::env::current_dir().map_err(|_| internal_error())?,

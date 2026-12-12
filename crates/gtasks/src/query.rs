@@ -1,10 +1,70 @@
+use std::collections::HashMap;
+use std::fmt;
+
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use tokio_postgres::{Client, Error, GenericClient, IsolationLevel, Row};
 use uuid::Uuid;
 
 use crate::model::task_projections;
 use crate::ordering::{Key, hierarchy};
+
+/// Why the lineage of a task could not be read.
+#[derive(Debug)]
+pub enum TaskLineageError {
+    NotFound(Uuid),
+    Database(Error),
+}
+
+impl fmt::Display for TaskLineageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(task_id) => write!(formatter, "task {task_id} not found"),
+            Self::Database(error) => write!(formatter, "read task lineage: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TaskLineageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotFound(_) => None,
+            Self::Database(error) => Some(error),
+        }
+    }
+}
+
+/// Read the task ID followed by each distinct parent ID in traversal order.
+/// The chain ends at a null parent or a repeated ID. A dangling parent is
+/// included once, while a missing starting task returns `TaskLineageError::NotFound`.
+pub async fn task_lineage(
+    client: &impl GenericClient,
+    task_id: Uuid,
+) -> Result<Vec<Uuid>, TaskLineageError> {
+    let rows = client
+        .query(
+            "WITH RECURSIVE lineage(id, parent_task_id, visited, depth) AS (
+                SELECT id, parent_task_id, ARRAY[id], 0 FROM tasks WHERE id = $1
+                UNION ALL
+                SELECT lineage.parent_task_id, parent.parent_task_id,
+                       array_append(lineage.visited, lineage.parent_task_id), lineage.depth + 1
+                FROM lineage
+                LEFT JOIN tasks AS parent ON parent.id = lineage.parent_task_id
+                WHERE lineage.parent_task_id IS NOT NULL
+                  AND NOT (lineage.parent_task_id = ANY(lineage.visited))
+            )
+            SELECT id FROM lineage ORDER BY depth",
+            &[&task_id],
+        )
+        .await
+        .map_err(TaskLineageError::Database)?;
+    if rows.is_empty() {
+        return Err(TaskLineageError::NotFound(task_id));
+    }
+    rows.into_iter()
+        .map(|row| row.try_get(0).map_err(TaskLineageError::Database))
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 pub enum TaskQueue {
@@ -67,9 +127,10 @@ fn conditions() -> String {
         ))")
 }
 
-const BLOCKER: &str = "EXISTS (
-    SELECT 1 FROM task_dependencies d JOIN tasks blocker ON d.depends_on = blocker.id
-    WHERE d.task_id = t.id AND d.dep_type = 'blocks' AND blocker.closed_at IS NULL
+/// An edge `d` from task `t` to an open `blocker` that is not inside `t`'s own subtree.
+macro_rules! active_edge {
+    () => {
+        "d.dep_type = 'blocks' AND blocker.closed_at IS NULL
       AND NOT EXISTS (
         WITH RECURSIVE ancestors(ancestor_id, path, depth) AS (
           SELECT blocker.parent_task_id, ARRAY[blocker.id, blocker.parent_task_id], 1
@@ -81,8 +142,18 @@ const BLOCKER: &str = "EXISTS (
             AND NOT p.parent_task_id = ANY(a.path)
         )
         SELECT 1 FROM ancestors WHERE ancestor_id = t.id
-      )
-)";
+      )"
+    };
+}
+
+const BLOCKER: &str = concat!(
+    "EXISTS (
+    SELECT 1 FROM task_dependencies d JOIN tasks blocker ON d.depends_on = blocker.id
+    WHERE d.task_id = t.id AND ",
+    active_edge!(),
+    "
+)"
+);
 
 pub(crate) fn projected_state() -> String {
     format!(
@@ -193,7 +264,10 @@ fn db_page_size(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-async fn hydrate(client: &impl GenericClient, ids: &[Uuid]) -> Result<Vec<(Value, Value)>, Error> {
+pub(crate) async fn hydrate(
+    client: &impl GenericClient,
+    ids: &[Uuid],
+) -> Result<Vec<(Value, Value)>, Error> {
     let sql = format!(
         "SELECT t.*, ({}) AS projected_state
         FROM unnest($1::uuid[]) WITH ORDINALITY AS page(id, ordinal)
@@ -206,6 +280,49 @@ async fn hydrate(client: &impl GenericClient, ids: &[Uuid]) -> Result<Vec<(Value
         .iter()
         .map(task_projections)
         .collect()
+}
+
+/// Each task's open blockers as `[ref, title]` pairs in blocker id order
+/// (`storage/tasks/_blocking.py:29-67`). A blocker without a number is named by its full id.
+pub(crate) async fn active_blockers(
+    client: &Client,
+    ids: &[String],
+) -> Result<HashMap<String, Vec<Value>>, Error> {
+    const SQL: &str = concat!(
+        "SELECT DISTINCT t.id::text, blocker.id, blocker.seq_num, blocker.title
+        FROM tasks t JOIN task_dependencies d ON d.task_id = t.id
+        JOIN tasks blocker ON d.depends_on = blocker.id
+        WHERE t.id = ANY($1::text[]::uuid[]) AND ",
+        active_edge!(),
+        " ORDER BY blocker.id"
+    );
+    let mut blockers: HashMap<String, Vec<Value>> = HashMap::new();
+    for row in client.query(SQL, &[&ids]).await? {
+        let id: Uuid = row.try_get(1)?;
+        let reference = match row.try_get::<_, Option<i32>>(2)? {
+            Some(number) if number != 0 => format!("#{number}"),
+            _ => id.to_string(),
+        };
+        let blocker = json!([reference, row.try_get::<_, String>(3)?]);
+        blockers.entry(row.try_get(0)?).or_default().push(blocker);
+    }
+    Ok(blockers)
+}
+
+/// The count of a project's tasks in each state (`storage/tasks/_aggregates.py:108-134`).
+pub(crate) async fn count_by_state(client: &Client, project: &str) -> Result<Value, Error> {
+    let sql = format!(
+        "SELECT ({}) AS projected_state, count(*) FROM tasks t
+        WHERE t.project_id = $1::text::uuid GROUP BY projected_state",
+        projected_state()
+    );
+    let counts = client
+        .query(&sql, &[&project])
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, json!(row.try_get::<_, i64>(1)?))))
+        .collect::<Result<Map<String, Value>, Error>>()?;
+    Ok(Value::Object(counts))
 }
 
 pub async fn list_task_ids(
@@ -221,6 +338,50 @@ pub async fn list_task_ids(
     Ok(ids.into_iter().map(|id| id.to_string()).collect())
 }
 
+/// The filters of a ready or blocked listing. An empty text is no filter, as Python reads
+/// it, and no project is every project.
+#[derive(Default, Clone, Copy)]
+pub struct QueueFilters<'a> {
+    pub project: Option<&'a str>,
+    pub parent: Option<&'a str>,
+    pub priority: Option<i32>,
+    pub task_type: Option<&'a str>,
+}
+
+/// One hydrated page of a ready or blocked listing with the count of every match, read in
+/// one snapshot (`storage/tasks/_queries.py:429-527`, `_aggregates.py:200-238`). `limit`
+/// slices as Python does: 0 is no limit, and a negative one drops that many from the end.
+pub async fn queue_page(
+    client: &mut Client,
+    queue: TaskQueue,
+    filters: &QueueFilters<'_>,
+    limit: i64,
+    offset: usize,
+) -> Result<TaskPage, Error> {
+    let transaction = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await?;
+    let ordered = queue_order(&transaction, queue, filters).await?;
+    let size = usize::try_from(limit.unsigned_abs()).unwrap_or(usize::MAX);
+    let end = match limit {
+        0 => ordered.len(),
+        1.. => ordered.len().min(offset.saturating_add(size)),
+        // A negative limit past `offset` is a negative slice end, counted from the last row.
+        _ if size > offset => ordered.len().saturating_sub(size - offset),
+        _ => offset - size,
+    };
+    let page = ordered.get(offset..end).unwrap_or_default();
+    let rows = hydrate(&transaction, page).await?;
+    transaction.commit().await?;
+    Ok(TaskPage {
+        rows,
+        total: i64::try_from(ordered.len()).unwrap_or(i64::MAX),
+    })
+}
+
 pub async fn queue_task_ids(
     client: &Client,
     project: &str,
@@ -228,31 +389,61 @@ pub async fn queue_task_ids(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<String>, Error> {
-    let state = projected_state();
-    let ready = format!(
-        "WITH RECURSIVE ready_tasks(id, path, depth) AS (
-        SELECT t.id, ARRAY[t.id], 0 FROM tasks t
-        WHERE t.parent_task_id IS NULL AND ({state}) IN ('open', 'in_progress')
-        UNION ALL
-        SELECT t.id, rt.path || t.id, rt.depth + 1 FROM tasks t
-        JOIN ready_tasks rt ON t.parent_task_id = rt.id
-        WHERE ({state}) IN ('open', 'in_progress') AND rt.depth < 100 AND NOT t.id = ANY(rt.path)
-    ),"
-    );
-    let blocked = format!(
-        "SELECT t.id, t.parent_task_id, t.priority, t.created_at FROM tasks t
-        WHERE t.project_id = $1::text::uuid AND ({state}) = 'blocked'"
-    );
-    let (prefix, matching) = match queue {
-        TaskQueue::Ready => (
-            ready.as_str(),
-            "SELECT t.id, t.parent_task_id, t.priority, t.created_at FROM tasks t
-            JOIN ready_tasks rt ON t.id = rt.id WHERE t.project_id = $1::text::uuid",
-        ),
-        TaskQueue::Blocked => ("", blocked.as_str()),
+    let filters = QueueFilters {
+        project: Some(project),
+        ..QueueFilters::default()
     };
-    let ids = hierarchy_page(client, prefix, matching, &[&project], limit, offset).await?;
-    Ok(ids.into_iter().map(|id| id.to_string()).collect())
+    let ids = queue_order(client, queue, &filters).await?;
+    Ok(ids
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(Uuid::to_string)
+        .collect())
+}
+
+/// Every match of `filters` in a queue, in hierarchy order.
+pub(crate) async fn queue_order(
+    client: &impl GenericClient,
+    queue: TaskQueue,
+    filters: &QueueFilters<'_>,
+) -> Result<Vec<Uuid>, Error> {
+    let state = projected_state();
+    let (prefix, source) = match queue {
+        TaskQueue::Ready => (
+            format!(
+                "WITH RECURSIVE ready_tasks(id, path, depth) AS (
+                SELECT t.id, ARRAY[t.id], 0 FROM tasks t
+                WHERE t.parent_task_id IS NULL AND ({state}) IN ('open', 'in_progress')
+                UNION ALL
+                SELECT t.id, rt.path || t.id, rt.depth + 1 FROM tasks t
+                JOIN ready_tasks rt ON t.parent_task_id = rt.id
+                WHERE ({state}) IN ('open', 'in_progress')
+                  AND rt.depth < 100 AND NOT t.id = ANY(rt.path)
+                ),"
+            ),
+            "JOIN ready_tasks rt ON t.id = rt.id WHERE TRUE".to_owned(),
+        ),
+        TaskQueue::Blocked => (String::new(), format!("WHERE ({state}) = 'blocked'")),
+    };
+    let matching = format!(
+        "SELECT t.id, t.parent_task_id, t.priority, t.created_at FROM tasks t {source}
+         AND ($1::text IS NULL OR t.project_id = $1::text::uuid)
+         AND ($2::text IS NULL OR t.parent_task_id = $2::text::uuid)
+         AND ($3::integer IS NULL OR t.priority = $3)
+         AND ($4::text IS NULL OR t.task_type = $4)"
+    );
+    let [project, parent, task_type] = [filters.project, filters.parent, filters.task_type]
+        .map(|value| value.filter(|text| !text.is_empty()));
+    hierarchy_page(
+        client,
+        &prefix,
+        &matching,
+        &[&project, &parent, &filters.priority, &task_type],
+        usize::MAX,
+        0,
+    )
+    .await
 }
 
 async fn hierarchy_page(

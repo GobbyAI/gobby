@@ -33,10 +33,10 @@ pub struct SessionServices {
     home: PathBuf,
     sink: StatusSink,
     repair: Option<Arc<NativeTerminalRepairPort>>,
-    composer_release: Option<Arc<ComposerReleasePort>>,
-    publisher: Arc<dyn FramePublisher>,
     transcripts: Option<Arc<TranscriptHost>>,
     config: watch::Receiver<ConfigEpoch>,
+    composer_release: Option<Arc<ComposerReleasePort>>,
+    publisher: Arc<dyn FramePublisher>,
 }
 
 impl SessionServices {
@@ -55,10 +55,10 @@ impl SessionServices {
             home: ctx.home().to_path_buf(),
             sink,
             repair: ctx.extension::<NativeTerminalRepairPort>(),
-            composer_release: ctx.extension::<ComposerReleasePort>(),
-            publisher,
             transcripts: ctx.extension::<TranscriptHost>(),
             config: ctx.subscribe_config(),
+            composer_release: ctx.extension::<ComposerReleasePort>(),
+            publisher,
         })
     }
 
@@ -77,6 +77,16 @@ impl SessionServices {
     /// `None` until the terminal owner publishes it.
     pub(crate) fn terminal_repair(&self) -> Option<&NativeTerminalRepairPort> {
         self.repair.as_deref()
+    }
+
+    /// `None` until the daemon inserts the transcript host.
+    pub(crate) fn transcripts(&self) -> Option<Arc<TranscriptHost>> {
+        self.transcripts.clone()
+    }
+
+    /// The configuration published now.
+    pub(crate) fn config_epoch(&self) -> ConfigEpoch {
+        self.config.borrow().clone()
     }
 
     pub(crate) fn composer_release(&self) -> Option<&ComposerReleasePort> {
@@ -110,16 +120,6 @@ impl SessionServices {
             message["project_id"] = json!(project_id);
         }
         publish_frame(self.publisher.as_ref(), &message);
-    }
-
-    /// `None` until the daemon inserts the transcript host.
-    pub(crate) fn transcripts(&self) -> Option<Arc<TranscriptHost>> {
-        self.transcripts.clone()
-    }
-
-    /// The configuration published now.
-    pub(crate) fn config_epoch(&self) -> ConfigEpoch {
-        self.config.borrow().clone()
     }
 }
 
