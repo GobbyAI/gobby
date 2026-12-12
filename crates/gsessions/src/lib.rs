@@ -1,5 +1,6 @@
 //! Session records and the Sessions route family.
 
+mod browser;
 mod claim_hold;
 pub mod clear_lineage;
 pub mod composer;
@@ -21,11 +22,16 @@ pub mod lineage;
 pub mod list;
 pub mod lookup;
 pub mod mcp;
+pub mod message_search;
+pub mod messages;
 pub mod model;
 pub mod mutate;
+pub mod open_tool_errors;
 mod operator;
 pub mod owner;
 pub mod ports;
+pub mod processor;
+mod processor_transcripts;
 pub mod progress;
 pub mod readonly_guard;
 mod readonly_params;
@@ -33,15 +39,20 @@ pub mod readonly_query;
 mod readonly_values;
 pub mod refs;
 pub mod register;
+mod rendered;
 pub mod status_line;
 pub mod stop;
 mod stop_ws;
 pub mod store;
+pub mod tail_cursor;
 pub mod terminal_kill;
+pub mod token_events;
+pub mod transcript_mirror;
 pub mod transcript_restore;
 pub mod transcript_service;
 mod transcript_store;
 pub mod transcripts;
+pub mod turn_interrupt;
 pub mod usage;
 pub mod variables;
 

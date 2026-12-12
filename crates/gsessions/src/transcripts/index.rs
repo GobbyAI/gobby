@@ -120,10 +120,13 @@ pub(super) fn mtime_ns(metadata: &Metadata) -> io::Result<i64> {
 }
 
 pub(super) fn check_snapshot(path: &Path, before: &Metadata) -> io::Result<()> {
-    let after = open_regular_io(path)?.metadata()?;
+    check_same_snapshot(before, &open_regular_io(path)?.metadata()?)
+}
+
+pub(super) fn check_same_snapshot(before: &Metadata, after: &Metadata) -> io::Result<()> {
     if before.len() != after.len()
         || before.modified()? != after.modified()?
-        || file_identity(before) != file_identity(&after)
+        || file_identity(before) != file_identity(after)
     {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -134,13 +137,13 @@ pub(super) fn check_snapshot(path: &Path, before: &Metadata) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-pub(super) fn file_identity(metadata: &Metadata) -> (u64, u64) {
+pub(crate) fn file_identity(metadata: &Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (metadata.dev(), metadata.ino())
 }
 
 #[cfg(not(unix))]
-pub(super) fn file_identity(_metadata: &Metadata) -> (u64, u64) {
+pub(crate) fn file_identity(_metadata: &Metadata) -> (u64, u64) {
     (0, 0)
 }
 
