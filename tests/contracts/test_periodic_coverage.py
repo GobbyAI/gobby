@@ -37,6 +37,7 @@ def test_worker_steps_match_the_loop_list() -> None:
     owner.http_server.services.provider_capability_service = Mock(spec=CapabilityRefreshCoordinator)
     owner.http_server.services.provider_capability_service._interval_seconds = 3600
     active = owner.config_runtime.capture.return_value.snapshot.active
+    active.code_index.maintenance_interval_seconds = 3600
     active.code_index.symbol_summary.enabled = False
     active.code_index.community_label.enabled = False
     groups = build_groups(owner)

@@ -81,9 +81,11 @@ pub fn deny() -> PreToolCallback {
 
 pub fn supervisor() -> SupervisorCommand {
     SupervisorCommand {
-        executable: PathBuf::from(
-            std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR").expect("supervisor fixture path"),
-        ),
+        executable: PathBuf::from(std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR").expect(
+            "GOBBY_TEST_ACP_SUPERVISOR names the acp_supervisor_fixture test binary; cargo \
+             nextest sets it through the gcore-child-fixtures setup script in \
+             .config/nextest.toml",
+        )),
         dispatch_arg: "--acp-supervisor".into(),
     }
 }

@@ -14,7 +14,19 @@
 
 mod adapters;
 #[cfg(unix)]
+mod admin_auth_binding;
+#[cfg(unix)]
 mod admin_lifecycle;
+#[cfg(test)]
+mod auth_bootstrap;
+#[cfg(test)]
+mod auth_keys;
+#[cfg(test)]
+mod auth_login;
+#[cfg(test)]
+mod auth_sign_in;
+#[cfg(test)]
+mod auth_status;
 mod b64_json;
 mod backend;
 pub(crate) mod body_placeholders;
@@ -730,7 +742,7 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 /// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
 /// `@pattern@` sits inside a string, not as the whole of it, and is expanded by
 /// [`with_pattern_samples`] instead.
-fn expanded(value: Value, window: &Window) -> Value {
+pub(crate) fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
 }
@@ -901,7 +913,11 @@ async fn assert_v2_proxy_cases<'a>(cases: impl IntoIterator<Item = &'a Case>) {
 async fn v2_down_cases_in_process() {
     let cases = proxied_cases(&v2_manifest());
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
-    assert_eq!(down.len(), 9, "the v2 corpus has nine backend-down cases");
+    assert_eq!(
+        down.len(),
+        11,
+        "the v2 corpus has eleven backend-down cases"
+    );
     assert_v2_proxy_cases(down).await;
 }
 
@@ -909,7 +925,7 @@ async fn v2_down_cases_in_process() {
 async fn v2_proxy_driver_replay() {
     let cases = proxied_cases(&v2_manifest());
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
-    assert_eq!(cases.len(), 22, "the v2 corpus has twenty-two cases");
+    assert_eq!(cases.len(), 25, "the v2 corpus has twenty-five cases");
     assert_v2_proxy_cases(&cases).await;
 }
 

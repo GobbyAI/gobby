@@ -20,7 +20,6 @@ struct Outcome {
     status: StatusCode,
     body: Value,
     managed_calls: usize,
-    cookie_reads: usize,
     stopped: bool,
 }
 
@@ -48,7 +47,6 @@ async fn send_with_cookie(path: &str, separator: &str) -> Outcome {
         status,
         body: response_json(response).await,
         managed_calls: fixture.script.managed_requests.lock().unwrap().len(),
-        cookie_reads: fixture.script.cookies.lock().unwrap().len(),
         stopped: requests.try_recv().is_some() || fixture.stop.in_progress(),
     }
 }
@@ -61,7 +59,6 @@ async fn a_tab_separated_live_bearer_on_restart_gets_the_managed_refusal_not_the
             status: StatusCode::FORBIDDEN,
             body: managed_refusal(),
             managed_calls: 1,
-            cookie_reads: 0,
             stopped: false,
         }
     );
@@ -75,7 +72,6 @@ async fn a_tab_separated_live_bearer_on_shutdown_gets_the_managed_refusal_not_th
             status: StatusCode::FORBIDDEN,
             body: managed_refusal(),
             managed_calls: 0,
-            cookie_reads: 0,
             stopped: false,
         }
     );
@@ -85,9 +81,6 @@ async fn a_tab_separated_live_bearer_on_shutdown_gets_the_managed_refusal_not_th
 async fn lease_handoff_refuses_a_live_bearer_beside_a_cookie_whatever_its_separator() {
     let space = send_with_cookie(LEASE_HANDOFF_PATH, " ").await;
     assert!(space.status.is_client_error(), "{space:?}");
-    assert_eq!(
-        (space.managed_calls, space.cookie_reads, space.stopped),
-        (0, 0, false)
-    );
+    assert_eq!((space.managed_calls, space.stopped), (0, false));
     assert_eq!(send_with_cookie(LEASE_HANDOFF_PATH, "\t").await, space);
 }

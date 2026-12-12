@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, Response, StatusCode, Uri};
+use axum::http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -866,6 +866,84 @@ async fn a_class_b_request_without_host_reads_the_connection_local_address() {
     ];
     assert_eq!(actual, ["native".to_owned(), AUTHORITY_REFUSED.to_owned()]);
     assert_eq!(table.hits(), 1);
+    assert_eq!(forwarded(&seen), []);
+}
+
+/// A `Host` with a scoped IPv6 address or with whitespace in it is not usable, so the class B
+/// decision reads the listener's address instead and never asks whether that host is loopback.
+/// A `%` in a name is usable, and the name is no loopback host.
+///
+/// The answers are those of `AuthService.authenticate`
+/// (`src/gobby/servers/auth_service.py:298-320`) for the same header bytes and listener, with
+/// `request.url` built by Starlette 1.10.0, whose `_HOST_RE` refuses a `%` inside brackets and
+/// any whitespace.
+///
+/// This test pins behaviour that already holds. It fails when `hostname` trims the header
+/// before parsing it, and when `ipv6_literal` lets a scope through.
+#[tokio::test]
+async fn a_class_b_host_with_a_scope_or_whitespace_reads_the_listener_address() {
+    let (backend, seen) = recording_backend().await;
+    let table = api_table_family();
+    let families: [&'static dyn RouteFamily<FrontDoorState>; 1] = [table];
+    let registry = native_registry();
+    let liveness = Arc::new(Liveness::new(true));
+    let cookie = format!("gobby_session={}", registry.mint(USER, &claims()));
+    let door = native_door(backend, None, &families, &registry, &liveness);
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 60887));
+    let remote = SocketAddr::from(([10, 0, 0, 5], 60887));
+
+    // The header, then Python's answer on a loopback listener and on a remote one.
+    let cases: [(&[u8], bool, bool); 20] = [
+        // Unusable: the listener decides.
+        (b"[::1%x]:60887", true, false),
+        (b"[::1%25x]:60887", true, false),
+        (b"[::1%x]", true, false),
+        (b"[::1%25lo0]", true, false),
+        (b"::1%x", true, false),
+        (b"::1%25x:60887", true, false),
+        (b"[::2%x]:60887", true, false),
+        (b" [::1]:60887", true, false),
+        (b"[::1]:60887 ", true, false),
+        (b"\t127.0.0.1:60887\t", true, false),
+        (b" localhost ", true, false),
+        (b"localhost :60887", true, false),
+        (b"\xa0localhost\xa0", true, false),
+        (b" gobby.example ", true, false),
+        // Usable: the header decides.
+        (b"127.0.0.1%x", false, false),
+        (b"127.0.0.1%25x:60887", false, false),
+        (b"localhost%20", false, false),
+        (b"gobby.example", false, false),
+        (b"[::1]:60887", true, true),
+        (b"[::ffff:127.0.0.1]:60887", true, true),
+    ];
+    let answer = |admitted: bool| {
+        if admitted {
+            "native"
+        } else {
+            AUTHORITY_REFUSED
+        }
+    };
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (host, on_loopback, on_remote) in cases {
+        for (listener, admitted) in [(loopback, on_loopback), (remote, on_remote)] {
+            let mut sent = request(
+                Method::GET,
+                "/api/class-b-table/item",
+                &[("cookie", cookie.as_str())],
+            );
+            sent.headers_mut().insert(
+                HOST.0,
+                HeaderValue::from_bytes(host).expect("a host header value"),
+            );
+            sent.extensions_mut().insert(LocalAddress(listener));
+            let label = host.escape_ascii().to_string();
+            actual.push((label.clone(), listener, outcome(&door, sent).await));
+            expected.push((label, listener, answer(admitted).to_owned()));
+        }
+    }
+    assert_eq!(actual, expected);
     assert_eq!(forwarded(&seen), []);
 }
 

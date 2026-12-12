@@ -11,12 +11,17 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::http::Request;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
+use gobby_cron::family::CRON;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::compare::{Outcome, Record, log_path};
+use gobby_daemon::front_door::health::HealthFamily;
 use gobby_daemon::front_door::routes::FAMILIES;
-use gobby_test_support::corpus_v2::{load_all_cases, load_manifest, request_target};
+use gobby_test_support::corpus_v2::{
+    cite_http_fixtures, load_all_cases, load_manifest, request_target,
+};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -30,6 +35,11 @@ use super::backend::{Backends, Leg, native_family, read_records, start_listener_
 use super::body_placeholders::holds_body_placeholders;
 use super::corpus::{Case, Kind, parse_case};
 use super::differential::recorded_target_task;
+
+/// The front-door families whose corpus cases this fixture serves without a database: cron
+/// (`cron_list_missing_auth` refuses before any read) and health.
+pub(super) const SOAK_FIXTURE_FAMILIES: &[&dyn RouteFamily<FrontDoorState>] =
+    &[&CRON, &HealthFamily];
 
 /// The sidecar the run writes into its home: one JSON line per iteration.
 pub const SIDECAR_FILE: &str = "soak.jsonl";
@@ -46,6 +56,11 @@ pub const REASON_NO_RECORDING: &str = "the case has no recorded response";
 /// serves the recording as held and observes no answer to contract, so it never runs such a case.
 pub const REASON_BODY_PLACEHOLDER: &str =
     "the case holds a body placeholder, which a soak leg would send as held";
+/// The case cites a waiver, committed or a D48 fixture copy under
+/// tests/contracts/fixtures/http_cited: its native answer differs from the recording by decision,
+/// so scoring it would put a known diff in a match-only window.
+pub const REASON_WAIVED: &str =
+    "the case cites a parity waiver: its native answer differs by decision";
 
 /// The longest one request of a leg may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -289,9 +304,12 @@ fn exclusion(
     if !matches!(method(case).as_str(), "GET" | "HEAD") {
         return Some(REASON_NON_GET);
     }
+    if case.waiver.is_some() {
+        return Some(REASON_WAIVED);
+    }
     let target = target(case);
-    let claimed =
-        native_family(families, &case.family).is_ok_and(|family| claims_path(family, &target));
+    let claimed = native_family(families, &case.family)
+        .is_ok_and(|family| claims_request(family, &method(case), &target));
     if !claimed {
         return Some(REASON_NO_NATIVE);
     }
@@ -304,15 +322,29 @@ fn exclusion(
     None
 }
 
-/// Whether the family's prefixes claim the path, matching whole segments as the front door does.
-fn claims_path(family: &dyn RouteFamily<FrontDoorState>, target: &str) -> bool {
+/// Whether the family claims the anonymous request sent by the soak's `send` helper.
+fn claims_request(family: &dyn RouteFamily<FrontDoorState>, method: &str, target: &str) -> bool {
     let path = target.split('?').next().unwrap_or_default();
-    family.prefixes().iter().any(|prefix| {
+    let in_prefix = family.prefixes().iter().any(|prefix| {
         path == *prefix
             || path
                 .strip_prefix(*prefix)
                 .is_some_and(|rest| rest.starts_with('/'))
-    })
+    });
+    if !in_prefix {
+        return false;
+    }
+    let Ok(request) = Request::builder()
+        .method(method)
+        .uri(target)
+        .header("host", "localhost")
+        .header("connection", "close")
+        .body(())
+    else {
+        return false;
+    };
+    let (parts, _) = request.into_parts();
+    family.claims(&parts)
 }
 
 fn method(case: &Case) -> String {
@@ -433,7 +465,9 @@ fn now_seconds() -> i64 {
 
 fn corpus() -> Vec<Case> {
     let manifest = load_manifest();
-    load_all_cases(&manifest)
+    let mut cases = load_all_cases(&manifest);
+    cite_http_fixtures(&mut cases);
+    cases
         .iter()
         .map(|document| parse_case(document).expect("v2 case parses"))
         .collect()
@@ -505,7 +539,7 @@ fn order_depends_on_the_seed_and_the_iteration() {
 #[test]
 fn expected_counts_are_the_case_list_minus_the_excluded_set() {
     let cases = corpus();
-    let (scored, excluded) = partition(&cases, FAMILIES);
+    let (scored, excluded) = partition(&cases, SOAK_FIXTURE_FAMILIES);
     let mut names: Vec<&str> = scored.iter().map(|case| case.name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(
@@ -514,28 +548,60 @@ fn expected_counts_are_the_case_list_minus_the_excluded_set() {
     );
     assert_eq!(scored.len() + excluded.len(), cases.len());
     assert_eq!(expected_counts(&scored, 5), scored_counts(5));
+
+    let (scored, excluded) = partition(&cases, FAMILIES);
+    assert!(excluded.iter().any(
+        |entry| entry.case == "sessions_list_missing_auth" && entry.reason == REASON_NO_NATIVE
+    ));
+    assert!(
+        scored
+            .iter()
+            .any(|case| case.name == "sessions_stop_status_missing_auth")
+    );
 }
 
 #[test]
 fn excluded_cases_are_listed_with_their_reason() {
     let cases = corpus();
-    let (_, excluded) = partition(&cases, FAMILIES);
+    let (_, excluded) = partition(&cases, SOAK_FIXTURE_FAMILIES);
     assert_eq!(
         excluded.len(),
-        19,
-        "22 v2 cases minus the three scored cases"
+        22,
+        "25 v2 cases minus the two health cases and cron_list_missing_auth"
     );
-    let by_name: BTreeMap<&str, &Excluded> = excluded
+    let expected: BTreeMap<_, _> = cases
         .iter()
-        .map(|entry| (entry.case.as_str(), entry))
+        .filter(|case| {
+            !matches!(
+                case.name.as_str(),
+                "cron_list_missing_auth" | "health_backend_down" | "health_ok"
+            )
+        })
+        .map(|case| {
+            let reason = match method(case).as_str() {
+                "GET" | "HEAD" if case.waiver.is_some() => REASON_WAIVED,
+                "GET" | "HEAD" => REASON_NO_NATIVE,
+                _ => REASON_NON_GET,
+            };
+            (case.name.as_str(), reason)
+        })
         .collect();
-    assert_eq!(by_name["tasks_list"].reason, REASON_NO_NATIVE);
-    assert_eq!(by_name["terminal_backend_down"].reason, REASON_NO_NATIVE);
-    assert_eq!(by_name["hooks_execute_ok"].reason, REASON_NON_GET);
-    assert_eq!(
-        by_name["startup_progress_backend_down"].reason,
-        REASON_NON_GET
-    );
+    let by_name: BTreeMap<_, _> = excluded
+        .iter()
+        .map(|entry| (entry.case.as_str(), entry.reason))
+        .collect();
+    assert_eq!(by_name.len(), excluded.len());
+    assert_eq!(by_name, expected);
+    assert_eq!(by_name["tasks_list"], REASON_NO_NATIVE);
+    // A new waiver on a scored case changes this list on purpose.
+    let waived: Vec<&str> = excluded
+        .iter()
+        .filter(|entry| entry.reason == REASON_WAIVED)
+        .map(|entry| entry.case.as_str())
+        .collect();
+    assert_eq!(waived, ["terminal_backend_down"]);
+    assert_eq!(by_name["hooks_execute_ok"], REASON_NON_GET);
+    assert_eq!(by_name["startup_progress_backend_down"], REASON_NON_GET);
 }
 
 #[test]
@@ -651,7 +717,7 @@ async fn a_run_scores_every_scored_case_as_match() {
     let cases = corpus();
     let run = Soak {
         cases: &cases,
-        families: FAMILIES,
+        families: SOAK_FIXTURE_FAMILIES,
         seed: SEED,
         hours: 1.0,
         iterations: Some(2),
@@ -679,12 +745,21 @@ async fn a_run_scores_every_scored_case_as_match() {
 async fn a_dropped_record_fails_the_run() {
     let home = tempfile::tempdir().expect("home");
     let cases = corpus();
-    let mut drop_last = |iteration: u64, iteration_home: &Path| {
+    let mut drop_health = |iteration: u64, iteration_home: &Path| {
         if iteration == 0 {
             let path = gobby_daemon::front_door::compare::log_path(iteration_home);
             let text = std::fs::read_to_string(&path).expect("iteration log");
             let mut lines: Vec<&str> = text.lines().collect();
-            lines.pop();
+            let index = lines
+                .iter()
+                .position(|line| {
+                    serde_json::from_str::<Record>(line)
+                        .expect("compare record")
+                        .family
+                        == "health"
+                })
+                .expect("a health record");
+            lines.remove(index);
             let kept = lines.join("\n") + "\n";
             std::fs::write(&path, kept).expect("drop a record");
         }
@@ -697,11 +772,11 @@ async fn a_dropped_record_fails_the_run() {
         iterations: Some(2),
         home: home.path(),
     }
-    .run_with_hook(&mut drop_last)
+    .run_with_hook(&mut drop_health)
     .await
     .expect_err("a dropped record must fail the run");
     assert!(
-        matches!(error, SoakError::Count { iteration: 0, .. }),
+        matches!(error, SoakError::Count { iteration: 0, ref family, expected: 2, recorded: 1 } if family == "health"),
         "got {error}"
     );
 }
@@ -713,7 +788,7 @@ async fn runs_until_budget() {
     let budget = 0.001 * 3600.0;
     let run = Soak {
         cases: &cases,
-        families: FAMILIES,
+        families: SOAK_FIXTURE_FAMILIES,
         seed: SEED,
         hours: 0.001,
         iterations: None,

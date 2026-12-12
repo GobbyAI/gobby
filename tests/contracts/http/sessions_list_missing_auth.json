@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "name": "sessions_list_missing_auth",
+  "family": "sessions",
+  "backend": "up",
+  "credential": "none",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

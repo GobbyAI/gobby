@@ -367,7 +367,7 @@ fn retire_replaced_versions(
     Ok(outcome)
 }
 
-fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
+pub(crate) fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
     code_graph::require_graph_reads(ctx)?;
     // Held for the whole clear, so no store snapshot forks under its delete batches.
     let mut hold = SnapshotHold::acquire(ctx, None)?;
@@ -401,7 +401,7 @@ fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
     ))
 }
 
-fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
+pub(crate) fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
     code_graph::require_graph_reads(ctx)?;
     // Held across the file re-sync and the orphan sweep; its heartbeat keeps it alive between.
     let mut hold = SnapshotHold::acquire(ctx, None)?;
@@ -417,8 +417,12 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
     code_graph::with_code_graph(ctx, |graph| {
         for file_path in &file_paths {
             hold.ensure(None)?;
-            let attempt = match db::mark_graph_sync_attempted(&mut conn, &ctx.project_id, file_path)
-            {
+            let attempt = match db::mark_machine_graph_sync_attempted(
+                &mut conn,
+                &ctx.machine_id,
+                &ctx.project_id,
+                file_path,
+            ) {
                 Ok(Some(attempt)) => attempt,
                 Ok(None) => {
                     files_skipped += 1;
@@ -440,7 +444,12 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
             };
 
             let synced_symbols = match (|| -> anyhow::Result<usize> {
-                let facts = db::read_graph_file_facts(&mut conn, &ctx.project_id, file_path)?;
+                let facts = db::read_machine_graph_file_facts(
+                    &mut conn,
+                    &ctx.machine_id,
+                    &ctx.project_id,
+                    file_path,
+                )?;
                 if has_no_graph_facts(
                     &facts.imports,
                     &facts.definitions,
@@ -448,8 +457,9 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
                     &facts.inheritance,
                 ) {
                     graph.sync_no_fact_file(&facts.file_path, &facts.content_hash)?;
-                    db::mark_graph_synced(
+                    db::mark_machine_graph_synced(
                         &mut conn,
+                        &ctx.machine_id,
                         &ctx.project_id,
                         file_path,
                         &attempt.content_hash,
@@ -466,8 +476,9 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
                     &facts.inheritance,
                     false,
                 )?;
-                db::mark_graph_synced(
+                db::mark_machine_graph_synced(
                     &mut conn,
+                    &ctx.machine_id,
                     &ctx.project_id,
                     file_path,
                     &attempt.content_hash,
