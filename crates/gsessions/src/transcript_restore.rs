@@ -72,6 +72,15 @@ pub enum RestoreError {
     Io(#[source] io::Error),
 }
 
+/// Back up a transcript to an archive. This is not implemented yet.
+pub fn backup_transcript(
+    _external_id: &str,
+    _transcript_path: &Path,
+    _archive_dir: &Path,
+) -> Option<PathBuf> {
+    None
+}
+
 /// Restore `archive` to `destination`, leaving no partial or staged file on any failure.
 pub fn restore_transcript(
     archive: &Path,
