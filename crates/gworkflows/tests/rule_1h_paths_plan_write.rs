@@ -662,3 +662,65 @@ fn node_plan_write_uses_only_resolved_node_targets_and_roots() {
         ),
     ]);
 }
+
+struct NodeWithRootFailure {
+    unavailable: bool,
+    backend: Node,
+}
+
+impl NodeCheckoutBackend for NodeWithRootFailure {
+    fn read(&mut self, machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        if self.unavailable
+            && let NodeRequest::Files { paths, .. } = &request
+            && paths.iter().any(|path| path == "/node/home/.inactive")
+        {
+            return Err(NodeReadError::TransportClosed);
+        }
+        self.backend.read(machine, request)
+    }
+}
+
+#[test]
+fn node_plan_write_requires_available_roots_even_without_scratch() {
+    let host = PathHost {
+        plan_project_path: Some("/node/work".into()),
+        plan_provider_dirs: dirs(),
+        ..PathHost::default()
+    };
+    let answer = |unavailable, provider| {
+        let checkout = LocalCheckout::default();
+        let mut node = NodeWithRootFailure {
+            unavailable,
+            backend: Node::default(),
+        };
+        let mut reads = CheckoutReads::new(
+            EpochScope::Remote(MACHINE),
+            "/node/work",
+            &checkout,
+            &mut node,
+        );
+        call_path_helper(
+            &mut reads,
+            &host,
+            &mut NativeCompiler,
+            PLAN_WRITE,
+            &write(
+                input("/node/home/.active/project/.gobby/plans/current.md"),
+                provider,
+                false,
+            ),
+        )
+    };
+    check([
+        (
+            "node plan with an unavailable provider root",
+            answer(true, "active"),
+            Some(false),
+        ),
+        (
+            "node plan with an unknown provider",
+            answer(false, "unknown"),
+            Some(true),
+        ),
+    ]);
+}
