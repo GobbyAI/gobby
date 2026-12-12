@@ -882,11 +882,20 @@ fn skill_step_refusal_names_the_missing_skills() {
         // The other list variable, with a repeated name and a value that is not text.
         (
             json!([]),
-            "len(vars.get(\"additional_skills\", [])) == 0",
+            "len(vars.additional_skills) == 0",
             json!({"additional_skills": ["weaving", 7, "weaving"]}),
             none.clone(),
             "get_skill(name=\"weaving\")\n",
             load_one("weaving"),
+        ),
+        // Read through `vars.get`, the same list declares nothing (skill_load_guidance.py:19-21).
+        (
+            json!([]),
+            "len(vars.get(\"additional_skills\", [])) == 0",
+            json!({"additional_skills": ["weaving"]}),
+            none.clone(),
+            "",
+            load_one("<skill-name>"),
         ),
         // A file handler pairs each name with the path in its own clause.
         (
