@@ -695,7 +695,9 @@ async fn capability_expiry_notice_matches_existing_recovery_row() -> Result<()> 
     assert_eq!(row.to_session, base.to_session);
     assert_eq!(
         row.content,
-        format!("Managed capability for run {run_id} expired at 1800000000 and could not be renewed; this seat cannot refresh its Gobby access.")
+        format!(
+            "Managed capability for run {run_id} expired at 1800000000 and could not be renewed; this seat cannot refresh its Gobby access."
+        )
     );
     assert_eq!(row.priority, "normal");
     assert_eq!(row.message_type, "agent_recovery");

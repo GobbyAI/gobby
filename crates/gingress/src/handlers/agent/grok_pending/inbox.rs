@@ -117,7 +117,11 @@ fn requeue_current(
         Err(error) => return (Err(error), false),
     };
     let mut claimed = current.components;
-    let claimed_ids: HashSet<&str> = claimed.pending().iter().map(|item| item.id.as_str()).collect();
+    let claimed_ids: HashSet<&str> = claimed
+        .pending()
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
     // The legacy decision excludes exact claimed IDs only. Preserve the
     // order and multiplicity of all other queued entries, including pages.
     queued

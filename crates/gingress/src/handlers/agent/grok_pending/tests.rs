@@ -41,7 +41,7 @@ fn grok_pending_context_read_does_not_ack_and_ack_removes_only_represented() {
     assert_eq!(queue.pending(), &[first.clone(), second.clone()]);
     assert_eq!(queue.pending(), &[first.clone(), second]);
     assert!(queue.acknowledge(&["context:example:1".to_owned(), "absent".to_owned()]));
-    assert_eq!(queue.pending(), &[first.clone()]);
+    assert_eq!(queue.pending(), std::slice::from_ref(&first));
     assert!(!queue.acknowledge(&["context:example:1".to_owned()]));
     assert_eq!(queue.pending(), &[first]);
 }

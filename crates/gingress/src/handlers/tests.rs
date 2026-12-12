@@ -270,8 +270,10 @@ fn agent_run_terminal_outcomes_with_mock_port() {
         TerminalAction,
     };
 
+    type RecordedTerminationRequest = (String, String, String, Option<String>, u64, u64);
+
     struct FakeTerminalPort {
-        requests: Mutex<Vec<(String, String, String, Option<String>, u64, u64)>>,
+        requests: Mutex<Vec<RecordedTerminationRequest>>,
         outcome: Result<RunTerminalOutcome, LifecycleError>,
     }
     impl AgentRunTermination for FakeTerminalPort {

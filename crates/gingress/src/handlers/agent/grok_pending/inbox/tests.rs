@@ -51,7 +51,10 @@ fn grok_pending_inbox_boundary_and_older_select_requeue() {
             classify_pending_delivery(state.get(DELIVERY_VARIABLE), "different", age).unwrap(),
             None
         );
-        assert_eq!(classify_pending_delivery(None, ENVELOPE, age).unwrap(), None);
+        assert_eq!(
+            classify_pending_delivery(None, ENVELOPE, age).unwrap(),
+            None
+        );
     }
 }
 
@@ -118,7 +121,10 @@ fn grok_pending_inbox_preserves_component_metadata_and_scoped_state() {
         DELIVERY_VARIABLE.to_owned(),
         delivery(ENVELOPE, vec![legacy, structured.clone()]),
     );
-    state.insert("grok_pending_turn_context".to_owned(), json!([{"keep": true}]));
+    state.insert(
+        "grok_pending_turn_context".to_owned(),
+        json!([{"keep": true}]),
+    );
     state.remove(BRIEFING_VARIABLE);
     let (result, changed) = requeue_current(&mut state, ENVELOPE);
     assert_eq!(result.unwrap(), Some(PendingInboxDecision::Requeued));
