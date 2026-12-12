@@ -1,7 +1,9 @@
 //! Rule definitions and evaluation contracts for the Gobby daemon.
 
+pub mod condition;
 pub mod definitions;
 pub mod event;
+pub mod evidence;
 pub mod family;
 pub mod matching;
 pub mod normalize;

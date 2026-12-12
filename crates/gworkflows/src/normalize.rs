@@ -25,7 +25,7 @@ dormant_modules!(
     interpreter_segments,
     interpreters,
     mcp,
-    metadata,
+    pub(crate) metadata,
     pub(crate) navigation,
     notifications,
     operands,
