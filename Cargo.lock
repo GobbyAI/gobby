@@ -2608,10 +2608,14 @@ dependencies = [
 name = "gobby-agents"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "axum",
  "gobby-core",
+ "gobby-sessions",
  "gobby-templates",
+ "gobby-test-support",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 

@@ -498,3 +498,166 @@ fn no_drift_for_first_activation_or_same_pin() {
         assert_eq!(definition_drift_line(&vars(current), AGENT, PIN), None);
     }
 }
+
+#[test]
+fn drift_pins_use_at_most_twelve_characters() {
+    let existing = vars(json!({"_agent_type": AGENT, "_agent_definition_hash": "short"}));
+    assert_eq!(
+        definition_drift_line(&existing, AGENT, "αβγδεζηθικλμνξ").as_deref(),
+        Some(
+            "Definition `synthetic-seat` changed since this session activated it (`short` → `αβγδεζηθικλμ`); the current definition now applies."
+        )
+    );
+}
+
+#[test]
+fn empty_or_null_personas_do_not_protect_skills() {
+    for persona in [json!(""), Value::Null] {
+        let outcome = transition(
+            json!({"_agent_type": AGENT, "_persona_name": persona, "_active_skill_names": ["old"]}),
+            json!({"_agent_type": AGENT, "_active_skill_names": ["new"]}),
+            &[],
+            json!({}),
+            Some(AGENT),
+            false,
+            POLICY,
+        );
+        assert_eq!(
+            outcome,
+            applied(
+                json!({
+                    "_agent_type": AGENT,
+                    "_active_skill_names": ["new"],
+                    "_agent_definition_keys": [],
+                    "_agent_definition_explicit_keys": []
+                }),
+                false
+            )
+        );
+    }
+}
+
+#[test]
+fn identity_change_does_not_invent_step_completion() {
+    let outcome = transition(
+        json!({"_agent_type": OLD_AGENT, "step_workflow_complete": true}),
+        json!({"_agent_type": AGENT}),
+        &[],
+        json!({}),
+        Some(OLD_AGENT),
+        false,
+        ActivationPolicy {
+            relaunch: true,
+            ..POLICY
+        },
+    );
+    assert_eq!(
+        outcome,
+        applied(
+            json!({
+                "_agent_type": AGENT,
+                "_agent_definition_keys": [],
+                "_agent_definition_drift": null
+            }),
+            true
+        )
+    );
+}
+
+#[test]
+fn superseded_receipt_names_the_current_agent() {
+    assert_eq!(
+        activation_receipt("superseded", Some(OLD_AGENT), AGENT),
+        json!({
+            "success": false,
+            "error_code": "activation_superseded",
+            "error": "Activation superseded by agent 'synthetic-previous'"
+        })
+    );
+}
+
+#[test]
+fn persona_retains_empty_skill_set_distinct_from_none() {
+    let skills = BTreeSet::new();
+    assert_eq!(
+        persona_changes("synthetic-persona", Some(&skills), None)["_active_skill_names"],
+        json!([])
+    );
+    assert_eq!(
+        persona_changes("synthetic-persona", None, None)["_active_skill_names"],
+        Value::Null
+    );
+}
+
+#[test]
+fn always_reapply_keys_replace_existing_values() {
+    let outcome = transition(
+        json!({
+            "_agent_type": AGENT,
+            "_active_rule_names": ["synthetic-old-rule"],
+            "_agent_blocked_tools": ["synthetic-old-tool"]
+        }),
+        json!({
+            "_agent_type": AGENT,
+            "_active_rule_names": ["synthetic-new-rule"],
+            "_agent_blocked_tools": []
+        }),
+        &[],
+        json!({}),
+        Some(AGENT),
+        false,
+        POLICY,
+    );
+    assert_eq!(
+        outcome,
+        applied(
+            json!({
+                "_agent_type": AGENT,
+                "_active_rule_names": ["synthetic-new-rule"],
+                "_agent_blocked_tools": [],
+                "_agent_definition_keys": [],
+                "_agent_definition_explicit_keys": []
+            }),
+            false
+        )
+    );
+}
+
+#[test]
+fn computed_drift_overrides_overlays_only_when_present() {
+    for (pin, expected_drift, reinject) in [
+        (
+            OLD_PIN,
+            "Definition `synthetic-seat` changed since this session activated it (`0123456789ab` → `fedcba987654`); the current definition now applies.",
+            true,
+        ),
+        (PIN, "synthetic overlay", false),
+    ] {
+        let outcome = transition(
+            json!({"_agent_type": AGENT, "_agent_definition_hash": pin}),
+            json!({"_agent_type": AGENT, "_agent_definition_hash": PIN}),
+            &[],
+            json!({"_agent_definition_drift": "synthetic overlay", "_agent_identity_reinject": false}),
+            Some(AGENT),
+            false,
+            ActivationPolicy {
+                same_pin_noop: false,
+                ..POLICY
+            },
+        );
+        assert_eq!(
+            outcome,
+            applied(
+                json!({
+                    "_agent_type": AGENT,
+                    "_agent_definition_hash": PIN,
+                    "_agent_definition_keys": [],
+                    "_agent_definition_explicit_keys": [],
+                    "_agent_definition_drift": expected_drift,
+                    "_agent_identity_reinject": reinject
+                }),
+                false
+            )
+        );
+    }
+}
