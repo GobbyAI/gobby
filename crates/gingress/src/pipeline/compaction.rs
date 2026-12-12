@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_sessions::{model::SessionRow, transcripts::raw_read::TranscriptRoots};
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 use super::{DispatchError, json_truthy};
 
@@ -213,6 +215,37 @@ impl CompactionOwnership {
                 replays,
             })
         })
+    }
+}
+
+/// Transcript reader bound to a session row and the local owner's roots.
+pub struct SessionTranscriptReader<'a> {
+    _row: &'a SessionRow,
+    _local_machine_id: Uuid,
+    _roots: &'a TranscriptRoots<'a>,
+}
+
+impl<'a> SessionTranscriptReader<'a> {
+    pub fn new(
+        row: &'a SessionRow,
+        local_machine_id: Uuid,
+        roots: &'a TranscriptRoots<'a>,
+    ) -> Self {
+        Self {
+            _row: row,
+            _local_machine_id: local_machine_id,
+            _roots: roots,
+        }
+    }
+}
+
+impl CompactionReader for SessionTranscriptReader<'_> {
+    fn scan<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _query: BoundaryQuery,
+    ) -> BoxFut<'a, Result<Option<BoundaryScan>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
     }
 }
 
