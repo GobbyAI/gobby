@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use gobby_agents::run_reads::{
@@ -249,7 +251,7 @@ fn split_reads_keep_first_snapshot() {
 // cleared, then the session is deleted (both foreign keys refuse any other order).
 
 use gobby_agents::run_reads::read_run_list;
-use gobby_agents::run_store::{RunCandidateRead, RunCandidates};
+use gobby_agents::run_store::{RunCandidateRead, RunCandidates, RunCursor};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::HubGuard;
 
@@ -305,13 +307,26 @@ fn session_insert(id: Uuid, project: Uuid, seq: i32) -> String {
 }
 
 fn run_insert(id: Uuid, parent: Uuid, child: Option<Uuid>, status: &str, seconds: u64) -> String {
+    run_insert_at(id, parent, child, status, Duration::from_secs(seconds))
+}
+
+fn run_insert_at(
+    id: Uuid,
+    parent: Uuid,
+    child: Option<Uuid>,
+    status: &str,
+    elapsed: Duration,
+) -> String {
     let child = child.map_or_else(|| "NULL".to_owned(), |child| format!("'{child}'"));
+    let seconds = elapsed.as_secs();
+    let micros = elapsed.subsec_micros();
     format!(
         "INSERT INTO agent_runs
            (id, machine_id, parent_session_id, child_session_id, provider, prompt, status,
             created_at, updated_at)
          VALUES ('{id}', '{MACHINE}', '{parent}', {child}, 'fixture', '', '{status}',
-                 to_timestamp({seconds}), to_timestamp({seconds}));"
+                 to_timestamp({seconds}) + {micros} * INTERVAL '1 microsecond',
+                 to_timestamp({seconds}) + {micros} * INTERVAL '1 microsecond');"
     )
 }
 
@@ -345,6 +360,7 @@ fn status_from_text(text: &str) -> RunStatus {
 struct StoredRuns<'a> {
     pool: &'a Pool,
     between: Vec<(String, u64)>,
+    selectors: Mutex<Vec<RunCandidates>>,
 }
 
 impl StoredRuns<'_> {
@@ -381,6 +397,14 @@ impl StoredRuns<'_> {
                 }
             })
             .collect();
+        self.apply_between().await?;
+        Ok(stored)
+    }
+
+    async fn apply_between(&self) -> Result<(), RunReadError> {
+        if self.between.is_empty() {
+            return Ok(());
+        }
         self.pool
             .transaction(None, async |writer| -> Result<(), RunReadError> {
                 for (statement, touched) in &self.between {
@@ -392,8 +416,7 @@ impl StoredRuns<'_> {
                 }
                 Ok(())
             })
-            .await?;
-        Ok(stored)
+            .await
     }
 }
 
@@ -418,11 +441,43 @@ impl RunCandidateRead for StoredRuns<'_> {
         &'a self,
         tx: &'a Transaction<'_>,
         selector: &'a RunCandidates,
-    ) -> BoxFut<'a, Result<Vec<AgentRunRow>, RunReadError>> {
-        let filter = selector.status.map_or_else(String::new, |status| {
-            format!("WHERE status = '{}'", status_text(status))
-        });
-        Box::pin(self.select(tx, filter))
+    ) -> BoxFut<'a, Result<Vec<RunSummary>, RunReadError>> {
+        Box::pin(async move {
+            let first = {
+                let mut selectors = self.selectors.lock().expect("candidate selectors");
+                let first = selectors.is_empty();
+                selectors.push(*selector);
+                first
+            };
+            let status = selector.status.map(status_text);
+            let at = selector.after.map(|cursor| cursor.created_at);
+            let id = selector.after.map(|cursor| cursor.id);
+            let limit = i64::try_from(selector.batch.get()).expect("fixture batch fits bigint");
+            let rows = tx
+                .query(
+                    "SELECT id, parent_session_id, child_session_id, status, created_at
+                     FROM agent_runs
+                     WHERE ($1::text IS NULL OR status = $1)
+                       AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3::uuid))
+                     ORDER BY created_at DESC, id DESC LIMIT $4",
+                    &[&status, &at, &id, &limit],
+                )
+                .await?;
+            let summaries = rows
+                .iter()
+                .map(|row| RunSummary {
+                    id: row.get("id"),
+                    parent_session_id: row.get("parent_session_id"),
+                    child_session_id: row.get("child_session_id"),
+                    status: status_from_text(row.get("status")),
+                    created_at: row.get("created_at"),
+                })
+                .collect();
+            if first {
+                self.apply_between().await?;
+            }
+            Ok(summaries)
+        })
     }
 }
 
@@ -478,6 +533,7 @@ fn split_reads_keep_deleted_child_from_first_snapshot() {
         let pool = fixture_pool(fixture.database.url());
         let reader = StoredRuns {
             pool: &pool,
+            selectors: Mutex::default(),
             between: vec![
                 (
                     format!("UPDATE agent_runs SET child_session_id = NULL WHERE id = '{run}'"),
@@ -541,6 +597,7 @@ fn split_list_read_keeps_snapshot_order_and_limit() {
         let pool = fixture_pool(fixture.database.url());
         let reader = StoredRuns {
             pool: &pool,
+            selectors: Mutex::default(),
             between: vec![
                 (
                     format!("UPDATE agent_runs SET status = 'cancelled' WHERE id = '{r1}'"),
@@ -557,11 +614,10 @@ fn split_list_read_keeps_snapshot_order_and_limit() {
         let listed = read_run_list(
             &pool,
             &reader,
-            &RunCandidates {
-                status: Some(RunStatus::Running),
-            },
+            Some(RunStatus::Running),
             Some(PROJECT_P),
             2,
+            NonZeroUsize::new(8).unwrap(),
         )
         .await
         .expect("joined list read");
@@ -596,4 +652,248 @@ fn split_list_read_keeps_snapshot_order_and_limit() {
         ]
     );
     assert_eq!(fresh, ["running", "cancelled"]);
+}
+
+const PAGING_PARENT_P: Uuid = Uuid::from_u128(321);
+const PAGING_PARENT_Q: Uuid = Uuid::from_u128(322);
+const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+
+fn paging_fixture(runs: &[(Uuid, Uuid, Duration)]) -> StoredFixture {
+    let mut rows = vec![
+        session_insert(PAGING_PARENT_P, PROJECT_P, 1),
+        session_insert(PAGING_PARENT_Q, PROJECT_Q, 2),
+    ];
+    rows.extend(
+        runs.iter()
+            .map(|&(id, parent, time)| run_insert_at(id, parent, None, "running", time)),
+    );
+    stored_fixture(&rows)
+}
+
+fn page_selector(after: Option<(Uuid, Duration)>) -> RunCandidates {
+    RunCandidates {
+        status: Some(RunStatus::Running),
+        after: after.map(|(id, time)| RunCursor {
+            created_at: UNIX_EPOCH + time,
+            id,
+        }),
+        batch: PAGE_SIZE,
+    }
+}
+
+fn read_paged_fixture(
+    fixture: StoredFixture,
+    project: Option<Uuid>,
+    limit: usize,
+) -> (Vec<JoinedRunSummary>, Vec<RunCandidates>) {
+    let observed = fixture_runtime().block_on(async {
+        let pool = fixture_pool(fixture.database.url());
+        let reader = StoredRuns {
+            pool: &pool,
+            between: Vec::new(),
+            selectors: Mutex::default(),
+        };
+        let rows = read_run_list(
+            &pool,
+            &reader,
+            Some(RunStatus::Running),
+            project,
+            limit,
+            PAGE_SIZE,
+        )
+        .await
+        .expect("paged list");
+        (
+            rows,
+            reader.selectors.into_inner().expect("candidate selectors"),
+        )
+    });
+    fixture.database.teardown().expect("remove paged fixture");
+    observed
+}
+
+fn listed_ids(rows: &[JoinedRunSummary]) -> Vec<Uuid> {
+    rows.iter().map(|row| row.run.id).collect()
+}
+
+#[test]
+fn full_project_miss_batch_does_not_end_the_list() {
+    let [q1, q2, p1, p2] = [421, 422, 423, 424].map(Uuid::from_u128);
+    let [t1, t2, t3, t4] = [40, 30, 20, 10].map(Duration::from_secs);
+    let fixture = paging_fixture(&[
+        (q1, PAGING_PARENT_Q, t1),
+        (q2, PAGING_PARENT_Q, t2),
+        (p1, PAGING_PARENT_P, t3),
+        (p2, PAGING_PARENT_P, t4),
+    ]);
+    let (rows, selectors) = read_paged_fixture(fixture, Some(PROJECT_P), 2);
+    assert_eq!(listed_ids(&rows), [p1, p2]);
+    assert_eq!(
+        selectors,
+        [page_selector(None), page_selector(Some((q2, t2)))]
+    );
+}
+
+#[test]
+fn equal_created_at_crosses_the_cursor_in_descending_id_order() {
+    let [a, b, c, d] = [431, 432, 433, 434].map(Uuid::from_u128);
+    let time = Duration::from_secs(40);
+    let fixture = paging_fixture(&[b, d, a, c].map(|id| (id, PAGING_PARENT_P, time)));
+    let (rows, selectors) = read_paged_fixture(fixture, None, 4);
+    assert_eq!(listed_ids(&rows), [d, c, b, a]);
+    assert_eq!(
+        selectors,
+        [page_selector(None), page_selector(Some((c, time)))]
+    );
+}
+
+#[test]
+fn sub_millisecond_cursor_keeps_adjacent_microsecond_runs() {
+    let [a, b, c, d] = [441, 442, 443, 444].map(Uuid::from_u128);
+    let [t1, t2, t3, t4] =
+        [40_000_004, 40_000_003, 40_000_002, 40_000_001].map(Duration::from_micros);
+    let fixture = paging_fixture(&[
+        (a, PAGING_PARENT_P, t1),
+        (b, PAGING_PARENT_P, t2),
+        (c, PAGING_PARENT_P, t3),
+        (d, PAGING_PARENT_P, t4),
+    ]);
+    let (rows, selectors) = read_paged_fixture(fixture, None, 4);
+    assert_eq!(listed_ids(&rows), [a, b, c, d]);
+    assert_eq!(
+        selectors,
+        [page_selector(None), page_selector(Some((b, t2)))]
+    );
+}
+
+#[test]
+fn fills_limit_without_requesting_another_batch() {
+    let [a, b, c, d, e, f] = [451, 452, 453, 454, 455, 456].map(Uuid::from_u128);
+    let [t1, t2, t3, t4, t5, t6] = [60, 50, 40, 30, 20, 10].map(Duration::from_secs);
+    let fixture = paging_fixture(&[
+        (a, PAGING_PARENT_P, t1),
+        (b, PAGING_PARENT_P, t2),
+        (c, PAGING_PARENT_P, t3),
+        (d, PAGING_PARENT_P, t4),
+        (e, PAGING_PARENT_P, t5),
+        (f, PAGING_PARENT_P, t6),
+    ]);
+    let (rows, selectors) = read_paged_fixture(fixture, None, 3);
+    assert_eq!(
+        selectors,
+        [page_selector(None), page_selector(Some((b, t2)))]
+    );
+    assert_eq!(listed_ids(&rows), [a, b, c]);
+}
+
+#[test]
+fn exact_multiple_below_limit_requests_final_empty_batch() {
+    let [a, b, c, d] = [461, 462, 463, 464].map(Uuid::from_u128);
+    let [t1, t2, t3, t4] = [40, 30, 20, 10].map(Duration::from_secs);
+    let fixture = paging_fixture(&[
+        (a, PAGING_PARENT_P, t1),
+        (b, PAGING_PARENT_P, t2),
+        (c, PAGING_PARENT_P, t3),
+        (d, PAGING_PARENT_P, t4),
+    ]);
+    let (rows, selectors) = read_paged_fixture(fixture, None, 5);
+    assert_eq!(
+        selectors,
+        [
+            page_selector(None),
+            page_selector(Some((b, t2))),
+            page_selector(Some((d, t4))),
+        ]
+    );
+    assert_eq!(listed_ids(&rows), [a, b, c, d]);
+}
+
+#[test]
+fn second_batch_stays_in_the_first_batch_snapshot() {
+    let [a, b, c, d, inserted] = [471, 472, 473, 474, 475].map(Uuid::from_u128);
+    let [t1, t2, t3, t4] = [40, 30, 20, 10].map(Duration::from_secs);
+    let fixture = paging_fixture(&[
+        (a, PAGING_PARENT_P, t1),
+        (b, PAGING_PARENT_P, t2),
+        (c, PAGING_PARENT_P, t3),
+        (d, PAGING_PARENT_P, t4),
+    ]);
+    let second = page_selector(Some((b, t2)));
+    let (rows, selectors, fresh) = fixture_runtime().block_on(async {
+        let pool = fixture_pool(fixture.database.url());
+        let reader = StoredRuns {
+            pool: &pool,
+            between: vec![
+                (
+                    run_insert(inserted, PAGING_PARENT_P, None, "running", 25),
+                    1,
+                ),
+                (
+                    format!("UPDATE agent_runs SET status = 'cancelled' WHERE id = '{c}'"),
+                    1,
+                ),
+            ],
+            selectors: Mutex::default(),
+        };
+        let rows = read_run_list(
+            &pool,
+            &reader,
+            Some(RunStatus::Running),
+            Some(PROJECT_P),
+            4,
+            PAGE_SIZE,
+        )
+        .await
+        .expect("paged snapshot");
+        let fresh_reader = StoredRuns {
+            pool: &pool,
+            between: Vec::new(),
+            selectors: Mutex::default(),
+        };
+        let fresh = pool
+            .read_snapshot(async |tx| fresh_reader.run_candidates(tx, &second).await)
+            .await
+            .expect("second batch from a fresh snapshot");
+        (
+            rows,
+            reader.selectors.into_inner().expect("candidate selectors"),
+            fresh,
+        )
+    });
+    fixture.database.teardown().expect("remove paged fixture");
+    assert_eq!(listed_ids(&rows), [a, b, c, d]);
+    assert_eq!(selectors, [page_selector(None), second]);
+    assert_eq!(
+        fresh.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [inserted, d]
+    );
+}
+
+#[test]
+fn zero_limit_does_not_read_candidates() {
+    let fixture = paging_fixture(&[(
+        Uuid::from_u128(481),
+        PAGING_PARENT_P,
+        Duration::from_secs(10),
+    )]);
+    let (rows, selectors) = read_paged_fixture(fixture, None, 0);
+    assert!(rows.is_empty());
+    assert!(selectors.is_empty());
+}
+
+#[test]
+fn nonempty_short_batch_ends_the_list_below_limit() {
+    let [a, b, c] = [491, 492, 493].map(Uuid::from_u128);
+    let [t1, t2, t3] = [30, 20, 10].map(Duration::from_secs);
+    let fixture = paging_fixture(&[
+        (a, PAGING_PARENT_P, t1),
+        (b, PAGING_PARENT_P, t2),
+        (c, PAGING_PARENT_P, t3),
+    ]);
+    let (rows, selectors) = read_paged_fixture(fixture, None, 5);
+    assert_eq!(
+        selectors,
+        [page_selector(None), page_selector(Some((b, t2)))]
+    );
+    assert_eq!(listed_ids(&rows), [a, b, c]);
 }

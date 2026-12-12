@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::time::SystemTime;
 
 use gobby_core::postgres_pool::Pool;
@@ -97,12 +98,25 @@ pub async fn read_run_summary(
 pub async fn read_run_list(
     pool: &Pool,
     candidates: &impl RunCandidateRead,
-    selector: &RunCandidates,
+    status: Option<RunStatus>,
     project: Option<Uuid>,
     limit: usize,
+    batch: NonZeroUsize,
 ) -> Result<Vec<JoinedRunSummary>, RunReadError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     pool.read_snapshot(async |tx| {
-        let mut rows = candidates.run_candidates(tx, selector).await?;
+        let mut rows = candidates
+            .run_candidates(
+                tx,
+                &RunCandidates {
+                    status,
+                    after: None,
+                    batch,
+                },
+            )
+            .await?;
         if let Some(project) = project {
             let parents: Vec<Uuid> = rows.iter().map(|row| row.parent_session_id).collect();
             let in_project: HashSet<Uuid> =
@@ -114,7 +128,6 @@ pub async fn read_run_list(
                     .collect();
             rows.retain(|row| in_project.contains(&row.parent_session_id));
         }
-        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
         rows.truncate(limit);
         let children: Vec<Uuid> = rows.iter().filter_map(|row| row.child_session_id).collect();
         let statuses: HashMap<Uuid, Option<String>> =
@@ -124,12 +137,12 @@ pub async fn read_run_list(
                 .map(|session| (session.id, session.status))
                 .collect();
         Ok(rows
-            .iter()
-            .map(|row| JoinedRunSummary {
-                run: summary(row),
-                child_status: row
+            .into_iter()
+            .map(|run| JoinedRunSummary {
+                child_status: run
                     .child_session_id
                     .and_then(|child| statuses.get(&child).cloned().flatten()),
+                run,
             })
             .collect())
     })
