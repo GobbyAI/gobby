@@ -40,12 +40,14 @@ deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 postgres = "0.19"
 gobby-ai = { path = "../gai" }
 gobby-codeindex = { path = "../gcodeindex" }
+gobby-ingress = { path = "../gingress" }
 gobby-obs = { path = "../gobs" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
 gobby-source = { path = "../gsource" }
 gobby-tasks = { path = "../gtasks" }
+gobby-templates = { path = "../gtpl" }
 gobby-terminals = { path = "../gterminals" }
 gobby-workflows = { path = "../gworkflows" }
 http-body-util = "0.1"

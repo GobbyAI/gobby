@@ -186,3 +186,15 @@ fn adapter_loader_keeps_every_row() {
         }),
     );
 }
+
+#[path = "adapters_corpus/git.rs"]
+mod git;
+
+#[path = "adapters_corpus/grok.rs"]
+mod grok;
+
+#[path = "adapters_corpus/droid.rs"]
+mod droid;
+
+#[path = "adapters_corpus/agy.rs"]
+mod agy;

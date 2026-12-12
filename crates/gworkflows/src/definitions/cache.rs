@@ -30,6 +30,8 @@ pub struct LoadedRule {
     pub name: String,
     pub priority: i32,
     pub body: RuleDefinitionBody,
+    /// The row's stored tags.
+    pub tags: Vec<String>,
 }
 
 /// The validated rules for one trigger list and scope, at one revision.
@@ -133,6 +135,7 @@ impl<S: RuleDefinitionSource> RuleDefinitionsCache<S> {
                     name: row.name,
                     priority: row.priority,
                     body,
+                    tags: row.tags,
                 }),
                 Err(kind) => {
                     invalid_count += 1;

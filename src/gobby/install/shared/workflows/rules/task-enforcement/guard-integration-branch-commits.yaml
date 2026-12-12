@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 tags: [task-enforcement, git, default, guardrail]
 
 # The protected-branch guard sends this rule a synthetic before_tool event for every
@@ -8,7 +8,7 @@ tags: [task-enforcement, git, default, guardrail]
 # refused with land_commit guidance. Ordinary commit calls carry no integration_branch,
 # so this rule never judges them.
 rules:
-  direct-integration-commit:
+  guard-integration-branch-commits:
     description: "Block direct integration-branch commits unless the caller's definition declares every staged path"
     event: before_tool
     enabled: true
