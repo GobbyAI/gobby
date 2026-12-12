@@ -9,5 +9,6 @@ pub mod family;
 pub mod run_reads;
 pub mod run_store;
 pub mod runs;
+pub mod termination;
 
 pub use family::{AGENTS, AgentsFamily, CHECKOUTS, CheckoutsFamily};
