@@ -1,0 +1,519 @@
+use std::sync::Mutex;
+use std::time::Duration;
+
+use gobby_agents::runs::{
+    RunStatus,
+    completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult},
+};
+use gobby_agents::termination::{
+    EndedRunAction, EndedRunOutcome, EndedSessionRun, terminate_ended_session_run,
+};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
+use gobby_core::route_family::BoxFut;
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{HubGuard, check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const PARENT: Uuid = Uuid::from_u128(301);
+const SESSION: Uuid = Uuid::from_u128(302);
+const RUN: Uuid = Uuid::from_u128(401);
+const SUMMARY: &str = "synthetic summary";
+const STORED_RESULT: &str = "prior synthetic result";
+const FAIL_REASON: &str = "synthetic failure";
+const READ_ROW: &str = "SELECT to_jsonb(run)::text FROM agent_runs AS run WHERE id = $1";
+
+struct Fixture {
+    database: RunDatabase,
+    _guard: HubGuard,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let url = database_url_for_tests().expect("isolated test hub URL");
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+            .expect("protected test hub");
+        let identity = schema_identity();
+        let database = start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )
+        .expect("isolated migrated fixture");
+        let mut client = connect_readwrite_without_grant(database.url()).expect("seed connection");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO users (id, email, name, password_hash) VALUES
+                   ('50000000-0000-0000-0000-000000000001', 'ended-run@example.test',
+                    'Synthetic', 'synthetic');
+                 INSERT INTO machines (id, hostname, owner_user_id) VALUES
+                   ('60000000-0000-0000-0000-000000000001', 'ended-run',
+                    '50000000-0000-0000-0000-000000000001');
+                 INSERT INTO projects (id, name) VALUES
+                   ('10000000-0000-0000-0000-000000000001', 'ended-run');
+                 INSERT INTO sessions
+                   (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+                   ('{PARENT}', 'ended-run-parent', '60000000-0000-0000-0000-000000000001',
+                    'codex', '10000000-0000-0000-0000-000000000001', 1, 'active'),
+                   ('{SESSION}', 'ended-run-child', '60000000-0000-0000-0000-000000000001',
+                    'codex', '10000000-0000-0000-0000-000000000001', 2, 'active');"
+            ))
+            .expect("ordinary fixture rows");
+        Self {
+            database,
+            _guard: guard,
+        }
+    }
+
+    fn seed_run(&self, run_id: Uuid, status: &str, pending_action: Option<&str>) {
+        let mut client =
+            connect_readwrite_without_grant(self.database.url()).expect("seed run connection");
+        client
+            .execute(
+                "INSERT INTO agent_runs
+                   (id, machine_id, parent_session_id, child_session_id, provider, prompt, status,
+                    result, error, pid, tool_calls_count, turns_used, completed_at,
+                    pending_terminal_action)
+                 VALUES ($1, '60000000-0000-0000-0000-000000000001', $2, $3, 'fixture', '', $4,
+                    $5, 'prior synthetic error', 4242, 1, 2,
+                    CASE WHEN $4 IN ('pending', 'running') THEN NULL ELSE to_timestamp(42) END,
+                    $6)",
+                &[
+                    &run_id,
+                    &PARENT,
+                    &SESSION,
+                    &status,
+                    &STORED_RESULT,
+                    &pending_action,
+                ],
+            )
+            .expect("seed synthetic run");
+    }
+
+    fn pool(&self, application_name: &str) -> Pool {
+        Pool::build(
+            self.database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: application_name.into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("fixture pool")
+    }
+
+    fn teardown(self) {
+        self.database.teardown().expect("remove isolated fixture");
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("fixture runtime")
+}
+
+async fn read_row(pool: &Pool, run_id: Uuid) -> Option<Value> {
+    let row: Option<String> = pool
+        .read_snapshot(async |tx| -> Result<_, TransactionError> {
+            Ok(tx
+                .query_opt(READ_ROW, &[&run_id])
+                .await?
+                .map(|row| row.get(0)))
+        })
+        .await
+        .expect("read stored run");
+    row.map(|row| serde_json::from_str(&row).expect("decode stored run"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Delivery {
+    handoff: CompletionHandoff,
+    stored_status: Option<String>,
+}
+
+struct Recorder {
+    observer: Pool,
+    run_id: Uuid,
+    deliveries: Mutex<Vec<Delivery>>,
+    admission_closed: bool,
+}
+
+impl Recorder {
+    fn new(fixture: &Fixture, run_id: Uuid, admission_closed: bool) -> Self {
+        Self {
+            observer: fixture.pool("gobby-gdaemon-ended-run-delivery-observer"),
+            run_id,
+            deliveries: Mutex::new(Vec::new()),
+            admission_closed,
+        }
+    }
+
+    fn finish(self) -> Vec<Delivery> {
+        self.deliveries.into_inner().expect("delivery recorder")
+    }
+}
+
+impl CompletionDelivery for Recorder {
+    fn deliver_completion(
+        &self,
+        handoff: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        Box::pin(async move {
+            // This pool has its own connection, so it can only see committed state.
+            let stored_status = read_row(&self.observer, self.run_id)
+                .await
+                .and_then(|row| row["status"].as_str().map(str::to_owned));
+            self.deliveries
+                .lock()
+                .expect("delivery recorder")
+                .push(Delivery {
+                    handoff,
+                    stored_status,
+                });
+            if self.admission_closed {
+                Err(CompletionRefusal::AdmissionClosed)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+fn expected_delivery(run_id: Uuid, status: &str) -> Delivery {
+    Delivery {
+        handoff: CompletionHandoff::Composed {
+            run_id,
+            result: Some(ComposedResult {
+                status: status.into(),
+                run_id,
+                dirty_paths: None,
+                terminal_reason: None,
+                incomplete_step: None,
+                remediation: None,
+                signoff_message: None,
+            }),
+            message: format!("Agent {run_id} completed with status {status}"),
+        },
+        stored_status: Some(status.into()),
+    }
+}
+
+fn complete_request(run_id: Uuid) -> EndedSessionRun<'static> {
+    EndedSessionRun {
+        run_id,
+        session_id: SESSION,
+        action: EndedRunAction::Complete,
+        result: Some(SUMMARY),
+        tool_calls_count: 7,
+        turns_used: 3,
+    }
+}
+
+fn assert_completed_row(row: &Value) {
+    assert_eq!(row["status"], json!("success"));
+    assert_eq!(row["result"], json!(SUMMARY));
+    assert_eq!(row["tool_calls_count"], json!(7));
+    assert_eq!(row["turns_used"], json!(3));
+    assert!(row["completed_at"].is_string());
+    assert_eq!(row.get("error"), Some(&Value::Null));
+    assert_eq!(row.get("pid"), Some(&Value::Null));
+}
+
+#[test]
+fn completes_pending_and_running_before_delivery() {
+    let fixture = Fixture::new();
+    let pending_run = RUN;
+    let running_run = Uuid::from_u128(402);
+    fixture.seed_run(pending_run, "pending", None);
+    fixture.seed_run(running_run, "running", None);
+    let actual = runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let mut actual = Vec::new();
+        for run_id in [pending_run, running_run] {
+            let recorder = Recorder::new(&fixture, run_id, false);
+            let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(run_id))
+                .await
+                .expect("end active run");
+            let row = read_row(&pool, run_id).await.expect("stored run");
+            actual.push((outcome, row, recorder.finish()));
+        }
+        actual
+    });
+    fixture.teardown();
+    assert_eq!(
+        actual
+            .iter()
+            .map(|(outcome, _, _)| *outcome)
+            .collect::<Vec<_>>(),
+        [EndedRunOutcome::Terminated {
+            status: RunStatus::Success
+        }; 2]
+    );
+    for ((_, row, deliveries), run_id) in actual.iter().zip([pending_run, running_run]) {
+        assert_completed_row(row);
+        assert_eq!(deliveries, &[expected_delivery(run_id, "success")]);
+    }
+}
+
+#[test]
+fn fails_active_run_and_preserves_result_when_none_is_supplied() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let request = EndedSessionRun {
+        action: EndedRunAction::Fail {
+            reason: FAIL_REASON,
+        },
+        result: None,
+        ..complete_request(RUN)
+    };
+    let (outcome, row, deliveries) = runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let recorder = Recorder::new(&fixture, RUN, false);
+        let outcome = terminate_ended_session_run(&pool, &recorder, &request)
+            .await
+            .expect("fail active run");
+        let row = read_row(&pool, RUN).await.expect("stored run");
+        (outcome, row, recorder.finish())
+    });
+    fixture.teardown();
+    assert_eq!(
+        outcome,
+        EndedRunOutcome::Terminated {
+            status: RunStatus::Error
+        }
+    );
+    assert_eq!(row["status"], json!("error"));
+    assert_eq!(row["error"], json!(FAIL_REASON));
+    assert_eq!(row["result"], json!(STORED_RESULT));
+    assert_eq!(row["tool_calls_count"], json!(7));
+    assert_eq!(row["turns_used"], json!(3));
+    assert!(row["completed_at"].is_string());
+    assert_eq!(row.get("pid"), Some(&Value::Null));
+    assert_eq!(deliveries, [expected_delivery(RUN, "error")]);
+}
+
+#[test]
+fn already_terminal_delivers_stored_status_without_mutating_the_row() {
+    let fixture = Fixture::new();
+    let cases = [
+        (RUN, "success", RunStatus::Success),
+        (Uuid::from_u128(402), "error", RunStatus::Error),
+        (Uuid::from_u128(403), "timeout", RunStatus::Timeout),
+        (Uuid::from_u128(404), "cancelled", RunStatus::Cancelled),
+    ];
+    for (run_id, label, _) in cases {
+        fixture.seed_run(run_id, label, None);
+    }
+    let actual = runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let mut actual = Vec::new();
+        for (run_id, _, _) in cases {
+            let before = read_row(&pool, run_id)
+                .await
+                .expect("stored run before entry");
+            let recorder = Recorder::new(&fixture, run_id, false);
+            let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(run_id))
+                .await
+                .expect("inspect terminal run");
+            let after = read_row(&pool, run_id)
+                .await
+                .expect("stored run after entry");
+            actual.push((outcome, before, after, recorder.finish()));
+        }
+        actual
+    });
+    fixture.teardown();
+    assert_eq!(
+        actual
+            .iter()
+            .map(|(outcome, _, _, _)| *outcome)
+            .collect::<Vec<_>>(),
+        cases.map(|(_, _, status)| EndedRunOutcome::AlreadyTerminal { status })
+    );
+    for ((_, before, after, deliveries), (run_id, label, _)) in actual.iter().zip(cases) {
+        assert_eq!(after, before, "{label}");
+        assert_eq!(deliveries, &[expected_delivery(run_id, label)]);
+    }
+}
+
+#[test]
+fn pending_terminal_actions_leave_the_run_to_its_terminator() {
+    let fixture = Fixture::new();
+    let cases = [
+        (RUN, "complete"),
+        (Uuid::from_u128(402), "fail"),
+        (Uuid::from_u128(403), "timeout"),
+        (Uuid::from_u128(404), "cancel"),
+    ];
+    for (run_id, action) in cases {
+        fixture.seed_run(run_id, "running", Some(action));
+    }
+    let actual = runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let mut actual = Vec::new();
+        for (run_id, _) in cases {
+            let before = read_row(&pool, run_id)
+                .await
+                .expect("stored run before entry");
+            let recorder = Recorder::new(&fixture, run_id, false);
+            let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(run_id))
+                .await
+                .expect("inspect terminator ownership");
+            let after = read_row(&pool, run_id)
+                .await
+                .expect("stored run after entry");
+            actual.push((outcome, before, after, recorder.finish()));
+        }
+        actual
+    });
+    fixture.teardown();
+    assert_eq!(
+        actual
+            .iter()
+            .map(|(outcome, _, _, _)| *outcome)
+            .collect::<Vec<_>>(),
+        [EndedRunOutcome::OwnedByTerminator; 4]
+    );
+    for ((_, before, after, deliveries), (_, action)) in actual.iter().zip(cases) {
+        assert_eq!(after, before, "{action}");
+        assert!(deliveries.is_empty(), "{action}");
+    }
+}
+
+#[test]
+fn rechecks_terminator_ownership_after_the_row_lock_releases() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let mut writer =
+        connect_readwrite_without_grant(fixture.database.url()).expect("second connection");
+    let mut held = writer.transaction().expect("begin ownership transaction");
+    let writer_pid: i32 = held
+        .query_one("SELECT pg_backend_pid()", &[])
+        .expect("ownership connection pid")
+        .get(0);
+    assert_eq!(
+        held.execute(
+            "UPDATE agent_runs SET pending_terminal_action = 'fail' WHERE id = $1",
+            &[&RUN],
+        )
+        .expect("persist ownership under lock"),
+        1
+    );
+    let owned_row: String = held.query_one(READ_ROW, &[&RUN]).expect("owned row").get(0);
+    let owned_row: Value = serde_json::from_str(&owned_row).expect("decode owned run");
+    let runtime = runtime();
+    let candidate = fixture.pool("gobby-gdaemon-ended-run-race-candidate");
+    let observer = fixture.pool("gobby-gdaemon-ended-run-lock-observer");
+    let recorder = Recorder::new(&fixture, RUN, false);
+    let (entry, blocked) = runtime.block_on(async {
+        let entry = tokio::spawn(async move {
+            let outcome =
+                terminate_ended_session_run(&candidate, &recorder, &complete_request(RUN))
+                    .await
+                    .expect("end run after ownership check");
+            (outcome, recorder.finish())
+        });
+        let blocked = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if entry.is_finished() {
+                    return false;
+                }
+                let blocked: bool = observer
+                    .read_snapshot(async |tx| -> Result<_, TransactionError> {
+                        Ok(tx
+                            .query_one(
+                                "SELECT EXISTS (
+                                SELECT 1 FROM pg_stat_activity
+                                WHERE datname = current_database()
+                                  AND application_name = 'gobby-gdaemon-ended-run-race-candidate'
+                                  AND $1 = ANY(pg_blocking_pids(pid))
+                            )",
+                                &[&writer_pid],
+                            )
+                            .await?
+                            .get(0))
+                    })
+                    .await
+                    .expect("observe whether the entry waits for the writer");
+                if blocked {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        (entry, blocked)
+    });
+    held.commit().expect("release ownership row lock");
+    drop(writer);
+    let (outcome, deliveries, after) = runtime.block_on(async {
+        let (outcome, deliveries) = tokio::time::timeout(Duration::from_secs(5), entry)
+            .await
+            .expect("entry finishes after release")
+            .expect("entry task");
+        let after = read_row(&observer, RUN)
+            .await
+            .expect("stored run after entry");
+        (outcome, deliveries, after)
+    });
+    drop(observer);
+    drop(runtime);
+    fixture.teardown();
+    assert_eq!(
+        (blocked, outcome),
+        (true, EndedRunOutcome::OwnedByTerminator)
+    );
+    assert_eq!(after, owned_row);
+    assert!(deliveries.is_empty());
+}
+
+#[test]
+fn closed_delivery_admission_leaves_the_transition_committed() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let (outcome, row, deliveries) = runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let recorder = Recorder::new(&fixture, RUN, true);
+        let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(RUN))
+            .await
+            .expect("end run despite closed delivery admission");
+        let row = read_row(&pool, RUN).await.expect("stored run");
+        (outcome, row, recorder.finish())
+    });
+    fixture.teardown();
+    assert_eq!(
+        outcome,
+        EndedRunOutcome::Terminated {
+            status: RunStatus::Success
+        }
+    );
+    assert_completed_row(&row);
+    assert_eq!(deliveries, [expected_delivery(RUN, "success")]);
+}
+
+#[test]
+fn missing_run_has_no_delivery() {
+    let fixture = Fixture::new();
+    let (outcome, row, deliveries) = runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let recorder = Recorder::new(&fixture, RUN, false);
+        let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(RUN))
+            .await
+            .expect("inspect missing run");
+        (outcome, read_row(&pool, RUN).await, recorder.finish())
+    });
+    fixture.teardown();
+    assert_eq!(outcome, EndedRunOutcome::NotFound);
+    assert_eq!(row, None);
+    assert!(deliveries.is_empty());
+}
