@@ -114,12 +114,15 @@ pub trait DriverStore: Send + Sync {
 /// Opens a separate mutable definition reader for each pass.
 pub type DefinitionReads = Arc<dyn Fn() -> Box<dyn AgentDefinitions + Send> + Send + Sync>;
 
+type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
+
 pub struct NativeRuleDriver<S, T> {
     pass: PassDriver,
     source: S,
     store: T,
     definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
+    open_node_checkout: Option<OpenNodeCheckout>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     counts: Mutex<OutcomeSnapshot>,
 }
@@ -140,16 +143,19 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             store,
             definitions,
             lifecycle,
+            open_node_checkout: None,
             sessions: Mutex::default(),
             counts: Mutex::default(),
         }
     }
 
-    /// Bind the factory for one delivery's node checkout reads.
+    /// Bind the factory for one remote delivery's node checkout reads.
+    /// The factory prepares a reader without doing I/O.
     pub fn with_node_checkout(
-        self,
-        _open: impl Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync + 'static,
+        mut self,
+        open: impl Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync + 'static,
     ) -> Self {
+        self.open_node_checkout = Some(Box::new(open));
         self
     }
 
@@ -165,6 +171,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         event: &HookEvent,
         session_id: Option<Uuid>,
         project: PassProject,
+        checkout_origin: EpochScope,
         tool_classes: &ToolClassPolicy,
         deadline: Instant,
     ) -> Result<DriverOutcome, DriverError> {
@@ -211,11 +218,23 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             // Pass-through until the driver owns a base-merge read (plan-drift).
             base_merge_write: false,
         };
+        let local_checkout = LocalCheckout::default();
+        let mut node_checkout = DeliveryNode(match checkout_origin {
+            EpochScope::Local => None,
+            EpochScope::Remote(_) => self.open_node_checkout.as_ref().map(|open| open()),
+        });
+        let checkout = CheckoutReads::new(
+            checkout_origin,
+            event.cwd.as_deref().unwrap_or_default(),
+            &local_checkout,
+            &mut node_checkout,
+        );
         let mut runner = Runner {
             driver: self,
             metadata: &event.metadata,
             classes: tool_classes,
             project,
+            checkout,
             is_spawned_agent,
             can_rewrite_input,
             allow_evaluations: Vec::new(),
@@ -324,14 +343,21 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
                 event,
                 session_id,
                 project,
-                checkout_origin: _,
+                checkout_origin,
                 tool_classes,
                 deadline,
                 admission,
             } = input;
             let _release = Release(admission);
             let event: &HookEvent = event;
-            let bounded = self.admitted(event, session_id, project, tool_classes, deadline);
+            let bounded = self.admitted(
+                event,
+                session_id,
+                project,
+                checkout_origin,
+                tool_classes,
+                deadline,
+            );
             tokio::time::timeout_at(deadline.into(), bounded)
                 .await
                 .unwrap_or(Err(DriverError::DeadlineExceeded))
@@ -348,6 +374,7 @@ struct Runner<'d, S, T> {
     metadata: &'d Map<String, Value>,
     classes: &'d ToolClassPolicy,
     project: PassProject,
+    checkout: CheckoutReads<'d, DeliveryNode>,
     is_spawned_agent: bool,
     can_rewrite_input: bool,
     allow_evaluations: Vec<AllowEvaluation>,
@@ -407,12 +434,8 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 include: selection.include.iter().map(String::as_str).collect(),
                 exclude: selection.exclude.iter().map(String::as_str).collect(),
             });
-            // Local checkout only: a remote-origin event fails closed until the node reader.
-            let local = LocalCheckout::default();
-            let mut node = NoNode;
-            let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
             let mut data = data.clone();
-            normalize_tool_fields(&mut reads, &mut data, self.can_rewrite_input)
+            normalize_tool_fields(&mut self.checkout, &mut data, self.can_rewrite_input)
                 .map_err(|_| DriverError::InputUnavailable)?;
             let input = PassInput {
                 event: *trigger,
@@ -471,16 +494,15 @@ fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<
     rows
 }
 
-/// Answers no node read: the driver reads only the local checkout.
-struct NoNode;
+/// An unconfigured remote reader refuses a checkout read without a local fallback.
+struct DeliveryNode(Option<Box<dyn NodeCheckoutBackend + Send>>);
 
-impl NodeCheckoutBackend for NoNode {
-    fn read(
-        &mut self,
-        _machine_id: Uuid,
-        _request: NodeRequest,
-    ) -> Result<NodeReply, NodeReadError> {
-        Err(NodeReadError::TransportClosed)
+impl NodeCheckoutBackend for DeliveryNode {
+    fn read(&mut self, machine_id: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        self.0
+            .as_mut()
+            .ok_or(NodeReadError::TransportClosed)?
+            .read(machine_id, request)
     }
 }
 
