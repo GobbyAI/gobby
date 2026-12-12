@@ -6,6 +6,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use super::ProcessBirthIdentity;
+
 #[cfg_attr(target_os = "macos", path = "table/macos.rs")]
 #[cfg_attr(target_os = "linux", path = "table/linux.rs")]
 #[cfg_attr(windows, path = "table/windows.rs")]
@@ -14,6 +16,49 @@ use std::path::PathBuf;
     path = "table/unsupported.rs"
 )]
 mod platform;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+#[path = "process_facts_tests.rs"]
+mod process_facts_tests;
+
+/// Complete observations of a single live process.
+pub struct ProcessFacts {
+    pub birth: ProcessBirthIdentity,
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    pub parent_pid: u32,
+}
+
+/// Read complete facts for `pid`, or return `None` if any fact cannot be verified.
+pub fn process_facts(pid: u32) -> Option<ProcessFacts> {
+    platform::process_facts(pid)
+}
+
+/// List candidate process IDs. Inclusion alone supplies no ownership proof.
+pub fn process_ids() -> Option<Vec<u32>> {
+    platform::process_ids()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn collect_process_facts(
+    pid: u32,
+    parent_of: impl FnOnce(u32) -> Option<u32>,
+) -> Option<ProcessFacts> {
+    let birth = super::process_birth_identity(pid)?;
+    let parent_pid = parent_of(pid)?;
+    let argv = cmdline(pid)?;
+    let cwd = cwd(pid)?;
+    if argv.is_empty() || cwd.as_os_str().is_empty() || super::process_birth_identity(pid)? != birth
+    {
+        return None;
+    }
+    Some(ProcessFacts {
+        birth,
+        argv,
+        cwd,
+        parent_pid,
+    })
+}
 
 /// When `pid` started, in seconds since the Unix epoch, or `None` when it cannot be read.
 pub fn start_time(pid: u32) -> Option<f64> {
