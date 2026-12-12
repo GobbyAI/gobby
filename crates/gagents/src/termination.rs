@@ -1,8 +1,8 @@
 //! Ends an agent run because its owning session ended, as
 //! `SessionCoordinator.complete_agent_run` does in `src/gobby/hooks/session_coordinator.py`.
 //!
-//! Dormant. This writes the run row and hands off its completion only. Nothing may bind it
-//! until the same transaction also takes the shared terminal fence, exits the run's
+//! Dormant. This writes the run row under the shared terminal fence and hands off its
+//! completion only. Nothing may bind it until the same transaction also exits the run's
 //! terminal, freezes its sandbox violation count and expires its sessions, the run's
 //! credentials are revoked after commit, and a queued run's eligibility matches Python's.
 //! The caller must pass the run id admitted for the hook that ended the session, never one
@@ -201,12 +201,61 @@ pub enum IntentOutcome {
 }
 
 /// Record a retryable terminal intent, as `record_termination_intent` does in
-/// `src/gobby/storage/agents/_termination.py`.
+/// `src/gobby/storage/agents/_termination.py`. The first request time is kept.
+///
+/// Python updates, then reads the run again. Judging under the row lock instead makes the
+/// reported status the one that was judged.
 pub async fn record_termination_intent(
-    _pool: &Pool,
-    _intent: &TerminationIntent<'_>,
+    pool: &Pool,
+    intent: &TerminationIntent<'_>,
 ) -> Result<IntentOutcome, RunReadError> {
-    Ok(IntentOutcome::NotFound)
+    pool.fenced_transaction(None, async |tx| store_intent(tx, intent).await)
+        .await
+}
+
+async fn store_intent(
+    tx: &Transaction<'_>,
+    intent: &TerminationIntent<'_>,
+) -> Result<IntentOutcome, RunReadError> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT status FROM agent_runs WHERE id = $1 FOR UPDATE",
+            &[&intent.run_id],
+        )
+        .await?
+    else {
+        return Ok(IntentOutcome::NotFound);
+    };
+    let status = status_from_stored(row.get(0))?;
+    if !matches!(status, RunStatus::Pending | RunStatus::Running) {
+        return Ok(IntentOutcome::NotActive { status });
+    }
+    let action = match intent.action {
+        TerminalAction::Complete => "complete",
+        TerminalAction::Fail => "fail",
+        TerminalAction::Timeout => "timeout",
+        TerminalAction::Cancel => "cancel",
+    };
+    let prefix = intent.result_prefix.filter(|prefix| !prefix.is_empty());
+    let row = tx
+        .query_one(
+            "UPDATE agent_runs
+             SET pending_terminal_action = $2,
+                 pending_terminal_reason = $3,
+                 termination_requested_at =
+                     COALESCE(termination_requested_at, statement_timestamp()),
+                 result = COALESCE(NULLIF(result, ''), $4, result),
+                 updated_at = statement_timestamp()
+             WHERE id = $1
+             RETURNING result, capture_id, capture_revision",
+            &[&intent.run_id, &action, &intent.reason, &prefix],
+        )
+        .await?;
+    Ok(IntentOutcome::Recorded(CaptureState {
+        result: row.get(0),
+        capture_id: row.get(1),
+        capture_revision: row.get(2),
+    }))
 }
 
 const fn stored_text(status: RunStatus) -> &'static str {
