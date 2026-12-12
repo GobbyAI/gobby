@@ -159,6 +159,71 @@ async fn rule_lists_and_facets_read_seeded_definitions() -> Result<()> {
 }
 
 #[tokio::test]
+async fn rule_list_preserves_uuid_and_legacy_facet_semantics() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let project = Uuid::from_u128(0xabcdef00000040008000000000000124);
+    let mut body = definition("synthetic-parity");
+    body["group"] = json!(7);
+    seed(
+        &fixture,
+        PROBE,
+        Some(project),
+        true,
+        "synthetic-parity",
+        &body,
+    )
+    .await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE rule_definitions SET tags = $1 WHERE name = $2 AND project_id = $3",
+            &[&json!([7, true, null, "text"]), &PROBE, &project],
+        )
+        .await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+
+    let upper = format!("{RULES}?project_id={}", project.to_string().to_uppercase());
+    let list = fixture
+        .send(Method::GET, &upper, &Value::Null, None)
+        .await?;
+    status(&list, 200, "uppercase project selector");
+    assert_eq!(list.body["count"], 1);
+    assert_eq!(list.body["rules"][0]["name"], PROBE);
+
+    let malformed = fixture
+        .send(
+            Method::GET,
+            "/api/rules?project_id=not-a-uuid",
+            &Value::Null,
+            None,
+        )
+        .await?;
+    status(&malformed, 500, "malformed project selector");
+    assert_eq!(malformed.body, json!({"detail": "Internal server error"}));
+
+    for (uri, field, expected) in [
+        ("/api/rules/groups", "groups", json!([7])),
+        (
+            "/api/rules/tags",
+            "tags",
+            json!(["7", "None", "True", "text"]),
+        ),
+    ] {
+        let reply = fixture.send(Method::GET, uri, &Value::Null, None).await?;
+        status(&reply, 200, uri);
+        assert_eq!(reply.body[field], expected, "{uri}");
+    }
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn all_rule_routes_replay_with_scope_and_effects() -> Result<()> {
     let fixture = Fixture::open().await?;
     let body = definition("synthetic-group");

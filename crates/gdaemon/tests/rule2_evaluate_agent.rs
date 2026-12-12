@@ -136,8 +136,12 @@ async fn evaluate_agent_missing_and_no_step_envelopes() -> Result<()> {
         let evaluated = fixture
             .registry
             .call(SERVER, TOOL, operator(), json!({"name": name}))
-            .await
-            .with_context(|| format!("native evaluation for {name}"))?;
+            .await;
+        assert!(
+            evaluated.is_ok(),
+            "native evaluation for {name}: {evaluated:?}"
+        );
+        let evaluated = evaluated?;
         let item = json!({
             "layer": "structure",
             "level": level,

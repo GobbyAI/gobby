@@ -202,8 +202,9 @@ async fn variable_tools_preserve_scope_presence_and_coercion() -> Result<()> {
                 bound_session(PRIMARY),
                 json!({"session_id": "#124", "scope": scope, "name": name}),
             )
-            .await
-            .with_context(|| format!("direct get {scope}/{name}"))?;
+            .await;
+        assert!(answer.is_ok(), "direct get {scope}/{name}: {answer:?}");
+        let answer = answer?;
         assert_eq!(
             answer,
             json!({"success": true, "session_id": PRIMARY, "scope": scope,
