@@ -1,5 +1,6 @@
 //! Session records and the Sessions route family.
 
+pub mod approved_tools;
 mod claim_hold;
 pub mod clear_lineage;
 pub mod composer;
@@ -38,6 +39,7 @@ pub mod refs;
 pub mod register;
 mod rendered;
 pub mod status_line;
+pub mod step_instances;
 pub mod stop;
 mod stop_ws;
 pub mod store;

@@ -25,7 +25,9 @@
     "runtime_signed_backend_down.json",
     "code_index_backend_down.json",
     "sessions_list_missing_auth.json",
-    "sessions_stop_status_missing_auth.json"
+    "sessions_stop_status_missing_auth.json",
+    "hooks_execute_missing_auth.json",
+    "templates_definitions_missing_auth.json"
   ],
   "families": {
     "cron": {
@@ -37,6 +39,10 @@
       "origin": "python"
     },
     "hooks": {
+      "parity": "native",
+      "origin": "python"
+    },
+    "hooks_recorded": {
       "parity": "proxy",
       "origin": "python"
     },
@@ -108,6 +114,10 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "sessions": {
+      "parity": "native",
+      "origin": "python"
+    },
     "source_control": {
       "parity": "proxy",
       "origin": "python"
@@ -116,12 +126,12 @@
       "parity": "native",
       "origin": "python"
     },
-    "ui": {
-      "parity": "proxy",
+    "templates": {
+      "parity": "native",
       "origin": "python"
     },
-    "sessions": {
-      "parity": "native",
+    "ui": {
+      "parity": "proxy",
       "origin": "python"
     }
   }
