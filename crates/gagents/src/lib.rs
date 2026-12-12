@@ -6,6 +6,7 @@
 
 pub mod activation;
 pub mod admission;
+pub mod definition_changes;
 pub mod definitions;
 pub mod effects;
 pub mod family;

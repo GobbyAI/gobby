@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::{error::Error, fmt};
 
 use gobby_core::tool_results::envelope::fnmatch::fnmatchcase;
 use serde_json::{Map, Value};
@@ -19,6 +20,52 @@ pub struct RuleFacts<'a> {
     pub source: &'a str,
     pub tags: &'a [String],
     pub definition: &'a Value,
+}
+
+/// The skill row facts read by definition selectors.
+#[derive(Clone, Copy, Debug)]
+pub struct SkillFacts<'a> {
+    pub name: &'a str,
+    pub source_type: &'a str,
+    pub metadata: &'a Value,
+}
+
+/// A selector read malformed metadata from this skill.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MalformedSkillMetadata {
+    pub skill: String,
+}
+
+impl fmt::Display for MalformedSkillMetadata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Skill '{}' has malformed metadata", self.skill)
+    }
+}
+
+impl Error for MalformedSkillMetadata {}
+
+/// Return the active skill names, or `None` for an unfiltered definition.
+pub fn resolve_skills_for_agent(
+    _agent: &Value,
+    _skills: &[SkillFacts<'_>],
+) -> Result<Option<BTreeSet<String>>, MalformedSkillMetadata> {
+    Ok(None)
+}
+
+/// Return the skill names removed by explicit exclusions.
+pub fn resolve_excluded_skills_for_agent(
+    _agent: &Value,
+    _skills: &[SkillFacts<'_>],
+) -> Result<BTreeSet<String>, MalformedSkillMetadata> {
+    Ok(BTreeSet::new())
+}
+
+/// Return the active variable names, or `None` for an unfiltered definition.
+pub fn resolve_variables_for_agent(
+    _agent: &Value,
+    _variables: &[RuleFacts<'_>],
+) -> Option<BTreeSet<String>> {
+    None
 }
 
 /// A selector's dimension and value: `tag:X`, `group:X`, `name:X`, `source:X` or
