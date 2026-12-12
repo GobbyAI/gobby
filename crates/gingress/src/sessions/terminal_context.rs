@@ -1,23 +1,208 @@
-use gobby_core::hook_ledger::EpochScope;
-use gobby_core::process_identity::table::ProcessFacts;
+//! Scoped terminal enrichment and process checks for the session owner.
+
+use gobby_core::{
+    hook_ledger::EpochScope,
+    process_identity::{
+        ProcessInfo, is_codex_shared_host, stable_cli_pid_with,
+        table::{ProcessFacts, process_facts},
+    },
+};
+use gobby_workflows::event::HookEvent;
 use serde_json::{Map, Value};
+use tokio::runtime::Handle;
+
+use super::lookup::BoundSession;
 
 #[cfg(test)]
 mod tests;
 
+const CLEAR_ORIGIN: &str = "gobby_codex_clear_origin";
+const PROCESS_IDENTITY_KEYS: &[&str] = &[
+    "parent_pid",
+    "parent_create_time",
+    "parent_name",
+    "tty",
+    "term_program",
+    "gobby_session_id",
+    "gobby_parent_session_id",
+    "gobby_agent_run_id",
+    "gobby_project_id",
+    "gobby_workflow_name",
+    "gobby_acp_child",
+    "gobby_terminal_id",
+    "gobby_pane_ref",
+];
+
+pub(super) async fn enrich_admitted_context(event: &mut HookEvent, scope: EpochScope) {
+    let context = event
+        .data
+        .get("terminal_context")
+        .and_then(Value::as_object);
+    let cwd = event
+        .cwd
+        .as_deref()
+        .or_else(|| event.data.get("cwd").and_then(Value::as_str));
+    let mut enriched = None;
+    if matches!(scope, EpochScope::Local)
+        && context
+            .and_then(|context| context.get("parent_pid"))
+            .and_then(positive_pid)
+            .is_some()
+        && let Ok(runtime) = Handle::try_current()
+    {
+        let context = context.cloned();
+        let cwd = cwd.map(str::to_owned);
+        enriched = runtime
+            .spawn_blocking(move || {
+                enrich_owned_terminal_context(context, cwd.as_deref(), Some(scope), process_facts)
+            })
+            .await
+            .ok()
+            .flatten();
+    }
+    // Without a live probe, sanitize the input and record no local process identity.
+    if let Some(enriched) =
+        enriched.or_else(|| enrich_terminal_context(context, cwd, Some(scope), |_| None))
+    {
+        event
+            .data
+            .insert("terminal_context".into(), Value::Object(enriched));
+    }
+}
+
 fn enrich_terminal_context(
     context: Option<&Map<String, Value>>,
-    _cwd: Option<&str>,
-    _scope: Option<EpochScope>,
-    _inspect: impl FnMut(u32) -> Option<ProcessFacts>,
+    cwd: Option<&str>,
+    scope: Option<EpochScope>,
+    inspect: impl FnMut(u32) -> Option<ProcessFacts>,
 ) -> Option<Map<String, Value>> {
-    context.cloned()
+    enrich_owned_terminal_context(context.cloned(), cwd, scope, inspect)
+}
+
+fn enrich_owned_terminal_context(
+    context: Option<Map<String, Value>>,
+    cwd: Option<&str>,
+    scope: Option<EpochScope>,
+    mut inspect: impl FnMut(u32) -> Option<ProcessFacts>,
+) -> Option<Map<String, Value>> {
+    let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty());
+    if context.is_none() && cwd.is_none() {
+        return None;
+    }
+    let mut enriched = context.unwrap_or_default();
+    enriched.remove(CLEAR_ORIGIN);
+    if let Some(cwd) = cwd
+        && enriched
+            .get("cwd")
+            .and_then(Value::as_str)
+            .is_none_or(|text| text.trim().is_empty())
+    {
+        enriched.insert("cwd".into(), Value::String(cwd.into()));
+    }
+    enriched.remove("parent_create_time");
+    enriched.remove("parent_name");
+    if !matches!(scope, Some(EpochScope::Remote(_))) {
+        record_local_parent(&mut enriched, &mut inspect);
+    }
+    Some(enriched)
+}
+
+fn record_local_parent(
+    context: &mut Map<String, Value>,
+    inspect: &mut impl FnMut(u32) -> Option<ProcessFacts>,
+) {
+    let Some(pid) = context.get("parent_pid").and_then(positive_pid) else {
+        return;
+    };
+    let Some(facts) = inspect(pid) else {
+        context.remove("parent_pid");
+        return;
+    };
+    let mut birth = facts.birth.created_at;
+    let sender = ProcessInfo {
+        name: facts.birth.name,
+        argv: Some(facts.argv),
+        parent: (facts.parent_pid != 0).then_some(facts.parent_pid),
+    };
+    if is_codex_shared_host(&sender) {
+        for key in PROCESS_IDENTITY_KEYS {
+            context.remove(*key);
+        }
+        return;
+    }
+    let mut name = None;
+    if sender.name == "droid"
+        && let Some(parent_pid) = sender.parent.filter(|parent| *parent != pid)
+        && let Some(parent_facts) = inspect(parent_pid)
+        && parent_facts.birth.created_at <= birth
+    {
+        let parent = ProcessInfo {
+            name: parent_facts.birth.name,
+            argv: Some(parent_facts.argv),
+            parent: (parent_facts.parent_pid != 0).then_some(parent_facts.parent_pid),
+        };
+        if stable_cli_pid_with(pid, |candidate| {
+            Some(if candidate == pid {
+                sender.clone()
+            } else {
+                parent.clone()
+            })
+        }) == Some(parent_pid)
+        {
+            context.insert("parent_pid".into(), Value::from(parent_pid));
+            birth = parent_facts.birth.created_at;
+            name = Some(parent.name);
+        }
+    }
+    context.insert("parent_create_time".into(), Value::from(birth));
+    context.insert(
+        "parent_name".into(),
+        Value::String(name.unwrap_or(sender.name)),
+    );
+}
+
+fn positive_pid(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .or_else(|| value.as_str()?.trim().parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+}
+
+/// Revalidate the recorded process on an admitted local session row.
+pub async fn recorded_local_process(
+    scope: EpochScope,
+    hub_machine: &str,
+    session: &BoundSession,
+) -> Option<(u32, ProcessFacts)> {
+    let row = session.row();
+    if !matches!(scope, EpochScope::Local)
+        || hub_machine.is_empty()
+        || row.machine_id.as_deref() != Some(hub_machine)
+    {
+        return None;
+    }
+    let context = row.terminal_context.as_ref()?.as_object()?;
+    let pid = positive_pid(context.get("parent_pid")?)?;
+    let birth = context.get("parent_create_time")?;
+    let recorded_birth = birth
+        .as_f64()
+        .or_else(|| birth.as_str()?.trim().parse().ok())?;
+    if !recorded_birth.is_finite() {
+        return None;
+    }
+    let facts = Handle::try_current()
+        .ok()?
+        .spawn_blocking(move || matching_process_facts(pid, recorded_birth, process_facts))
+        .await
+        .ok()??;
+    Some((pid, facts))
 }
 
 fn matching_process_facts(
-    _pid: u32,
-    _recorded_birth: f64,
-    _inspect: impl FnMut(u32) -> Option<ProcessFacts>,
+    pid: u32,
+    recorded_birth: f64,
+    mut inspect: impl FnMut(u32) -> Option<ProcessFacts>,
 ) -> Option<ProcessFacts> {
-    None
+    inspect(pid).filter(|facts| (facts.birth.created_at - recorded_birth).abs() < 1.0)
 }

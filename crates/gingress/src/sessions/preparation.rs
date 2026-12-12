@@ -19,6 +19,7 @@ use super::{
     },
     managed::{ManagedDisposition, ManagedIdentity, ManagedRunOwner, managed_run_gate},
     refs::{SessionRefResolver, prepare_session_refs},
+    terminal_context::enrich_admitted_context,
 };
 
 #[cfg(test)]
@@ -309,6 +310,8 @@ impl CoordinatedPreparation<'_> {
             }
         }
 
+        // Terminal and managed checks need the original sender before any rewrite.
+        enrich_admitted_context(event, scope).await;
         if let Some(response) = self
             .run_effects(event, scope, session, &[BackfillTerminal, ReviveExpired])
             .await?
@@ -374,6 +377,7 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                     .await;
             }
             let Some(resolved) = self.resolve_non_start(event, scope).await? else {
+                enrich_admitted_context(event, scope).await;
                 return Ok(None);
             };
             let (row, origin, expected_run_id, materialized) = match resolved {
@@ -385,11 +389,13 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                     event
                         .metadata
                         .insert("_session_resolution_error".into(), detail);
+                    enrich_admitted_context(event, scope).await;
                     return Ok(None);
                 }
             };
             let Some(binding) = bind_lookup_row(event, scope, self.hub_machine, Some(row), origin)
             else {
+                enrich_admitted_context(event, scope).await;
                 return Ok(None);
             };
             if materialized {
@@ -424,6 +430,9 @@ impl SessionPreparation for CoordinatedPreparation<'_> {
                 .await?
                 .map(|(binding, _)| binding);
             let session = binding.as_ref();
+            if event.event_type == HookEventType::SessionStart {
+                enrich_admitted_context(event, scope).await;
+            }
             let effects: &[PreparationEffect] =
                 if session.is_some() && event.event_type != HookEventType::SessionStart {
                     &[ActivityPulse, MachineIngress]

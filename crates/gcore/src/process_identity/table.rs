@@ -39,6 +39,27 @@ pub fn process_ids() -> Option<Vec<u32>> {
     platform::process_ids()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn collect_process_facts(
+    pid: u32,
+    parent_of: impl FnOnce(u32) -> Option<u32>,
+) -> Option<ProcessFacts> {
+    let birth = super::process_birth_identity(pid)?;
+    let parent_pid = parent_of(pid)?;
+    let argv = cmdline(pid)?;
+    let cwd = cwd(pid)?;
+    if argv.is_empty() || cwd.as_os_str().is_empty() || super::process_birth_identity(pid)? != birth
+    {
+        return None;
+    }
+    Some(ProcessFacts {
+        birth,
+        argv,
+        cwd,
+        parent_pid,
+    })
+}
+
 /// When `pid` started, in seconds since the Unix epoch, or `None` when it cannot be read.
 pub fn start_time(pid: u32) -> Option<f64> {
     platform::start_time(pid)

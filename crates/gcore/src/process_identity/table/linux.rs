@@ -29,12 +29,12 @@ fn boot_time() -> Option<f64> {
     Some(*BOOT_TIME.get_or_init(|| boot))
 }
 
-pub(super) fn process_facts(_pid: u32) -> Option<super::ProcessFacts> {
-    None
+pub(super) fn process_facts(pid: u32) -> Option<super::ProcessFacts> {
+    super::collect_process_facts(pid, |pid| parse_stat(&stat(pid)?).map(|(_, parent)| parent))
 }
 
 pub(super) fn process_ids() -> Option<Vec<u32>> {
-    None
+    Some(all_pids()?.collect())
 }
 
 pub(super) fn start_time(pid: u32) -> Option<f64> {

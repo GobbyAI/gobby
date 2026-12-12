@@ -242,7 +242,9 @@ pub fn register_startup<'a>(
             external_id: &event.session_id,
         };
         let mark = owner.read_mark(key).await?;
-        let row = owner.register(key, event, mark).await?;
+        let mut registration = event.clone();
+        super::terminal_context::enrich_admitted_context(&mut registration, scope).await;
+        let row = owner.register(key, &registration, mark).await?;
         if row.id.is_empty() || row.machine_id.as_deref() != Some(hub_machine) {
             return Ok(None);
         }
