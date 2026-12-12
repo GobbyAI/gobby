@@ -2085,8 +2085,8 @@ async fn self_signed_generated_once_and_reused() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
         let port = probe.local_addr().expect("probe addr").port();
         if port > 65435
-            || [60891, 60892].contains(&port)
-            || [60791, 60792].contains(&port)
+            || gobby_test_support::ports::is_excluded(port)
+            || gobby_test_support::ports::is_excluded(port + 100)
             || ports.contains(&port)
             || ports.contains(&(port + 100))
         {

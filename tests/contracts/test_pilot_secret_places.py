@@ -5,6 +5,7 @@ Daemon-free. Every secret here is generated at run time.
 
 from __future__ import annotations
 
+import base64
 import json
 import secrets
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 
 from tests.contracts import http_corpus, pilot_scan, recorder_v3_redact
 from tests.contracts.recorder_v3_redact import SecretRegistry, placeholder
+from tests.fixtures.hub_guard import TEST_HUB_DBNAME, TEST_HUB_USER
 
 KIND = "synthetic_password"
 
@@ -225,3 +227,14 @@ def test_an_echo_of_a_dsn_password_is_redacted(vector: dict[str, Any]) -> None:
     assert recorder_v3_redact.dsn_password(redacted["body"]["dsn"]) == placeholder(KIND), (
         f"{vector['id']}: the DSN password is not written as its placeholder"
     )
+
+
+@pytest.mark.parametrize("port", [60892, 60893])
+def test_the_scan_forms_cover_either_test_hubs_base_url(port: int) -> None:
+    user = TEST_HUB_USER
+    base = f"postgresql://{user}:{user}@127.0.0.1:{port}/{TEST_HUB_DBNAME}".encode()
+    forms = set(pilot_scan.hub_password_forms())
+    for encoded in (base64.b64encode(base), base64.urlsafe_b64encode(base)):
+        text = encoded.decode()
+        missing = {text, text.rstrip("=")} - forms
+        assert not missing, f"the scan has no base64 form of the hub base URL on {port}"

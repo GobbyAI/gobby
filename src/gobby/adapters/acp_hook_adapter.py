@@ -379,6 +379,12 @@ class ACPHookAdapter(BaseAdapter):
             )
             if additional_context:
                 hook_specific["additionalContext"] = additional_context
+                if (
+                    resolved_hook_type in hooks_with_metadata_context
+                    and hook_event_name
+                    and "hookEventName" not in hook_specific
+                ):
+                    hook_specific["hookEventName"] = hook_event_name
 
         # Only add hookSpecificOutput if there's content
         if hook_specific:

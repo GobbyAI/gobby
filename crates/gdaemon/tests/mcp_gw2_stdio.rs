@@ -5,8 +5,9 @@
 //! gmcp reaches the daemon only through the REST routes, so a stdio call exercises them
 //! end to end. Its three meta-tools are checked against Python's stdio server, the server it
 //! replaces, on the same all-Proxy daemon and session, and answer the same for the same Proxy
-//! server on the native mount. The full daemon compiles no Native tool, so gmcp reaches one
-//! through the REST routes' fixture door instead, whose Python is a stand-in.
+//! server on the native mount. Production compiles no Native tool, so the harness compiles one
+//! Native by name and checks it against the same tool on the all-Proxy daemon. The REST routes'
+//! fixture door, whose Python is a stand-in, covers the routes gmcp calls for a Native tool.
 //!
 //! The corpus's stdio MCP cases replay through the same workspace-built gmcp driver over the
 //! stdio transport. The tests compare the whole recorded Python reply, accounting only for
@@ -19,9 +20,15 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::Request;
+use gobby_core::family::Extensions;
+use gobby_core::mcp::ToolRegistry;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
 use gobby_daemon::front_door::FrontDoor;
+use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_daemon::mcp::routing::{Backend, ToolKey};
 use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::serve::backend_table;
 use gobby_test_support::listeners::{bind_loopback, local_addr};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -526,6 +533,226 @@ fn meta_tools_answer_on_the_native_mount_as_on_the_proxy_mount() {
             vec![json!([FIXTURE_NAME, "echo_payload"])],
             vec![json!([FIXTURE_NAME, wait_tool])],
         ],
+        "only call_tool runs a before op, and it runs one"
+    );
+}
+
+/// The internal server and the read tool the full-daemon test compiles Native.
+const TASKS: &str = "gobby-tasks";
+const GET_TASK: &str = "get_task";
+/// The task both daemons seed for [`GET_TASK`], under a fixed id because its answer names it.
+const TASK: &str = "7e000000-0000-4000-8000-000000000a02";
+const TASK_TITLE: &str = "Synthetic task read through gmcp";
+
+/// The production registry over a pool that never connects.
+fn unconnected_registry() -> ToolRegistry {
+    let settings = PoolSettings {
+        max_size: 2,
+        application_name: "gobby-gdaemon-gw2-stdio-test".into(),
+        acquire_timeout: Duration::from_secs(1),
+    };
+    let pool = Pool::build("postgresql://test@127.0.0.1:1/test", settings).expect("a lazy pool");
+    let mut services = Extensions::new();
+    production_registry(&mut ServeDeps {
+        composer_release: None,
+        pool: Arc::new(pool),
+        services: &mut services,
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    })
+    .expect("the production registry")
+}
+
+#[test]
+fn serve_compiles_every_tool_proxy_when_no_native_tool_is_named() {
+    let registry = unconnected_registry();
+    let table = backend_table(&registry, &[], None).expect("a table with no Native tool");
+    let composed: usize = registry
+        .servers()
+        .map(|(server, _)| registry.tools(server).count())
+        .sum();
+    assert!(composed > 0, "the registry composes tools");
+    assert_eq!(
+        table.entries().count(),
+        composed,
+        "every composed tool has an entry"
+    );
+    for (key, backend) in table.entries() {
+        assert_eq!(backend, Backend::Proxy, "{key:?}");
+    }
+}
+
+#[test]
+fn serve_refuses_a_native_tool_the_registry_lacks() {
+    let unknown = [ToolKey::new(TASKS, "no_such_tool")];
+    let error = backend_table(&unconnected_registry(), &unknown, None)
+        .err()
+        .expect("an unknown tool is refused");
+    assert_eq!(
+        error.to_string(),
+        "gobby-tasks:no_such_tool is not in the gateway registry"
+    );
+}
+
+/// One meta-tool call for [`GET_TASK`] through gmcp on a full daemon: the reply, and what it made
+/// Python do.
+struct TaskCall {
+    reply: Value,
+    /// The [`call_requests`] Python received under `/api/mcp/`.
+    requests: Vec<String>,
+    /// How often Python's own registry ran [`GET_TASK`].
+    python_runs: usize,
+    /// The server and tool of each before op the worker decided.
+    decided: Vec<Value>,
+}
+
+/// Lists [`TASKS`], reads [`GET_TASK`]'s schema and calls it, through gmcp in one session of a
+/// full daemon on the native mount with the tool Native, or else on the all-Proxy mount.
+fn task_calls(native: bool) -> Vec<TaskCall> {
+    let key = format!("{TASKS}:{GET_TASK}");
+    let keys = [key.as_str()];
+    let native_tools = if native { &keys[..] } else { &[] };
+    let harness = Arc::new(GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: native,
+            ..HarnessOptions::default()
+        },
+        native_tools,
+    ));
+    let gmcp = harness.gmcp_stdio();
+    let session = gmcp.bound_session_in("gmcp-stdio-native-tool");
+    harness.execute(
+        "INSERT INTO tasks (id, project_id, title, priority, task_type, review_status, category, \
+         review_fail_count, seq_num, path_cache, created_at, updated_at) \
+         VALUES ($1::text::uuid, $2::text::uuid, $3, 2, 'task', 'pending', 'code', 0, 1, '1', \
+         '2026-01-05T00:00:00Z', '2026-01-05T00:00:00Z')",
+        &[&TASK, &session.credential.project_id, &TASK_TITLE],
+    );
+    let calls = [
+        ("list_tools", json!({"server_name": TASKS})),
+        (
+            "get_tool_schema",
+            json!({"server_name": TASKS, "tool_name": GET_TASK}),
+        ),
+        (
+            "call_tool",
+            json!({"server_name": TASKS, "tool_name": GET_TASK, "arguments": {"task_id": TASK}}),
+        ),
+    ];
+    let answered = calls
+        .iter()
+        .map(|(name, arguments)| {
+            let policy_mark = harness.policy_log().len();
+            let backend_mark = harness.backend_log().len();
+            let reply = gmcp.call(name, arguments, Some(&session));
+            let backend = harness.backend_log().split_off(backend_mark);
+            let requests = backend
+                .iter()
+                .filter(|record| record["event"] == "request")
+                .map(|record| {
+                    let part = |key: &str| record[key].as_str().expect("a request part").to_owned();
+                    format!("{} {}", part("method"), part("path"))
+                });
+            TaskCall {
+                reply,
+                requests: call_requests(requests),
+                python_runs: backend
+                    .iter()
+                    .filter(|record| {
+                        record["event"] == "internal_call"
+                            && record["server_name"] == TASKS
+                            && record["tool_name"] == GET_TASK
+                    })
+                    .count(),
+                decided: harness.policy_log()[policy_mark..]
+                    .iter()
+                    .filter(|record| record["event"] == "op" && record["phase"] == "before")
+                    .map(|op| json!([op["server_name"], op["tool_name"]]))
+                    .collect(),
+            }
+        })
+        .collect();
+    drop(gmcp);
+    teardown(harness);
+    answered
+}
+
+/// On the full daemon a Native tool answers each meta-tool through gmcp as the all-Proxy daemon
+/// does. Python runs the tool on the all-Proxy daemon. With the tool Native, Python is asked only
+/// for its own list, and the worker decides the one call.
+#[test]
+fn a_native_tool_answers_gmcp_as_the_proxy_daemon_does_with_no_python_dispatch() {
+    let proxy = task_calls(false);
+    let native = task_calls(true);
+
+    // Two equal refusals would also compare equal, so each answer is first a success that names
+    // what was asked for.
+    let [listed, schema, called] = &proxy[..] else {
+        panic!("three calls");
+    };
+    for call in [listed, schema, called] {
+        let result = &call.reply["result"];
+        assert_eq!(
+            (&result["isError"], &result["structuredContent"]["success"]),
+            (&json!(false), &json!(true)),
+            "{result}"
+        );
+    }
+    let tools = listed.reply["result"]["structuredContent"]["tools"]
+        .as_array()
+        .expect("a tool list");
+    assert!(
+        tools.len() > 1 && tools.iter().any(|tool| tool["name"] == GET_TASK),
+        "the list names {GET_TASK} among Python's other tools: {tools:?}"
+    );
+    assert_eq!(
+        schema.reply["result"]["structuredContent"]["tool"]["name"],
+        GET_TASK
+    );
+    let answer = &called.reply["result"]["structuredContent"];
+    assert_eq!(
+        (&answer["result"]["id"], &answer["result"]["title"]),
+        (&json!(TASK), &json!(TASK_TITLE)),
+        "the call reads the seeded task: {answer}"
+    );
+    assert_eq!(native.len(), proxy.len());
+    for (native, proxy) in native.iter().zip(&proxy) {
+        assert_eq!(native.reply, proxy.reply);
+    }
+
+    let list = format!("GET /api/mcp/{TASKS}/tools");
+    let requests = |calls: &[TaskCall]| -> Vec<Vec<String>> {
+        calls.iter().map(|call| call.requests.clone()).collect()
+    };
+    assert_eq!(
+        requests(&proxy),
+        [
+            vec![list.clone()],
+            vec!["POST /api/mcp/tools/schema".to_owned()],
+            vec![format!("POST /api/mcp/{TASKS}/tools/{GET_TASK}")],
+        ],
+        "the all-Proxy daemon relays each call to Python once"
+    );
+    assert_eq!(
+        requests(&native),
+        [vec![list], vec![], vec![]],
+        "Python is asked for its own list only"
+    );
+    let python_runs =
+        |calls: &[TaskCall]| -> Vec<usize> { calls.iter().map(|call| call.python_runs).collect() };
+    assert_eq!(python_runs(&proxy), [0, 0, 1], "Python runs the Proxy tool");
+    assert_eq!(
+        python_runs(&native),
+        [0, 0, 0],
+        "Python never runs the Native tool"
+    );
+    let decided: Vec<Vec<Value>> = native.into_iter().map(|call| call.decided).collect();
+    assert_eq!(
+        decided,
+        [vec![], vec![], vec![json!([TASKS, GET_TASK])]],
         "only call_tool runs a before op, and it runs one"
     );
 }

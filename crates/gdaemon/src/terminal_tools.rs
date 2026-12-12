@@ -10,10 +10,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::front_door::admission::session_ref;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 use crate::state_services::terminal_effects::{RecipientPolicy, TargetGate, TerminalToolEffects};
+use gobby_core::session_ref;
 
 mod transcript;
 
@@ -146,8 +146,8 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
         let wake = Arc::clone(&self.0);
         let terminate = Arc::clone(&self.0);
         ToolServer::new(
-            "gobby-sessions",
-            "Session management tools",
+            gobby_sessions::mcp::SERVER,
+            gobby_sessions::mcp::SERVER_DESCRIPTION,
             vec![
                 ToolDefinition::new(
                     "capture_output",

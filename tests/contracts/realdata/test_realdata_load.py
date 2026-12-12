@@ -50,7 +50,6 @@ from tests.contracts.secret_dispositions import (
 )
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
 from tests.fixtures.hub_guard import (
-    TEST_HUB_PORT,
     TEST_HUB_USER,
     hub_database_url,
     maintenance_url,
@@ -700,7 +699,7 @@ def test_child_environment_is_clean(
                 target.get("dbname"),
             ) == (
                 "127.0.0.1",
-                str(TEST_HUB_PORT),
+                str(load.TARGET_PORT),
                 TEST_HUB_USER,
                 name,
             ), "the schema build was pointed at another database"
@@ -948,7 +947,7 @@ def _environment_reads(tree: ast.Module) -> list[int]:
 def test_module_has_no_live_hub_identity_and_no_sql_file_path() -> None:
     assert (load.TARGET_HOST, load.TARGET_PORT, load.DATABASE_PREFIX) == (
         "127.0.0.1",
-        TEST_HUB_PORT,
+        60892,
         "gobby_realdata_",
     ), "the module does not define the fixed target identity"
     assert (load.REFUSED_ENV_PREFIX, load.REFUSED_ENV_NAMES) == ("PG", ("DATABASE_URL",)), (

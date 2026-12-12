@@ -11,7 +11,10 @@ use std::sync::{Arc, OnceLock, Weak};
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
+use gobby_sessions::composer::ComposerReleasePort;
+use gobby_tasks::mcp::{Fragment, Slot, compose, read_fragments};
 
+use crate::front_door::sessions;
 #[cfg(unix)]
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::intercept::NativeTools;
@@ -66,21 +69,31 @@ pub struct ServeDeps<'a> {
     /// only be built after the registry (one that needs the registry itself) goes in as a
     /// holder such as `Arc<OnceLock<Service>>` that serve fills once it exists.
     pub services: &'a mut Extensions,
+    /// The terminal owner shared with the Sessions HTTP routes.
+    pub composer_release: Option<ComposerReleasePort>,
     #[cfg(unix)]
     pub worker_ops: WorkerOps,
 }
 
 /// The native tool families of the production gateway, in listing order.
 pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    let mut fragments = read_fragments(Arc::clone(&deps.pool));
+    fragments.push(Fragment {
+        slot: Slot::HubCrossProjectSessions,
+        family: Box::new(sessions::hub_tools(&deps.pool)),
+    });
+    let mut families = compose(fragments);
+    let mut tools = sessions::tools(&deps.pool);
+    if let Some(port) = deps.composer_release.clone() {
+        tools = tools.with_composer_release(port);
+    }
+    families.push(Box::new(tools));
     #[cfg(unix)]
-    return vec![crate::terminal_tools::family(
+    families.push(crate::terminal_tools::family(
         Arc::clone(&deps.pool),
         deps.worker_ops.clone(),
-    )];
-    #[cfg(not(unix))]
-    let _ = deps;
-    #[cfg(not(unix))]
-    Vec::new()
+    ));
+    families
 }
 
 /// The production registry: an empty `NativeToolsSlot` in the bag, then

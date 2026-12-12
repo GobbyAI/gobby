@@ -20,7 +20,10 @@ use toml_parser::lexer::TokenKind::{
 /// `_uv_project_is_proven` for a hub-local checkout: its own pyproject.toml, and no
 /// ancestor pyproject.toml that declares `[tool.uv.workspace]`.
 pub(super) fn standalone_proof(directory: &Path) -> LocalProof<()> {
-    let project = resolve_lenient(directory);
+    // A directory behind a link that loops or cannot be read is never a proven project.
+    let Ok(project) = resolve_lenient(directory) else {
+        return LocalProof::Unproven;
+    };
     if !project.join("pyproject.toml").is_file() {
         return LocalProof::Unproven;
     }

@@ -1,0 +1,98 @@
+//! Persistence for the Sessions stop signal.
+
+use chrono::{DateTime, Utc};
+use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::{Pool, TransactionError};
+use tokio_postgres::Row;
+use uuid::Uuid;
+
+const SELECT_SIGNAL: &str = "SELECT session_id, source, reason, requested_at, acknowledged_at
+    FROM session_stop_signals WHERE session_id = $1::text::uuid";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StopSignal {
+    pub session_id: Uuid,
+    pub source: String,
+    pub reason: Option<String>,
+    pub requested_at: DateTime<Utc>,
+    pub acknowledged_at: Option<DateTime<Utc>>,
+}
+
+pub async fn signal_stop(
+    pool: &Pool,
+    session_id: &str,
+    source: &str,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<StopSignal, DomainError> {
+    pool.transaction(None, async |txn| -> Result<_, TransactionError> {
+        let inserted = txn
+            .query_opt(
+                "INSERT INTO session_stop_signals (session_id, source, reason, requested_at)
+                 VALUES ($1::text::uuid, $2, $3, $4)
+                 ON CONFLICT (session_id) DO UPDATE SET session_id = session_stop_signals.session_id
+                 WHERE session_stop_signals.acknowledged_at IS NULL
+                 RETURNING session_id, source, reason, requested_at, acknowledged_at",
+                &[&session_id, &source, &reason, &now],
+            )
+            .await?;
+        // The conflicting row remains locked until we have read its acknowledged signal.
+        let row = match inserted {
+            Some(row) => row,
+            None => txn.query_one(SELECT_SIGNAL, &[&session_id]).await?,
+        };
+        Ok(stop_signal(&row)?)
+    })
+    .await
+    .map_err(DomainError::internal)
+}
+
+pub async fn get_signal(pool: &Pool, session_id: &str) -> Result<Option<StopSignal>, DomainError> {
+    let client = pool.get().await.map_err(DomainError::internal)?;
+    client
+        .query_opt(SELECT_SIGNAL, &[&session_id])
+        .await
+        .and_then(|row| row.as_ref().map(stop_signal).transpose())
+        .map_err(DomainError::internal)
+}
+
+pub async fn acknowledge(
+    pool: &Pool,
+    session_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, DomainError> {
+    pool.transaction(None, async |txn| {
+        txn.execute(
+            "UPDATE session_stop_signals SET acknowledged_at = $2
+             WHERE session_id = $1::text::uuid AND acknowledged_at IS NULL",
+            &[&session_id, &now],
+        )
+        .await
+    })
+    .await
+    .map(|count| count > 0)
+    .map_err(DomainError::internal)
+}
+
+pub async fn clear(pool: &Pool, session_id: &str) -> Result<bool, DomainError> {
+    pool.transaction(None, async |txn| {
+        txn.execute(
+            "DELETE FROM session_stop_signals WHERE session_id = $1::text::uuid",
+            &[&session_id],
+        )
+        .await
+    })
+    .await
+    .map(|count| count > 0)
+    .map_err(DomainError::internal)
+}
+
+fn stop_signal(row: &Row) -> Result<StopSignal, tokio_postgres::Error> {
+    Ok(StopSignal {
+        session_id: row.try_get("session_id")?,
+        source: row.try_get("source")?,
+        reason: row.try_get("reason")?,
+        requested_at: row.try_get("requested_at")?,
+        acknowledged_at: row.try_get("acknowledged_at")?,
+    })
+}
