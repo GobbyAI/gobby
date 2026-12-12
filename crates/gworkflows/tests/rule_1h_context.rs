@@ -2,11 +2,13 @@
 //! caller's verified project path.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_workflows::condition::value::Value as ConditionValue;
-use gobby_workflows::condition::{Args, Condition, HelperFuture, Scope};
+use gobby_workflows::condition::{Args, Condition, HelperError, HelperFuture, Scope};
 use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::compiled::{
     CompiledRuleSource, CompiledRules, FunctionNames, RevisionVector, rule_functions,
@@ -50,6 +52,10 @@ impl CompiledRuleSource for Rows {
 struct Recorder(Mutex<Vec<Value>>);
 
 impl HelperHost for Recorder {
+    fn rule_now(&self) -> Result<DateTime<Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
     fn has_function(&self, name: &str) -> bool {
         name == OBSERVE
     }
@@ -328,4 +334,175 @@ async fn skill_loaded_reaches_a_scope_that_claims_it() {
         [ConditionValue::Str(name)] if name.as_ref() == "fixture-spruce-v7"
     ));
     assert!(args.keywords.is_empty());
+}
+
+struct FixedRuleClock {
+    now: Result<DateTime<Utc>, HelperError>,
+    reads: AtomicUsize,
+}
+
+impl HelperHost for FixedRuleClock {
+    fn has_function(&self, _: &str) -> bool {
+        false
+    }
+
+    fn rule_now(&self) -> Result<DateTime<Utc>, HelperError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.now
+    }
+
+    fn call<'a>(&'a self, _: HelperContext<'a>, name: &'a str, _: Args) -> HelperFuture<'a> {
+        panic!("time-window helper fell through to the host dispatcher: {name}");
+    }
+}
+
+async fn time_window_expression(
+    expression: &str,
+    windows: Value,
+    now: Result<DateTime<Utc>, HelperError>,
+) -> (Option<bool>, usize) {
+    let definitions = Rows(vec![StoredRule {
+        id: Uuid::from_u128(1),
+        project_id: None,
+        name: "fixture-window".to_owned(),
+        priority: 1,
+        definition: Some(json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "effects": [{
+                "type": "set_variable",
+                "variable": "window_answer",
+                "value": format!("False or {expression}"),
+            }],
+        })),
+        tags: Vec::new(),
+        source: "installed".to_owned(),
+    }]);
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let clock = FixedRuleClock {
+        now,
+        reads: AtomicUsize::new(0),
+    };
+    let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::new(std::iter::empty());
+    let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
+    let input = PassInput {
+        event: RuleTriggerEvent::BeforeTool,
+        project_id: None,
+        project_path: None,
+        data: &Map::new(),
+        metadata: &Map::new(),
+        variables: &map(json!({ "windows": windows })),
+        is_spawned_agent: false,
+        agent: None,
+        tool_classes: &tool_classes,
+        host: &clock,
+        can_rewrite_input: false,
+    };
+    let pass = driver
+        .evaluate(&definitions, &input, &mut reads)
+        .await
+        .expect("time-window rule pass completes");
+    let answer = pass
+        .eager_changes
+        .get("window_answer")
+        .map(|value| value.as_bool().expect("time-window result is boolean"));
+    (answer, clock.reads.load(Ordering::Relaxed))
+}
+
+#[derive(serde::Deserialize)]
+struct TimeWindowCase {
+    label: String,
+    windows: Value,
+    instant: String,
+    python: Value,
+}
+
+fn fixed_utc(instant: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(instant)
+        .expect("explicit fixture instant")
+        .with_timezone(&Utc)
+}
+
+#[tokio::test]
+async fn time_windows_match_the_python_fixture_and_validate_before_reading_time() {
+    let cases: Vec<TimeWindowCase> =
+        serde_json::from_str(include_str!("fixtures/rule_1h/time_windows.json"))
+            .expect("Python time-window oracle");
+    for case in cases {
+        let expected = case.python.as_bool();
+        if expected.is_none() {
+            assert_eq!(case.python, "ValueError", "{}", case.label);
+        }
+        let actual = time_window_expression(
+            "time_in_windows(variables.windows)",
+            case.windows,
+            Ok(fixed_utc(&case.instant)),
+        )
+        .await;
+        assert_eq!(
+            actual,
+            (expected, usize::from(expected.is_some())),
+            "{}",
+            case.label
+        );
+    }
+}
+
+#[tokio::test]
+async fn time_windows_binds_the_rule_arguments_and_propagates_clock_errors() {
+    let windows = json!([{ "tz": "UTC", "start": "04:00", "end": "05:00" }]);
+    let now = fixed_utc("2026-11-04T04:30:00+00:00");
+    for expression in [
+        "time_in_windows()",
+        "time_in_windows(variables.windows, None)",
+        "time_in_windows(variables.windows, now=123)",
+        "time_in_windows(variables.windows, extra=None)",
+    ] {
+        assert_eq!(
+            time_window_expression(expression, windows.clone(), Ok(now)).await,
+            (None, 0),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        time_window_expression(
+            "time_in_windows(windows=variables.windows, now=None)",
+            windows.clone(),
+            Ok(now)
+        )
+        .await,
+        (Some(true), 1)
+    );
+    assert_eq!(
+        time_window_expression(
+            "time_in_windows(variables.windows)",
+            windows,
+            Err(HelperError::UnavailableReader),
+        )
+        .await,
+        (None, 1)
+    );
+}
+
+#[tokio::test]
+async fn time_windows_accepts_tuples_and_exact_iana_aliases() {
+    let now = fixed_utc("2026-11-04T10:30:00+00:00");
+    let supported = "time_in_windows(({'tz': 'US/Central', 'start': '04:00', 'end': '05:00', 'days': ('wed', 'wed')},))";
+    let case_changed =
+        "time_in_windows([{'tz': 'america/chicago', 'start': '04:00', 'end': '05:00'}])";
+    assert_eq!(
+        time_window_expression(case_changed, Value::Null, Ok(now)).await,
+        (None, 0),
+        "Rust requires the timezone key's IANA spelling"
+    );
+    assert_eq!(
+        time_window_expression(supported, Value::Null, Ok(now)).await,
+        (Some(true), 1),
+        "tuple windows and days work with an IANA alias"
+    );
 }

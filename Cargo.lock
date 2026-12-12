@@ -3207,6 +3207,8 @@ name = "gobby-workflows"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "chrono",
+ "chrono-tz",
  "fancy-regex",
  "gobby-assets",
  "gobby-core",

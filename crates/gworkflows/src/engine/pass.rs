@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::condition::helpers::{self, assistant_response::assistant_response_text};
 use crate::condition::value::{Value, truthy};
-use crate::condition::{Args, ConditionError, HelperFuture, Scope};
+use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
 use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
@@ -46,6 +46,9 @@ pub struct HelperContext<'a> {
 /// Helpers the caller binds: everything the pass itself does not answer.
 pub trait HelperHost: Send + Sync {
     fn has_function(&self, name: &str) -> bool;
+    /// Supplies the current UTC instant for rule evaluation.
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError>;
+
     /// A name the host does not bind must fail, never answer a default.
     fn call<'a>(
         &'a self,
