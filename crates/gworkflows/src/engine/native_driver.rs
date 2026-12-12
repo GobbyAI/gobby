@@ -20,6 +20,7 @@ use super::driver::{
     RuleAuditRecord, RuleDriver, RuleResult,
 };
 use super::lifecycle::tool_identity;
+pub use super::pass::PassMode;
 use super::pass::{
     AllowEvaluation, BlockGate, GATE_HEADER, HelperHost, Outcome, PassDriver, PassInput,
     PassOutcome,
@@ -47,13 +48,6 @@ pub struct LifecycleContext<'a> {
     pub deadline: Instant,
     /// Driver-set from the original input; the post-rewrite recheck never carries it.
     pub base_merge_write: bool,
-}
-
-/// Which effects one rule loop runs; the post-rewrite replay runs block effects only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassMode {
-    Full,
-    BlockEffectsOnly,
 }
 
 /// One rule pass for exactly one trigger.
@@ -389,7 +383,6 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         data: &'a Map<String, Value>,
         variables: &'a Map<String, Value>,
         facts: &'a Map<String, Value>,
-        // The pure pass has no block-effects-only loop yet (plan-drift); every mode runs in full.
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
@@ -449,14 +442,14 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 host: &NoHelpers,
                 can_rewrite_input: self.can_rewrite_input,
             };
-            // A post-rewrite replay may add a block, but does not emit allow telemetry.
-            let allow_evaluations = match mode {
-                PassMode::Full => Some(&mut self.allow_evaluations),
-                PassMode::BlockEffectsOnly => None,
-            };
             let outcome = driver
                 .pass
-                .evaluate_normalized(&driver.source, &input, allow_evaluations)
+                .evaluate_normalized(
+                    &driver.source,
+                    &input,
+                    mode,
+                    Some(&mut self.allow_evaluations),
+                )
                 .await
                 .map_err(pass_error)?;
             if !outcome.gates.is_empty() {

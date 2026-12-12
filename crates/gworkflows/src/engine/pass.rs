@@ -111,6 +111,13 @@ pub(super) struct AllowEvaluation {
     pub(super) latency_ms: f64,
 }
 
+/// Which effects one rule loop runs. The post-rewrite replay runs block effects only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassMode {
+    Full,
+    BlockEffectsOnly,
+}
+
 /// The compiled-rule cache and the pass over it.
 pub struct PassDriver {
     rules: CompiledRules,
@@ -146,19 +153,22 @@ impl PassDriver {
             data: &data,
             ..*input
         };
-        self.evaluate_normalized(source, input, None).await
+        self.evaluate_normalized(source, input, PassMode::Full, None)
+            .await
     }
 
     pub(super) async fn evaluate_normalized<S: CompiledRuleSource>(
         &self,
         source: &S,
         input: &PassInput<'_>,
+        mode: PassMode,
         mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
         let load = self.load(source, input.event, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
             input,
+            mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
             response: HookResponse::default(),
@@ -182,6 +192,7 @@ impl PassDriver {
 pub(super) struct Run<'p, 'i> {
     rules: &'p CompiledRules,
     input: &'p PassInput<'i>,
+    mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
     pub(super) response: HookResponse,
@@ -215,14 +226,15 @@ impl Run<'_, '_> {
         if !self.condition(rule.when.as_ref(), fail_closed).await? {
             return Ok(false);
         }
-        if !gates.is_empty() {
-            // A gate is already set: only this rule's block effects can still contribute.
+        let replay = self.mode == PassMode::BlockEffectsOnly;
+        if replay || !gates.is_empty() {
             for effect in rule.effects.iter().filter(|effect| is_block(effect)) {
                 if effect_matches_event(effect, data)
                     && self.condition(effect.when.as_ref(), true).await?
                 {
-                    // evaluation.py:778-783: a later inline gate carries no delivery metadata.
-                    gates.push(self.gate(rule, effect, false)?);
+                    // The replay keeps effect metadata. A later inline gate in a full pass
+                    // carries no delivery metadata (evaluation.py:778-783).
+                    gates.push(self.gate(rule, effect, replay)?);
                     self.gated.push(rule.id);
                     return Ok(true);
                 }
