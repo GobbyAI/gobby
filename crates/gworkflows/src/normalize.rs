@@ -45,6 +45,7 @@ pub(crate) mod command_match;
 mod launch;
 #[cfg(feature = "test-support")]
 pub use canonical::cwd_scoped_segments;
+pub(crate) use commands::{shell_command_name, uv::UV_VALUE_OPTIONS};
 #[cfg(feature = "test-support")]
 pub mod scope_probes;
 #[cfg(feature = "test-support")]

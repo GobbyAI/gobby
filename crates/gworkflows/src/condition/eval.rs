@@ -404,6 +404,9 @@ impl<'s, 't> Eval<'s, 't> {
                 if let Some(error) = super::helpers::unbound(name) {
                     return Err(error);
                 }
+                if let Some(result) = super::helpers::arguments::call_argument_helper(name, &args) {
+                    return result.map_err(helper_error);
+                }
                 self.scope.call(name, args).await.map_err(helper_error)
             }
             Expr::Attribute(method) => {

@@ -2,6 +2,7 @@
 //! Python builders (`safe_evaluator.py`, `condition_helpers*.py`, `engine/templating.py`); a
 //! name outside it is no helper.
 
+pub(super) mod arguments;
 pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
@@ -200,9 +201,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("remote_fetch_execution", Unwired),
         ("requires_task_for_any_touched_file", Claims),
         ("schema_lease_key", Unwired),
-        ("shell_command_consumes_code_review", Unwired),
-        ("shell_command_invokes_gcode", Unwired),
-        ("shell_command_runs_ocr_review", Unwired),
         ("skill_fetch_batch_directive", Claims),
         ("skill_fetch_directive", Claims),
         ("skill_loaded", Unwired),
