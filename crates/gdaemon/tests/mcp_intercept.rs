@@ -85,6 +85,19 @@ const BREAK_GLASS: &str = "fixture-break-glass-credential";
 
 /// The synthetic server every fixture tool is registered on.
 const SERVER: &str = "fixture-gw";
+const SESSIONS_SERVER: &str = "gobby-sessions";
+const STATUS_LINE_TOOL: &str = "set_status_line";
+const SESSION_TOOLS: &[&str] = &[
+    "register_session",
+    "set_handoff",
+    "get_handoff",
+    "hold_session_claims",
+    "release_session_claims_hold",
+    "release_composer",
+    "mark_loop_complete",
+    STATUS_LINE_TOOL,
+    "feedback",
+];
 
 /// The wait tools and the wrapper's timeouts, from the wrapper contract gmcp shares with
 /// Python.
@@ -130,18 +143,69 @@ struct FixtureFamily {
     release: Arc<Notify>,
 }
 
+struct FixtureSessionsTool(FixtureFamily);
+
+impl ToolFamily for FixtureSessionsTool {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            SESSIONS_SERVER,
+            "Fixture Sessions server",
+            SESSION_TOOLS
+                .iter()
+                .map(|&tool| {
+                    self.0
+                        .tool_taking::<SessionArgs, _>(tool, |_| Some(Ok(echo_result())))
+                })
+                .collect(),
+        )
+    }
+}
+
 /// The result `native_echo` answers.
 fn echo_result() -> Value {
     json!({"success": true, "text": "caf\u{e9}", "seconds": 300.0, "n": 2})
 }
 
 fixture_args!(FixtureArgs {
-    "a", "b", "c", "n", "error", "hint", "message", "panic", "stall", "timeout", "timeout_seconds",
+    "a", "b", "c", "n", "error", "hint", "marker", "message", "other", "panic", "stall", "timeout",
+    "timeout_seconds",
 });
+
+// The keys the sessions tests send to the fixture sessions tools.
+fixture_args!(SessionArgs {
+    "current_state", "external_id", "failed_attempt_id", "next_steps", "observations",
+    "project_id", "reason", "reconcile_late_compact", "session_id", "status_line",
+});
+
+/// A fixture tool's raw arguments, whichever key set its schema publishes.
+trait RawArguments: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static {
+    fn into_value(self) -> Value;
+}
+
+impl RawArguments for FixtureArgs {
+    fn into_value(self) -> Value {
+        self.0
+    }
+}
+
+impl RawArguments for SessionArgs {
+    fn into_value(self) -> Value {
+        self.0
+    }
+}
 
 impl FixtureFamily {
     fn tool<F>(&self, name: &'static str, answer: F) -> ToolDefinition
     where
+        F: Fn(&Value) -> Option<Result<Value, ToolError>> + Send + Sync + 'static,
+    {
+        self.tool_taking::<FixtureArgs, F>(name, answer)
+    }
+
+    /// [`FixtureFamily::tool`] with the schema of the raw arguments `A`.
+    fn tool_taking<A, F>(&self, name: &'static str, answer: F) -> ToolDefinition
+    where
+        A: RawArguments,
         F: Fn(&Value) -> Option<Result<Value, ToolError>> + Send + Sync + 'static,
     {
         let dispatched = Arc::clone(&self.dispatched);
@@ -150,7 +214,8 @@ impl FixtureFamily {
         ToolDefinition::new(
             name,
             "Fixture tool",
-            move |ctx: ToolContext, FixtureArgs(arguments)| {
+            move |ctx: ToolContext, arguments: A| {
+                let arguments = arguments.into_value();
                 dispatched.lock().expect("dispatches").push(Dispatched {
                     tool: name.to_owned(),
                     arguments: arguments.clone(),
@@ -180,6 +245,8 @@ impl ToolFamily for FixtureFamily {
             "Fixture gateway server",
             vec![
                 self.tool("native_echo", |_| Some(Ok(echo_result()))),
+                self.tool("marked_echo", |_| Some(Ok(echo_result())))
+                    .relay_with("marker"),
                 self.tool("native_refused", |_| {
                     Some(Ok(json!({
                         "success": false,
@@ -486,9 +553,9 @@ pub(crate) fn stub_body(method: &Method, body: &[u8]) -> String {
 /// One request the stub backend received.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Relayed {
-    method: Method,
-    target: String,
-    body: Bytes,
+    pub(crate) method: Method,
+    pub(crate) target: String,
+    pub(crate) body: Bytes,
 }
 
 /// A backend standing in for Python: it answers by [`stub_body`], a DELETE with its
@@ -622,14 +689,25 @@ impl Gateway {
         let hooked: Shared<Vec<String>> = Arc::default();
         let hook_results: Shared<Vec<Value>> = Arc::default();
         let release: Arc<Notify> = Arc::default();
-        let registry = ToolRegistry::new(vec![Box::new(FixtureFamily {
-            dispatched: Arc::clone(&dispatched),
-            release: Arc::clone(&release),
-        })])
+        let registry = ToolRegistry::new(vec![
+            Box::new(FixtureFamily {
+                dispatched: Arc::clone(&dispatched),
+                release: Arc::clone(&release),
+            }),
+            Box::new(FixtureSessionsTool(FixtureFamily {
+                dispatched: Arc::clone(&dispatched),
+                release: Arc::clone(&release),
+            })),
+        ])
         .expect("the fixture family composes");
         let entries: Vec<(ToolKey, Backend)> = registry
             .tools(SERVER)
             .map(|tool| (ToolKey::new(SERVER, tool.name()), backend_of(tool.name())))
+            .chain(
+                SESSION_TOOLS
+                    .iter()
+                    .map(|&tool| (ToolKey::new(SESSIONS_SERVER, tool), Backend::Native)),
+            )
             .collect();
         let table = BackendTable::new(entries, Some(Arc::clone(&policy) as Arc<dyn PreDispatch>))
             .expect("Native entries with a bound policy build");
@@ -1178,6 +1256,246 @@ async fn only_a_request_meeting_every_interception_condition_is_served_natively(
     assert_eq!(observed, wanted);
 }
 
+#[tokio::test]
+async fn mcp_calls_without_native_authority_relay_the_entire_sessions_call() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
+    use gobby_daemon::front_door::admission::browser::BrowserTestingRegistry;
+    use gobby_daemon::front_door::internal_call::VerifiedCredential;
+    use gobby_daemon::mcp::intercept::{Interception, intercept};
+
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    assert!(gateway.ensure_entry(api_key_owner("key-1")));
+    let call = |id| {
+        Probe::post(&call_tool(
+            id,
+            json!({
+                "server_name": SESSIONS_SERVER,
+                "tool_name": "get_handoff",
+                "arguments": {"failed_attempt_id": "fixture", "reconcile_late_compact": true},
+                "session_id": CALLER_REF,
+            }),
+        ))
+    };
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let cookie = BrowserTestingRegistry::new().mint(
+        "fixture-user",
+        &AgentClaims {
+            kind: "agent_run".into(),
+            session_id: CALLER_SESSION.into(),
+            project_id: CALLER_PROJECT.into(),
+            machine_id: "fixture-machine".into(),
+            agent_run_id: Some("4b000000-0000-4000-8000-0000000000cc".into()),
+            managed_execution_id: None,
+            iat: now,
+            exp: now + 3600,
+        },
+    );
+    let class_b = format!("gobby_session={cookie}");
+    for (id, probe) in [
+        (2, call(2).without("authorization").set("cookie", &class_b)),
+        (
+            3,
+            call(3)
+                .without("authorization")
+                .set("x-gobby-break-glass", BREAK_GLASS),
+        ),
+    ] {
+        let answer = send(&door, &probe).await;
+        let (body, effects) = expected(&probe, id, Expect::Relay);
+        assert_eq!(answer.status, 200, "request {id}");
+        assert_eq!(answer.body, body, "request {id}");
+        assert_eq!(
+            gateway.relayed.lock().unwrap().as_slice(),
+            &[Relayed {
+                method: probe.method.clone(),
+                target: probe.target.clone(),
+                body: Bytes::copy_from_slice(&probe.body),
+            }],
+            "request {id} reaches Python with the original method, target and body"
+        );
+        assert_eq!(gateway.effects(), effects, "request {id}");
+    }
+
+    // The public POST relays under Python's browser owner. Check the native gateway
+    // boundary independently with the confined admission and credential attached.
+    let confined = call(6).without("authorization").set("cookie", &class_b);
+    let mut request = confined.build();
+    request
+        .extensions_mut()
+        .insert(Admission::Admitted(Caller::BrowserConfined(Confinement {
+            user_id: "fixture-user".into(),
+            project_id: CALLER_PROJECT.into(),
+            session_id: Some(CALLER_SESSION.into()),
+            run_id: Some("4b000000-0000-4000-8000-0000000000cc".into()),
+            expires_at: now + 3600,
+        })));
+    request
+        .extensions_mut()
+        .insert(VerifiedCredential::BrowserConfinedCookie(cookie));
+    let runtime = gateway.context.extension::<NativeRuntime>().unwrap();
+    let headers = request.headers().clone();
+    let Interception::Relay(relayed) = intercept(&runtime, request).await else {
+        panic!("confined authority was intercepted");
+    };
+    assert!(
+        relayed.headers() == &headers,
+        "confined relay headers changed"
+    );
+    assert_eq!(
+        relayed
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        confined.body.as_slice()
+    );
+    assert_eq!(
+        gateway.effects(),
+        Effects {
+            probes: 0,
+            passes: 0,
+            dispatched: 0,
+            relayed: 0
+        }
+    );
+
+    // At the interception boundary a caller extension alone cannot authorize
+    // native dispatch. The public admission layer rejects a headerless request.
+    let unverified = call(4).without("authorization");
+    let mut request = unverified.build();
+    request
+        .extensions_mut()
+        .insert(Admission::Admitted(Caller::ApiKey {
+            user_id: "fixture-user".into(),
+            machine_id: "fixture-machine".into(),
+            key_id: "key-1".into(),
+        }));
+    let headers = request.headers().clone();
+    let Interception::Relay(relayed) = intercept(&runtime, request).await else {
+        panic!("unverified authority was intercepted");
+    };
+    assert_eq!(relayed.headers(), &headers);
+    assert_eq!(
+        relayed
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        unverified.body.as_slice()
+    );
+    assert_eq!(
+        gateway.effects(),
+        Effects {
+            probes: 0,
+            passes: 0,
+            dispatched: 0,
+            relayed: 0
+        }
+    );
+    assert_eq!(send(&door, &unverified).await.status, 401);
+    assert_eq!(
+        gateway.effects(),
+        Effects {
+            probes: 0,
+            passes: 0,
+            dispatched: 0,
+            relayed: 0
+        }
+    );
+
+    let control = call(5);
+    let native = send(&door, &control).await;
+    let (body, effects) = expected(&control, 5, Expect::Native(ECHO_TEXT));
+    assert_eq!(native.status, 200);
+    assert_eq!(native.body, body);
+    assert_eq!(gateway.effects(), effects);
+}
+
+#[tokio::test]
+async fn sessions_mcp_gateway_preserves_an_explicit_target_separately_from_the_caller() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let target = "other-project#12";
+    let rows = [
+        (
+            "register_session",
+            json!({"external_id": "fixture", "project_id": "other-project"}),
+        ),
+        (
+            "set_handoff",
+            json!({"current_state": "fixture", "next_steps": ["continue"]}),
+        ),
+        ("get_handoff", json!({})),
+        (
+            "hold_session_claims",
+            json!({"session_id": target, "reason": "fixture"}),
+        ),
+        ("release_session_claims_hold", json!({"session_id": target})),
+        ("release_composer", json!({"session_id": target})),
+        ("mark_loop_complete", json!({"session_id": target})),
+        (
+            STATUS_LINE_TOOL,
+            json!({"session_id": target, "status_line": "fixture"}),
+        ),
+        ("feedback", json!({"observations": []})),
+    ];
+    assert_eq!(
+        rows.each_ref().map(|(tool, _)| *tool).as_slice(),
+        SESSION_TOOLS
+    );
+    for (index, (tool, arguments)) in rows.into_iter().enumerate() {
+        let id = u64::try_from(index + 2).unwrap();
+        let rpc = |session| {
+            Probe::post(&call_tool(
+                id,
+                json!({
+                    "server_name": SESSIONS_SERVER,
+                    "tool_name": tool,
+                    "arguments": arguments,
+                    "session_id": session,
+                }),
+            ))
+        };
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let probe = rpc(CALLER_REF);
+        let answer = send(&door, &probe).await;
+        assert_eq!(answer.status, 200, "{tool}");
+        assert_eq!(
+            gateway.dispatched.lock().unwrap().as_slice(),
+            &[Dispatched {
+                tool: tool.into(),
+                arguments: arguments.clone(),
+                session: Some(CALLER_SESSION.into()),
+                project: Some(CALLER_PROJECT.into()),
+            }],
+            "{tool}",
+        );
+        let (body, effects) = expected(&probe, id, Expect::Native(ECHO_TEXT));
+        assert_eq!(answer.body, body, "{tool}");
+        assert_eq!(gateway.effects(), effects, "{tool}");
+
+        let foreign_caller_claim = rpc(target);
+        let answer = send(&door, &foreign_caller_claim).await;
+        let (body, effects) = expected(&foreign_caller_claim, id, Expect::Relay);
+        assert_eq!(answer.status, 200, "{tool}");
+        assert_eq!(answer.body, body, "{tool}");
+        assert_eq!(gateway.effects(), effects, "{tool}");
+    }
+}
+
 /// A call meeting every other interception condition relays whole when the probe's `ping`
 /// answer carries an error member, with or without a result beside it, as JSON or as an SSE
 /// event: one probe, no policy pass, no dispatch, no post-dispatch hook call, Python's
@@ -1341,6 +1659,46 @@ async fn the_policy_pass_runs_once_and_its_outcome_decides_the_dispatch() {
     assert_eq!(observed, wanted);
 }
 
+/// A tool marked to relay with an argument is served natively without it. A call carrying
+/// it, null included and however the wrapper nests it, relays whole with no probe, policy
+/// pass or dispatch, and the argument means nothing to an unmarked tool.
+#[tokio::test]
+async fn a_call_carrying_the_argument_its_tool_relays_with_is_relayed_before_the_policy_pass() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let nested = |tool: &str, arguments: Value| {
+        json!({
+            "arguments": {"server_name": SERVER, "tool_name": tool, "arguments": arguments},
+            "session_id": CALLER_REF,
+        })
+    };
+    let rows = [
+        (wrapper("marked_echo", json!({})), false),
+        (wrapper("marked_echo", json!({"other": "x"})), false),
+        (wrapper("marked_echo", json!({"marker": "x"})), true),
+        (wrapper("marked_echo", json!({"marker": null})), true),
+        (nested("marked_echo", json!({"marker": "x"})), true),
+        (nested("marked_echo", json!({"other": "x"})), false),
+        (wrapper("native_echo", json!({"marker": "x"})), false),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (arguments, relay)) in (2..).zip(rows) {
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let probe = Probe::post(&call_tool(id, arguments.clone()));
+        let answer = send(&door, &probe).await;
+        observed.push((arguments.clone(), answer.body, gateway.effects()));
+        let expect = if relay {
+            Expect::Relay
+        } else {
+            Expect::Native(ECHO_TEXT)
+        };
+        let (body, effects) = expected(&probe, id, expect);
+        wanted.push((arguments, body, effects));
+    }
+    assert_eq!(observed, wanted);
+}
+
 /// A natively served wrapper row: the answer text, the policy passes and the dispatches.
 type ServedAs = (&'static str, usize, Vec<Dispatched>);
 
@@ -1430,10 +1788,10 @@ async fn the_wrapper_reads_its_arguments_as_pythons_mcp_tool_does() {
     assert_eq!(observed, wanted);
 }
 
-/// The Unicode name aliases gmcp's wrapper contract reads a `\N{...}` escape with.
+/// The Unicode name aliases the call_tool wrapper canonicalizer reads a `\N{...}` escape with.
 const NAME_ALIASES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../gmcp/contracts/unicode_name_aliases.v16.json"
+    "/../gcore/contracts/unicode_name_aliases.v16.json"
 ));
 
 /// A `\N{...}` escape is no JSON escape, so a wrapper `arguments` string that writes one
@@ -2443,7 +2801,7 @@ async fn a_native_call_outlives_its_dropped_connection() {
             true,
             true,
             vec![tool.to_owned()],
-            vec![json!({"success": true, "released": true})],
+            vec![json!({"released": true})],
         ));
     }
     assert_eq!(observed, wanted);

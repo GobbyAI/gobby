@@ -98,6 +98,8 @@ pub(crate) struct ConnectionParts {
     pub(crate) request_timeout: Duration,
     pub(crate) prompt_timeout: Duration,
     pub(crate) credentials: Vec<String>,
+    /// The watchdog host every terminal tree runs under.
+    pub(crate) supervisor: super::SupervisorCommand,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -119,7 +121,7 @@ impl Connection {
             reader: Arc::new(tokio::sync::Mutex::new(parts.reader)),
             stderr: parts.stderr,
             state: Mutex::new(SessionState::default()),
-            terminals: TerminalManager::default(),
+            terminals: TerminalManager::new(parts.supervisor),
             pre_tool: parts.pre_tool,
             ids: AtomicI64::new(1),
             cli_name: parts.cli_name,

@@ -9,6 +9,9 @@ use std::collections::HashMap;
 /// RRF constant — matches Python RRF_K in code_index/searcher.py.
 const RRF_K: f64 = 60.0;
 
+mod fitted;
+pub mod keyword;
+
 /// BM25 score function installed by pg_search/PostgresML.
 pub const BM25_SCORE_FUNCTION: &str = "pdb.score";
 
@@ -334,10 +337,30 @@ mod tests {
 
     #[test]
     fn search_core_has_no_domain_queries() {
-        let source = include_str!("search.rs");
+        let mut keyword = include_str!("search/keyword.rs").to_owned();
+        for template in [
+            concat!(
+                "SEL",
+                "ECT id, {BM25_SCORE_FUNCTION}(id) AS score ",
+                "FR",
+                "OM {name} ",
+                "WHE",
+                "RE {} ORDER BY {} LIMIT {limit}"
+            ),
+            concat!("SEL", "ECT id,"),
+            concat!("SEL", "ECT id::text AS keyword_id,"),
+            concat!("SEL", "ECT count(*) ", "FR", "OM {}"),
+        ] {
+            keyword = keyword.replace(template, "");
+        }
+        let sources = [
+            include_str!("search.rs"),
+            keyword.as_str(),
+            include_str!("search/fitted.rs"),
+        ];
         for forbidden in forbidden_domain_fragments() {
             assert!(
-                !source.contains(&forbidden),
+                sources.iter().all(|source| !source.contains(&forbidden)),
                 "search core should not contain domain-specific query fragment {forbidden:?}"
             );
         }
@@ -358,6 +381,8 @@ mod tests {
             ["code", "_content_chunks"],
             ["gwiki", "_documents"],
             ["gwiki", "_chunks"],
+            ["task", "_dependencies"],
+            ["FR", "OM tasks"],
             ["JOIN", " "],
         ]
         .into_iter()

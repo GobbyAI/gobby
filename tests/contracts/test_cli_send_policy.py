@@ -40,7 +40,7 @@ def _policy(rows: dict[str, list[str]] | None = None) -> dict[str, Any]:
             "@root:cwd@": "cwd",
             "@run:database_url@": "database_url",
         },
-        "reserved_ports": [60887, 60888, 60889, 60890, 60891, 60892],
+        "reserved_ports": [60887, 60888, 60889, 60890, 60891, 60892, 60893],
         "url_schemes": {
             "http": "loopback",
             "https": "loopback",
@@ -100,6 +100,7 @@ def test_the_shipped_policy_declares_each_sandbox_mode_and_live_by_default() -> 
     assert policy.get("modes") == SHIPPED_MODES
     assert policy.get("default_mode") == "live"
     assert policy.get("placeholders") == _policy()["placeholders"]
+    assert policy.get("reserved_ports") == _policy()["reserved_ports"]
     assert isinstance(policy.get("rows"), dict)
 
 

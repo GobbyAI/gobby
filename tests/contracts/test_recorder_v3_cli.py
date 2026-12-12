@@ -39,7 +39,7 @@ from tests.contracts.recorder_v3_cli_fixtures import SYNTHETIC_ONLY_KEY
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS, real_home
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon, checkout_debug_dir
-from tests.fixtures.hub_guard import TEST_HUB_PORT, TEST_HUB_USER, harness_database_name
+from tests.fixtures.hub_guard import TEST_HUB_PORTS, TEST_HUB_USER, harness_database_name
 
 pytestmark = pytest.mark.unit
 
@@ -827,8 +827,9 @@ def test_a_test_hub_cli_case_applies_schema_to_the_run_database_with_the_checkou
     # Every schema apply ran the sandbox's installed copy against the run's own database, which
     # lies on the isolated test hub.
     assert {invoked for invoked, _url in applies} == {str(home / ".gobby" / "bin" / "gdaemon")}
-    run_database = ("127.0.0.1", str(TEST_HUB_PORT), run.name)
-    assert _database(run.url) == run_database
+    run_database = _database(run.url)
+    assert run_database[0] == "127.0.0.1" and run_database[2] == run.name, run_database
+    assert run_database[1] in {str(port) for port in TEST_HUB_PORTS}, run_database
     assert {_database(url) for _invoked, url in applies} == {run_database}
     assert [url for _invoked, url, _argv in logged if url and _database(url) != run_database] == []
 
