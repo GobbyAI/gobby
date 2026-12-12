@@ -29,7 +29,9 @@ const UPDATED_JSON: &str = r#"{"name": "synthetic-tpl-ag-live", "enabled": true,
 
 /// Keys stored beside the seeded body, the row's tags, the sent fields, the body keys they
 /// change, and the columns they change. Stored keys the definition model does not declare are
-/// dropped. `gobby` is the sync marker: a request cannot add it, and a row keeps it first.
+/// dropped. `gobby` is the sync marker: a request cannot add it, and a row keeps it first. The
+/// last four are born passing: an empty `provider` or `checkout_mode`, and an empty stored
+/// `surfaces`, are written as the value each stands for.
 const ACCEPTED: &str = r#"[
     [{}, ["synthetic"], {"description": null}, {"description": null}, {"description": null}],
     [{}, ["synthetic"],
@@ -51,7 +53,11 @@ const ACCEPTED: &str = r#"[
     [{}, ["synthetic"], {"sources": null}, {"sources": null}, {}],
     [{}, ["synthetic"], {"model": null}, {"model": null}, {}],
     [{}, ["synthetic"], {"version": null}, {"version": null}, {}],
-    [{}, ["synthetic"], {"fallback_agent": null}, {"fallback_agent": null}, {}]
+    [{}, ["synthetic"], {"fallback_agent": null}, {"fallback_agent": null}, {}],
+    [{}, ["synthetic"], {"provider": ""}, {"provider": "inherit"}, {}],
+    [{}, ["synthetic"], {"checkout_mode": ""}, {"checkout_mode": "inherit"}, {}],
+    [{"provider": ""}, ["synthetic"], {"version": "1"}, {"version": "1", "provider": "inherit"}, {}],
+    [{"surfaces": ""}, ["synthetic"], {"version": "1"}, {"version": "1", "surfaces": ["spawn"]}, {}]
 ]"#;
 
 /// Bodies the merged definition's validation refuses with 400.
@@ -538,7 +544,7 @@ async fn agent_definition_update_refuses_regexes_over_the_configured_cap() {
     let renamed = "synthetic-tpl-ag-renamed";
     let described = json!({"description": "x"});
     let program: Value = serde_json::from_str(STEP_REQUEST).expect("the step program");
-    let program = with_keys(program, &json!({"variables": {"pattern": over}}));
+    let regexed = with_keys(program.clone(), &json!({"variables": {"pattern": over}}));
     let field = "workflows.variables.pattern";
     let rows = vec![
         put(
@@ -554,7 +560,7 @@ async fn agent_definition_update_refuses_regexes_over_the_configured_cap() {
         put(PATTERNED, &described, over_cap(patterned, field, 9, 8)),
         put(
             LIVE,
-            &json!({"step_workflow": program, "name": renamed}),
+            &json!({"step_workflow": regexed, "name": renamed}),
             over_cap(LIVE_NAME, "variables.pattern", 9, 8),
         ),
         put(
@@ -567,6 +573,12 @@ async fn agent_definition_update_refuses_regexes_over_the_configured_cap() {
             WIDENED,
             &json!({"workflows": workflows}),
             over_cap("synthetic-tpl-ag-widened", field, 9, 8),
+        ),
+        // Born passing: with steps sent, the network refusal comes before the merged body's cap.
+        put(
+            WIDENED,
+            &json!({"step_workflow": program, "workflows": workflows}),
+            detail(400, "network is sync-owned"),
         ),
     ];
     let (observed, expected) = writes.refusals(rows).await;

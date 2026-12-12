@@ -840,6 +840,22 @@ async fn definition_writes_refuse_non_operators_before_bodies_and_stay_unwired_w
             "{\"synthetic_field\": true}",
         ),
         (Method::POST, DEFINITIONS.to_owned(), "not json"),
+        (Method::PUT, format!("{DEFINITIONS}/{LIVE}"), "not json"),
+        (
+            Method::PATCH,
+            format!("{DEFINITIONS}/{LIVE}/rules"),
+            "not json",
+        ),
+        (
+            Method::PATCH,
+            format!("{DEFINITIONS}/{LIVE}/rule-selectors"),
+            "not json",
+        ),
+        (
+            Method::PATCH,
+            format!("{DEFINITIONS}/{LIVE}/variables"),
+            "not json",
+        ),
         (Method::DELETE, format!("{DEFINITIONS}/{LIVE}"), ""),
         (Method::POST, format!("{DEFINITIONS}/{LIVE}/restore"), ""),
         (
