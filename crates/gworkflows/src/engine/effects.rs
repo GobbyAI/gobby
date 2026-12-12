@@ -208,7 +208,7 @@ fn coerce(text: String) -> Json {
 
 /// Canonical updates moved onto the field names the CLI sent; an update that already names
 /// the provider field wins.
-fn provider_native_input_updates(
+pub(super) fn provider_native_input_updates(
     raw: &Map<String, Json>,
     mut updates: Map<String, Json>,
 ) -> Map<String, Json> {

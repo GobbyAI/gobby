@@ -1,46 +1,20 @@
-//! Red-only lifecycle adapter and scripted, passive observer and pass inputs.
+//! The native lifecycle binding and scripted, passive observer and pass inputs.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_core::route_family::BoxFut;
-use gobby_workflows::definitions::RuleTriggerEvent;
+use gobby_workflows::definitions::{Delivery, RuleTriggerEvent};
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
-use gobby_workflows::engine::pass::{Outcome, PassOutcome};
+use gobby_workflows::engine::pass::{BlockGate, Outcome, PassOutcome};
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::driver_cases::{DriverLifecycle, LifecycleContext, PassRunner, event};
+use crate::driver_cases::{DriverLifecycle, LifecycleContext, PassMode, PassRunner, event};
 
-/// Test-owned mirror of the approved six ordinary observer dispatch kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ObservationKind {
-    Interrupt,
-    Terminal,
-    Plan,
-    Context,
-    Commit,
-    Mcp,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ObserverResult {
-    Changed(Map<String, Value>),
-    Unchanged,
-    Failed,
-    Deadline,
-}
-
-pub trait Observers: Send + Sync {
-    fn observe<'a>(
-        &'a self,
-        kind: ObservationKind,
-        event: &'a HookEvent,
-        variables: &'a Map<String, Value>,
-    ) -> BoxFut<'a, ObserverResult>;
-}
+pub use gobby_workflows::engine::observers::{ObservationKind, ObserverResult, Observers};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObservationRead {
@@ -75,6 +49,7 @@ impl Observers for ScriptedObservers {
         kind: ObservationKind,
         event: &'a HookEvent,
         variables: &'a Map<String, Value>,
+        _session_id: Option<Uuid>,
     ) -> BoxFut<'a, ObserverResult> {
         Box::pin(async move {
             self.reads
@@ -126,6 +101,7 @@ impl PassRunner for ScriptedPass {
         _data: &'a Map<String, Value>,
         variables: &'a Map<String, Value>,
         _facts: &'a Map<String, Value>,
+        _mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
             self.reads.push(PassRead {
@@ -166,46 +142,31 @@ impl PassRunner for ScriptedPass {
                 eager_changes: Map::new(),
                 audit_order: matched.clone(),
                 matched,
+                proxy_hooks: Vec::new(),
+                gates: self
+                    .gates
+                    .iter()
+                    .map(|gate| BlockGate {
+                        rule_name: gate.name.clone(),
+                        reason: gate.reason.clone(),
+                        condition: None,
+                        acknowledge_variable: None,
+                        delivery: Delivery::Eager,
+                        recovery_when: None,
+                    })
+                    .collect(),
+                gated: Vec::new(),
             })
         })
     }
 }
 
-/// Red baseline: invoke the available pass once, with its response unchanged.
-/// It has neither lifecycle aggregation nor observer dispatch.
-struct PassThroughLifecycle;
-
-impl DriverLifecycle for PassThroughLifecycle {
-    fn run<'a>(
-        &'a self,
-        context: LifecycleContext<'a>,
-        pass: &'a mut dyn PassRunner,
-    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(async move {
-            let trigger = RuleTriggerEvent::from_wire(context.event.event_type.as_str())
-                .ok_or(DriverError::InputUnavailable)?;
-            let result = pass
-                .evaluate(
-                    &[trigger],
-                    &context.event.data,
-                    context.variables,
-                    &Map::new(),
-                )
-                .await?;
-            Ok(DriverOutcome {
-                response: result.response,
-                eager_changes: result.eager_changes,
-                outcome: result.outcome,
-                staged_effects: Default::default(),
-                audit_records: Vec::new(),
-            })
-        })
-    }
-}
-
-/// Green changes this binding to the native lifecycle with the given observers.
-pub fn subject(_observers: Arc<dyn Observers>) -> impl DriverLifecycle {
-    PassThroughLifecycle
+/// The native lifecycle with the given observers and the default fixture seams.
+pub fn subject(observers: Arc<dyn Observers>) -> impl DriverLifecycle {
+    crate::lifecycle_rewrite::subject(crate::lifecycle_rewrite::Seams {
+        observers,
+        ..Default::default()
+    })
 }
 
 pub fn hook(kind: HookEventType) -> HookEvent {
@@ -231,6 +192,7 @@ pub async fn run_case(
                 can_rewrite_input: false,
                 is_spawned_agent: false,
                 deadline: Instant::now() + Duration::from_secs(5),
+                base_merge_write: false,
             },
             pass,
         )

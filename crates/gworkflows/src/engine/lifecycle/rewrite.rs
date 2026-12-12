@@ -1,0 +1,126 @@
+//! The deferred proxy hooks and the post-rewrite recheck (core.py:704-788).
+//!
+//! Proxy hooks run only on before_tool, only when the first pass left no block gate, and only
+//! after the first pass's declarative rewrite has been applied to the tool input. A rewrite or
+//! a proxy change sends the transformed input through agent enforcement again without the
+//! base-merge admission (ruling 16), then step enforcement, then a block-effects-only replay
+//! of the pass whose gates replace the first pass's (none, by the entry condition).
+
+use serde_json::{Map, Value};
+
+use crate::definitions::RuleTriggerEvent;
+use crate::event::HookResponse;
+
+use super::super::driver::DriverError;
+use super::super::effects::provider_native_input_updates;
+use super::super::native_driver::{PassMode, PassRunner};
+use super::super::pass::{BlockGate, DeferredProxyHook};
+use super::state::State;
+use super::{ProxyHooks, ProxyResult, ToolEnforcement};
+
+pub(super) enum Recheck {
+    /// Neither a rewrite nor a proxy change: the first pass stands.
+    Unchanged,
+    /// A proxy hook denied (core.py:722-729); an armed edit/write mark stays.
+    ProxyBlocked(HookResponse),
+    /// Enforcement denied the transformed input (core.py:754-781); an armed mark clears.
+    EnforcementBlocked(HookResponse),
+    /// The replay's gates (core.py:783-788).
+    Replayed(Vec<BlockGate>),
+}
+
+/// The seams and pass inputs the recheck reuses from the first pass.
+pub(super) struct Rewrite<'s> {
+    pub(super) enforcement: &'s dyn ToolEnforcement,
+    pub(super) proxies: &'s dyn ProxyHooks,
+    pub(super) triggers: &'s [RuleTriggerEvent],
+    pub(super) facts: &'s Map<String, Value>,
+}
+
+impl Rewrite<'_> {
+    /// `data` is the event data the first pass saw; it carries the transformed tool input
+    /// afterwards. `modified_input` is the first pass's replacement input and becomes the
+    /// response's.
+    pub(super) async fn run(
+        &self,
+        pass: &mut dyn PassRunner,
+        state: &mut State,
+        data: &mut Map<String, Value>,
+        proxy_hooks: &[DeferredProxyHook],
+        modified_input: &mut Option<Map<String, Value>>,
+    ) -> Result<Recheck, DriverError> {
+        // core.py:708-715: the declarative rewrite reaches the input the handlers see.
+        let mut rewritten = false;
+        if let (Some(updates), Some(Value::Object(tool_input))) =
+            (modified_input.as_ref(), data.get_mut("tool_input"))
+        {
+            tool_input.extend(
+                updates
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            rewritten = !updates.is_empty();
+        }
+
+        // core.py:717-744.
+        let proxy_changed = match self.proxies.run(proxy_hooks, data).await? {
+            ProxyResult::Unchanged => false,
+            ProxyResult::Block(response) => return Ok(Recheck::ProxyBlocked(*response)),
+            ProxyResult::Changed(tool_input) => {
+                let command = tool_input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                data.insert("tool_input".to_owned(), Value::Object(tool_input));
+                if let Some(command) = command {
+                    *modified_input = Some(proxied_input(modified_input.take(), data, command));
+                }
+                true
+            }
+        };
+        if !rewritten && !proxy_changed {
+            return Ok(Recheck::Unchanged);
+        }
+
+        // core.py:746-781: agent enforcement without the admission, then step enforcement.
+        if let Some(response) = self.enforcement.agent(data, &state.vars, false).await? {
+            return Ok(Recheck::EnforcementBlocked(response));
+        }
+        if let Some(response) = self.enforcement.step(data, &state.vars).await? {
+            return Ok(Recheck::EnforcementBlocked(response));
+        }
+
+        // core.py:783-788.
+        let replay = pass
+            .evaluate(
+                self.triggers,
+                data,
+                &state.vars,
+                self.facts,
+                PassMode::BlockEffectsOnly,
+            )
+            .await?;
+        state.absorb(replay.eager_changes);
+        Ok(Recheck::Replayed(replay.gates))
+    }
+}
+
+/// core.py:735-744 then `_replacement_tool_input` (evaluation.py:188-207): the proxy's command
+/// lands on the replacement input, on the provider's own field name.
+fn proxied_input(
+    modified_input: Option<Map<String, Value>>,
+    data: &Map<String, Value>,
+    command: String,
+) -> Map<String, Value> {
+    let base = data
+        .get("_raw_tool_input")
+        .and_then(Value::as_object)
+        .or_else(|| data.get("tool_input").and_then(Value::as_object))
+        .cloned()
+        .unwrap_or_default();
+    let update = Map::from_iter([("command".to_owned(), Value::String(command))]);
+    let native = provider_native_input_updates(&base, update);
+    let mut input = modified_input.unwrap_or(base);
+    input.extend(native);
+    input
+}
