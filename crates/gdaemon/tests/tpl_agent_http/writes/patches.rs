@@ -165,7 +165,10 @@ async fn agent_definition_patch_refusals_answer_as_python() {
         return;
     };
     let over = "é".repeat(9);
-    let patterned = json!({"workflows": {"variables": {"pattern": over}}});
+    let patterned = json!({"workflows": {
+        "rule_selectors": {"include": ["name:synthetic-tpl-*"], "exclude": []},
+        "variables": {"pattern": over},
+    }});
     let backend = "73000000-0000-4000-8000-0000000000b1";
     let capped = "73000000-0000-4000-8000-0000000000b2";
     for (id, name, beside) in [
