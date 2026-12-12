@@ -18,7 +18,7 @@ pub const CALLER: Uuid = Uuid::from_u128(5);
 /// The project of every scripted session.
 pub const PROJECT: Uuid = Uuid::from_u128(77);
 /// Every read [`StoredSeat`] can fail.
-pub const READS: [&str; 7] = [
+pub const READS: [&str; 8] = [
     "session",
     "seated",
     "role",
@@ -26,7 +26,10 @@ pub const READS: [&str; 7] = [
     "target",
     "registration",
     "task",
+    "task_id",
 ];
+/// The task that `#7`, `7` and `3.7` name in [`PROJECT`], which is also called `harbor`.
+pub const TASK: Uuid = Uuid::from_u128(7);
 
 /// What the hub holds about [`CALLER`].
 #[derive(Clone, Debug, Default)]
@@ -113,6 +116,16 @@ impl StepQueries for StoredSeat {
     fn bound_task<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<BoundTask>> {
         assert_eq!(session_id, CALLER.to_string(), "only the caller's task");
         self.answer("task", self.task.clone())
+    }
+
+    fn task_id<'a>(
+        &'a mut self,
+        reference: &'a str,
+        project: &'a str,
+    ) -> QueryFuture<'a, Option<String>> {
+        let found = (project == "harbor" || project == PROJECT.to_string())
+            && matches!(reference, "#7" | "7" | "3.7");
+        self.answer("task_id", found.then(|| TASK.to_string()))
     }
 }
 

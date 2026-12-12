@@ -18,7 +18,7 @@ use super::driver::{DriverError, PassProject};
 use super::lifecycle::{
     DenialRecord, EnforcementDenial, EnforcementInput, is_gobby_call_tool, truthy,
 };
-use super::pass::GATE_HEADER;
+use super::pass::{GATE_HEADER, HelperHost};
 use super::skill_loading::refusal_text;
 
 const AGENTS_SERVER: &str = "gobby-agents";
@@ -187,6 +187,14 @@ pub trait StepQueries: HelperQueries + Send {
 
     /// The task of the queued, pending or running agent run that names the session as its child.
     fn bound_task<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<BoundTask>>;
+
+    /// The ID of the task a short reference names in a project, which is given by ID or by name.
+    /// `None` when the project or the task is missing.
+    fn task_id<'a>(
+        &'a mut self,
+        reference: &'a str,
+        project: &'a str,
+    ) -> QueryFuture<'a, Option<String>>;
 }
 
 /// The step check's answer to one call.
@@ -202,14 +210,25 @@ pub enum StepOutcome {
         clears: String,
     },
     Deny(EnforcementDenial),
+    /// The step's `on_mcp_before` handlers wrote variables or refused the call.
+    Handled {
+        mcp_key: String,
+        /// Writes in order, for the instance's and the session's variables. They stand on a
+        /// refusal too, and each is audited.
+        writes: Vec<(String, Value)>,
+        /// The target whose denial count ends, or a refusal that is audited and not counted.
+        end: Result<String, EnforcementDenial>,
+    },
     /// An admitted end of the agent run. `_agent_early_exit_step` takes this value: the step it
     /// left early, or null when the exit is in order.
     EarlyExit(Option<String>),
 }
 
-/// Check one call against the session's active step.
+/// Check one call against the session's active step. `host` answers the rule helpers that a
+/// before-call handler's `when` names.
 pub async fn check(
     queries: &mut (impl StepQueries + ?Sized),
+    _host: &dyn HelperHost,
     input: EnforcementInput<'_>,
     step: &ActiveStep,
 ) -> Result<StepOutcome, DriverError> {

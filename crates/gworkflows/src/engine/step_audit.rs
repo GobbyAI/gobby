@@ -6,24 +6,24 @@ use uuid::Uuid;
 
 use super::step_tools::{ActiveStep, CLAIM_TASK, StepOutcome};
 
-/// One `tool_call` row of `workflow_audit_log`.
+/// One row of `workflow_audit_log`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepAuditRow {
     pub step: String,
-    /// The `server:tool` the call names, or else the tool name as the call spells it.
-    pub tool_name: String,
+    /// `tool_call`, or `set_variable` for a handler's write.
+    pub event_type: &'static str,
+    /// The `server:tool` the call names, or else the tool name as the call spells it. A variable
+    /// write has none.
+    pub tool_name: Option<String>,
     pub result: &'static str,
     pub reason: String,
     pub context: Value,
 }
 
-/// The row of a refusal, whose reason is read after the denial is counted, or of the run's claim
-/// of its own task. No other answer is recorded.
-pub fn audit_row(
-    step: &ActiveStep,
-    tool_name: &str,
-    outcome: &StepOutcome,
-) -> Option<StepAuditRow> {
+/// The rows an answer leaves, in order: one for each variable a handler wrote, then one for a
+/// refusal or for the run's claim of its own task. A counted refusal's reason is read after the
+/// denial is counted.
+pub fn audit_rows(step: &ActiveStep, tool_name: &str, outcome: &StepOutcome) -> Vec<StepAuditRow> {
     let (result, reason, mcp_key) = match outcome {
         StepOutcome::Deny(denial) => (
             "block",
@@ -35,19 +35,22 @@ pub fn audit_row(
             "claim_task targets this run's own task",
             Some(CLAIM_TASK),
         ),
-        StepOutcome::Admit { .. } | StepOutcome::EarlyExit(_) => return None,
+        StepOutcome::Admit { .. } | StepOutcome::EarlyExit(_) | StepOutcome::Handled { .. } => {
+            return Vec::new();
+        }
     };
     let mut context = json!({"workflow": step.agent_name, "step": step.rules.name});
     if let Some(key) = mcp_key {
         context["mcp_key"] = key.into();
     }
-    Some(StepAuditRow {
+    vec![StepAuditRow {
         step: step.rules.name.clone(),
-        tool_name: mcp_key.unwrap_or(tool_name).to_owned(),
+        event_type: "tool_call",
+        tool_name: Some(mcp_key.unwrap_or(tool_name).to_owned()),
         result,
         reason: reason.to_owned(),
         context,
-    })
+    }]
 }
 
 /// Write the row in the caller's transaction. A session that is gone leaves no row and no error

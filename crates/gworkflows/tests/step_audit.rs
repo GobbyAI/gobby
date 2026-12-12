@@ -7,7 +7,7 @@ mod support;
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_workflows::engine::lifecycle::{DenialRecord, EnforcementDenial};
-use gobby_workflows::engine::step_audit::{StepAuditRow, audit_row, write};
+use gobby_workflows::engine::step_audit::{StepAuditRow, audit_rows, write};
 use gobby_workflows::engine::step_tools::{ActiveStep, StepOutcome, StepRules};
 use serde_json::{Map, Value, json};
 use step_state_fixtures::seed_step_fixture;
@@ -43,7 +43,8 @@ fn denied(reason: &str, mcp_key: Option<&str>) -> StepOutcome {
 fn row(tool_name: &str, result: &'static str, reason: &str, context: Value) -> StepAuditRow {
     StepAuditRow {
         step: "polish".to_owned(),
-        tool_name: tool_name.to_owned(),
+        event_type: "tool_call",
+        tool_name: Some(tool_name.to_owned()),
         result,
         reason: reason.to_owned(),
         context,
@@ -108,7 +109,76 @@ fn refusals_and_the_own_claim_leave_a_row() {
     let mut expected = Vec::new();
     for (tool_name, outcome, answer) in rows {
         let case = format!("{tool_name}: {outcome:?}");
-        actual.push((case.clone(), audit_row(&step(), tool_name, &outcome)));
+        actual.push((case.clone(), audit_rows(&step(), tool_name, &outcome)));
+        expected.push((case, Vec::from_iter(answer)));
+    }
+    assert_eq!(actual, expected);
+}
+
+/// The row of a handler's write. `value` is the context key with its value, unless it is null.
+fn written(name: &str, value: Value) -> StepAuditRow {
+    let mut context = json!({
+        "workflow": "quartz",
+        "step": "polish",
+        "mcp_key": "Notes:Erase",
+        "variable": name,
+    });
+    if !value.is_null() {
+        context["value"] = value;
+    }
+    StepAuditRow {
+        step: "polish".to_owned(),
+        event_type: "set_variable",
+        tool_name: None,
+        result: "set",
+        reason: format!("Set workflow variable '{name}'"),
+        context,
+    }
+}
+
+/// enforcement_handlers.py:163-194, enforcement_audit.py:25-37, :60-82: each variable a handler
+/// wrote leaves its own row, in order and ahead of the row of a refusal. A null value is left out
+/// of the context.
+#[test]
+fn before_handler_writes_leave_a_row_each() {
+    let handled =
+        |writes: &[(&str, Value)], end: Result<&str, EnforcementDenial>| StepOutcome::Handled {
+            mcp_key: "Notes:Erase".to_owned(),
+            writes: writes
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+            end: end.map(str::to_owned),
+        };
+    let refusal = || match denied("Refused.", Some("Notes:Erase")) {
+        StepOutcome::Deny(denial) => Err(denial),
+        other => panic!("a refusal: {other:?}"),
+    };
+    let writes = [
+        ("sample_note", json!({"count": 1})),
+        ("sample_mark", Value::Null),
+        ("sample_note", json!(0)),
+    ];
+    let rows = || {
+        vec![
+            written("sample_note", json!({"count": 1})),
+            written("sample_mark", Value::Null),
+            written("sample_note", json!(0)),
+        ]
+    };
+    let refused = sample();
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (outcome, answer) in [
+        (handled(&writes, Ok("mcp:notes:erase")), rows()),
+        (
+            handled(&writes, refusal()),
+            [rows(), vec![refused.clone()]].concat(),
+        ),
+        (handled(&[], refusal()), vec![refused]),
+    ] {
+        let case = format!("{outcome:?}");
+        actual.push((case.clone(), audit_rows(&step(), CALL_TOOL, &outcome)));
         expected.push((case, answer));
     }
     assert_eq!(actual, expected);
@@ -170,6 +240,44 @@ fn audit_row_is_stored_unless_its_session_is_gone() {
             .await;
         written.expect("both writes answer without an error");
         assert_eq!(stored(&pool).await, vec![sample_columns()]);
+    });
+}
+
+/// enforcement_audit.py:60-82: a variable write is stored as its own event, without a tool name.
+#[test]
+fn variable_write_is_stored_as_its_own_event() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    seed_step_fixture(db.url(), SESSION);
+    let pool = fixture_pool(db.url());
+    fixture_runtime().block_on(async {
+        let stored_write: Result<(), TransactionError> = pool
+            .transaction(None, async |txn| {
+                write(txn, SESSION, &written("sample_note", json!(3))).await
+            })
+            .await;
+        stored_write.expect("the write answers without an error");
+        assert_eq!(
+            stored(&pool).await,
+            vec![json!({
+                "session_id": SESSION.to_string(),
+                "step": "polish",
+                "event_type": "set_variable",
+                "tool_name": null,
+                "rule_id": null,
+                "condition": null,
+                "result": "set",
+                "reason": "Set workflow variable 'sample_note'",
+                "context": {
+                    "workflow": "quartz",
+                    "step": "polish",
+                    "mcp_key": "Notes:Erase",
+                    "variable": "sample_note",
+                    "value": 3,
+                },
+            })]
+        );
     });
 }
 

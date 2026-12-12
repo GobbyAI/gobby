@@ -6,16 +6,19 @@ pub mod driver_cases;
 pub mod stored_seat;
 
 use driver_cases::event;
-use gobby_workflows::condition::HelperError;
+use gobby_sessions::variables::RESERVED_PREFIXES;
+use gobby_workflows::condition::value::Value as ConditionValue;
+use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::{DriverError, PassProject};
 use gobby_workflows::engine::lifecycle::{DenialRecord, EnforcementDenial, EnforcementInput};
+use gobby_workflows::engine::pass::{HelperContext, HelperHost};
 use gobby_workflows::engine::step_tools::{
     ActiveStep, BoundTask, StepOutcome, StepRules, ToolList, check,
 };
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEventType, SessionSource};
 use serde_json::{Value, json};
-use stored_seat::{CALLER, PROJECT, StoredSeat};
+use stored_seat::{CALLER, PROJECT, StoredSeat, TASK};
 use uuid::Uuid;
 
 const CALL_TOOL: &str = "mcp__gobby__call_tool";
@@ -40,6 +43,7 @@ struct Call {
     data: Value,
     metadata: Value,
     session: Option<Uuid>,
+    project: PassProject,
     rules: StepRules,
     stored: StoredSeat,
     /// The session's variables, then the step instance's.
@@ -52,6 +56,7 @@ fn call(tool: &str, input: Value, rules: StepRules) -> Call {
         data: json!({"tool_name": tool, "tool_input": input}),
         metadata: json!({}),
         session: Some(CALLER),
+        project: PassProject::Project(PROJECT),
         rules,
         stored: StoredSeat::unreadable(),
         variables: [json!({}), json!({})],
@@ -188,6 +193,7 @@ fn runtime_variable(name: &str) -> Answer {
 /// the current `data`.
 fn answer_to(mut call: Call) -> Answer {
     let classes = ToolClassPolicy::new([TERMINAL_TOOL]);
+    let host = HandlerHost(call.stored.failures.get("helper").copied());
     let mut hook = event(SessionSource::Claude);
     hook.event_type = HookEventType::BeforeTool;
     hook.metadata = call.metadata.as_object().expect("metadata").clone();
@@ -202,7 +208,7 @@ fn answer_to(mut call: Call) -> Answer {
     let input = EnforcementInput {
         event: &hook,
         session_id: call.session,
-        project: PassProject::Project(PROJECT),
+        project: call.project,
         tool_classes: &classes,
         data: call.data.as_object().expect("fixture data"),
         variables: &session,
@@ -210,7 +216,44 @@ fn answer_to(mut call: Call) -> Answer {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("test runtime")
-        .block_on(check(&mut call.stored, input, &active))
+        .block_on(check(&mut call.stored, &host, input, &active))
+}
+
+/// A host for the rule helpers of a handler's `when`. `operator_session(name)` is whether the
+/// variables hold `name`, and `spawner_admitted(value)` whether the tool input holds `value`.
+/// `session_has_capability()` is true, or fails as the stored seat's `helper` failure says.
+struct HandlerHost(Option<HelperError>);
+
+impl HelperHost for HandlerHost {
+    fn has_function(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "operator_session" | "spawner_admitted" | "session_has_capability"
+        )
+    }
+
+    /// A handler's helpers see no event: any of its parts fails the call.
+    fn call<'a>(
+        &'a self,
+        context: HelperContext<'a>,
+        name: &'a str,
+        args: Args,
+    ) -> HelperFuture<'a> {
+        let no_event = context.data.is_empty()
+            && context.metadata.is_empty()
+            && context.project_path.is_none();
+        let result = match (name, args.positional.as_slice()) {
+            ("operator_session", [ConditionValue::Str(variable)]) if no_event => {
+                Ok(context.variables.contains_key(&**variable))
+            }
+            ("spawner_admitted", [ConditionValue::Str(value)]) if no_event => Ok(context
+                .tool_input
+                .is_some_and(|input| input.values().any(|held| held == &**value))),
+            ("session_has_capability", []) if no_event => self.0.map_or(Ok(true), Err),
+            _ => Err(HelperError::Exception),
+        };
+        Box::pin(async move { result.map(ConditionValue::Bool) })
+    }
 }
 
 /// Checks every row and reports all of them, at the calling test's line. What an answer counts is
@@ -250,6 +293,9 @@ fn assert_counts(rows: Vec<(Call, Counted)>) {
             Ok(StepOutcome::Admit { clears }) => Ok(clears),
             Ok(StepOutcome::OwnClaim { clears }) => Ok(Some(clears)),
             Ok(StepOutcome::Deny(denial)) => Err(denial.record),
+            Ok(StepOutcome::Handled {
+                end: Ok(target), ..
+            }) => Ok(Some(target)),
             other => panic!("{case} counts nothing: {other:?}"),
         };
         actual.push((case.clone(), checked));
@@ -796,17 +842,95 @@ fn removed_step_stays_restricted() {
     ]);
 }
 
-/// :870-889: the step's own before-call handlers are not ported, so an admitted call that has one
-/// gets no answer. A call that never reaches the handlers is answered without them.
+/// A step with these before-call handlers, for `notes:erase` unless a handler names its own target.
+fn before(handlers: Value, rules: StepRules) -> StepRules {
+    let on_mcp_before = handlers
+        .as_array()
+        .expect("handlers")
+        .iter()
+        .map(|handler| {
+            let mut fields = json!({"server": "notes", "tool": "erase"});
+            let fields = fields.as_object_mut().expect("fields");
+            fields.extend(handler.as_object().expect("handler").clone());
+            fields.clone()
+        })
+        .collect();
+    StepRules {
+        on_mcp_before,
+        ..rules
+    }
+}
+
+/// A `notes:erase` call in a step with these handlers. The session's count is 2, and the step
+/// instance's `mark` hides the session's.
+fn erase(handlers: Value) -> Call {
+    Call {
+        variables: [
+            json!({"count": 2, "names": ["reef", "cove"], "mark": "session"}),
+            json!({"mark": "instance"}),
+        ],
+        ..proxied(
+            "notes:erase",
+            json!({"title": "Reef"}),
+            before(handlers, step()),
+            plain(),
+        )
+    }
+}
+
+fn write(variable: &str, value: Value) -> Value {
+    json!({"variable": variable, "value": value})
+}
+
+fn writes(list: &[(&str, Value)]) -> Vec<(String, Value)> {
+    list.iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect()
+}
+
+/// An admitted `notes:erase` whose handlers wrote these variables.
+fn wrote(list: &[(&str, Value)]) -> Answer {
+    Ok(StepOutcome::Handled {
+        mcp_key: "notes:erase".to_owned(),
+        writes: writes(list),
+        end: Ok("mcp:notes:erase".to_owned()),
+    })
+}
+
+/// A handler's refusal of `key` after these writes.
+fn stopped(key: &str, list: &[(&str, Value)], reason: &str) -> Answer {
+    Ok(StepOutcome::Handled {
+        mcp_key: key.to_owned(),
+        writes: writes(list),
+        end: Err(EnforcementDenial {
+            rule_name: "step-tool-enforcement",
+            reason: format!("Rule enforced by Gobby: [step-enforcement:quartz/polish]\n{reason}"),
+            record: DenialRecord {
+                rule: "step-mcp-before-handler",
+                target: format!("mcp:{}", key.to_lowercase()),
+                mcp_key: Some(key.to_owned()),
+            },
+        }),
+    })
+}
+
+/// The refusal of a `notes:erase` handler that gives no reason of its own.
+fn stopped_by_default(list: &[(&str, Value)]) -> Answer {
+    stopped(
+        "notes:erase",
+        list,
+        "MCP tool 'notes:erase' is blocked by a workflow on_mcp_before handler.",
+    )
+}
+
+/// :726-803, :870-889: a call that never reaches the step's before-call handlers is answered
+/// without them, and so is a call that none of them names.
 #[test]
-fn pending_before_handler_has_no_answer() {
+fn call_that_skips_the_before_handlers_is_answered_without_them() {
     let handled = |target: &str, rules: StepRules| {
         let (server, tool) = target.split_once(':').expect("server:tool");
         let handler = json!({"server": server, "tool": tool, "action": "block"});
-        StepRules {
-            on_mcp_before: vec![handler.as_object().expect("handler").clone()],
-            ..rules
-        }
+        before(json!([handler]), rules)
     };
     let erase =
         |rules: StepRules, stored: StoredSeat| proxied("notes:erase", json!({}), rules, stored);
@@ -820,12 +944,9 @@ fn pending_before_handler_has_no_answer() {
         ..plain()
     };
     assert_answers(vec![
-        (
-            erase(handled("notes:erase", step()), plain()),
-            Err(DriverError::SeamUnavailable),
-        ),
         (erase(handled("notes:scan", step()), plain()), ADMIT),
         (erase(handled("maps:erase", step()), plain()), ADMIT),
+        (erase(handled("Notes:erase", step()), plain()), ADMIT),
         (
             erase(handled("notes:erase", mcp(&["maps:*"])), plain()),
             unlisted_mcp("notes:erase", "maps:*"),
@@ -835,6 +956,472 @@ fn pending_before_handler_has_no_answer() {
         (
             duplicate(handled("notes:erase", mcp(&["maps:*"]))),
             unlisted_mcp("notes:erase", "maps:*"),
+        ),
+    ]);
+}
+
+/// enforcement_handlers.py:138-171: every handler of the call runs in order and reads what the
+/// earlier ones wrote. A write covers the instance's value and the session's. A handler without
+/// an action sets a variable, and an unknown action does nothing.
+#[test]
+fn before_handlers_write_in_order() {
+    let mut rows = vec![
+        (
+            erase(json!([
+                write("count", json!("vars.count + 1")),
+                write("total", json!("variables.count + 1")),
+                write("seen", json!("vars.mark")),
+                write("mark", json!(9)),
+                write("seen", json!("vars.mark")),
+            ])),
+            wrote(&[
+                ("count", json!(3)),
+                ("total", json!(4)),
+                ("seen", json!("instance")),
+                ("mark", json!(9)),
+                ("seen", json!(9)),
+            ]),
+        ),
+        // A handler for another tool takes no part.
+        (
+            erase(json!([
+                {"tool": "scan", "variable": "other", "value": 1},
+                write("sample_note", json!(1)),
+            ])),
+            wrote(&[("sample_note", json!(1))]),
+        ),
+        (
+            erase(json!([{"variable": "sample_note"}])),
+            wrote(&[("sample_note", json!(null))]),
+        ),
+    ];
+    for action in [json!("set_variable"), json!(null), json!("")] {
+        rows.push((
+            erase(json!([{"action": action, "variable": "sample_note", "value": 1}])),
+            wrote(&[("sample_note", json!(1))]),
+        ));
+    }
+    for action in [json!("advance_seat"), json!("Block"), json!(7)] {
+        rows.push((
+            erase(json!([{"action": action, "variable": "sample_note", "value": 1}])),
+            ADMIT,
+        ));
+    }
+    assert_answers(rows);
+}
+
+/// enforcement_handlers.py:76-115, safe_evaluator.py:428-448: text that holds a marker of an
+/// expression is evaluated with ten functions, and any other value is stored as it is. A value
+/// that cannot be evaluated is skipped, and the next handler runs.
+#[test]
+fn before_handler_value_is_an_expression_only_with_a_marker() {
+    let mut rows = Vec::new();
+    for value in [
+        json!("plain text"),
+        json!("len of it"),
+        json!("1+1"),
+        json!("count"),
+        json!("true"),
+        json!(7),
+        json!({"nested": "vars.count"}),
+        json!(["vars.count"]),
+    ] {
+        rows.push((
+            erase(json!([write("sample_note", value.clone())])),
+            wrote(&[("sample_note", value)]),
+        ));
+    }
+    for (source, value) in [
+        ("vars.count", json!(2)),
+        ("variables.count", json!(2)),
+        ("tool_input.title", json!("Reef")),
+        ("1 + 1", json!(2)),
+        ("3 - 1", json!(2)),
+        ("1 and 2", json!(2)),
+        ("0 or 2", json!(2)),
+        ("2 not in [1]", json!(true)),
+        ("{'a': 2}.get('a')", json!(2)),
+        ("len([1, 2])", json!(2)),
+        ("int('2')", json!(2)),
+        ("str(2)", json!("2")),
+        ("bool(1)", json!(true)),
+        (
+            "isinstance(vars.names, list) and vars.names",
+            json!(["reef", "cove"]),
+        ),
+    ] {
+        rows.push((
+            erase(json!([write("sample_note", json!(source))])),
+            wrote(&[("sample_note", value)]),
+        ));
+    }
+    for source in [
+        "vars.count +",
+        "vars.absent",
+        "tool_output.title",
+        // Rule helpers, which a `when` can call.
+        "operator_session('count') or vars.count",
+        "is_operator_tool('steer_pane') or vars.count",
+    ] {
+        rows.push((
+            erase(json!([
+                write("sample_note", json!(source)),
+                write("later", json!(1)),
+            ])),
+            wrote(&[("later", json!(1))]),
+        ));
+    }
+    assert_answers(rows);
+}
+
+/// enforcement_handlers.py:141-151, templating.py:359-395: a handler runs when its condition
+/// holds or is empty. The condition calls the rule helpers, which see the variables and the inner
+/// arguments, and no event. When it cannot be evaluated, a write is skipped and a block runs.
+#[test]
+fn before_handler_condition_decides() {
+    let held = [
+        json!(null),
+        json!(""),
+        json!(0),
+        json!("true"),
+        json!("vars.count == 2"),
+        json!("variables.mark == 'instance'"),
+        json!("len(vars.names) == 2"),
+        json!("tool_input.title == 'Reef'"),
+        json!(format!("session_id == '{CALLER}'")),
+        json!("operator_session('names')"),
+        json!("spawner_admitted('Reef')"),
+        json!("session_has_capability()"),
+        json!(format!("is_operator_tool('{TERMINAL_TOOL}')")),
+        json!("assistant_response_matches_any(['anchor'])"),
+    ];
+    let failed = [
+        // A rule condition can name a variable alone; a handler's cannot.
+        json!("count == 2"),
+        json!("event.data"),
+        json!("vars.absent"),
+        json!("vars.count =="),
+        json!("sample_helper()"),
+        json!(7),
+        json!(["true"]),
+    ];
+    let with_response = |handlers: Value| {
+        let mut call = erase(handlers);
+        call.variables[0]["last_assistant_response"] = json!("Drop the anchor.");
+        call
+    };
+    let set = |when: &Value| json!([{"when": when, "variable": "sample_note", "value": 1}]);
+    let block = |when: &Value| json!([{"when": when, "action": "block"}]);
+    let note = [("sample_note", json!(1))];
+    let mut rows = Vec::new();
+    for when in &held {
+        rows.push((with_response(set(when)), wrote(&note)));
+        rows.push((with_response(block(when)), stopped_by_default(&[])));
+    }
+    for when in [
+        json!("false"),
+        json!("vars.count == 3"),
+        json!("operator_session('absent')"),
+        json!("spawner_admitted('Cove')"),
+        json!("is_operator_tool('erase')"),
+        json!("assistant_response_matches_any(['rudder'])"),
+    ] {
+        rows.push((with_response(set(&when)), ADMIT));
+        rows.push((with_response(block(&when)), ADMIT));
+    }
+    for when in &failed {
+        rows.push((with_response(set(when)), ADMIT));
+        rows.push((with_response(block(when)), stopped_by_default(&[])));
+    }
+    // A helper sees what an earlier handler wrote.
+    rows.push((
+        erase(json!([
+            write("sample_note", json!(1)),
+            {"when": "operator_session('sample_note')", "action": "block"},
+        ])),
+        stopped_by_default(&note),
+    ));
+    assert_answers(rows);
+}
+
+/// templating.py:383-395: a deadline in a condition refuses the call with a typed error, whatever
+/// the handler does. Any other helper failure is a condition that cannot be evaluated.
+#[test]
+fn before_handler_helper_failure_is_judged_by_its_kind() {
+    let mut rows = Vec::new();
+    for (failure, deadline) in [
+        (HelperError::Deadline, true),
+        (HelperError::Cancelled, true),
+        (HelperError::Seam, false),
+        (HelperError::UnavailableReader, false),
+        (HelperError::Exception, false),
+    ] {
+        let failing = |handler: Value| Call {
+            stored: StoredSeat {
+                failures: [("helper", failure)].into(),
+                ..plain()
+            },
+            ..erase(json!([handler]))
+        };
+        let when = "session_has_capability()";
+        let set = failing(json!({"when": when, "variable": "sample_note", "value": 1}));
+        let block = failing(json!({"when": when, "action": "block"}));
+        if deadline {
+            rows.push((set, Err(DriverError::DeadlineExceeded)));
+            rows.push((block, Err(DriverError::DeadlineExceeded)));
+        } else {
+            rows.push((set, ADMIT));
+            rows.push((block, stopped_by_default(&[])));
+        }
+    }
+    assert_answers(rows);
+}
+
+/// enforcement_handlers.py:173-194: a block refuses the call under its own reason or the default
+/// one. Earlier writes stand, and later handlers do not run. Its record marks it as a refusal the
+/// step does not count.
+#[test]
+fn before_handler_block_refuses_the_call() {
+    let mut rows = vec![(
+        erase(json!([
+            write("sample_note", json!(1)),
+            {"action": "block", "reason": "Keep the notes."},
+            write("later", json!(2)),
+            {"action": "block", "reason": "Never read."},
+        ])),
+        stopped(
+            "notes:erase",
+            &[("sample_note", json!(1))],
+            "Keep the notes.",
+        ),
+    )];
+    for reason in [json!(null), json!("")] {
+        rows.push((
+            erase(json!([{"action": "block", "reason": reason}])),
+            stopped_by_default(&[]),
+        ));
+    }
+    rows.push((
+        erase(json!([{"action": "block", "reason": 7}])),
+        stopped("notes:erase", &[], "7"),
+    ));
+    // The target is named as the call spells it and counted in lower case.
+    let spelled = json!([{"server": "Notes", "tool": "Erase", "action": "block"}]);
+    rows.push((
+        proxied("Notes:Erase", json!({}), before(spelled, step()), plain()),
+        stopped(
+            "Notes:Erase",
+            &[],
+            "MCP tool 'Notes:Erase' is blocked by a workflow on_mcp_before handler.",
+        ),
+    ));
+    assert_answers(rows);
+}
+
+/// enforcement_handlers.py:153-171, reserved_variables.py:88-129: a handler cannot write a
+/// runtime-owned variable, and a write without a name is skipped. Python raises for a name that is
+/// not text, once its value is evaluated.
+#[test]
+fn before_handler_cannot_write_a_runtime_variable() {
+    let prefixed = format!("{}sample", RESERVED_PREFIXES[0]);
+    let mut rows = Vec::new();
+    for skipped in [
+        write("project_policy", json!(1)),
+        write(&prefixed, json!(1)),
+        json!({"value": 1}),
+        json!({"variable": null, "value": 1}),
+        json!({"variable": 7, "value": "vars.absent"}),
+    ] {
+        rows.push((
+            erase(json!([skipped, write("later", json!(1))])),
+            wrote(&[("later", json!(1))]),
+        ));
+    }
+    rows.push((
+        erase(json!([write("", json!(1))])),
+        wrote(&[("", json!(1))]),
+    ));
+    rows.push((
+        erase(json!([{"variable": 7, "value": 1}])),
+        Err(DriverError::InputUnavailable),
+    ));
+    assert_answers(rows);
+}
+
+/// step_tool_input.py:15-28: a handler reads the arguments of the inner call under either key, as
+/// an object or as JSON text. Both keys, no arguments or another type read as empty. Python also
+/// reads undecodable text as empty; native refuses the call.
+#[test]
+fn before_handler_reads_the_inner_arguments() {
+    let reads = |arguments: Value| {
+        let mut input = json!({"server_name": "notes", "tool_name": "erase"});
+        let fields = input.as_object_mut().expect("input");
+        fields.extend(arguments.as_object().expect("arguments").clone());
+        let handler = write("seen", json!("tool_input.get('title', 'none')"));
+        Call {
+            stored: plain(),
+            ..call(CALL_TOOL, input, before(json!([handler]), step()))
+        }
+    };
+    let title = || json!({"title": "Reef"});
+    let mut rows = Vec::new();
+    for (arguments, seen) in [
+        (json!({"arguments": title()}), "Reef"),
+        (json!({"args": title()}), "Reef"),
+        (json!({"arguments": null, "args": title()}), "Reef"),
+        (json!({"arguments": title().to_string()}), "Reef"),
+        (json!({"arguments": title(), "args": title()}), "none"),
+        (json!({}), "none"),
+        (json!({"arguments": [title()]}), "none"),
+        (json!({"arguments": "[1]"}), "none"),
+    ] {
+        rows.push((reads(arguments), wrote(&[("seen", json!(seen))])));
+    }
+    rows.push((
+        reads(json!({"arguments": "{"})),
+        Err(DriverError::InputUnavailable),
+    ));
+    assert_answers(rows);
+}
+
+const TASK_TOOL: &str = "gobby-tasks:sample_tool";
+
+/// A task tool call whose handler stores the `task_id` it reads.
+fn task_call(reference: &Value, stored: StoredSeat) -> Call {
+    let handler = json!({
+        "server": "gobby-tasks",
+        "tool": "sample_tool",
+        "variable": "seen",
+        "value": "tool_input.task_id",
+    });
+    proxied(
+        TASK_TOOL,
+        json!({"task_id": reference}),
+        before(json!([handler]), step()),
+        stored,
+    )
+}
+
+/// A seat whose short task references cannot be read, which proves that a call reads none.
+fn no_task_read(failure: HelperError) -> StoredSeat {
+    StoredSeat {
+        failures: [("task_id", failure)].into(),
+        ..plain()
+    }
+}
+
+/// step_tool_input.py:31-64: a handler reads a short `task_id` of a task tool as the task's ID, in
+/// the wrapper's project or else the call's. A reference that names no task stays as sent.
+#[test]
+fn before_handler_reads_a_short_task_reference_as_its_task() {
+    let saw = |target: &str, value: Value| {
+        Ok(StepOutcome::Handled {
+            mcp_key: target.to_owned(),
+            writes: writes(&[("seen", value)]),
+            end: Ok(format!("mcp:{target}")),
+        })
+    };
+    let wrapped = |project_id: Value, project: PassProject, stored: StoredSeat| {
+        let mut call = task_call(&json!("#7"), stored);
+        call.data["tool_input"]["project_id"] = project_id;
+        Call { project, ..call }
+    };
+    let here = PassProject::Project(PROJECT);
+    let unread = || no_task_read(HelperError::Deadline);
+    let (task, sent) = (json!(TASK.to_string()), json!("#7"));
+    let mut rows = Vec::new();
+    for reference in ["#7", "7", "3.7"] {
+        rows.push((
+            task_call(&json!(reference), plain()),
+            saw(TASK_TOOL, task.clone()),
+        ));
+    }
+    for (call, value) in [
+        (
+            wrapped(json!("harbor"), PassProject::GlobalOnly, plain()),
+            &task,
+        ),
+        (wrapped(json!(""), here, plain()), &task),
+        (wrapped(json!("annex"), here, plain()), &sent),
+        (wrapped(json!(7), here, unread()), &sent),
+        (
+            wrapped(json!(null), PassProject::GlobalOnly, unread()),
+            &sent,
+        ),
+    ] {
+        rows.push((call, saw(TASK_TOOL, value.clone())));
+    }
+    rows.push((
+        task_call(&json!("#8"), plain()),
+        saw(TASK_TOOL, json!("#8")),
+    ));
+    for reference in [json!(TASK.to_string()), json!("harbor#7"), json!(7)] {
+        rows.push((task_call(&reference, unread()), saw(TASK_TOOL, reference)));
+    }
+    let elsewhere = proxied(
+        "notes:erase",
+        json!({"task_id": "#7"}),
+        before(json!([write("seen", json!("tool_input.task_id"))]), step()),
+        unread(),
+    );
+    rows.push((elsewhere, saw("notes:erase", sent)));
+    // A condition's helpers read the task's ID too.
+    let mut condition = task_call(&json!("#7"), plain());
+    condition.rules.on_mcp_before[0].insert(
+        "when".to_owned(),
+        json!(format!("spawner_admitted('{TASK}')")),
+    );
+    rows.push((condition, saw(TASK_TOOL, task)));
+    assert_answers(rows);
+}
+
+/// A failed task read refuses a call that a handler names. Without such a handler there is no read.
+#[test]
+fn unreadable_handler_task_is_a_typed_error() {
+    let mut rows = Vec::new();
+    for (failure, error) in [
+        (HelperError::Deadline, DriverError::DeadlineExceeded),
+        (HelperError::Cancelled, DriverError::DeadlineExceeded),
+        (HelperError::Seam, DriverError::SeamUnavailable),
+        (HelperError::UnavailableReader, DriverError::SeamUnavailable),
+        (HelperError::Exception, DriverError::SeamUnavailable),
+    ] {
+        rows.push((task_call(&json!("#7"), no_task_read(failure)), Err(error)));
+        let mut unhandled = task_call(&json!("#7"), no_task_read(failure));
+        unhandled.rules.on_mcp_before[0].insert("tool".to_owned(), json!("other_tool"));
+        rows.push((unhandled, ADMIT));
+    }
+    assert_answers(rows);
+}
+
+/// enforcement_handlers.py:196-198, enforcement_checks.py:891-919: a call its handlers let through
+/// clears the count of its target, whether or not they wrote.
+#[test]
+fn call_past_its_before_handlers_clears_the_count_of_its_target() {
+    let write_note = json!([{
+        "server": "notes",
+        "tool": "set_variable",
+        "variable": "sample_note",
+        "value": 1,
+    }]);
+    let cleared = |target: &str| Ok(Some(target.to_owned()));
+    assert_counts(vec![
+        (
+            erase(json!([write("sample_note", json!(1))])),
+            cleared("mcp:notes:erase"),
+        ),
+        (
+            erase(json!([{"action": "sample"}])),
+            cleared("mcp:notes:erase"),
+        ),
+        (
+            proxied(
+                "notes:set_variable",
+                json!({"name": "Straße"}),
+                before(write_note, step()),
+                plain(),
+            ),
+            cleared("variable:strasse"),
         ),
     ]);
 }
