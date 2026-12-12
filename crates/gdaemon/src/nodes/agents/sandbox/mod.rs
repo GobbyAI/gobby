@@ -144,7 +144,7 @@ pub(super) fn compile_policy(
         caches::agent_cargo_target_dir(inputs),
     );
     let spawned = caches::spawn_grants(config, &project, &mut env, inputs)?;
-    let layout = caches::run_layout(inputs, &env)?;
+    let mut layout = caches::run_layout(inputs, &env)?;
     if inputs.prewarm_pre_commit_store {
         prewarm::prewarm(
             &inputs.workspace,
@@ -154,6 +154,15 @@ pub(super) fn compile_policy(
             &inputs.home,
         );
     }
+    // Stable across runs: gterminal's build script reruns whenever the dir changes.
+    layout.zig_system_dir = zig::prepare_zig_system_dir(
+        &inputs.workspace,
+        &inputs.home.join(".cache/zig").join(zig::ZIG_PACKAGES),
+        &layout.shared_cache.join(caches::ZIG_CACHE),
+        &mut |message| {
+            tracing::warn!(target: "gobby.nodes.agents.sandbox", "gdaemon: {message}");
+        },
+    );
 
     let mut effective = spawned;
     // The run tmp is granted as a Unix socket root wherever `srt_runtime.py` grants it.
