@@ -1021,3 +1021,183 @@ fn reads_without_an_archive_directory_create_nothing() -> Result<()> {
     assert!(!created, "a read created the archive directory");
     Ok(())
 }
+
+#[cfg(unix)]
+const MESSAGE_TOOLS: [&str; 2] = ["get_session_messages", "search_session_messages"];
+
+#[cfg(unix)]
+fn one_message(text: &str) -> String {
+    let line = json!({"type": "user", "uuid": "synthetic-1", "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"role": "user", "content": text}});
+    format!("{line}\n")
+}
+
+/// Archive one synthetic message at `path` with no seek index beside it.
+#[cfg(unix)]
+fn archive_without_index(path: &Path, text: &str) -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let staged = staging.path().join("staged.jsonl.gz");
+    write_blocked_gzip(&mut Cursor::new(one_message(text)), &staged, 65536)?;
+    fs::copy(&staged, path)?;
+    Ok(())
+}
+
+/// The rendered page over HTTP, then each message tool's answer.
+#[cfg(unix)]
+async fn message_reads(home: &Path, pool: &Arc<Pool>) -> Result<Vec<(&'static str, Value)>> {
+    let door = front_door(home, Arc::clone(pool), RouteBackend::Native)?;
+    let (_, page) = response_json(request(&door, "GET", SESSION, "messages").await?)?;
+    let mut answers = vec![("http", page)];
+    for name in MESSAGE_TOOLS {
+        answers.push((name, message_tool(home, pool, name).await?));
+    }
+    Ok(answers)
+}
+
+#[cfg(unix)]
+async fn message_tool(home: &Path, pool: &Arc<Pool>, name: &str) -> Result<Value> {
+    let mut args = json!({"session_id": SESSION});
+    if name == "search_session_messages" {
+        args["query"] = json!("Synthetic");
+    }
+    let answer = local_tools(home, pool)?
+        .call("gobby-sessions", name, operator(), args)
+        .await;
+    Ok(answer.unwrap_or_else(|error| json!({"tool_error": error.to_string()})))
+}
+
+/// A rendered read of an archive that has no seek index answers from it and leaves the
+/// archive directory as it was: no rewrite, no index, no mode change.
+#[cfg(unix)]
+#[test]
+fn message_reads_never_write_the_archive() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use axum::http::header::CONTENT_TYPE;
+    use gobby_daemon::front_door::compare::{Record, log_path};
+
+    let (reads, log, before, after) = row_fixture(
+        &one_message("Synthetic live."),
+        async |home, pool, primary, _| {
+            fs::remove_file(primary)?;
+            let archives = home.join("session_transcripts");
+            fs::create_dir_all(&archives)?;
+            let archive = archives.join("synthetic-session.jsonl.gz");
+            archive_without_index(&archive, "Synthetic archived.")?;
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o600))?;
+            let files = || -> Result<Vec<_>> {
+                let mut files = Vec::new();
+                for entry in fs::read_dir(&archives)? {
+                    let entry = entry?;
+                    let metadata = entry.metadata()?;
+                    files.push((
+                        entry.file_name(),
+                        metadata.ino(),
+                        metadata.permissions().mode() & 0o777,
+                        metadata.modified()?,
+                        fs::read(entry.path())?,
+                    ));
+                }
+                files.sort();
+                Ok(files)
+            };
+            let before = files()?;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let target = listener.local_addr()?;
+            let stub = axum::Router::new()
+                .fallback(|| async { ([(CONTENT_TYPE, "application/json")], "{}") });
+            tokio::spawn(async move { axum::serve(listener, stub).await });
+            let log = Arc::new(CompareLog::open(home)?);
+            let backend = RouteBackend::Compare;
+            let compare = front_door_to(home, Arc::clone(&pool), backend, target, Some(log))?;
+            request(&compare, "GET", SESSION, "messages").await?;
+            let reads = message_reads(home, &pool).await?;
+            Ok((reads, fs::read_to_string(log_path(home))?, before, files()?))
+        },
+    )?;
+    assert_eq!(
+        after, before,
+        "a message read wrote to the archive directory"
+    );
+    let record: Record = serde_json::from_str(log.trim())?;
+    assert_eq!(
+        record.native_status,
+        Some(200),
+        "the Compare native leg ran"
+    );
+    let answered: Vec<_> = reads
+        .iter()
+        .map(|(read, answer)| {
+            let archived = answer.to_string().contains("Synthetic archived.");
+            (*read, answer["returned_count"].clone(), archived)
+        })
+        .collect();
+    assert_eq!(
+        answered,
+        [
+            ("http", json!(1), true),
+            ("get_session_messages", json!(1), true),
+            ("search_session_messages", json!(1), true),
+        ]
+    );
+    Ok(())
+}
+
+/// Coordinator ruling, 2026-12-11: a final symbolic link is not a transcript for the rendered
+/// reads either. A linked live file falls through to the archive, and a linked archive to an
+/// empty page.
+#[cfg(unix)]
+#[test]
+fn message_reads_refuse_final_symlinks() -> Result<()> {
+    let (live, archive) = row_fixture(
+        &one_message("Synthetic live."),
+        async |home, pool, primary, _| {
+            let linked = home.join("linked.jsonl");
+            fs::write(&linked, one_message("Synthetic linked."))?;
+            fs::remove_file(primary)?;
+            std::os::unix::fs::symlink(&linked, primary)?;
+            let archives = home.join("session_transcripts");
+            fs::create_dir_all(&archives)?;
+            let archive = archives.join("synthetic-session.jsonl.gz");
+            archive_without_index(&archive, "Synthetic archived.")?;
+            let live = message_reads(home, &pool).await?;
+
+            fs::remove_file(primary)?;
+            let elsewhere = home.join("elsewhere.jsonl.gz");
+            fs::rename(&archive, &elsewhere)?;
+            std::os::unix::fs::symlink(&elsewhere, &archive)?;
+            Ok((live, message_reads(home, &pool).await?))
+        },
+    )?;
+    let answered = |reads: &[(&'static str, Value)]| -> Vec<_> {
+        reads
+            .iter()
+            .map(|(read, answer)| {
+                let text = answer.to_string();
+                (
+                    *read,
+                    answer["returned_count"].clone(),
+                    text.contains("Synthetic linked."),
+                    text.contains("Synthetic archived."),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        (answered(&live), answered(&archive)),
+        (
+            vec![
+                ("http", json!(1), false, true),
+                ("get_session_messages", json!(1), false, true),
+                ("search_session_messages", json!(1), false, true),
+            ],
+            vec![
+                ("http", json!(0), false, false),
+                ("get_session_messages", json!(0), false, false),
+                ("search_session_messages", json!(0), false, false),
+            ],
+        )
+    );
+    Ok(())
+}
