@@ -9,7 +9,7 @@ use gobby_workflows::event::{HookEvent, HookEventType, TurnDisposition};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout, memory::ScriptedCheckout};
 use serde_json::{Value, json};
 
-use super::support::{event_expect_json, response_from_row, rows};
+use super::support::{claimed_outcomes, event_expect_json, response_from_row, rows};
 
 struct NoHelp;
 
@@ -357,4 +357,12 @@ fn droid_without_context_channel_keeps_pending() {
 
     assert_eq!(Value::Object(result), json!({"continue": true}));
     assert!(effects.is_empty(), "unexpected paging effects: {effects:?}");
+}
+
+#[test]
+fn droid_outcome_ignores_provider_claims() {
+    let (observed, expected) = claimed_outcomes("droid", |native| {
+        translate_without_transcript(EpochScope::Local, native)
+    });
+    assert_eq!(observed, expected);
 }

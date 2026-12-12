@@ -13,7 +13,7 @@ use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookRespons
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout, memory::ScriptedCheckout};
 use serde_json::{Value, json};
 
-use super::support::{event_expect_json, response_from_row, rows};
+use super::support::{claimed_outcomes, event_expect_json, response_from_row, rows};
 
 fn delivery(hook_type: &str, input_data: Value) -> AdapterDelivery<'_> {
     AdapterDelivery {
@@ -464,4 +464,11 @@ fn grok_refusal_without_context_channel_keeps_pending() {
         effects.iter().all(Vec::is_empty),
         "unexpected paging effects for block and permission deny: {effects:?}"
     );
+}
+
+#[test]
+fn grok_outcome_ignores_provider_claims() {
+    let (observed, expected) =
+        claimed_outcomes("grok", |native| translate(EpochScope::Local, native, None));
+    assert_eq!(observed, expected);
 }

@@ -14,7 +14,7 @@ use gobby_workflows::seams::{CheckoutReads, LocalCheckout, memory::ScriptedCheck
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::support::{event_expect_json, response_from_row, rows};
+use super::support::{claimed_outcomes, event_expect_json, response_from_row, rows};
 
 struct NoHelp;
 
@@ -578,4 +578,12 @@ fn agy_without_context_channel_keeps_pending() {
 
     assert!(result.is_empty());
     assert!(effects.is_empty(), "unexpected paging effects: {effects:?}");
+}
+
+#[test]
+fn agy_outcome_ignores_provider_claims() {
+    let (observed, expected) = claimed_outcomes("agy", |native| {
+        translate_without_transcript(EpochScope::Local, native)
+    });
+    assert_eq!(observed, expected);
 }

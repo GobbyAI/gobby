@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use gobby_core::json::{COMPACT, dumps};
+use gobby_ingress::envelope::{AdapterDelivery, Envelope};
 use gobby_workflows::definitions::{ElicitationAction, PermissionDecision};
 use gobby_workflows::event::{ContextPart, HookDecision, HookEvent, HookResponse};
 use regex::Regex;
@@ -195,4 +196,61 @@ pub(super) fn response_from_row(row: &Value) -> HookResponse {
             .unwrap_or_else(|error| panic!("invalid Git reason for {}: {error}", row["id"])),
         ..HookResponse::default()
     }
+}
+
+/// Each case's label and the outcome fields of its event.
+type OutcomeFields = Vec<(String, Value)>;
+
+fn outcome_fields(data: &Value) -> Value {
+    let fields: Map<String, Value> = [
+        "tool_outcome",
+        "_tool_outcome_locked",
+        "_tool_outcome_trust",
+    ]
+    .into_iter()
+    .filter_map(|key| Some((key.to_owned(), data.get(key)?.clone())))
+    .collect();
+    Value::Object(fields)
+}
+
+/// Sends each of `source`'s recorded tool events through the envelope with a provider's own
+/// outcome fields added, against what the adapter derives. Returns the outcome fields each
+/// event carries beside the recorded ones, which no provider claim may change.
+pub(super) fn claimed_outcomes(
+    source: &str,
+    translate: impl Fn(&AdapterDelivery<'_>) -> Option<HookEvent>,
+) -> (OutcomeFields, OutcomeFields) {
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for row in rows(&format!("{source}.json")) {
+        let recorded = outcome_fields(&row.expect["event"]["data"]);
+        let Some(status) = recorded["tool_outcome"]["status"].as_str() else {
+            continue;
+        };
+        let claimed = if status == "failed" {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        for (locked, trust) in [(true, "provider.claimed"), (false, "provider_contract")] {
+            let mut payload = row.payload.clone().expect("a recorded payload");
+            payload["tool_outcome"] =
+                json!({"status": claimed, "exit_code": 97, "provenance": "provider.claimed"});
+            payload["_tool_outcome_locked"] = json!(locked);
+            payload["_tool_outcome_trust"] = json!(trust);
+            let wire = json!({
+                "schema_version": 1,
+                "hook_type": row.hook_type,
+                "source": source,
+                "input_data": payload,
+            });
+            let envelope = Envelope::parse(&wire).expect("a recorded hook is admitted");
+            let event = translate(&envelope.delivery(None, None)).expect("a recorded tool event");
+            let label = format!("{} locked={locked}", row.id);
+            observed.push((label.clone(), outcome_fields(&Value::Object(event.data))));
+            expected.push((label, recorded.clone()));
+        }
+    }
+    assert!(!expected.is_empty(), "{source}: recorded tool outcomes");
+    (observed, expected)
 }
