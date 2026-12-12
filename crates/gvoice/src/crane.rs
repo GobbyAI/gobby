@@ -1,5 +1,6 @@
 //! The adapter for an operator-run Crane speech server at `tts_crane_url`.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -58,6 +59,25 @@ impl CraneSettings {
     }
 }
 
+/// Operator limits for Crane reference preflight and reply buffering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CraneLimits {
+    /// Maximum reference WAV file size in bytes.
+    pub reference_max_bytes: NonZeroUsize,
+    /// Maximum number of PCM chunks buffered for one reply.
+    pub reply_queue_capacity: NonZeroUsize,
+}
+
+impl CraneLimits {
+    /// Builds the limits if both values are positive.
+    pub fn new(reference_max_bytes: usize, reply_queue_capacity: usize) -> Option<Self> {
+        Some(Self {
+            reference_max_bytes: NonZeroUsize::new(reference_max_bytes)?,
+            reply_queue_capacity: NonZeroUsize::new(reply_queue_capacity)?,
+        })
+    }
+}
+
 /// The Crane engine.
 pub struct CraneEngine {
     settings: CraneSettings,
@@ -78,6 +98,11 @@ impl CraneEngine {
             settings,
             generation: Mutex::new(None),
         }
+    }
+
+    /// Accepts configured limits at the engine boundary ahead of preflight enforcement.
+    pub fn with_limits(settings: CraneSettings, _limits: CraneLimits) -> Self {
+        Self::new(settings)
     }
 
     fn acquire(&self) -> Result<(ClientGeneration, TaskTrackerToken), EngineError> {
