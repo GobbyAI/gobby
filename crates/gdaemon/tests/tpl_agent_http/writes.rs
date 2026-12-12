@@ -31,6 +31,10 @@ use super::{DETAIL, HOST, PROJECT, UNWIRED, agent, peer, refused};
 use crate::admission_local::{BREAK_GLASS, CredentialHome};
 use crate::{common, fixture_database};
 
+#[path = "writes/edits.rs"]
+mod edits;
+#[path = "writes/patches.rs"]
+mod patches;
 #[path = "writes/regexes.rs"]
 mod regexes;
 #[path = "writes/requests.rs"]

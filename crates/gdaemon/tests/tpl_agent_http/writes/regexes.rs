@@ -19,7 +19,7 @@ const CAPPED: &str = "synthetic-tpl-ag-capped";
 
 impl Writes {
     /// Stores the cap's configuration row as raw JSON text.
-    async fn set_regex_cap(&self, value: &str) {
+    pub(super) async fn set_regex_cap(&self, value: &str) {
         self.client
             .execute(
                 "INSERT INTO config_store (key, value)
@@ -52,7 +52,7 @@ fn stepped(variables: Value, step_workflow: Value) -> Value {
 }
 
 /// Python's refusal of a regex of `length` code points in `field`.
-fn over_cap(name: &str, field: &str, length: usize, cap: usize) -> (u16, Value) {
+pub(super) fn over_cap(name: &str, field: &str, length: usize, cap: usize) -> (u16, Value) {
     detail(
         400,
         &format!(
