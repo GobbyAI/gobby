@@ -6,7 +6,7 @@
 //!
 //! Python reads each string twice, as a condition and as a template, and a reading that does
 //! not parse yields no pattern: prose is stored. Every expected value is the answer of Python's
-//! own models, regex walk and routes for the same input.
+//! own models, regex walk and routes for the same input, unless its test says Native differs.
 
 use axum::http::Method;
 use serde_json::{Value, json};
@@ -133,6 +133,31 @@ async fn agent_definition_create_refuses_string_regexes_over_the_configured_cap(
         .collect();
     let (observed, expected) = writes.refusals(rows).await;
     assert_eq!(observed, expected, "created strings over the cap");
+    common::assert_never_dialed(&writes.dialed, QUIET).await;
+}
+
+/// Native refuses what Python stores: a real line break inside a quoted pattern, which Python's
+/// cap cannot tokenize and both evaluators run with the break joined into a space.
+#[tokio::test]
+async fn agent_definition_create_refuses_a_broken_line_regex_over_the_configured_cap() {
+    let Some(writes) = Writes::open().await else {
+        return;
+    };
+    writes.set_regex_cap("8").await;
+    let before = writes.everything().await;
+    let name = "synthetic-tpl-ag-broken-line";
+    let condition = "write_paths_match(event, variables, 'éééé\néééé')";
+    let sent = request(name, &json!({"workflows": noted(condition)}));
+    let rows: Vec<Refusal> = vec![(
+        Method::POST,
+        DEFINITIONS.to_owned(),
+        Some(sent.to_string()),
+        None,
+        over_cap(name, "workflows.variables.note", 9, 8),
+    )];
+    let (observed, expected) = writes.refusals(rows).await;
+    assert_eq!(observed, expected, "a broken-line regex over the cap");
+    assert_eq!(writes.everything().await, before);
     common::assert_never_dialed(&writes.dialed, QUIET).await;
 }
 

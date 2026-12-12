@@ -151,6 +151,38 @@ fn cap_patterns_read_each_half_on_its_own() {
     }
 }
 
+/// The cap reads a condition as the evaluator does, so it sees two that Python's cap misses: one
+/// with a tokenizer error, whose whitespace the evaluator joins, and one whose helper name is
+/// plain only after the parser's compatibility normalization.
+#[test]
+fn cap_patterns_read_conditions_as_the_evaluator_does() {
+    for (text, expected) in [
+        ("write_paths_match(a, b, 'x\n  y')", vec!["x y"]),
+        (
+            "assistant_response_matches_any(['p\nq'], regex=True)",
+            vec!["p q"],
+        ),
+        ("\u{ff57}rite_paths_match(a, b, 'x')", vec!["x"]),
+    ] {
+        assert_eq!(cap_patterns(text), expected, "{text}");
+    }
+}
+
+/// Born passing: the evaluator refuses a lone surrogate, so the cap has nothing to measure.
+#[test]
+fn cap_patterns_skip_a_lone_surrogate_condition() {
+    assert!(cap_patterns(r"write_paths_match(a, b, '\ud800')").is_empty());
+}
+
+/// Born passing: rule admission refuses a tokenizer error, whatever the evaluator does with it.
+#[test]
+fn admission_refuses_a_tokenizer_error() {
+    let definition = json!({"when": "write_paths_match(a, b, 'x\ny')"});
+    let error = extract_regex_specs(&definition, &parse_expression).expect_err("refuses");
+    assert_eq!(error.refusal, RegexRefusal::Tokenization);
+    assert_eq!(error.field, "when");
+}
+
 /// `re.fullmatch("a|ab", "ab")` is true, though an unanchored search finds only `a`.
 #[test]
 fn fullmatch_is_anchored_at_compile() {
