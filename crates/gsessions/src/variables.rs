@@ -94,7 +94,13 @@ pub struct VariableWrite<'a> {
 }
 
 /// Python's `AgentStepInstanceMutation` lock target.
-struct StepInstanceMutation(Uuid);
+pub struct StepInstanceMutation(Uuid);
+
+impl StepInstanceMutation {
+    pub fn new(session_id: Uuid) -> Self {
+        Self(session_id)
+    }
+}
 
 impl LockTarget for StepInstanceMutation {
     fn priority(&self) -> i32 {
