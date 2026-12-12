@@ -1,0 +1,97 @@
+use std::path::PathBuf;
+
+use gobby_core::process_identity::ProcessBirthIdentity;
+use serde_json::json;
+
+use super::*;
+
+fn fixture_facts() -> ProcessFacts {
+    ProcessFacts {
+        birth: ProcessBirthIdentity {
+            name: "fixture-seat".into(),
+            created_at: 42.5,
+        },
+        argv: vec!["fixture-seat".into()],
+        cwd: PathBuf::from("/seat"),
+        parent_pid: 13,
+    }
+}
+
+#[test]
+fn site_row_27_node_event_skips_process_inspection() {
+    let context = json!({
+        "parent_pid": 51,
+        "parent_create_time": 9.0,
+        "parent_name": "unverified",
+        "cwd": "",
+        "terminal_type": "native",
+        "terminal_label": "kept",
+    });
+    let context = context.as_object().expect("fixture context");
+    let node = "00000000-0000-0000-0000-000000000001"
+        .parse()
+        .expect("fixture machine UUID");
+    let rows = [
+        Some(EpochScope::Remote(node)),
+        Some(EpochScope::Local),
+        None,
+    ];
+    let observed: Vec<_> = rows
+        .into_iter()
+        .map(|scope| {
+            let mut reads = Vec::new();
+            let output = enrich_terminal_context(Some(context), Some(" /seat "), scope, |pid| {
+                reads.push(pid);
+                Some(fixture_facts())
+            });
+            (output.map(Value::Object), reads)
+        })
+        .collect();
+    let remote = json!({
+        "parent_pid": 51, "cwd": "/seat", "terminal_type": "native", "terminal_label": "kept",
+    });
+    let local = json!({
+        "parent_pid": 51, "parent_create_time": 42.5, "parent_name": "fixture-seat",
+        "cwd": "/seat", "terminal_type": "native", "terminal_label": "kept",
+    });
+    assert_eq!(
+        observed,
+        vec![
+            (Some(remote), vec![]),
+            (Some(local.clone()), vec![51]),
+            (Some(local), vec![51])
+        ]
+    );
+}
+
+#[test]
+fn replaced_or_unreadable_process_never_proves_seat_ownership() {
+    let rows = [
+        (42.5, true),
+        (42.0, true),
+        (41.5, true),
+        (12.5, true),
+        (42.5, false),
+    ];
+    let observed: Vec<_> = rows
+        .into_iter()
+        .map(|(recorded_birth, readable)| {
+            let mut reads = Vec::new();
+            let matched = matching_process_facts(51, recorded_birth, |pid| {
+                reads.push(pid);
+                readable.then(fixture_facts)
+            });
+            (matched.map(|facts| facts.birth.created_at), reads)
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![
+            (Some(42.5), vec![51]),
+            (Some(42.5), vec![51]),
+            (None, vec![51]),
+            (None, vec![51]),
+            (None, vec![51])
+        ]
+    );
+}

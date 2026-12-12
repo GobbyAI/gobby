@@ -17,6 +17,10 @@ use super::ProcessBirthIdentity;
 )]
 mod platform;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+#[path = "process_facts_tests.rs"]
+mod process_facts_tests;
+
 /// Complete observations of a single live process.
 pub struct ProcessFacts {
     pub birth: ProcessBirthIdentity,

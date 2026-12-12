@@ -8,4 +8,6 @@ pub mod preparation;
 pub mod refs;
 
 #[cfg(test)]
+mod terminal_context;
+#[cfg(test)]
 mod test_support;
