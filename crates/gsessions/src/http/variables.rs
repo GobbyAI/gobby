@@ -110,7 +110,7 @@ async fn bound(pool: &Pool, claims: &AgentClaims, reference: &str) -> Result<Uui
         python_uuid(&claims.session_id),
         python_uuid(&claims.project_id),
     ) else {
-        return Err(Box::new(refused()));
+        return Err(refused());
     };
     let run = claims.agent_run_id.as_deref().and_then(python_uuid);
     let child = pool
@@ -135,7 +135,7 @@ async fn bound(pool: &Pool, claims: &AgentClaims, reference: &str) -> Result<Uui
     }
     match resolve(pool, reference, Some(project)).await {
         Ok(Some(id)) if id == claimed || id == bound => Ok(bound),
-        _ => Err(Box::new(refused())),
+        _ => Err(refused()),
     }
 }
 

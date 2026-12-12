@@ -138,7 +138,7 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
                     ..Default::default()
                 };
             }
-            let Some(cwd) = current_tool_cwd(&mut **self.checkout.borrow_mut(), data) else {
+            let Ok(Some(cwd)) = current_tool_cwd(&mut **self.checkout.borrow_mut(), data) else {
                 return ShellEvidence {
                     unproven: true,
                     ..Default::default()

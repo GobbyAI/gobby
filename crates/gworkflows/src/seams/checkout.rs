@@ -215,7 +215,7 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
     /// node's root for a node delivery, else the nearest hub `.gobby/project.json` directory.
     pub fn project_root(&mut self, cwd: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
         match &mut self.checkout {
-            Checkout::Local(local) => Ok(local.project_root(cwd)),
+            Checkout::Local(local) => local.project_root(cwd).map_err(unresolved_link),
             Checkout::Remote(node) => {
                 let cwd = node_path(node, cwd)?;
                 let facts = node.path_facts(Some(&cwd), &[], None)?;

@@ -387,10 +387,12 @@ fn compile_pattern(pattern: Option<&str>) -> Result<PatternSlot, String> {
         Ok(compiled) if compiled.uses_verbose_flag() => Err(VERBOSE.into()),
         Ok(compiled) => Ok(PatternSlot::Ready(compiled)),
         Err(error) if error.verbose => Err(VERBOSE.into()),
-        Err(error) => Err(format!(
-            "pattern is refused by both pattern engines ({:?}, {:?})",
-            error.linear, error.fallback
-        )),
+        Err(error) => match error.reason {
+            patterns::IncompatibleReason::Engines { linear, fallback } => Err(format!(
+                "pattern is refused by both pattern engines ({linear:?}, {fallback:?})"
+            )),
+            patterns::IncompatibleReason::CaseInsensitiveBackreference => Err(error.to_string()),
+        },
     }
 }
 
