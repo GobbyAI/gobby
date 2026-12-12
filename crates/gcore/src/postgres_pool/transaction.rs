@@ -44,6 +44,8 @@ pub enum TransactionError {
     IndeterminateCommit(#[source] tokio_postgres::Error),
     #[error("a statement failed inside the transaction, so it was rolled back")]
     Aborted,
+    #[error("after-commit callbacks are not supported in read-only snapshots")]
+    SnapshotCallbackRegistered,
     #[error("nested lock priority must increase: {held} -> {requested}")]
     LockOrder { held: i32, requested: i32 },
     #[error("a lock target named no keys")]
@@ -207,6 +209,78 @@ impl Pool {
         E: From<TransactionError>,
     {
         self.transaction_with_local(None, lock, f).await
+    }
+
+    /// Run an observational snapshot against a consistent database view.
+    /// The database enforces read-only repeatable-read mode from the outset.
+    /// Nested snapshot calls are unsupported. Registering an after-commit
+    /// callback refuses the snapshot and rolls it back without running it.
+    pub async fn read_snapshot<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        if matches!(self.binding(), Binding::Revoked) {
+            return Err(TransactionError::from(StaleAuthority::revoked()).into());
+        }
+        let mut checkout = Checkout {
+            object: None,
+            armed: false,
+        };
+        let object = checkout
+            .object
+            .insert(self.get().await.map_err(TransactionError::from)?);
+        let transaction = Transaction {
+            inner: object
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(TransactionError::from)?,
+            failed: AtomicBool::default(),
+            locks: Mutex::default(),
+            callbacks: Mutex::default(),
+        };
+        // Establish the database snapshot before lending it to the callback.
+        let outcome = match transaction.query_one("SELECT 1", &[]).await {
+            Ok(_) => f(&transaction).await,
+            Err(error) => Err(error.into()),
+        };
+        let outcome = if !locked(&transaction.callbacks).is_empty() {
+            Err(TransactionError::SnapshotCallbackRegistered.into())
+        } else if outcome.is_ok() && transaction.failed.load(Ordering::Relaxed) {
+            Err(TransactionError::Aborted.into())
+        } else {
+            outcome
+        };
+        let Transaction { inner, .. } = transaction;
+
+        checkout.armed = true;
+        let value = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                #[cfg(test)]
+                self.pause_at_rollback_gate().await;
+                if inner.rollback().await.is_ok() {
+                    checkout.armed = false;
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = inner.commit().await {
+            let severity = error
+                .as_db_error()
+                .and_then(DbError::parsed_severity)
+                .map(|severity| severity.to_string());
+            if is_definite_commit_rejection(error.code(), severity.as_deref()) {
+                checkout.armed = false;
+                return Err(TransactionError::Server(error).into());
+            }
+            return Err(TransactionError::IndeterminateCommit(error).into());
+        }
+        checkout.armed = false;
+        Ok(value)
     }
 
     /// [`Self::transaction`] with `local` (`SET LOCAL` statements) run right after `BEGIN`,

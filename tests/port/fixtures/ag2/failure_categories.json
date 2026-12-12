@@ -1,0 +1,13 @@
+{
+  "code": "code",
+  "dependency": "dependency",
+  "dependency_precedence": "dependency",
+  "empty": "code",
+  "environment": "environment",
+  "exception_cause": "environment",
+  "provider": "provider",
+  "provider_precedence": "provider",
+  "test": "test",
+  "timeout": "timeout",
+  "timeout_precedence": "timeout"
+}

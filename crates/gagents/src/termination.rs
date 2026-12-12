@@ -1,0 +1,187 @@
+//! Ends an agent run because its owning session ended, as
+//! `SessionCoordinator.complete_agent_run` does in `src/gobby/hooks/session_coordinator.py`.
+//!
+//! Dormant. This writes the run row and hands off its completion only. Nothing may bind it
+//! until the same transaction also takes the shared terminal fence, exits the run's
+//! terminal, freezes its sandbox violation count and expires its sessions, the run's
+//! credentials are revoked after commit, and a queued run's eligibility matches Python's.
+//! The caller must pass the run id admitted for the hook that ended the session, never one
+//! looked up from the session afterwards.
+
+use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use uuid::Uuid;
+
+use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ComposedResult};
+use crate::runs::{RunReadError, RunStatus};
+
+/// How the session's end settles the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndedRunAction<'a> {
+    Complete,
+    Fail { reason: &'a str },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EndedSessionRun<'a> {
+    pub run_id: Uuid,
+    pub session_id: Uuid,
+    pub action: EndedRunAction<'a>,
+    /// `None` or an empty text keeps the stored result.
+    pub result: Option<&'a str>,
+    pub tool_calls_count: i32,
+    pub turns_used: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndedRunOutcome {
+    /// This call settled the run and handed off its completion.
+    Terminated {
+        status: RunStatus,
+    },
+    /// The run was not pending or running, so only its completion was handed off.
+    AlreadyTerminal {
+        status: RunStatus,
+    },
+    /// Another owner has recorded its decision, so it settles and delivers the run.
+    OwnedByTerminator,
+    /// The session is not the run's current session, so neither row nor waiter is touched.
+    SessionNotBound,
+    NotFound,
+}
+
+/// Settle the run under its row lock, then hand its completion off once after commit.
+///
+/// Python decides from an unlocked read. Deciding under the lock is stricter: an owner
+/// that records its decision before this call gets the lock keeps the run.
+pub async fn terminate_ended_session_run(
+    pool: &Pool,
+    delivery: &dyn CompletionDelivery,
+    request: &EndedSessionRun<'_>,
+) -> Result<EndedRunOutcome, RunReadError> {
+    let outcome = pool
+        .transaction(None, async |tx| settle(tx, request).await)
+        .await?;
+    let status = match outcome {
+        EndedRunOutcome::Terminated { status } | EndedRunOutcome::AlreadyTerminal { status } => {
+            stored_text(status)
+        }
+        EndedRunOutcome::OwnedByTerminator
+        | EndedRunOutcome::SessionNotBound
+        | EndedRunOutcome::NotFound => return Ok(outcome),
+    };
+    let run_id = request.run_id;
+    // The run is already settled, so a refusal while the daemon stops changes nothing here.
+    let _ = delivery
+        .deliver_completion(CompletionHandoff::Composed {
+            run_id,
+            result: Some(ComposedResult {
+                status: status.to_owned(),
+                run_id,
+                dirty_paths: None,
+                terminal_reason: None,
+                incomplete_step: None,
+                remediation: None,
+                signoff_message: None,
+            }),
+            message: format!("Agent {run_id} completed with status {status}"),
+        })
+        .await;
+    Ok(outcome)
+}
+
+async fn settle(
+    tx: &Transaction<'_>,
+    request: &EndedSessionRun<'_>,
+) -> Result<EndedRunOutcome, RunReadError> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT status, pending_terminal_action IS NOT NULL, child_session_id
+             FROM agent_runs WHERE id = $1 FOR UPDATE",
+            &[&request.run_id],
+        )
+        .await?
+    else {
+        return Ok(EndedRunOutcome::NotFound);
+    };
+    // The run is locked before its session, as Python's terminal transition locks them.
+    let session_id = request.session_id;
+    let names_run = session_rows(
+        tx,
+        SessionSelector::SessionIds(&[session_id]),
+        RowLock::ForUpdate,
+    )
+    .await?
+    .iter()
+    .any(|session| session.agent_run_id == Some(request.run_id));
+    // Spawn records the child after launch, so a run may not name its session yet.
+    let child: Option<Uuid> = row.get(2);
+    if !names_run || child.is_some_and(|child| child != session_id) {
+        return Ok(EndedRunOutcome::SessionNotBound);
+    }
+    let stored = status_from_stored(row.get(0))?;
+    if !matches!(stored, RunStatus::Pending | RunStatus::Running) {
+        return Ok(EndedRunOutcome::AlreadyTerminal { status: stored });
+    }
+    if row.get(1) {
+        return Ok(EndedRunOutcome::OwnedByTerminator);
+    }
+    let (status, error) = match request.action {
+        EndedRunAction::Complete => (RunStatus::Success, None),
+        EndedRunAction::Fail { reason } => (RunStatus::Error, Some(reason)),
+    };
+    let result = request.result.filter(|result| !result.is_empty());
+    // The pending action is already NULL here; its reason and time are cleared with it.
+    tx.execute(
+        "UPDATE agent_runs
+         SET status = $2,
+             error = $3,
+             result = COALESCE($4, result),
+             terminal_reason = NULL,
+             pending_terminal_reason = NULL,
+             termination_requested_at = NULL,
+             pid = NULL,
+             tool_calls_count = $5,
+             turns_used = $6,
+             completed_at = statement_timestamp(),
+             updated_at = statement_timestamp()
+         WHERE id = $1",
+        &[
+            &request.run_id,
+            &stored_text(status),
+            &error,
+            &result,
+            &request.tool_calls_count,
+            &request.turns_used,
+        ],
+    )
+    .await?;
+    Ok(EndedRunOutcome::Terminated { status })
+}
+
+const fn stored_text(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Queued => "queued",
+        RunStatus::Pending => "pending",
+        RunStatus::Running => "running",
+        RunStatus::Success => "success",
+        RunStatus::Error => "error",
+        RunStatus::Timeout => "timeout",
+        RunStatus::Cancelled => "cancelled",
+    }
+}
+
+fn status_from_stored(text: &str) -> Result<RunStatus, RunReadError> {
+    [
+        RunStatus::Queued,
+        RunStatus::Pending,
+        RunStatus::Running,
+        RunStatus::Success,
+        RunStatus::Error,
+        RunStatus::Timeout,
+        RunStatus::Cancelled,
+    ]
+    .into_iter()
+    .find(|status| stored_text(*status) == text)
+    .ok_or(RunReadError::Decode { column: "status" })
+}
