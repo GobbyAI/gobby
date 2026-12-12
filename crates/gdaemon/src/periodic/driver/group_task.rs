@@ -154,8 +154,7 @@ pub(super) struct GroupTask {
     pub(super) index: usize,
     pub(super) spec: GroupSpec,
     pub(super) mode: watch::Receiver<Mode>,
-    /// Fires when the lease stops, or for a generation-native group when its generation is
-    /// replaced or detached.
+    /// Fires at lease stop, or when this group's generation is replaced or detached.
     pub(super) native_stop: watch::Receiver<bool>,
     /// Fences results to the attached generation. Lease-native tasks use their lease's registry.
     pub(super) generation: Option<u64>,
@@ -176,7 +175,7 @@ impl GroupTask {
     }
 
     /// Runs one exchange. At drain an exchange already in flight may finish within its
-    /// bound; at lease loss it is dropped. `None` when the lease stopped.
+    /// bound. Lease loss and generation retirement drop it promptly.
     async fn exchange(
         &mut self,
         worker: &Worker,
@@ -190,6 +189,7 @@ impl GroupTask {
             biased;
             outcome = &mut pending => return Some(outcome),
             mode = stopping(&mut self.mode) => mode,
+            () = async { drop(self.native_stop.wait_for(|stopped| *stopped).await) } => return None,
         };
         match mode {
             Mode::Drain => {
@@ -484,8 +484,10 @@ impl GroupTask {
                 "the iteration deadline passed before the segment started",
             ));
         }
-        let stop = NativeStop(self.native_stop.clone());
-        let mut run = native.run(stop, context, worker);
+        // A step gets one signal whichever scope stops first. In particular drain_by can
+        // fence the lease before the driver receives its command and stops the generation.
+        let (stop, signal) = watch::channel(false);
+        let mut run = native.run(NativeStop(signal), context, worker);
         let expiry = async move {
             match deadline {
                 Some(deadline) => sleep_until(deadline).await,
@@ -508,6 +510,7 @@ impl GroupTask {
         let Some(outcome) = outcome else {
             // The step was told to stop with the lease or its generation; it gets a bounded
             // time to do so.
+            stop.send_replace(true);
             let _ = timeout(NATIVE_STOP_BOUND, run).await;
             return Err(Halt::Exit);
         };
