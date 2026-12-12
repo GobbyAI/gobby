@@ -7,7 +7,9 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use driver_cases::{Admission, ObserveNote, Probe, event, input, note_row, subject_with_store};
+use driver_cases::{
+    Admission, ClaimMerge, ObserveNote, Probe, event, input, note_row, subject_with_store,
+};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
 use gobby_workflows::definitions::StoredRule;
@@ -166,4 +168,287 @@ fn isolated_workflow_audit_records_only_the_blocking_rule() {
         assert_eq!(rows[0].get::<_, String>(1), "block");
         assert_eq!(rows[0].get::<_, String>(2), "rule_eval");
     });
+}
+
+/// The claim keys task_claim_projection.py:84-95 writes, plus the change-set note; the
+/// extra-skill keys (:96) stay unpinned.
+const CLAIM_KEYS: [&str; 5] = [
+    "fixture_claim_note",
+    "claimed_tasks",
+    "task_claimed",
+    "active_task_id",
+    "task_has_commits",
+];
+
+/// A session that claims fixture tasks it does not own.
+const OTHER_SESSION: u128 = 131;
+
+/// A fixture task id whose first 8 characters are `a1b2c3` and two hex digits of `n`.
+fn task(n: u128) -> Uuid {
+    Uuid::from_u128(((0xa1b2_c300 + n) << 96) | n)
+}
+
+struct ClaimCase {
+    label: &'static str,
+    session: u128,
+    /// (task, claimed by, closed, seq_num)
+    tasks: Vec<(Uuid, Option<u128>, bool, Option<i32>)>,
+    stored: Option<Value>,
+    changes: Value,
+    claims: ClaimMerge,
+}
+
+/// Seed each case's session, tasks and stored variables, merge its changes through the hub
+/// store, and project the claim keys it leaves (absent and null alike read as null).
+fn claim_projection(cases: Vec<ClaimCase>) -> Vec<(&'static str, Value)> {
+    let Some(db) = migrated_database() else {
+        return Vec::new();
+    };
+    seed_step_fixture(db.url(), Uuid::from_u128(130));
+    let pool = fixture_pool(db.url());
+    let store = HubDriverStore::new(&pool);
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        let machine = Uuid::from_u128(44).to_string();
+        let project = Uuid::from_u128(45).to_string();
+        let mut sessions: Vec<u128> = cases.iter().map(|case| case.session).collect();
+        sessions.push(OTHER_SESSION);
+        for session in sessions {
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num) VALUES ($1::text::uuid, $2, $3::text::uuid, 'codex', $4::text::uuid, $5)",
+                    &[
+                        &Uuid::from_u128(session).to_string(),
+                        &format!("claim-fixture-{session}"),
+                        &machine,
+                        &project,
+                        &i32::try_from(session).expect("fixture seq"),
+                    ],
+                )
+                .await
+                .expect("seed claim fixture session");
+        }
+        let mut projected = Vec::new();
+        for case in cases {
+            let id = Uuid::from_u128(case.session);
+            for (task_id, claimed_by, closed, seq) in &case.tasks {
+                let claimed_by = claimed_by.map(|s| Uuid::from_u128(s).to_string());
+                client
+                    .execute(
+                        "INSERT INTO tasks (id, project_id, title, claimed_by_session_id, closed_at, closed_reason, seq_num) VALUES ($1::text::uuid, $2::text::uuid, 'claim fixture', $3::text::uuid, CASE WHEN $4 THEN now() END, CASE WHEN $4 THEN 'fixture' END, $5)",
+                        &[&task_id.to_string(), &project, &claimed_by, closed, seq],
+                    )
+                    .await
+                    .expect("seed claim fixture task");
+            }
+            if let Some(stored) = &case.stored {
+                client
+                    .execute(
+                        "INSERT INTO session_variables (session_id, variables, updated_at) VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP)",
+                        &[&id.to_string(), &stored.to_string()],
+                    )
+                    .await
+                    .expect("seed stored claim variables");
+            }
+            let changes = case.changes.as_object().expect("fixture changes").clone();
+            store
+                .merge(id, &changes, &case.claims)
+                .await
+                .expect("fixture claim merge");
+            let text: String = client
+                .query_one(
+                    "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid",
+                    &[&id.to_string()],
+                )
+                .await
+                .expect("read merged claim variables")
+                .get(0);
+            let variables: Value = serde_json::from_str(&text).expect("decode claim variables");
+            let keys = CLAIM_KEYS.iter().map(|key| {
+                let value = variables.get(*key).cloned().unwrap_or(Value::Null);
+                ((*key).to_owned(), value)
+            });
+            projected.push((case.label, Value::Object(keys.collect())));
+        }
+        projected
+    })
+}
+
+fn short(id: Uuid) -> String {
+    id.to_string()[..8].to_owned()
+}
+
+// task_claim_projection.py:29-113 via state_manager.py:563-568: a merge that reconciles or
+// carries an observed claim rewrites the claim keys from the task rows the session owns
+// (claimed by it, not closed): `#seq`, else the id's first 8 characters (:60-62).
+// Unpinned: the task-row lock order and the widen-and-retry arm (:51-57, :72-75), the inherited
+// active task (:77-83), the extra-skill keys (:96), and a malformed observed id.
+#[test]
+fn isolated_claim_merge_projects_the_owned_claims() {
+    let s1 = 132;
+    let s2 = 133;
+    let s3 = 134;
+    let s4 = 135;
+    let (t1, t2, t3, t4, t5, t6, t7, t8) = (
+        task(1),
+        task(2),
+        task(3),
+        task(4),
+        task(5),
+        task(6),
+        task(7),
+        task(8),
+    );
+    let reconcile = ClaimMerge {
+        reconcile: true,
+        observed_claim_task_id: None,
+    };
+    let note = json!({"fixture_claim_note": "set"});
+    let cases = vec![
+        ClaimCase {
+            label: "reconcile drops lost claims and keeps owned ones",
+            session: s1,
+            tasks: vec![
+                (t1, Some(s1), false, Some(101)),
+                (t2, Some(s1), false, None),
+                (t3, Some(OTHER_SESSION), false, Some(103)),
+                (t4, Some(s1), true, Some(104)),
+            ],
+            stored: Some(json!({
+                "claimed_tasks": {t3.to_string(): "#103", t4.to_string(): "#104"},
+                "task_claimed": true,
+                "active_task_id": t3.to_string(),
+                "task_has_commits": true,
+            })),
+            changes: note.clone(),
+            claims: reconcile.clone(),
+        },
+        ClaimCase {
+            label: "an observed claim without reconcile selects the sole claim",
+            session: s2,
+            tasks: vec![(t5, Some(s2), false, Some(105))],
+            stored: None,
+            changes: note.clone(),
+            claims: ClaimMerge {
+                reconcile: false,
+                observed_claim_task_id: Some(t5.to_string()),
+            },
+        },
+        ClaimCase {
+            label: "nothing owned clears the claim and the commit flag",
+            session: s3,
+            tasks: vec![(t6, Some(s3), true, Some(106))],
+            stored: Some(json!({
+                "claimed_tasks": {t6.to_string(): "#106"},
+                "task_claimed": true,
+                "active_task_id": t6.to_string(),
+                "task_has_commits": true,
+            })),
+            changes: note.clone(),
+            claims: reconcile.clone(),
+        },
+        ClaimCase {
+            label: "a change set's claim keys do not replace the owned claims",
+            session: s4,
+            tasks: vec![
+                (t7, Some(s4), false, Some(107)),
+                (t8, Some(OTHER_SESSION), false, Some(108)),
+            ],
+            stored: Some(json!({
+                "claimed_tasks": {t7.to_string(): "#107"},
+                "active_task_id": t7.to_string(),
+            })),
+            changes: json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t8.to_string(): "#108"},
+                "active_task_id": t8.to_string(),
+            }),
+            claims: reconcile,
+        },
+    ];
+    let observed = claim_projection(cases);
+    if observed.is_empty() {
+        return;
+    }
+    let expected = vec![
+        (
+            "reconcile drops lost claims and keeps owned ones",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t1.to_string(): "#101", t2.to_string(): short(t2)},
+                "task_claimed": true,
+                "active_task_id": null,
+                "task_has_commits": true,
+            }),
+        ),
+        (
+            "an observed claim without reconcile selects the sole claim",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t5.to_string(): "#105"},
+                "task_claimed": true,
+                "active_task_id": t5.to_string(),
+                "task_has_commits": null,
+            }),
+        ),
+        (
+            "nothing owned clears the claim and the commit flag",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {},
+                "task_claimed": false,
+                "active_task_id": null,
+                "task_has_commits": false,
+            }),
+        ),
+        (
+            "a change set's claim keys do not replace the owned claims",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t7.to_string(): "#107"},
+                "task_claimed": true,
+                "active_task_id": t7.to_string(),
+                "task_has_commits": null,
+            }),
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// Born passing. state_manager.py:570-574: a merge that neither reconciles nor carries an
+// observed claim writes only its changes, so a lost claim stays as stored.
+#[test]
+fn born_passing_isolated_plain_merge_leaves_the_claim_keys() {
+    let s1 = 136;
+    let t3 = task(9);
+    let stored = json!({
+        "claimed_tasks": {t3.to_string(): "#109"},
+        "task_claimed": true,
+        "active_task_id": t3.to_string(),
+        "task_has_commits": true,
+    });
+    let observed = claim_projection(vec![ClaimCase {
+        label: "plain merge",
+        session: s1,
+        tasks: vec![(t3, Some(OTHER_SESSION), false, Some(109))],
+        stored: Some(stored),
+        changes: json!({"fixture_claim_note": "set"}),
+        claims: ClaimMerge::default(),
+    }]);
+    if observed.is_empty() {
+        return;
+    }
+    assert_eq!(
+        observed,
+        vec![(
+            "plain merge",
+            json!({
+                "fixture_claim_note": "set",
+                "claimed_tasks": {t3.to_string(): "#109"},
+                "task_claimed": true,
+                "active_task_id": t3.to_string(),
+                "task_has_commits": true,
+            }),
+        )]
+    );
 }
