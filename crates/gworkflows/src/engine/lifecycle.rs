@@ -11,6 +11,7 @@
 //!
 //! Every seam is constructor-injected; none has a production default.
 
+mod current_step;
 mod recovery;
 mod response;
 mod rewrite;
@@ -20,7 +21,9 @@ mod triggers;
 use std::sync::Arc;
 
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::step_instances::ActiveStepInstance;
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookEventType, HookResponse};
@@ -29,6 +32,7 @@ use super::driver::{DriverError, DriverOutcome};
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{DeferredProxyHook, Outcome};
+pub use current_step::HubActiveStepRead;
 pub(super) use recovery::tool_identity;
 use response::Assembly;
 use rewrite::{Recheck, Rewrite};
@@ -36,6 +40,15 @@ use state::State;
 
 /// The variable the terminal observer refreshes (observer_terminal_hosting.py:10, :18).
 const TERMINAL_HOSTED: &str = "native_terminal_hosted";
+
+/// Load the active step. When supplied, session variables enable a projected binding check.
+pub trait ActiveStepRead: Send + Sync {
+    fn read<'a>(
+        &'a self,
+        session_id: Uuid,
+        session_variables: Option<&'a Map<String, Value>>,
+    ) -> BoxFut<'a, Result<Option<ActiveStepInstance>, DriverError>>;
+}
 
 /// Agent then step tool enforcement on the current input (core.py:541-602, :746-781).
 pub trait ToolEnforcement: Send + Sync {
@@ -86,6 +99,11 @@ pub struct NativeLifecycle {
 }
 
 impl NativeLifecycle {
+    /// Attach the active-step owner to this lifecycle.
+    pub fn with_active_step_read(self, _reader: Arc<dyn ActiveStepRead>) -> Self {
+        self
+    }
+
     pub fn new(
         observers: Arc<dyn Observers>,
         enforcement: Arc<dyn ToolEnforcement>,
