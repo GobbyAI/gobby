@@ -116,6 +116,49 @@ fn status(reply: &Reply, expected: u16, label: &str) {
 }
 
 #[tokio::test]
+async fn rule_lists_and_facets_read_seeded_definitions() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let group = "synthetic-list-group";
+    seed(&fixture, PROBE, None, true, group, &definition(group)).await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let list = fixture.send(Method::GET, RULES, &Value::Null, None).await?;
+    let groups = fixture
+        .send(Method::GET, "/api/rules/groups", &Value::Null, None)
+        .await?;
+    let tags = fixture
+        .send(Method::GET, "/api/rules/tags", &Value::Null, None)
+        .await?;
+    let caller = ToolContext {
+        caller: Some(ToolCaller::ApiKey {
+            user_id: "2a400000-0000-4000-8000-000000000001".into(),
+        }),
+        ..ToolContext::default()
+    };
+    let mcp = fixture
+        .registry
+        .call(SERVER, "list_rules", caller, json!({}))
+        .await;
+    status(&list, 200, "list seeded rules");
+    status(&groups, 200, "list rule groups");
+    status(&tags, 200, "list rule tags");
+    assert_eq!(list.body["count"], 1);
+    assert_eq!(list.body["rules"][0]["name"], PROBE);
+    assert_eq!(list.body["rules"][0]["group"], group);
+    assert_eq!(groups.body["groups"], json!([group]));
+    assert_eq!(tags.body["tags"], json!([group]));
+    assert!(mcp.is_ok(), "registered native list_rules: {mcp:?}");
+    let mcp = mcp?;
+    assert_eq!(mcp["count"], 1);
+    assert_eq!(mcp["rules"], list.body["rules"]);
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn all_rule_routes_replay_with_scope_and_effects() -> Result<()> {
     let fixture = Fixture::open().await?;
     let body = definition("synthetic-group");
