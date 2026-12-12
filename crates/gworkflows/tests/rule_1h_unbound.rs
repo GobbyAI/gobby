@@ -136,7 +136,6 @@ const DEFERRED: &[(&str, u8, Owner)] = &[
     ("skill_fetch_directive", 11, Owner::Claims),
     // Gates: safe_evaluator.py:610-615,700-713,728-732;
     // condition_helpers.py:490-492.
-    ("has_stop_signal", 13, Owner::Gates),
     ("wrapped_validation_command", 13, Owner::Gates),
     ("projected_monolith_paths", 13, Owner::Gates),
     ("outstanding_monolith_paths", 13, Owner::Gates),
@@ -193,6 +192,7 @@ const ANSWERED: &[&str] = &[
     "dict",
     "get_touched_file_paths",
     "has_pending_messages",
+    "has_stop_signal",
     "int",
     "is_message_delivery_tool",
     "is_operator_tool",

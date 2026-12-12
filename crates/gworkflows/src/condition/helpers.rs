@@ -175,7 +175,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("has_active_coordination_wait", Unwired),
         ("has_durable_stop_wait", Unwired),
         ("has_open_tool_error", Evidence),
-        ("has_stop_signal", Gates),
         ("is_argumentless_proxy_tool", Unwired),
         ("is_current_plan_artifact", Unwired),
         ("is_discovery_tool", Unwired),
@@ -258,6 +257,16 @@ pub async fn call_session_helper(
     args: &Args,
 ) -> Option<Result<Value, HelperError>> {
     let result = match name {
+        "has_stop_signal" => match bind(args, &["session_id"]) {
+            Ok([Value::None]) => Ok(Value::Bool(false)),
+            Ok([Value::Str(session_id)]) => reads
+                .queries()
+                .has_pending_stop_signal(&session_id)
+                .await
+                .map(Value::Bool),
+            Ok(_) => Err(HelperError::Exception),
+            Err(error) => Err(error),
+        },
         "has_pending_messages" => match bind(args, &["session_id"]) {
             Ok([session]) => {
                 let session = uuid_candidate(&session);
