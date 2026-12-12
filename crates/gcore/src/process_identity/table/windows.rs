@@ -62,6 +62,17 @@ fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+pub(super) fn process_facts(pid: u32) -> Option<super::ProcessFacts> {
+    super::collect_process_facts(pid, |pid| {
+        let process = open(pid, PROCESS_QUERY_INFORMATION).ok()?;
+        u32::try_from(basic_information(&process)?.InheritedFromUniqueProcessId).ok()
+    })
+}
+
+pub(super) fn process_ids() -> Option<Vec<u32>> {
+    Some(parents()?.into_iter().map(|(pid, _)| pid).collect())
+}
+
 pub(super) fn start_time(pid: u32) -> Option<f64> {
     let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
     let mut created = FILETIME::default();
@@ -100,12 +111,7 @@ unsafe fn read_memory<T>(process: &OwnedHandle, address: *const T) -> Option<T> 
     (ok != 0 && read == size_of::<T>()).then(|| unsafe { value.assume_init() })
 }
 
-/// The text that one of the process parameters points to, or `None` when it has none.
-fn read_text(
-    pid: u32,
-    text_of: impl Fn(&ProcessParameters) -> &UNICODE_STRING,
-) -> Option<Vec<u16>> {
-    let process = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ).ok()?;
+fn basic_information(process: &OwnedHandle) -> Option<PROCESS_BASIC_INFORMATION> {
     let mut info = PROCESS_BASIC_INFORMATION::default();
     // SAFETY: this class fills a PROCESS_BASIC_INFORMATION, and `info` is one.
     let status = unsafe {
@@ -117,9 +123,16 @@ fn read_text(
             ptr::null_mut(),
         )
     };
-    if status != STATUS_SUCCESS {
-        return None;
-    }
+    (status == STATUS_SUCCESS).then_some(info)
+}
+
+/// The text that one of the process parameters points to, or `None` when it has none.
+fn read_text(
+    pid: u32,
+    text_of: impl Fn(&ProcessParameters) -> &UNICODE_STRING,
+) -> Option<Vec<u16>> {
+    let process = open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ).ok()?;
+    let info = basic_information(&process)?;
     // SAFETY: both structs are integers and raw pointers throughout.
     let parameters = unsafe {
         let block = read_memory(&process, info.PebBaseAddress.cast::<Peb>())?;
