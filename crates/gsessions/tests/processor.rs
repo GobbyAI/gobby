@@ -513,6 +513,20 @@ async fn processor_local_failure_does_not_stop_second_session() {
     processor.stop().await;
 }
 
+/// Every saved index below `dir`, wherever its writer keeps it.
+fn index_sidecars(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(index_sidecars(&path));
+        } else if path.to_string_lossy().ends_with(".gobby-index.json") {
+            found.push(path);
+        }
+    }
+    found
+}
+
 #[tokio::test]
 async fn sidecar_restart_recovers_offset_and_render_state() {
     for sidecar_case in ["missing", "corrupt"] {
@@ -523,13 +537,20 @@ async fn sidecar_restart_recovers_offset_and_render_state() {
         let host = Arc::new(FakeHost::default());
         host.own(SESSION, Some(path.clone()), "claude");
         if sidecar_case == "corrupt" {
-            get_or_build_index(&path, &cache, CliFormat::Claude, &SESSION.to_string()).unwrap();
-            let sidecar = fs::read_dir(&cache)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| path.to_string_lossy().ends_with(".gobby-index.json"))
-                .expect("the SES-3A reader persisted an index sidecar");
-            fs::write(sidecar, b"{invalid sidecar").unwrap();
+            let earlier = Processor::new(host.clone(), cache.clone());
+            observed(
+                earlier.register(SESSION, &path, "claude").await,
+                sidecar_case,
+            );
+            assert!(observed(
+                earlier.process(SESSION, false).await,
+                sidecar_case
+            ));
+            let sidecars = index_sidecars(&cache);
+            assert!(!sidecars.is_empty(), "the processor saved no index");
+            for sidecar in sidecars {
+                fs::write(sidecar, b"{invalid sidecar").unwrap();
+            }
         }
 
         let processor = Processor::new(host.clone(), cache.clone());
@@ -625,6 +646,183 @@ async fn sidecar_never_covers_a_replacement_the_pass_did_not_read() {
         restarted.state(SESSION).unwrap().byte_offset,
         Some(u64::try_from(replacement.len()).unwrap())
     );
+}
+
+#[tokio::test]
+async fn restart_applies_records_only_a_reader_has_indexed() {
+    let appended = concat!(
+        r#"{"type":"user","message":{"role":"user","content":"Run the widget job."}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}"#,
+        "\n",
+    );
+    for processed_before in [true, false] {
+        let label = format!("processed before: {processed_before}");
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("claude.jsonl");
+        let cache = dir.path().join("cache");
+        fs::write(&path, CLAUDE_GOLDEN).unwrap();
+        let host = Arc::new(FakeHost::default());
+        host.own(SESSION, Some(path.clone()), "claude");
+        if processed_before {
+            let processor = Processor::new(host.clone(), cache.clone());
+            observed(processor.register(SESSION, &path, "claude").await, &label);
+            assert!(observed(processor.process(SESSION, false).await, &label));
+        }
+        fs::write(&path, format!("{CLAUDE_GOLDEN}{appended}")).unwrap();
+        get_or_build_index(&path, &cache, CliFormat::Claude, &SESSION.to_string()).unwrap();
+        host.take_events();
+
+        let restarted = Processor::new(host.clone(), cache);
+        observed(restarted.register(SESSION, &path, "claude").await, &label);
+        assert_eq!(
+            restarted.state(SESSION).unwrap().byte_offset,
+            processed_before.then(|| u64::try_from(CLAUDE_GOLDEN.len()).unwrap()),
+            "{label}: a reader's index must not move the processor"
+        );
+        assert!(observed(restarted.process(SESSION, false).await, &label));
+        assert_eq!(
+            host.take_events(),
+            [
+                ProcessorEvent::Revive(SESSION),
+                ProcessorEvent::Touch(SESSION)
+            ],
+            "{label}: the unprocessed records must take effect"
+        );
+
+        let uninterrupted = Processor::new(host.clone(), dir.path().join("separate-cache"));
+        observed(
+            uninterrupted.register(SESSION, &path, "claude").await,
+            &label,
+        );
+        assert!(observed(
+            uninterrupted.process(SESSION, false).await,
+            &label
+        ));
+        let (actual, expected) = (
+            restarted.state(SESSION).unwrap(),
+            uninterrupted.state(SESSION).unwrap(),
+        );
+        assert_eq!(actual.byte_offset, expected.byte_offset, "{label}");
+        assert_eq!(actual.message_index, expected.message_index, "{label}");
+        assert_eq!(actual.current_group, expected.current_group, "{label}");
+    }
+}
+
+/// The cursors of the interrupted turns reported since the last call.
+fn reported_interrupts(host: &FakeHost, source: &str) -> Vec<u64> {
+    let expected_source = format!("{source}.transcript");
+    host.take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProcessorEvent::EndInterruptedTurn { source, cursor, .. } => {
+                assert_eq!(source, expected_source);
+                Some(cursor)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn unfinished_chunk_holds_its_interrupt_until_caught_up() {
+    const CHUNK: usize = 8 * 1024 * 1024;
+    const PARTIAL: &str = r#"{"type":"#;
+    let claude = |text: &str| json!({"type": "user", "message": {"role": "user", "content": text}});
+    let codex = |text: &str| {
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]}})
+    };
+    let codex_event = |kind: &str| json!({"type": "event_msg", "payload": {"type": kind}});
+    let sources = [
+        (
+            "claude",
+            claude(""),
+            claude("[Request interrupted by user]"),
+            claude("Carry on."),
+            json!({"type": "assistant", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "Late reply."}]}}),
+        ),
+        (
+            "codex",
+            codex(""),
+            codex_event("turn_aborted"),
+            codex_event("task_started"),
+            codex("Late note."),
+        ),
+    ];
+    for (source, empty, interrupt, resumed, unmarked) in sources {
+        // The filler ends one byte short of the limit, so the interrupt is the chunk's last line.
+        let fill = "x".repeat(CHUNK - 2 - empty.to_string().len());
+        let filler = if source == "claude" {
+            claude(&fill)
+        } else {
+            codex(&fill)
+        };
+        let chunk = format!("{filler}\n{interrupt}\n");
+        assert_eq!(filler.to_string().len() + 1, CHUNK - 1);
+        for (tail, interrupted) in [
+            (format!("{resumed}\n{unmarked}\n"), false),
+            (format!("{unmarked}\n"), true),
+            (PARTIAL.to_owned(), true),
+        ] {
+            let label = format!("{source}, tail {tail}");
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("transcript.jsonl");
+            let cache = dir.path().join("cache");
+            fs::write(&path, format!("{chunk}{tail}")).unwrap();
+            let host = Arc::new(FakeHost::default());
+            host.own(SESSION, Some(path.clone()), source);
+            let processor = Processor::new(host.clone(), cache.clone());
+            observed(processor.register(SESSION, &path, source).await, &label);
+
+            assert!(
+                !observed(processor.process(SESSION, false).await, &label),
+                "{label}: the first pass must stop at the chunk limit"
+            );
+            assert_eq!(
+                processor.state(SESSION).unwrap().byte_offset,
+                Some(u64::try_from(chunk.len()).unwrap()),
+                "{label}"
+            );
+            assert!(
+                reported_interrupts(&host, source).is_empty(),
+                "{label}: an unfinished chunk must not end the turn"
+            );
+
+            assert!(observed(processor.process(SESSION, false).await, &label));
+            let read = chunk.len() + if tail == PARTIAL { 0 } else { tail.len() };
+            let read = u64::try_from(read).unwrap();
+            assert_eq!(
+                reported_interrupts(&host, source),
+                if interrupted { vec![read] } else { Vec::new() },
+                "{label}"
+            );
+            assert!(observed(processor.process(SESSION, false).await, &label));
+            assert!(
+                host.take_events().is_empty(),
+                "{label}: an unchanged transcript must repeat nothing"
+            );
+            if tail == PARTIAL {
+                // A transcript that ends inside a record has no saved index to resume from.
+                continue;
+            }
+            drop(processor);
+
+            let restarted = Processor::new(host.clone(), cache);
+            observed(restarted.register(SESSION, &path, source).await, &label);
+            assert_eq!(
+                restarted.state(SESSION).unwrap().byte_offset,
+                Some(read),
+                "{label}"
+            );
+            assert!(observed(restarted.process(SESSION, false).await, &label));
+            assert!(
+                host.take_events().is_empty(),
+                "{label}: a restart after the replay must repeat nothing"
+            );
+        }
+    }
 }
 
 #[tokio::test]
