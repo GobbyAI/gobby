@@ -1,9 +1,14 @@
-//! Read-side state for a session's bound step workflow.
+//! Stored state for a session's bound step workflow.
 
+use std::borrow::Cow;
+
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use serde::Deserialize;
-use tokio_postgres::types::Json;
+use serde_json::{Map, Value};
 use uuid::Uuid;
+
+const BOUND_TASK: &str = "assigned_task_id";
 
 /// The step metadata consumed by hook variables and status reporting.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -32,18 +37,167 @@ pub struct ActiveStepInstance {
     pub installed: Option<StepWorkflowMetadata>,
 }
 
+/// Whether the session's projected claims can establish that the binding still holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingCheck {
+    Projected,
+    Authoritative,
+}
+
+#[derive(Deserialize)]
+struct StepDefinition {
+    #[serde(flatten)]
+    metadata: StepMetadata,
+    #[serde(default)]
+    on_mcp_success: Vec<Value>,
+}
+
+impl StepDefinition {
+    fn binds_task(&self) -> bool {
+        self.on_mcp_success.iter().any(|handler| {
+            handler.get("server").and_then(Value::as_str) == Some("gobby-tasks")
+                && handler.get("tool").and_then(Value::as_str) == Some("claim_task")
+                && handler.get("variable").and_then(Value::as_str) == Some(BOUND_TASK)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkflowDefinition {
+    #[serde(default)]
+    steps: Vec<StepDefinition>,
+    #[serde(default)]
+    variables: Map<String, Value>,
+    exit_condition: Option<String>,
+}
+
+impl WorkflowDefinition {
+    fn metadata(self) -> StepWorkflowMetadata {
+        StepWorkflowMetadata {
+            steps: self.steps.into_iter().map(|step| step.metadata).collect(),
+            exit_condition: self.exit_condition,
+        }
+    }
+
+    fn rewind_step(&self, current: &str) -> Option<&str> {
+        let current = self
+            .steps
+            .iter()
+            .position(|step| step.metadata.name == current)?;
+        let binding = self.steps.iter().position(StepDefinition::binds_task)?;
+        (current > binding).then(|| self.steps[binding].metadata.name.as_str())
+    }
+}
+
+struct StoredStepInstance {
+    id: Uuid,
+    updated_at: DateTime<Utc>,
+    agent_name: String,
+    current_step: Option<String>,
+    variables: Map<String, Value>,
+    snapshot: WorkflowDefinition,
+    installed: Option<WorkflowDefinition>,
+}
+
+/// Rewind a lost task binding. The caller must hold the session's `StepInstanceMutation`
+/// lock in `txn`. Returns whether the instance was updated.
+pub async fn release_lost_binding(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    session_variables: &Map<String, Value>,
+    check: BindingCheck,
+) -> Result<bool, TransactionError> {
+    let Some(instance) = load_step_instance(txn, session_id).await? else {
+        return Ok(false);
+    };
+    let workflow = instance.installed.as_ref().unwrap_or(&instance.snapshot);
+    let Some(binding_step) = instance
+        .current_step
+        .as_deref()
+        .filter(|step| !step.is_empty())
+        .and_then(|step| workflow.rewind_step(step))
+    else {
+        return Ok(false);
+    };
+    let Some(bound) = instance
+        .variables
+        .get(BOUND_TASK)
+        .or_else(|| instance.installed.as_ref()?.variables.get(BOUND_TASK))
+        .or_else(|| session_variables.get(BOUND_TASK))
+        .filter(|bound| truthy(bound))
+    else {
+        return Ok(false);
+    };
+
+    let raw_bound = reference_text(bound);
+    let claims = session_variables
+        .get("claimed_tasks")
+        .and_then(Value::as_object);
+    let active = active_replacement(session_variables, claims, &raw_bound);
+    let switching = match active {
+        Some(active) => task_is_owned(txn, session_id, active).await?,
+        None => false,
+    };
+    if !switching {
+        let projected = check == BindingCheck::Projected
+            && claims.is_some_and(|claims| {
+                bound
+                    .as_str()
+                    .is_some_and(|bound| claims.contains_key(bound))
+                    || claims.values().any(|reference| reference == bound)
+            });
+        if projected || task_is_owned(txn, session_id, &raw_bound).await? {
+            return Ok(false);
+        }
+    }
+
+    let mut variables = instance.variables;
+    variables.extend(workflow.variables.clone());
+    let now = Utc::now();
+    let updated = txn
+        .execute(
+            "UPDATE agent_step_instances
+         SET current_step = $1, variables = $2, step_action_count = 0,
+             step_entered_at = $3, updated_at = $3
+         WHERE id = $4 AND updated_at = $5 AND enabled",
+            &[
+                &binding_step,
+                &Value::Object(variables),
+                &now,
+                &instance.id,
+                &instance.updated_at,
+            ],
+        )
+        .await?;
+    Ok(updated != 0)
+}
+
 /// Load an enabled step instance and its resolved step metadata in one transaction.
 pub async fn active_step_instance(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<ActiveStepInstance>, TransactionError> {
+    Ok(load_step_instance(txn, session_id)
+        .await?
+        .map(|instance| ActiveStepInstance {
+            agent_name: instance.agent_name,
+            current_step: instance.current_step,
+            snapshot: instance.snapshot.metadata(),
+            installed: instance.installed.map(WorkflowDefinition::metadata),
+        }))
+}
+
+async fn load_step_instance(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<StoredStepInstance>, TransactionError> {
     let row = txn
         .query_opt(
-            "SELECT i.agent_name, i.current_step,
-                    CASE WHEN jsonb_typeof(i.snapshot_json) = 'string'
-                         THEN (i.snapshot_json #>> '{}')::jsonb ELSE i.snapshot_json END AS snapshot,
+            "SELECT i.id, i.agent_name, i.current_step, i.variables, i.updated_at,
+                    i.snapshot_json AS snapshot,
                     CASE WHEN w.id IS NOT NULL THEN jsonb_build_object(
-                        'steps', w.steps_json, 'exit_condition', w.exit_condition
+                        'steps', w.steps_json, 'variables', w.variables_json,
+                        'exit_condition', w.exit_condition
                     ) END AS installed
              FROM agent_step_instances i
              JOIN sessions s ON s.id = i.session_id
@@ -61,18 +215,120 @@ pub async fn active_step_instance(
     let Some(row) = row else {
         return Ok(None);
     };
-    let Json(snapshot) = row.try_get("snapshot").map_err(RowError::from)?;
-    let installed = match row.try_get::<_, Option<Json<StepWorkflowMetadata>>>("installed") {
-        Ok(metadata) => metadata.map(|Json(metadata)| metadata),
-        Err(_) => {
-            tracing::warn!(%session_id, "Ignoring malformed installed step metadata");
-            None
-        }
+    let Some(snapshot) = decode_workflow(row.try_get("snapshot").map_err(RowError::from)?) else {
+        tracing::warn!(%session_id, "Ignoring malformed step instance snapshot");
+        return Ok(None);
     };
-    Ok(Some(ActiveStepInstance {
+    let installed = row
+        .try_get::<_, Option<Value>>("installed")
+        .map_err(RowError::from)?
+        .and_then(|installed| {
+            let workflow = decode_workflow(installed);
+            if workflow.is_none() {
+                tracing::warn!(%session_id, "Ignoring malformed installed step metadata");
+            }
+            workflow
+        });
+    let variables = match row.try_get("variables").map_err(RowError::from)? {
+        Value::Object(variables) => Some(variables),
+        Value::String(variables) => serde_json::from_str(&variables).ok(),
+        _ => None,
+    }
+    .unwrap_or_else(|| {
+        tracing::warn!(%session_id, "Ignoring malformed step instance variables");
+        Map::new()
+    });
+    Ok(Some(StoredStepInstance {
+        id: row.try_get("id").map_err(RowError::from)?,
+        updated_at: row.try_get("updated_at").map_err(RowError::from)?,
         agent_name: row.try_get("agent_name").map_err(RowError::from)?,
         current_step: row.try_get("current_step").map_err(RowError::from)?,
+        variables,
         snapshot,
         installed,
     }))
+}
+
+fn decode_workflow(value: Value) -> Option<WorkflowDefinition> {
+    match value {
+        Value::String(text) => serde_json::from_str(&text),
+        value => serde_json::from_value(value),
+    }
+    .ok()
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::String(value) => !value.is_empty(),
+        Value::Number(value) => value.as_f64().is_some_and(|value| value != 0.0),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}
+
+fn reference_text(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(text) => Cow::Borrowed(text),
+        Value::Number(number) => Cow::Owned(number.to_string()),
+        Value::Bool(true) => Cow::Borrowed("True"),
+        Value::Bool(false) => Cow::Borrowed("False"),
+        Value::Null => Cow::Borrowed("None"),
+        value => Cow::Owned(value.to_string()),
+    }
+}
+
+fn active_replacement<'a>(
+    session_variables: &'a Map<String, Value>,
+    claims: Option<&Map<String, Value>>,
+    bound: &str,
+) -> Option<&'a str> {
+    let claims = claims?;
+    let active = session_variables.get("active_task_id")?.as_str()?;
+    if !claims.contains_key(active) || active == bound {
+        return None;
+    }
+    // Exact task IDs and keys with tracked files take precedence over display aliases.
+    let edited_files = session_variables
+        .get("task_edited_files")
+        .and_then(Value::as_object);
+    let is_key = claims.contains_key(bound)
+        || edited_files
+            .and_then(|files| files.get(bound))
+            .is_some_and(Value::is_array);
+    if !is_key {
+        let digits = bound.bytes().all(|byte| byte.is_ascii_digit());
+        let alias = claims.iter().find_map(|(task_id, reference)| {
+            let reference = reference_text(reference);
+            (reference == bound || (digits && reference.strip_prefix('#') == Some(bound)))
+                .then_some(task_id.as_str())
+        });
+        if alias == Some(active) {
+            return None;
+        }
+    }
+    Some(active)
+}
+
+async fn task_is_owned(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    task_ref: &str,
+) -> Result<bool, TransactionError> {
+    // Without a project, display and numeric task references have no database identity.
+    if task_ref.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(false);
+    }
+    let Ok(task_id) = Uuid::parse_str(task_ref) else {
+        return Ok(false);
+    };
+    let row = txn
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM tasks
+                        WHERE id = $1 AND claimed_by_session_id = $2 AND closed_at IS NULL)",
+            &[&task_id, &session_id],
+        )
+        .await?;
+    Ok(row.try_get(0).map_err(RowError::from)?)
 }

@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::route_family::BoxFut;
-use gobby_sessions::step_instances::{ActiveStepInstance, StepMetadata, active_step_instance};
+use gobby_sessions::step_instances::{
+    ActiveStepInstance, BindingCheck, StepMetadata, active_step_instance, release_lost_binding,
+};
+use gobby_sessions::variables::StepInstanceMutation;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -26,11 +29,13 @@ impl ActiveStepRead for HubActiveStepRead {
         session_variables: Option<&'a Map<String, Value>>,
     ) -> BoxFut<'a, Result<Option<ActiveStepInstance>, DriverError>> {
         Box::pin(async move {
-            if session_variables.is_some() {
-                return Err(DriverError::SeamUnavailable);
-            }
+            let lock = StepInstanceMutation::new(session_id);
             self.pool
-                .transaction(None, async |txn| {
+                .transaction(session_variables.is_some().then_some(&lock), async |txn| {
+                    if let Some(variables) = session_variables {
+                        release_lost_binding(txn, session_id, variables, BindingCheck::Projected)
+                            .await?;
+                    }
                     active_step_instance(txn, session_id).await
                 })
                 .await

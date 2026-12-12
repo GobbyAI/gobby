@@ -2,7 +2,6 @@ use std::future::ready;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::step_instances::{ActiveStepInstance, StepMetadata, StepWorkflowMetadata};
 use gobby_workflows::definitions::StoredRule;
@@ -19,6 +18,9 @@ use uuid::Uuid;
 use super::driver_cases::{Admission, Probe, ProbeStore, input, subject_with_store};
 use super::lifecycle_fixtures::{ScriptedObservers, ScriptedPass, hook};
 use super::lifecycle_rewrite::{Seams, object, subject};
+
+#[path = "mod.rs"]
+mod database_fixture;
 
 const SESSION: Uuid = Uuid::from_u128(501);
 const FIELDS: [&str; 4] = [
@@ -213,22 +215,58 @@ async fn current_step_context_reaches_observers_and_rules_with_event_specific_re
     assert_eq!(actual, expected);
 }
 
-#[tokio::test]
-async fn hub_active_step_reconciliation_reports_unavailable_without_querying() {
-    let pool = Pool::build(
-        "postgresql://fixture:fixture@127.0.0.1:1/fixture",
-        PoolSettings {
-            max_size: 2,
-            application_name: "gobby-gdaemon-step-context-test".into(),
-            acquire_timeout: Duration::from_millis(100),
-        },
-    )
-    .unwrap();
-    let reader = HubActiveStepRead::new(Arc::new(pool));
-    assert_eq!(
-        reader.read(SESSION, Some(&Map::new())).await,
-        Err(DriverError::SeamUnavailable)
-    );
+#[test]
+fn hub_active_step_reconciliation_returns_the_rewound_instance() {
+    let Some(database) = database_fixture::migrated_database() else {
+        return;
+    };
+    database_fixture::fixture_runtime().block_on(async {
+        let pool = Arc::new(database_fixture::fixture_pool(database.url()));
+        let snapshot = json!({"steps": [
+            {"name": "bind", "on_mcp_success": [
+                {"server": "gobby-tasks", "tool": "claim_task", "variable": "assigned_task_id"}
+            ]},
+            {"name": "work"}
+        ]});
+        let client = pool.get().await.unwrap();
+        client.execute(
+            "WITH fixture_user AS (
+                 INSERT INTO users (id, email, name, password_hash)
+                 VALUES (gen_random_uuid(), 'step-binding@example.test', 'Fixture', 'synthetic')
+                 RETURNING id
+             ), fixture_machine AS (
+                 INSERT INTO machines (id, hostname, owner_user_id)
+                 SELECT gen_random_uuid(), 'fixture-step-binding', id FROM fixture_user
+                 RETURNING id
+             ), fixture_project AS (
+                 INSERT INTO projects (id, name) VALUES (gen_random_uuid(), 'fixture-step-binding')
+                 RETURNING id
+             )
+             INSERT INTO sessions (id, external_id, source, machine_id, project_id, seq_num)
+             SELECT $1, 'fixture-step-binding', 'codex', fixture_machine.id, fixture_project.id, 1
+             FROM fixture_machine CROSS JOIN fixture_project",
+            &[&SESSION],
+        ).await.unwrap();
+        client.execute(
+            "INSERT INTO agent_step_instances (id, session_id, agent_name, current_step, snapshot_json)
+             VALUES (gen_random_uuid(), $1, 'fixture-seat', 'work', $2)",
+            &[&SESSION, &snapshot],
+        ).await.unwrap();
+        drop(client);
+
+        let reader = HubActiveStepRead::new(pool);
+        let variables = object(json!({"assigned_task_id": Uuid::from_u128(502)}));
+        let read_only = reader.read(SESSION, None).await.unwrap().unwrap();
+        assert_eq!(read_only.current_step.as_deref(), Some("work"));
+        let projected = reader.read(SESSION, Some(&variables)).await;
+        assert_eq!(
+            projected.map(|instance| instance.and_then(|instance| instance.current_step)),
+            Ok(Some("bind".into()))
+        );
+        let stored = reader.read(SESSION, None).await.unwrap().unwrap();
+        assert_eq!(stored.current_step.as_deref(), Some("bind"));
+    });
+    database.teardown().unwrap();
 }
 
 struct StepAuditStore {
