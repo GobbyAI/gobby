@@ -14,6 +14,7 @@ use super::parser::{
     read_tail, text, truthy, unknown_content,
 };
 use super::protocol::{ParseEvent, ParsedAdjustment, TokenUsage, TranscriptRecord};
+use super::raw_read::open_regular_io;
 
 const LIFECYCLE_TAIL_BYTES: u64 = 262_144;
 const TOOL_ID_KEYS: &[&str] = &[
@@ -384,7 +385,11 @@ fn block_kind(raw: &Map<String, Value>) -> String {
 }
 
 fn read_sidecar(path: &Path) -> Option<Map<String, Value>> {
-    let result = std::fs::read_to_string(path);
+    let result = open_regular_io(path).and_then(|mut file| {
+        let mut raw = String::new();
+        file.read_to_string(&mut raw)?;
+        Ok(raw)
+    });
     match result {
         Ok(raw) => match serde_json::from_str(&raw) {
             Ok(Value::Object(object)) => Some(object),

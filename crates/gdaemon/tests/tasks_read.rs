@@ -1129,9 +1129,9 @@ impl Harness {
             GatewayMount::Native => {
                 let mut extensions = ContextExtensions::new();
                 let registry = production_registry(&mut ServeDeps {
+                    composer_release: None,
                     pool: Arc::clone(&tool_pool),
                     services: &mut extensions,
-                    composer_release: None,
                     #[cfg(unix)]
                     worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                         tokio::sync::watch::channel(None).1,
@@ -2929,9 +2929,9 @@ fn tasks_default_routing_stays_proxy() {
         let door = harness.door(None, GatewayMount::Proxy).await;
         let mut services = ContextExtensions::new();
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
             pool: Arc::clone(&door.pool),
             services: &mut services,
-            composer_release: None,
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,

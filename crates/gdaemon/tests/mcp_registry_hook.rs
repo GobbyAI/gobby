@@ -109,8 +109,8 @@ const SESSION_READS: [&str; 7] = [
     "query_readonly",
 ];
 
-/// The session writes `production_families` lists on gobby-sessions after the reads.
-const SESSION_WRITES: [&str; 9] = [
+/// The session write, handoff, control, message and transcript tools gobby-sessions lists after its reads.
+const SESSION_WRITES: [&str; 13] = [
     "register_session",
     "set_status_line",
     "hold_session_claims",
@@ -120,9 +120,13 @@ const SESSION_WRITES: [&str; 9] = [
     "set_handoff",
     "release_composer",
     "mark_loop_complete",
+    "get_session_messages",
+    "search_session_messages",
+    "get_transcript_status",
+    "restore_session_transcript",
 ];
 
-/// The session read fragments `production_families` composes after the task reads.
+/// The session fragments `production_families` composes after the task reads.
 fn session_fragments() -> Vec<(String, Vec<String>)> {
     vec![
         (
@@ -233,6 +237,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
         "send_wake",
         "terminate_terminal",
     ];
+    // The session tools list first, as Python registers them before the terminal tools.
     assert!(
         registry
             .tools("gobby-sessions")
@@ -273,16 +278,18 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
         table.entries().count(),
         task_tool_count() + session_tool_count() + terminal_tools.len()
     );
-    for tool in terminal_tools {
-        assert_eq!(table.backend("gobby-sessions", tool), Backend::Proxy);
-    }
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
     ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services,
-        composer_release: None,
         #[cfg(unix)]
         worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
             tokio::sync::watch::channel(None).1,

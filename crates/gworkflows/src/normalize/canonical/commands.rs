@@ -9,9 +9,8 @@ use crate::normalize::words::{UnwrapOptions, unwrap};
 
 /// A command word that names one file before expansion: a slash, and no parameter,
 /// command, brace, glob, quote or function-definition syntax.
-static STATIC_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A[\w.~+-]*(?:/[\w.~+-]*)+\z").expect("static path pattern")
-});
+static STATIC_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[\w.~+-]*(?:/[\w.~+-]*)+\z").expect("static path pattern"));
 
 /// Wrappers whose options start the program elsewhere (`env -C`, `sudo -D`, `sudo -i`).
 const DIRECTORY_WRAPPERS: [&str; 2] = ["env", "sudo"];

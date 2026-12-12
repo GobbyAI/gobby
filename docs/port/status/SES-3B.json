@@ -1,0 +1,30 @@
+{
+  "chunk": "SES-3B",
+  "rows": [
+    {
+      "row": "HTTP GET /api/sessions/{session_id}/token-events",
+      "status": "partial",
+      "evidence": "Handler built, not claimed: `claims` in crates/gsessions/src/http.rs omits the route, so it proxies to Python even under Native. Red 54d1b49237e4d039ce84b099518679b268618f32 and e0fc65e23c0397d01522c8ac4b9c9ad2c60df8ef; green 6ec314296b8b085026f91bca997496ff5631655b. The claim lands with the update_summary claim in its own red and green pair before activation (docs/port/record.md, Found Work, SES-3B). Proof of the handler: cargo nextest run -p gobby-sessions --test session_artifacts."
+    },
+    {
+      "row": "HTTP POST /api/sessions/update_summary",
+      "status": "partial",
+      "evidence": "Handler built, not claimed: `claims` in crates/gsessions/src/http.rs omits the route, so it proxies to Python even under Native. Red 54d1b49237e4d039ce84b099518679b268618f32 and e0fc65e23c0397d01522c8ac4b9c9ad2c60df8ef; green 6ec314296b8b085026f91bca997496ff5631655b. Open: the claims pair must assert the admitted status, the row change and the notification with no Python backend, because the current door control asserts only that the admitted answer differs from the confined refusal (docs/port/record.md, Found Work, SES-3B). Proof of the handler: cargo nextest run -p gobby-sessions --test session_artifacts and cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_artifact_dispatch::/)'."
+    },
+    {
+      "row": "HTTP GET /api/sessions/{session_id}/messages",
+      "status": "partial",
+      "evidence": "Built dormant: the sessions family defaults to Proxy, so Python serves the route until activation. Red cd2ca42e435153164d0f3fade91b0b73a21ac113 and aaa9cd5fe2c09149551ad763ffb1a644255faf29; the green is the commit that carries this row. D84 B9: a session owned by another machine answers 403 with `Session {id} belongs to remote machine {owner}; local machine is {local}` (`unassigned` and `unavailable` fallbacks) where Python answers its generic 500, with no transcript I/O. D84 S3 (pending operator approval): a confined browser caller is not claimed, so Python keeps serving it; the native handler alone answers another project's session with a scoped 404 before any machine check or read, where Python answers 200. Platform caveat: two probes in crates/gsessions/tests/messages.rs set unix file modes, so they neither compile nor run on Windows; Windows proof is due at final validation (ruling 31). Proof: cargo nextest run -p gobby-sessions --test messages and cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_message_dispatch::/)'."
+    },
+    {
+      "row": "MCP gobby-sessions:get_session_messages",
+      "status": "partial",
+      "evidence": "Built dormant: the compiled default backend table proxies the tool until activation. Red cd2ca42e435153164d0f3fade91b0b73a21ac113 and aaa9cd5fe2c09149551ad763ffb1a644255faf29; the green is the commit that carries this row. Ruling C: a native call that reaches the handler without a verified caller, which no production ingress delivers, returns {success:false, error_code:forbidden, error:'Session messages require authenticated request context'} with no transcript I/O. Proof: cargo nextest run -p gobby-sessions --test messages and cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_message_dispatch::/)'."
+    },
+    {
+      "row": "MCP gobby-sessions:search_session_messages",
+      "status": "partial",
+      "evidence": "Built dormant: the compiled default backend table proxies the tool until activation. Red cd2ca42e435153164d0f3fade91b0b73a21ac113 and aaa9cd5fe2c09149551ad763ffb1a644255faf29; the green is the commit that carries this row. Ruling C applies as for get_session_messages. Cursor decoding is strict base64, where Python's decoder skips characters outside the alphabet; a cursor naming a session id that is not a UUID reads as `cursor session no longer exists`. Proof: cargo nextest run -p gobby-sessions --test messages and cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_message_dispatch::/)'."
+    }
+  ]
+}

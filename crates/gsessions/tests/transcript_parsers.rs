@@ -69,6 +69,33 @@ fn json_lines(records: &[Value]) -> String {
 
 struct TestDirectory(PathBuf);
 
+#[cfg(unix)]
+#[test]
+fn a_linked_droid_settings_file_is_ignored() {
+    let root = TestDirectory(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    fs::create_dir(&root.0).unwrap();
+    let path = root.0.join("session.jsonl");
+    let settings = root.0.join("session.settings.json");
+    let usage = json!({"tokenUsage": {
+        "inputTokens": 90, "outputTokens": 8, "cacheReadTokens": 0,
+        "thinkingTokens": 0, "cacheCreationTokens": 0,
+    }});
+    fs::write(&settings, usage.to_string()).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/sessions/transcripts/fixtures/droid/dbf95187-5fa4-43a0-b207-8c24f412baf7.jsonl");
+    let text = fs::read_to_string(fixture).unwrap();
+    let adjustments = || {
+        let mut streaming = parser(CliFormat::Droid, Some(&path));
+        streaming.parse_events(&text, 0);
+        streaming.finalize().len()
+    };
+    assert_eq!(adjustments(), 1, "a regular settings file supplies usage");
+    let target = root.0.join("elsewhere.json");
+    fs::rename(&settings, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &settings).unwrap();
+    assert_eq!(adjustments(), 0);
+}
+
 impl Drop for TestDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);

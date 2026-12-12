@@ -94,7 +94,13 @@ pub struct VariableWrite<'a> {
 }
 
 /// Python's `AgentStepInstanceMutation` lock target.
-struct StepInstanceMutation(Uuid);
+pub struct StepInstanceMutation(Uuid);
+
+impl StepInstanceMutation {
+    pub fn new(session_id: Uuid) -> Self {
+        Self(session_id)
+    }
+}
 
 impl LockTarget for StepInstanceMutation {
     fn priority(&self) -> i32 {
@@ -145,7 +151,7 @@ pub async fn stored_or_default(
 
 /// The session's step variables over the defaults of its definition's current step workflow,
 /// or none without a step instance. A disabled instance reads its stored variables only.
-pub(crate) async fn step_variables(
+pub async fn step_variables(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<Map<String, Value>>, TransactionError> {

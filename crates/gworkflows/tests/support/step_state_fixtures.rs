@@ -69,37 +69,84 @@ pub trait StepStateSubject {
 }
 
 pub fn subject() -> impl StepStateSubject {
-    UncheckedStepState
+    EngineStepState
 }
 
-/// The behavior-free baseline neither validates the observation nor takes a mutation lock.
-struct UncheckedStepState;
+/// The engine's step-state decisions and lock target over the test-owned types.
+struct EngineStepState;
 
-impl StepStateSubject for UncheckedStepState {
-    fn path_eligible(&self, _facts: PathFacts) -> bool {
-        true
+impl StepStateSubject for EngineStepState {
+    fn path_eligible(&self, facts: PathFacts) -> bool {
+        use gobby_workflows::engine::enforcement::PathEvidence;
+
+        match facts {
+            PathFacts::VerifiedInside => PathEvidence::VerifiedInside,
+            PathFacts::Outside => PathEvidence::Outside,
+            PathFacts::Unavailable => PathEvidence::Unavailable,
+        }
+        .admits()
     }
 
-    fn update(&self, _bound: bool, _field: StateField) -> Result<(), UpdateRefusal> {
-        Ok(())
+    fn update(&self, bound: bool, field: StateField) -> Result<(), UpdateRefusal> {
+        use gobby_workflows::engine::step_store::{
+            StepBinding, StepField, StepUpdateRefusal, check_step_update,
+        };
+
+        let binding = if bound {
+            StepBinding::Bound
+        } else {
+            StepBinding::Missing
+        };
+        let field = match field {
+            StateField::Ordinary => StepField::Ordinary,
+            StateField::ImmutableMetadata => StepField::Reserved,
+        };
+        check_step_update(binding, field).map_err(|refusal| match refusal {
+            StepUpdateRefusal::MissingBinding => UpdateRefusal::MissingBinding,
+            StepUpdateRefusal::ReservedField => UpdateRefusal::ImmutableField,
+        })
     }
 
-    fn complete(&self, _input: CompletionInput) -> CompletionOutcome {
+    fn complete(&self, input: CompletionInput) -> CompletionOutcome {
+        use gobby_workflows::engine::enforcement_completion::PassiveCompletion;
+
+        let recorded = PassiveCompletion {
+            in_current_scope: input.current_scope,
+            already_observed: input.already_observed,
+        }
+        .records_observation();
         CompletionOutcome {
-            observations_added: 1,
+            observations_added: usize::from(recorded),
+            // Passive completion has no dispatch path.
             dispatches: 0,
         }
     }
 
-    fn completeness(&self, _data: &Map<String, Value>) -> CompletenessOutcome {
+    fn completeness(&self, data: &Map<String, Value>) -> CompletenessOutcome {
+        use gobby_workflows::engine::enforcement_completion::{
+            CompletenessDiagnostic as EngineDiagnostic, OutputCompleteness, classify_completeness,
+        };
+
+        let (state, diagnostic) = classify_completeness(data);
         CompletenessOutcome {
-            state: Completeness::Unknown,
-            diagnostic: None,
+            state: match state {
+                OutputCompleteness::Unknown => Completeness::Unknown,
+                OutputCompleteness::Complete => Completeness::Complete,
+                OutputCompleteness::Incomplete { reference } => Completeness::Incomplete {
+                    opaque_reference: reference.unwrap_or_default(),
+                },
+            },
+            diagnostic: diagnostic
+                .map(|EngineDiagnostic::InvalidMetadata| CompletenessDiagnostic::InvalidMetadata),
         }
     }
 
-    fn lock_contract(&self, _session_id: Uuid) -> Option<(i32, Vec<String>)> {
-        None
+    fn lock_contract(&self, session_id: Uuid) -> Option<(i32, Vec<String>)> {
+        use gobby_core::postgres_pool::LockTarget;
+        use gobby_workflows::engine::step_store::AgentStepInstanceMutation;
+
+        let lock = AgentStepInstanceMutation { session_id };
+        Some((lock.priority(), lock.keys()))
     }
 
     fn write_fixture<'a>(
@@ -107,18 +154,22 @@ impl StepStateSubject for UncheckedStepState {
         pool: &'a Pool,
         session_id: Uuid,
     ) -> BoxFut<'a, Result<(), String>> {
+        use gobby_core::postgres_pool::TransactionError;
+        use gobby_workflows::engine::step_store::AgentStepInstanceMutation;
+
         Box::pin(async move {
+            let lock = AgentStepInstanceMutation { session_id };
             let id = session_id.to_string();
-            pool.get()
-                .await
-                .map_err(|error| error.to_string())?
-                .execute(
+            pool.transaction(Some(&lock), async |txn| {
+                txn.execute(
                     "UPDATE agent_step_instances SET step_action_count = step_action_count + 1 WHERE session_id = $1::text::uuid",
                     &[&id],
                 )
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(())
+                .await?;
+                Ok::<(), TransactionError>(())
+            })
+            .await
+            .map_err(|error| error.to_string())
         })
     }
 }

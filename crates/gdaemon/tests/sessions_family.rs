@@ -620,12 +620,12 @@ fn registered_handoff_tools_default_to_proxy_before_their_cuts() -> anyhow::Resu
     with_sessions_hub(async |_, pool, _, _| {
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool: Arc::clone(pool),
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool: Arc::clone(pool),
         })?;
         let table = BackendTable::compiled_default(&registry);
         for tool in ["get_handoff", "set_handoff"] {
@@ -2175,12 +2175,12 @@ fn claim_hold_and_release_require_owner() -> anyhow::Result<()> {
         )).await?;
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool: Arc::clone(pool),
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool: Arc::clone(pool),
         })?;
         let call = async |actor: Option<&str>, tool: &str, args: Value| {
             registry
@@ -2434,12 +2434,12 @@ fn feedback_batch_and_epoch_are_atomic() -> anyhow::Result<()> {
             .await?;
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool: Arc::clone(pool),
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool: Arc::clone(pool),
         })?;
         let call = async |observations: Value| {
             registry
@@ -2611,12 +2611,12 @@ fn mcp_registration_preserves_ambient_identity_and_revival() -> anyhow::Result<(
         )).await?;
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool: Arc::clone(pool),
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool: Arc::clone(pool),
         })?;
         let canonical_ref = "sessions-family#1";
         let caller_mismatch = |observed| {
@@ -2754,12 +2754,12 @@ fn a_caller_revives_only_a_session_its_process_still_owns() -> anyhow::Result<()
         let client = pool.get().await?;
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool: Arc::clone(pool),
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool: Arc::clone(pool),
         })?;
         // (case, variables, the session's process, its child's status and process, revived)
         for (case, variables, context, child, revived) in [
@@ -2981,12 +2981,12 @@ fn mcp_status_line_catches_up_the_transcript_before_it_writes() -> anyhow::Resul
         // flush does.
         let unbound = production_registry(&mut ServeDeps {
             composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool: Arc::clone(pool),
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool: Arc::clone(pool),
         })?;
         for (case, registry, owned, accepted) in [
             (
@@ -3081,12 +3081,12 @@ fn mcp_registration_refuses_an_explicit_foreign_machine() -> anyhow::Result<()> 
             .await?;
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool: Arc::clone(pool),
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool: Arc::clone(pool),
         })?;
         // Python compares the texts, so a value that is no machine ID is refused the same way.
         for machine in [AWAY, "not-a-machine", &MACHINE.replace('-', "")] {
@@ -3333,12 +3333,12 @@ fn defaults_leave_sessions_python_owned() -> anyhow::Result<()> {
 
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool: Arc::clone(pool),
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool: Arc::clone(pool),
         })?;
         let table = BackendTable::compiled_default(&registry);
         for tool in ["release_composer", "mark_loop_complete"] {
@@ -3891,12 +3891,12 @@ fn mark_loop_complete_writes_the_recorded_stop_reason() -> anyhow::Result<()> {
             .await?;
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
-            services: &mut gobby_core::family::Extensions::new(),
-            pool: Arc::clone(pool),
             #[cfg(unix)]
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool: Arc::clone(pool),
         })?;
         let case = recording("sessions_mcp_mark_loop_complete");
         let result = registry

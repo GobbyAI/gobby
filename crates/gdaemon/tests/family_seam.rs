@@ -689,6 +689,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "sessions",
             "source_control",
             "startup_progress",
+            "templates",
             "terminal_ws",
             "ui",
         ]
@@ -833,6 +834,7 @@ fn families_list_holds_no_surface() {
             "sessions",
             "source_control",
             "startup_progress",
+            "templates",
             "terminal_ws",
             "ui",
         ]
@@ -1339,6 +1341,7 @@ fn activation_plan_excludes_surfaces() {
             "sessions",
             "source_control",
             "startup_progress",
+            "templates",
             "terminal_ws",
             "ui",
         ],
@@ -1393,6 +1396,7 @@ async fn composition_preserves_startup() {
             "sessions",
             "source_control",
             "startup_progress",
+            "templates",
             "terminal_ws",
             "ui",
         ],
@@ -1432,6 +1436,7 @@ async fn composition_preserves_startup() {
                 "sessions",
                 "source_control",
                 "startup_progress",
+                "templates",
                 "terminal_ws",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.

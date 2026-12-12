@@ -57,6 +57,78 @@ fn claude_cases_replay_equal() {
 }
 
 #[test]
+fn claude_spill_expansion_requires_an_explicit_local_post_tool_reader() {
+    let payload = rows("node_origin.json")
+        .into_iter()
+        .find(|row| row.id == "claude-node-spill-pointer")
+        .expect("recorded Claude spill fixture")
+        .payload
+        .expect("recorded spill payload");
+    let notice = payload.get("tool_response").expect("recorded notice");
+    let expanded = json!("A bounded fixture result");
+
+    for (hook, with_reader, expected, expected_reads) in [
+        ("PostToolUse", false, notice, 0),
+        ("PreToolUse", true, notice, 0),
+        ("PostToolUse", true, &expanded, 1),
+    ] {
+        let reads = Cell::new(0);
+        let reader = |_: &Path| {
+            reads.set(reads.get() + 1);
+            Ok("A bounded fixture result".to_owned())
+        };
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        let adapter = ClaudeAdapter::new(hook, EpochScope::Local, &mut checkout);
+        let adapter = if with_reader {
+            adapter.with_spill_reader(&reader)
+        } else {
+            adapter
+        };
+        let event = adapter
+            .translate_to_hook_event(&delivery(hook, payload.clone()))
+            .expect("translate Claude hook")
+            .expect("Claude event dispatched");
+        assert_eq!(event.data.get("tool_response"), Some(expected), "{hook}");
+        assert_eq!(reads.get(), expected_reads, "{hook}");
+    }
+}
+
+#[test]
+fn claude_admitted_post_tool_kind_supplies_the_outcome() {
+    for (hook, succeeded) in [("PostToolUse", true), ("PostToolUseFailure", false)] {
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        let event = ClaudeAdapter::new(hook, EpochScope::Local, &mut checkout)
+            .translate_to_hook_event(&delivery(
+                hook,
+                json!({
+                    "tool_name": "Read",
+                    "tool_response": "Fixture result",
+                    "_tool_outcome_locked": null,
+                    "_tool_outcome_trust": null,
+                }),
+            ))
+            .expect("translate Claude post-tool hook")
+            .expect("Claude event dispatched");
+        assert!(!event.data.contains_key("_tool_outcome_locked"));
+        assert_eq!(event.data["_tool_outcome_trust"], "provider_contract");
+        assert_eq!(
+            event.data["tool_outcome"]["provenance"],
+            format!("claude.hook:{hook}")
+        );
+        assert_eq!(
+            gobby_core::tool_outcomes::tool_outcome_from_data(&Value::Object(event.data))
+                .succeeded(),
+            Some(succeeded)
+        );
+        assert_eq!(event.metadata.get("is_failure"), Some(&json!(!succeeded)));
+    }
+}
+
+#[test]
 fn site_row_20_claude_node_skips_spill() {
     let hub = "7a1e2b3c-4d5e-4f60-8172-839405162738";
     let node = "0f1e2d3c-4b5a-4968-8776-655443322110";

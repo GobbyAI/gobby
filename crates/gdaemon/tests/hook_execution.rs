@@ -217,6 +217,7 @@ fn decided(response: HookResponse) -> DriverOutcome {
         staged_effects: StagedEffects::default(),
         outcome: Outcome::MatchedAllow,
         audit_records: Vec::new(),
+        observed_claim_task_id: None,
     }
 }
 

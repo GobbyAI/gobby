@@ -67,6 +67,9 @@ pub struct DriverOutcome {
     pub staged_effects: StagedEffects,
     pub outcome: Outcome,
     pub audit_records: Vec<RuleAuditRecord>,
+    /// The task id a claim observer saw this event (observers.py:256), for the persistence
+    /// fence (hooks.py:849).
+    pub observed_claim_task_id: Option<String>,
 }
 
 /// DR8's mutually exclusive per-event outcome counters.

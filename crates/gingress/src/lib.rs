@@ -6,6 +6,7 @@ mod execute;
 pub mod family;
 mod hook_responses;
 pub mod inbox;
+pub mod integrations;
 pub mod maintenance;
 pub mod pipeline;
 pub mod project;

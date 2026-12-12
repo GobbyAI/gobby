@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Cursor};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::compare::CompareLog;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
@@ -23,7 +25,9 @@ use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher}
 use gobby_sessions::transcript_restore::{
     PublishOps, RestoreError, StdPublishOps, restore_transcript,
 };
-use gobby_sessions::transcript_service::{TranscriptReaderError, get_rendered_messages};
+use gobby_sessions::transcript_service::{
+    TranscriptHost, TranscriptReaderError, get_rendered_messages,
+};
 use gobby_sessions::transcripts::gzip_seek::write_blocked_gzip;
 use gobby_sessions::transcripts::paths::{
     DiscoveryContext, DiscoveryOptions, find_transcript_on_disk,
@@ -63,14 +67,27 @@ impl KeyResolver for FixtureKey {
 }
 
 fn front_door(home: &Path, pool: Arc<Pool>, backend: RouteBackend) -> Result<FrontDoor> {
+    front_door_to(home, pool, backend, "127.0.0.1:9".parse()?, None)
+}
+
+fn front_door_to(
+    home: &Path,
+    pool: Arc<Pool>,
+    backend: RouteBackend,
+    target: SocketAddr,
+    compare_log: Option<Arc<CompareLog>>,
+) -> Result<FrontDoor> {
     let auth = AuthState::new(
         "transcript-fixture-proof".into(),
         Some(Arc::new(FixtureKey)),
         home.join("bootstrap.yaml"),
     )?;
-    let mut state = FrontDoorState::new("127.0.0.1:9".parse()?, BackendState::Down, Arc::new(auth))
+    let mut state = FrontDoorState::new(target, BackendState::Down, Arc::new(auth))
         .with_credential_home(home.to_path_buf());
+    state.compare_log = compare_log;
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(TranscriptHost::new(Arc::clone(&pool), home.to_path_buf()));
     state.context = Arc::new(FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
@@ -82,7 +99,7 @@ fn front_door(home: &Path, pool: Arc<Pool>, backend: RouteBackend) -> Result<Fro
         degraded: Default::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     }));
     let table = RouteTable::new(
         FAMILIES,
@@ -92,9 +109,10 @@ fn front_door(home: &Path, pool: Arc<Pool>, backend: RouteBackend) -> Result<Fro
     Ok(FrontDoor::new(state, table))
 }
 
-fn local_tools(pool: &Arc<Pool>) -> Result<ToolRegistry> {
+fn local_tools(home: &Path, pool: &Arc<Pool>) -> Result<ToolRegistry> {
+    let host = Arc::new(TranscriptHost::new(Arc::clone(pool), home.to_path_buf()));
     Ok(ToolRegistry::new(vec![Box::new(
-        gobby_daemon::front_door::sessions::tools(pool),
+        gobby_daemon::front_door::sessions::tools(pool).with_transcripts(host),
     )])?)
 }
 
@@ -170,10 +188,10 @@ fn response_json(response: (u16, Vec<u8>)) -> Result<(u16, Value)> {
 #[test]
 fn status_transports_match_python() -> Result<()> {
     let text = small_transcript()?;
-    let (http, tool, archived) = row_fixture(&text, async |home, pool, primary| {
+    let (http, tool, archived) = row_fixture(&text, async |home, pool, primary, _| {
         let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
         let http = response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
-        let tool = local_tools(&pool)?
+        let tool = local_tools(home, &pool)?
             .call(
                 "gobby-sessions",
                 "get_transcript_status",
@@ -186,7 +204,7 @@ fn status_transports_match_python() -> Result<()> {
         fs::create_dir_all(&archive)?;
         let archive_path = archive.join("synthetic-session.jsonl.gz");
         write_blocked_gzip(&mut Cursor::new(fs::read(primary)?), &archive_path, 65536)?;
-        let archived = local_tools(&pool)?
+        let archived = local_tools(home, &pool)?
             .call(
                 "gobby-sessions",
                 "get_transcript_status",
@@ -212,7 +230,7 @@ fn status_transports_match_python() -> Result<()> {
 #[test]
 fn raw_transcripts_preserve_stream_contract() -> Result<()> {
     let text = small_transcript()?;
-    let (live, partial, archived) = row_fixture(&text, async |home, pool, primary| {
+    let (live, partial, archived) = row_fixture(&text, async |home, pool, primary, _| {
         let door = front_door(home, pool, RouteBackend::Native)?;
         let live = request_with_range(&door, "GET", SESSION, "transcript", None).await?;
         let partial =
@@ -304,7 +322,7 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
     let expected =
         recording("sessions_http_restore_transcript_no_file")?["response"]["body"].clone();
     let (response, file, restored, restored_file, path) =
-        row_fixture(&text, async |home, pool, primary| {
+        row_fixture(&text, async |home, pool, primary, _| {
             let door = front_door(home, pool, RouteBackend::Native)?;
             let response =
                 response_json(request(&door, "POST", SESSION, "restore-transcript").await?)?;
@@ -329,7 +347,7 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
             ))
         })?;
     let (fault, published_after_fault, before, after, archive_unchanged, entries, second) =
-        row_fixture(&text, async |home, pool, primary| {
+        row_fixture(&text, async |home, pool, primary, url| {
             let archive = home.join("session_transcripts");
             fs::create_dir_all(&archive)?;
             let archive_path = archive.join("synthetic-session.jsonl.gz");
@@ -345,9 +363,20 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
                 )
                 .await?
                 .get(0);
-            client.batch_execute("CREATE FUNCTION fixture_reject_reset() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture reset failure'; END; $$; CREATE TRIGGER fixture_reject_reset BEFORE UPDATE ON sessions FOR EACH ROW EXECUTE FUNCTION fixture_reject_reset();").await?;
             drop(client);
-            let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+            // The run role may not create objects in the fixture schema, so the reset
+            // fault is a pool whose transactions default to read-only: the row read
+            // succeeds and the processing reset's UPDATE is refused.
+            let separator = if url.contains('?') { '&' } else { '?' };
+            let read_only = Arc::new(Pool::build(
+                &format!("{url}{separator}options=-cdefault_transaction_read_only%3Don"),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-sessions-transcripts-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            let door = front_door(home, read_only, RouteBackend::Native)?;
             let fault =
                 response_json(request(&door, "POST", SESSION, "restore-transcript").await?)?;
             let published = fs::read(primary).ok();
@@ -428,7 +457,7 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
 fn transcript_surfaces_are_dormant_and_scoped() -> Result<()> {
     let text = small_transcript()?;
     let (native, proxy, compare, metadata, bytes) =
-        row_fixture(&text, async |home, pool, primary| {
+        row_fixture(&text, async |home, pool, primary, _| {
             let native = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
             let proxy = front_door(home, Arc::clone(&pool), RouteBackend::Proxy)?;
             let compare = front_door(home, Arc::clone(&pool), RouteBackend::Compare)?;
@@ -441,7 +470,7 @@ fn transcript_surfaces_are_dormant_and_scoped() -> Result<()> {
             let compare = request(&compare, "GET", SESSION, "transcript/status")
                 .await?
                 .0;
-            let registry = local_tools(&pool)?;
+            let registry = local_tools(home, &pool)?;
             let metadata = ["get_transcript_status", "restore_session_transcript"].map(|name| {
                 registry
                     .tool("gobby-sessions", name)
@@ -461,68 +490,70 @@ fn transcript_surfaces_are_dormant_and_scoped() -> Result<()> {
 fn admission_and_owner_fail_before_io() -> Result<()> {
     let text = small_transcript()?;
     let case = window_fixture()?;
-    let (actual, expected, local, discovered) = row_fixture(&text, async |home, pool, primary| {
-        let root = primary.parent().context("fixture root")?.to_path_buf();
-        let archive = home.join("session_transcripts");
-        let roots = TranscriptRoots {
-            transcript_roots: &[root],
-            archive_dir: &archive,
-        };
-        let mut actual = Vec::new();
-        let mut expected = Vec::new();
-        for row in case["expect"]["answers"]
-            .as_array()
-            .context("reader answers")?
-        {
-            let query = &row["query"];
-            let Some(reference) = query["session_id"].as_str() else {
-                continue;
+    let (actual, expected, local, discovered) =
+        row_fixture(&text, async |home, pool, primary, _| {
+            let root = primary.parent().context("fixture root")?.to_path_buf();
+            let archive = home.join("session_transcripts");
+            let roots = TranscriptRoots {
+                transcript_roots: &[root],
+                archive_dir: &archive,
             };
-            let (id, outcome) = match reference {
-                "synthetic-missing" => {
-                    assert_eq!(row["answer"]["returned"], 0);
-                    assert!(
-                        row["answer"]["first_id"].is_null() && row["answer"]["last_id"].is_null()
-                    );
-                    (MISSING_SESSION, TranscriptReaderError::SessionNotFound)
-                }
-                "synthetic-remote" => {
-                    assert_eq!(row["answer"]["error"], "RemoteSessionOwnershipError");
-                    (REMOTE_SESSION, TranscriptReaderError::ForeignMachine)
-                }
-                _ => anyhow::bail!("unexpected reader reference {reference}"),
-            };
-            let result = get_rendered_messages(
-                &pool,
-                &roots,
-                MACHINE,
-                id,
-                query["limit"].as_i64(),
-                query["offset"].as_i64().unwrap_or(0),
-            )
-            .await
-            .map(|messages| messages.len());
-            actual.push((reference.to_owned(), result));
-            expected.push((reference.to_owned(), Err(outcome)));
-        }
-        let local = get_rendered_messages(&pool, &roots, MACHINE, SESSION, Some(5), 0)
-            .await
-            .map(|messages| messages.len());
-        let discovery_path = home.join(".claude/projects/fixture/synthetic-session.jsonl");
-        fs::create_dir_all(discovery_path.parent().context("discovery root")?)?;
-        fs::copy(primary, &discovery_path)?;
-        let discovered = find_transcript_on_disk(
-            home,
-            "claude",
-            "synthetic-session",
-            DiscoveryOptions {
-                context: DiscoveryContext::Recovery,
-                cwd: None,
-                max_age_days: 90,
-            },
-        )?;
-        Ok((actual, expected, local, (discovered, discovery_path)))
-    })?;
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            for row in case["expect"]["answers"]
+                .as_array()
+                .context("reader answers")?
+            {
+                let query = &row["query"];
+                let Some(reference) = query["session_id"].as_str() else {
+                    continue;
+                };
+                let (id, outcome) = match reference {
+                    "synthetic-missing" => {
+                        assert_eq!(row["answer"]["returned"], 0);
+                        assert!(
+                            row["answer"]["first_id"].is_null()
+                                && row["answer"]["last_id"].is_null()
+                        );
+                        (MISSING_SESSION, TranscriptReaderError::SessionNotFound)
+                    }
+                    "synthetic-remote" => {
+                        assert_eq!(row["answer"]["error"], "RemoteSessionOwnershipError");
+                        (REMOTE_SESSION, TranscriptReaderError::ForeignMachine)
+                    }
+                    _ => anyhow::bail!("unexpected reader reference {reference}"),
+                };
+                let result = get_rendered_messages(
+                    &pool,
+                    &roots,
+                    MACHINE,
+                    id,
+                    query["limit"].as_i64(),
+                    query["offset"].as_i64().unwrap_or(0),
+                )
+                .await
+                .map(|messages| messages.len());
+                actual.push((reference.to_owned(), result));
+                expected.push((reference.to_owned(), Err(outcome)));
+            }
+            let local = get_rendered_messages(&pool, &roots, MACHINE, SESSION, Some(5), 0)
+                .await
+                .map(|messages| messages.len());
+            let discovery_path = home.join(".claude/projects/fixture/synthetic-session.jsonl");
+            fs::create_dir_all(discovery_path.parent().context("discovery root")?)?;
+            fs::copy(primary, &discovery_path)?;
+            let discovered = find_transcript_on_disk(
+                home,
+                "claude",
+                "synthetic-session",
+                DiscoveryOptions {
+                    context: DiscoveryContext::Recovery,
+                    cwd: None,
+                    max_age_days: 90,
+                },
+            )?;
+            Ok((actual, expected, local, (discovered, discovery_path)))
+        })?;
     assert_eq!(actual.len(), 2);
     assert_eq!(actual, expected);
     assert_eq!(local, Ok(2));
@@ -543,7 +574,7 @@ fn window_fixture() -> Result<Value> {
 
 fn row_fixture<T>(
     text: &str,
-    test: impl AsyncFnOnce(&Path, Arc<Pool>, &Path) -> Result<T>,
+    test: impl AsyncFnOnce(&Path, Arc<Pool>, &Path, &str) -> Result<T>,
 ) -> Result<T> {
     let home = tempfile::tempdir()?;
     let root = home.path().join("work");
@@ -586,14 +617,14 @@ fn row_fixture<T>(
         database.url(),
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-sessions-transcript-reader-test".into(),
+            application_name: "gobby-gdaemon-sessions-transcripts-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },
     )?);
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(test(home.path(), pool, &primary));
+        .block_on(test(home.path(), pool, &primary, database.url()));
     database.teardown()?;
     result
 }
@@ -602,7 +633,7 @@ fn row_fixture<T>(
 fn row_backed_reader_clamps_rendered_windows() -> Result<()> {
     let case = window_fixture()?;
     let text = case["files"][0]["text"].as_str().context("fixture text")?;
-    let (actual, expected) = row_fixture(text, async |home, pool, primary| {
+    let (actual, expected) = row_fixture(text, async |home, pool, primary, _| {
         let archive = home.join("session_transcripts");
         let roots = TranscriptRoots {
             transcript_roots: &[primary.parent().context("fixture root")?.to_path_buf()],
@@ -646,5 +677,527 @@ fn row_backed_reader_clamps_rendered_windows() -> Result<()> {
     })?;
     assert_eq!(actual.len(), 9);
     assert_eq!(actual, expected);
+    Ok(())
+}
+
+/// Name the fixture session's source outside the CLIs whose transcripts are searched for on
+/// disk, so a status read never looks under this user's real home directory. The blocking
+/// client needs a thread outside the test's runtime.
+fn without_disk_discovery(url: &str) -> Result<()> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                connect_readwrite_without_grant(url)?.execute(
+                    "UPDATE sessions SET source = 'fixture' WHERE id = $1",
+                    &[&SESSION],
+                )?;
+                Ok(())
+            })
+            .join()
+            .expect("the source update thread")
+    })
+}
+
+#[cfg(unix)]
+async fn rendered_ids(pool: &Pool, root: &Path, archives: &Path) -> Result<Vec<String>> {
+    let roots = TranscriptRoots {
+        transcript_roots: &[root.to_path_buf()],
+        archive_dir: archives,
+    };
+    let messages = get_rendered_messages(pool, &roots, MACHINE, SESSION, None, 0)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    Ok(messages.into_iter().map(|message| message.id).collect())
+}
+
+/// Operator ruling, 2026-12-11: a final symbolic link is not a regular transcript file, so
+/// status and rendering use the archive, as the raw download does. Python follows the link.
+#[cfg(unix)]
+#[test]
+fn a_linked_live_transcript_falls_through_to_the_archive() -> Result<()> {
+    let text = small_transcript()?;
+    let (before, status, rendered) = row_fixture(&text, async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let root = primary.parent().context("fixture root")?;
+        let archives = home.join("session_transcripts");
+        let before = rendered_ids(&pool, root, &archives).await?;
+        fs::create_dir_all(&archives)?;
+        write_blocked_gzip(
+            &mut Cursor::new(text.as_bytes()),
+            &archives.join("synthetic-session.jsonl.gz"),
+            65536,
+        )?;
+        let empty = root.join("empty.jsonl");
+        fs::write(&empty, "")?;
+        fs::remove_file(primary)?;
+        std::os::unix::fs::symlink(&empty, primary)?;
+
+        let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+        let (_, status) =
+            response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+        let rendered = rendered_ids(&pool, root, &archives).await?;
+        Ok((before, status, rendered))
+    })?;
+    assert!(!before.is_empty(), "the fixture must render messages");
+    assert_eq!(
+        (
+            &status["live_exists"],
+            &status["availability"],
+            &status["parsed_message_count"],
+            rendered,
+        ),
+        (&json!(false), &json!("archive_only"), &json!(2), before)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_archive_counts_as_missing() -> Result<()> {
+    let text = small_transcript()?;
+    let (tool, status, rendered, still_linked) =
+        row_fixture(&text, async |home, pool, primary, url| {
+            without_disk_discovery(url)?;
+            let root = primary.parent().context("fixture root")?;
+            let archives = home.join("session_transcripts");
+            fs::create_dir_all(&archives)?;
+            let target = home.join("elsewhere.jsonl.gz");
+            write_blocked_gzip(&mut Cursor::new(text.as_bytes()), &target, 65536)?;
+            let linked = archives.join("synthetic-session.jsonl.gz");
+            std::os::unix::fs::symlink(&target, &linked)?;
+            fs::remove_file(primary)?;
+
+            let tool = local_tools(home, &pool)?
+                .call(
+                    "gobby-sessions",
+                    "get_transcript_status",
+                    operator(),
+                    json!({"session_id": SESSION}),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+            let (_, status) =
+                response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+            let rendered = rendered_ids(&pool, root, &archives).await?;
+            let still_linked = fs::symlink_metadata(&linked)?.is_symlink();
+            Ok((tool, status, rendered, still_linked))
+        })?;
+    assert_eq!(
+        (
+            &tool["exists"],
+            &status["archive_exists"],
+            &status["availability"],
+            rendered,
+            still_linked,
+        ),
+        (
+            &json!(false),
+            &json!(false),
+            &json!("missing"),
+            Vec::<String>::new(),
+            true
+        )
+    );
+    Ok(())
+}
+
+/// Compare runs the native status read beside Python's, so counting an archive that has no
+/// seek index must not rewrite the archive or publish an index.
+#[test]
+fn archive_status_without_a_seek_index_writes_nothing() -> Result<()> {
+    let text = small_transcript()?;
+    let (status, before, after) = row_fixture(&text, async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let archives = home.join("session_transcripts");
+        fs::create_dir_all(&archives)?;
+        let archive = archives.join("synthetic-session.jsonl.gz");
+        write_blocked_gzip(&mut Cursor::new(text.as_bytes()), &archive, 65536)?;
+        fs::remove_file(archives.join("synthetic-session.jsonl.gz.gobby-gzip-index.json"))?;
+        fs::remove_file(primary)?;
+
+        let files = || -> Result<Vec<_>> {
+            let mut files = Vec::new();
+            for entry in fs::read_dir(&archives)? {
+                let entry = entry?;
+                let metadata = entry.metadata()?;
+                files.push((entry.file_name(), metadata.len(), metadata.modified()?));
+            }
+            files.sort();
+            Ok(files)
+        };
+        let before = files()?;
+        let door = front_door(home, pool, RouteBackend::Native)?;
+        let (_, status) =
+            response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+        Ok((status, before, files()?))
+    })?;
+    assert_eq!(
+        (
+            &status["availability"],
+            &status["content_state"],
+            &status["raw_record_count"],
+            &status["parsed_message_count"],
+        ),
+        (
+            &json!("archive_only"),
+            &json!("messages"),
+            &json!(2),
+            &json!(2)
+        )
+    );
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// Under Compare the native leg answers beside Python's. The stub backend gives the expected
+/// status, so a logged match with a native 200 shows that the native leg counted the archive.
+#[cfg(unix)]
+#[test]
+fn compare_archive_status_matches_and_writes_nothing() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use axum::http::header::CONTENT_TYPE;
+    use gobby_daemon::front_door::compare::{Outcome, Record, log_path};
+
+    let text = small_transcript()?;
+    let expected = json!({
+        "session_id": SESSION.to_string(),
+        "live_exists": false,
+        "archive_exists": true,
+        "availability": "archive_only",
+        "content_state": "messages",
+        "session_source": "fixture",
+        "detected_source": "claude",
+        "source_mismatch": true,
+        "raw_record_count": 2,
+        "parsed_message_count": 2,
+    });
+    let python = expected.to_string();
+    let (answer, log, before, after) = row_fixture(&text, async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let archives = home.join("session_transcripts");
+        fs::create_dir_all(&archives)?;
+        let archive = archives.join("synthetic-session.jsonl.gz");
+        write_blocked_gzip(&mut Cursor::new(text.as_bytes()), &archive, 65536)?;
+        fs::remove_file(archives.join("synthetic-session.jsonl.gz.gobby-gzip-index.json"))?;
+        fs::remove_file(primary)?;
+        // A mode that no archive writer picks, so a rewritten archive cannot keep it by chance.
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o640))?;
+
+        let files = || -> Result<Vec<_>> {
+            let mut files = Vec::new();
+            for entry in fs::read_dir(&archives)? {
+                let entry = entry?;
+                let metadata = entry.metadata()?;
+                files.push((
+                    entry.file_name(),
+                    metadata.permissions().mode() & 0o777,
+                    metadata.modified()?,
+                    fs::read(entry.path())?,
+                ));
+            }
+            files.sort();
+            Ok(files)
+        };
+        let before = files()?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let target = listener.local_addr()?;
+        let stub = axum::Router::new().fallback(move || {
+            let body = python.clone();
+            async move { ([(CONTENT_TYPE, "application/json")], body) }
+        });
+        tokio::spawn(async move { axum::serve(listener, stub).await });
+        let log = Arc::new(CompareLog::open(home)?);
+        let door = front_door_to(home, pool, RouteBackend::Compare, target, Some(log))?;
+        let answer = response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+        Ok((
+            answer,
+            fs::read_to_string(log_path(home))?,
+            before,
+            files()?,
+        ))
+    })?;
+    assert_eq!(answer, (200, expected));
+    let records = log
+        .lines()
+        .map(serde_json::from_str::<Record>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let legs: Vec<_> = records
+        .iter()
+        .map(|record| (record.outcome, record.native_status, record.proxied_status))
+        .collect();
+    assert_eq!(legs, [(Outcome::Match, Some(200), Some(200))]);
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// Presence does not depend on read permission: an unreadable live transcript stays live and
+/// unparseable even when it has a readable archive.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_live_transcript_still_counts_as_live() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let text = small_transcript()?;
+    let status = row_fixture(&text, async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let archives = home.join("session_transcripts");
+        fs::create_dir_all(&archives)?;
+        write_blocked_gzip(
+            &mut Cursor::new(text.as_bytes()),
+            &archives.join("synthetic-session.jsonl.gz"),
+            65536,
+        )?;
+        fs::set_permissions(primary, fs::Permissions::from_mode(0o000))?;
+        let door = front_door(home, pool, RouteBackend::Native)?;
+        let (_, status) =
+            response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+        Ok(status)
+    })?;
+    assert_eq!(
+        (
+            &status["live_exists"],
+            &status["availability"],
+            &status["content_state"],
+        ),
+        (&json!(true), &json!("live"), &json!("unparseable"))
+    );
+    Ok(())
+}
+
+/// The Compare log confirms the native leg ran against the missing archive directory.
+#[test]
+fn reads_without_an_archive_directory_create_nothing() -> Result<()> {
+    use axum::http::header::CONTENT_TYPE;
+    use gobby_daemon::front_door::compare::{Record, log_path};
+
+    let text = small_transcript()?;
+    let (status, raw, tool, log, created) =
+        row_fixture(&text, async |home, pool, primary, url| {
+            without_disk_discovery(url)?;
+            fs::remove_file(primary)?;
+            let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+            let (_, status) =
+                response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+            let raw = request(&door, "GET", SESSION, "transcript").await?.0;
+            let tool = local_tools(home, &pool)?
+                .call(
+                    "gobby-sessions",
+                    "get_transcript_status",
+                    operator(),
+                    json!({"session_id": SESSION}),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let target = listener.local_addr()?;
+            let stub = axum::Router::new()
+                .fallback(|| async { ([(CONTENT_TYPE, "application/json")], "{}") });
+            tokio::spawn(async move { axum::serve(listener, stub).await });
+            let log = Arc::new(CompareLog::open(home)?);
+            let compare = front_door_to(home, pool, RouteBackend::Compare, target, Some(log))?;
+            request(&compare, "GET", SESSION, "transcript/status").await?;
+            let created = home.join("session_transcripts").try_exists()?;
+            Ok((
+                status,
+                raw,
+                tool,
+                fs::read_to_string(log_path(home))?,
+                created,
+            ))
+        })?;
+    assert_eq!(
+        (&status["availability"], raw, &tool["exists"]),
+        (&json!("missing"), 404, &json!(false))
+    );
+    let record: Record = serde_json::from_str(log.trim())?;
+    assert_eq!(
+        (record.native_status, record.proxied_status),
+        (Some(200), Some(200))
+    );
+    assert!(!created, "a read created the archive directory");
+    Ok(())
+}
+
+#[cfg(unix)]
+const MESSAGE_TOOLS: [&str; 2] = ["get_session_messages", "search_session_messages"];
+
+#[cfg(unix)]
+fn one_message(text: &str) -> String {
+    let line = json!({"type": "user", "uuid": "synthetic-1", "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"role": "user", "content": text}});
+    format!("{line}\n")
+}
+
+/// Archive one synthetic message at `path` with no seek index beside it.
+#[cfg(unix)]
+fn archive_without_index(path: &Path, text: &str) -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let staged = staging.path().join("staged.jsonl.gz");
+    write_blocked_gzip(&mut Cursor::new(one_message(text)), &staged, 65536)?;
+    fs::copy(&staged, path)?;
+    Ok(())
+}
+
+/// The rendered page over HTTP, then each message tool's answer.
+#[cfg(unix)]
+async fn message_reads(home: &Path, pool: &Arc<Pool>) -> Result<Vec<(&'static str, Value)>> {
+    let door = front_door(home, Arc::clone(pool), RouteBackend::Native)?;
+    let (_, page) = response_json(request(&door, "GET", SESSION, "messages").await?)?;
+    let mut answers = vec![("http", page)];
+    for name in MESSAGE_TOOLS {
+        answers.push((name, message_tool(home, pool, name).await?));
+    }
+    Ok(answers)
+}
+
+#[cfg(unix)]
+async fn message_tool(home: &Path, pool: &Arc<Pool>, name: &str) -> Result<Value> {
+    let mut args = json!({"session_id": SESSION});
+    if name == "search_session_messages" {
+        args["query"] = json!("Synthetic");
+    }
+    let answer = local_tools(home, pool)?
+        .call("gobby-sessions", name, operator(), args)
+        .await;
+    Ok(answer.unwrap_or_else(|error| json!({"tool_error": error.to_string()})))
+}
+
+/// A rendered read of an archive that has no seek index answers from it and leaves the
+/// archive directory as it was: no rewrite, no index, no mode change.
+#[cfg(unix)]
+#[test]
+fn message_reads_never_write_the_archive() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use axum::http::header::CONTENT_TYPE;
+    use gobby_daemon::front_door::compare::{Record, log_path};
+
+    let (reads, log, before, after) = row_fixture(
+        &one_message("Synthetic live."),
+        async |home, pool, primary, _| {
+            fs::remove_file(primary)?;
+            let archives = home.join("session_transcripts");
+            fs::create_dir_all(&archives)?;
+            let archive = archives.join("synthetic-session.jsonl.gz");
+            archive_without_index(&archive, "Synthetic archived.")?;
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o600))?;
+            let files = || -> Result<Vec<_>> {
+                let mut files = Vec::new();
+                for entry in fs::read_dir(&archives)? {
+                    let entry = entry?;
+                    let metadata = entry.metadata()?;
+                    files.push((
+                        entry.file_name(),
+                        metadata.ino(),
+                        metadata.permissions().mode() & 0o777,
+                        metadata.modified()?,
+                        fs::read(entry.path())?,
+                    ));
+                }
+                files.sort();
+                Ok(files)
+            };
+            let before = files()?;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let target = listener.local_addr()?;
+            let stub = axum::Router::new()
+                .fallback(|| async { ([(CONTENT_TYPE, "application/json")], "{}") });
+            tokio::spawn(async move { axum::serve(listener, stub).await });
+            let log = Arc::new(CompareLog::open(home)?);
+            let backend = RouteBackend::Compare;
+            let compare = front_door_to(home, Arc::clone(&pool), backend, target, Some(log))?;
+            request(&compare, "GET", SESSION, "messages").await?;
+            let reads = message_reads(home, &pool).await?;
+            Ok((reads, fs::read_to_string(log_path(home))?, before, files()?))
+        },
+    )?;
+    assert_eq!(
+        after, before,
+        "a message read wrote to the archive directory"
+    );
+    let record: Record = serde_json::from_str(log.trim())?;
+    assert_eq!(
+        record.native_status,
+        Some(200),
+        "the Compare native leg ran"
+    );
+    let answered: Vec<_> = reads
+        .iter()
+        .map(|(read, answer)| {
+            let archived = answer.to_string().contains("Synthetic archived.");
+            (*read, answer["returned_count"].clone(), archived)
+        })
+        .collect();
+    assert_eq!(
+        answered,
+        [
+            ("http", json!(1), true),
+            ("get_session_messages", json!(1), true),
+            ("search_session_messages", json!(1), true),
+        ]
+    );
+    Ok(())
+}
+
+/// Coordinator ruling, 2026-12-11: a final symbolic link is not a transcript for the rendered
+/// reads either. A linked live file falls through to the archive, and a linked archive to an
+/// empty page.
+#[cfg(unix)]
+#[test]
+fn message_reads_refuse_final_symlinks() -> Result<()> {
+    let (live, archive) = row_fixture(
+        &one_message("Synthetic live."),
+        async |home, pool, primary, _| {
+            let linked = home.join("linked.jsonl");
+            fs::write(&linked, one_message("Synthetic linked."))?;
+            fs::remove_file(primary)?;
+            std::os::unix::fs::symlink(&linked, primary)?;
+            let archives = home.join("session_transcripts");
+            fs::create_dir_all(&archives)?;
+            let archive = archives.join("synthetic-session.jsonl.gz");
+            archive_without_index(&archive, "Synthetic archived.")?;
+            let live = message_reads(home, &pool).await?;
+
+            fs::remove_file(primary)?;
+            let elsewhere = home.join("elsewhere.jsonl.gz");
+            fs::rename(&archive, &elsewhere)?;
+            std::os::unix::fs::symlink(&elsewhere, &archive)?;
+            Ok((live, message_reads(home, &pool).await?))
+        },
+    )?;
+    let answered = |reads: &[(&'static str, Value)]| -> Vec<_> {
+        reads
+            .iter()
+            .map(|(read, answer)| {
+                let text = answer.to_string();
+                (
+                    *read,
+                    answer["returned_count"].clone(),
+                    text.contains("Synthetic linked."),
+                    text.contains("Synthetic archived."),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        (answered(&live), answered(&archive)),
+        (
+            vec![
+                ("http", json!(1), false, true),
+                ("get_session_messages", json!(1), false, true),
+                ("search_session_messages", json!(1), false, true),
+            ],
+            vec![
+                ("http", json!(0), false, false),
+                ("get_session_messages", json!(0), false, false),
+                ("search_session_messages", json!(0), false, false),
+            ],
+        )
+    );
     Ok(())
 }

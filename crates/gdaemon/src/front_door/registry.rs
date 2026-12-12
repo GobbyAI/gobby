@@ -22,6 +22,7 @@ use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
 use gobby_source::SOURCE_CONTROL;
+use gobby_templates::http::TEMPLATES;
 use gobby_workflows::RULES;
 
 #[cfg(unix)]
@@ -60,6 +61,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &SESSIONS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
+    &TEMPLATES,
     &TerminalFamily,
     &UI,
 ];

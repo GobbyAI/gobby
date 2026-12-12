@@ -508,3 +508,193 @@ fn project_candidate_read_failures_reach_only_remote_owned_checkout() {
     assert_eq!(event.project_id.as_deref(), Some(B));
     assert_eq!(event.data.get("project_id"), Some(&json!(B)));
 }
+
+const PROBE_CWD: &str = "/private/tmp/gobby-contract-probe-42/work";
+const PROBE_GLOBAL: &str = "00000000-0000-0000-0000-000000000002";
+
+#[test]
+fn project_local_contract_probe_projects_global_without_resolver() {
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (cwd, data_cwd) in [
+        (Some(PROBE_CWD), None),
+        (None, Some("/tmp/nested/gobby-contract-probe-7")),
+    ] {
+        let chosen = cwd.or(data_cwd).unwrap();
+        let reads = Reads::new(
+            empty_lookups()
+                .into_iter()
+                .chain([Step::Local(Some(chosen.into()), Ok(Some(B.into())))]),
+        );
+        let mut delivery = event(cwd, HUB);
+        if let Some(data_cwd) = data_cwd {
+            delivery.data.insert("cwd".into(), json!(data_cwd));
+        }
+        let resolution = ready(resolve_project(
+            &mut delivery,
+            EpochScope::Local,
+            HUB,
+            &reads,
+        ));
+        observed.push((
+            chosen,
+            resolution,
+            delivery.project_id,
+            delivery.data.get("project_id").cloned(),
+            reads.0.lock().unwrap().len(),
+        ));
+        expected.push((
+            chosen,
+            Ok(found(PROBE_GLOBAL, ProjectSource::ContractProbe)),
+            Some(PROBE_GLOBAL.into()),
+            Some(json!(PROBE_GLOBAL)),
+            1, // The local resolver must not consume its sentinel step.
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+#[test]
+fn project_non_probe_cwds_use_local_resolver_born_passing() {
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for cwd in [
+        "/private/tmp/plain-gobby-contract-probe-42",
+        "/private/tmpish/gobby-contract-probe-42",
+        "tmp/gobby-contract-probe-42",
+    ] {
+        let reads = Reads::new(
+            empty_lookups()
+                .into_iter()
+                .chain([Step::Local(Some(cwd.into()), Ok(Some(B.into())))]),
+        );
+        let mut delivery = event(Some(cwd), HUB);
+        let resolution = ready(resolve_project(
+            &mut delivery,
+            EpochScope::Local,
+            HUB,
+            &reads,
+        ));
+        observed.push((
+            cwd,
+            resolution,
+            delivery.project_id,
+            delivery.data.get("project_id").cloned(),
+            reads.0.lock().unwrap().len(),
+        ));
+        expected.push((
+            cwd,
+            Ok(found(B, ProjectSource::Cwd)),
+            Some(B.into()),
+            Some(json!(B)),
+            0,
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+#[test]
+fn project_remote_probe_marker_still_requires_checkout_born_passing() {
+    let mut observed = Vec::new();
+    for rows in [vec![checkout("/private/tmp", B)], vec![]] {
+        let reads = Reads::new(
+            empty_lookups()
+                .into_iter()
+                .chain([Step::Checkout(NODE.into(), rows)]),
+        );
+        let mut delivery = event(Some(PROBE_CWD), NODE);
+        delivery.project_id = Some(A.into());
+        delivery.data.insert("project_id".into(), json!(A));
+        let resolution = ready(resolve_project(
+            &mut delivery,
+            EpochScope::Remote(NODE.parse().unwrap()),
+            HUB,
+            &reads,
+        ));
+        observed.push((
+            resolution,
+            delivery.project_id,
+            delivery.data.get("project_id").cloned(),
+            reads.0.lock().unwrap().len(),
+        ));
+    }
+    assert_eq!(
+        observed,
+        vec![
+            (
+                Ok(found(B, ProjectSource::Cwd)),
+                Some(B.into()),
+                Some(json!(B)),
+                0
+            ),
+            (
+                Err(DispatchError::NodeCheckoutUnavailable {
+                    machine_id: NODE.into()
+                }),
+                None,
+                None,
+                0
+            ),
+        ],
+    );
+}
+
+#[test]
+fn project_probe_marker_preserves_existing_project_precedence_born_passing() {
+    let mut explicit = event(Some(PROBE_CWD), HUB);
+    explicit.project_id = Some(B.into());
+    let mut platform = hinted_event(HUB);
+    platform.cwd = Some(PROBE_CWD.into());
+    let mut terminal = platform.clone();
+    terminal.metadata.remove("_platform_session_id");
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (mut delivery, steps, source) in [
+        (explicit, vec![], ProjectSource::Explicit),
+        (
+            platform,
+            vec![Step::Session("platform".into(), Some(row(HUB, B)))],
+            ProjectSource::PlatformSession,
+        ),
+        (
+            terminal,
+            vec![Step::Session("terminal".into(), Some(row(HUB, B)))],
+            ProjectSource::TerminalContext,
+        ),
+        (
+            event(Some(PROBE_CWD), HUB),
+            vec![Step::Cached(Some(row(HUB, B)))],
+            ProjectSource::ExistingSession,
+        ),
+        (
+            event(Some(PROBE_CWD), HUB),
+            vec![Step::Cached(None), Step::Active(Some(row(HUB, B)))],
+            ProjectSource::ExistingSession,
+        ),
+        (
+            event(Some(PROBE_CWD), HUB),
+            vec![
+                Step::Cached(None),
+                Step::Active(None),
+                Step::Recover(Some(row(HUB, B))),
+            ],
+            ProjectSource::ExistingSession,
+        ),
+    ] {
+        let reads = Reads::new(steps);
+        let resolution = ready(resolve_project(
+            &mut delivery,
+            EpochScope::Local,
+            HUB,
+            &reads,
+        ));
+        observed.push((
+            resolution,
+            delivery.project_id,
+            delivery.data.get("project_id").cloned(),
+            reads.0.lock().unwrap().len(),
+        ));
+        expected.push((Ok(found(B, source)), Some(B.into()), Some(json!(B)), 0));
+    }
+    assert_eq!(observed, expected);
+}

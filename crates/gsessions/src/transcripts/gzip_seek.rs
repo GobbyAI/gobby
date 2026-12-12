@@ -8,6 +8,7 @@ use gobby_core::durable_file::durable_replace;
 use serde::{Deserialize, Serialize};
 
 use super::paths::absolute_path;
+use super::raw_read::open_regular_io;
 
 pub(super) const DEFAULT_BLOCK_SIZE: usize = 8 * 1024 * 1024;
 const SCHEMA_VERSION: u32 = 1;
@@ -61,19 +62,27 @@ pub fn ensure_gzip_block_index(path: &Path, block_size: usize) -> io::Result<Gzi
     {
         return Ok(index);
     }
-    let source = File::open(&path)?;
+    let source = open_regular_io(&path)?;
     let before = snapshot(&source.metadata()?)?;
     let mut reader = BufReader::new(GzipReader::new(BufReader::new(source)));
     write_and_publish(&mut reader, &path, block_size, Some(before))
 }
 
 pub fn load_gzip_block_index(path: &Path) -> io::Result<Option<GzipBlockIndex>> {
+    let metadata = open_regular_io(path)?.metadata()?;
+    load_gzip_block_index_for(path, &metadata)
+}
+
+pub(super) fn load_gzip_block_index_for(
+    path: &Path,
+    metadata: &Metadata,
+) -> io::Result<Option<GzipBlockIndex>> {
     let path = absolute_path(path)?;
-    let (mtime_ns, size) = snapshot(&fs::metadata(&path)?)?;
-    let Ok(bytes) = fs::read(sidecar_path(&path)) else {
+    let (mtime_ns, size) = snapshot(metadata)?;
+    let Ok(file) = open_regular_io(&sidecar_path(&path)) else {
         return Ok(None);
     };
-    let Ok(payload) = serde_json::from_slice::<Sidecar>(&bytes) else {
+    let Ok(payload) = serde_json::from_reader::<_, Sidecar>(BufReader::new(file)) else {
         return Ok(None);
     };
     let index = payload.index;
@@ -96,42 +105,57 @@ pub fn read_gzip_block_lines(
     if limit == 0 {
         return Ok(lines);
     }
-    visit_gzip_block_lines(path, index, start_byte, start_line_no, |line| {
+    visit_gzip_lines(path, Some(index), start_byte, start_line_no, |line| {
         lines.push(line);
         lines.len() < limit
     })?;
     Ok(lines)
 }
 
-pub(super) fn visit_gzip_block_lines(
+pub(super) fn visit_gzip_lines(
     path: &Path,
-    index: &GzipBlockIndex,
+    index: Option<&GzipBlockIndex>,
     start_byte: u64,
     start_line_no: usize,
     mut visit: impl FnMut(PositionedLine) -> bool,
-) -> io::Result<()> {
-    if start_byte >= index.uncompressed_size || start_line_no >= index.raw_line_count {
-        return Ok(());
-    }
-    let Some(block) = index.blocks.get(
-        index
-            .blocks
-            .partition_point(|block| block.uncompressed_start <= start_byte)
-            .saturating_sub(1),
-    ) else {
-        return Ok(());
+) -> io::Result<u64> {
+    let (compressed_start, mut offset, mut number, size) = if let Some(index) = index {
+        let size = index.uncompressed_size;
+        if start_byte >= size || start_line_no >= index.raw_line_count {
+            return Ok(size);
+        }
+        let Some(block) = index.blocks.get(
+            index
+                .blocks
+                .partition_point(|block| block.uncompressed_start <= start_byte)
+                .saturating_sub(1),
+        ) else {
+            return Ok(size);
+        };
+        (
+            block.compressed_start,
+            block.uncompressed_start,
+            block.raw_line_start,
+            Some(size),
+        )
+    } else {
+        (0, 0, 0, None)
     };
-    let mut source = File::open(path)?;
-    source.seek(SeekFrom::Start(block.compressed_start))?;
+    let mut source = open_regular_io(path)?;
+    if compressed_start != 0 {
+        source.seek(SeekFrom::Start(compressed_start))?;
+    }
     let mut reader = BufReader::new(GzipReader::new(BufReader::new(source)));
-    let mut offset = block.uncompressed_start;
-    let mut number = block.raw_line_start;
     let mut line = Vec::new();
-    while offset < index.uncompressed_size {
+    while size.is_none_or(|size| offset < size) {
         line.clear();
         let count = reader.read_until(b'\n', &mut line)?;
         if count == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            return if size.is_some() {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            } else {
+                Ok(offset)
+            };
         }
         if offset >= start_byte
             && number >= start_line_no
@@ -141,7 +165,7 @@ pub(super) fn visit_gzip_block_lines(
                 text: String::from_utf8_lossy(&line).into_owned(),
             })
         {
-            return Ok(());
+            return Ok(offset + count as u64);
         }
         offset += count as u64;
         number += 1;
@@ -153,7 +177,7 @@ pub(super) fn visit_gzip_block_lines(
             "gzip index logical size mismatch",
         ));
     }
-    Ok(())
+    Ok(offset)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -219,15 +243,16 @@ fn write_and_publish(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "gzip archive has no parent"))?;
     fs::create_dir_all(directory)?;
     let temporary = directory.join(format!(".gzip-{}.tmp", uuid::Uuid::new_v4()));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&temporary)?;
     let temporary = TemporaryArchive(temporary);
     // Keep the snapshot of the file we wrote, even if another writer replaces it.
     let index = write_members(source, file, path, block_size)?;
     if let Some(before) = replaced
-        && snapshot(&fs::metadata(path)?)? != before
+        && snapshot(&open_regular_io(path)?.metadata()?)? != before
     {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -308,7 +333,7 @@ fn gzip_encoder(dest: File) -> flate2::write::GzEncoder<File> {
 }
 
 /// Read verified gzip members while tolerating the zero padding permitted by Python gzip.
-pub(super) struct GzipReader<R: BufRead> {
+pub(crate) struct GzipReader<R: BufRead> {
     state: GzipReadState<R>,
 }
 
@@ -320,7 +345,7 @@ enum GzipReadState<R: BufRead> {
 }
 
 impl<R: BufRead> GzipReader<R> {
-    pub(super) fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         Self {
             state: GzipReadState::Start(reader),
         }

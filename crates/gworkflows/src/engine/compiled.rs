@@ -21,7 +21,7 @@ use crate::definitions::{
     DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleDefinitionSource, RuleEffect,
     RuleRepository, RuleTriggerEvent, StoredRule,
 };
-use crate::matching::patterns::{self, CompiledPattern, IncompatibleReason};
+use crate::matching::patterns::{self, CompiledPattern};
 use crate::templates::{TemplateMode, Templates};
 
 use super::PassError;
@@ -162,6 +162,13 @@ pub struct CompiledRule {
     pub name: String,
     pub priority: i32,
     pub body: RuleDefinitionBody,
+    /// The stored definition JSON an agent's selectors read (`group`, `category`,
+    /// `agent_scope`, `mandatory`).
+    pub definition: Value,
+    /// The row's stored tags.
+    pub tags: Vec<String>,
+    /// The row's stored source, which `source:` selectors read.
+    pub source: String,
     pub when: Option<CompiledCondition>,
     pub effects: Vec<CompiledEffect>,
     /// Why load refused this row; it then keeps only its block effects, which fail closed.
@@ -382,6 +389,9 @@ impl CompiledRules {
             when,
             effects,
             body,
+            definition: definition.clone(),
+            tags: row.tags.clone(),
+            source: row.source.clone(),
             refused: None,
         };
         let Some(detail) = refusal else {
@@ -418,12 +428,7 @@ fn compile_pattern(pattern: Option<&str>) -> Result<PatternSlot, String> {
         Ok(compiled) if compiled.uses_verbose_flag() => Err(VERBOSE.into()),
         Ok(compiled) => Ok(PatternSlot::Ready(Box::new(compiled))),
         Err(error) if error.verbose => Err(VERBOSE.into()),
-        Err(error) => Err(match error.reason {
-            IncompatibleReason::Engines { linear, fallback } => {
-                format!("pattern is refused by both pattern engines ({linear:?}, {fallback:?})")
-            }
-            IncompatibleReason::CaseInsensitiveBackreference => error.to_string(),
-        }),
+        Err(error) => Err(error.to_string()),
     }
 }
 

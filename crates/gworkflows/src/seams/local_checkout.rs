@@ -179,7 +179,7 @@ impl LocalCheckout {
         probes::checkout_root(path)
     }
 
-    pub(super) fn project_root(&self, cwd: &Path) -> Option<PathBuf> {
+    pub(super) fn project_root(&self, cwd: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
         probes::project_root(cwd)
     }
 

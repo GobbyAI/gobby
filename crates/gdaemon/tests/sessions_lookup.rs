@@ -37,9 +37,9 @@ const RECORDINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contr
 
 fn test_registry(pool: Arc<Pool>) -> ToolRegistry {
     production_registry(&mut ServeDeps {
+        composer_release: None,
         pool,
         services: &mut Extensions::new(),
-        composer_release: None,
         #[cfg(unix)]
         worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
             tokio::sync::watch::channel(None).1,
@@ -563,7 +563,7 @@ async fn native_schemas_match_the_recorded_hashes() {
             .expect("recorded schema hashes"),
     )
     .expect("valid schema hashes");
-    // Python marks every read here read-only except the SQL query; the writes are not.
+    // Python marks the reads read-only, and the SQL query and the writes not.
     for (server, name, read_only) in [
         (MCP_SERVER, "get_session", true),
         (MCP_SERVER, "get_current_session", true),
@@ -579,6 +579,8 @@ async fn native_schemas_match_the_recorded_hashes() {
         (MCP_SERVER, "feedback", false),
         (MCP_SERVER, "get_handoff", false),
         (MCP_SERVER, "set_handoff", false),
+        (MCP_SERVER, "get_transcript_status", true),
+        (MCP_SERVER, "restore_session_transcript", false),
     ] {
         let tool = registry.tool(server, name).expect("registered tool");
         let definition = json!({
