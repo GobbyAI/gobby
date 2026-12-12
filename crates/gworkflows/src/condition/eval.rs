@@ -400,6 +400,10 @@ impl<'s, 't> Eval<'s, 't> {
                     let value = escape(self.eval(&keyword.value).await?)?;
                     args.keywords.push((Arc::from(arg.as_str()), value));
                 }
+                // A helper whose owner is unbound fails closed, whatever the host answers.
+                if let Some(error) = super::helpers::unbound(name) {
+                    return Err(error);
+                }
                 self.scope.call(name, args).await.map_err(helper_error)
             }
             Expr::Attribute(method) => {

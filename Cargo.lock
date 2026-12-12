@@ -2925,9 +2925,16 @@ name = "gobby-ingress"
 version = "0.5.0"
 dependencies = [
  "chrono",
+ "gobby-core",
+ "gobby-sessions",
+ "gobby-workflows",
+ "regex",
  "serde",
  "serde_json",
+ "time",
  "unicase",
+ "uuid",
+ "winapi-util",
 ]
 
 [[package]]
@@ -3035,6 +3042,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "flate2",
@@ -3194,6 +3202,7 @@ dependencies = [
  "gobby-templates",
  "gobby-test-support",
  "gobby-workflows",
+ "icu_casemap",
  "minijinja",
  "minijinja-contrib",
  "nix 0.29.0",
@@ -3218,6 +3227,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]

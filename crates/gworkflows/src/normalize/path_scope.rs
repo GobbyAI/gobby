@@ -169,7 +169,7 @@ fn all_managed<B: NodeCheckoutBackend>(
 }
 
 /// The directory relative tool paths are interpreted from (`current_tool_cwd`).
-pub(crate) fn current_tool_cwd<B: NodeCheckoutBackend>(
+pub fn current_tool_cwd<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     event: &Map<String, Value>,
 ) -> Read<Option<PathBuf>> {
