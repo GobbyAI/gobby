@@ -20,6 +20,7 @@ pub mod observers;
 pub mod pass;
 pub mod receipt_effects;
 mod selection;
+mod skill_loading;
 pub mod step_store;
 pub mod step_tools;
 pub mod tool_class;

@@ -4,48 +4,11 @@
 use serde_json::{Map, Value};
 
 use super::values::Scratch;
-use crate::normalize::pyre::py_isspace;
+use crate::engine::skill_loading::instruction_identity;
 use crate::normalize::segments::truthy;
 
 const LOADED_SKILLS: &str = "loaded_skills";
 const LOADED_REFERENCES: &str = "loaded_skill_references";
-
-/// `parse_instruction_requirement(value).identity` (skills/instruction_requirements.py:22-41):
-/// the identity, which equals `value` when valid, and whether it names a reference.
-fn instruction_identity(value: &str) -> Option<(String, bool)> {
-    let (skill, path) = match value.split_once(':') {
-        Some((skill, path)) => (skill, Some(path)),
-        None => (value, None),
-    };
-    if !valid_skill_name(skill) {
-        return None;
-    }
-    let Some(path) = path else {
-        return Some((skill.to_owned(), false));
-    };
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() < 2
-        || parts[0] != "references"
-        || !path.ends_with(".md")
-        || parts.iter().any(|part| matches!(*part, "" | "." | ".."))
-        || path.contains(['\\', ':', '%', '?', '#'])
-        || path.chars().any(|ch| py_isspace(ch) || (ch as u32) < 32)
-    {
-        return None;
-    }
-    Some((format!("{skill}:{path}"), true))
-}
-
-/// `NAME_PATTERN.fullmatch(name)` for `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`
-/// (skills/validator.py:25).
-fn valid_skill_name(name: &str) -> bool {
-    name.starts_with(|ch: char| ch.is_ascii_lowercase())
-        && !name.ends_with('-')
-        && !name.contains("--")
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-}
 
 /// `candidate.get("result", candidate.get("structuredContent"))`.
 fn unwrap_result(candidate: &Map<String, Value>) -> Option<&Value> {

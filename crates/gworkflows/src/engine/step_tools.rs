@@ -17,6 +17,7 @@ use super::agent_tools::{
 use super::driver::{DriverError, PassProject};
 use super::lifecycle::{EnforcementDenial, EnforcementInput, is_gobby_call_tool, truthy};
 use super::pass::GATE_HEADER;
+use super::skill_loading::refusal_text;
 
 const AGENTS_SERVER: &str = "gobby-agents";
 const END_RUN_TOOL: &str = "end_agent_run";
@@ -71,12 +72,18 @@ impl StepRules {
         }
     }
 
+    /// `step_tool_block_guidance` (`enforcement_guidance.py:14-21`).
     fn block_guidance(&self) -> String {
+        let leave = if self.name == "claim" {
+            " Call gobby-tasks:claim_task to leave claim."
+        } else {
+            ""
+        };
         format!(
-            "\nThis capability is unavailable for the rest of the '{}' step. Abandon this call, \
-             continue with an allowed operation, and do not retry the same blocked tool in this \
-             step. Repeating an identical denial three times ends an autonomous run in a terminal \
-             blocked state.",
+            "\nThis capability is unavailable for the rest of the '{}' step.{leave} Abandon this \
+             call, continue with an allowed operation, and do not retry the same blocked tool in \
+             this step. Repeating an identical denial three times ends an autonomous run in a \
+             terminal blocked state.",
             self.name
         )
     }
@@ -101,6 +108,15 @@ impl ActiveStep {
                 self.agent_name, self.rules.name
             ),
         })
+    }
+
+    /// Refuse a call the step's allowlist leaves out (`enforcement_guidance.py:24-37`).
+    fn deny_unlisted(&self, session: &Map<String, Value>, detail: &str) -> StepOutcome {
+        let (lead, guidance) = refusal_text(self, session);
+        self.deny(&format!(
+            "{lead}{detail}{guidance}{}",
+            self.rules.block_guidance()
+        ))
     }
 
     fn deny_runtime_variable(&self, name: &str) -> StepOutcome {
@@ -192,13 +208,15 @@ pub async fn check(
         && !allowed.iter().any(|name| canonical_tool(name) == canonical)
         && !(idle_write && is_idle_declaration(queries, input.session_id, tool_input).await?)
     {
-        return Ok(step.deny(&format!(
-            "Tool '{tool_name}' is not allowed in the '{}' step.\nAllowed tools: {}{}{}",
-            rules.name,
-            allowed.join(", "),
-            wrapper_guidance(tool_name),
-            rules.block_guidance()
-        )));
+        return Ok(step.deny_unlisted(
+            input.variables,
+            &format!(
+                "Tool '{tool_name}' is not allowed in the '{}' step.\nAllowed tools: {}{}",
+                rules.name,
+                allowed.join(", "),
+                wrapper_guidance(tool_name)
+            ),
+        ));
     }
     if rules
         .blocked_tools
@@ -270,12 +288,14 @@ async fn proxy_call(
         if let ToolList::Only(allowed) = &rules.allowed_mcp_tools
             && !matches_target(&key, allowed.iter().map(String::as_str))
         {
-            return Ok(step.deny(&format!(
-                "MCP tool '{key}' is not allowed in the '{}' step.\nAllowed MCP tools: {}{}",
-                rules.name,
-                allowed.join(", "),
-                rules.block_guidance()
-            )));
+            return Ok(step.deny_unlisted(
+                input.variables,
+                &format!(
+                    "MCP tool '{key}' is not allowed in the '{}' step.\nAllowed MCP tools: {}",
+                    rules.name,
+                    allowed.join(", ")
+                ),
+            ));
         }
     }
     if let Some(name) = reserved_write(Some(call), false, tool_name)? {
