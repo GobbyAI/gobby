@@ -26,6 +26,7 @@ use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::mcp::{SERVER, SessionsTools};
 use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
+use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -83,7 +84,20 @@ impl FramePublisher for SilentPublisher {
 }
 
 fn services(pool: Arc<Pool>, home: &Path) -> Host {
+    let transcripts = TranscriptHost::new(Arc::clone(&pool), home.to_owned());
+    services_on(pool, home, transcripts)
+}
+
+fn services_on(
+    pool: Arc<Pool>,
+    home: &Path,
+    transcripts: impl Into<Option<TranscriptHost>>,
+) -> Host {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    if let Some(transcripts) = transcripts.into() {
+        extensions.insert(transcripts);
+    }
     let context = FamilyContext::new(ContextParts {
         publisher: Arc::new(SilentPublisher),
         backend: None,
@@ -95,7 +109,7 @@ fn services(pool: Arc<Pool>, home: &Path) -> Host {
         degraded: Default::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     });
     Host(SessionServices::from_context(&context))
 }
@@ -294,6 +308,19 @@ impl TaskRead for NoTaskReads {
     }
 }
 
+fn tools_on(
+    pool: Arc<Pool>,
+    transcripts: impl Into<Option<TranscriptHost>>,
+) -> Result<ToolRegistry> {
+    let mut tools = SessionsTools::new(pool, Arc::new(NoTaskReads), Arc::new(NoCheckouts), || {
+        Ok(MACHINE.to_string())
+    });
+    if let Some(transcripts) = transcripts.into() {
+        tools = tools.with_transcripts(Arc::new(transcripts));
+    }
+    Ok(ToolRegistry::new(vec![Box::new(tools)])?)
+}
+
 fn tool_context() -> ToolContext {
     ToolContext {
         project_id: Some(PROJECT.to_string()),
@@ -333,12 +360,9 @@ fn message_search_matches_python() -> Result<()> {
         write_lines(&path, lines)?;
         seed_session(&pool, SEARCH_ID, 10, &path, TIMESTAMP).await?;
         seed_session(&pool, OLDER_ID, 11, &path, "2025-12-31T00:00:00Z").await?;
-        let registry = ToolRegistry::new(vec![Box::new(SessionsTools::new(
-            Arc::new(pool),
-            Arc::new(NoTaskReads),
-            Arc::new(NoCheckouts),
-            || Ok(MACHINE.to_string()),
-        ))])?;
+        let pool = Arc::new(pool);
+        let host = TranscriptHost::new(Arc::clone(&pool), home.0.clone());
+        let registry = tools_on(pool, host)?;
         let full = search(&registry, tied["request"]["body"].clone()).await;
         let page = search(&registry, first["request"]["body"].clone()).await;
         let mut args = continuation["request"]["body"].clone();
@@ -715,12 +739,9 @@ fn message_read_checks_scope_before_reader_io() -> Result<()> {
         seed_owned(&pool, MALFORMED_ID, 11, &local, &project, &probe).await?;
         seed_owned(&pool, OLDER_ID, 12, &local, &project, &probe).await?;
         seed_owned(&pool, TOOL_ID, 13, &local, &project, &live).await?;
-        let registry = ToolRegistry::new(vec![Box::new(SessionsTools::new(
-            Arc::new(pool),
-            Arc::new(NoTaskReads),
-            Arc::new(NoCheckouts),
-            || Ok(MACHINE.to_string()),
-        ))])?;
+        let pool = Arc::new(pool);
+        let host = TranscriptHost::new(Arc::clone(&pool), home.0.clone());
+        let registry = tools_on(pool, host)?;
         let mut foreign = foreign_cursor.clone();
         // The recorded cursor names another session; this session's transcript is the probe.
         foreign["session_id"] = json!(OLDER_ID);
@@ -763,6 +784,97 @@ fn message_read_checks_scope_before_reader_io() -> Result<()> {
     assert!(
         control.get("messages").is_none(),
         "probe control: a local read meets the unreadable transcript, got {control}"
+    );
+    Ok(())
+}
+
+/// The HTTP status and body, then both tools' answers, for one session.
+async fn every_read(
+    router: &Router,
+    registry: &ToolRegistry,
+) -> Result<(u16, Value, Value, Value)> {
+    let (status, body) = rendered(router, HTTP_ID, "").await?;
+    let args = json!({"session_id": HTTP_ID});
+    let messages = tool(registry, "get_session_messages", args).await;
+    let args = json!({"session_id": HTTP_ID, "query": "Synthetic"});
+    let search = tool(registry, "search_session_messages", args).await;
+    Ok((status, body, messages, search))
+}
+
+/// Without a transcript host there are no shared permits, so every rendered read refuses. The
+/// same row, caller and live file answer once a host is bound.
+#[test]
+fn message_reads_refuse_without_a_transcript_host() -> Result<()> {
+    let (bound, unbound) = with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let live = readable(&home.0, "live.jsonl")?;
+        seed_session(&pool, HTTP_ID, 10, &live, TIMESTAMP).await?;
+        let pool = Arc::new(pool);
+        let read = async |host: Option<TranscriptHost>| -> Result<_> {
+            let router = router(services_on(Arc::clone(&pool), &home.0, host.clone()));
+            every_read(&router, &tools_on(Arc::clone(&pool), host)?).await
+        };
+        let host = TranscriptHost::new(Arc::clone(&pool), home.0.clone());
+        Ok((read(Some(host)).await?, read(None).await?))
+    })?;
+    let (status, _, messages, search) = &bound;
+    assert_eq!(
+        (
+            *status,
+            &messages["returned_count"],
+            &search["returned_count"]
+        ),
+        (200, &json!(2), &json!(2)),
+        "control"
+    );
+    let refused = json!({"tool_error": "internal: Transcript reader not available"});
+    assert_eq!(
+        unbound,
+        (
+            503,
+            json!({"detail": "Transcript reader not available"}),
+            refused.clone(),
+            refused
+        )
+    );
+    Ok(())
+}
+
+/// Every rendered read runs its whole blocking step under the transcript host's shared
+/// permits. A closed semaphore refuses each step at once. The unreadable file then gives the
+/// same answers, so no read opens the transcript before it holds a permit.
+#[test]
+fn message_reads_take_the_shared_permit() -> Result<()> {
+    let (open, closed, unreadable) = with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let live = readable(&home.0, "live.jsonl")?;
+        seed_session(&pool, HTTP_ID, 10, &live, TIMESTAMP).await?;
+        let pool = Arc::new(pool);
+        let host = TranscriptHost::new(Arc::clone(&pool), home.0.clone());
+        let router = router(services_on(Arc::clone(&pool), &home.0, host.clone()));
+        let registry = tools_on(pool, host.clone())?;
+        let read = async || -> Result<(u16, Value, Value)> {
+            let (status, _, messages, search) = every_read(&router, &registry).await?;
+            Ok((status, messages, search))
+        };
+        let open = read().await?;
+        host.permits().close();
+        let closed = read().await?;
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o000))?;
+        Ok((open, closed, read().await?))
+    })?;
+    let summary = |(status, messages, search): &(u16, Value, Value)| {
+        (
+            *status,
+            messages["returned_count"].clone(),
+            search["returned_count"].clone(),
+        )
+    };
+    assert_eq!(summary(&open), (200, json!(2), json!(2)), "control");
+    assert_eq!(summary(&closed), (500, Value::Null, Value::Null));
+    assert_eq!(
+        unreadable, closed,
+        "a read opened the file without a permit"
     );
     Ok(())
 }

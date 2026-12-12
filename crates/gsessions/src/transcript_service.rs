@@ -68,7 +68,7 @@ impl TranscriptHost {
         &self.pool
     }
 
-    pub(crate) fn permits(&self) -> &Arc<Semaphore> {
+    pub fn permits(&self) -> &Arc<Semaphore> {
         &self.permits
     }
 
