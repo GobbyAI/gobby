@@ -2780,6 +2780,7 @@ dependencies = [
  "deadpool-postgres",
  "dirs",
  "fernet",
+ "flate2",
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",
@@ -2933,14 +2934,18 @@ dependencies = [
 name = "gobby-ingress"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
+ "axum",
  "chrono",
  "gobby-agents",
  "gobby-core",
  "gobby-sessions",
+ "gobby-test-support",
  "gobby-workflows",
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
  "tokio",
  "tracing",

@@ -41,6 +41,48 @@ impl LockTarget for SessionVariableMutation {
     }
 }
 
+/// Python's `SessionVariableTransfer` lock target: several sessions' variable rows, locked in
+/// sorted order. Held, it covers a `SessionVariableMutation` of any session it lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionVariableTransfer {
+    session_ids: Vec<Uuid>,
+}
+
+impl SessionVariableTransfer {
+    /// The sessions sorted and deduplicated, as Python's `__post_init__` stores them.
+    pub fn new(session_ids: impl IntoIterator<Item = Uuid>) -> Self {
+        // Uuid order is its lowercase hex text order, Python's `sorted` over the id strings.
+        let mut session_ids: Vec<Uuid> = session_ids.into_iter().collect();
+        session_ids.sort_unstable();
+        session_ids.dedup();
+        Self { session_ids }
+    }
+
+    pub fn session_ids(&self) -> &[Uuid] {
+        &self.session_ids
+    }
+}
+
+impl LockTarget for SessionVariableTransfer {
+    /// Python's `SessionVariableTransfer.PRIORITY`.
+    fn priority(&self) -> i32 {
+        950
+    }
+
+    /// Each listed session's `SessionVariableMutation` key, in order.
+    fn keys(&self) -> Vec<String> {
+        self.session_ids
+            .iter()
+            .flat_map(|&session_id| advisory_lock_keys(&SessionVariableMutation { session_id }))
+            .collect()
+    }
+
+    /// A held transfer covers each listed session's `SessionVariableMutation`.
+    fn covers_member_keys(&self) -> bool {
+        true
+    }
+}
+
 /// A session variable write that did not commit.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionVariableError {
@@ -109,6 +151,63 @@ pub async fn append_unlocked_tool(
             ((), true)
         })
         .await
+    })
+    .await
+}
+
+/// Python's `append_to_set_variable` in the caller's transaction: `name` keeps only its
+/// stored string entries, gains `values` without duplicates, and is sorted, or kept in
+/// first-seen order when `preserve_order`. No values writes nothing.
+pub async fn append_to_set_variable_in(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    name: &str,
+    values: &[String],
+    preserve_order: bool,
+) -> Result<(), SessionVariableError> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    mutate_in(txn, session_id, &[name], true, |variables| {
+        let mut entries: Vec<String> = match variables.get(name) {
+            Some(Value::Array(stored)) => stored
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        entries.extend(values.iter().cloned());
+        if preserve_order {
+            let mut seen = std::collections::HashSet::new();
+            entries.retain(|entry| seen.insert(entry.clone()));
+        } else {
+            entries.sort_unstable();
+            entries.dedup();
+        }
+        let entries = entries.into_iter().map(Value::String).collect();
+        variables.insert(name.to_string(), Value::Array(entries));
+        ((), true)
+    })
+    .await
+}
+
+/// Python's `merge_variables` without claim observation or reconciliation, in the caller's
+/// transaction: the given keys replace their stored values, with no defaults applied.
+/// No updates writes nothing.
+pub async fn merge_variables_in(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    updates: &Map<String, Value>,
+) -> Result<(), SessionVariableError> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<&str> = updates.keys().map(String::as_str).collect();
+    mutate_in(txn, session_id, &keys, false, |variables| {
+        for (key, value) in updates {
+            variables.insert(key.clone(), value.clone());
+        }
+        ((), true)
     })
     .await
 }

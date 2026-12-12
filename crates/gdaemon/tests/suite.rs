@@ -128,6 +128,15 @@ mod full_daemon_session_token;
 #[path = "heartbeat.rs"]
 mod heartbeat;
 
+#[path = "hook_execution.rs"]
+mod hook_execution;
+
+#[path = "hooks_ingress.rs"]
+mod hooks_ingress;
+
+#[path = "hooks_webhooks.rs"]
+mod hooks_webhooks;
+
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
