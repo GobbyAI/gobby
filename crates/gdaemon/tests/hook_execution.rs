@@ -61,6 +61,7 @@ const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 const EXTERNAL: &str = "claude-external-1";
 const DENY_REASON: &str = "blocked by a synthetic rule";
 const ENVELOPE: &str = "n-1767225600000-door";
+const LIVE: &str = "33333333-4444-4555-8666-777777777777";
 
 /// One migrated run database, a hub home, and a project checkout on the hub's disk.
 struct Hub {
@@ -449,6 +450,7 @@ struct Delivery {
     scope: EpochScope,
     header: Option<String>,
     envelope: Option<String>,
+    live: Option<String>,
     input: Value,
     deadline: Instant,
     released: Arc<AtomicUsize>,
@@ -462,6 +464,7 @@ impl Delivery {
             scope,
             header: None,
             envelope: None,
+            live: None,
             input,
             deadline: Instant::now() + Duration::from_secs(30),
             released: Arc::new(AtomicUsize::new(0)),
@@ -479,6 +482,12 @@ impl Delivery {
         self
     }
 
+    /// The live decision id header admission validated.
+    fn live(mut self, live: &str) -> Self {
+        self.live = Some(live.to_owned());
+        self
+    }
+
     fn admitted(&self) -> AdmittedDelivery {
         AdmittedDelivery {
             envelope: Envelope {
@@ -490,7 +499,7 @@ impl Delivery {
                 response_capability: json!(1),
             },
             admitted_header: self.envelope.clone(),
-            live_decision_id: None,
+            live_decision_id: self.live.clone(),
             platform_session_id: self.header.clone(),
             scope: self.scope,
             deadline: self.deadline,
@@ -1053,6 +1062,74 @@ fn an_unbound_session_prepares_no_receipt() -> Result<()> {
                 evaluated: false,
             }),
             Vec::new(),
+        )
+    );
+    Ok(())
+}
+
+/// hooks.py:263 and :281-288: the validated live decision id, as `live-<id>`, is the receipt's
+/// envelope id ahead of the envelope header.
+#[test]
+fn a_live_decision_asks_for_its_receipt_under_the_live_id() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(staging);
+    let receipts = Receipts::new(prepared);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION)
+    .envelope(ENVELOPE)
+    .live(LIVE);
+    let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
+    assert_eq!(
+        (outcome, receipts.seen()),
+        (
+            Ok(AdapterOutcome {
+                response: with_receipt(HookResponse::default()),
+                evaluated: true,
+            }),
+            vec![asked(
+                SESSION,
+                &format!("live-{LIVE}"),
+                serde_json::to_value(staged())?,
+                true,
+            )],
+        )
+    );
+    Ok(())
+}
+
+/// hooks.py:261: the envelope header is stripped before it becomes the receipt's envelope id.
+#[test]
+fn a_padded_envelope_header_asks_under_the_stripped_id() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(staging);
+    let receipts = Receipts::new(prepared);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION)
+    .envelope(&format!(" {ENVELOPE} "));
+    let outcome = run(&binding(&hub, with_receipts(&pass, &receipts)), &delivery)?;
+    assert_eq!(
+        (outcome, receipts.seen()),
+        (
+            Ok(AdapterOutcome {
+                response: with_receipt(HookResponse::default()),
+                evaluated: true,
+            }),
+            vec![asked(
+                SESSION,
+                ENVELOPE,
+                serde_json::to_value(staged())?,
+                true,
+            )],
         )
     );
     Ok(())
