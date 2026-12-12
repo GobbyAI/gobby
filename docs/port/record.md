@@ -4532,8 +4532,9 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   - **After-tool step transitions (row 276).** The RULE-1B step lifecycle owns advancing the step and delivering the transition notice or holding it for a later event.
   - **Decision-delivery load failure (row 278).** HOOK-3 owns binding the decision-delivery context and preserving refusal when the variable load fails.
   - **Stop load failure (row 279).** HOOK-3 owns the block response and source-block audit row for `StopLoadFailure`.
-  - **Base-merge read (row 284).** RULE-1B owns the trusted read for the original input and proof that the post-rewrite recheck retains its separate enforcement boundary.
+  - **Base-merge read (row 284, coordinator ruling `805f0ee8`).** RULE-1B proves the original structured write with the admitted checkout's `MERGE_HEAD`, branch tips, and conflicted paths, using the trusted `DriverStore::base_merge_branches` read. The post-rewrite check receives no admission, and this pair leaves Git-step admission out. The live authority reader is owed before activation and defaults to no proof. It needs the effective session capability from AG-2, worktree/task attribution from AG-4 (`map-v2.md:1296`, `gobby-daemon` node checkout registry), and the landing target owned by B0-CLOSE (`map-v2.md:901`, `gobby-tasks` landing engine, Python source `src/gobby/tasks/land_commit.py:153-180`). The production reader must bind the registered checkout to the seat's admitted machine and project.
   - **Block-effects-only replay (rows 285–286).** RULE-1B pair 11(a) owns restricting replay to block effects in the pure pass and rechecking final block audit behavior. Pair 11(b) owns removing the superseded `PassOutcome.gated` field.
+  - **Deferred proxy hooks (coordinator ruling `4a71dde0`).** The driver's proxy hook producer is unbound. The row 284 rewrite test supplies a deferred hook from a fixture and runs the real driver, lifecycle, and post-rewrite enforcement call.
 <!-- gport:end debt:RULE-1B -->
 
 ### RULE-2: RULE-2: rule CRUD, variables and agent evaluation

@@ -40,6 +40,8 @@ use crate::seams::{
 };
 use crate::templates::Templates;
 
+mod base_merge;
+
 /// What a lifecycle sees of one admitted event.
 pub struct LifecycleContext<'a> {
     pub event: &'a HookEvent,
@@ -226,6 +228,34 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         }
         let can_rewrite_input = event.source == SessionSource::Claude;
         let is_spawned_agent = python_truthy(snapshot.get("is_spawned_agent"));
+        let local_checkout = LocalCheckout::default();
+        let mut node_checkout = DeliveryNode(match checkout_origin {
+            EpochScope::Local => None,
+            EpochScope::Remote(_) => self.open_node_checkout.as_ref().map(|open| open()),
+        });
+        let mut checkout = CheckoutReads::new(
+            checkout_origin,
+            event.cwd.as_deref().unwrap_or_default(),
+            &local_checkout,
+            &mut node_checkout,
+        );
+        let base_merge_write = if let (Some(session_id), PassProject::Project(project_id)) =
+            (session_id, project)
+            && loaded
+        {
+            base_merge::conflicted_write(
+                &self.store,
+                &mut checkout,
+                event,
+                session_id,
+                project_id,
+                deadline,
+            )
+            .await
+            .is_some()
+        } else {
+            false
+        };
         let context = LifecycleContext {
             event,
             session_id,
@@ -234,20 +264,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             can_rewrite_input,
             is_spawned_agent,
             deadline,
-            // Pass-through until the driver owns a base-merge read (plan-drift).
-            base_merge_write: false,
+            base_merge_write,
         };
-        let local_checkout = LocalCheckout::default();
-        let mut node_checkout = DeliveryNode(match checkout_origin {
-            EpochScope::Local => None,
-            EpochScope::Remote(_) => self.open_node_checkout.as_ref().map(|open| open()),
-        });
-        let checkout = CheckoutReads::new(
-            checkout_origin,
-            event.cwd.as_deref().unwrap_or_default(),
-            &local_checkout,
-            &mut node_checkout,
-        );
         let mut runner = Runner {
             driver: self,
             metadata: &event.metadata,
@@ -508,20 +526,34 @@ fn checkout_revision(
     revision: &str,
     deadline: Instant,
 ) -> Option<String> {
+    let output = checkout_git(
+        checkout,
+        cwd,
+        ["rev-parse", "--verify", "-q", revision],
+        deadline,
+    )?;
+    let oid = std::str::from_utf8(&output).ok()?.trim();
+    (matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| oid.to_owned())
+}
+
+fn checkout_git<const N: usize>(
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    cwd: &Path,
+    args: [&str; N],
+    deadline: Instant,
+) -> Option<Vec<u8>> {
     let timeout = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(5));
     if timeout.as_millis() == 0 {
         return None;
     }
-    let args = ["rev-parse", "--verify", "-q", revision].map(OsString::from);
-    let output = checkout.run_git(cwd, &args, None, timeout).ok()?.ok()?;
-    if output.status != GitExit::Code(0) {
-        return None;
-    }
-    let oid = std::str::from_utf8(&output.stdout).ok()?.trim();
-    (matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| oid.to_owned())
+    let output = checkout
+        .run_git(cwd, &args.map(OsString::from), None, timeout)
+        .ok()?
+        .ok()?;
+    (output.status == GitExit::Code(0)).then_some(output.stdout)
 }
 
 fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<BlockAuditRow<'a>> {
