@@ -319,15 +319,28 @@ async fn claims_own_task(
     if reference == task.id {
         return Ok(true);
     }
-    let project = match (call.get("project_id"), input.project) {
-        (Some(project), _) if truthy(Some(project)) => project.as_str().map(str::to_owned),
-        (_, PassProject::Project(id)) => Some(id.to_string()),
-        (_, PassProject::GlobalOnly) => None,
+    let in_project = match (call.get("project_id"), input.project) {
+        (Some(project), _) if truthy(Some(project)) => project.as_str().is_some_and(|project| {
+            project == task.project_id || task.project_name.as_deref() == Some(project)
+        }),
+        (_, PassProject::Project(id)) => id.to_string() == task.project_id,
+        (_, PassProject::GlobalOnly) => false,
     };
-    let short = task.seq_num.is_some_and(|number| {
-        reference.strip_prefix('#').unwrap_or(reference) == number.to_string()
-    }) || task.path.as_deref() == Some(reference);
-    Ok(short && project.as_deref() == Some(task.project_id.as_str()))
+    let number = task_number(reference);
+    let short =
+        (number.is_some() && number == task.seq_num) || task.path.as_deref() == Some(reference);
+    Ok(in_project && short)
+}
+
+/// The number in `#N` or a bare `N` (`src/gobby/storage/tasks/_id.py:59-67`). Only the form after
+/// `#` may carry a sign.
+fn task_number(reference: &str) -> Option<i64> {
+    let digits = match reference.strip_prefix('#') {
+        Some(digits) => digits,
+        None if reference.bytes().all(|byte| byte.is_ascii_digit()) => reference,
+        None => return None,
+    };
+    digits.parse::<u32>().ok().map(i64::from)
 }
 
 /// Whether the message goes to the parent, named or by default (`enforcement_checks.py:74-83`).
