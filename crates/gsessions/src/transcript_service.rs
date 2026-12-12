@@ -375,20 +375,31 @@ pub async fn get_rendered_messages(
     let session = row.id.to_string();
     let source = row.source;
     tokio::task::spawn_blocking(move || {
-        let path = reference
-            .map(|reference| reference.primary)
-            .filter(|path| regular_file_metadata(path).is_some())
-            .or_else(|| archive.filter(|path| regular_file_metadata(path).is_some()));
-        let Some(path) = path else {
-            return Ok(Vec::new());
-        };
-        let format = cli_format(&effective_source(&path, &source)?);
-        render_window_with_clock(&path, format, &session, request, None, chrono::Utc::now)
-            .map(|window| window.groups)
+        render_reference(reference, archive, &source, &session, request)
     })
     .await
     .map_err(|_| TranscriptReaderError::Unavailable)?
     .map_err(|_: io::Error| TranscriptReaderError::Unavailable)
+}
+
+/// Renders the referenced live transcript, else the archive; neither is an empty page.
+fn render_reference(
+    reference: Option<TranscriptReference>,
+    archive: Option<PathBuf>,
+    source: &str,
+    session: &str,
+    request: WindowRequest,
+) -> io::Result<Vec<RenderedMessage>> {
+    let path = reference
+        .map(|reference| reference.primary)
+        .filter(|path| regular_file_metadata(path).is_some())
+        .or_else(|| archive.filter(|path| regular_file_metadata(path).is_some()));
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let format = cli_format(&effective_source(&path, source)?);
+    render_window_with_clock(&path, format, session, request, None, chrono::Utc::now)
+        .map(|window| window.groups)
 }
 
 fn effective_source(path: &Path, stored_source: &str) -> io::Result<String> {

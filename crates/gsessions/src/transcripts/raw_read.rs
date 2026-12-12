@@ -228,6 +228,43 @@ pub enum TranscriptReferenceError {
     Unreadable(io::Error),
 }
 
+/// A recorded transcript that resolved inside a transcript root.
+struct ConfinedPrimary {
+    path: PathBuf,
+    roots: Vec<PathBuf>,
+}
+
+impl ConfinedPrimary {
+    fn new(path: PathBuf, roots: &[PathBuf]) -> Result<Self, TranscriptReferenceError> {
+        let roots = roots
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .collect();
+        let confined = Self { path, roots };
+        confined.confine(&confined.path)?;
+        Ok(confined)
+    }
+
+    fn confine(&self, path: &Path) -> Result<(), TranscriptReferenceError> {
+        let resolved = resolve_path(path)?;
+        if self.roots.iter().any(|root| resolved.starts_with(root)) {
+            Ok(())
+        } else {
+            Err(TranscriptReferenceError::OutsideRoots)
+        }
+    }
+
+    /// The primary's supplementals, each confined to the same roots. Discovery reads the
+    /// primary, so it starts only from a confined one.
+    fn supplementals(&self, source: &str) -> Result<Vec<PathBuf>, TranscriptReferenceError> {
+        let supplementals = find_supplemental_transcripts(source, &self.path);
+        for path in &supplementals {
+            self.confine(path)?;
+        }
+        Ok(supplementals)
+    }
+}
+
 impl TranscriptReference {
     /// Resolve a session's recorded transcript for this machine.
     ///
@@ -247,25 +284,9 @@ impl TranscriptReference {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => return Err(TranscriptReferenceError::NoTranscript),
         };
-        let resolved_roots = roots
-            .transcript_roots
-            .iter()
-            .filter_map(|root| root.canonicalize().ok())
-            .collect::<Vec<_>>();
-        let confine = |path: &Path| {
-            let resolved = resolve_path(path)?;
-            if resolved_roots.iter().any(|root| resolved.starts_with(root)) {
-                Ok(())
-            } else {
-                Err(TranscriptReferenceError::OutsideRoots)
-            }
-        };
-        // Supplemental discovery reads the primary, so the primary is confined first.
-        confine(&primary)?;
-        let supplementals = find_supplemental_transcripts(&row.source, &primary);
-        for path in &supplementals {
-            confine(path)?;
-        }
+        let confined = ConfinedPrimary::new(primary, roots.transcript_roots)?;
+        let supplementals = confined.supplementals(&row.source)?;
+        let primary = confined.path;
         let archive_candidate =
             archive_file_name(&row.external_id).map(|name| roots.archive_dir.join(name));
         let archive_mtime = match archive_candidate.as_deref().map(std::fs::symlink_metadata) {

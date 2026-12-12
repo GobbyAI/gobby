@@ -3866,6 +3866,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Transcript index cache limitation (2026-12-11): the cached-window reader opens the daemon's own index, journal and checkpoint files (crates/gsessions/src/transcripts/index_journal.rs) without the regular-file check. Status and uncached rendering do not read that cache.
 - Transcript backup source (2026-12-12): Rust refuses a source whose final path component is a symlink. Python follows the link.
 - Recorded status oracle (2026-12-12): the native test replays the recorded null source as an empty string because `sessions.source` is `NOT NULL`.
+- Owed before activation (2026-12-12): transcript opens must also hold the ancestor components of a confined path. #26235, under #25996, carries the change; the hooks evidence reader and the sessions family do not activate before it lands.
 <!-- gport:end debt:SES-3A -->
 
 ### SES-3B: SES-3B: session messages, token events, summaries, the sessions jobs and the message processor
