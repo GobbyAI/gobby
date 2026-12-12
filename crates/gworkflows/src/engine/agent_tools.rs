@@ -22,7 +22,7 @@ use super::lifecycle::{
 use super::pass::GATE_HEADER;
 
 const GOBBY_PREFIX: &str = "mcp__gobby__";
-const SET_VARIABLE_TOOL: &str = "mcp__gobby__set_variable";
+pub(super) const SET_VARIABLE_TOOL: &str = "mcp__gobby__set_variable";
 const GOBBY_PROXY_TOOLS: &[&str] = &[
     "add_mcp_server",
     "call_tool",
@@ -149,10 +149,8 @@ pub async fn check(
     }
     if !proxy
         || blocked_mcp.is_empty()
-        || matches!(tool_name, "ToolSearch" | "search_tool")
-        || canonical.strip_prefix(GOBBY_PREFIX).is_some_and(|suffix| {
-            DISCOVERY_TOOLS.contains(&suffix) || INFRASTRUCTURE_TOOLS.contains(&suffix)
-        })
+        || is_provider_discovery(tool_name)
+        || is_open_proxy_tool(&canonical)
     {
         return Ok(None);
     }
@@ -174,12 +172,7 @@ pub async fn check(
         return Ok(None);
     }
     let target = mcp_key()?;
-    if blocked_mcp.iter().any(|pattern| {
-        *pattern == target
-            || pattern
-                .strip_suffix('*')
-                .is_some_and(|prefix| prefix.ends_with(':') && target.starts_with(prefix))
-    }) {
+    if matches_target(&target, blocked_mcp) {
         let agent = agent()?;
         return Ok(Some(agent_denial(
             &agent,
@@ -283,7 +276,20 @@ async fn is_own_step_phase_write(
     if text("name") != Some("phase") || text("scope") != Some("step") {
         return Ok(false);
     }
-    let Some(target) = text("session_id").filter(|target| !target.is_empty()) else {
+    targets_own_session(reads, arguments, caller).await
+}
+
+/// Whether the write's `session_id` names the caller's own session.
+pub(super) async fn targets_own_session(
+    reads: &mut Reads<'_, impl HelperQueries + Send + ?Sized>,
+    arguments: Option<&Map<String, Value>>,
+    caller: &SessionRecord,
+) -> Result<bool, DriverError> {
+    let Some(target) = arguments
+        .and_then(|fields| fields.get("session_id"))
+        .and_then(Value::as_str)
+        .filter(|target| !target.is_empty())
+    else {
         return Ok(false);
     };
     match reads.session(target, caller.project_id.as_deref()).await {
@@ -295,7 +301,7 @@ async fn is_own_step_phase_write(
 }
 
 /// A failed read refuses the call; it is never a missing session or grant.
-fn read_error(error: impl Into<HelperError>) -> DriverError {
+pub(super) fn read_error(error: impl Into<HelperError>) -> DriverError {
     match error.into() {
         HelperError::Deadline | HelperError::Cancelled => DriverError::DeadlineExceeded,
         _ => DriverError::SeamUnavailable,
@@ -309,7 +315,7 @@ fn is_reserved(name: &str) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
-fn reserved_write(
+pub(super) fn reserved_write(
     input: Option<&Map<String, Value>>,
     native: bool,
     mcp_tool: Option<&str>,
@@ -336,7 +342,7 @@ fn reserved_write(
     Ok(name.map(str::to_owned))
 }
 
-fn inner_arguments(
+pub(super) fn inner_arguments(
     input: &Map<String, Value>,
 ) -> Result<Option<Cow<'_, Map<String, Value>>>, DriverError> {
     let arguments = match (input.get("arguments"), input.get("args")) {
@@ -360,7 +366,32 @@ fn inner_arguments(
     Ok(arguments)
 }
 
-fn canonical_tool(name: &str) -> Cow<'_, str> {
+/// A provider's own tool catalog, which runs nothing.
+pub(super) fn is_provider_discovery(tool: &str) -> bool {
+    matches!(tool, "ToolSearch" | "search_tool")
+}
+
+/// A gobby proxy tool that only discovers tools or handles session variables.
+pub(super) fn is_open_proxy_tool(canonical: &str) -> bool {
+    canonical.strip_prefix(GOBBY_PREFIX).is_some_and(|suffix| {
+        DISCOVERY_TOOLS.contains(&suffix) || INFRASTRUCTURE_TOOLS.contains(&suffix)
+    })
+}
+
+/// Whether a pattern is the `server:tool` target, or is its `server:*`.
+pub(super) fn matches_target<'a>(
+    target: &str,
+    patterns: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    patterns.into_iter().any(|pattern| {
+        pattern == target
+            || pattern
+                .strip_suffix('*')
+                .is_some_and(|prefix| prefix.ends_with(':') && target.starts_with(prefix))
+    })
+}
+
+pub(super) fn canonical_tool(name: &str) -> Cow<'_, str> {
     if name.starts_with(GOBBY_PREFIX) {
         return Cow::Borrowed(name);
     }
