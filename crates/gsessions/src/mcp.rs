@@ -1,4 +1,4 @@
-//! The native `gobby-sessions` read tools, ported from Python's
+//! The native `gobby-sessions` tools. The read tools are ported from Python's
 //! `mcp_proxy/tools/sessions/_crud.py` and `_commits.py`.
 //!
 //! The argument structs carry no doc comments and accept unknown fields, so their
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::composer::ComposerReleasePort;
 use crate::git_views::{self, CheckoutRead};
 use crate::list::{self, McpListFilters, list_mcp_sessions};
 use crate::lookup::find_current;
@@ -23,8 +24,13 @@ use crate::model::McpSession;
 use crate::ports::{ProjectScope, TaskRead};
 use crate::readonly_query::{self, DEFAULT_ROW_LIMIT};
 use crate::refs::{SessionReference, resolve_session_ref};
+use crate::status_line::{TranscriptFlush, TranscriptFlusher};
 use crate::store::session_row;
 use crate::usage::usage_breakdown;
+
+mod control;
+mod handoff;
+mod writes;
 
 pub const SERVER: &str = "gobby-sessions";
 /// The server description every `gobby-sessions` contributor must register.
@@ -56,13 +62,15 @@ const QUERY_READONLY: &str = "Run one read-only SELECT or WITH on the daemon dat
 /// Reads this daemon's machine ID, at the call that needs it.
 pub type LocalMachine = fn() -> Result<String, MachineIdError>;
 
-/// The Sessions read tools over the shared pool and their owners' read ports.
+/// The Sessions tools over the shared pool, their owners' read ports and the transcript owner.
 #[derive(Clone)]
 pub struct SessionsTools {
     pool: Arc<Pool>,
     tasks: Arc<dyn TaskRead>,
     checkouts: Arc<dyn CheckoutRead>,
     machine: LocalMachine,
+    flusher: Arc<TranscriptFlusher>,
+    composer_release: Option<ComposerReleasePort>,
 }
 
 impl SessionsTools {
@@ -77,7 +85,21 @@ impl SessionsTools {
             tasks,
             checkouts,
             machine,
+            flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
+            composer_release: None,
         }
+    }
+
+    pub fn with_composer_release(mut self, port: ComposerReleasePort) -> Self {
+        self.composer_release = Some(port);
+        self
+    }
+
+    /// Bind the owner that catches up a session's transcript before its status line is set.
+    /// Without one, `set_status_line` refuses every line that is not blank.
+    pub fn with_transcript_flusher(mut self, flusher: Arc<TranscriptFlusher>) -> Self {
+        self.flusher = flusher;
+        self
     }
 
     /// A read-only tool that runs `handler` over its own copy of these services.
@@ -196,48 +218,43 @@ pub(crate) fn integer(_: &mut SchemaGenerator) -> Schema {
 
 impl ToolFamily for SessionsTools {
     fn server(&self) -> ToolServer {
-        ToolServer::new(
-            SERVER,
-            SERVER_DESCRIPTION,
-            vec![
-                self.read("get_session", GET_SESSION, get_session),
-                self.read(
-                    "get_current_session",
-                    GET_CURRENT_SESSION,
-                    get_current_session,
-                ),
-                self.read("list_sessions", LIST_SESSIONS, list_sessions),
-                self.read("session_stats", SESSION_STATS, session_stats),
-                self.read(
-                    "get_usage_breakdown",
-                    GET_USAGE_BREAKDOWN,
-                    get_usage_breakdown,
-                ),
-                self.read(
-                    "get_session_commits",
-                    GET_SESSION_COMMITS,
-                    get_session_commits,
-                ),
-                // Python registers this one without the read-only mark.
-                ToolDefinition::new("query_readonly", QUERY_READONLY, {
-                    let pool = Arc::clone(&self.pool);
-                    move |_: ToolContext, args: QueryReadonlyArgs| {
-                        let pool = Arc::clone(&pool);
-                        async move {
-                            let params = args.params.unwrap_or_default();
-                            readonly_query::query_readonly(
-                                &pool,
-                                &args.sql,
-                                &params,
-                                Some(&args.limit),
-                            )
+        let mut tools = vec![
+            self.read("get_session", GET_SESSION, get_session),
+            self.read(
+                "get_current_session",
+                GET_CURRENT_SESSION,
+                get_current_session,
+            ),
+            self.read("list_sessions", LIST_SESSIONS, list_sessions),
+            self.read("session_stats", SESSION_STATS, session_stats),
+            self.read(
+                "get_usage_breakdown",
+                GET_USAGE_BREAKDOWN,
+                get_usage_breakdown,
+            ),
+            self.read(
+                "get_session_commits",
+                GET_SESSION_COMMITS,
+                get_session_commits,
+            ),
+            // Python registers this one without the read-only mark.
+            ToolDefinition::new("query_readonly", QUERY_READONLY, {
+                let pool = Arc::clone(&self.pool);
+                move |_: ToolContext, args: QueryReadonlyArgs| {
+                    let pool = Arc::clone(&pool);
+                    async move {
+                        let params = args.params.unwrap_or_default();
+                        readonly_query::query_readonly(&pool, &args.sql, &params, Some(&args.limit))
                             .await
                             .map_err(domain_failed)
-                        }
                     }
-                }),
-            ],
-        )
+                }
+            }),
+        ];
+        tools.extend(writes::tools(&self.pool, &self.flusher));
+        tools.extend(handoff::tools(&self.pool));
+        tools.extend(control::tools(&self.pool, self.composer_release.as_ref()));
+        ToolServer::new(SERVER, SERVER_DESCRIPTION, tools)
     }
 }
 
@@ -262,6 +279,14 @@ fn id(value: Option<&str>) -> Result<Option<Uuid>, ToolError> {
     value
         .filter(|id| !id.is_empty())
         .map(|id| Uuid::try_parse(id).map_err(failed))
+        .transpose()
+}
+
+fn context_project(ctx: &ToolContext) -> Result<Option<Uuid>, ToolError> {
+    ctx.project_id
+        .as_deref()
+        .filter(|project| !project.is_empty())
+        .map(|project| Uuid::try_parse(project).map_err(failed))
         .transpose()
 }
 

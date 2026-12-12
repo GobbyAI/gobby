@@ -660,7 +660,7 @@ async fn a_rust_mode_drain_kills_the_descendant_its_worker_left_at_the_worker_s_
     let home = tempfile::tempdir()?;
     let (mut backend, descendant) = spawn_with_descendant(
         &home,
-        r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; trap 'exit 0' TERM; while :; do sleep 0.1; done"]"#,
+        r#"["/bin/sh","-c","trap 'exit 0' TERM; (trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; while :; do sleep 0.1; done"]"#,
         Some(&GenerationSource::default()),
     )
     .await?;

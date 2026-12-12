@@ -34,16 +34,14 @@ use crate::front_door::auth::AuthState;
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
 use crate::front_door::compare::CompareLog;
 use crate::front_door::health::BackendState;
-#[cfg(unix)]
-use crate::front_door::internal_call::InternalCaller;
-#[cfg(unix)]
-use crate::front_door::registry::selectable;
 use crate::front_door::routes::{FAMILIES, RouteTable};
 #[cfg(unix)]
 use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
 #[cfg(unix)]
 use crate::front_door::tls;
 use crate::front_door::{FrontDoor, FrontDoorState};
+#[cfg(unix)]
+use crate::front_door::{internal_call::InternalCaller, registry::selectable};
 #[cfg(unix)]
 use crate::lifecycle::pid_file::{InheritedClaimInput, adopt_inherited_claim};
 #[cfg(unix)]
@@ -418,9 +416,15 @@ where
             form,
         );
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
+            .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
+        if let Some(port) = composer_release.clone() {
+            extensions.insert(port);
+        }
         let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
+            composer_release,
             worker_ops: supervisor.worker_ops(),
         })?;
         let policy = mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch()));
@@ -444,6 +448,9 @@ where
             ),
         ));
         extensions.insert(tools);
+        extensions.insert(crate::front_door::sessions::status_worker(
+            supervisor.exchange_watch(),
+        ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
@@ -614,7 +621,7 @@ where
             async move { native_ws.retire_on_backend_change(backend).await }
         });
         if let Ok(started) = started.as_ref() {
-            supervisor = supervisor.with_native_families(&started.activation);
+            supervisor = supervisor.with_native_families(&started.activation, started.ctx.serve_pool());
         }
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)

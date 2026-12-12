@@ -109,7 +109,20 @@ const SESSION_READS: [&str; 7] = [
     "query_readonly",
 ];
 
-/// The session read fragments `production_families` composes after the task reads.
+/// The session write, handoff and control tools gobby-sessions lists after its reads.
+const SESSION_WRITES: [&str; 9] = [
+    "register_session",
+    "set_status_line",
+    "hold_session_claims",
+    "release_session_claims_hold",
+    "feedback",
+    "get_handoff",
+    "set_handoff",
+    "release_composer",
+    "mark_loop_complete",
+];
+
+/// The session fragments `production_families` composes after the task reads.
 fn session_fragments() -> Vec<(String, Vec<String>)> {
     vec![
         (
@@ -118,7 +131,11 @@ fn session_fragments() -> Vec<(String, Vec<String>)> {
         ),
         (
             "gobby-sessions".to_owned(),
-            SESSION_READS.map(str::to_owned).to_vec(),
+            SESSION_READS
+                .into_iter()
+                .chain(SESSION_WRITES)
+                .map(str::to_owned)
+                .collect(),
         ),
     ]
 }
@@ -220,7 +237,10 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
         registry
             .tools("gobby-sessions")
             .map(|tool| tool.name())
-            .eq(SESSION_READS.into_iter().chain(terminal_tools))
+            .eq(SESSION_READS
+                .into_iter()
+                .chain(SESSION_WRITES)
+                .chain(terminal_tools))
     );
 
     let recorded_schemas = [
@@ -253,13 +273,16 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
         table.entries().count(),
         task_tool_count() + session_tool_count() + terminal_tools.len()
     );
-    for tool in terminal_tools {
-        assert_eq!(table.backend("gobby-sessions", tool), Backend::Proxy);
-    }
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
     ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services,
         #[cfg(unix)]
@@ -286,7 +309,7 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
         registry
             .tools("gobby-sessions")
             .map(|tool| tool.name())
-            .eq(SESSION_READS)
+            .eq(SESSION_READS.into_iter().chain(SESSION_WRITES))
     );
     assert_eq!(
         BackendTable::compiled_default(&registry).entries().count(),

@@ -7,7 +7,7 @@
 //! verified project, so a confined caller never resolves a project from `cwd`.
 
 use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,6 +38,30 @@ use crate::ports::{
 };
 use crate::store::session_row;
 use crate::usage::usage_breakdown;
+
+use crate::family::SessionsHost;
+
+mod control;
+mod dirty_paths;
+pub(crate) mod mutations;
+mod terminal_binding;
+mod variables;
+
+/// The routes the family serves.
+pub(crate) fn router<S: SessionsHost>() -> Router<S> {
+    mutations::router()
+        .merge(variables::router())
+        .merge(dirty_paths::router())
+        .merge(terminal_binding::router())
+}
+
+/// Whether the family answers this request itself.
+pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
+    mutations::claims(parts)
+        || variables::claims(parts)
+        || dirty_paths::claims(parts)
+        || terminal_binding::claims(parts)
+}
 
 const FIND_CURRENT: &str = "/api/sessions/find_current";
 const FIND_BY_TERMINAL_CONTEXT: &str = "/api/sessions/find_by_terminal_context";
@@ -536,7 +560,7 @@ fn session_reply(row: Option<SessionRow>) -> Response<Body> {
 }
 
 /// Python truthiness of a JSON value.
-fn truthy(value: Option<&Value>) -> bool {
+pub(crate) fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,
@@ -693,7 +717,7 @@ async fn terminal_route(pool: Arc<Pool>, request: Request) -> Response<Body> {
 /// read. A non-string `id` is `None`: Python's `str(id)` is never a uuid the
 /// lookup can compare, so both fail the route.
 fn project_from_cwd(cwd: &Path) -> Option<String> {
-    let resolved = resolve(cwd)?;
+    let resolved = resolve_path(cwd)?;
     let root = resolved
         .ancestors()
         .find(|dir| dir.join(".gobby").join("project.json").exists())?;
@@ -707,15 +731,81 @@ fn project_from_cwd(cwd: &Path) -> Option<String> {
 }
 
 /// `Path.resolve()` without `strict`: absolute, with the longest existing prefix
-/// canonicalized and any missing tail kept as written.
-fn resolve(path: &Path) -> Option<PathBuf> {
-    let absolute = std::path::absolute(path).ok()?;
-    let mut existing = absolute.as_path();
-    loop {
-        if let Ok(canonical) = existing.canonicalize() {
-            let tail = absolute.strip_prefix(existing).ok()?;
-            return Some(canonical.join(tail));
+/// canonicalized and any missing tail kept. A link whose target is missing is followed, and
+/// a `..` in the tail is applied. None for a loop of links, and for a path that needs more
+/// than 40 rounds.
+pub(crate) fn resolve_path(path: &Path) -> Option<PathBuf> {
+    let mut next = std::path::absolute(path).ok()?;
+    // As many links as the platforms follow before they report a loop.
+    for _ in 0..40 {
+        // Without a trailing slash, which would make `read_link` follow the link itself.
+        let absolute: PathBuf = next.components().collect();
+        let mut existing = absolute.as_path();
+        next = loop {
+            if let Ok(mut resolved) = existing.canonicalize() {
+                let tail = absolute.strip_prefix(existing).ok()?;
+                if !tail.components().any(|part| part == Component::ParentDir) {
+                    // Joining an empty tail would add a trailing slash.
+                    resolved.extend(tail);
+                    return Some(resolved);
+                }
+                for part in tail.components() {
+                    if part == Component::ParentDir {
+                        resolved.pop();
+                    } else {
+                        resolved.push(part);
+                    }
+                }
+                // What follows the `..` may exist, so it is resolved again.
+                break resolved;
+            }
+            if let Ok(target) = existing.read_link() {
+                let tail = absolute.strip_prefix(existing).ok()?;
+                break existing.parent()?.join(target).join(tail);
+            }
+            existing = existing.parent()?;
+        };
+    }
+    None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::resolve_path;
+
+    #[test]
+    fn resolve_path_follows_dangling_links_and_stops_at_a_loop() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).expect("create the directory");
+        let root = dir.canonicalize().expect("canonical directory");
+        for (target, link) in [
+            ("second", "first"),
+            ("third", "second"),
+            ("missing", "third"),
+            ("loop-b", "loop-a"),
+            ("loop-a", "loop-b"),
+            ("inside/next", "inside"),
+        ] {
+            symlink(target, root.join(link)).expect("create a link");
         }
-        existing = existing.parent()?;
+        let resolved = ["", "first", "first/", "first/tail", "loop-a", "inside"]
+            .map(|name| resolve_path(&root.join(name)));
+        std::fs::remove_dir_all(&root).expect("remove the directory");
+        // Compared as text, because path equality ignores a trailing slash.
+        let resolved = resolved.map(|path| path.map(|path| path.display().to_string()));
+        let expected = |name: &str| Some(format!("{}{name}", root.display()));
+        assert_eq!(
+            resolved,
+            [
+                expected(""),
+                expected("/missing"),
+                expected("/missing"),
+                expected("/missing/tail"),
+                None,
+                None,
+            ]
+        );
     }
 }
