@@ -512,8 +512,13 @@ async fn rule_authored_extraction_depth_accepts_6000_and_refuses_6001() -> Resul
     Ok(())
 }
 
-#[tokio::test]
-async fn authored_resource_failures_refuse_without_publication() -> Result<()> {
+async fn expect_authored_refusal_without_publication(
+    label: &str,
+    field: &str,
+    path: &str,
+    source: &str,
+    reason: &str,
+) -> Result<()> {
     let fixture = Fixture::open().await?;
     let mut revisions = fixture.watch_revisions().await?;
     let before = stored(&fixture).await?;
@@ -521,46 +526,83 @@ async fn authored_resource_failures_refuse_without_publication() -> Result<()> {
         .home()
         .join("workflows/rules")
         .join(format!("{PROBE}.yaml"));
-    for (field, path, source, reason) in [
-        (
-            "/when",
-            "when",
-            "assistant_response_matches_any(['a'], regex=True)",
-            "resource",
-        ),
-        (
-            "/effects/0/reason",
-            "effects.0.reason",
-            r"{{ 'aa' | regex_search('(a)\\1') }}",
-            "pattern search exceeded the backtracking limit",
-        ),
-    ] {
-        // The isolated harness selects the dependency outcome for this case before admission.
-        let mut body = definition("synthetic-group");
-        *body.pointer_mut(field).context("case field")? = json!(source);
-        let reply = fixture
-            .send(
-                Method::POST,
-                RULES,
-                &json!({"name": PROBE, "definition": body}),
-                None,
-            )
-            .await?;
-        status(&reply, 400, reason);
-        let diagnostic = reply.body["detail"]
-            .as_str()
-            .context("resource diagnostic")?;
-        assert!(diagnostic.contains(path), "{diagnostic}");
-        assert!(
-            diagnostic.to_ascii_lowercase().contains(reason),
-            "{diagnostic}"
-        );
-        assert_eq!(stored(&fixture).await?, before);
-        assert!(revisions.through_fence().await?.is_empty());
-        assert!(fixture.frames().is_empty());
-        assert!(!yaml.exists());
-    }
+    let mut body = definition("synthetic-group");
+    *body.pointer_mut(field).context("case field")? = json!(source);
+    let reply = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&reply, 400, label);
+    let diagnostic = reply.body["detail"]
+        .as_str()
+        .context("refusal diagnostic")?;
+    assert!(diagnostic.contains(path), "{diagnostic}");
+    assert!(
+        diagnostic.to_ascii_lowercase().contains(reason),
+        "{diagnostic}"
+    );
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+    assert!(!yaml.exists());
     Ok(())
+}
+
+#[tokio::test]
+async fn authored_refusal_witness_parser_depth() -> Result<()> {
+    let source = format!("{}1 # assistant_response_matches_any", "-".repeat(6001));
+    expect_authored_refusal_without_publication("parser depth", "/when", "when", &source, "depth")
+        .await
+}
+
+#[tokio::test]
+async fn authored_refusal_witness_parser_syntax() -> Result<()> {
+    expect_authored_refusal_without_publication(
+        "parser syntax",
+        "/when",
+        "when",
+        "assistant_response_matches_any(, regex=True)",
+        "syntax",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn authored_refusal_witness_parser_unsupported_syntax() -> Result<()> {
+    expect_authored_refusal_without_publication(
+        "unsupported syntax",
+        "/when",
+        "when",
+        "assistant_response_matches_any([*part for part in parts], regex=True)",
+        "unsupported",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn authored_refusal_witness_matcher_backtrack_limit() -> Result<()> {
+    use gobby_workflows::matching::patterns::{PatternRuntimeError, compile};
+
+    let subject = format!("{}z", "a".repeat(47));
+    let pattern = "^(?:(?P<unit>a+)(?P=unit))+z$";
+    assert_eq!(
+        compile(pattern)?.search(&subject),
+        Err(PatternRuntimeError::BacktrackLimitExceeded),
+        "fixture must reach the existing fallback matcher's bounded refusal"
+    );
+    let source = format!("{{{{ '{subject}' | regex_search('{pattern}') }}}}");
+    expect_authored_refusal_without_publication(
+        "matcher backtrack limit",
+        "/effects/0/reason",
+        "effects.0.reason",
+        &source,
+        "pattern search exceeded the backtracking limit",
+    )
+    .await
 }
 
 #[tokio::test]
