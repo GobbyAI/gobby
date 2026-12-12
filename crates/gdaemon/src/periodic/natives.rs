@@ -45,37 +45,6 @@ fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     )?)))
 }
 
-pub(super) const DEFINITION_PURGE: &str = "soft-deleted-definition-purge";
-
-fn definition_purge(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
-    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
-        .map_err(io::Error::other)?
-        .active;
-    if context.fence.is_none() {
-        pool.revoke_fence();
-    }
-    Ok(Arc::new(DefinitionPurge(Arc::new(pool))))
-}
-
-struct DefinitionPurge(Arc<Pool>);
-
-impl NativeStep for DefinitionPurge {
-    fn run(&self, _stop: NativeStop) -> NativeFuture {
-        let pool = Arc::clone(&self.0);
-        Box::pin(async move {
-            gobby_templates::retention::purge_expired(&pool, |kind, error| {
-                let error = anyhow::Error::from(error);
-                tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
-            })
-            .await;
-            NativeOutcome {
-                ok: true,
-                error: None,
-            }
-        })
-    }
-}
-
 pub const LOOP_PROGRESS_CLEANUP: &str = "loop-progress-cleanup";
 
 struct LoopProgressCleanup(Arc<Pool>);
@@ -111,6 +80,37 @@ fn progress_cleanup(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeSte
     Ok(Arc::new(LoopProgressCleanup(Arc::clone(pool))))
 }
 
+pub(super) const DEFINITION_PURGE: &str = "soft-deleted-definition-purge";
+
+fn definition_purge(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
+        .map_err(io::Error::other)?
+        .active;
+    if context.fence.is_none() {
+        pool.revoke_fence();
+    }
+    Ok(Arc::new(DefinitionPurge(Arc::new(pool))))
+}
+
+struct DefinitionPurge(Arc<Pool>);
+
+impl NativeStep for DefinitionPurge {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let pool = Arc::clone(&self.0);
+        Box::pin(async move {
+            gobby_templates::retention::purge_expired(&pool, |kind, error| {
+                let error = anyhow::Error::from(error);
+                tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
+            })
+            .await;
+            NativeOutcome {
+                ok: true,
+                error: None,
+            }
+        })
+    }
+}
+
 /// Every native step, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry {
@@ -128,17 +128,17 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         construct: runtime_rotation::step,
     },
     NativeEntry {
-        step: DEFINITION_PURGE,
-        group: "session-expire",
-        family: Some(gobby_templates::ROUTE_FAMILY),
-        hub_only: true,
-        construct: definition_purge,
-    },
-    NativeEntry {
         step: LOOP_PROGRESS_CLEANUP,
         group: LOOP_PROGRESS_CLEANUP,
         family: Some("sessions"),
         hub_only: true,
         construct: progress_cleanup,
+    },
+    NativeEntry {
+        step: DEFINITION_PURGE,
+        group: "session-expire",
+        family: Some(gobby_templates::ROUTE_FAMILY),
+        hub_only: true,
+        construct: definition_purge,
     },
 ];

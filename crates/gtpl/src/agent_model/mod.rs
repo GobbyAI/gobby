@@ -31,6 +31,44 @@ pub struct ValidationIssue {
     pub message: String,
 }
 
+/// Ordinary presentation metadata supplied by a row reader.
+/// This projection neither reads the definition body nor decides access.
+pub struct AgentRowMetadata<'a> {
+    pub source: &'a str,
+    pub enabled: bool,
+    pub db_id: &'a str,
+    /// The reader supplies the canonical ISO 8601 timestamp, if any.
+    pub deleted_at: Option<&'a str>,
+    pub tags: Option<&'a [String]>,
+    pub sources: Option<&'a [String]>,
+    pub has_template_update: bool,
+}
+
+impl AgentRowMetadata<'_> {
+    /// Project row metadata independently of the definition document.
+    pub fn document(&self) -> Value {
+        serde_json::json!({
+            "source": self.source,
+            "enabled": self.enabled,
+            "db_id": self.db_id,
+            "deleted_at": self.deleted_at,
+            "tags": self.tags,
+            "sources": self.sources,
+            "has_template_update": self.has_template_update,
+        })
+    }
+}
+
+/// Present a UTC timestamp at database microsecond precision in Python's ISO format.
+pub fn format_deleted_at(at: &chrono::DateTime<chrono::Utc>) -> String {
+    let precision = if at.timestamp_subsec_micros() == 0 {
+        chrono::SecondsFormat::Secs
+    } else {
+        chrono::SecondsFormat::Micros
+    };
+    at.to_rfc3339_opts(precision, false)
+}
+
 pub struct AgentDefinitionBody {
     normalized: Value,
     capabilities: Vec<String>,

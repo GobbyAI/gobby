@@ -56,6 +56,33 @@ impl fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+/// A strict validation render failure, without the rule runtime's source fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidationRenderError {
+    /// Ordinary template, sandbox or helper failure.
+    Render(RenderError),
+    /// The shared pattern matcher could not complete a capture read.
+    Pattern(patterns::PatternRuntimeError),
+}
+
+impl fmt::Display for ValidationRenderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Render(error) => write!(formatter, "{error}"),
+            Self::Pattern(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ValidationRenderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Render(error) => Some(error),
+            Self::Pattern(error) => Some(error),
+        }
+    }
+}
+
 /// Why a template does not compile for native rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileError {
@@ -160,6 +187,26 @@ impl Templates {
         context: &Map<String, Value>,
     ) -> Result<String, RenderError> {
         self.render_with_helpers(mode, source, context, &[])
+    }
+
+    /// Render in the rule environment for validation, reporting failures instead
+    /// of returning the original template source.
+    pub fn render_for_validation(
+        &self,
+        source: &str,
+        context: &Map<String, Value>,
+    ) -> Result<String, ValidationRenderError> {
+        self.render_raw(&self.rule, source, context, &[])
+            .map_err(|error| {
+                let mut cause = std::error::Error::source(&error);
+                while let Some(current) = cause {
+                    if let Some(pattern) = current.downcast_ref::<patterns::PatternRuntimeError>() {
+                        return ValidationRenderError::Pattern(*pattern);
+                    }
+                    cause = current.source();
+                }
+                ValidationRenderError::Render(self.classify(&self.rule, source, context, error))
+            })
     }
 
     /// Render with allowlisted helpers added to the context, as Python merges
@@ -295,6 +342,84 @@ impl Templates {
 mod tests {
     use super::{CompileError, TemplateMode, Templates};
 
+    #[test]
+    fn unused_filter_center_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | center }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'center'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_forceescape_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | forceescape }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'forceescape'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_urlize_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | urlize }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'urlize'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_xmlattr_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | xmlattr }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'xmlattr'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_wordcount_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | wordcount }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'wordcount'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_wordwrap_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | wordwrap }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'wordwrap'.".to_owned()
+                ))
+            );
+        }
+    }
+
     // Jinja2 renders these as 'a\\/b', '\U0001f600', '\x07', 'ab' and 'ab' joined
     // before the regex runs; minijinja's value differs, so each is refused.
     #[test]
@@ -329,6 +454,54 @@ mod tests {
         assert_eq!(rendered.as_deref().ok(), Some("x\\d\n"));
     }
 
+    fn refused_literal_rule_render(source: &str) -> Result<String, super::RenderError> {
+        let templates = Templates::new();
+        let context = serde_json::Map::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert!(
+                matches!(
+                    templates.compile(mode, source),
+                    Err(CompileError::Literal { .. })
+                ),
+                "{source:?} in {mode:?}"
+            );
+        }
+        assert!(
+            templates
+                .render(TemplateMode::Prompt, source, &context)
+                .is_err()
+        );
+        templates.render(TemplateMode::Rule, source, &context)
+    }
+
+    #[test]
+    fn python_vertical_tab_escape_is_refused() {
+        // Jinja2 renders U+000B; the native literal decoder differs.
+        let source = r"{{ '\v' }}";
+        assert_eq!(refused_literal_rule_render(source), Ok(source.to_owned()));
+    }
+
+    #[test]
+    fn python_adjacent_string_literals_are_refused() {
+        // Jinja2 joins these literals to "leftright".
+        let source = "{{ 'left' 'right' }}";
+        assert_eq!(refused_literal_rule_render(source), Ok(source.to_owned()));
+    }
+
+    #[test]
+    fn python_named_unicode_escape_is_refused() {
+        // Jinja2 resolves the Unicode name to "A".
+        let source = r"{{ '\N{LATIN CAPITAL LETTER A}' }}";
+        assert_eq!(refused_literal_rule_render(source), Ok(source.to_owned()));
+    }
+
+    #[test]
+    fn python_crlf_in_string_literal_is_refused() {
+        // Jinja2 normalizes the literal to "a\nb".
+        let source = "{{ 'a\r\nb' }}";
+        assert_eq!(refused_literal_rule_render(source), Ok(source.to_owned()));
+    }
+
     // Jinja2's output: template-built dicts keep insertion order.
     #[test]
     fn template_dicts_keep_insertion_order() {
@@ -341,6 +514,150 @@ mod tests {
         ] {
             let rendered = templates.render(TemplateMode::Rule, source, &context);
             assert_eq!(rendered.as_deref().ok(), Some(expected), "{source}");
+        }
+    }
+
+    // Jinja2's output in both environments (ImmutableSandboxedEnvironment, measured).
+    #[test]
+    fn contrib_filters_match_jinja2() {
+        let templates = Templates::new();
+        let context = serde_json::Map::new();
+        for (source, expected) in [
+            ("{{ 4100000 | filesizeformat }}", "4.1 MB"),
+            (
+                "{{ '<b>Hello</b>  <!-- note -->world &amp; you' | striptags }}",
+                "Hello world & you",
+            ),
+            ("{{ 'my search/path' | urlencode }}", "my%20search/path"),
+            ("{{ ['only'] | random }}", "only"),
+        ] {
+            for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+                assert_eq!(templates.compile(mode, source), Ok(()), "{source}");
+                let rendered = templates.render(mode, source, &context);
+                assert_eq!(rendered.as_deref().ok(), Some(expected), "{source}");
+            }
+        }
+    }
+
+    // Jinja2 returns an undefined for an empty sequence: '[]' in the rule environment,
+    // UndefinedError in the strict prompt environment.
+    #[test]
+    fn random_of_an_empty_sequence_is_undefined() {
+        let templates = Templates::new();
+        let context = serde_json::Map::new();
+        let source = "[{{ [] | random }}]";
+        let rendered = templates.render(TemplateMode::Rule, source, &context);
+        assert_eq!(rendered.as_deref().ok(), Some("[]"));
+        let rendered = templates.render(TemplateMode::Prompt, source, &context);
+        assert!(
+            matches!(rendered, Err(super::RenderError::Undefined(_))),
+            "{rendered:?}"
+        );
+    }
+
+    // D84 (lead ruling 9cad4ce7): native results that differ from Jinja2's. Each comment
+    // gives Jinja2's measured result.
+    fn rendered_in_both_modes(source: &str) -> [Result<String, super::RenderError>; 2] {
+        let templates = Templates::new();
+        let context = serde_json::Map::new();
+        [TemplateMode::Rule, TemplateMode::Prompt]
+            .map(|mode| templates.render(mode, source, &context))
+    }
+
+    #[test]
+    fn native_filesizeformat_keeps_a_fractional_byte_count() {
+        // Jinja2: '13 Bytes'.
+        let expected = Ok("13.5 Bytes".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ 13.5 | filesizeformat }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_filesizeformat_scales_a_negative_size() {
+        // Jinja2: '-2048 Bytes'.
+        let expected = Ok("-2.0 kB".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ -2048 | filesizeformat }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_filesizeformat_refuses_a_numeric_string() {
+        // Jinja2: '13 Bytes'.
+        let source = "{{ '13' | filesizeformat }}";
+        let [rule, prompt] = rendered_in_both_modes(source);
+        assert_eq!(rule, Ok(source.to_owned()));
+        assert!(
+            matches!(prompt, Err(super::RenderError::Template(_))),
+            "{prompt:?}"
+        );
+    }
+
+    #[test]
+    fn native_striptags_keeps_an_unknown_entity() {
+        // Jinja2: 'x © y'.
+        let expected = Ok("x &copy; y".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ 'x &copy; y' | striptags }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_urlencode_escapes_a_tilde() {
+        // Jinja2: 'a~b'.
+        let expected = Ok("a%7Eb".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ 'a~b' | urlencode }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_urlencode_keeps_mapping_slashes_and_spaces_as_percent() {
+        // Jinja2: 'q=my+search&p=a%2Fb'.
+        let expected = Ok("q=my%20search&p=a/b".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ {'q': 'my search', 'p': 'a/b'} | urlencode }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_urlencode_of_none_is_empty() {
+        // Jinja2: 'None'.
+        let expected = Ok(String::new());
+        assert_eq!(
+            rendered_in_both_modes("{{ none | urlencode }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_random_of_an_empty_sequence_names_no_reason() {
+        // Jinja2 prompt mode: UndefinedError 'No random item, sequence was empty.'
+        let [_, prompt] = rendered_in_both_modes("{{ [] | random }}");
+        assert_eq!(
+            prompt,
+            Err(super::RenderError::Undefined("undefined value".to_owned()))
+        );
+    }
+
+    #[test]
+    fn native_random_is_seeded_by_a_rand_seed_variable() {
+        // Jinja2 ignores RAND_SEED and draws from Python's random module.
+        let templates = Templates::new();
+        let mut context = serde_json::Map::new();
+        context.insert("RAND_SEED".to_owned(), serde_json::json!(7));
+        let source = "{{ ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] | random }}";
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            for _ in 0..3 {
+                let rendered = templates.render(mode, source, &context);
+                assert_eq!(rendered.as_deref().ok(), Some("a"), "{mode:?}");
+            }
         }
     }
 }

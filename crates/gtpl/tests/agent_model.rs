@@ -5,12 +5,74 @@ use gobby_core::capabilities::{
     ALL_CAPABILITIES, MERGE_BASE_COMMITS, capabilities_contain, holds_capability,
 };
 use gobby_templates::agent_model::{
-    AgentDefinitionBody, EmbeddedDocumentError, FileCheckError, InputMode, ValidationIssue,
-    check_file, embedded_document,
+    AgentDefinitionBody, AgentRowMetadata, EmbeddedDocumentError, FileCheckError, InputMode,
+    ValidationIssue, check_file, embedded_document, format_deleted_at,
 };
 use serde_json::{Value, json};
 
 const BEHAVIOR_FLAG: &str = "synthetic_behavior";
+
+#[test]
+fn deleted_at_uses_python_utc_isoformat_microseconds() {
+    for (input, expected) in [
+        ("2026-01-02T03:04:05Z", "2026-01-02T03:04:05+00:00"),
+        (
+            "2024-02-29T23:59:59.12Z",
+            "2024-02-29T23:59:59.120000+00:00",
+        ),
+        (
+            "1969-12-31T23:59:59.000001Z",
+            "1969-12-31T23:59:59.000001+00:00",
+        ),
+        ("2026-01-02T03:04:05.000000Z", "2026-01-02T03:04:05+00:00"),
+    ] {
+        let timestamp = chrono::DateTime::parse_from_rfc3339(input)
+            .unwrap()
+            .to_utc();
+        assert_eq!(format_deleted_at(&timestamp), expected);
+    }
+}
+
+#[test]
+fn ordinary_row_metadata_preserves_nullable_fields() {
+    let tags = ["sample".to_owned()];
+    let sources: [String; 0] = [];
+    let metadata = AgentRowMetadata {
+        source: "installed",
+        enabled: true,
+        db_id: "synthetic-row",
+        deleted_at: None,
+        tags: Some(&tags),
+        sources: Some(&sources),
+        has_template_update: false,
+    };
+    assert_eq!(
+        metadata.document(),
+        json!({
+            "source": "installed", "enabled": true, "db_id": "synthetic-row",
+            "deleted_at": null, "tags": ["sample"], "sources": [], "has_template_update": false,
+        })
+    );
+    assert_eq!(
+        metadata.document().to_string(),
+        r#"{"source":"installed","enabled":true,"db_id":"synthetic-row","deleted_at":null,"tags":["sample"],"sources":[],"has_template_update":false}"#,
+    );
+    let deleted = AgentRowMetadata {
+        deleted_at: Some("2026-01-02T03:04:05.123456+00:00"),
+        tags: None,
+        sources: None,
+        enabled: false,
+        has_template_update: true,
+        ..metadata
+    };
+    assert_eq!(
+        deleted.document(),
+        json!({
+            "source": "installed", "enabled": false, "db_id": "synthetic-row",
+            "deleted_at": "2026-01-02T03:04:05.123456+00:00", "tags": null, "sources": null, "has_template_update": true,
+        })
+    );
+}
 
 fn definition(fields: Value) -> Value {
     let mut raw = json!({

@@ -8,11 +8,12 @@ use ruff_python_ast::token::{TokenFlags, TokenKind};
 use ruff_python_parser::{Mode, lexer};
 
 use super::value::is_space;
-use super::{Cause, ConditionError, ParseCause, Parser, deterministic};
+use super::{Cause, ConditionError, ParseCause, Parser, Vocabulary, deterministic};
 use crate::normalize::python_source::ast::{self, Expr};
 use crate::normalize::python_source::{ExpressionAst, PythonSourceError};
 
-/// Builtins every condition may call or name (`safe_evaluator.py:436-446`).
+/// Builtins a condition may call or name (`safe_evaluator.py:436-446`), unless its vocabulary
+/// is exact (see `Vocabulary::with_builtins`).
 pub(super) const BUILTINS: [&str; 9] = [
     "len",
     "bool",
@@ -311,9 +312,9 @@ fn refuse(reason: &'static str) -> ConditionError {
 
 /// Check every node against the subset without evaluating anything, and return the deepest
 /// nesting in parent-to-child edges.
-pub(super) fn admit<'t>(
+pub(super) fn admit<'t, V: Vocabulary + ?Sized>(
     root: &'t Expr,
-    functions: &dyn Fn(&str) -> bool,
+    functions: &V,
 ) -> Result<u32, ConditionError> {
     let mut deepest = 0;
     let mut stack = vec![(root, 0_u32)];
@@ -366,7 +367,8 @@ pub(super) fn admit<'t>(
                 match &*node.func {
                     Expr::Name(name) => {
                         let name = name.id.as_str();
-                        if !BUILTINS.contains(&name) && !functions(name) {
+                        let builtin = functions.with_builtins() && BUILTINS.contains(&name);
+                        if !builtin && !functions.admits(name) {
                             return Err(refuse("function not allowed"));
                         }
                     }
