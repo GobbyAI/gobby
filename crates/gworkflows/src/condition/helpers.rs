@@ -142,6 +142,8 @@ pub enum UnboundOwner {
     Gates,
     /// Served by Python until its team binding.
     Dormant,
+    /// No module dispatches it yet.
+    Unwired,
 }
 
 impl UnboundOwner {
@@ -151,34 +153,71 @@ impl UnboundOwner {
             Self::Claims => "helper owned by the task claim module is not bound",
             Self::Gates => "helper owned by the gate module is not bound",
             Self::Dormant => "helper served by Python until its team binding",
+            Self::Unwired => "helper has no dispatcher yet",
         }
     }
 }
 
 /// Helpers whose owning module is not bound yet; a call fails closed.
 const UNBOUND: &[(&str, UnboundOwner)] = {
-    use UnboundOwner::{Claims, Dormant, Evidence, Gates};
+    use UnboundOwner::{Claims, Dormant, Evidence, Gates, Unwired};
     &[
         ("all_tasks_have_label", Claims),
+        ("approval_command_word_expansion", Unwired),
+        ("blocks_direct_provider_launch", Unwired),
         ("claimed_task_source_code_write", Claims),
         ("claims_without_edit_target", Claims),
+        ("command_sets_environment", Unwired),
         ("context_instructions", Claims),
         ("dev_pod_launch_refusal", Dormant),
         ("first_unloaded_instruction", Claims),
+        ("get_touched_file_paths", Unwired),
+        ("git_mutating_mcp_call", Unwired),
+        ("has_active_agent_wait", Unwired),
+        ("has_active_coordination_wait", Unwired),
+        ("has_durable_stop_wait", Unwired),
         ("has_open_tool_error", Evidence),
         ("has_stop_signal", Gates),
+        ("is_argumentless_proxy_tool", Unwired),
+        ("is_current_plan_artifact", Unwired),
+        ("is_discovery_tool", Unwired),
+        ("is_plan_file", Unwired),
+        ("is_tool_unlocked", Unwired),
         ("is_validation_command", Evidence),
+        ("mcp_called", Unwired),
+        ("mcp_failed", Unwired),
+        ("mcp_result_has", Unwired),
+        ("mcp_result_is_null", Unwired),
         ("missing_claimed_task_extra_skills", Claims),
+        ("navigation_requires_index", Unwired),
+        ("normalize_path", Unwired),
         ("outstanding_monolith_paths", Gates),
+        ("paths_written_this_turn", Unwired),
+        ("pending_selection_fence_calls", Unwired),
+        ("plan_write_paths_allowed", Unwired),
+        ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
+        ("remote_fetch_execution", Unwired),
         ("requires_task_for_any_touched_file", Claims),
+        ("schema_lease_key", Unwired),
+        ("shell_command_consumes_code_review", Unwired),
+        ("shell_command_invokes_gcode", Unwired),
+        ("shell_command_runs_ocr_review", Unwired),
         ("skill_fetch_batch_directive", Claims),
         ("skill_fetch_directive", Claims),
+        ("skill_loaded", Unwired),
+        ("task_commit_project_path_allowlist_violation", Unwired),
         ("task_has_no_commits", Claims),
         ("task_label_update_allowed", Claims),
+        ("task_mutation_requires_tasks_skill", Unwired),
         ("task_needs_human_review", Claims),
         ("task_state_in", Claims),
         ("task_type_in", Claims),
+        ("time_in_windows", Unwired),
+        ("tool_call_failed", Unwired),
+        ("tool_call_succeeded", Unwired),
+        ("touches_claude_memory_path", Unwired),
+        ("touches_ui_design_path", Unwired),
         ("wrapped_validation_command", Gates),
     ]
 };
