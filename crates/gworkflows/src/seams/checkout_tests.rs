@@ -473,6 +473,41 @@ fn project_root_resolves_then_finds_only_project_json() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Both links sit below a project, which Python's literal walk upward would find.
+#[cfg(unix)]
+#[test]
+fn project_root_refuses_a_looping_or_unreadable_link() -> std::io::Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join(".gobby"))?;
+    fs::write(root.join(".gobby/project.json"), "{}")?;
+    symlink(root.join("second"), root.join("first"))?;
+    symlink(root.join("first"), root.join("second"))?;
+    let locked = root.join("locked");
+    fs::create_dir(&locked)?;
+    symlink(&root, locked.join("link"))?;
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, CWD, &local, &mut backend);
+
+    let looping = reads.project_root(&root.join("first"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    let unreadable = reads.project_root(&locked.join("link"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
+
+    let refused = |code| {
+        Err(CheckoutReadError::Unavailable(CheckoutReadUnavailable {
+            code,
+            machine_id: Uuid::nil(),
+        }))
+    };
+    assert_eq!(looping, refused(Code::LinkLoop));
+    assert_eq!(unreadable, refused(Code::LinkUnreadable));
+    assert!(backend.is_complete(), "{backend:?}");
+    Ok(())
+}
+
 #[test]
 fn node_project_root_is_the_budgeted_header_root() {
     let request = NodeRequest::Files {
