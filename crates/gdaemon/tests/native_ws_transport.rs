@@ -982,6 +982,7 @@ async fn session_stop_request_preserves_python_bridge_admission_and_fanout() {
         .open(BROWSER, &[], Some(Message::text(ready.to_string())))
         .await;
     let mut browser = Public::upgraded(stream, head, rest).await;
+    browser_leg.welcome(&mut browser).await;
     let (mut operator, mut operator_leg) = h.admit(BROWSER, &[]).await;
     let (mut observer, mut observer_leg) = h.admit(BROWSER, &[]).await;
     wait_connections(&h.broker, 3).await;

@@ -31,7 +31,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::common::fixture_isolation::{
-    ALLOWLIST, FixtureRoot, MACHINE_ID, TEST_HUB_PORT, assert_fixture_isolation, fixture_command,
+    ALLOWLIST, FixtureRoot, MACHINE_ID, assert_fixture_isolation, fixture_command,
 };
 use super::common::{assert_never_dialed, recording_listener};
 
@@ -425,7 +425,7 @@ fn fixture_isolation_refuses_a_leaking_command() {
 
     let other_database = FixtureRoot::new(UNDIALED_URL);
     other_database.write_bootstrap(
-        &UNDIALED_URL.replace(&format!(":{TEST_HUB_PORT}/"), ":5432/"),
+        &UNDIALED_URL.replace(":60892/", ":5432/"),
         &other_database.files_home(),
     );
     assert!(
@@ -444,6 +444,24 @@ fn fixture_isolation_refuses_a_leaking_command() {
             &fixture_command(program, outside_files.path())
         ),
         "a files_home outside the root is refused"
+    );
+}
+
+#[test]
+fn a_fixture_root_on_the_second_test_hub_writes_its_port_into_the_bootstrap() {
+    let run_url = "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_test_undialed";
+    let root = FixtureRoot::new(run_url);
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(root.bootstrap_path()).expect("read the bootstrap"))
+            .expect("the bootstrap is JSON");
+    let database_url = written["database_url"]
+        .as_str()
+        .expect("the bootstrap names a database URL");
+    let parsed: postgres::Config = database_url.parse().expect("the bootstrap URL parses");
+    assert_eq!(
+        parsed.get_ports(),
+        [60893],
+        "the bootstrap keeps the second test hub's port"
     );
 }
 
@@ -715,13 +733,13 @@ fn apply_time_error_exits_and_is_not_sticky() -> Result<()> {
     Ok(())
 }
 
-/// Refuses connections on `port` for `delay`, then relays each one to the test hub.
-fn relay_after(port: u16, delay: Duration) {
+/// Refuses connections on `port` for `delay`, then relays each one to the test hub on `hub_port`.
+fn relay_after(port: u16, hub_port: u16, delay: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(delay);
         let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind the relay");
         for inbound in listener.incoming().flatten() {
-            let Ok(outbound) = TcpStream::connect(("127.0.0.1", TEST_HUB_PORT)) else {
+            let Ok(outbound) = TcpStream::connect(("127.0.0.1", hub_port)) else {
                 continue;
             };
             for (mut from, mut to) in [
@@ -748,7 +766,7 @@ fn postgres_up_during_retry_delays_still_starts() -> Result<()> {
     seed(&mut baseline_only(&run)?, true)?;
     let port = ephemeral_port()?;
     let root = FixtureRoot::through(run.url(), port);
-    relay_after(port, Duration::from_millis(600));
+    relay_after(port, root.hub_port, Duration::from_millis(600));
     let mut boot = boot(&root, "boot");
 
     let seen = wait_accept(&mut boot, root.ports.http);

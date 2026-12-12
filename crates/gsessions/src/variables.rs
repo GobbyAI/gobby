@@ -37,7 +37,7 @@ const SKILL_LISTS: [&str; 3] = [
     "additional_skills",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLES`: only trusted runtime code writes these.
-const RESERVED: [&str; 33] = [
+pub const RESERVED: [&str; 33] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
@@ -73,7 +73,7 @@ const RESERVED: [&str; 33] = [
     "unlocked_tools",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLE_PREFIXES`.
-const RESERVED_PREFIXES: [&str; 4] = [
+pub const RESERVED_PREFIXES: [&str; 4] = [
     "_agent_workspace_",
     "_last_blocked_",
     "edit_write_",
@@ -124,6 +124,14 @@ pub(crate) async fn layered(
         variables.extend(stored);
     }
     Ok(variables)
+}
+
+/// Complete session variable map with defaults and stored overrides.
+pub async fn full_layered_variables(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Map<String, Value>, SessionVariableError> {
+    layered(txn, session_id).await
 }
 
 /// One session variable as Python reads it: the stored value, or its default.

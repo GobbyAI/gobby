@@ -451,6 +451,28 @@ pub fn node_script_or_transfer_scope(input: &Value) -> Value {
     })
 }
 
+/// `{"argv", "cwd", "origin"?}` to how a path-invoked program runs: `null` (native, or a
+/// non-shell interpreter), its execution, or `{"read_error": true}`.
+pub fn path_execution_probe(input: &Value) -> Value {
+    replay(input, default_local, |reads, query, _| {
+        let cwd = text(query, "cwd");
+        match path_execution(
+            reads,
+            &strings(&query["argv"]),
+            Some(Path::new(&cwd)),
+            false,
+        ) {
+            Ok(None) => Value::Null,
+            Ok(Some(execution)) => json!({
+                "script_file": execution.script_file,
+                "script_word": execution.script_word,
+                "pipeline_subshell": execution.pipeline_subshell,
+            }),
+            Err(_) => json!({"read_error": true}),
+        }
+    })
+}
+
 /// Script body length, wrapper depth and per-command budget edges, read through a
 /// scripted hub prefix reader.
 pub fn script_read_limits(input: &Value) -> Value {

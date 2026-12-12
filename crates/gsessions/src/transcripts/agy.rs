@@ -232,7 +232,7 @@ impl Parser {
         let content = text(raw, "content").unwrap_or_default();
         let status = text(raw, "status").unwrap_or("DONE");
         let mut result = json!({"content": content, "agy_status": status, "result_type": kind});
-        let exit_code = command_exit(content);
+        let exit_code = parse_agy_command_exit(content);
         match (status, exit_code) {
             ("RUNNING", _) => {
                 result["status"] = json!("RUNNING");
@@ -256,7 +256,9 @@ impl Parser {
     }
 }
 
-fn command_exit(content: &str) -> Option<i64> {
+/// The exit code an AGY command result states on its own
+/// `The command exited with code N.` line, or `None` when no line states one.
+pub fn parse_agy_command_exit(content: &str) -> Option<i64> {
     super::parser::parse_decimal(COMMAND_EXIT.captures(content)?.get(1)?.as_str())
 }
 
@@ -336,19 +338,25 @@ fn ends_agent_run(arguments: &Map<String, Value>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::command_exit;
+    use super::parse_agy_command_exit;
 
     #[test]
     fn exit_sentence_is_anchored_per_line() {
         assert_eq!(
-            command_exit("text\n\tThe command exited with code -٧.\n"),
+            parse_agy_command_exit("text\n\tThe command exited with code -٧.\n"),
             Some(-7)
         );
-        assert_eq!(command_exit("The command exited with code 0."), Some(0));
         assert_eq!(
-            command_exit("text: The command exited with code 0.\n"),
+            parse_agy_command_exit("The command exited with code 0."),
+            Some(0)
+        );
+        assert_eq!(
+            parse_agy_command_exit("text: The command exited with code 0.\n"),
             None
         );
-        assert_eq!(command_exit("The command exited with code 0.\r\n"), None);
+        assert_eq!(
+            parse_agy_command_exit("The command exited with code 0.\r\n"),
+            None
+        );
     }
 }

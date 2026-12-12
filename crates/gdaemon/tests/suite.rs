@@ -67,8 +67,15 @@ mod ag4_checkouts_admission;
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 
+#[path = "auth_family.rs"]
+mod auth_family;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
+
+#[cfg(unix)]
+#[path = "child_watchdog.rs"]
+mod child_watchdog;
 
 #[path = "cli_contract.rs"]
 mod cli_contract;
@@ -125,6 +132,11 @@ mod http_contracts;
 
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
+mod sessions_readonly;
+mod sessions_reads;
+
+#[path = "sessions_transcripts.rs"]
+mod sessions_transcripts;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;
@@ -179,6 +191,9 @@ mod mcp_gw2_agent;
 
 #[path = "mcp_gw2_harness.rs"]
 mod mcp_gw2_harness;
+
+#[path = "mcp_gw2_native.rs"]
+mod mcp_gw2_native;
 
 #[path = "mcp_gw2_replay.rs"]
 mod mcp_gw2_replay;
@@ -289,6 +304,8 @@ mod recovery_serve;
 #[path = "release_workflow.rs"]
 mod release_workflow;
 
+mod route_fallback;
+
 #[path = "run_modes.rs"]
 mod run_modes;
 
@@ -325,6 +342,25 @@ mod startup_readiness_config;
 #[path = "startup_sequence.rs"]
 #[cfg(unix)]
 mod startup_sequence;
+
+#[path = "tasks_read.rs"]
+mod tasks_read;
+
+mod terminal_family_inventory;
+#[cfg(unix)]
+mod terminal_family_tools;
+mod terminal_family_writes;
+mod terminal_family_ws;
+
+#[path = "ui_dispatch.rs"]
+mod ui_dispatch;
+
+#[path = "ui_lifecycle.rs"]
+#[cfg(unix)]
+mod ui_lifecycle;
+
+#[cfg(unix)]
+mod webui_replay;
 
 #[path = "waivers.rs"]
 mod waivers;

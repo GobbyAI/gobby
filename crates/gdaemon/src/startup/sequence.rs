@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use gobby_core::family::StartupRecorder;
+use gobby_core::write_fence::WriteFence;
 
 use crate::family_start::{self, Disposition, PrepareInputs, ProcessFamilies, disposition};
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -121,6 +122,19 @@ impl ContentPhase for NativeContentSteps {
         Ok(())
     }
 }
+
+/// The body of an [`AfterAdmissionStep`]: it takes the fence its lifetime admitted with.
+pub type AfterAdmissionFn =
+    dyn Fn(WriteFence) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync;
+
+/// The no-worker form's step after each admission. Its owner puts it in the families'
+/// extensions. The lease's services run it once per admitted lifetime, after the families
+/// activate, under the fence that lifetime admitted with. A worker-form start, a context with
+/// no form and a lifetime with no fence run nothing. Every lifetime runs it again, so it must be
+/// idempotent. Its error is logged and never ends the lifetime. The lease is not heartbeated
+/// while it runs, so a slow step risks the lease.
+#[derive(Clone)]
+pub struct AfterAdmissionStep(pub Arc<AfterAdmissionFn>);
 
 /// Everything [`before_bind`] runs over. `bootstrap_path` has no default: the caller passes the
 /// path it resolved.

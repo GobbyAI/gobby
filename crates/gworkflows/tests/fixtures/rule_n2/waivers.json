@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "rule-engine.command-match.stdin-fed-shell",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "The native command matcher treats a shell reading piped or process-substituted text as a stdin-fed launch, and matches rule command patterns against that text, where Python's command_patterns_match does not.",
+      "decision": "#26018",
+      "replacement": "Stricter only: the native matcher blocks more and never less."
+    },
+    {
+      "id": "rule-engine.command-match.case-insensitive-backreference",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "Rust refuses to compile a user pattern whose numbered or named backreference sits under case-insensitive matching (global, inline or scoped i, including (?ai)), with a visible error naming the pattern and the reason; Python's re compared the reference case-insensitively.",
+      "decision": "#26018",
+      "replacement": "Stricter only: a refused pattern blocks and never exempts, so a native refusal never allows a call Python blocked and never grants an exemption Python withheld. A case-sensitive backreference compiles and matches as in Python."
+    },
+    {
+      "id": "shell-execution.script-header-cut-line",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "A script whose first line has no newline within the 512-byte header read is opaque, where Python judged the cut line. A native executable header and a first line the read holds whole read as in Python.",
+      "decision": "#26018",
+      "replacement": "Stricter only: an opaque script proves nothing about its program, so the native reading never allows a call Python blocked."
+    },
+    {
+      "id": "provider-launch.inline-python-parse-refusal",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "The native launch guard refuses `python -c` source that Ruff (Python 3.14 grammar) cannot parse, with the typed reason, where Python's guard allowed a CPython SyntaxError. Fed-stdin sources keep Python's reading, so a fed source Ruff rejects is allowed as Python allows a SyntaxError; a CPython-valid source Ruff wrongly rejected would be allowed too. A trailing unexpanded shell expansion after a launch call in a fed-stdin body parses as a syntax error and is allowed (task 26203).",
+      "decision": "#26018",
+      "replacement": "Stricter only: the native guard blocks more and never less."
+    },
+    {
+      "id": "provider-launch.zsh-short-loops",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "The native launch guard reads zsh short loops (repeat WORD command; for/foreach NAME... (LIST) command) through to the command they run, for its command words and its stdin-consumer reads, up to 24 nested prefixes; a 25th refuses at the launch depth bound. Python read through one for/foreach loop at the head of a command and no repeat loop or nested loop.",
+      "decision": "#26018",
+      "replacement": "Stricter only: the native guard blocks more and never less."
+    },
+    {
+      "id": "normalize.structured-mutation-path-depth",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "The native structured-mutation path walk reads a tool payload's paths at every nesting depth (array items, changes, content and nested payload fields) in Python's recursive pre-order, so canonical_file_paths carries them. Python walked through depth 6 and dropped paths nested deeper.",
+      "decision": "#26018",
+      "replacement": "Stricter only: the native walk reports every path Python reported, in the same order, and the deeper paths Python dropped."
+    },
+    {
+      "id": "normalize.mcp-unwrap-depth",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "Native MCP tool output unwrapping repeats until no unwrap step applies. Each step parses a JSON object held in a string inside the current value, so the loop ends. Python stopped after 8 steps and returned the value still wrapped.",
+      "decision": "#26018",
+      "replacement": "Mixed: deep chains read as their payload does shallow. Rules see the innermost semantic payload where Python left it wrapped past 8 steps. A block rule keyed on payload fields now blocks a deep chain that Python let through (stricter). An exemption keyed on a payload field now applies to a deep chain where Python did not apply it (looser), exactly as it applies to the same payload sent shallow, so wrapping deeper gains nothing. Outputs Python unwrapped within 8 steps are unchanged."
+    },
+    {
+      "id": "checkout.hub-link-loop",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "A hub-local path whose resolution meets a symbolic link loop is an unavailable checkout read with code LinkLoop. Python's non-strict Path.resolve kept the looping name literally, so a write through a loop read as outside the project or as in it with a known scope, a loop in a .git marker, gitdir target or commondir read as no shared repository, a Git root probe through a loop named the enclosing checkout, and a uv project reached through a loop read as proven. Chains without a loop resolve as Python resolves them, past 40 links. A component whose lstat is denied (EACCES: its parent cannot be searched, so whether it is a link is unknown), or a known link whose readlink fails, is unavailable with code LinkUnreadable, where Python kept the name and read a link into the project under a mode-000 directory as outside it. ENOENT, ENOTDIR and ENAMETOOLONG keep the name as Python does.",
+      "decision": "#26018",
+      "replacement": "Stricter only: a write whose target, project root or cwd meets a loop or an unreadable component (EACCES) is an in-project mutation of unknown scope; a Git command whose checkout probe meets either is refused; a Bash command whose event cwd meets either is refused, whatever the command; a uv project whose directory meets either is unproven; an unreadable or looping Git metadata file (.git marker or commondir) leaves the scope unknown, where Python read it as no checkout or no commondir; a .git marker link whose chain the kernel's stat rejects (ELOOP past its link limit) but which resolves to a gitdir directory or gitdir file leaves the scope unknown, where Python read it as no checkout."
+    }
+  ]
+}

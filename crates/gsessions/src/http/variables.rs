@@ -16,7 +16,7 @@ use super::mutations::{
     PREFIX, body_fields, body_value, bool_error, error, lax_bool, resolve, text_error, unavailable,
     unprocessable,
 };
-use super::{admit, detail, internal_error, json_response};
+use super::{Stopped, admit, detail, internal_error, json_response};
 use crate::family::SessionsHost;
 use crate::refs::{python_uuid, resolve_project, resolve_session_ref};
 use crate::variables::{VariableScope, VariableWrite, layered, set_variable, step_variables};
@@ -67,7 +67,7 @@ async fn decoded(
     body: Body,
     check: impl FnOnce(&Map<String, Value>) -> Option<Value>,
     last: impl FnOnce(&Map<String, Value>) -> Option<Value>,
-) -> Result<(Map<String, Value>, VariableScope), Response<Body>> {
+) -> Result<(Map<String, Value>, VariableScope), Stopped> {
     let bytes = to_bytes(body, usize::MAX)
         .await
         .map_err(|_| internal_error())?;
@@ -94,17 +94,17 @@ async fn decoded(
             Err(unprocessable(errors))
         }
     });
-    validated.map_err(|(status, body)| json_response(status, &body))
+    validated.map_err(|(status, body)| Box::new(json_response(status, &body)))
 }
 
 /// The session an agent reaches now: the one its live run is mutually bound to in the claimed
 /// project, or else the claimed session. A reference to any other session is refused.
-async fn bound(pool: &Pool, claims: &AgentClaims, reference: &str) -> Result<Uuid, Response<Body>> {
+async fn bound(pool: &Pool, claims: &AgentClaims, reference: &str) -> Result<Uuid, Stopped> {
     let refused = || {
-        detail(
+        Box::new(detail(
             StatusCode::FORBIDDEN,
             "Session does not match agent capability",
-        )
+        ))
     };
     let (Some(claimed), Some(project)) = (
         python_uuid(&claims.session_id),
@@ -141,7 +141,7 @@ async fn bound(pool: &Pool, claims: &AgentClaims, reference: &str) -> Result<Uui
 
 /// The run an agent names must be live and its caller's own. An agent that names none must
 /// have no active run.
-async fn check_run(pool: &Pool, claims: &AgentClaims, caller: Uuid) -> Result<(), Response<Body>> {
+async fn check_run(pool: &Pool, claims: &AgentClaims, caller: Uuid) -> Result<(), Stopped> {
     let named = claims.agent_run_id.is_some();
     let run = claims.agent_run_id.as_deref().and_then(python_uuid);
     let active: bool = pool
@@ -159,13 +159,19 @@ async fn check_run(pool: &Pool, claims: &AgentClaims, caller: Uuid) -> Result<()
         .get(0);
     match (named, active) {
         (true, true) | (false, false) => Ok(()),
-        (true, false) => Err(detail(StatusCode::FORBIDDEN, "Invalid agent run identity")),
-        (false, true) => Err(detail(StatusCode::FORBIDDEN, "Missing agent run identity")),
+        (true, false) => Err(Box::new(detail(
+            StatusCode::FORBIDDEN,
+            "Invalid agent run identity",
+        ))),
+        (false, true) => Err(Box::new(detail(
+            StatusCode::FORBIDDEN,
+            "Missing agent run identity",
+        ))),
     }
 }
 
 /// The target session, or the resolver's refusal as the route's answer.
-async fn target(pool: &Pool, headers: &HeaderMap, reference: &str) -> Result<Uuid, Response<Body>> {
+async fn target(pool: &Pool, headers: &HeaderMap, reference: &str) -> Result<Uuid, Stopped> {
     // The project a bare `#N` is read in, by ID or name.
     let project = ["x-gobby-project-id", "x-gobby-caller-project-id"]
         .iter()
@@ -185,8 +191,12 @@ async fn target(pool: &Pool, headers: &HeaderMap, reference: &str) -> Result<Uui
         })
         .await
         .map_err(|_| internal_error())?;
-    resolved
-        .map_err(|error| json_response(StatusCode::OK, &json!({"success": false, "error": error})))
+    resolved.map_err(|error| {
+        Box::new(json_response(
+            StatusCode::OK,
+            &json!({"success": false, "error": error}),
+        ))
+    })
 }
 
 async fn get<S: SessionsHost>(
@@ -197,7 +207,7 @@ async fn get<S: SessionsHost>(
     let (parts, body) = request.into_parts();
     get_answer(&host, &reference, &parts, body)
         .await
-        .unwrap_or_else(|refused| refused)
+        .unwrap_or_else(|refused| *refused)
 }
 
 async fn get_answer<S: SessionsHost>(
@@ -205,7 +215,7 @@ async fn get_answer<S: SessionsHost>(
     reference: &str,
     parts: &Parts,
     body: Body,
-) -> Result<Response<Body>, Response<Body>> {
+) -> Result<Response<Body>, Stopped> {
     let agent = agent(parts).map_err(Refusal::into_response)?;
     let (body, scope) = decoded(
         &parts.headers,
@@ -286,7 +296,7 @@ async fn set<S: SessionsHost>(
     let (parts, body) = request.into_parts();
     set_answer(&host, &reference, &parts, body)
         .await
-        .unwrap_or_else(|refused| refused)
+        .unwrap_or_else(|refused| *refused)
 }
 
 async fn set_answer<S: SessionsHost>(
@@ -294,7 +304,7 @@ async fn set_answer<S: SessionsHost>(
     reference: &str,
     parts: &Parts,
     body: Body,
-) -> Result<Response<Body>, Response<Body>> {
+) -> Result<Response<Body>, Stopped> {
     let agent = agent(parts).map_err(Refusal::into_response)?;
     let (mut body, scope) = decoded(
         &parts.headers,
@@ -304,7 +314,7 @@ async fn set_answer<S: SessionsHost>(
     )
     .await?;
     let (Some(services), Some(definitions)) = (host.session_services(), host.definitions()) else {
-        return Err(unavailable());
+        return Err(Box::new(unavailable()));
     };
     let pool = services.pool();
     // Admission has held an agent's identity headers to its claims, and refuses a session
@@ -316,7 +326,7 @@ async fn set_answer<S: SessionsHost>(
             (Some(bound), bound.to_string())
         }
         None if parts.headers.contains_key(WRAPPER_HEADER) => {
-            return Err(session_required(&parts.headers));
+            return Err(Box::new(session_required(&parts.headers)));
         }
         None => (None, reference.to_owned()),
     };
@@ -330,7 +340,7 @@ async fn set_answer<S: SessionsHost>(
     };
     match set_variable(pool, definitions.as_ref(), caller, write).await {
         Ok(answer) => Ok(json_response(StatusCode::OK, &answer)),
-        Err(_) => Err(internal_error()),
+        Err(_) => Err(Box::new(internal_error())),
     }
 }
 

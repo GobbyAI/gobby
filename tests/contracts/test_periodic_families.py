@@ -149,9 +149,10 @@ def owner_of(
 
 @dataclass(frozen=True)
 class Scheduled:
-    """This generation's segment plans, as ``periodic.schedule`` returned them."""
+    """This generation's segment plans and first runs, as ``periodic.schedule`` returned them."""
 
     plans: dict[str, tuple[int, ...]]
+    first_runs_ms: dict[str, int]
 
     async def run_attempt(self, group: str, seq: int) -> list[dict[str, Any]]:
         """Run attempt ``seq`` of ``group`` segment by segment; return each ``finished``."""
@@ -186,7 +187,8 @@ async def scheduled(owner: object) -> AsyncIterator[Scheduled]:
             plans={
                 entry["group"]: tuple(segment["segment"] for segment in entry["segments"])
                 for entry in groups
-            }
+            },
+            first_runs_ms={entry["group"]: entry["first_run_ms"] for entry in groups},
         )
     finally:
         await runtime.close_current()
@@ -667,15 +669,16 @@ def code_index_config(*, enabled: bool = True) -> DaemonConfig:
     )
 
 
-async def original_code_index_calls(iterations: int) -> list[list[str]]:
-    """The storage callees each iteration of the original maintenance loop makes."""
+async def original_code_index_waits(waits: int) -> list[tuple[float, list[str]]]:
+    """Each wait of the original maintenance loop: its seconds and the storage callees since
+    the previous wait."""
     context = CodeIndexContext()
-    per_iteration: list[list[str]] = []
+    per_wait: list[tuple[float, list[str]]] = []
 
-    async def sleep(_seconds: float) -> None:
-        per_iteration.append(list(context.calls))
+    async def sleep(seconds: float) -> None:
+        per_wait.append((seconds, list(context.calls)))
         context.calls.clear()
-        if len(per_iteration) >= iterations:
+        if len(per_wait) >= waits:
             raise LoopStopped
 
     with mock.patch.object(code_index_maintenance, "asyncio", asyncio_with_sleep(sleep)):
@@ -684,7 +687,36 @@ async def original_code_index_calls(iterations: int) -> list[list[str]]:
                 cast(Any, context),
                 interval=CODE_INDEX_INTERVAL_SECONDS,
             )
-    return per_iteration
+    return per_wait
+
+
+async def original_code_index_calls(iterations: int) -> list[list[str]]:
+    """The storage callees each iteration of the original maintenance loop makes.
+
+    The loop waits one interval before its first pass, so an iteration is the pass that
+    runs after a wait.
+    """
+    return [calls for _seconds, calls in (await original_code_index_waits(iterations + 1))[1:]]
+
+
+async def test_the_original_loop_waits_one_interval_before_its_first_pass() -> None:
+    first, second = await original_code_index_waits(2)
+
+    assert first == (CODE_INDEX_INTERVAL_SECONDS, [])
+    assert second[0] == CODE_INDEX_INTERVAL_SECONDS
+    assert "list_indexed_projects" in second[1]
+
+
+async def test_code_index_maintenance_first_runs_one_interval_after_the_schedule() -> None:
+    owner = owner_of(config=code_index_config(), code_indexer=CodeIndexContext())
+    cadence = loop_list_group(CODE_INDEX)["cadence"]
+
+    async with scheduled(owner) as plan:
+        first_run_ms = plan.first_runs_ms[CODE_INDEX]
+
+    assert first_run_ms == CODE_INDEX_INTERVAL_SECONDS * 1000
+    assert cadence["first_run"] == "delay"
+    assert cadence["first_run_ms"] == cadence["next_ms"]
 
 
 async def test_code_index_maintenance_runs_one_pass_per_iteration() -> None:

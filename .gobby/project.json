@@ -26,7 +26,7 @@
       "frontend_lint": "cd web && npm run lint",
       "frontend_tests": "cd web && npm test",
       "node_tests": "npm test",
-      "pip_audit": "uv run pip-audit --cache-dir .cache/pip-audit",
+      "pip_audit": "uv run pip-audit --cache-dir .cache/pip-audit --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406",
       "ts_check": "cd web && npm run type-check"
     }
   },

@@ -240,7 +240,8 @@ def bootstrap_from_mapping(
 
     return BootstrapConfig(
         daemon_port=daemon_port,
-        bind_host=bind_host,
+        # A resolver could answer the raw spelling of a loopback host with another address.
+        bind_host=_loopback_host(bind_host) or bind_host,
         websocket_port=_parse_int(
             data.get("websocket_port", BootstrapConfig.websocket_port), "websocket_port"
         ),
@@ -295,15 +296,21 @@ def _parse_yaml_bool(value: object, field_name: str) -> bool:
     raise BootstrapConfigError(f"{field_name} must be a boolean")
 
 
-def is_loopback_host(host: str) -> bool:
-    """True for `localhost` or a loopback IP literal, bracketed or not."""
+def _loopback_host(host: str) -> str | None:
+    """Return the `localhost` or loopback IP literal that `host` spells, or None."""
     stripped = host.strip()
     if stripped.lower() == "localhost":
-        return True
+        return stripped
+    literal = stripped.removeprefix("[").removesuffix("]")
     try:
-        return ipaddress.ip_address(stripped.removeprefix("[").removesuffix("]")).is_loopback
+        return literal if ipaddress.ip_address(literal).is_loopback else None
     except ValueError:
-        return False
+        return None
+
+
+def is_loopback_host(host: str) -> bool:
+    """True for `localhost` or a loopback IP literal, bracketed or not."""
+    return _loopback_host(host) is not None
 
 
 def _parse_front_door(value: object, bind_host: str) -> FrontDoorConfig:

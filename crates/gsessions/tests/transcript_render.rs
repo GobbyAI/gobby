@@ -241,6 +241,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
                             .unwrap_or(limit),
                         max_span: request["max_span"].as_u64().or(case["max_span"].as_u64()),
                     },
+                    Some(&home.0.join("cache")),
                     fixed_clock,
                 ))?;
                 let mut actual = serde_json::to_value(result)?;
@@ -264,6 +265,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
                             WindowOrder::Tail
                         },
                     },
+                    Some(&home.0.join("cache")),
                     fixed_clock,
                 ))?;
                 let mut actual = serde_json::to_value(result)?;
@@ -312,6 +314,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
             order: WindowOrder::Tail,
             max_span: None,
         },
+        Some(&home.0.join("cache")),
     ))?;
     let mut expected_window = invalid["window"].clone();
     expected_window
@@ -399,6 +402,7 @@ fn assert_gzip_windows(home: &Path, manifest: &Value, case: &Value) -> Result<()
                 order: WindowOrder::Tail,
                 max_span: None,
             },
+            Some(&home.join("cache")),
             fixed_clock,
         ))?;
         let mut actual = serde_json::to_value(&result)?;
@@ -435,6 +439,7 @@ fn assert_gzip_windows(home: &Path, manifest: &Value, case: &Value) -> Result<()
                 },
                 max_span: None,
             },
+            Some(&home.join("cache")),
             fixed_clock,
         ))?;
         let mut actual = serde_json::to_value(result)?;
