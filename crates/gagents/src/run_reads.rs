@@ -2,13 +2,14 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::time::SystemTime;
 
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use uuid::Uuid;
 
-use crate::run_store::{RunCandidateRead, RunCandidates};
+use crate::run_store::{RunCandidateRead, RunCandidates, RunCursor};
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus};
 
 /// List metadata without any raw capture or prompt content.
@@ -91,30 +92,51 @@ pub async fn read_run_summary(
     .await
 }
 
-/// Read joined list metadata through the supplied candidate reader: the candidates and their
-/// sessions from one snapshot, the parent session's project applied before the newest-first
-/// order and the limit.
+/// Page newest-first run candidates and join session metadata in one snapshot.
+///
+/// Apply the project filter to each batch and advance from its last unfiltered row.
+/// Stop at the requested limit or a short batch, then read the retained child statuses.
 pub async fn read_run_list(
     pool: &Pool,
     candidates: &impl RunCandidateRead,
-    selector: &RunCandidates,
+    status: Option<RunStatus>,
     project: Option<Uuid>,
     limit: usize,
+    batch: NonZeroUsize,
 ) -> Result<Vec<JoinedRunSummary>, RunReadError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     pool.read_snapshot(async |tx| {
-        let mut rows = candidates.run_candidates(tx, selector).await?;
-        if let Some(project) = project {
-            let parents: Vec<Uuid> = rows.iter().map(|row| row.parent_session_id).collect();
-            let in_project: HashSet<Uuid> =
-                session_rows(tx, SessionSelector::SessionIds(&parents), RowLock::None)
-                    .await?
-                    .into_iter()
-                    .filter(|session| session.project_id == project)
-                    .map(|session| session.id)
-                    .collect();
-            rows.retain(|row| in_project.contains(&row.parent_session_id));
+        let mut selector = RunCandidates {
+            status,
+            after: None,
+            batch,
+        };
+        let mut rows = Vec::new();
+        loop {
+            let mut page = candidates.run_candidates(tx, &selector).await?;
+            let exhausted = page.len() < batch.get();
+            selector.after = page.last().map(|row| RunCursor {
+                created_at: row.created_at,
+                id: row.id,
+            });
+            if let Some(project) = project {
+                let parents: Vec<Uuid> = page.iter().map(|row| row.parent_session_id).collect();
+                let in_project: HashSet<Uuid> =
+                    session_rows(tx, SessionSelector::SessionIds(&parents), RowLock::None)
+                        .await?
+                        .into_iter()
+                        .filter(|session| session.project_id == project)
+                        .map(|session| session.id)
+                        .collect();
+                page.retain(|row| in_project.contains(&row.parent_session_id));
+            }
+            rows.extend(page);
+            if rows.len() >= limit || exhausted {
+                break;
+            }
         }
-        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
         rows.truncate(limit);
         let children: Vec<Uuid> = rows.iter().filter_map(|row| row.child_session_id).collect();
         let statuses: HashMap<Uuid, Option<String>> =
@@ -124,12 +146,12 @@ pub async fn read_run_list(
                 .map(|session| (session.id, session.status))
                 .collect();
         Ok(rows
-            .iter()
-            .map(|row| JoinedRunSummary {
-                run: summary(row),
-                child_status: row
+            .into_iter()
+            .map(|run| JoinedRunSummary {
+                child_status: run
                     .child_session_id
                     .and_then(|child| statuses.get(&child).cloned().flatten()),
+                run,
             })
             .collect())
     })
