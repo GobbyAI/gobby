@@ -21,6 +21,7 @@ use uuid::Uuid;
 const CALL_TOOL: &str = "mcp__gobby__call_tool";
 const SET_VARIABLE: &str = "mcp__gobby__set_variable";
 const END_RUN: &str = "gobby-agents:end_agent_run";
+const CLAIM: &str = "gobby-tasks:claim_task";
 /// The one terminal-control tool these tests declare.
 const TERMINAL_TOOL: &str = "steer_pane";
 const BLOCKED: &str = "\nThis capability is unavailable for the rest of the 'polish' step. Abandon \
@@ -34,6 +35,8 @@ type Answer = Result<StepOutcome, DriverError>;
 #[derive(Debug)]
 struct Call {
     data: Value,
+    metadata: Value,
+    session: Option<Uuid>,
     rules: StepRules,
     stored: StoredSeat,
 }
@@ -42,6 +45,8 @@ struct Call {
 fn call(tool: &str, input: Value, rules: StepRules) -> Call {
     Call {
         data: json!({"tool_name": tool, "tool_input": input}),
+        metadata: json!({}),
+        session: Some(CALLER),
         rules,
         stored: StoredSeat::unreadable(),
     }
@@ -69,7 +74,7 @@ fn bound(closed: bool) -> StoredSeat {
             id: Uuid::from_u128(40).to_string(),
             project_id: PROJECT.to_string(),
             seq_num: Some(40),
-            path: None,
+            path: Some("12.40".to_owned()),
             closed,
             claimed_by: None,
         }),
@@ -102,6 +107,13 @@ fn mcp(allowed: &[&str]) -> StepRules {
     }
 }
 
+fn mcp_blocking(blocked: &[&str]) -> StepRules {
+    StepRules {
+        blocked_mcp_tools: names(blocked),
+        ..step()
+    }
+}
+
 fn idle(rules: StepRules) -> StepRules {
     StepRules {
         idle: true,
@@ -129,6 +141,29 @@ fn blocked(tool: &str) -> Answer {
     ))
 }
 
+fn unlisted_mcp(target: &str, allowed: &str) -> Answer {
+    denied(&format!(
+        "MCP tool '{target}' is not allowed in the 'polish' step.\n\
+         Allowed MCP tools: {allowed}{BLOCKED}"
+    ))
+}
+
+fn blocked_mcp(target: &str) -> Answer {
+    denied(&format!(
+        "MCP tool '{target}' is blocked in the 'polish' step.{BLOCKED}"
+    ))
+}
+
+fn runtime_variable(name: &str) -> Answer {
+    denied(&format!(
+        "Variable '{name}' is managed by the step workflow runtime.\n\
+         Abandon only this write to variable '{name}' in the 'polish' step; set_variable remains \
+         available for other permitted variables. Continue with an allowed operation and do not \
+         retry this variable write. Repeating an identical denial three times ends an autonomous \
+         run in a terminal blocked state."
+    ))
+}
+
 /// Checks every row and reports all of them, at the calling test's line. The event carries no
 /// tool data, so an answer can only come from the current `data`.
 #[track_caller]
@@ -144,13 +179,14 @@ fn assert_answers(rows: Vec<(Call, Answer)>) {
         let case = format!("{call:?}");
         let mut hook = event(SessionSource::Claude);
         hook.event_type = HookEventType::BeforeTool;
+        hook.metadata = call.metadata.as_object().expect("metadata").clone();
         let active = ActiveStep {
             agent_name: "quartz".to_owned(),
             rules: call.rules,
         };
         let input = EnforcementInput {
             event: &hook,
-            session_id: Some(CALLER),
+            session_id: call.session,
             project: PassProject::Project(PROJECT),
             tool_classes: &classes,
             data: call.data.as_object().expect("fixture data"),
@@ -170,6 +206,14 @@ fn native_lists_restrict_the_step() {
     let blocking = |tools: &[&str]| StepRules {
         blocked_tools: names(tools),
         ..step()
+    };
+    let wrapper = |tool: &str| {
+        denied(&format!(
+            "Tool '{tool}' is not allowed in the 'polish' step.\n\
+             Allowed tools: Read\n\
+             Tool '{tool}' is an execution wrapper. Call mcp__gobby__call_tool directly instead \
+             of the wrapper.{BLOCKED}"
+        ))
     };
     let poll = "get_command_or_subagent_output";
     let mut rows = Vec::new();
@@ -203,13 +247,9 @@ fn native_lists_restrict_the_step() {
         (
             "sample_js_repl",
             native(&["Read"]),
-            denied(&format!(
-                "Tool 'sample_js_repl' is not allowed in the 'polish' step.\n\
-                 Allowed tools: Read\n\
-                 Tool 'sample_js_repl' is an execution wrapper. Call mcp__gobby__call_tool \
-                 directly instead of the wrapper.{BLOCKED}"
-            )),
+            wrapper("sample_js_repl"),
         ),
+        ("Cua_Repl", native(&["Read"]), wrapper("Cua_Repl")),
         (poll, native(&["Read"]), ADMIT),
         (poll, blocking(&[poll]), blocked(poll)),
         ("ToolSearch", blocking(&["ToolSearch"]), ADMIT),
@@ -223,27 +263,26 @@ fn native_lists_restrict_the_step() {
     assert_answers(rows);
 }
 
-/// :561-588: a native write to a runtime-owned name is refused whatever the lists say. Any other
-/// native write passes them.
+/// :561-588: a native write to a runtime-owned name is refused whatever the lists say, in an idle
+/// step too. Any other native write passes them.
 #[test]
 fn native_runtime_variable_write_is_refused() {
-    let refused = |name: &str| {
-        denied(&format!(
-            "Variable '{name}' is managed by the step workflow runtime.\n\
-             Abandon only this write to variable '{name}' in the 'polish' step; set_variable \
-             remains available for other permitted variables. Continue with an allowed operation \
-             and do not retry this variable write. Repeating an identical denial three times ends \
-             an autonomous run in a terminal blocked state."
-        ))
-    };
     assert_answers(vec![
         (
             call(SET_VARIABLE, json!({"name": "project_policy"}), native(&[])),
-            refused("project_policy"),
+            runtime_variable("project_policy"),
+        ),
+        (
+            call(
+                SET_VARIABLE,
+                json!({"name": "project_policy"}),
+                idle(native(&["set_variable"])),
+            ),
+            runtime_variable("project_policy"),
         ),
         (
             call("set_variable", json!({"variable": "_agent_type"}), step()),
-            refused("_agent_type"),
+            runtime_variable("_agent_type"),
         ),
         (
             call(SET_VARIABLE, json!({"name": "sample_note"}), native(&[])),
@@ -362,8 +401,337 @@ fn ending_the_run_stays_reachable() {
     assert_answers(rows);
 }
 
-/// A failed read refuses the call; it is never a missing task or session. An exception on the
-/// target alone is an answer: the reference names no single session (`abc` above).
+/// :698-772, :805-834: a proxy call meets the native lists, then the MCP block list, then the MCP
+/// allowlist, by exact `server:tool` or `server:*`. Discovery and terminal control pass both MCP
+/// lists, and a call that names no target is left to the proxy to refuse.
+#[test]
+fn mcp_lists_restrict_the_step() {
+    let steer = format!("notes:{TERMINAL_TOOL}");
+    let mut rows = Vec::new();
+    for (target, rules, answer) in [
+        ("notes:erase", step(), ADMIT),
+        ("notes:erase", mcp(&["notes:erase"]), ADMIT),
+        ("notes:erase", mcp(&["notes:*"]), ADMIT),
+        (
+            "notes:erase",
+            mcp(&["notes:er*", "maps:*"]),
+            unlisted_mcp("notes:erase", "notes:er*, maps:*"),
+        ),
+        (
+            "notes-old:erase",
+            mcp(&["notes:*"]),
+            unlisted_mcp("notes-old:erase", "notes:*"),
+        ),
+        ("notes:erase", mcp(&[]), unlisted_mcp("notes:erase", "")),
+        (
+            "notes:erase",
+            mcp_blocking(&["notes:erase"]),
+            blocked_mcp("notes:erase"),
+        ),
+        (
+            "notes:erase",
+            mcp_blocking(&["notes:*"]),
+            blocked_mcp("notes:erase"),
+        ),
+        ("notes:erase", mcp_blocking(&["notes:read_note"]), ADMIT),
+        (
+            "notes:erase",
+            StepRules {
+                blocked_mcp_tools: names(&["notes:*"]),
+                ..mcp(&["notes:erase"])
+            },
+            blocked_mcp("notes:erase"),
+        ),
+        ("notes:list_tools", mcp_blocking(&["notes:*"]), ADMIT),
+        (steer.as_str(), mcp_blocking(&["notes:*"]), ADMIT),
+        (":erase", mcp(&[]), ADMIT),
+        ("notes:", mcp(&[]), ADMIT),
+        (
+            "notes:erase",
+            native(&["Read"]),
+            unlisted(CALL_TOOL, "Read"),
+        ),
+    ] {
+        rows.push((proxied(target, json!({}), rules, plain()), answer));
+    }
+    let undecodable = |rules: StepRules| Call {
+        data: json!({
+            "tool_name": CALL_TOOL,
+            "tool_input_error": {"field": "tool_input", "code": "invalid_json"},
+        }),
+        stored: plain(),
+        ..call(CALL_TOOL, json!(null), rules)
+    };
+    let untargeted = || {
+        denied(&format!(
+            "call_tool arguments arrived as undecodable JSON, so the MCP target can't be checked \
+             against the 'polish' step's MCP restrictions.{BLOCKED}"
+        ))
+    };
+    rows.extend([
+        (undecodable(mcp(&["notes:*"])), untargeted()),
+        (undecodable(mcp_blocking(&["notes:erase"])), untargeted()),
+        (undecodable(step()), ADMIT),
+    ]);
+    assert_answers(rows);
+}
+
+/// :836-868: a proxy write to a runtime-owned name is refused after the allowlist, even when the
+/// call names no server.
+#[test]
+fn proxy_runtime_variable_write_is_refused() {
+    const WRITE: &str = "notes:set_variable";
+    let reserved = || json!({"name": "project_policy", "value": 1});
+    let note = json!({"name": "sample_note"});
+    assert_answers(vec![
+        (
+            proxied(WRITE, reserved(), step(), plain()),
+            runtime_variable("project_policy"),
+        ),
+        (
+            proxied(WRITE, reserved(), mcp(&["notes:erase"]), plain()),
+            unlisted_mcp(WRITE, "notes:erase"),
+        ),
+        (
+            proxied(":set_variable", reserved(), step(), plain()),
+            runtime_variable("project_policy"),
+        ),
+        (proxied(WRITE, note, step(), plain()), ADMIT),
+    ]);
+}
+
+/// :55-82, :797-803: handoff, memory and parent messages, and registered read-only tools, pass
+/// the MCP allowlist. The block list still refuses them.
+#[test]
+fn exempt_mcp_calls_pass_the_allowlist() {
+    const SEND: &str = "gobby-agents:send_message";
+    let read_only = || StoredSeat {
+        read_only: true,
+        ..plain()
+    };
+    let mut rows = Vec::new();
+    for target in [
+        "gobby-sessions:set_handoff",
+        "gobby-sessions:get_handoff",
+        "gobby-sessions:feedback",
+        "gobby-memory:search_memories",
+        "gobby-memory:get_memory",
+        "gobby-memory:review_task_memories",
+    ] {
+        rows.push((proxied(target, json!({}), mcp(&[]), plain()), ADMIT));
+        rows.push((
+            proxied(target, json!({}), mcp_blocking(&[target]), plain()),
+            blocked_mcp(target),
+        ));
+    }
+    for (arguments, admitted) in [
+        (json!({}), true),
+        (json!({"target": null}), true),
+        (json!({"target": " Parent "}), true),
+        (json!({"target": ""}), true),
+        (json!({"target": "session"}), false),
+        (json!({"target": 1}), false),
+    ] {
+        rows.push((
+            proxied(SEND, arguments, mcp(&[]), plain()),
+            if admitted {
+                ADMIT
+            } else {
+                unlisted_mcp(SEND, "")
+            },
+        ));
+    }
+    rows.extend([
+        (
+            proxied(SEND, json!("{"), mcp(&[]), plain()),
+            Err(DriverError::InputUnavailable),
+        ),
+        (
+            proxied("notes:scan", json!({}), mcp(&[]), read_only()),
+            ADMIT,
+        ),
+        (
+            proxied(
+                "notes:scan",
+                json!({}),
+                mcp_blocking(&["notes:scan"]),
+                read_only(),
+            ),
+            blocked_mcp("notes:scan"),
+        ),
+    ]);
+    assert_answers(rows);
+}
+
+/// :157-204, :774-795: claiming the run's own task passes the allowlist while the task is free or
+/// already the caller's. A short reference is read in the wrapper's project, or else the call's,
+/// and counts only in that task's project.
+#[test]
+fn claiming_the_runs_own_task_passes_the_allowlist() {
+    let own = Uuid::from_u128(40).to_string();
+    let elsewhere = Uuid::from_u128(78).to_string();
+    let held = |claimed_by: Option<Uuid>| {
+        let mut stored = bound(false);
+        if let Some(task) = &mut stored.task {
+            task.claimed_by = claimed_by.map(|id| id.to_string());
+        }
+        stored
+    };
+    // The run's task is in another project than the call.
+    let foreign = || {
+        let mut stored = bound(false);
+        if let Some(task) = &mut stored.task {
+            task.project_id = elsewhere.clone();
+        }
+        stored
+    };
+    let mut rows = Vec::new();
+    for (reference, stored, project, admitted) in [
+        (json!("#40"), foreign(), None, false),
+        (json!("#40"), foreign(), Some(elsewhere.clone()), true),
+        (json!(own), foreign(), None, true),
+        (json!(own), held(None), None, true),
+        (json!("#40"), held(None), None, true),
+        (json!("40"), held(None), None, true),
+        (json!("12.40"), held(None), None, true),
+        (json!("#40"), held(Some(CALLER)), None, true),
+        (json!("#40"), held(None), Some(PROJECT.to_string()), true),
+        (json!(own), held(None), Some(elsewhere.clone()), true),
+        (json!("#40"), held(None), Some(elsewhere.clone()), false),
+        (json!("#41"), held(None), None, false),
+        (json!(40), held(None), None, false),
+        (json!(null), held(None), None, false),
+        (json!("#40"), held(Some(Uuid::from_u128(13))), None, false),
+        (json!("#40"), plain(), None, false),
+    ] {
+        let mut claim = proxied(CLAIM, json!({"task_id": reference}), mcp(&[]), stored);
+        if let Some(project) = project {
+            claim.data["tool_input"]["project_id"] = json!(project);
+        }
+        rows.push((
+            claim,
+            if admitted {
+                ADMIT
+            } else {
+                unlisted_mcp(CLAIM, "")
+            },
+        ));
+    }
+    let reference = json!({"task_id": "#40"});
+    rows.push((
+        proxied(CLAIM, reference, mcp_blocking(&[CLAIM]), held(None)),
+        blocked_mcp(CLAIM),
+    ));
+    assert_answers(rows);
+}
+
+/// Without a session there is no run, bound task or own session, so no exemption applies. Python
+/// never reaches the check then (:367-368).
+#[test]
+fn call_without_a_session_has_no_exemption() {
+    let anonymous = |call: Call| Call {
+        session: None,
+        ..call
+    };
+    let declaration = json!({"name": "seat_idle", "value": true, "session_id": "#12"});
+    assert_answers(vec![
+        (
+            anonymous(Call {
+                stored: StoredSeat::operator(),
+                ..call(SET_VARIABLE, declaration, idle(native(&["Read"])))
+            }),
+            unlisted(SET_VARIABLE, "Read"),
+        ),
+        (
+            anonymous(proxied(END_RUN, json!({}), mcp(&[]), bound(true))),
+            denied(
+                "An exit outside the exit step must list blockers. Call `end_agent_run` with \
+                 `blockers` from step 'polish'.",
+            ),
+        ),
+        (
+            anonymous(proxied(
+                CLAIM,
+                json!({"task_id": "#40"}),
+                mcp(&[]),
+                bound(false),
+            )),
+            unlisted_mcp(CLAIM, ""),
+        ),
+    ]);
+}
+
+/// step_instances.py:45-59: a step its definition no longer has keeps the seat restricted, with
+/// handoff and an explained exit still open.
+#[test]
+fn removed_step_stays_restricted() {
+    let removed = || StepRules::removed("polish");
+    let stuck = json!({"blockers": ["stuck"]});
+    assert_answers(vec![
+        (
+            call("Edit", json!({}), removed()),
+            unlisted("Edit", CALL_TOOL),
+        ),
+        (
+            proxied("notes:erase", json!({}), removed(), plain()),
+            unlisted_mcp("notes:erase", ""),
+        ),
+        (
+            proxied("gobby-sessions:set_handoff", json!({}), removed(), plain()),
+            ADMIT,
+        ),
+        (
+            proxied(END_RUN, stuck, removed(), plain()),
+            Ok(StepOutcome::EarlyExit(Some("polish".to_owned()))),
+        ),
+    ]);
+}
+
+/// :870-889: the step's own before-call handlers are not ported, so an admitted call that has one
+/// gets no answer. A call that never reaches the handlers is answered without them.
+#[test]
+fn pending_before_handler_has_no_answer() {
+    let handled = |target: &str, rules: StepRules| {
+        let (server, tool) = target.split_once(':').expect("server:tool");
+        let handler = json!({"server": server, "tool": tool, "action": "block"});
+        StepRules {
+            on_mcp_before: vec![handler.as_object().expect("handler").clone()],
+            ..rules
+        }
+    };
+    let erase =
+        |rules: StepRules, stored: StoredSeat| proxied("notes:erase", json!({}), rules, stored);
+    // The proxy's second check of one call skips the handlers alone.
+    let duplicate = |rules: StepRules| Call {
+        metadata: json!({"_mcp_proxy_duplicate_before_tool": true}),
+        ..erase(rules, plain())
+    };
+    let read_only = StoredSeat {
+        read_only: true,
+        ..plain()
+    };
+    assert_answers(vec![
+        (
+            erase(handled("notes:erase", step()), plain()),
+            Err(DriverError::SeamUnavailable),
+        ),
+        (erase(handled("notes:scan", step()), plain()), ADMIT),
+        (erase(handled("maps:erase", step()), plain()), ADMIT),
+        (
+            erase(handled("notes:erase", mcp(&["maps:*"])), plain()),
+            unlisted_mcp("notes:erase", "maps:*"),
+        ),
+        (erase(handled("notes:erase", step()), read_only), ADMIT),
+        (duplicate(handled("notes:erase", step())), ADMIT),
+        (
+            duplicate(handled("notes:erase", mcp(&["maps:*"]))),
+            unlisted_mcp("notes:erase", "maps:*"),
+        ),
+    ]);
+}
+
+/// A failed read refuses the call; it is never a missing task, session or registration. An
+/// exception on the target alone is an answer: the reference names no single session (`abc` above).
 #[test]
 fn unreadable_step_state_is_a_typed_error() {
     let mut rows = Vec::new();
@@ -378,10 +746,16 @@ fn unreadable_step_state_is_a_typed_error() {
             failures: [(read, failure)].into(),
             ..StoredSeat::operator()
         };
-        rows.push((
-            proxied(END_RUN, json!({}), mcp(&[]), failing("task")),
-            Err(error),
-        ));
+        for (target, arguments, read) in [
+            (END_RUN, json!({}), "task"),
+            (CLAIM, json!({"task_id": "#40"}), "task"),
+            ("notes:scan", json!({}), "registration"),
+        ] {
+            rows.push((
+                proxied(target, arguments, mcp(&[]), failing(read)),
+                Err(error),
+            ));
+        }
         for read in ["session", "target"] {
             if (read, failure) == ("target", HelperError::Exception) {
                 continue;
