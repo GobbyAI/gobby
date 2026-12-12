@@ -268,7 +268,11 @@ impl NativeLifecycle {
                 .await?;
             let denied = match agent {
                 Some(denial) => Some(denial),
-                None => self.enforcement.step(input).await?.denial,
+                None => {
+                    let verdict = self.enforcement.step(input).await?;
+                    state.absorb(verdict.changes);
+                    verdict.denial
+                }
             };
             if let Some(denial) = denied {
                 if armed {

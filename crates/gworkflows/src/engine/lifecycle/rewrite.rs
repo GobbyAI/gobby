@@ -88,7 +88,9 @@ impl Rewrite<'_> {
         if let Some(denial) = self.enforcement.agent(input, false).await? {
             return Ok(Recheck::EnforcementBlocked(denial.into_response()));
         }
-        if let Some(denial) = self.enforcement.step(input).await?.denial {
+        let verdict = self.enforcement.step(input).await?;
+        state.absorb(verdict.changes);
+        if let Some(denial) = verdict.denial {
             return Ok(Recheck::EnforcementBlocked(denial.into_response()));
         }
 
