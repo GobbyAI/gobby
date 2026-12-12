@@ -4,26 +4,22 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
+use gobby_core::config::regex_cap::{self, KEY as REGEX_CAP_KEY};
 use gobby_core::postgres_pool::{Pool, Transaction as PoolTransaction, TransactionError};
 use serde_json::Value;
-use serde_json::value::RawValue;
 use tokio_postgres::{Error, Row};
 
 use super::BUNDLED_TAG;
 use super::revisions::{database_error, pool_database_error, touch_revision_in_pool};
-use crate::agent_model::python::{integer_text, lax_int, repr};
+use crate::agent_model::python::repr;
 
 const PROJECT_IMPORT_TAG: &str = "project-workflow-import";
-const REGEX_CAP_KEY: &str = "workflow.definition_regex_max_length";
-const DEFAULT_REGEX_CAP: usize = 2048;
 // An unchanged locked JSONB body need not be revalidated against a lowered cap.
 const SELECT_REGEX_CAP: &str = "SELECT (SELECT value FROM config_store WHERE key = $1)
     WHERE NOT EXISTS (
         SELECT 1 FROM rule_definitions
         WHERE id = $2::text::uuid AND definition_json IS NOT DISTINCT FROM $3::text::jsonb
     )";
-// The Python config reader uses json.loads and Pydantic's integer conversion.
-const PYTHON_MAX_INTEGER_DIGITS: usize = 4300;
 
 /// A rule publication and its ownership metadata.
 pub struct RuleWrite<'a> {
@@ -339,10 +335,10 @@ async fn validate_regex_cap_with(
     };
     let raw: Option<String> = row.get(0);
     let cap = match raw {
-        None => DEFAULT_REGEX_CAP,
+        None => regex_cap::DEFAULT,
         Some(raw) => {
             let raw = serde_json::from_str(&raw).map_err(|_| PublishError::CapNotJson)?;
-            parse_regex_cap(raw).map_err(|reason| {
+            regex_cap::parse(raw).map_err(|reason| {
                 PublishError::RegexCap(format!("Invalid value for {REGEX_CAP_KEY}: {reason}"))
             })?
         }
@@ -358,48 +354,6 @@ async fn validate_regex_cap_with(
         }
     }
     Ok(())
-}
-
-fn parse_regex_cap(raw: &RawValue) -> Result<usize, &'static str> {
-    const INVALID_INTEGER: &str = "expected a positive integer";
-    let text = raw.get();
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    if digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        if digits.len() > PYTHON_MAX_INTEGER_DIGITS {
-            return Err("invalid JSON value");
-        }
-        return positive_decimal_cap(text).ok_or(INVALID_INTEGER);
-    }
-
-    let value = serde_json::from_str(text).map_err(|_| INVALID_INTEGER)?;
-    let cap = match &value {
-        Value::String(text) => integer_text(text).and_then(|text| positive_decimal_cap(&text)),
-        // 2^63 is the first positive float outside Pydantic's integer range.
-        Value::Number(number)
-            if number
-                .as_f64()
-                .is_some_and(|n| n >= 9_223_372_036_854_775_808.0) =>
-        {
-            None
-        }
-        _ => lax_int(&value)
-            .ok()
-            .filter(|cap| *cap > 0)
-            .map(|cap| usize::try_from(cap).unwrap_or(usize::MAX)),
-    };
-    cap.ok_or(INVALID_INTEGER)
-}
-
-fn positive_decimal_cap(text: &str) -> Option<usize> {
-    let digits = text
-        .strip_prefix('+')
-        .unwrap_or(text)
-        .trim_start_matches('0');
-    if digits.is_empty() || digits.starts_with('-') || digits.len() > PYTHON_MAX_INTEGER_DIGITS {
-        return None;
-    }
-    // Any positive cap larger than usize already exceeds every Rust string length.
-    Some(digits.parse().unwrap_or(usize::MAX))
 }
 
 /// Collect plain regex fields and caller-extracted literal patterns in document order.
