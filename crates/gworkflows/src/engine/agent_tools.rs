@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use gobby_runtime::pystr;
+use gobby_sessions::variables::{RESERVED, RESERVED_PREFIXES};
 use serde_json::{Map, Value};
 
 use crate::condition::value::{Value as PythonValue, str_value};
@@ -50,53 +51,6 @@ const WORKSPACE_VARIABLES: &[&str] = &[
     "_agent_workspace_epic_dir",
     "_agent_workspace_persistent",
     "_agent_workspace_definition",
-];
-// reserved_variables.py:26-90. Workspace names also match the reserved prefix.
-const RESERVED_VARIABLES: &[&str] = &[
-    "_agent_type",
-    "project_policy",
-    "_authored_merge_commits",
-    "_block_reasons_shown",
-    "_handoff_turn_end_pending",
-    "_agent_srt_socket_root",
-    "consecutive_tool_blocks",
-    "contested_terminal_expiry",
-    "handoff_compact_continue_pending",
-    "handoff_pull_pending",
-    "native_terminal_hosted",
-    "operator_claim_hold",
-    "operator_dirty_path_approvals",
-    "session_dirty_file_checkouts",
-    "session_dirty_files",
-    "session_unclaimed_edits",
-    "git_operation_ownership",
-    "_memory_task_review_records",
-    "_memory_pending_task_reviews",
-    "_memory_review_stop_delivered",
-    "task_edited_file_checkouts",
-    "grok_pending_briefing",
-    "grok_pending_delivery",
-    "grok_pending_turn_context",
-    "listed_servers",
-    "max_consecutive_blocked_tool_attempts",
-    "open_tool_errors",
-    "servers_listed",
-    "step_workflow_complete",
-    "_agent_early_exit_step",
-    "tool_block_pending",
-    "turn_interrupt_initiated",
-    "unlocked_tools",
-    "_agent_blocked_tools",
-    "_agent_blocked_mcp_tools",
-    "is_subagent",
-    "subagent_count",
-    "is_spawned_agent",
-];
-const RESERVED_PREFIXES: &[&str] = &[
-    "_agent_workspace_",
-    "_last_blocked_",
-    "edit_write_",
-    "enforce_",
 ];
 const AGENT_GUIDANCE: &str = "\nAbandon this call and continue with an operation permitted by the agent definition. Do not retry the same denied target. Repeating an identical denial three times ends an autonomous run in a terminal blocked state.";
 
@@ -262,7 +216,7 @@ fn native_variable_refusal(
 }
 
 fn is_reserved(name: &str) -> bool {
-    RESERVED_VARIABLES.contains(&name)
+    RESERVED.contains(&name)
         || RESERVED_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
