@@ -7,8 +7,12 @@ use std::fmt::Debug;
 use std::fs::{self, OpenOptions};
 use std::future::{Future, poll_fn};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -55,6 +59,8 @@ struct FakeHost {
     sleeps: Mutex<Vec<Duration>>,
     omit_session_events: bool,
     ticks: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+    /// The serving machine when it is not `LOCAL`.
+    local: Option<Uuid>,
 }
 
 impl FakeHost {
@@ -82,7 +88,7 @@ impl FakeHost {
 
 impl ProcessorHost for FakeHost {
     fn local_machine(&self) -> Uuid {
-        LOCAL
+        self.local.unwrap_or(LOCAL)
     }
 
     fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>> {
@@ -308,6 +314,198 @@ async fn next_tick(
         .await
         .expect("the processor must schedule a five-second poll")
         .expect("the fake clock must stay connected")
+}
+
+/// A FIFO that records whether a reader opened it. It does not see a stat of the path.
+/// Its watcher never blocks, and it frees any reader waiting in an open.
+#[cfg(unix)]
+struct OpenProbe {
+    path: PathBuf,
+    done: Arc<AtomicBool>,
+    watcher: Option<std::thread::JoinHandle<bool>>,
+}
+
+#[cfg(unix)]
+impl OpenProbe {
+    fn new(path: PathBuf) -> Self {
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo: {made}");
+        let done = Arc::new(AtomicBool::new(false));
+        let (fifo, finished) = (path.clone(), Arc::clone(&done));
+        let watcher = std::thread::spawn(move || {
+            let mut opened = false;
+            loop {
+                // Read first, so the last attempt frees every reader that was already waiting.
+                let last = finished.load(Ordering::SeqCst);
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                {
+                    Ok(_) => opened = true,
+                    // No reader has the FIFO open.
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                    Err(error) => panic!("watch {}: {error}", fifo.display()),
+                }
+                if last {
+                    return opened;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Self {
+            path,
+            done,
+            watcher: Some(watcher),
+        }
+    }
+
+    fn opened(mut self) -> bool {
+        self.done.store(true, Ordering::SeqCst);
+        self.watcher.take().unwrap().join().unwrap()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OpenProbe {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
+}
+
+/// Only a session whose owner is exactly this machine has its transcript opened.
+#[cfg(unix)]
+#[tokio::test]
+async fn processor_refuses_unowned_session_without_opening_transcript() {
+    let remote = Uuid::from_u128(2);
+    for (case, local, owner, class) in [
+        (
+            "remote owner",
+            LOCAL,
+            Some(remote),
+            DomainErrorClass::Forbidden,
+        ),
+        ("unknown session", LOCAL, None, DomainErrorClass::Missing),
+        (
+            "no machine identity",
+            Uuid::nil(),
+            Some(Uuid::nil()),
+            DomainErrorClass::Forbidden,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let probe = OpenProbe::new(dir.path().join("rollout.jsonl"));
+        let path = probe.path.clone();
+        let (tick_started, mut ticks) = mpsc::unbounded_channel();
+        let host = Arc::new(FakeHost {
+            ticks: Some(tick_started),
+            local: Some(local),
+            ..FakeHost::default()
+        });
+        if let Some(machine_id) = owner {
+            host.rows.lock().unwrap().insert(
+                SESSION,
+                ProcessorSession {
+                    machine_id,
+                    source: "codex".to_owned(),
+                    transcript_path: Some(path.clone()),
+                },
+            );
+        }
+        let processor = Processor::new(host.clone(), dir.path().join("cache"));
+
+        let refusal = processor
+            .register(SESSION, &path, "codex")
+            .await
+            .expect_err(case);
+        assert_eq!(refusal.class(), class, "{case}: {refusal:?}");
+        if case == "remote owner" {
+            assert_eq!(
+                refusal.message(),
+                format!(
+                    "Session {SESSION} belongs to remote machine {remote}; local machine is {LOCAL}"
+                )
+            );
+        }
+        assert!(processor.state(SESSION).is_none(), "{case}: registered");
+
+        let reconciled = processor.reconcile_codex_transcript(SESSION).await;
+        if owner.is_some() {
+            assert_eq!(
+                reconciled.expect_err(case).class(),
+                class,
+                "{case}: reconcile"
+            );
+        } else {
+            assert_eq!(
+                observed(reconciled, case),
+                flush_result(false, Some("session is not registered as Codex"))
+            );
+        }
+        assert_eq!(
+            observed(processor.flush(SESSION).await, case),
+            flush_result(false, Some("session is not registered"))
+        );
+        processor.start().await;
+        next_tick(&mut ticks).await.send(()).unwrap();
+        drop(next_tick(&mut ticks).await);
+        processor.stop().await;
+        assert!(host.take_events().is_empty(), "{case}: effects");
+        assert!(!probe.opened(), "{case}: the transcript was opened");
+    }
+}
+
+/// One session's unreadable transcript or failed pass leaves the others progressing.
+#[tokio::test]
+async fn processor_local_failure_does_not_stop_second_session() {
+    let dir = TempDir::new().unwrap();
+    let unreadable = dir.path().join("unreadable.jsonl");
+    fs::create_dir(&unreadable).unwrap();
+    let (tick_started, mut ticks) = mpsc::unbounded_channel();
+    let host = Arc::new(FakeHost {
+        ticks: Some(tick_started),
+        touch_failure: Mutex::new(Some("synthetic touch failure".to_owned())),
+        ..FakeHost::default()
+    });
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    let broken = Uuid::from_u128(30);
+    host.own(broken, Some(unreadable.clone()), "claude");
+    observed(
+        processor.register(broken, &unreadable, "claude").await,
+        "register unreadable transcript",
+    );
+    let readable = [31, 32].map(Uuid::from_u128);
+    for id in readable {
+        let path = dir.path().join(format!("{id}.jsonl"));
+        fs::write(&path, CLAUDE_GOLDEN).unwrap();
+        host.own(id, Some(path.clone()), "claude");
+        observed(
+            processor.register(id, &path, "claude").await,
+            "register readable transcript",
+        );
+    }
+    let caught_up = || {
+        let end = Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap());
+        readable
+            .iter()
+            .filter(|id| processor.state(**id).unwrap().byte_offset == end)
+            .count()
+    };
+
+    processor.start().await;
+    let tick = next_tick(&mut ticks).await;
+    assert_eq!(caught_up(), 1, "the failed touch holds back one session");
+    tick.send(()).unwrap();
+    drop(next_tick(&mut ticks).await);
+    assert_eq!(caught_up(), 2, "the next poll retries the failed session");
+    assert_eq!(processor.state(broken).unwrap().byte_offset, None);
+    processor.stop().await;
 }
 
 #[tokio::test]
