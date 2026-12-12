@@ -29,11 +29,30 @@ const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rul
 const GATE_SEPARATOR: &str = "\n\n";
 pub(super) const GATE_HEADER: &str = "Rule enforced by Gobby: ";
 
+/// What a bound helper may read of the event under evaluation. It implements no `Debug`:
+/// variables and event data can hold text that must not reach a log.
+#[derive(Clone, Copy)]
+pub struct HelperContext<'a> {
+    /// The running variables, with the writes of the rules already applied in this pass.
+    pub variables: &'a Map<String, Json>,
+    pub data: &'a Map<String, Json>,
+    pub metadata: &'a Map<String, Json>,
+    /// `tool_input`, else `arguments`, when it is an object.
+    pub tool_input: Option<&'a Map<String, Json>>,
+    /// The caller's verified checkout path ([`PassInput::project_path`]).
+    pub project_path: Option<&'a str>,
+}
+
 /// Helpers the caller binds: everything the pass itself does not answer.
 pub trait HelperHost: Send + Sync {
     fn has_function(&self, name: &str) -> bool;
     /// A name the host does not bind must fail, never answer a default.
-    fn call<'a>(&'a self, name: &'a str, args: Args) -> HelperFuture<'a>;
+    fn call<'a>(
+        &'a self,
+        context: HelperContext<'a>,
+        name: &'a str,
+        args: Args,
+    ) -> HelperFuture<'a>;
 }
 
 /// One event's verified inputs.
@@ -41,6 +60,8 @@ pub struct PassInput<'a> {
     pub event: RuleTriggerEvent,
     /// The project the caller verified; never read from the payload.
     pub project_id: Option<Uuid>,
+    /// The checkout path the caller verified, if any; never read from a rule variable.
+    pub project_path: Option<&'a str>,
     pub data: &'a Map<String, Json>,
     pub metadata: &'a Map<String, Json>,
     pub variables: &'a Map<String, Json>,
@@ -457,7 +478,16 @@ impl Scope for PassScope<'_, '_> {
                 );
                 helpers::assistant_response_matches_any(&text, &args)
             }
-            _ => return self.input.host.call(name, args),
+            _ => {
+                let context = HelperContext {
+                    variables: self.variables,
+                    data: self.input.data,
+                    metadata: self.input.metadata,
+                    tool_input: super::selection::tool_input(self.input.data),
+                    project_path: self.input.project_path,
+                };
+                return self.input.host.call(context, name, args);
+            }
         };
         Box::pin(async move { result })
     }
