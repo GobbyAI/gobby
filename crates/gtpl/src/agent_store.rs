@@ -281,7 +281,8 @@ async fn reconcile(
     Ok(publication)
 }
 
-async fn write_child(
+/// Writes, replaces or removes a definition's step-workflow child; true when it changed.
+pub(crate) async fn write_child(
     txn: &Transaction<'_>,
     parent_id: &str,
     workflow: Option<&Value>,

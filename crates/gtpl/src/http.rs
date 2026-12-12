@@ -6,7 +6,8 @@
 //! admission on those routes and nowhere else. Before any route runs, the gate refuses every
 //! caller that is not the operator, as Python's `_require_definition_operator` does
 //! (`agents.py:138-144`). A family started over a serve pool answers the read routes
-//! ([`crate::definition_reads`]); a route no handler serves yet, and every route of a family
+//! ([`crate::definition_reads`]) and the create, delete, restore and import routes
+//! ([`crate::definition_writes`]); a route no handler serves yet, and every route of a family
 //! with no pool, answers a typed unavailable, so no claimed request ever reaches Python while
 //! the family is Native. A request no definition route matches, including a definition path
 //! under another method, goes on to Python unchanged.
@@ -26,6 +27,7 @@ use gobby_core::family::lifecycle::HookError;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 
 use crate::definition_reads::{self, Read, Services};
+use crate::definition_writes;
 
 /// The asset tree a family reads its bundled templates from.
 pub use gobby_assets::AssetTree;
@@ -149,31 +151,40 @@ fn unwired() -> Response<Body> {
     Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(UNWIRED)).into_response()
 }
 
-/// The definition name a get or export path names: its first segment under [`DEFINITIONS`].
-fn named(path: &str) -> &str {
+/// The path parameter at `index` under [`DEFINITIONS`]: a get or export path's definition
+/// name and a delete or restore path's id at 0, an import path's name at 1.
+fn segment(path: &str, index: usize) -> &str {
     path.strip_prefix(DEFINITIONS)
         .and_then(|rest| rest.strip_prefix('/'))
-        .and_then(|rest| rest.split('/').next())
+        .and_then(|rest| rest.split('/').nth(index))
         .unwrap_or_default()
 }
 
 /// The answer to a claimed definition request: the gate's refusal, or else the route's. A
-/// claimed request is never handed on, so it fails closed.
+/// claimed request is never handed on, so it fails closed, and its body is read only after
+/// the gate.
 async fn answer(services: Option<&Services>, request: Request<Body>) -> Response<Body> {
-    let (parts, _body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     if let Some(refusal) = refuse(&parts) {
         return refusal;
     }
-    let path = parts.uri.path();
-    let read = match route(&parts.method, path) {
-        Some(Route::List) => Read::List,
-        Some(Route::Get) => Read::Get(named(path)),
-        Some(Route::Export) => Read::Export(named(path)),
-        _ => return unwired(),
+    let Some(services) = services else {
+        return unwired();
     };
-    match services {
-        Some(services) => definition_reads::serve(services, read, parts.uri.query()).await,
-        None => unwired(),
+    let path = parts.uri.path();
+    let query = parts.uri.query();
+    let name = segment(path, 0);
+    match route(&parts.method, path) {
+        Some(Route::List) => definition_reads::serve(services, Read::List, query).await,
+        Some(Route::Get) => definition_reads::serve(services, Read::Get(name), query).await,
+        Some(Route::Export) => definition_reads::serve(services, Read::Export(name), query).await,
+        Some(Route::Create) => definition_writes::create(services, &parts.headers, body).await,
+        Some(Route::Delete) => definition_writes::delete(services, name).await,
+        Some(Route::Restore) => definition_writes::restore(services, name).await,
+        Some(Route::Import) => definition_writes::import(services, segment(path, 1), query).await,
+        Some(Route::Update | Route::Rules | Route::RuleSelectors | Route::Variables) | None => {
+            unwired()
+        }
     }
 }
 
