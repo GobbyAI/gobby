@@ -165,10 +165,8 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
     &[
         ("all_tasks_have_label", Claims),
         ("approval_command_word_expansion", Unwired),
-        ("blocks_direct_provider_launch", Unwired),
         ("claimed_task_source_code_write", Claims),
         ("claims_without_edit_target", Claims),
-        ("command_sets_environment", Unwired),
         ("context_instructions", Claims),
         ("dev_pod_launch_refusal", Dormant),
         ("first_unloaded_instruction", Claims),

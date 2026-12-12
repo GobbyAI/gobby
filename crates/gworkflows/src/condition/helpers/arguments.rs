@@ -1,5 +1,6 @@
 //! Dispatch condition helpers that use only their evaluated arguments.
 
+mod command_guards;
 mod shell_review;
 
 use super::paths;
@@ -8,6 +9,8 @@ use crate::condition::{Args, HelperError};
 
 pub(crate) fn call_argument_helper(name: &str, args: &Args) -> Option<Result<Value, HelperError>> {
     let result = match name {
+        "blocks_direct_provider_launch" => command_guards::provider_launch(args),
+        "command_sets_environment" => command_guards::environment(args),
         "get_touched_file_paths" => paths::get_touched_file_paths(args),
         "is_plan_file" => paths::is_plan_file(args),
         "normalize_path" => paths::normalize_path(args),
