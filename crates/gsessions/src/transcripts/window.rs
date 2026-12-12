@@ -80,6 +80,36 @@ pub(crate) fn render_indexed_window(
     request: WindowRequest,
     clock: impl Fn() -> DateTime<Utc> + Clone + Send + 'static,
 ) -> io::Result<WindowResult> {
+    render_covered_window(path, format, session_id, index, request, false, clock)
+}
+
+/// Renders the last group from a byte index whose transcript may have grown since, reading
+/// only the bytes the index covers.
+pub(super) fn render_resumable_tail(
+    path: &Path,
+    format: CliFormat,
+    session_id: &str,
+    index: &TranscriptIndex,
+    clock: impl Fn() -> DateTime<Utc> + Clone + Send + 'static,
+) -> io::Result<WindowResult> {
+    let request = WindowRequest {
+        limit: 1,
+        offset: 0,
+        order: WindowOrder::Tail,
+        max_span: None,
+    };
+    render_covered_window(path, format, session_id, index, request, true, clock)
+}
+
+fn render_covered_window(
+    path: &Path,
+    format: CliFormat,
+    session_id: &str,
+    index: &TranscriptIndex,
+    request: WindowRequest,
+    allow_growth: bool,
+    clock: impl Fn() -> DateTime<Utc> + Clone + Send + 'static,
+) -> io::Result<WindowResult> {
     let mut result = WindowResult {
         groups: Vec::new(),
         returned_count: 0,
@@ -107,13 +137,19 @@ pub(crate) fn render_indexed_window(
     let mut stopped = false;
     let mut last_completed = None;
     let (lines, metadata) = LineSource::open(path)?;
-    if metadata.len() != index.size || mtime_ns(&metadata)? != index.mtime_ns {
+    let mtime = mtime_ns(&metadata)?;
+    let unchanged = metadata.len() == index.size && mtime == index.mtime_ns;
+    let grown = allow_growth && metadata.len() >= index.size && mtime >= index.mtime_ns;
+    if !unchanged && !grown {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "transcript changed before window replay",
         ));
     }
     lines.visit(path, boundary.byte_start, boundary.raw_line_start, |line| {
+        if allow_growth && line.byte_offset >= index.size {
+            return false;
+        }
         if format == CliFormat::Grok {
             parser_index = line.raw_line_no;
         }

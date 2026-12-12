@@ -40,7 +40,7 @@ const BLOCKING_PERMITS: usize = 4;
 pub(crate) const RENDERED_LIMIT_MAX: i64 = 200;
 const ARCHIVE_DIR_KEY: &str = "session_lifecycle.transcript_archive_dir";
 /// Python's `MISSING_TRANSCRIPT_PATH`, the recorded path of a session with no transcript.
-const MISSING_TRANSCRIPT_PATH: &str = "missing_transcript";
+pub(crate) const MISSING_TRANSCRIPT_PATH: &str = "missing_transcript";
 const SOURCE_SAMPLE_LINES: usize = 64;
 /// Python's `find_transcript_on_disk` default window.
 const RECOVERY_MAX_AGE_DAYS: u32 = 90;
@@ -171,7 +171,7 @@ pub(crate) fn archive_root(home: &Path, config: Option<&ConfigEpoch>) -> PathBuf
     }
 }
 
-fn expand_user(path: &str) -> PathBuf {
+pub(crate) fn expand_user(path: &str) -> PathBuf {
     match (path.strip_prefix('~'), std::env::home_dir()) {
         (Some(rest), Some(user)) if rest.is_empty() || rest.starts_with('/') => {
             user.join(rest.trim_start_matches('/'))
