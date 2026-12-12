@@ -414,6 +414,7 @@ impl RuleDriver for Script {
                 staged_effects: Default::default(),
                 outcome,
                 audit_records: vec![],
+                observed_claim_task_id: None,
             })
         })
     }
