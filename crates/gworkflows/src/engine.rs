@@ -21,6 +21,7 @@ pub mod pass;
 pub mod receipt_effects;
 mod selection;
 pub mod step_store;
+pub mod step_tools;
 pub mod tool_class;
 
 use std::fmt;
