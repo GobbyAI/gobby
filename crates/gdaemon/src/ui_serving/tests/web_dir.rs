@@ -40,7 +40,7 @@ async fn production_prefers_configured_then_checkout_then_packaged_dist() {
         let configured = configured.map(|path| disk.path().join(path));
         let mount = production_mount(configured.as_deref().and_then(Path::to_str), cwd, &package)
             .expect("production mount");
-        let response = mount
+        let response = *mount
             .serve(Request::new(Body::empty()))
             .await
             .expect_err("serve SPA through the mounted claim");

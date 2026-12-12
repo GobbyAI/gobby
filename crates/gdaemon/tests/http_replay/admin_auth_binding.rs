@@ -248,7 +248,7 @@ fn missing_admission_typed_503() {
     let state: FrontDoorState = state(peer(), context(home.path(), RunnerMode::Rust, None));
     let observed = ROWS.map(|path| {
         let (parts, body) = post(path, "live").into_parts();
-        let response = runtime
+        let response = *runtime
             .block_on(admit(&state, &ports, &parts, body))
             .unwrap_err();
         let status = response.status();

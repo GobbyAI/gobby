@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -462,3 +464,35 @@ def test_codex_compact_boundary_never_waits_on_a_pipe(tmp_path: Path, linked: bo
     now = datetime.now(UTC)
 
     assert codex_compact_boundary_between(rollout, "thread", now, now) is None
+
+
+def test_codex_compact_boundary_never_waits_on_a_pipe_that_passed_the_check(
+    tmp_path: Path,
+) -> None:
+    rollout = tmp_path / "rollout.jsonl"
+    os.mkfifo(rollout)
+    checked = Path.is_file
+
+    def swapped_after_check(path: Path) -> bool:
+        # The pipe replaces a regular file between a path check and the open.
+        return path == rollout or checked(path)
+
+    now = datetime.now(UTC)
+    found: list[datetime | None] = []
+
+    def read() -> None:
+        found.append(codex_compact_boundary_between(rollout, "thread", now, now))
+
+    with patch.object(Path, "is_file", swapped_after_check):
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(2.0)
+        waited = reader.is_alive()
+        if waited:
+            # A writer releases the waiting open so the test ends on its assertion.
+            with contextlib.suppress(OSError):
+                os.close(os.open(rollout, os.O_WRONLY | os.O_NONBLOCK))
+            reader.join(2.0)
+
+    assert not waited, "opening the rollout waited on a pipe"
+    assert found == [None]

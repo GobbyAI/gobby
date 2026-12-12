@@ -10,6 +10,7 @@ async fn main() -> anyhow::Result<()> {
             pid_file::{Role, claim_pid_file},
         },
     };
+    use gobby_test_support::hub_guard::TEST_HUB_PORTS;
     use std::path::PathBuf;
     let home = PathBuf::from(std::env::var("GOBBY_LIFECYCLE_PEER_HOME")?);
     ensure!(home.is_dir(), "isolated home must exist");
@@ -17,7 +18,7 @@ async fn main() -> anyhow::Result<()> {
     let parsed: tokio_postgres::Config = url.parse()?;
     ensure!(
         parsed.get_dbname() == Some("gobby_test")
-            && parsed.get_ports() == [60892]
+            && matches!(parsed.get_ports(), [port] if TEST_HUB_PORTS.contains(port))
             && parsed.get_hosts() == [tokio_postgres::config::Host::Tcp("127.0.0.1".into())]
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "isolated peer only"

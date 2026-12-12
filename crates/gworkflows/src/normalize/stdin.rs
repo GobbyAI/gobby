@@ -8,7 +8,7 @@ use super::shell::{
     ShellScan, ShellToken, is_shell_input_redirection_token, is_unquoted_shell_control_token,
     kept_after_redirections, strip_redirections,
 };
-use super::words::{UnwrapOptions, unwrap};
+use super::words::{UnwrapOptions, shlex_quote, unwrap};
 
 /// A token of a classified segment with its source word. `position` is the token's
 /// index in the split token list, or `None` for a token the replacement created.
@@ -201,18 +201,6 @@ fn replace_stdin_program(
     }
     let values = result.iter().map(|item| item.token.value.clone()).collect();
     (result, values)
-}
-
-/// Python's `shlex.quote`.
-fn shlex_quote(value: &str) -> String {
-    if value.is_empty() {
-        return "''".to_owned();
-    }
-    let safe = |ch: char| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch);
-    if value.chars().all(safe) {
-        return value.to_owned();
-    }
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn literal_stdout(previous: &ShellSegment, raw: &[String]) -> Option<String> {
