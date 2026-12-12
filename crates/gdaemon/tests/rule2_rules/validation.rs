@@ -6,14 +6,10 @@ use anyhow::{Context, Result};
 use axum::http::Method;
 use serde_json::{Value, json};
 
-#[tokio::test]
-async fn rule_detail_returns_ordered_dry_run_warnings() -> Result<()> {
-    let fixture = Fixture::open().await?;
+fn definition_with_unresolved_variables() -> (Value, Value) {
     let mut body = definition("synthetic-group");
     body["when"] = json!("synthetic_runtime_flag");
     body["effects"][0]["when"] = json!("synthetic_effect_flag");
-    let before = stored(&fixture).await?;
-    let mut revisions = fixture.watch_revisions().await?;
     let warnings = json!([
         {
             "field": "when",
@@ -26,6 +22,15 @@ async fn rule_detail_returns_ordered_dry_run_warnings() -> Result<()> {
             "message": "Invalid expression: Runtime variable 'synthetic_effect_flag' is unavailable",
         },
     ]);
+    (body, warnings)
+}
+
+#[tokio::test]
+async fn rule_detail_returns_ordered_dry_run_warnings() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let (body, warnings) = definition_with_unresolved_variables();
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
     let created = fixture
         .send(
             Method::POST,
@@ -37,6 +42,7 @@ async fn rule_detail_returns_ordered_dry_run_warnings() -> Result<()> {
     status(&created, 201, "warnings-only rule publishes");
     assert_eq!(created.body["rule"]["warnings"], warnings);
     let after = stored(&fixture).await?;
+    assert_eq!(after["rules"][0]["id"], created.body["rule"]["id"]);
     let revision = before["revision"].as_i64().context("rules revision")? + 1;
     assert_eq!(after["revision"], revision);
     assert_eq!(
@@ -44,12 +50,42 @@ async fn rule_detail_returns_ordered_dry_run_warnings() -> Result<()> {
         [format!("rules:{revision}")]
     );
     let frames = fixture.frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["event"], "rule_created");
+    assert_eq!(frames[0]["definition_id"], created.body["rule"]["id"]);
+    assert!(
+        !fixture
+            .home()
+            .join("workflows/rules")
+            .join(format!("{PROBE}.yaml"))
+            .exists()
+    );
     let detail = fixture
         .send(Method::GET, DETAIL, &Value::Null, None)
         .await?;
     status(&detail, 200, "read ordered warnings");
     assert_eq!(detail.body["rule"]["warnings"], warnings);
     assert_eq!(stored(&fixture).await?, after);
+    assert_eq!(fixture.frames(), frames);
+    assert!(revisions.through_fence().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rule_detail_reads_seeded_warnings_without_publication() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let (body, warnings) = definition_with_unresolved_variables();
+    seed(&fixture, PROBE, None, true, "synthetic-group", &body).await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let frames = fixture.frames();
+    let detail = fixture
+        .send(Method::GET, DETAIL, &Value::Null, None)
+        .await?;
+    status(&detail, 200, "read seeded ordered warnings");
+    assert_eq!(detail.body["rule"]["name"], PROBE);
+    assert_eq!(detail.body["rule"]["warnings"], warnings);
+    assert_eq!(stored(&fixture).await?, before);
     assert_eq!(fixture.frames(), frames);
     assert!(revisions.through_fence().await?.is_empty());
     Ok(())
