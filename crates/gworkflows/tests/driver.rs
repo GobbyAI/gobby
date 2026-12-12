@@ -2,7 +2,7 @@
 pub mod driver_cases;
 
 use driver_cases::*;
-use gobby_core::route_family::BoxFut;
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
     condition::{
         HelperError,
@@ -15,6 +15,10 @@ use gobby_workflows::{
         tool_class::ToolClassPolicy,
     },
     event::{HookEventType, SessionSource},
+    seams::{
+        CheckoutFacts, NodeReadError, NodeReply, NodeRequest, PathFact, PathKind,
+        memory::{ScriptedCheckout, ScriptedRead},
+    },
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -298,6 +302,100 @@ async fn completed_driver_pass_offers_its_allow_audit_line() {
             "timestamp": timestamp,
         })
     );
+}
+
+const REMOTE_CWD: &str = "/synthetic/node/checkout/subdir";
+const REMOTE_ROOT: &str = "/synthetic/node/checkout";
+
+async fn evaluate_remote_checkout(
+    node_available: bool,
+) -> Result<gobby_workflows::engine::driver::DriverOutcome, DriverError> {
+    let probe = Arc::new(Probe::default());
+    let machine = Uuid::from_u128(501);
+    let driver = subject(
+        vec![StoredRule {
+            definition: Some(json!({
+                "event": "turn_end", "mandatory": true,
+                "when": "'/synthetic/node/checkout' in event.data.canonical_git_operation_roots",
+                "effects": [{"type": "set_variable", "variable": "fixture_seen", "value": true}],
+            })),
+            ..note_row()
+        }],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe.clone())),
+    )
+    .with_node_checkout(move || {
+        let reply = if node_available {
+            Ok(NodeReply::Files(CheckoutFacts {
+                root: REMOTE_ROOT.into(),
+                project_id: "fixture-project".into(),
+                home: "/synthetic/node".into(),
+                temp_dir: "/synthetic/tmp".into(),
+                files: vec![PathFact {
+                    path: REMOTE_CWD.into(),
+                    resolved: REMOTE_CWD.into(),
+                    kind: PathKind::Dir,
+                    checkout_root: Some(REMOTE_ROOT.into()),
+                    git_common_dir: None,
+                    project_root: Some(REMOTE_ROOT.into()),
+                    project_id: None,
+                    data: None,
+                    truncated: false,
+                }],
+            }))
+        } else {
+            Err(NodeReadError::TransportClosed)
+        };
+        Box::new(ScriptedCheckout::new([ScriptedRead {
+            machine_id: machine,
+            request: NodeRequest::Files {
+                cwd: REMOTE_CWD.into(),
+                paths: vec![REMOTE_CWD.into()],
+                read_limit: None,
+            },
+            reply,
+        }]))
+    });
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.cwd = Some(REMOTE_CWD.into());
+    hook.machine_id = Some(Uuid::from_u128(502).to_string());
+    hook.data = json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": "git -C /synthetic/node/checkout/subdir merge --ff-only fixture"},
+    })
+    .as_object()
+    .expect("fixture object")
+    .clone();
+    let mut admission = Admission(0);
+    let result = driver
+        .evaluate(DriverInput {
+            checkout_origin: EpochScope::Remote(machine),
+            ..input(
+                &mut hook,
+                Some(Uuid::from_u128(109)),
+                &classes,
+                &mut admission,
+            )
+        })
+        .await;
+    assert_eq!(admission.0, 1);
+    result
+}
+
+#[tokio::test]
+async fn normalized_rule_input_uses_the_admitted_node_checkout() {
+    let outcome = evaluate_remote_checkout(true).await.expect("fixture pass");
+    assert_eq!(
+        outcome.eager_changes.get("fixture_seen"),
+        Some(&json!(true))
+    );
+}
+
+#[tokio::test]
+async fn unavailable_node_checkout_returns_no_rule_verdict() {
+    let result = evaluate_remote_checkout(false).await;
+    assert!(matches!(result, Err(DriverError::InputUnavailable)));
 }
 
 #[tokio::test]

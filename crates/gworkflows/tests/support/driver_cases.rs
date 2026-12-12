@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gobby_core::route_family::BoxFut;
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture,
@@ -14,7 +14,7 @@ use gobby_workflows::condition::rule_queries::{
 use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::compiled::{CompiledRuleSource, RevisionVector};
 use gobby_workflows::engine::driver::{
-    AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
+    AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject,
 };
 use gobby_workflows::engine::native_driver::NativeRuleDriver;
 pub use gobby_workflows::engine::native_driver::{
@@ -153,6 +153,7 @@ pub fn input<'a>(
         event,
         session_id,
         project: PassProject::GlobalOnly,
+        checkout_origin: EpochScope::Local,
         tool_classes: classes,
         deadline: Instant::now() + Duration::from_secs(5),
         admission,
@@ -257,7 +258,7 @@ pub fn subject(
     rows: Vec<StoredRule>,
     probe: Arc<Probe>,
     lifecycle: Arc<dyn DriverLifecycle>,
-) -> impl RuleDriver {
+) -> NativeRuleDriver<impl CompiledRuleSource, ProbeStore> {
     subject_with_store(rows, probe.clone(), lifecycle, ProbeStore(probe))
 }
 
@@ -293,7 +294,7 @@ pub fn subject_with_store<T: DriverStore>(
     probe: Arc<Probe>,
     lifecycle: Arc<dyn DriverLifecycle>,
     store: T,
-) -> impl RuleDriver {
+) -> NativeRuleDriver<impl CompiledRuleSource, T> {
     let definitions_probe = Arc::clone(&probe);
     NativeRuleDriver::new(
         Source { rows, probe },
