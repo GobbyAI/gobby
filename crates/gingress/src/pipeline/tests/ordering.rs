@@ -1033,6 +1033,7 @@ impl ProjectReads for Script {
 
 mod corpus;
 mod replay;
+mod scope;
 
 #[test]
 fn unavailable_driver_does_not_continue_to_webhook_or_handler() {
