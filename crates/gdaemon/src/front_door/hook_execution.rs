@@ -203,17 +203,20 @@ impl HookExecution {
         let mut response = adapter.render(&delivery, outcome.response)?;
         // The store picks receipts by session id alone, so only a bound session asks it.
         let receipt_session = session_id.map(|id| id.to_string());
-        let request = receipt_session
-            .as_deref()
-            .zip(delivery.admitted_header.as_deref())
-            .map(|(session_id, envelope_id)| ReceiptRequest {
+        // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
+        let delivery_id = delivery.adapter_delivery().input_data["source_event_id"]
+            .as_str()
+            .map(str::to_owned);
+        let request = receipt_session.as_deref().zip(delivery_id.as_deref()).map(
+            |(session_id, envelope_id)| ReceiptRequest {
                 scope: delivery.scope,
                 session_id,
                 envelope_id,
                 execution_num: None,
                 staged_effects: &outcome.staged_effects,
                 skip_empty_receipt: tool_decision,
-            });
+            },
+        );
         let store = self.context.extension::<ReceiptStore>();
         let port = store.as_ref().map_or(
             &UnboundReceiptPreparation as &dyn ReceiptPreparation,
