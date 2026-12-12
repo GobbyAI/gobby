@@ -131,7 +131,8 @@ fn lock_admission(lock: &Mutex<Admission>) -> MutexGuard<'_, Admission> {
 
 /// `_read_prefix`: resolve `word`, then read at most `limit` bytes of a regular file.
 pub(super) fn read_prefix_now(word: &str, base: Option<&Path>, limit: usize) -> PrefixRead {
-    let path = resolve_tool_path(word, base)?;
+    // A link that loops or cannot be read gives no prefix, as an unreadable file does.
+    let path = resolve_tool_path(word, base).ok().flatten()?;
     if !path.is_file() {
         return None;
     }

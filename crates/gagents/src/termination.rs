@@ -1,8 +1,8 @@
 //! Ends an agent run because its owning session ended, as
 //! `SessionCoordinator.complete_agent_run` does in `src/gobby/hooks/session_coordinator.py`.
 //!
-//! Dormant. This writes the run row and hands off its completion only. Nothing may bind it
-//! until the same transaction also takes the shared terminal fence, exits the run's
+//! Dormant. This writes the run row under the shared terminal fence and hands off its
+//! completion only. Nothing may bind it until the same transaction also exits the run's
 //! terminal, freezes its sandbox violation count and expires its sessions, the run's
 //! credentials are revoked after commit, and a queued run's eligibility matches Python's.
 //! The caller must pass the run id admitted for the hook that ended the session, never one
@@ -13,7 +13,7 @@ use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use uuid::Uuid;
 
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ComposedResult};
-use crate::runs::{RunReadError, RunStatus};
+use crate::runs::{RunReadError, RunStatus, TerminalAction};
 
 /// How the session's end settles the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,13 +57,16 @@ pub enum EndedRunOutcome {
 ///
 /// Python decides from an unlocked read. Deciding under the lock is stricter: an owner
 /// that records its decision before this call gets the lock keeps the run.
+///
+/// The write holds the terminal fence, as Python's does: a pool with no live fence
+/// refuses before anything is written or delivered.
 pub async fn terminate_ended_session_run(
     pool: &Pool,
     delivery: &dyn CompletionDelivery,
     request: &EndedSessionRun<'_>,
 ) -> Result<EndedRunOutcome, RunReadError> {
     let outcome = pool
-        .transaction(None, async |tx| settle(tx, request).await)
+        .fenced_transaction(None, async |tx| settle(tx, request).await)
         .await?;
     let status = match outcome {
         EndedRunOutcome::Terminated { status } | EndedRunOutcome::AlreadyTerminal { status } => {
@@ -167,6 +170,177 @@ async fn settle(
     )
     .await?;
     Ok(EndedRunOutcome::Terminated { status })
+}
+
+/// What a terminator records before it captures or stops anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminationIntent<'a> {
+    pub run_id: Uuid,
+    pub action: TerminalAction,
+    pub reason: Option<&'a str>,
+    /// Becomes the result only when the stored result is empty.
+    pub result_prefix: Option<&'a str>,
+}
+
+/// What the capture write must find unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureState {
+    pub result: Option<String>,
+    pub capture_id: Option<String>,
+    pub capture_revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntentOutcome {
+    Recorded(CaptureState),
+    /// The run is not pending or running, so nothing changed.
+    NotActive {
+        status: RunStatus,
+    },
+    NotFound,
+}
+
+/// Record a retryable terminal intent, as `record_termination_intent` does in
+/// `src/gobby/storage/agents/_termination.py`. The first request time is kept.
+///
+/// Python updates, then reads the run again. Judging under the row lock instead makes the
+/// reported status the one that was judged.
+pub async fn record_termination_intent(
+    pool: &Pool,
+    intent: &TerminationIntent<'_>,
+) -> Result<IntentOutcome, RunReadError> {
+    pool.fenced_transaction(None, async |tx| store_intent(tx, intent).await)
+        .await
+}
+
+async fn store_intent(
+    tx: &Transaction<'_>,
+    intent: &TerminationIntent<'_>,
+) -> Result<IntentOutcome, RunReadError> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT status FROM agent_runs WHERE id = $1 FOR UPDATE",
+            &[&intent.run_id],
+        )
+        .await?
+    else {
+        return Ok(IntentOutcome::NotFound);
+    };
+    let status = status_from_stored(row.get(0))?;
+    if !matches!(status, RunStatus::Pending | RunStatus::Running) {
+        return Ok(IntentOutcome::NotActive { status });
+    }
+    let action = match intent.action {
+        TerminalAction::Complete => "complete",
+        TerminalAction::Fail => "fail",
+        TerminalAction::Timeout => "timeout",
+        TerminalAction::Cancel => "cancel",
+    };
+    let prefix = intent.result_prefix.filter(|prefix| !prefix.is_empty());
+    let row = tx
+        .query_one(
+            "UPDATE agent_runs
+             SET pending_terminal_action = $2,
+                 pending_terminal_reason = $3,
+                 termination_requested_at =
+                     COALESCE(termination_requested_at, statement_timestamp()),
+                 result = COALESCE(NULLIF(result, ''), $4, result),
+                 updated_at = statement_timestamp()
+             WHERE id = $1
+             RETURNING result, capture_id, capture_revision",
+            &[&intent.run_id, &action, &intent.reason, &prefix],
+        )
+        .await?;
+    Ok(IntentOutcome::Recorded(CaptureState {
+        result: row.get(0),
+        capture_id: row.get(1),
+        capture_revision: row.get(2),
+    }))
+}
+
+/// Terminal text to keep with a run, and what its snapshot had to drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalCapture<'a> {
+    pub text: &'a str,
+    pub truncated: bool,
+    /// `None` when the snapshot could not count them.
+    pub dropped_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
+
+/// Store `capture` in the run's result, as `replace_capture_slot` does in
+/// `src/gobby/storage/agents/_termination.py`. `None` means nothing was written: the run is
+/// not active, or its capture is no longer the `expected` one.
+pub async fn store_capture(
+    pool: &Pool,
+    run_id: Uuid,
+    expected: &CaptureState,
+    capture: &TerminalCapture<'_>,
+) -> Result<Option<CaptureState>, RunReadError> {
+    let capture_id = expected
+        .capture_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // A slot written before the delimiter was renamed keeps its own.
+    let older = format!("GOBBY TMUX CAPTURE {capture_id} ---");
+    let keeps_older = expected.capture_id.is_some()
+        && expected
+            .result
+            .as_deref()
+            .is_some_and(|result| result.contains(&format!("--- {older}")));
+    let label = if keeps_older {
+        older
+    } else {
+        format!("GOBBY TERMINAL CAPTURE {capture_id} ---")
+    };
+    let marker = format!("--- {label}");
+    let count = |bytes: Option<u64>| bytes.map_or_else(|| "null".to_owned(), |n| n.to_string());
+    let slot = format!(
+        "{marker}\n{{\"truncated\":{},\"dropped_bytes\":{},\"total_bytes\":{}}}\n{}\n--- END {label}",
+        capture.truncated,
+        count(capture.dropped_bytes),
+        count(capture.total_bytes),
+        capture.text,
+    );
+    pool.fenced_transaction(None, async |tx| {
+        let row = tx
+            .query_opt(
+                "UPDATE agent_runs
+                 SET result = CASE
+                         WHEN capture_id IS NULL THEN
+                             CASE
+                                 WHEN COALESCE(result, '') = '' THEN $2::text
+                                 ELSE result || E'\\n\\n' || $2::text
+                             END
+                         ELSE LEFT(result, STRPOS(result, $3::text) - 1) || $2::text
+                     END,
+                     capture_id = $4::text,
+                     capture_revision = capture_revision + 1,
+                     updated_at = statement_timestamp()
+                 WHERE id = $1
+                   AND status IN ('pending', 'running')
+                   AND (
+                       (capture_id IS NULL AND capture_revision = 0 AND $5::bigint = 0)
+                       OR (capture_id = $4::text AND capture_revision = $5::bigint)
+                   )
+                   AND (capture_id IS NULL OR STRPOS(COALESCE(result, ''), $3::text) > 0)
+                 RETURNING result, capture_id, capture_revision",
+                &[
+                    &run_id,
+                    &slot,
+                    &marker,
+                    &capture_id,
+                    &expected.capture_revision,
+                ],
+            )
+            .await?;
+        Ok(row.map(|row| CaptureState {
+            result: row.get(0),
+            capture_id: row.get(1),
+            capture_revision: row.get(2),
+        }))
+    })
+    .await
 }
 
 const fn stored_text(status: RunStatus) -> &'static str {

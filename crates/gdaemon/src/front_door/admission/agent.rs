@@ -25,10 +25,10 @@ use gobby_core::capability_token::{
 use gobby_core::postgres_pool::{Pool, quote_identifier};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::auth_schema_for;
+use gobby_core::session_ref;
 
 use super::cookie::{latin1, lookup_unavailable};
 use super::matrix::capability_allows;
-use super::session_ref;
 
 /// The caller's project header, which wins over the target project when it is non-empty.
 pub(crate) const CALLER_PROJECT_HEADER: &str = "x-gobby-caller-project-id";

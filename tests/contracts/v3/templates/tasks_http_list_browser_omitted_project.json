@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_browser_omitted_project",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    },
+    {
+      "sql": "tasks_http_list_browser_omitted_project.sql"
+    }
+  ],
+  "mask": []
+}

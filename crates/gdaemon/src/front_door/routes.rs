@@ -836,10 +836,13 @@ mod tests {
     fn reports_native_routes_for_families_gdaemon_lacks() {
         let routes = BTreeMap::from([
             ("health".to_owned(), RouteBackend::Native),
-            ("sessions".to_owned(), RouteBackend::Compare),
+            ("unregistered_fixture".to_owned(), RouteBackend::Compare),
             ("terminal_ws".to_owned(), RouteBackend::Proxy),
         ]);
-        assert_eq!(unimplemented_families(FAMILIES, &routes), vec!["sessions"]);
+        assert_eq!(
+            unimplemented_families(FAMILIES, &routes),
+            vec!["unregistered_fixture"]
+        );
     }
 
     fn state_for(addr: SocketAddr) -> FrontDoorState {

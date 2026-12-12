@@ -259,12 +259,17 @@ def codex_compact_boundary_between(
         return None
     try:
         path = Path(transcript_path).expanduser()
-        # Opening a pipe waits for a writer, so the path's target is checked first.
-        if not path.is_file():
+        # A nonblocking open never waits for a pipe's writer; the descriptor is then checked.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        except OSError:
+            os.close(fd)
+            raise
+        if not regular:
+            os.close(fd)
             return None
-        with path.open("rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return None
+        with os.fdopen(fd, "rb") as stream:
             first = json.loads(stream.readline())
             if (
                 not isinstance(first, dict)

@@ -2,16 +2,18 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use gobby_agents::runs::{
-    RunStatus,
+    RunReadError, RunStatus, TerminalAction,
     completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult},
 };
 use gobby_agents::termination::{
-    EndedRunAction, EndedRunOutcome, EndedSessionRun, terminate_ended_session_run,
+    CaptureState, EndedRunAction, EndedRunOutcome, EndedSessionRun, IntentOutcome, TerminalCapture,
+    TerminationIntent, record_termination_intent, store_capture, terminate_ended_session_run,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::{StaleAuthority, WriteFence};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{HubGuard, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -22,6 +24,7 @@ const RUN: Uuid = Uuid::from_u128(401);
 const SUMMARY: &str = "synthetic summary";
 const STORED_RESULT: &str = "prior synthetic result";
 const FAIL_REASON: &str = "synthetic failure";
+const DEPLOYMENT: &str = "0123456789abcdef";
 const READ_ROW: &str = "SELECT to_jsonb(run)::text FROM agent_runs AS run WHERE id = $1";
 
 struct Fixture {
@@ -60,7 +63,10 @@ impl Fixture {
                  INSERT INTO sessions
                    (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
                    ('{PARENT}', 'ended-run-parent', '60000000-0000-0000-0000-000000000001',
-                    'codex', '10000000-0000-0000-0000-000000000001', 1, 'active');"
+                    'codex', '10000000-0000-0000-0000-000000000001', 1, 'active');
+                 INSERT INTO deployment_runtime
+                   (deployment_token, fencing_epoch, grant_signing_secret) VALUES
+                   ('{DEPLOYMENT}', 1, 'synthetic');"
             ))
             .expect("ordinary fixture rows");
         Self {
@@ -128,6 +134,12 @@ impl Fixture {
             },
         )
         .expect("fixture pool")
+    }
+
+    /// Bound to the epoch the fixture's deployment row holds.
+    fn armed_pool(&self, application_name: &str) -> Pool {
+        self.pool(application_name)
+            .with_fence(WriteFence::new(DEPLOYMENT, 1))
     }
 
     fn teardown(self) {
@@ -261,7 +273,7 @@ fn completes_pending_and_running_before_delivery() {
     fixture.seed_run(pending_run, "pending", None);
     fixture.seed_run(running_run, "running", None);
     let actual = runtime().block_on(async {
-        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let mut actual = Vec::new();
         for run_id in [pending_run, running_run] {
             let recorder = Recorder::new(&fixture, run_id, false);
@@ -301,7 +313,7 @@ fn fails_active_run_and_preserves_result_when_none_is_supplied() {
         ..complete_request(RUN)
     };
     let (outcome, row, deliveries) = runtime().block_on(async {
-        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, false);
         let outcome = terminate_ended_session_run(&pool, &recorder, &request)
             .await
@@ -339,7 +351,7 @@ fn already_terminal_delivers_stored_status_without_mutating_the_row() {
         fixture.seed_run(run_id, label, None);
     }
     let actual = runtime().block_on(async {
-        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let mut actual = Vec::new();
         for (run_id, _, _) in cases {
             let before = read_row(&pool, run_id)
@@ -383,7 +395,7 @@ fn pending_terminal_actions_leave_the_run_to_its_terminator() {
         fixture.seed_run(run_id, "running", Some(action));
     }
     let actual = runtime().block_on(async {
-        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let mut actual = Vec::new();
         for (run_id, _) in cases {
             let before = read_row(&pool, run_id)
@@ -436,7 +448,7 @@ fn rechecks_terminator_ownership_after_the_row_lock_releases() {
     let owned_row: String = held.query_one(READ_ROW, &[&RUN]).expect("owned row").get(0);
     let owned_row: Value = serde_json::from_str(&owned_row).expect("decode owned run");
     let runtime = runtime();
-    let candidate = fixture.pool("gobby-gdaemon-ended-run-race-candidate");
+    let candidate = fixture.armed_pool("gobby-gdaemon-ended-run-race-candidate");
     let observer = fixture.pool("gobby-gdaemon-ended-run-lock-observer");
     let recorder = Recorder::new(&fixture, RUN, false);
     let (entry, blocked) = runtime.block_on(async {
@@ -507,7 +519,7 @@ fn closed_delivery_admission_leaves_the_transition_committed() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
     let (outcome, row, deliveries) = runtime().block_on(async {
-        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, true);
         let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(RUN))
             .await
@@ -530,7 +542,7 @@ fn closed_delivery_admission_leaves_the_transition_committed() {
 fn missing_run_has_no_delivery() {
     let fixture = Fixture::new();
     let (outcome, row, deliveries) = runtime().block_on(async {
-        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, false);
         let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(RUN))
             .await
@@ -583,7 +595,7 @@ fn unbound_sessions_leave_the_run_and_its_delivery_untouched() {
         ]);
     }
     let actual = runtime().block_on(async {
-        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let mut actual = Vec::new();
         for &(run_id, session_id, _) in &cases {
             let before = read_row(&pool, run_id)
@@ -624,7 +636,7 @@ fn run_without_a_recorded_child_ends_with_the_session_that_names_it() {
         "UPDATE agent_runs SET child_session_id = NULL WHERE id = '{RUN}'"
     ));
     let (outcome, row, deliveries) = runtime().block_on(async {
-        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, false);
         let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(RUN))
             .await
@@ -653,7 +665,7 @@ fn empty_fail_reason_and_result_fall_back_on_a_pending_run() {
         ..complete_request(RUN)
     };
     let (outcome, row, deliveries) = runtime().block_on(async {
-        let pool = fixture.pool("gobby-gdaemon-ended-run-candidate");
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, false);
         let outcome = terminate_ended_session_run(&pool, &recorder, &request)
             .await
@@ -672,4 +684,716 @@ fn empty_fail_reason_and_result_fall_back_on_a_pending_run() {
     assert_eq!(row["status"], json!("error"));
     assert_eq!(row["result"], json!(STORED_RESULT));
     assert_eq!(deliveries, [expected_delivery(RUN, "error")]);
+}
+
+/// Ends `RUN` on `pool`, which must refuse: returns the error, the row before and after, and
+/// the deliveries.
+fn refused_end(
+    fixture: &Fixture,
+    pool: &Pool,
+) -> (Option<RunReadError>, [Value; 2], Vec<Delivery>) {
+    runtime().block_on(async {
+        let observer = fixture.pool("gobby-gdaemon-ended-run-refusal-observer");
+        let before = read_row(&observer, RUN).await.expect("seeded run");
+        let recorder = Recorder::new(fixture, RUN, false);
+        let refused = terminate_ended_session_run(pool, &recorder, &complete_request(RUN))
+            .await
+            .err();
+        let after = read_row(&observer, RUN).await.expect("stored run");
+        (refused, [before, after], recorder.finish())
+    })
+}
+
+#[test]
+fn unarmed_pool_neither_ends_the_run_nor_delivers() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let pool = fixture.pool("gobby-gdaemon-ended-run-unarmed");
+    let (refused, [before, after], deliveries) = refused_end(&fixture, &pool);
+    drop(pool);
+    fixture.teardown();
+    assert!(
+        matches!(
+            refused,
+            Some(RunReadError::Transaction(TransactionError::Unfenced))
+        ),
+        "an unarmed pool is refused: {refused:?}"
+    );
+    assert_eq!(after, before);
+    assert!(deliveries.is_empty());
+}
+
+#[test]
+fn stale_and_revoked_authority_neither_end_the_run_nor_deliver() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let stale = fixture
+        .pool("gobby-gdaemon-ended-run-stale")
+        .with_fence(WriteFence::new(DEPLOYMENT, 2));
+    let revoked = fixture.armed_pool("gobby-gdaemon-ended-run-revoked");
+    revoked.revoke_fence();
+    let cases = [
+        (
+            refused_end(&fixture, &stale),
+            StaleAuthority {
+                expected: Some(2),
+                found: Some(1),
+            },
+        ),
+        (refused_end(&fixture, &revoked), StaleAuthority::revoked()),
+    ];
+    drop((stale, revoked));
+    fixture.teardown();
+    for ((refused, [before, after], deliveries), expected) in cases {
+        assert!(
+            matches!(
+                refused,
+                Some(RunReadError::Transaction(TransactionError::Stale(found))) if found == expected
+            ),
+            "expected {expected:?}: {refused:?}"
+        );
+        assert_eq!(after, before);
+        assert!(deliveries.is_empty());
+    }
+}
+
+/// `_execute_terminal_transition` takes the fence shared before its first write
+/// (`src/gobby/storage/agents/_lifecycle.py:50-54`), so an exclusive holder delays the end.
+#[test]
+fn waits_for_the_exclusive_fence_holder_before_ending_the_run() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let mut holder =
+        connect_readwrite_without_grant(fixture.database.url()).expect("fence holder connection");
+    let mut held = holder.transaction().expect("begin fence transaction");
+    let holder_pid: i32 = held
+        .query_one(
+            "SELECT pg_backend_pid(), pg_advisory_xact_lock($1)",
+            &[&WriteFence::new(DEPLOYMENT, 1).key()],
+        )
+        .expect("hold the fence exclusively")
+        .get(0);
+    let runtime = runtime();
+    let candidate = fixture.armed_pool("gobby-gdaemon-ended-run-fence-candidate");
+    let observer = fixture.pool("gobby-gdaemon-ended-run-fence-observer");
+    let recorder = Recorder::new(&fixture, RUN, false);
+    let (entry, blocked, waiting) = runtime.block_on(async {
+        let entry = tokio::spawn(async move {
+            let outcome =
+                terminate_ended_session_run(&candidate, &recorder, &complete_request(RUN))
+                    .await
+                    .expect("end run after the fence is free");
+            (outcome, recorder.finish())
+        });
+        let blocked = tokio::time::timeout(Duration::from_secs(5), async {
+            while !entry.is_finished() {
+                let blocked: bool = observer
+                    .read_snapshot(async |tx| -> Result<_, TransactionError> {
+                        Ok(tx
+                            .query_one(
+                                "SELECT EXISTS (
+                                SELECT 1 FROM pg_stat_activity
+                                WHERE datname = current_database()
+                                  AND application_name = 'gobby-gdaemon-ended-run-fence-candidate'
+                                  AND $1 = ANY(pg_blocking_pids(pid))
+                            )",
+                                &[&holder_pid],
+                            )
+                            .await?
+                            .get(0))
+                    })
+                    .await
+                    .expect("observe whether the entry waits for the fence");
+                if blocked {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        let waiting = read_row(&observer, RUN).await.expect("run while waiting");
+        (entry, blocked, waiting)
+    });
+    held.commit().expect("release the fence");
+    drop(holder);
+    let (outcome, deliveries) = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), entry)
+            .await
+            .expect("entry finishes after release")
+            .expect("entry task")
+    });
+    drop(observer);
+    drop(runtime);
+    fixture.teardown();
+    assert!(blocked, "the entry waits for the exclusive holder");
+    assert_eq!(waiting["status"], "running");
+    assert_eq!(
+        outcome,
+        EndedRunOutcome::Terminated {
+            status: RunStatus::Success
+        }
+    );
+    assert_eq!(deliveries, [expected_delivery(RUN, "success")]);
+}
+
+/// Columns a recorded intent may change; every other column must stay as it was.
+const INTENT_COLUMNS: [&str; 5] = [
+    "pending_terminal_action",
+    "pending_terminal_reason",
+    "termination_requested_at",
+    "result",
+    "updated_at",
+];
+
+fn without_intent_columns(row: &Value) -> Value {
+    let mut row = row.clone();
+    let columns = row.as_object_mut().expect("stored run object");
+    for column in INTENT_COLUMNS {
+        assert!(columns.remove(column).is_some(), "run row has {column}");
+    }
+    row
+}
+
+fn cancel_intent(run_id: Uuid) -> TerminationIntent<'static> {
+    TerminationIntent {
+        run_id,
+        action: TerminalAction::Cancel,
+        reason: Some("synthetic reason"),
+        result_prefix: None,
+    }
+}
+
+/// Records `intent` on `pool` and returns the outcome with the row before and after. The
+/// runtime ends with the call, so a pool serves one call.
+fn record(
+    fixture: &Fixture,
+    pool: &Pool,
+    intent: &TerminationIntent<'_>,
+) -> (Result<IntentOutcome, RunReadError>, [Option<Value>; 2]) {
+    runtime().block_on(async {
+        let observer = fixture.pool("gobby-gdaemon-intent-observer");
+        let before = read_row(&observer, intent.run_id).await;
+        let outcome = record_termination_intent(pool, intent).await;
+        let after = read_row(&observer, intent.run_id).await;
+        (outcome, [before, after])
+    })
+}
+
+/// `src/gobby/storage/agents/_termination.py:43-58`.
+#[test]
+fn intent_is_stored_on_pending_and_running_runs() {
+    let fixture = Fixture::new();
+    let cases = [
+        (501, "pending", TerminalAction::Complete, "complete"),
+        (502, "running", TerminalAction::Fail, "fail"),
+        (503, "pending", TerminalAction::Timeout, "timeout"),
+        (504, "running", TerminalAction::Cancel, "cancel"),
+    ];
+    let mut actual = Vec::new();
+    for (id, status, action, stored_action) in cases {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, status, None);
+        let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+        let intent = TerminationIntent {
+            action,
+            ..cancel_intent(run_id)
+        };
+        actual.push((status, stored_action, record(&fixture, &pool, &intent)));
+    }
+    fixture.teardown();
+    for (status, stored_action, (outcome, [before, after])) in actual {
+        let (before, after) = (before.expect("seeded run"), after.expect("stored run"));
+        assert_eq!(
+            outcome.expect("record intent"),
+            IntentOutcome::Recorded(CaptureState {
+                result: Some(STORED_RESULT.into()),
+                capture_id: None,
+                capture_revision: 0,
+            }),
+            "{status}"
+        );
+        assert_eq!(
+            after["pending_terminal_action"],
+            json!(stored_action),
+            "{status}"
+        );
+        assert_eq!(
+            after["pending_terminal_reason"],
+            json!("synthetic reason"),
+            "{status}"
+        );
+        assert!(after["termination_requested_at"].is_string(), "{status}");
+        assert_eq!(after["result"], json!(STORED_RESULT), "{status}");
+        assert_ne!(after["updated_at"], before["updated_at"], "{status}");
+        assert_eq!(after["status"], json!(status));
+        assert_eq!(
+            without_intent_columns(&after),
+            without_intent_columns(&before),
+            "{status}"
+        );
+    }
+}
+
+/// The first request time stays (`_termination.py:48`); action and reason are overwritten
+/// (`:46-47`), so a retry without a reason clears the stored one. A capture already stored is
+/// reported as it stands, for the next capture write to check against.
+#[test]
+fn a_second_intent_keeps_the_first_request_time() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", Some("fail"));
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET termination_requested_at = to_timestamp(42),
+           pending_terminal_reason = 'first synthetic reason',
+           capture_id = 'synthetic-capture', capture_revision = 3 WHERE id = '{RUN}'"
+    ));
+    let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+    let intent = TerminationIntent {
+        reason: None,
+        ..cancel_intent(RUN)
+    };
+    let (outcome, [before, after]) = record(&fixture, &pool, &intent);
+    drop(pool);
+    fixture.teardown();
+    let (before, after) = (before.expect("seeded run"), after.expect("stored run"));
+    assert_eq!(
+        outcome.expect("record intent"),
+        IntentOutcome::Recorded(CaptureState {
+            result: Some(STORED_RESULT.into()),
+            capture_id: Some("synthetic-capture".into()),
+            capture_revision: 3,
+        })
+    );
+    assert_eq!(after["pending_terminal_action"], json!("cancel"));
+    assert_eq!(after["pending_terminal_reason"], Value::Null);
+    assert!(before["termination_requested_at"].is_string());
+    assert_eq!(
+        after["termination_requested_at"],
+        before["termination_requested_at"]
+    );
+}
+
+/// `_termination.py:49-52`: an empty prefix, or a stored result, leaves the result alone.
+#[test]
+fn the_result_prefix_fills_only_an_empty_result() {
+    let fixture = Fixture::new();
+    let cases = [
+        (Uuid::from_u128(511), "NULL", Some(SUMMARY), Some(SUMMARY)),
+        (Uuid::from_u128(512), "''", Some(SUMMARY), Some(SUMMARY)),
+        (
+            Uuid::from_u128(513),
+            "result",
+            Some(SUMMARY),
+            Some(STORED_RESULT),
+        ),
+        (Uuid::from_u128(514), "NULL", Some(""), None),
+        (Uuid::from_u128(515), "''", None, Some("")),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, stored, result_prefix, expected) in cases {
+        fixture.seed_run(run_id, "running", None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET result = {stored} WHERE id = '{run_id}'"
+        ));
+        let intent = TerminationIntent {
+            result_prefix,
+            ..cancel_intent(run_id)
+        };
+        let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+        actual.push((run_id, expected, record(&fixture, &pool, &intent)));
+    }
+    fixture.teardown();
+    for (run_id, expected, (outcome, [_, after])) in actual {
+        assert_eq!(
+            outcome.expect("record intent"),
+            IntentOutcome::Recorded(CaptureState {
+                result: expected.map(str::to_owned),
+                capture_id: None,
+                capture_revision: 0,
+            }),
+            "{run_id}"
+        );
+        assert_eq!(
+            after.expect("stored run")["result"],
+            json!(expected),
+            "{run_id}"
+        );
+    }
+}
+
+/// `_termination.py:56` writes nothing, and `_intent_rejected`
+/// (`src/gobby/agents/capture.py:269-282`) reports the status. A queued run is rejected too.
+#[test]
+fn a_run_that_is_not_active_keeps_its_row() {
+    let fixture = Fixture::new();
+    let cases = [
+        (Uuid::from_u128(521), "success", RunStatus::Success),
+        (Uuid::from_u128(522), "error", RunStatus::Error),
+        (Uuid::from_u128(523), "timeout", RunStatus::Timeout),
+        (Uuid::from_u128(524), "cancelled", RunStatus::Cancelled),
+        (Uuid::from_u128(525), "queued", RunStatus::Queued),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, label, status) in cases {
+        fixture.seed_run(run_id, label, None);
+        let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+        actual.push((status, record(&fixture, &pool, &cancel_intent(run_id))));
+    }
+    fixture.teardown();
+    for (status, (outcome, [before, after])) in actual {
+        assert_eq!(
+            outcome.expect("judge inactive run"),
+            IntentOutcome::NotActive { status }
+        );
+        assert!(before.is_some());
+        assert_eq!(after, before);
+    }
+}
+
+/// `capture.py:271-272`.
+#[test]
+fn missing_run_records_no_intent() {
+    let fixture = Fixture::new();
+    let pool = fixture.armed_pool("gobby-gdaemon-intent-candidate");
+    let (outcome, rows) = record(&fixture, &pool, &cancel_intent(RUN));
+    drop(pool);
+    fixture.teardown();
+    assert_eq!(outcome.expect("judge missing run"), IntentOutcome::NotFound);
+    assert_eq!(rows, [None, None]);
+}
+
+#[test]
+fn intent_is_refused_without_live_fence_authority() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let unarmed = fixture.pool("gobby-gdaemon-intent-unarmed");
+    let stale = fixture
+        .pool("gobby-gdaemon-intent-stale")
+        .with_fence(WriteFence::new(DEPLOYMENT, 2));
+    let revoked = fixture.armed_pool("gobby-gdaemon-intent-revoked");
+    revoked.revoke_fence();
+    let [from_unarmed, from_stale, from_revoked] =
+        [&unarmed, &stale, &revoked].map(|pool| record(&fixture, pool, &cancel_intent(RUN)));
+    drop((unarmed, stale, revoked));
+    fixture.teardown();
+    assert!(
+        matches!(
+            from_unarmed.0,
+            Err(RunReadError::Transaction(TransactionError::Unfenced))
+        ),
+        "{:?}",
+        from_unarmed.0
+    );
+    for (outcome, expected) in [
+        (
+            &from_stale.0,
+            StaleAuthority {
+                expected: Some(2),
+                found: Some(1),
+            },
+        ),
+        (&from_revoked.0, StaleAuthority::revoked()),
+    ] {
+        assert!(
+            matches!(
+                outcome,
+                Err(RunReadError::Transaction(TransactionError::Stale(found))) if *found == expected
+            ),
+            "expected {expected:?}: {outcome:?}"
+        );
+    }
+    for (_, [before, after]) in [from_unarmed, from_stale, from_revoked] {
+        assert!(before.is_some());
+        assert_eq!(after, before);
+    }
+}
+
+const CAPTURE_ID: &str = "70000000-0000-0000-0000-000000000001";
+const PLAIN_META: &str = r#"{"truncated":false,"dropped_bytes":0,"total_bytes":null}"#;
+const NO_CAPTURE: CaptureState = CaptureState {
+    result: None,
+    capture_id: None,
+    capture_revision: 0,
+};
+const PLAIN_CAPTURE: TerminalCapture<'static> = TerminalCapture {
+    text: "synthetic line one\nsynthetic line two",
+    truncated: false,
+    dropped_bytes: Some(0),
+    total_bytes: None,
+};
+
+/// `_capture_slot` in `src/gobby/agents/capture.py:122-141`. `label` is `TMUX` in older slots.
+fn slot(label: &str, capture_id: &str, meta: &str, text: &str) -> String {
+    format!(
+        "--- GOBBY {label} CAPTURE {capture_id} ---\n{meta}\n{text}\n\
+         --- END GOBBY {label} CAPTURE {capture_id} ---"
+    )
+}
+
+type CaptureAttempt = (
+    Result<Option<CaptureState>, RunReadError>,
+    [Option<Value>; 2],
+);
+
+/// Stores `capture` on `pool` and returns the outcome with the row before and after. The
+/// runtime ends with the call, so a pool serves one call.
+fn capture_run(
+    fixture: &Fixture,
+    pool: &Pool,
+    run_id: Uuid,
+    expected: &CaptureState,
+    capture: &TerminalCapture<'_>,
+) -> CaptureAttempt {
+    runtime().block_on(async {
+        let observer = fixture.pool("gobby-gdaemon-capture-observer");
+        let before = read_row(&observer, run_id).await;
+        let outcome = store_capture(pool, run_id, expected, capture).await;
+        let after = read_row(&observer, run_id).await;
+        (outcome, [before, after])
+    })
+}
+
+/// Every column a capture write must leave alone.
+fn without_capture_columns(row: &Value) -> Value {
+    let mut row = row.clone();
+    let columns = row.as_object_mut().expect("stored run object");
+    for column in ["result", "capture_id", "capture_revision", "updated_at"] {
+        assert!(columns.remove(column).is_some(), "run row has {column}");
+    }
+    row
+}
+
+/// `src/gobby/storage/agents/_termination.py:80-87`: the first slot follows a stored result.
+#[test]
+fn first_capture_is_appended_under_a_new_id() {
+    let fixture = Fixture::new();
+    let cut = TerminalCapture {
+        truncated: true,
+        dropped_bytes: Some(5),
+        total_bytes: Some(42),
+        ..PLAIN_CAPTURE
+    };
+    let uncounted = TerminalCapture {
+        dropped_bytes: None,
+        ..cut
+    };
+    let cases = [
+        (601, "pending", "NULL", "", PLAIN_CAPTURE, PLAIN_META),
+        (
+            602,
+            "running",
+            "''",
+            "",
+            cut,
+            r#"{"truncated":true,"dropped_bytes":5,"total_bytes":42}"#,
+        ),
+        (
+            603,
+            "running",
+            "result",
+            "prior synthetic result\n\n",
+            uncounted,
+            r#"{"truncated":true,"dropped_bytes":null,"total_bytes":42}"#,
+        ),
+    ];
+    let mut actual = Vec::new();
+    for (id, status, stored, prefix, capture, meta) in cases {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, status, None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET result = {stored} WHERE id = '{run_id}'"
+        ));
+        let pool = fixture.armed_pool("gobby-gdaemon-capture-candidate");
+        let attempt = capture_run(&fixture, &pool, run_id, &NO_CAPTURE, &capture);
+        actual.push((id, prefix, meta, attempt));
+    }
+    fixture.teardown();
+    for (id, prefix, meta, (outcome, [before, after])) in actual {
+        let (before, after) = (before.expect("seeded run"), after.expect("stored run"));
+        let state = outcome.expect("store capture").expect("capture is current");
+        assert_eq!(state.capture_revision, 1, "{id}");
+        let capture_id = state.capture_id.expect("new capture id");
+        let parsed = Uuid::parse_str(&capture_id).expect("capture id is a UUID");
+        assert_eq!(parsed.to_string(), capture_id, "{id}");
+        let result = format!(
+            "{prefix}{}",
+            slot("TERMINAL", &capture_id, meta, PLAIN_CAPTURE.text)
+        );
+        assert_eq!(state.result.as_deref(), Some(result.as_str()), "{id}");
+        assert_eq!(after["result"], json!(result), "{id}");
+        assert_eq!(after["capture_id"], json!(capture_id), "{id}");
+        assert_eq!(after["capture_revision"], json!(1), "{id}");
+        assert_ne!(after["updated_at"], before["updated_at"], "{id}");
+        assert_eq!(
+            without_capture_columns(&after),
+            without_capture_columns(&before),
+            "{id}"
+        );
+    }
+}
+
+/// `_termination.py:88`: the new slot replaces the old one and everything after it. A slot that
+/// still has the older delimiter keeps it (`src/gobby/agents/capture.py:247-252`).
+#[test]
+fn a_later_capture_replaces_the_slot_under_its_own_delimiter() {
+    let fixture = Fixture::new();
+    let cases = [(611, "TERMINAL"), (612, "TMUX")];
+    let mut actual = Vec::new();
+    for (id, label) in cases {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, "running", None);
+        let stored = format!(
+            "{SUMMARY}\n\n{}\nsynthetic text after the slot",
+            slot(label, CAPTURE_ID, PLAIN_META, "older synthetic text")
+        );
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET result = '{stored}', capture_id = '{CAPTURE_ID}',
+               capture_revision = 3 WHERE id = '{run_id}'"
+        ));
+        let expected = CaptureState {
+            result: Some(stored),
+            capture_id: Some(CAPTURE_ID.into()),
+            capture_revision: 3,
+        };
+        let pool = fixture.armed_pool("gobby-gdaemon-capture-candidate");
+        let attempt = capture_run(&fixture, &pool, run_id, &expected, &PLAIN_CAPTURE);
+        actual.push((label, attempt));
+    }
+    fixture.teardown();
+    for (label, (outcome, [_, after])) in actual {
+        let after = after.expect("stored run");
+        let result = format!(
+            "{SUMMARY}\n\n{}",
+            slot(label, CAPTURE_ID, PLAIN_META, PLAIN_CAPTURE.text)
+        );
+        assert_eq!(
+            outcome.expect("store capture"),
+            Some(CaptureState {
+                result: Some(result.clone()),
+                capture_id: Some(CAPTURE_ID.into()),
+                capture_revision: 4,
+            }),
+            "{label}"
+        );
+        assert_eq!(after["result"], json!(result), "{label}");
+        assert_eq!(after["capture_id"], json!(CAPTURE_ID), "{label}");
+        assert_eq!(after["capture_revision"], json!(4), "{label}");
+    }
+}
+
+/// The predicate at `_termination.py:90-96`.
+#[test]
+fn a_capture_that_is_not_current_writes_nothing() {
+    let fixture = Fixture::new();
+    let stored = slot("TERMINAL", CAPTURE_ID, PLAIN_META, "older synthetic text");
+    let current = CaptureState {
+        result: Some(stored.clone()),
+        capture_id: Some(CAPTURE_ID.into()),
+        capture_revision: 3,
+    };
+    let older = CaptureState {
+        capture_revision: 2,
+        ..current.clone()
+    };
+    let other = CaptureState {
+        capture_id: Some("70000000-0000-0000-0000-000000000002".into()),
+        ..current.clone()
+    };
+    let cases = [
+        ("older revision", 621, "running", stored.as_str(), older),
+        ("another capture", 622, "running", stored.as_str(), other),
+        (
+            "no capture expected",
+            623,
+            "running",
+            stored.as_str(),
+            NO_CAPTURE,
+        ),
+        ("slot is gone", 624, "running", "synthetic", current.clone()),
+        (
+            "finished run",
+            625,
+            "success",
+            stored.as_str(),
+            current.clone(),
+        ),
+        (
+            "queued run",
+            626,
+            "queued",
+            stored.as_str(),
+            current.clone(),
+        ),
+    ];
+    let mut actual = Vec::new();
+    for (case, id, status, result, expected) in cases {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, status, None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET result = '{result}', capture_id = '{CAPTURE_ID}',
+               capture_revision = 3 WHERE id = '{run_id}'"
+        ));
+        let pool = fixture.armed_pool("gobby-gdaemon-capture-candidate");
+        let attempt = capture_run(&fixture, &pool, run_id, &expected, &PLAIN_CAPTURE);
+        actual.push((case, attempt));
+    }
+    let pool = fixture.armed_pool("gobby-gdaemon-capture-candidate");
+    let missing = capture_run(&fixture, &pool, RUN, &NO_CAPTURE, &PLAIN_CAPTURE);
+    drop(pool);
+    fixture.teardown();
+    for (case, (outcome, [before, after])) in actual {
+        assert_eq!(outcome.expect("judge capture"), None, "{case}");
+        assert!(before.is_some(), "{case}");
+        assert_eq!(after, before, "{case}");
+    }
+    let (outcome, rows) = missing;
+    assert_eq!(outcome.expect("judge missing run"), None);
+    assert_eq!(rows, [None, None]);
+}
+
+#[test]
+fn capture_is_refused_without_live_fence_authority() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let unarmed = fixture.pool("gobby-gdaemon-capture-unarmed");
+    let stale = fixture
+        .pool("gobby-gdaemon-capture-stale")
+        .with_fence(WriteFence::new(DEPLOYMENT, 2));
+    let revoked = fixture.armed_pool("gobby-gdaemon-capture-revoked");
+    revoked.revoke_fence();
+    let [from_unarmed, from_stale, from_revoked] = [&unarmed, &stale, &revoked]
+        .map(|pool| capture_run(&fixture, pool, RUN, &NO_CAPTURE, &PLAIN_CAPTURE));
+    drop((unarmed, stale, revoked));
+    fixture.teardown();
+    assert!(
+        matches!(
+            from_unarmed.0,
+            Err(RunReadError::Transaction(TransactionError::Unfenced))
+        ),
+        "{:?}",
+        from_unarmed.0
+    );
+    for (outcome, expected) in [
+        (
+            &from_stale.0,
+            StaleAuthority {
+                expected: Some(2),
+                found: Some(1),
+            },
+        ),
+        (&from_revoked.0, StaleAuthority::revoked()),
+    ] {
+        assert!(
+            matches!(
+                outcome,
+                Err(RunReadError::Transaction(TransactionError::Stale(found))) if *found == expected
+            ),
+            "expected {expected:?}: {outcome:?}"
+        );
+    }
+    for (_, [before, after]) in [from_unarmed, from_stale, from_revoked] {
+        assert!(before.is_some());
+        assert_eq!(after, before);
+    }
 }

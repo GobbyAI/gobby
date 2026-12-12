@@ -39,7 +39,7 @@ _SHARED_PORTS = {
     6334,
     6379,
     16379,
-    *range(60887, 60893),
+    *range(60887, 60894),
     *backend_ports(DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT),
     *range(60990, 61000),
 }

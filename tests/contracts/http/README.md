@@ -59,6 +59,8 @@ A `schema_version` bump re-records every case.
     A family is `native` when gdaemon implements it, and `proxy` otherwise.
     A family whose default backend is Proxy stays `proxy` until its activation,
     even when it serves through claims, as `projects` and `ui` do.
+    The parity guard requires a registered family whose router serves routes to declare
+    `native` even while its default backend remains Proxy, as for `cron` and `sessions`.
     `auth` is `native`; its three cases are grant refusals on `POST /api/embeddings`
     and satisfy the parity check only, while the v3 corpus covers its own routes.
   - `origin: python` families are recorded from the live e2e daemon. Their `up`
