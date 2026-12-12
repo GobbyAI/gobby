@@ -112,6 +112,60 @@ async fn task_commit_path_guard_matches_python_contract_cases() {
 }
 
 #[tokio::test]
+async fn task_commit_path_guard_returns_a_helper_error_at_the_parser_depth_limit() {
+    let source = format!("1{}\n{RAW_CWD}", "+1".repeat(6001));
+    let failures = check_cases(&[(
+        "resource refusal propagates even with a direct cwd match",
+        json!({"canonical_file_path": TASK_COMMITS}),
+        json!({"content": source}),
+        None,
+    )])
+    .await;
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn task_commit_path_guard_uses_python_syntax_fallback() {
+    let prefixes = [
+        (
+            "bracket nesting",
+            format!("{}1{}\n", "(".repeat(201), ")".repeat(201)),
+        ),
+        (
+            "indentation nesting",
+            (0..100)
+                .map(|depth| format!("{}if ready:\n", " ".repeat(depth)))
+                .collect::<String>()
+                + &format!("{}pass\n", " ".repeat(100)),
+        ),
+        (
+            "interpolated-string nesting",
+            format!("{}1{}\n", "f'{".repeat(150), "}'".repeat(150)),
+        ),
+        ("format-spec nesting", "f'{a:{b:{c:{d}}}}'\n".into()),
+    ];
+    let mut cases = Vec::new();
+    for (label, prefix) in prefixes {
+        for (fragment, expected) in [(RAW_CWD, true), ("x = project_path\nrun(cwd=x)", false)] {
+            cases.push((
+                label,
+                json!({"canonical_file_path": TASK_COMMITS}),
+                json!({"content": format!("{prefix}{fragment}")}),
+                Some(expected),
+            ));
+        }
+    }
+    cases.push((
+        "Python regex control whitespace",
+        json!({"canonical_file_path": TASK_COMMITS}),
+        json!({"content": "def (\nrun(cwd\x1c=\x1cproject_path)"}),
+        Some(true),
+    ));
+    let failures = check_cases(&cases).await;
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
 async fn task_commit_path_guard_uses_canonical_paths_and_write_payloads() {
     let cases = [
         (

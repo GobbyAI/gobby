@@ -201,7 +201,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("skill_fetch_batch_directive", Claims),
         ("skill_fetch_directive", Claims),
         ("skill_loaded", Unwired),
-        ("task_commit_project_path_allowlist_violation", Unwired),
         ("task_has_no_commits", Claims),
         ("task_label_update_allowed", Claims),
         ("task_mutation_requires_tasks_skill", Unwired),
