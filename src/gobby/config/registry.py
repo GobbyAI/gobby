@@ -592,7 +592,12 @@ _REMOVED_COMMUNITY_LABEL_DECISION_KEYS = (
 _REMOVED_STORED_KEYS = frozenset(
     {f"memory.{key}" for key in REMOVED_MEMORY_CONFIG_KEYS}
     | {f"code_index.community_label.{key}" for key in _REMOVED_COMMUNITY_LABEL_DECISION_KEYS}
-    | {"auth.api_token_hash"}
+    | {
+        "auth.api_token_hash",
+        "voice.tts_chatterbox_max_generation_tokens",
+        "voice.tts_mps_memory_limit_gb",
+        "voice.tts_temperature",
+    }
 )
 _REMOVED_STORED_SECTIONS = ("memory_usefulness",)
 

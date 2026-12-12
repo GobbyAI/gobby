@@ -132,6 +132,11 @@ class NativePublisher:
         return self._generation
 
     @property
+    def rebind_task(self) -> asyncio.Task[None] | None:
+        """The rebind loop's task; it returns once a rebind binds or the publisher stops."""
+        return self._rebind
+
+    @property
     def retained_bytes(self) -> int:
         return self._retained_bytes
 

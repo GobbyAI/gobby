@@ -688,10 +688,6 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
         for name in ("GOBBY_SERVICE_LAUNCH", "GOBBY_SERVICE_NONCE", "GOBBY_SINGLETON_LOCK_FD"):
             os.environ.pop(name, None)
 
-    # Must precede any torch import (torch is lazy, voice-only): PyTorch's
-    # default MPS high watermark is 1.7x Metal's recommended working set,
-    # which lets unified-memory allocations balloon past physical RAM.
-    os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.8")
     _raise_fd_limit()
 
     from gobby.runner_backend import take_front_door_secret, take_supervisor_fd
@@ -717,6 +713,12 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
     if refusal := worktree_daemon_refusal():
         print(refusal, file=sys.stderr)
         sys.exit(78)
+
+    # Own the root stderr handler before the MCP SDK's basicConfig, a no-op once the root
+    # has a handler, would install its rich renderer; the level matches the SDK's INFO.
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
 
     try:
         asyncio.run(

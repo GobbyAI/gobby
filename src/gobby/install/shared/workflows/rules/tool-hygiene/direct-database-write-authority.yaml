@@ -1,4 +1,4 @@
-version: "1.4.3"
+version: "1.4.4"
 tags: [gobby, default, tool-hygiene]
 
 # Operator ruling, 2026-11-10: direct database writes are allowed for the seats whose
@@ -26,7 +26,7 @@ rules:
         mask_quoted: true
         # Launch wrappers (caffeinate, arch, script) may carry their own options and
         # operands before the client. Container launchers have their own rule below.
-        command_pattern: '(^|(?<=[;&|(`\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|exec\s+|nohup\s+|time\s+|do\s+|then\s+|else\s+|env\s+(?:-\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)*(?:(?:[^\s;&|]*/)?(?:caffeinate|arch|script)\b[^;&|\n]*\s)?(?:[^\s;&|]*/)?(?:psql|pgcli|pgbench|pg_restore|createdb|dropdb|createuser|dropuser|vacuumdb|reindexdb|clusterdb)(?=\s|$|[;&|)])'
+        command_pattern: '(?:^|[;&|(`\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|exec\s+|nohup\s+|time\s+|do\s+|then\s+|else\s+|env\s+(?:-\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)*(?:(?:[^\s;&|]*/)?(?:caffeinate|arch|script)\b[^;&|\n]*\s)?(?:[^\s;&|]*/)?(?:psql|pgcli|pgbench|pg_restore|createdb|dropdb|createuser|dropuser|vacuumdb|reindexdb|clusterdb)(?:\s|(?:\n?$)|[;&|)])'
         reason: &db_reason >-
           Direct database access through CLI tools requires a definition that grants
           write_database_directly, or the operator's terminal. Use the governed MCP

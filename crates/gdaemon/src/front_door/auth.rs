@@ -16,7 +16,7 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 
 use super::admission::browser::class_b_candidate;
 use super::admission::cookie::bearer_token;
-use super::admission::is_signed_restart;
+use super::admission::is_signed;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIdentity {
@@ -50,16 +50,14 @@ impl KeyResolver for PostgresKeyResolver {
     fn resolve<'a>(&'a self, key_hash: &'a str) -> ResolveFuture<'a> {
         Box::pin(async move {
             let client = self.pool.get().await?;
-            let row = tokio::time::timeout(
-                Duration::from_secs(5),
-                client.query_opt(
+            let row = client
+                .query_opt(
                     "SELECT k.user_id::text, m.id::text, k.id::text FROM api_keys k \
                  JOIN machines m ON m.id = k.machine_id \
                  WHERE k.key_hash = $1 AND k.revoked_at IS NULL",
                     &[&key_hash],
-                ),
-            )
-            .await??;
+                )
+                .await?;
             // The read's checkout goes back before the touch takes its own.
             drop(client);
             let Some(row) = row else { return Ok(None) };
@@ -87,9 +85,9 @@ impl KeyResolver for PostgresKeyResolver {
                 }
             };
             if touch {
-                let touched = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    self.pool.transaction(None, async |txn| {
+                let touched = self
+                    .pool
+                    .transaction(None, async |txn| {
                         txn.execute(
                             "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP \
                              WHERE id = $1::text::uuid AND revoked_at IS NULL",
@@ -97,9 +95,8 @@ impl KeyResolver for PostgresKeyResolver {
                         )
                         .await
                         .map(drop)
-                    }),
-                )
-                .await?;
+                    })
+                    .await;
                 match touched {
                     // A standby or superseded daemon still authenticates; only the touch,
                     // a write, waits for the lease.
@@ -193,7 +190,7 @@ impl AuthState {
     ) -> Result<(), Box<Response<Body>>> {
         let path = super::request_path::of(request);
         let candidate = class_b_candidate(request.headers(), &path);
-        let signed = is_signed_restart(request.method(), &path, request.headers());
+        let signed = is_signed(request.method(), &path, request.headers());
         let headers = request.headers_mut();
         strip_authenticated(headers);
         if candidate || signed {
@@ -247,7 +244,11 @@ impl AuthState {
             self.secret.as_str(),
         ]) {
             match HeaderValue::from_str(value) {
-                Ok(value) if !value.is_empty() => stamped.push((name, value)),
+                Ok(mut value) if !value.is_empty() => {
+                    // The proof is the per-boot secret: no Debug of the headers renders it.
+                    value.set_sensitive(name == FRONT_DOOR_PROOF_HEADER);
+                    stamped.push((name, value));
+                }
                 _ => return false,
             }
         }
@@ -261,7 +262,8 @@ impl AuthState {
     /// gdaemon's own outbound client presents to the backend.
     pub(crate) fn stamp_internal_call(&self, headers: &mut HeaderMap) {
         // `new` refuses a secret that is not a valid header value, so this always writes.
-        if let Ok(value) = HeaderValue::from_str(&self.secret) {
+        if let Ok(mut value) = HeaderValue::from_str(&self.secret) {
+            value.set_sensitive(true);
             headers.insert(INTERNAL_CALL_HEADER, value);
         }
     }
@@ -352,4 +354,46 @@ pub(super) fn rejection(status: StatusCode, code: &str, message: &str) -> Respon
         .headers_mut()
         .insert("content-type", HeaderValue::from_static("application/json"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "boot-secret";
+
+    fn auth() -> AuthState {
+        AuthState::new(SECRET.to_owned(), None, PathBuf::new()).expect("auth state")
+    }
+
+    fn assert_sensitive(headers: &HeaderMap, name: &str) {
+        let value = headers.get(name).expect("the proof is stamped");
+        assert!(
+            value.is_sensitive(),
+            "the stamped proof is marked sensitive"
+        );
+        assert!(
+            !format!("{headers:?}").contains(SECRET),
+            "Debug output carries the per-boot secret"
+        );
+    }
+
+    #[test]
+    fn the_stamped_front_door_proof_is_sensitive() {
+        let identity = KeyIdentity {
+            user_id: "user".to_owned(),
+            machine_id: "machine".to_owned(),
+            key_id: "key".to_owned(),
+        };
+        let mut headers = HeaderMap::new();
+        assert!(auth().stamp_key(&mut headers, &identity));
+        assert_sensitive(&headers, FRONT_DOOR_PROOF_HEADER);
+    }
+
+    #[test]
+    fn the_stamped_internal_call_proof_is_sensitive() {
+        let mut headers = HeaderMap::new();
+        auth().stamp_internal_call(&mut headers);
+        assert_sensitive(&headers, INTERNAL_CALL_HEADER);
+    }
 }

@@ -1,0 +1,41 @@
+version: "1.0.0"
+tags: [skill-discovery, context, gobby, default]
+
+rules:
+  recommend-category-references:
+    description: "Request the references a suggested task's category calls for"
+    event: after_tool
+    enabled: true
+    priority: 29
+    # suggest_next_task returns the installed always-apply skills only. This rule
+    # adds the per-category references, leaving out any the context already loaded.
+    when: >
+      event.data.get('mcp_server') == 'gobby-tasks'
+      and event.data.get('mcp_tool') == 'suggest_next_task'
+      and tool_call_succeeded()
+      and isinstance(event.data.get('tool_output'), dict)
+      and isinstance(event.data.get('tool_output').get('result'), dict)
+      and isinstance(event.data.get('tool_output').get('result').get('suggestion'), dict)
+      and event.data.get('tool_output').get('result').get('suggestion').get('category')
+        in ('code', 'test', 'docs', 'config', 'refactor', 'planning', 'research')
+      and context_instructions({
+        'code': ['gobby:references/tasks/overview.md', 'gobby:references/plan/expansion.md', 'gobby:references/source-control/overview.md'],
+        'test': ['gobby:references/tasks/overview.md', 'gobby:references/plan/expansion.md'],
+        'docs': ['gobby:references/tasks/overview.md', 'gobby:references/plan/overview.md'],
+        'config': ['gobby:references/tasks/overview.md', 'gobby:references/mcp-servers/overview.md'],
+        'refactor': ['gobby:references/tasks/overview.md', 'gobby:references/plan/expansion.md', 'gobby:references/source-control/overview.md'],
+        'planning': ['gobby:references/tasks/overview.md', 'gobby:references/plan/overview.md', 'gobby:references/plan/expansion.md'],
+        'research': ['gobby:references/tasks/overview.md', 'gobby:references/memory/overview.md'],
+      }[event.data.get('tool_output').get('result').get('suggestion').get('category')]) != []
+    effects:
+      - type: inject_context
+        template: >-
+          {{ skill_fetch_batch_directive(context_instructions({
+            'code': ['gobby:references/tasks/overview.md', 'gobby:references/plan/expansion.md', 'gobby:references/source-control/overview.md'],
+            'test': ['gobby:references/tasks/overview.md', 'gobby:references/plan/expansion.md'],
+            'docs': ['gobby:references/tasks/overview.md', 'gobby:references/plan/overview.md'],
+            'config': ['gobby:references/tasks/overview.md', 'gobby:references/mcp-servers/overview.md'],
+            'refactor': ['gobby:references/tasks/overview.md', 'gobby:references/plan/expansion.md', 'gobby:references/source-control/overview.md'],
+            'planning': ['gobby:references/tasks/overview.md', 'gobby:references/plan/overview.md', 'gobby:references/plan/expansion.md'],
+            'research': ['gobby:references/tasks/overview.md', 'gobby:references/memory/overview.md'],
+          }[event.data.get('tool_output').get('result').get('suggestion').get('category')])) }}

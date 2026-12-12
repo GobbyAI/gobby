@@ -34,7 +34,6 @@ pub(crate) enum Failure {
 pub(crate) struct Script {
     pub(crate) blockers: Result<Blockers, Failure>,
     pub managed: Result<ManagedVerdict, Failure>,
-    pub cookie: Result<bool, Failure>,
     pub protected: Result<Vec<Value>, Failure>,
     pub proof: Result<Option<String>, Failure>,
     pub blocked_handoff: Option<String>,
@@ -44,7 +43,6 @@ pub(crate) struct Script {
     pub proof_calls: AtomicUsize,
     pub handoff_calls: AtomicUsize,
     pub managed_requests: Mutex<Vec<ManagedRequest>>,
-    pub cookies: Mutex<Vec<String>>,
 }
 
 impl Default for Script {
@@ -52,7 +50,6 @@ impl Default for Script {
         Self {
             blockers: Ok(Blockers::default()),
             managed: Ok(ManagedVerdict::Admitted),
-            cookie: Ok(true),
             protected: Ok(Vec::new()),
             proof: Ok(None),
             blocked_handoff: None,
@@ -62,7 +59,6 @@ impl Default for Script {
             proof_calls: AtomicUsize::default(),
             handoff_calls: AtomicUsize::default(),
             managed_requests: Mutex::default(),
-            cookies: Mutex::default(),
         }
     }
 }
@@ -75,13 +71,6 @@ async fn answer<T>(result: Result<T, Failure>) -> Result<T, PortUnavailable> {
             Err(PortUnavailable)
         }
         Err(Failure::Unreachable | Failure::OddAnswer) => Err(PortUnavailable),
-    }
-}
-
-impl CookiePort for Script {
-    fn session_live(&self, cookie: &str) -> BoxFuture<'_, Result<bool, PortUnavailable>> {
-        self.cookies.lock().unwrap().push(cookie.to_owned());
-        Box::pin(answer(self.cookie))
     }
 }
 
@@ -161,7 +150,6 @@ impl HeldLease for ScriptLease {
 
 pub(crate) fn ports(script: Arc<Script>, stop: StopControl) -> AdminLifecyclePorts {
     AdminLifecyclePorts {
-        cookie: script.clone(),
         managed: script.clone(),
         protected_runs: script.clone(),
         start_proof: script.clone(),

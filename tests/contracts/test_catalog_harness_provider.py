@@ -575,7 +575,7 @@ def _fake_entry(hold: Any, key: str = "hold") -> dict[str, Any]:
     return {"loopback_fakes": {"synthetic_llm": {"replies": [reply]}}}
 
 
-@pytest.mark.parametrize("port", [6333, 6334, 11434, 26333, 26379, 60891, 60892])
+@pytest.mark.parametrize("port", [6333, 6334, 11434, 26333, 26379, 60891, 60892, 60893])
 def test_the_startup_shape_refuses_a_reserved_loopback_port(port: int) -> None:
     entry = _fake_entry(False)
     entry["loopback_fakes"]["synthetic_llm"]["port"] = port

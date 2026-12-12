@@ -9,7 +9,7 @@ import signal
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -436,7 +436,9 @@ class TestGobbyRunnerRun:
         from gobby.runner_lifecycle_subsystems import _start_websocket_server
 
         error = OSError("address already in use")
-        websocket_server = SimpleNamespace(start=AsyncMock(side_effect=error))
+        websocket_server = SimpleNamespace(
+            start=AsyncMock(side_effect=error), native_publisher=None
+        )
         runner = SimpleNamespace(websocket_server=websocket_server)
         tracker = StartupTracker()
 
@@ -451,6 +453,95 @@ class TestGobbyRunnerRun:
             {"subsystem": "WebSocket server", "error": "address already in use"}
         ]
         assert "WebSocket server startup failed" in caplog.text
+
+    async def test_websocket_startup_failure_marks_the_service_degraded(self) -> None:
+        """A failed background bind reaches /api/health's degraded_services, not just the log."""
+        from gobby.runner_lifecycle_subsystems import _start_websocket_server
+        from gobby.servers.http import HTTPServer
+        from gobby.servers.routes.admin._health import _get_degraded_services
+
+        websocket_server = SimpleNamespace(
+            start=AsyncMock(side_effect=OSError("address already in use")), native_publisher=None
+        )
+        runner = SimpleNamespace(websocket_server=websocket_server, degraded_services=set())
+
+        _start_websocket_server(cast(GobbyRunner, runner), None)
+        with pytest.raises(OSError, match="address already in use"):
+            await runner._websocket_task
+
+        assert runner.degraded_services == {"websocket_server"}
+        # The mark reaches only the forwarded /api/health body: the callback touches no other
+        # runner state, so nothing restarts the worker, changes admission or fills a slot.
+        server = SimpleNamespace(get_runner=lambda: runner)
+        assert _get_degraded_services(cast(HTTPServer, server)) == ["websocket_server"]
+        assert set(vars(runner)) == {"websocket_server", "degraded_services", "_websocket_task"}
+
+    async def test_websocket_degraded_mark_clears_when_the_scheduled_rebind_binds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A native bind that fails and then rebinds leaves degraded_services as it found it."""
+        import httpx
+
+        import gobby.runner_backend as runner_backend
+        import gobby.servers.websocket.native_publish as native_publish
+        from gobby.runner_lifecycle_subsystems import _start_websocket_server
+        from gobby.servers.http import HTTPServer
+        from gobby.servers.routes.admin._health import _get_degraded_services
+        from gobby.servers.websocket.models import WebSocketConfig
+        from gobby.servers.websocket.native_publish import NativePublisher
+        from gobby.servers.websocket.server import WebSocketServer
+
+        monkeypatch.setattr(native_publish, "REBIND_INTERVAL", 0.01)
+        binds = 0
+        rebind_may_answer = asyncio.Event()
+
+        async def handle(request: httpx.Request) -> httpx.Response:
+            nonlocal binds
+            binds += 1
+            if binds == 1:
+                return httpx.Response(503)
+            await rebind_may_answer.wait()
+            return httpx.Response(200, json={"generation": f"{1:032x}"})
+
+        config = WebSocketConfig(max_message_size=4096, ping_interval=7, ping_timeout=3)
+        publisher = NativePublisher(
+            secret="row-8-front-door",
+            base_url="http://127.0.0.1:60887",
+            config=config,
+            transport=httpx.MockTransport(handle),
+        )
+        websocket_server = WebSocketServer(config, MagicMock(), AsyncMock(return_value="u"))
+        websocket_server.native_publisher = publisher
+        websocket_server.lease_registry = MagicMock()
+        monkeypatch.setattr(websocket_server, "_cleanup_idle_sessions", AsyncMock())
+        runner = SimpleNamespace(websocket_server=websocket_server, degraded_services=set())
+        server = SimpleNamespace(get_runner=lambda: runner)
+        runner_backend._token.reset()
+        runner_backend._token.feed(b"row-8-token\n")
+        try:
+            _start_websocket_server(cast(GobbyRunner, runner), None)
+            with pytest.raises(Exception, match="bind answered 503"):
+                await runner._websocket_task
+            await asyncio.sleep(0)
+            assert _get_degraded_services(cast(HTTPServer, server)) == ["websocket_server"]
+
+            rebind_may_answer.set()
+            assert await publisher.wait_bound(1.0)
+
+            async def mark_cleared() -> None:
+                while runner.degraded_services:
+                    await asyncio.sleep(0)
+
+            with suppress(TimeoutError):
+                await asyncio.wait_for(mark_cleared(), 1.0)
+            assert publisher.generation == f"{1:032x}"
+            # /api/health's top-level status reads degraded from this list or the hook runtime
+            # alone, so an empty list returns it to what it was before the failed bind.
+            assert _get_degraded_services(cast(HTTPServer, server)) == []
+            assert runner.degraded_services == set()
+        finally:
+            await publisher.stop()
+            runner_backend._token.reset()
 
     async def test_subsystem_init_failure_finishes_startup_tracker(self) -> None:
         tracker = runner_lifecycle.StartupTracker()
@@ -4534,6 +4625,8 @@ class TestShutdownLoop:
             ),
             db_executor=SimpleNamespace(run=AsyncMock(), submit=MagicMock()),
             wake_dispatcher=SimpleNamespace(bind_owner_loop=MagicMock()),
+            # run_daemon reads it at once; the runner's init always sets it, None without a server.
+            websocket_server=None,
         )
 
     @pytest.mark.asyncio

@@ -25,7 +25,7 @@ pub(super) struct Restart {
     pub(super) home: tempfile::TempDir,
     pub(super) stop: StopControl,
     pub(super) door: FrontDoor,
-    script: Arc<Script>,
+    pub(super) script: Arc<Script>,
 }
 
 impl Restart {

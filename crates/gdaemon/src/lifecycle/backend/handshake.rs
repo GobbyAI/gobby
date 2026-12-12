@@ -13,6 +13,7 @@ use super::{
 use crate::admin_lifecycle::bindings::WorkerNotices;
 use crate::admin_lifecycle::ports::{Notice, NoticePort};
 use crate::family_start::{Disposition, disposition};
+use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::{
     recovery::driver::OrderReport,
     services::{LIFESPAN_START_ORDER, run_worker_start},
@@ -242,21 +243,32 @@ impl BackendSupervisor {
         let (stop, in_flight) = match step {
             HandshakeStep::Ready { attachment, order } => {
                 self.attach_generation(attachment, flag);
-                // A backend without a recovery driver has no order and sends no BACK.
-                if order.is_some_and(|order| order.failed.is_empty())
-                    && let (Some(driver), Some(client)) =
-                        (self.recovery.as_ref(), self.worker_ops().current())
+                // A backend without a recovery driver has no order and sends no BACK. The order
+                // has run to readiness, so this round's admission is settled: BACK goes to a
+                // round that opened, whichever non-opening step failed, as Python's runner sends
+                // it once its subsystems started. The after_healthy hooks need a clean order.
+                if let (Some(order), Some(driver), Some(client)) =
+                    (order, self.recovery.as_ref(), self.worker_ops().current())
                 {
+                    let healthy = order.failed.is_empty();
+                    let open = driver
+                        .admission_for_round()
+                        .is_some_and(|(admission, round)| {
+                            let admission = admission.snapshot();
+                            admission.generation == round && admission.state == AdmissionState::Open
+                        });
                     let driver = driver.clone();
                     // Pin the notice to this generation even if the hooks outlive it.
                     let ops = WorkerOps::new(watch::channel(Some(client)).1);
                     tokio::spawn(async move {
-                        if let Err(failure) = driver.run_after_healthy().await {
+                        if healthy && let Err(failure) = driver.run_after_healthy().await {
                             tracing::warn!(target: "gobby.lifecycle", ?failure, "after_healthy hook failed");
                         }
-                        WorkerNotices::new(ops)
-                            .send(Notice::Back, Instant::now() + NOTICE)
-                            .await;
+                        if open {
+                            WorkerNotices::new(ops)
+                                .send(Notice::Back, Instant::now() + NOTICE)
+                                .await;
+                        }
                     });
                 }
                 return Ok(StartNext::Serving);

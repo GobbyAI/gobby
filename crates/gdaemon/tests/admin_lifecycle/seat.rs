@@ -49,6 +49,11 @@ pub(crate) fn with_credentials(state: FrontDoorState, home: &Path) -> FrontDoorS
 
 /// `builder` with a live agent bearer and the identity headers the recorder's seat sends.
 pub(crate) fn seat_bearer(builder: Builder) -> Builder {
+    seat_bearer_separated(builder, " ")
+}
+
+/// [`seat_bearer`] with `separator` between the scheme and the token.
+pub(crate) fn seat_bearer_separated(builder: Builder, separator: &str) -> Builder {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -68,7 +73,7 @@ pub(crate) fn seat_bearer(builder: Builder) -> Builder {
         },
     );
     builder
-        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .header(AUTHORIZATION, format!("Bearer{separator}{token}"))
         .header("x-gobby-session-id", SESSION)
         .header("x-gobby-project-id", PROJECT)
         .header("x-gobby-caller-project-id", PROJECT)

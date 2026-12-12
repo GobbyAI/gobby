@@ -43,12 +43,14 @@ from gobby.cli.postgres_backup import (
     _process_output,
     _raise_for_subprocess_error,
 )
+from gobby.code_index.eligibility import code_index_id_for_root
 from gobby.config.logging import RULE_ALLOW_AUDIT_LOG_FILENAME
 from gobby.storage.managed_credential_types import auth_schema_for
 
 POSTGRES_DUMP_RELPATH = "postgres/gobby.dump"
 GLOBALS_DUMP_RELPATH = "postgres/globals.sql"
 QDRANT_SNAPSHOT_DIR = "qdrant"
+_CODE_COLLECTION_PREFIX = "code_symbols_"
 FALKORDB_DUMP_RELPATH = "falkordb/dump.rdb"
 VOLUME_ARCHIVE_DIR = "volumes"
 ALLOW_AUDIT_ARCHIVE_DIR = "logs"
@@ -481,24 +483,51 @@ def _check_archive_readable(
 # ---------------------------------------------------------------------------
 
 
+def _code_collection_owners(database_url: str) -> tuple[set[str], set[str]]:
+    """Return registered project IDs and path-derived worktree index IDs."""
+    try:
+        with psycopg.connect(database_url, connect_timeout=_CONNECT_TIMEOUT_SECONDS) as conn:
+            projects = conn.execute("SELECT id FROM public.projects").fetchall()
+            worktree_paths = conn.execute("SELECT worktree_path FROM public.worktrees").fetchall()
+    except psycopg.Error as exc:
+        raise click.ClickException(f"Unable to read Qdrant collection ownership: {exc}") from exc
+    project_ids = {str(row[0]) for row in projects}
+    worktree_ids = {code_index_id_for_root(Path(row[0])) for row in worktree_paths}
+    return project_ids, worktree_ids - project_ids
+
+
 def snapshot_qdrant(
     url: str | None,
     api_key: str | None,
     backup_root: Path,
+    *,
+    database_url: str | None = None,
 ) -> tuple[list[ArtifactRecord], dict[str, object]]:
-    """Snapshot every Qdrant collection and download each snapshot."""
+    """Download a snapshot of each collection except registered worktree indices."""
     if url is None:
         raise click.ClickException(
             "Qdrant snapshot requires the Docker-managed Qdrant server; no server URL is "
             "configured for this hub."
         )
 
+    project_ids, worktree_ids = (
+        _code_collection_owners(database_url) if database_url else (set(), set())
+    )
     client = QdrantClient(url=url, api_key=api_key, timeout=_QDRANT_TIMEOUT_SECONDS)
     headers = {"api-key": api_key} if api_key else {}
     artifacts: list[ArtifactRecord] = []
     collections: dict[str, dict[str, object]] = {}
+    skipped: dict[str, str] = {}
+    unresolved: list[str] = []
 
     for name in sorted(item.name for item in client.get_collections().collections):
+        if database_url and name.startswith(_CODE_COLLECTION_PREFIX):
+            project_id = name.removeprefix(_CODE_COLLECTION_PREFIX)
+            if project_id in worktree_ids:
+                skipped[name] = "registered worktree code index"
+                continue
+            if project_id not in project_ids:
+                unresolved.append(name)
         points = int(client.count(name, exact=True).count)
         content_sha256 = qdrant_collection_digest(client, name)
         snapshot = client.create_snapshot(collection_name=name, wait=True)
@@ -523,7 +552,12 @@ def snapshot_qdrant(
             "content_sha256": content_sha256,
         }
 
-    return artifacts, {"collections": collections}
+    details: dict[str, object] = {"collections": collections}
+    if skipped:
+        details["skipped_collections"] = skipped
+    if unresolved:
+        details["unresolved_code_collections"] = unresolved
+    return artifacts, details
 
 
 def _download_qdrant_snapshot(

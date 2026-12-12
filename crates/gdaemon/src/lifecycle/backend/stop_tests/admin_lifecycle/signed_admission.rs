@@ -155,7 +155,7 @@ async fn answer(ports: &AdminLifecyclePorts, minted: &Minted, query: &str, body:
         .body(Body::from(body.to_owned()))
         .unwrap()
         .into_parts();
-    match admit(&state, ports, &parts, peer(), body).await {
+    match admit(&state, ports, &parts, body).await {
         Ok(Caller::Signed) => json!("admitted"),
         Ok(other) => json!(format!("{other:?}")),
         Err(response) => {

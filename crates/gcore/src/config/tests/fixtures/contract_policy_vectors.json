@@ -4285,12 +4285,12 @@
       "removed": false
     },
     {
-      "activation": "live",
-      "export": "plain",
+      "activation": null,
+      "export": "skip",
       "identityField": null,
       "key": "voice.tts_chatterbox_max_generation_tokens",
-      "public": "plain",
-      "removed": false
+      "public": "skip",
+      "removed": true
     },
     {
       "activation": "live",
@@ -4325,12 +4325,12 @@
       "removed": false
     },
     {
-      "activation": "live",
-      "export": "plain",
+      "activation": null,
+      "export": "skip",
       "identityField": null,
       "key": "voice.tts_mps_memory_limit_gb",
-      "public": "plain",
-      "removed": false
+      "public": "skip",
+      "removed": true
     },
     {
       "activation": "live",
@@ -4357,12 +4357,12 @@
       "removed": false
     },
     {
-      "activation": "live",
-      "export": "plain",
+      "activation": null,
+      "export": "skip",
       "identityField": null,
       "key": "voice.tts_temperature",
-      "public": "plain",
-      "removed": false
+      "public": "skip",
+      "removed": true
     },
     {
       "activation": "live",

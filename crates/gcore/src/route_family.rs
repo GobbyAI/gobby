@@ -22,6 +22,30 @@ use crate::family::lifecycle::{Activation, HookError, SpawnKind, StopFailure, St
 /// A boxed future that may borrow from the family or the request state for `'a`.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Compare's read point for one GET or HEAD: the ordered forward-only revision values the
+/// family read, compared for equality only. Each value is one the writing transaction
+/// advances under a row lock, so equal points mean no write to the rows the route reads
+/// committed between them. The values never appear in `Debug`, a log or a response.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReadPoint(Vec<i64>);
+
+impl ReadPoint {
+    /// The point for `revisions`, in the family's fixed order.
+    pub fn new(revisions: Vec<i64>) -> Self {
+        Self(revisions)
+    }
+}
+
+impl std::fmt::Debug for ReadPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadPoint(..)")
+    }
+}
+
+/// The family could not read its point; Compare records the pair `unstable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPointUnavailable;
+
 /// Where a claim runs relative to the front door's refusal gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
@@ -42,7 +66,7 @@ pub enum Credential {
     AfterAuthenticate,
 }
 
-/// How a claim matches the request path. The path is the raw, undecoded path.
+/// How a claim matches the request path, which the front door passes percent-decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathMatch {
     /// The path equals the string.
@@ -56,6 +80,25 @@ pub enum PathMatch {
     Template(&'static str),
     /// Every path.
     Any,
+    /// Every path whose [`first_segment`] is none of the listed segments.
+    AnyExcept(&'static [&'static str]),
+}
+
+impl PathMatch {
+    /// Whether the row names a path. A row that names none (`Any`, `AnyExcept`) is a
+    /// catch-all: it takes every upgrade, and it does not mark a path as served natively.
+    pub const fn names_path(self) -> bool {
+        !matches!(self, Self::Any | Self::AnyExcept(_))
+    }
+}
+
+/// The first non-empty segment of `path`, so `/api/x`, `//api/x` and `api` all give `api`
+/// and `/` gives the empty string.
+pub fn first_segment(path: &str) -> &str {
+    path.trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default()
 }
 
 /// Which peers a claim accepts.
@@ -115,6 +158,7 @@ impl RouteClaim {
                 }) && segments.next().is_none()
             }
             PathMatch::Any => true,
+            PathMatch::AnyExcept(excluded) => !excluded.contains(&first_segment(path)),
         };
         let kind_matches = match self.kind {
             Kind::Any => true,
@@ -160,6 +204,22 @@ pub trait RouteFamily<S>: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ProxiedCheck> + Send + 'a>> {
         Box::pin(async { ProxiedCheck::Skipped })
     }
+    /// Compare mode, claimed GET/HEAD from an admitted caller: a probe of the read point
+    /// for the rows this request reads, taken once before the paired legs and once after
+    /// both answer. `None`, the default, means the route has no probe.
+    ///
+    /// An override parses its selector with the same family function its read handler
+    /// calls, reads only the verified scope `Admission` carries in `parts`, and copies both
+    /// into owned values before returning, so the future borrows only the family.
+    /// A failure returns the unit error: the probe never formats a probe value or a
+    /// value-bearing error into panic text, because a caught panic's message still
+    /// reaches the runtime log through the default panic hook.
+    fn read_point(
+        &self,
+        _parts: &Parts,
+    ) -> Option<BoxFut<'_, Result<ReadPoint, ReadPointUnavailable>>> {
+        None
+    }
     /// Whether the front door answers a CORS preflight for `method` on `path` itself. A
     /// route-table family's `claims` may depend on the caller, which a preflight does not
     /// carry, so the family declares preflight ownership here without reference to any
@@ -185,6 +245,11 @@ pub trait RouteFamily<S>: Send + Sync {
     }
     /// False leaves the family's claims unanswered, whatever their rows say.
     fn claim_enabled(&self, _state: &S) -> bool {
+        true
+    }
+    /// Whether a matching claim owns the preflight for this request path and method.
+    /// The requested method may be absent if its header did not parse.
+    fn claim_preflight(&self, _state: &S, _method: Option<&Method>, _path: &str) -> bool {
         true
     }
     /// Answers a request that one of the family's rows claimed. `Ok(request)` continues
@@ -249,6 +314,11 @@ pub trait RouteFamily<S>: Send + Sync {
     ) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// A family whose claims are a fallback yields them to any route table entry for the path.
+    fn claims_yield_to_route_table(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +334,26 @@ mod tests {
             peer: PeerRule::Any,
             kind: Kind::Any,
         }
+    }
+
+    /// An `AnyExcept` row claims every path except those whose first non-empty segment it
+    /// lists, and names no path.
+    #[test]
+    fn an_any_except_row_skips_only_its_listed_first_segments() {
+        let claim = RouteClaim {
+            path: PathMatch::AnyExcept(&["api"]),
+            ..template("/unused")
+        };
+        let get = Method::GET;
+        assert!(!claim.matches(&get, "/api/voice/status", false));
+        assert!(!claim.matches(&get, "//api/voice/status", false));
+        assert!(!claim.matches(&get, "/api", false));
+        assert!(claim.matches(&get, "/some/spa/route", false));
+        assert!(claim.matches(&get, "/apiary", false));
+        assert!(claim.matches(&get, "/", false));
+        assert!(!claim.path.names_path());
+        assert!(!PathMatch::Any.names_path());
+        assert!(PathMatch::Segment("/api").names_path());
     }
 
     /// A template claims exactly one non-empty segment for each `{}`, its literal segments

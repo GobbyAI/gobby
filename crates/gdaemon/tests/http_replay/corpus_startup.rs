@@ -421,7 +421,7 @@ fn check_stub_trigger(trigger: &Value) -> Result<(), &'static str> {
 
 /// The ports a loopback fake may not bind (Python `_RESERVED_LOOPBACK_PORTS`): the Qdrant
 /// fake's forbidden ports, then the Ollama and test Redis ports.
-const RESERVED_LOOPBACK_PORTS: [u64; 7] = [6333, 6334, 26333, 60891, 60892, 11434, 26379];
+const RESERVED_LOOPBACK_PORTS: [u64; 8] = [6333, 6334, 26333, 60891, 60892, 60893, 11434, 26379];
 
 fn check_fakes(fakes: &Value) -> Result<(), String> {
     let fakes = fakes

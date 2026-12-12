@@ -25,9 +25,9 @@
 
 ### [BLOCKER] Barge-in cancellation releases the synthesis lock while inference still runs, corrupting the `inference_turbo` monkeypatch
 
-- **Where:** `src/gobby/voice/tts_chatterbox.py:345-374` (`synthesize_stream`: `async with self._synthesis_lock` wraps `await asyncio.to_thread(self._generate_with_token_cap, ...)`), `:249-287` (`_generate_with_token_cap`: `getattr(turbo_decoder, "inference_turbo")` save, patch, `finally`-restore); triggers: `src/gobby/servers/websocket/voice/tts.py:107-110` (`cancel()` mid-`to_thread`), `src/gobby/servers/websocket/voice/mixin.py:148-153` (fire-and-forget `existing.cancel()` then immediately builds a new pipeline on the same provider singleton), `:176-196` ("barge-in from VAD")
-- **Failure mode:** `asyncio.to_thread` is not cancellable. On barge-in the awaiting coroutine is cancelled, `CancelledError` unwinds the `async with self._synthesis_lock` and **releases the lock**, but the inference thread keeps running `_generate_with_token_cap`. A new pipeline (created immediately at `mixin.py:153`) acquires the now-free lock and starts a second `model.generate` concurrently on the same non-thread-safe torch model with shared `model.conds` state. Worse, the new call's `getattr(turbo_decoder, "inference_turbo")` captures the *old call's* `_capped_inference_turbo` wrapper as its "original"; when the orphaned thread's `finally` fires it strips the new call's cap mid-generation, and the new call's `finally` then permanently installs the stale wrapper. The synthesizer verified both the lock/`to_thread` structure and the save/restore in `_generate_with_token_cap`. The warmup-priming path (`tts_chatterbox.py:205,293-296`, cap=8) can similarly leave an 8-token cap permanently installed — all subsequent speech truncated to ~8 tokens until reload.
-- **Why it matters:** Barge-in is a designed, normal-use feature; the consequence is concurrent forward passes on a non-thread-safe model (garbage audio or crash) plus a silently wrong token cap that persists for the model's lifetime. The existing test (`tests/voice/test_tts_chatterbox.py:554-567`) only asserts CancelledError propagation; nothing covers cancel-then-resynthesize.
+- **Where:** the former embedded TTS provider, lines 345-374 (`synthesize_stream`: `async with self._synthesis_lock` wraps `await asyncio.to_thread(self._generate_with_token_cap, ...)`), `:249-287` (`_generate_with_token_cap`: `getattr(turbo_decoder, "inference_turbo")` save, patch, `finally`-restore); triggers: `src/gobby/servers/websocket/voice/tts.py:107-110` (`cancel()` mid-`to_thread`), `src/gobby/servers/websocket/voice/mixin.py:148-153` (fire-and-forget `existing.cancel()` then immediately builds a new pipeline on the same provider singleton), `:176-196` ("barge-in from VAD")
+- **Failure mode:** `asyncio.to_thread` is not cancellable. On barge-in the awaiting coroutine is cancelled, `CancelledError` unwinds the `async with self._synthesis_lock` and **releases the lock**, but the inference thread keeps running `_generate_with_token_cap`. A new pipeline (created immediately at `mixin.py:153`) acquires the now-free lock and starts a second `model.generate` concurrently on the same non-thread-safe torch model with shared `model.conds` state. Worse, the new call's `getattr(turbo_decoder, "inference_turbo")` captures the *old call's* `_capped_inference_turbo` wrapper as its "original"; when the orphaned thread's `finally` fires it strips the new call's cap mid-generation, and the new call's `finally` then permanently installs the stale wrapper. The synthesizer verified both the lock/`to_thread` structure and the save/restore in `_generate_with_token_cap`. The warmup-priming path (the former embedded TTS provider, lines 205,293-296, cap=8) can similarly leave an 8-token cap permanently installed — all subsequent speech truncated to ~8 tokens until reload.
+- **Why it matters:** Barge-in is a designed, normal-use feature; the consequence is concurrent forward passes on a non-thread-safe model (garbage audio or crash) plus a silently wrong token cap that persists for the model's lifetime. The existing test (the former embedded TTS tests, lines 554-567) only asserts CancelledError propagation; nothing covers cancel-then-resynthesize.
 - **Minimal fix:** Guard inference with a `threading.Lock` acquired inside the worker thread (so a new generate blocks until the orphaned one finishes), and stop per-call monkeypatching — pass `max_gen_len` through `model.generate(..., max_gen_len=token_cap)` if upstream supports it, or patch once at load time.
 - **Confidence:** high (mechanism — lock release + non-cancellable thread + save/restore corruption all source-verified), medium (real-world frequency).
 
@@ -240,27 +240,27 @@
 ### [IMPORTANT] `_check_imports` performs full heavy imports synchronously on the event loop
 
 - **Where:** `src/gobby/voice/dep_check.py:47-55` (`importlib.import_module` at `:52`), called from async `ensure_stt_deps`/`ensure_tts_deps` (`:129,135,155,167`); event-loop entry `src/gobby/servers/websocket/voice/warmup.py:364-380`
-- **Failure mode:** Probing availability imports `faster_whisper` (ctranslate2/onnxruntime) and `chatterbox` (torch/torchaudio/librosa) inline; first-time torch import alone is multi-second, stalling the daemon's whole WebSocket/HTTP loop for every session.
+- **Failure mode:** Probing availability imports `faster_whisper` (ctranslate2/onnxruntime) and the former embedded TTS module (torch/torchaudio/librosa) inline; first-time torch import alone is multi-second, stalling the daemon's whole WebSocket/HTTP loop for every session.
 - **Minimal fix:** `await asyncio.to_thread(...)` at all four call sites.
 - **Confidence:** high.
 
-### [IMPORTANT] Availability/status probe imports the full Chatterbox runtime (torch) on the event loop
+### [IMPORTANT] Availability/status probe imports the full embedded Python TTS runtime (torch) on the event loop
 
-- **Where:** `src/gobby/voice/tts_chatterbox.py:78-89` (`importlib.import_module("chatterbox.tts_turbo")` at `:83`), reached from `is_available`/`get_status` (`tts.py:114-128`); callers `warmup.py:112`, `providers.py:65→77`, `src/gobby/servers/routes/voice.py:192-194`
-- **Failure mode:** When chatterbox is installed, the "cheap" status getter performs the real torch import synchronously; the first `/api/voice/status` poll blocks the loop for the full import (intermittent after sys.modules caches it).
-- **Minimal fix:** Only `find_spec("chatterbox.tts_turbo")` in the probe; defer the real import to `_ensure_model`'s threaded `_load`.
+- **Where:** the former embedded TTS provider, lines 78-89 (the runtime import at `:83`), reached from `is_available`/`get_status` (`tts.py:114-128`); callers `warmup.py:112`, `providers.py:65→77`, `src/gobby/servers/routes/voice.py:192-194`
+- **Failure mode:** When the embedded Python TTS engine is installed, the "cheap" status getter performs the real torch import synchronously; the first `/api/voice/status` poll blocks the loop for the full import (intermittent after sys.modules caches it).
+- **Minimal fix:** Only `find_spec` on the runtime module in the probe; defer the real import to `_ensure_model`'s threaded `_load`.
 - **Confidence:** high.
 
 ### [IMPORTANT] `unload()` mutates the shared model (`conds = None`), contradicting its own safety docstring, and races `_ensure_model`
 
-- **Where:** `src/gobby/voice/tts_chatterbox.py:219-221` vs docstring `:215-217`; race `:335-343`; callers `warmup.py:384-422` (never cancels `_active_tts_pipelines`)
+- **Where:** the former embedded TTS provider, lines 219-221 vs docstring `:215-217`; race `:335-343`; callers `warmup.py:384-422` (never cancels `_active_tts_pipelines`)
 - **Failure mode:** The docstring's safety argument covers `self._model = None` but `:220` mutates the *shared model object* an in-flight (or orphaned, per the Blocker) synthesis still holds — generation reads `model.conds` mid-flight and crashes. `unload()` racing the conditioning await leaves `_conditioning_ready=True` paired with `_model=None`, so the caller gets None and fails with a misleading error.
 - **Minimal fix:** Make `unload()` take `_load_lock`/`_synthesis_lock` (or set only `self._model = None` and let GC release conds); cancel active pipelines first.
 - **Confidence:** high (contract contradiction), medium (crash frequency).
 
 ### [IMPORTANT] Lazily-loaded voice models are never unloaded — idle reclaim gated on warmup status, not load state
 
-- **Where:** `src/gobby/voice/tts_chatterbox.py:320`, `src/gobby/voice/stt.py:111` (models held on the singleton); `warmup.py:430-436` (`models_loaded` checks only warmup status strings)
+- **Where:** the former embedded TTS provider, lines 320, `src/gobby/voice/stt.py:111` (models held on the singleton); `warmup.py:430-436` (`models_loaded` checks only warmup status strings)
 - **Failure mode:** `_ensure_model` loads on first use regardless of warmup. If warmup errored but a later lazy load succeeds, status never becomes READY, so `_check_voice_idle` skips `_unload_voice_models` and the multi-GB models stay resident forever (pinning GPU memory on MPS/CUDA).
 - **Minimal fix:** Gate unload on actual state (`self._tts_provider is not None or self._whisper_stt is not None`).
 - **Confidence:** medium.
@@ -274,7 +274,7 @@
 
 ### [IMPORTANT] Tensor→PCM conversion runs on the event loop and may synchronize the GPU
 
-- **Where:** `src/gobby/voice/tts_chatterbox.py:363-366` (`wav.squeeze().cpu().numpy()` and `np.clip(...).astype(...)` outside the `to_thread`)
+- **Where:** the former embedded TTS provider, lines 363-366 (`wav.squeeze().cpu().numpy()` and `np.clip(...).astype(...)` outside the `to_thread`)
 - **Failure mode:** On MPS/CUDA, `.cpu()` blocks the event loop until the GPU drains — potentially a large fraction of synthesis time — plus the full-utterance numpy copy/clip, in the daemon's hot WebSocket path.
 - **Minimal fix:** Move squeeze/cpu/clip/int16 into the `asyncio.to_thread` body and return ready bytes.
 - **Confidence:** medium.
@@ -457,7 +457,7 @@
 
 ### [NIT] Zero-length audio yielded as success
 
-- **Where:** `src/gobby/voice/tts_chatterbox.py:365-367`
+- **Where:** the former embedded TTS provider, lines 365-367
 - **Note:** An empty `wav` becomes `b""` yielded with success; clients get an audio header plus a 0-byte frame with no error. Skip the yield when `pcm_int16.size == 0`. (low — no confirmed empty-tensor path.)
 
 ## Systemic patterns

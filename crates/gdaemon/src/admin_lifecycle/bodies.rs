@@ -25,6 +25,16 @@ pub(crate) fn shutdown_in_progress() -> Response<Body> {
     )
 }
 
+/// The one closed answer a request gets while its identity is unresolved, so it learns
+/// nothing of which availability check closed the route.
+pub(crate) fn closed() -> Response<Body> {
+    refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service unavailable",
+        "service_unavailable",
+    )
+}
+
 pub(crate) fn unavailable(state: &FrontDoorState) -> Response<Body> {
     unavailable_with_admission(
         state.target,

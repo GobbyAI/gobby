@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 tags: [worker-safety, gobby]
 
 rules:
@@ -10,5 +10,5 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+push\\s+.*(?:--force(?:-with-lease|-if-includes)?|-f)(?:\\s|$)"
+        command_pattern: "(?:^|[;&|(`\\n])[\\s\\x1c-\\x1f]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s\\x1c-\\x1f]*[\\s\\x1c-\\x1f]+)*(?:sudo[\\s\\x1c-\\x1f]+|command[\\s\\x1c-\\x1f]+|do[\\s\\x1c-\\x1f]+|then[\\s\\x1c-\\x1f]+|else[\\s\\x1c-\\x1f]+)*(?:[^\\s\\x1c-\\x1f;\\&|]*/)?git(?:[\\s\\x1c-\\x1f]+(?:-C[\\s\\x1c-\\x1f]+[^\\s\\x1c-\\x1f]+|-c[\\s\\x1c-\\x1f]+[^\\s\\x1c-\\x1f]+|--git-dir(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--work-tree(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--namespace(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--exec-path(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*[\\s\\x1c-\\x1f]+push[\\s\\x1c-\\x1f]+.*(?:--force(?:-with-lease|-if-includes)?|-f)(?:[\\s\\x1c-\\x1f]|(?:\\n?$))"
         reason: "Force pushing is never allowed."

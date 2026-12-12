@@ -19,8 +19,11 @@ from gobby.hooks._path_scope import checkout_root
 from gobby.hooks.checkout_reads import event_machine_id
 from gobby.hooks.events import tool_execution_id
 from gobby.hooks.normalization import is_shell_tool, tool_input_error
+from gobby.storage.hub.read_scope import SESSION_VARIABLES_TABLES, scoped_read
 from gobby.storage.sessions._constants import LIVE_SESSION_STATUS_ORDER
+from gobby.storage.sessions._contested_expiry import PROJECT_SESSION_VARIABLES_SQL
 from gobby.utils.daemon_git import GitFailed, GitOk, GitResult, daemon_git, parse_porcelain_v1_z
+from gobby.utils.uuid_validation import parse_uuid_reference
 from gobby.workflows.commit_guard_conflicts import (
     ForeignPathOwner as ForeignPathOwner,
 )
@@ -55,7 +58,7 @@ from gobby.workflows.ledger_reconcile import (
     session_dirty_file_set_for_checkout,
 )
 from gobby.workflows.observer_utils import _extract_shell_command
-from gobby.workflows.state_manager import SessionVariableManager
+from gobby.workflows.state_manager import SessionVariableManager, variable_key_scope
 from gobby.workflows.task_claim_state import (
     effective_tool_cwd,
     normalize_task_checkout_root,
@@ -564,6 +567,19 @@ def live_session_held_paths(
     return frozenset(owners)
 
 
+_OWNER_VARIABLE_KEYS = (
+    SESSION_DIRTY_FILES_VARIABLE,
+    SESSION_DIRTY_FILE_CHECKOUTS_VARIABLE,
+    "claimed_tasks",
+    "task_edited_file_checkouts",
+    "task_live_edit_starts",
+    "task_selection_history",
+    "task_edited_checkout_times",
+    "session_unclaimed_edits",
+)
+_OWNER_FLEET_TABLES = SESSION_VARIABLES_TABLES | {"sessions", "projects"}
+
+
 def _live_path_owners(
     db: HubDatabase,
     *,
@@ -571,35 +587,39 @@ def _live_path_owners(
     paths: AbstractSet[str] | None = None,
     exclude_session_id: str | None = None,
 ) -> dict[str, tuple[ForeignPathOwner, ...]]:
-    rows = db.fetchall(
-        """
-        SELECT sessions.id AS session_id, sessions.seq_num AS session_seq_num,
-               sessions.project_id AS session_project_id, projects.name AS project_name
-        FROM sessions
-        LEFT JOIN projects ON projects.id = sessions.project_id
-        WHERE sessions.id IS DISTINCT FROM %s AND sessions.status = ANY(%s)
-          AND sessions.machine_id = %s
-        ORDER BY sessions.seq_num
-        """,
-        (exclude_session_id, list(LIVE_SESSION_STATUS_ORDER), event_machine_id()),
+    key_scope = variable_key_scope(_OWNER_VARIABLE_KEYS)
+    machine_id = event_machine_id()
+    # One read projects every live session's owner variables, and every scan in one hook
+    # event reuses that snapshot; a missing row reads as unstored.
+    rows = scoped_read(
+        db,
+        ("live_path_owner_fleet", machine_id, tuple(key_scope)),
+        _OWNER_FLEET_TABLES,
+        lambda: db.fetchall(
+            f"""
+            SELECT sessions.id AS session_id, sessions.seq_num AS session_seq_num,
+                   sessions.project_id AS project_id, projects.name AS project_name,
+                   sv.session_id IS NOT NULL AS stored,
+                   {PROJECT_SESSION_VARIABLES_SQL} AS variables
+            FROM sessions
+            LEFT JOIN projects ON projects.id = sessions.project_id
+            LEFT JOIN session_variables sv ON sv.session_id = sessions.id
+            WHERE sessions.status = ANY(%s) AND sessions.machine_id = %s
+            ORDER BY sessions.seq_num
+            """,
+            (key_scope, list(LIVE_SESSION_STATUS_ORDER), machine_id),
+        ),
     )
+    # Exclude by UUID value, as the session column compares; an unparsable id excludes nothing.
+    excluded = parse_uuid_reference(exclude_session_id)
+    excluded_id = None if excluded is None else str(excluded)
     variable_manager = SessionVariableManager(db)
     live_sessions: list[tuple[Any, str, dict[str, Any], AbstractSet[str]]] = []
     for row in rows:
         owner_session_id = str(row["session_id"])
-        variables = variable_manager.get_variable_subset(
-            owner_session_id,
-            (
-                SESSION_DIRTY_FILES_VARIABLE,
-                SESSION_DIRTY_FILE_CHECKOUTS_VARIABLE,
-                "claimed_tasks",
-                "task_edited_file_checkouts",
-                "task_live_edit_starts",
-                "task_selection_history",
-                "task_edited_checkout_times",
-                "session_unclaimed_edits",
-            ),
-        )
+        if owner_session_id == excluded_id:
+            continue
+        variables = variable_manager.layer_variable_subset(row, key_scope)
         held: AbstractSet[str] = session_dirty_file_set_for_checkout(variables, checkout_root)
         if paths is not None:
             held = overlapping_task_edit_paths(held, paths)
@@ -627,7 +647,7 @@ def _live_path_owners(
             row["session_seq_num"],
             owner_session_id,
             project_name=row["project_name"],
-            project_id=row["session_project_id"],
+            project_id=row["project_id"],
         )
         scope = HeldPaths(held)
         task_ids = _live_interval_tasks(live_starts, claimed_tasks, claimed_at, root_key, scope)

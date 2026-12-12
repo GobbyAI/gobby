@@ -193,6 +193,14 @@ impl EffectAuthority {
         }
     }
 
+    /// The daemon-owned authority this is, if it is one.
+    pub fn daemon_owned_authority(&self) -> Option<&DaemonOwnedAuthority> {
+        match &self.0 {
+            Kind::DaemonOwned(authority) => Some(authority),
+            Kind::ApiKey { .. } | Kind::Browser { .. } | Kind::Agent { .. } => None,
+        }
+    }
+
     /// The verified caller a Native handler running under this authority is given.
     pub fn tool_caller(&self) -> ToolCaller {
         match &self.0 {
@@ -204,20 +212,26 @@ impl EffectAuthority {
             },
             Kind::Agent {
                 session_id,
+                project_id,
                 scope_user_id,
                 session_token: true,
                 ..
             } => ToolCaller::Session {
                 session_id: session_id.clone(),
                 user_id: scope_user_id.clone(),
+                project_id: project_id.clone(),
             },
             Kind::Agent {
                 session_id,
+                agent_run_id,
+                project_id,
                 scope_user_id,
                 ..
             } => ToolCaller::Agent {
                 session_id: session_id.clone(),
                 user_id: scope_user_id.clone(),
+                project_id: project_id.clone(),
+                agent_run_id: agent_run_id.clone(),
             },
             Kind::DaemonOwned(authority) => ToolCaller::DaemonOwned {
                 launcher: authority.launcher.clone(),

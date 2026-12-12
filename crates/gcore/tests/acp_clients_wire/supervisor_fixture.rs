@@ -139,7 +139,23 @@ fn main() -> ExitCode {
             }
         };
     }
-    ExitCode::FAILURE
+    // Test runners treat this harness-free executable as a test target and pass it
+    // their own arguments (nextest's `--list`, libtest's `--skip` or `--quiet`). It
+    // owns no tests, so an argument naming none of its modes gets an empty,
+    // successful answer. A known mode missing its arguments still fails.
+    const MODES: [&str; 6] = [
+        "--acp-supervisor",
+        "--fixture-delayed-supervisor",
+        "--fixture-owner",
+        "--fixture-owner-before-start",
+        "--fixture-provider",
+        "--fixture-descendant",
+    ];
+    if MODES.iter().any(|known| mode == *known) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn delayed_supervisor(endpoint: OsString) -> anyhow::Result<()> {

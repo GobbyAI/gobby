@@ -1,0 +1,23 @@
+{
+  "cpython_version": "3.13.12",
+  "rows": [
+    {
+      "id": "unparenthesized-except",
+      "mode": "exec",
+      "source": "try:\n    pass\nexcept ValueError, TypeError:\n    pass\n",
+      "result": "SyntaxError"
+    },
+    {
+      "id": "t-string-module",
+      "mode": "exec",
+      "source": "t\"hello {name}\"",
+      "result": "SyntaxError"
+    },
+    {
+      "id": "t-string-expression",
+      "mode": "eval",
+      "source": "t\"hello {name}\"",
+      "result": "SyntaxError"
+    }
+  ]
+}

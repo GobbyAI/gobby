@@ -1555,6 +1555,8 @@ class TestMergeCloneToTarget:
 
         async def blocking_stash(args: list[str], **_kwargs: object) -> Any:
             nonlocal identity_calls
+            if args == ["ls-files", "--", ".gobby/"]:
+                return _git_result(stdout=".gobby/project.json\n")
             if args == ["stash", "list", "-1", "--format=%H"]:
                 identity_calls += 1
                 return _git_result(stdout="")
@@ -1739,6 +1741,7 @@ class TestMergeCloneToTarget:
         mock_git_manager.run_git_command.side_effect = [
             _git_result(),
             _git_result(),
+            _git_result(stdout=".gobby/project.json\n"),
             _git_result(),
             OSError("stash executable unavailable"),
             _git_result(),
@@ -1767,6 +1770,7 @@ class TestMergeCloneToTarget:
         mock_git_manager.run_git_command.side_effect = [
             _git_result(),
             _git_result(),
+            _git_result(stdout=".gobby/project.json\n"),
             _git_result(stdout=""),
             _git_result(returncode=1, stderr="cannot write index"),
             _git_result(),
@@ -1795,6 +1799,8 @@ class TestMergeCloneToTarget:
         mock_clone_storage.get.return_value = _merge_test_clone()
 
         def failing_identity_lookup(args: list[str], **_kwargs: object) -> Any:
+            if args == ["ls-files", "--", ".gobby/"]:
+                return _git_result(stdout=".gobby/project.json\n")
             if args == ["stash", "list", "-1", "--format=%H"]:
                 return _git_result(stdout="")
             if args == ["stash", "list", "--format=%H%x00%gs"]:
@@ -1826,6 +1832,7 @@ class TestMergeCloneToTarget:
         mock_git_manager.run_git_command.side_effect = [
             _git_result(),
             _git_result(),
+            _git_result(stdout=".gobby/project.json\n"),
             _git_result(stdout=""),
             _git_result(),
             _git_result(stdout=""),
@@ -1858,6 +1865,7 @@ class TestMergeCloneToTarget:
         mock_git_manager.run_git_command.side_effect = [
             _git_result(),
             _git_result(),
+            _git_result(stdout=".gobby/project.json\n"),
             _git_result(stdout=""),
             _git_result(),
             _git_result(stdout="ours\x00On main: test-stash-marker"),
@@ -1896,6 +1904,7 @@ class TestMergeCloneToTarget:
         mock_git_manager.run_git_command.side_effect = [
             _git_result(),
             _git_result(),
+            _git_result(stdout=".gobby/project.json\n"),
             _git_result(stdout="previous"),
             _git_result(),
             _git_result(
@@ -1928,6 +1937,7 @@ class TestMergeCloneToTarget:
         mock_git_manager.run_git_command.side_effect = [
             _git_result(),
             _git_result(),
+            _git_result(stdout=".gobby/project.json\n"),
             _git_result(stdout=""),
             _git_result(),
             _git_result(stdout="ours\x00On main: test-stash-marker"),

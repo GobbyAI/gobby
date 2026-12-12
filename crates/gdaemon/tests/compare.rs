@@ -38,6 +38,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+#[path = "compare_read_point.rs"]
+mod read_point;
+
 const JSON: &str = "application/json";
 const TEXT: &str = "text/plain; charset=utf-8";
 const SAME: &str = r#"{"a":1,"b":[1,2]}"#;

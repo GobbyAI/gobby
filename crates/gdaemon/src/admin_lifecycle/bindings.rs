@@ -1,11 +1,10 @@
-//! The bindings of the admin ports that read the worker, and the native cookie binding.
+//! The bindings of the admin ports that read the worker.
 //!
 //! Each worker binding fails closed: an answer it cannot read, a missed wait and a worker that
 //! is not serving are all [`PortUnavailable`], the typed 503, and never an admission.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::header::COOKIE;
@@ -14,7 +13,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use gobby_core::admission::Admission;
 use gobby_core::break_glass;
 use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper_util::client::legacy::Client;
@@ -25,16 +23,19 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use super::admission::Caller;
 use super::ports::{
-    CookiePort, ManagedActivationPort, ManagedRequest, ManagedVerdict, Notice, NoticePort,
-    PortUnavailable, ProtectedRunsPort, StartProofPort,
+    ManagedActivationPort, ManagedRequest, ManagedVerdict, Notice, NoticePort, PortUnavailable,
+    ProtectedRunsPort, StartProofPort,
 };
 use crate::front_door::admission::SIGNED_HEADERS;
-use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::lifecycle::stop::budget::NOTICE;
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 
+/// The worker op that decides managed activation.
+const MANAGED_OP: &str = "admit_managed_activation";
+/// The error a warning names when the worker's reply is not one the binding reads.
+const MALFORMED_REPLY: &str = "malformed_reply";
 /// The Rust wait for the worker's managed activation answer.
 const MANAGED_WAIT: Duration = Duration::from_secs(5);
 /// The op's own budget, inside [`MANAGED_WAIT`].
@@ -51,31 +52,6 @@ const PROOF_LATE: &str = "start proof did not finish within 60s";
 const PROOF_MISSED: &str =
     "start proof call was written and missed its 1s wait; the worker is retired";
 const PROOF_CLOSED: &str = "start proof is unavailable: the worker channel is closed or stopping";
-
-/// The class A cookie, read by the front door's own verifier.
-pub struct SessionCookies(Option<Arc<SessionCookieVerifier>>);
-
-impl SessionCookies {
-    pub fn new(verifier: Option<Arc<SessionCookieVerifier>>) -> Self {
-        Self(verifier)
-    }
-}
-
-impl CookiePort for SessionCookies {
-    fn session_live(&self, cookie: &str) -> BoxFuture<'_, Result<bool, PortUnavailable>> {
-        let cookie = cookie.to_owned();
-        Box::pin(async move {
-            let verifier = self.0.as_ref().ok_or(PortUnavailable)?;
-            match verifier.verify(&cookie).await {
-                Admission::Admitted(_) => Ok(true),
-                Admission::Rejected(refusal) if refusal.status == StatusCode::UNAUTHORIZED => {
-                    Ok(false)
-                }
-                _ => Err(PortUnavailable),
-            }
-        })
-    }
-}
 
 /// Managed activation, decided by the worker's `admit_managed_activation`.
 pub struct WorkerManagedActivation<C = WorkerLink>(WorkerOps<C>);
@@ -94,13 +70,40 @@ impl<C: WorkerChannel + Send + 'static> ManagedActivationPort for WorkerManagedA
         let params = managed_params(request);
         Box::pin(async move {
             let deadline = Instant::now() + MANAGED_WAIT;
+            // The caller's credential is what the worker is proving, so its missed wait must
+            // not replace the worker.
             let reply = self
                 .0
-                .invoke("admit_managed_activation", params, deadline)
+                .invoke_unadmitted(MANAGED_OP, params, deadline)
                 .await
-                .map_err(|_| PortUnavailable)?;
-            managed_verdict(reply)
+                .map_err(|error| managed_unavailable(op_error_kind(&error)))?;
+            managed_verdict(reply).map_err(|_| managed_unavailable(MALFORMED_REPLY))
         })
+    }
+}
+
+/// Warn that managed admission is unavailable, naming the op and the error kind only: never
+/// the request, its credential or the worker's message.
+fn managed_unavailable(error: &'static str) -> PortUnavailable {
+    tracing::warn!(
+        target: "gobby.daemon",
+        op = MANAGED_OP,
+        error,
+        "managed admission unavailable"
+    );
+    PortUnavailable
+}
+
+/// The kind of an op error, for a log line: never the worker's message.
+fn op_error_kind(error: &OpError) -> &'static str {
+    match error {
+        OpError::NotServing => "not_serving",
+        OpError::UnknownCommand => "unknown_command",
+        OpError::OpFailed(_) => "op_failed",
+        OpError::Deadline => "deadline",
+        OpError::Unwritten => "unwritten",
+        OpError::Channel => "channel",
+        OpError::Inadmissible => "inadmissible",
     }
 }
 
@@ -281,7 +284,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
             .await
             .map_err(|e| ("begin", e))?;
         let Some(proof_id) = begun["proof_id"].as_str() else {
-            return Ok(Err(PortUnavailable));
+            return Ok(Err(proof_unreadable("begin")));
         };
         loop {
             sleep_until(end.min(Instant::now() + PROOF_POLL)).await;
@@ -298,10 +301,22 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
                 (Some(true), Some(Value::String(refusal))) => {
                     return Ok(Ok(Some(refusal.clone())));
                 }
-                _ => return Ok(Err(PortUnavailable)),
+                _ => return Ok(Err(proof_unreadable("poll"))),
             }
         }
     }
+}
+
+/// Warn that the start proof's `call` answered a reply the binding does not read, naming the
+/// call only: never the reply.
+fn proof_unreadable(call: &'static str) -> PortUnavailable {
+    tracing::warn!(
+        target: "gobby.daemon",
+        call,
+        error = MALFORMED_REPLY,
+        "start proof reply unreadable"
+    );
+    PortUnavailable
 }
 
 impl<C: WorkerChannel + Send + 'static> StartProofPort for WorkerStartProof<C> {
@@ -322,7 +337,10 @@ impl<C: WorkerChannel + Send + 'static> StartProofPort for WorkerStartProof<C> {
                         // Unwritten escapes `call` only at the 62 s bound.
                         OpError::Unwritten => Ok(Some(PROOF_LATE.to_owned())),
                         OpError::Deadline => Ok(Some(PROOF_MISSED.to_owned())),
-                        OpError::Channel => Ok(Some(PROOF_CLOSED.to_owned())),
+                        // The proof is an admitted call, so it is never Inadmissible.
+                        OpError::Channel | OpError::Inadmissible => {
+                            Ok(Some(PROOF_CLOSED.to_owned()))
+                        }
                     }
                 }
             };

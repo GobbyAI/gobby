@@ -1,0 +1,506 @@
+//! The live `/mcp` entry hands the native handler it dispatches the receipt of the verified
+//! call it serves, and the receipt ends with the handler's task: at the answer for a call
+//! that completes, and only when its task ends for one the wrapper timed out.
+
+use std::path::PathBuf;
+
+use axum::http::Response;
+use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
+use gobby_core::family::{
+    BackendStatus, ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel,
+};
+use tokio::sync::{Notify, watch};
+
+use super::*;
+use crate::mcp::in_process::shared_dispatch;
+use crate::mcp::intercept::{self, Interception};
+use crate::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
+use crate::mcp::runtime::{self, NativeRuntime};
+use crate::mcp::session::OwnerKey;
+
+const CARRIER: &str = "fixture-carrier";
+const MCP_SESSION: &str = "fixture-mcp-session";
+const DISPATCH_PROJECT: &str = "5e000000-0000-4000-8000-0000000000c1";
+
+/// The wait tool the wrapper contract names, whose call the wrapper times out.
+fn wait_tool() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let contract: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../gmcp/contracts/mcp_wrapper.v1.json"
+        )))
+        .expect("the wrapper contract");
+        contract["wait_tool_names"][0]
+            .as_str()
+            .expect("a wait tool name")
+            .to_owned()
+    })
+}
+
+/// What one handler was given, the carrier aside.
+#[derive(Clone, Debug, PartialEq)]
+struct Handled {
+    tool: &'static str,
+    caller: Option<ToolCaller>,
+    session_id: Option<String>,
+    project_id: Option<String>,
+    principal: Option<String>,
+}
+
+#[derive(Default)]
+struct Probe {
+    /// The bag's slot: the table the handlers' nested calls go through.
+    slot: NativeToolsSlot,
+    handled: Mutex<Vec<Handled>>,
+    carriers: Mutex<Vec<Option<DispatchAuthority>>>,
+    nested: Mutex<Vec<Result<Value, InProcessDispatchError>>>,
+    started: Notify,
+    release: Notify,
+}
+
+impl Probe {
+    fn note(&self, tool: &'static str, ctx: &ToolContext) {
+        self.handled.lock().expect("handled").push(Handled {
+            tool,
+            caller: ctx.caller.clone(),
+            session_id: ctx.session_id.clone(),
+            project_id: ctx.project_id.clone(),
+            principal: ctx.principal.clone(),
+        });
+        self.carriers
+            .lock()
+            .expect("carriers")
+            .push(ctx.dispatch_authority.clone());
+    }
+
+    /// One nested call to `echo` under `carrier`, recorded.
+    async fn nest(&self, carrier: Option<DispatchAuthority>) {
+        let nested = match carrier {
+            Some(carrier) => echo(&self.slot, &carrier).await,
+            None => Err(InProcessDispatchError::Unauthorized),
+        };
+        self.nested.lock().expect("nested").push(nested);
+    }
+
+    fn handled(&self) -> Vec<Handled> {
+        self.handled.lock().expect("handled").clone()
+    }
+
+    fn carrier(&self, index: usize) -> DispatchAuthority {
+        self.carriers.lock().expect("carriers")[index]
+            .clone()
+            .expect("the handler was given a carrier")
+    }
+
+    fn nested(&self) -> Vec<Result<Value, InProcessDispatchError>> {
+        self.nested.lock().expect("nested").clone()
+    }
+}
+
+async fn echo(
+    dispatcher: &dyn InProcessDispatch,
+    carrier: &DispatchAuthority,
+) -> Result<Value, InProcessDispatchError> {
+    dispatcher.call(CARRIER, "echo", Map::new(), carrier).await
+}
+
+/// Waits for the probe's handler to start, failing at once with the answer of a `call` that
+/// finished first, so a call that never reaches its handler cannot hang the test.
+async fn handler_started<T: std::fmt::Debug>(probe: &Probe, call: &mut tokio::task::JoinHandle<T>) {
+    tokio::select! {
+        () = probe.started.notified() => {}
+        finished = call => panic!("the call finished before its handler started: {finished:?}"),
+    }
+}
+
+/// Yields until the invocation behind `carrier` has dropped its receipt, which its task does
+/// as it ends.
+async fn released(carrier: &DispatchAuthority) {
+    for _ in 0..10_000 {
+        if carrier
+            .receipt::<crate::mcp::in_process::Lease>()
+            .and_then(|lease| lease.0.upgrade())
+            .is_none()
+        {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the invocation never released its receipt");
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct WaitArgs {
+    #[serde(default)]
+    timeout: Option<f64>,
+}
+
+struct CarrierFamily(Arc<Probe>);
+
+impl ToolFamily for CarrierFamily {
+    fn server(&self) -> ToolServer {
+        let probe = Arc::clone(&self.0);
+        let relay = ToolDefinition::new(
+            "relay",
+            "Calls echo under its carrier",
+            move |ctx: ToolContext, _args: RecordArgs| {
+                let probe = Arc::clone(&probe);
+                async move {
+                    probe.note("relay", &ctx);
+                    probe.nest(ctx.dispatch_authority.clone()).await;
+                    Ok::<Value, ToolError>(json!({"relayed": true}))
+                }
+            },
+        );
+        let probe = Arc::clone(&self.0);
+        let echo = ToolDefinition::new(
+            "echo",
+            "Records its context",
+            move |ctx: ToolContext, _args: RecordArgs| {
+                let probe = Arc::clone(&probe);
+                async move {
+                    probe.note("echo", &ctx);
+                    Ok::<Value, ToolError>(json!({"echo": true}))
+                }
+            },
+        );
+        let probe = Arc::clone(&self.0);
+        let wait = ToolDefinition::new(
+            wait_tool(),
+            "Parks until released, then calls echo under its carrier",
+            move |ctx: ToolContext, args: WaitArgs| {
+                let probe = Arc::clone(&probe);
+                async move {
+                    probe.note("wait", &ctx);
+                    probe.started.notify_one();
+                    probe.release.notified().await;
+                    probe.nest(ctx.dispatch_authority.clone()).await;
+                    Ok::<Value, ToolError>(json!({"released": args.timeout}))
+                }
+            },
+        );
+        ToolServer::new(CARRIER, "Fixture carrier family", vec![relay, echo, wait])
+    }
+}
+
+/// The policy pass as the preflight runs it: an allow authorizes the call's verified
+/// authority under an overridden session and a dispatch project of its own.
+struct Scoping;
+
+impl PreDispatch for Scoping {
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
+    fn before<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async move {
+            let authority = ctx.effect_authority.clone().ok_or(PolicyError::Refused)?;
+            let scope = AuthorizedScope::new(
+                authority,
+                Some(OTHER_SESSION.into()),
+                Some(PROJECT.into()),
+                Some(DISPATCH_PROJECT.into()),
+            );
+            ctx.authorized_scope
+                .set(scope)
+                .map_err(|_| PolicyError::Refused)?;
+            Ok(PolicyOutcome::Allow)
+        })
+    }
+}
+
+/// The caller's session, carrying the authority the request verified.
+struct Verified(Pool);
+
+impl CallerSessions for Verified {
+    fn resolve<'a>(
+        &'a self,
+        inbound: &'a Parts,
+        _reference: &'a str,
+        _project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async move {
+            let authority = EffectAuthority::from_verified(inbound, &self.0)
+                .await
+                .ok()?;
+            Some(CallContext::new(SESSION, Some(PROJECT.into())).with_authority(authority))
+        })
+    }
+}
+
+/// The internal-call leg the runtime needs before it builds its session table. The table
+/// pings the backend before it serves a call on an admitted session, so this answers every
+/// forwarded message with an empty result under the message's own id.
+struct LiveSession;
+
+impl InternalCall for LiveSession {
+    fn forward<'a>(
+        &'a self,
+        _: &'a Parts,
+        outbound: OutboundRequest,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
+        Box::pin(async move {
+            let bytes = to_bytes(outbound.body, usize::MAX)
+                .await
+                .expect("the forwarded body");
+            let message: Value = serde_json::from_slice(&bytes).expect("a JSON-RPC message");
+            let answer = json!({"jsonrpc": "2.0", "id": message["id"], "result": {}});
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(answer.to_string()))
+                .expect("a ping answer"))
+        })
+    }
+}
+
+fn context(
+    extensions: Extensions,
+    backend: Option<watch::Receiver<BackendStatus>>,
+) -> FamilyContext {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: PathBuf::new(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    })
+}
+
+/// The native gateway over the carrier family, with the bag's slot filled as serve fills
+/// it, and an MCP session the API-key caller owns.
+struct Gateway {
+    probe: Arc<Probe>,
+    ctx: FamilyContext,
+    runtime: Arc<NativeRuntime>,
+    /// Keeps the backend watch the runtime's session table follows open.
+    _status: watch::Sender<BackendStatus>,
+}
+
+impl Gateway {
+    async fn new() -> Self {
+        let probe = Arc::new(Probe::default());
+        let registry = ToolRegistry::new(vec![Box::new(CarrierFamily(Arc::clone(&probe)))])
+            .expect("the carrier registry");
+        let entries = ["relay", "echo", wait_tool()]
+            .map(|tool| (ToolKey::new(CARRIER, tool), Backend::Native));
+        let table = BackendTable::new(entries, Some(Arc::new(Scoping) as Arc<dyn PreDispatch>))
+            .expect("the carrier table");
+        let tools = NativeTools::new(
+            registry,
+            table,
+            Arc::new(Verified(failing_pool())) as Arc<dyn CallerSessions>,
+        );
+        let mut extensions = Extensions::new();
+        extensions.insert(tools);
+        extensions.insert(probe.slot.clone());
+        extensions.insert(Arc::new(LiveSession) as Arc<dyn InternalCall>);
+        let (status, backend) = watch::channel(BackendStatus::Starting { pid: 100 });
+        let started = context(extensions.clone(), Some(backend.clone()));
+        let runtime = runtime::start(
+            &started,
+            "127.0.0.1",
+            GatewayMount::Native,
+            Arc::new(|| None),
+        )
+        .await;
+        extensions.insert(runtime);
+        let ctx = context(extensions, Some(backend));
+        fill_native_tools(&ctx);
+        let runtime = ctx
+            .extension::<NativeRuntime>()
+            .expect("the runtime is installed");
+        let sessions = runtime.sessions().expect("the session table");
+        let owner = OwnerKey::of(&admitted(&api_key()).extensions).expect("an API-key owner");
+        sessions.admit(MCP_SESSION, owner, &sessions.snapshot());
+        Self {
+            probe,
+            ctx,
+            runtime,
+            _status: status,
+        }
+    }
+
+    /// A `tools/call` of `tool` on `/mcp` from the verified API-key caller, answered whole.
+    async fn call(runtime: Arc<NativeRuntime>, tool: &str, arguments: Value) -> String {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "call_tool", "arguments": {
+                "server_name": CARRIER,
+                "tool_name": tool,
+                "arguments": arguments,
+                "session_id": SESSION,
+            }},
+        })
+        .to_string();
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", "127.0.0.1:60887")
+            .header("origin", "http://localhost:5173")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("content-length", body.len())
+            .header("mcp-session-id", MCP_SESSION)
+            .header("mcp-protocol-version", "2025-06-18")
+            .body(Body::from(body))
+            .expect("an /mcp request");
+        let caller = api_key();
+        let extensions = request.extensions_mut();
+        extensions.insert(Admission::Admitted(caller.clone()));
+        extensions.insert(credential(&caller).expect("an API-key credential"));
+        let Interception::Native(response) = intercept::intercept(&runtime, request).await else {
+            panic!("the verified call is served natively")
+        };
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the answer body");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn handled(tool: &'static str) -> Handled {
+    Handled {
+        tool,
+        caller: Some(expected_caller(&api_key())),
+        session_id: Some(OTHER_SESSION.into()),
+        project_id: Some(DISPATCH_PROJECT.into()),
+        principal: Some("operator".into()),
+    }
+}
+
+#[tokio::test]
+async fn the_mcp_handler_gets_a_live_receipt_of_its_call_that_ends_with_the_answer() {
+    let gateway = Gateway::new().await;
+    let answer = Gateway::call(Arc::clone(&gateway.runtime), "relay", json!({})).await;
+    assert!(answer.contains("relayed"), "the relay answered: {answer}");
+    assert_eq!(
+        gateway.probe.handled(),
+        [handled("relay"), handled("echo")],
+        "the handler and its nested call see the verified caller and the authorized scope"
+    );
+    assert_eq!(gateway.probe.nested(), [Ok(json!({"echo": true}))]);
+
+    let carrier = gateway.probe.carrier(0);
+    assert_eq!(
+        echo(&gateway.probe.slot, &carrier).await,
+        Err(InProcessDispatchError::Unauthorized),
+        "the carrier stops authorizing once its call is answered"
+    );
+    assert_eq!(
+        gateway.probe.handled().len(),
+        2,
+        "nothing ran after the answer"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_handler_keeps_its_receipt_until_its_task_ends() {
+    let gateway = Gateway::new().await;
+    let mut answering = tokio::spawn(Gateway::call(
+        Arc::clone(&gateway.runtime),
+        wait_tool(),
+        json!({"timeout": 900}),
+    ));
+    handler_started(&gateway.probe, &mut answering).await;
+    let answer = tokio::time::timeout(Duration::from_secs(2 * 3600), answering)
+        .await
+        .expect("the wrapper answers within its limit")
+        .expect("the call answers");
+    assert!(
+        answer.contains("mcp_wrapper_timeout"),
+        "the wrapper timed the call out: {answer}"
+    );
+
+    let carrier = gateway.probe.carrier(0);
+    assert_eq!(
+        echo(&gateway.probe.slot, &carrier).await,
+        Ok(json!({"echo": true})),
+        "the timed-out handler still runs, so its carrier still authorizes"
+    );
+    gateway.probe.release.notify_one();
+    released(&carrier).await;
+    assert_eq!(
+        gateway.probe.nested(),
+        [Ok(json!({"echo": true}))],
+        "the released handler's own nested call ran under its receipt"
+    );
+    assert_eq!(
+        echo(&gateway.probe.slot, &carrier).await,
+        Err(InProcessDispatchError::Unauthorized),
+        "the carrier ends with the handler's task"
+    );
+    assert_eq!(
+        gateway.probe.handled(),
+        [handled("wait"), handled("echo"), handled("echo")]
+    );
+}
+
+#[tokio::test]
+async fn the_shared_dispatcher_reads_the_bags_filled_slot() {
+    let gateway = Gateway::new().await;
+    let dispatcher = shared_dispatch(&gateway.ctx).expect("the bag holds the slot");
+    let parts = admitted(&api_key());
+    let authority = EffectAuthority::from_verified(&parts, &failing_pool())
+        .await
+        .expect("a verified API key");
+    let scope = AuthorizedScope::new(
+        authority,
+        Some(OTHER_SESSION.into()),
+        Some(PROJECT.into()),
+        Some(DISPATCH_PROJECT.into()),
+    );
+    let bound = bind_verified_dispatch(&parts, &scope).expect("a verified API key mints");
+    assert_eq!(
+        echo(&*dispatcher, bound.authority()).await,
+        Ok(json!({"echo": true}))
+    );
+    assert_eq!(gateway.probe.handled(), [handled("echo")]);
+    assert!(
+        shared_dispatch(&context(Extensions::new(), None)).is_none(),
+        "a composition with no slot has no dispatcher"
+    );
+}
+
+#[tokio::test]
+async fn an_ended_invocation_refuses_new_calls_while_an_earlier_one_is_in_flight() {
+    let gateway = Gateway::new().await;
+    let bound = bind_daemon_owned(daemon_owned_scope()).expect("a daemon-owned receipt");
+    let carrier = bound.authority().clone();
+    let mut parked = tokio::spawn({
+        let (slot, carrier) = (gateway.probe.slot.clone(), carrier.clone());
+        async move { slot.call(CARRIER, wait_tool(), Map::new(), &carrier).await }
+    });
+    handler_started(&gateway.probe, &mut parked).await;
+    drop(bound);
+    assert_eq!(
+        echo(&gateway.probe.slot, &carrier).await,
+        Err(InProcessDispatchError::Unauthorized),
+        "the invocation's end refuses a new call, though the parked call is still in flight"
+    );
+    gateway.probe.release.notify_one();
+    assert_eq!(
+        parked.await.expect("the parked call joins"),
+        Ok(json!({"released": null})),
+        "the call admitted before the end finishes"
+    );
+    assert_eq!(
+        gateway.probe.nested(),
+        [Err(InProcessDispatchError::Unauthorized)],
+        "the parked handler's own nested call after the end is refused"
+    );
+}
