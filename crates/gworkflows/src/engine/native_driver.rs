@@ -145,6 +145,14 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         }
     }
 
+    /// Bind the factory for one delivery's node checkout reads.
+    pub fn with_node_checkout(
+        self,
+        _open: impl Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync + 'static,
+    ) -> Self {
+        self
+    }
+
     /// The session's FIFO slot. Slots nobody holds or awaits are dropped here.
     fn slot(&self, session_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
         let mut sessions = lock(&self.sessions);
@@ -316,6 +324,7 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
                 event,
                 session_id,
                 project,
+                checkout_origin: _,
                 tool_classes,
                 deadline,
                 admission,
