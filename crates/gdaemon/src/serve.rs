@@ -91,6 +91,10 @@ use routed::{RoutedActivation, routed_backend_command};
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
 
+// The native owner can be enabled once every bundled kind, including skills, is ready.
+#[cfg(unix)]
+const NATIVE_BUNDLED_CONTENT: bool = false;
+
 /// How often the configuration poller reads the active configuration.
 #[cfg(unix)]
 const CONFIG_POLL: Duration = Duration::from_secs(5);
@@ -474,6 +478,9 @@ where
             &pool,
         );
         supervisor = wired;
+        if NATIVE_BUNDLED_CONTENT && form == StartForm::Worker && runner == RunnerMode::Rust {
+            supervisor = supervisor.with_native_templates(worker_template_publisher(&pool));
+        }
         if let Some(ports) = ports {
             extensions.insert(ports);
         }
@@ -751,6 +758,33 @@ pub fn browser_testing_for(
             liveness,
         },
     }
+}
+
+#[cfg(unix)]
+fn worker_template_publisher(pool: &Arc<gobby_core::postgres_pool::Pool>) -> NativeContentSteps {
+    let pool = Arc::clone(pool);
+    NativeContentSteps(vec![Box::new(move || {
+        let pool = Arc::clone(&pool);
+        let shared_root = crate::startup::progress::shared()
+            .install_dir()
+            .map(|dir| Path::new(&dir).join("shared"));
+        Box::pin(async move {
+            for issue in gobby_templates::sync::startup::sync_embedded_startup_content(
+                &pool,
+                shared_root.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!(
+                    target: "gobby.templates",
+                    kind = issue.kind,
+                    error = %issue.message,
+                    "Native startup publication failed"
+                );
+            }
+            Ok(())
+        })
+    })])
 }
 
 /// Load front-door bootstrap; the contained corpus uses the unsupervised entry.

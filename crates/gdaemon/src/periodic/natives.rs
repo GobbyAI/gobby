@@ -203,6 +203,47 @@ fn progress_cleanup_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
     id == PROGRESS_CLEANUP_CUT
 }
 
+pub(super) const DEFINITION_PURGE: &str = "soft-deleted-definition-purge";
+
+/// The cut the loop list gives the purge step.
+const DEFINITION_PURGE_CUT: &str = "CP-WAVE1-CUT";
+
+/// Accepts only [`DEFINITION_PURGE_CUT`]. It adds no second switch: the templates family's
+/// Native backend activates the cut.
+fn definition_purge_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == DEFINITION_PURGE_CUT
+}
+
+fn definition_purge(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
+        .map_err(io::Error::other)?
+        .active;
+    if context.fence.is_none() {
+        pool.revoke_fence();
+    }
+    Ok(Arc::new(DefinitionPurge(Arc::new(pool))))
+}
+
+struct DefinitionPurge(Arc<Pool>);
+
+impl NativeStep for DefinitionPurge {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let pool = Arc::clone(&self.0);
+        Box::pin(async move {
+            gobby_templates::retention::purge_expired(&pool, |kind, error| {
+                let error = anyhow::Error::from(error);
+                tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
+            })
+            .await;
+            NativeOutcome {
+                ok: true,
+                error: None,
+                next_delay: None,
+            }
+        })
+    }
+}
+
 /// Every native step, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
@@ -222,4 +263,12 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         progress_cleanup,
     )
     .cut(PROGRESS_CLEANUP_CUT, progress_cleanup_cut_active),
+    NativeEntry::existing(
+        "session-expire",
+        DEFINITION_PURGE,
+        Some(gobby_templates::ROUTE_FAMILY),
+        true,
+        definition_purge,
+    )
+    .cut(DEFINITION_PURGE_CUT, definition_purge_cut_active),
 ];

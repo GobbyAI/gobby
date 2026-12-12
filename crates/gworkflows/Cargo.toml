@@ -15,14 +15,34 @@ workspace = true
 axum = { version = "0.8", default-features = false }
 # Exact pin: attestation value_pattern falls back to it (coordinator ruling, RULE-1A commit 2).
 fancy-regex = "=0.11.0"
+# Python `str.casefold` for case-insensitive path checks.
+icu_casemap = "~2.1.1"
+# D76 exact pins (coordinator release b2846986, RULE-1B commit 2).
+minijinja = { version = "=3.1.0", features = ["preserve_order", "unstable_machinery", "urlencode"] }
+minijinja-contrib = { version = "=3.1.0", features = ["pycompat", "rand"] }
+num-bigint = "=0.4.6"
+num-integer = "=0.1.46"
+num-traits = "=0.2.19"
 # `OsRng` for the `git apply` rewrite's heredoc delimiter (`secrets.token_hex(8)`).
 rand = "0.8"
 regex = "1"
 # Exact pin (D76). A re-pin must re-check the doc(hidden) lexer::lex entry and the OtherError mapping.
 ruff_python_ast = "=0.0.23"
 ruff_python_parser = { version = "=0.0.23", features = ["stacker"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+# Exact pin (coordinator ruling A, RULE-1H S4): the definition-pins YAML fallback names the
+# error kinds Python also raises by this version's `Debug` form.
+serde_yaml = { package = "yaml_serde", version = "=0.10.4" }
+# Exact pin (coordinator ruling): the condition evaluator grows its stack per child poll. The
+# parser's stacker feature already locks this version.
+stacker = "=0.1.25"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger", "mcp-canonical", "postgres-pool", "route-family"] }
+# Transcript evidence reuses SES-3A/3B readers and the validation classifier (RULE-1H pair 6-7).
+gobby-runtime = { path = "../gruntime" }
+gobby-sessions = { path = "../gsessions" }
+# The native driver's per-session FIFO slot and deadline (coordinator ruling ea7c8e37).
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 uuid = "1"
 tracing = "0.1.44"
 time = "0.3"
@@ -30,8 +50,8 @@ toml = "1"
 toml_parser = { version = "1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-# `~user` expansion for hub-local paths, as Python's `pwd.getpwnam`.
-nix = { version = "0.29", default-features = false, features = ["user"] }
+# `~user` expansion for hub-local paths, as Python's `pwd.getpwnam`, and `os.access` for `cd` probes.
+nix = { version = "0.29", default-features = false, features = ["fs", "user"] }
 # `openat` with `O_NOFOLLOW` for the confined `git apply` patch read.
 rustix = { version = "1", features = ["fs"] }
 
@@ -41,7 +61,6 @@ test-support = []
 
 [dev-dependencies]
 gobby-workflows = { path = ".", features = ["test-support"] }
-serde = "1"
 regex-syntax = "0.8"
 gobby-assets = { path = "../gassets" }
 gobby-templates = { path = "../gtpl" }
