@@ -15,14 +15,17 @@ pub async fn unresolved_definition(
     definition_binding::unresolved_definition(definitions, input).await
 }
 
-/// Exercise the native agent-level checks without binding a driver. The checks do not read the
-/// caller's stored state yet.
+/// Exercise the native agent-level checks without binding a driver. It blocks on them, so a
+/// failed row is reported at the calling test's line.
 pub fn agent_tools(
-    _stored: &mut StoredSeat,
+    stored: &mut StoredSeat,
     input: EnforcementInput<'_>,
     base_merge_write: bool,
 ) -> Result<Option<EnforcementDenial>, DriverError> {
-    agent_tools::check(input, base_merge_write)
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("test runtime")
+        .block_on(agent_tools::check(stored, input, base_merge_write))
 }
 
 #[derive(Debug, Clone, Copy)]

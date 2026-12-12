@@ -660,7 +660,8 @@ fn admitted_native_write_meets_the_later_checks() {
 }
 
 /// A failed read is never taken as a missing grant or a missing session, so the call is refused
-/// with the errors the definition check gives.
+/// with the errors the definition check gives. On the target alone, an exception is an answer: the
+/// reference names no single session (`abc` above).
 #[test]
 fn unreadable_native_authority_is_a_typed_error() {
     let mut rows = Vec::new();
@@ -676,7 +677,11 @@ fn unreadable_native_authority_is_a_typed_error() {
             (HelperError::Cancelled, DriverError::DeadlineExceeded),
             (HelperError::Seam, DriverError::SeamUnavailable),
             (HelperError::UnavailableReader, DriverError::SeamUnavailable),
+            (HelperError::Exception, DriverError::SeamUnavailable),
         ] {
+            if (read, failure) == ("target", HelperError::Exception) {
+                continue;
+            }
             rows.push((
                 native_write(
                     StoredSeat {

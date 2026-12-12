@@ -8,6 +8,7 @@ use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, InvalidDefinition, MessageRecord,
     QueryFuture, SessionQueries, SessionRecord,
 };
+use gobby_workflows::engine::agent_tools::AuthorityQueries;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -80,6 +81,13 @@ fn record(id: Uuid) -> SessionRecord {
         id: id.to_string(),
         project_id: Some(PROJECT.to_string()),
         ..SessionRecord::default()
+    }
+}
+
+impl AuthorityQueries for StoredSeat {
+    fn holds_seat<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        assert_eq!(session_id, CALLER.to_string(), "only the caller's seat");
+        self.answer("seated", self.seated)
     }
 }
 

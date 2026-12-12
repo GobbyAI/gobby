@@ -6,6 +6,10 @@ use gobby_runtime::pystr;
 use gobby_sessions::variables::{RESERVED, RESERVED_PREFIXES};
 use serde_json::{Map, Value};
 
+use crate::condition::HelperError;
+use crate::condition::helpers::sessions::{HelperQueries, Reads};
+use crate::condition::helpers::spawn::capability_or_operator;
+use crate::condition::rule_queries::{QueryFuture, SessionRecord};
 use crate::condition::value::{Value as PythonValue, str_value};
 use crate::event::SessionSource;
 use crate::normalize::tool_input_error;
@@ -52,10 +56,21 @@ const WORKSPACE_VARIABLES: &[&str] = &[
     "_agent_workspace_persistent",
     "_agent_workspace_definition",
 ];
+const WRITE_SESSION_VARIABLES: &str = "write_session_variables";
+/// The narrower grant: the caller's own step phase only.
+const WRITE_OWN_STEP_PHASE: &str = "write_own_step_phase";
 const AGENT_GUIDANCE: &str = "\nAbandon this call and continue with an operation permitted by the agent definition. Do not retry the same denied target. Repeating an identical denial three times ends an autonomous run in a terminal blocked state.";
 
-/// Check the restrictions that can be decided from the event and live variables.
-pub fn check(
+/// The stored state a native variable write is judged on.
+pub trait AuthorityQueries: HelperQueries + Send {
+    /// Whether a queued, pending or running agent run names the session as its child, or the
+    /// session's step instance is enabled (`idle_declaration.py:82-90`).
+    fn holds_seat<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool>;
+}
+
+/// Check the agent-level restrictions. Only a native variable write reads stored state.
+pub async fn check(
+    queries: &mut (impl AuthorityQueries + ?Sized),
     input: EnforcementInput<'_>,
     base_merge_write: bool,
 ) -> Result<Option<EnforcementDenial>, DriverError> {
@@ -72,7 +87,9 @@ pub fn check(
     let native_variable = canonical == SET_VARIABLE_TOOL;
 
     // Native variable authority precedes the general runtime-variable restriction.
-    if native_variable && let Some(reason) = native_variable_refusal(input, tool_input)? {
+    if native_variable
+        && let Some(reason) = native_variable_refusal(queries, input, tool_input).await?
+    {
         return Ok(Some(denial("native-variable-authority", &reason)));
     }
     if let Some(name) = reserved_write(tool_input, native_variable, mcp_tool_name)? {
@@ -86,10 +103,6 @@ pub fn check(
                  autonomous run in a terminal blocked state."
             ),
         )));
-    }
-    if native_variable {
-        // The remaining cases require the authenticated caller's stored capabilities.
-        return Err(DriverError::SeamUnavailable);
     }
 
     let proxy = is_gobby_call_tool(tool_name);
@@ -176,7 +189,8 @@ pub fn check(
     Ok(None)
 }
 
-fn native_variable_refusal(
+async fn native_variable_refusal(
+    queries: &mut (impl AuthorityQueries + ?Sized),
     input: EnforcementInput<'_>,
     arguments: Option<&Map<String, Value>>,
 ) -> Result<Option<String>, DriverError> {
@@ -209,10 +223,83 @@ fn native_variable_refusal(
             )));
         }
     }
-    Ok(input
-        .session_id
-        .is_none()
-        .then(|| "Native set_variable requires a resolved calling session.".to_owned()))
+    let mut reads = Reads::new(queries);
+    let caller = match input.session_id {
+        Some(id) => reads
+            .session(&id.to_string(), None)
+            .await
+            .map_err(read_error)?,
+        None => None,
+    };
+    let Some(caller) = caller else {
+        return Ok(Some(
+            "Native set_variable requires a resolved calling session.".to_owned(),
+        ));
+    };
+    // A seat without its live role has lost its authority; it is never an operator.
+    if !input.variables.contains_key("_agent_type")
+        && reads
+            .queries()
+            .holds_seat(&caller.id)
+            .await
+            .map_err(read_error)?
+    {
+        return Ok(Some(
+            "The calling seat has no protected active agent definition.".to_owned(),
+        ));
+    }
+    if capability_or_operator(&mut reads, &caller.id, WRITE_SESSION_VARIABLES)
+        .await
+        .map_err(read_error)?
+    {
+        return Ok(None);
+    }
+    if capability_or_operator(&mut reads, &caller.id, WRITE_OWN_STEP_PHASE)
+        .await
+        .map_err(read_error)?
+    {
+        let own = is_own_step_phase_write(&mut reads, arguments, &caller).await?;
+        return Ok((!own).then(|| {
+            format!(
+                "The calling definition for session {} may write only its own step variable \
+                 'phase', at scope 'step'.",
+                caller.id
+            )
+        }));
+    }
+    Ok(Some(format!(
+        "The calling definition for session {} does not grant {WRITE_SESSION_VARIABLES}.",
+        caller.id
+    )))
+}
+
+/// Whether the write names the caller's own `phase`, at scope `step` (`idle_declaration.py:32-47`).
+async fn is_own_step_phase_write(
+    reads: &mut Reads<'_, impl AuthorityQueries + ?Sized>,
+    arguments: Option<&Map<String, Value>>,
+    caller: &SessionRecord,
+) -> Result<bool, DriverError> {
+    let text = |key: &str| arguments?.get(key)?.as_str();
+    if text("name") != Some("phase") || text("scope") != Some("step") {
+        return Ok(false);
+    }
+    let Some(target) = text("session_id").filter(|target| !target.is_empty()) else {
+        return Ok(false);
+    };
+    match reads.session(target, caller.project_id.as_deref()).await {
+        Ok(found) => Ok(found.is_some_and(|session| session.id == caller.id)),
+        // Python's ValueError: the reference names no single session.
+        Err(HelperError::Exception) => Ok(false),
+        Err(error) => Err(read_error(error)),
+    }
+}
+
+/// A failed read refuses the call; it is never a missing session or grant.
+fn read_error(error: impl Into<HelperError>) -> DriverError {
+    match error.into() {
+        HelperError::Deadline | HelperError::Cancelled => DriverError::DeadlineExceeded,
+        _ => DriverError::SeamUnavailable,
+    }
 }
 
 fn is_reserved(name: &str) -> bool {
