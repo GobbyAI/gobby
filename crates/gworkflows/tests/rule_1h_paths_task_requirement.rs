@@ -124,3 +124,128 @@ fn task_requirement_applies_patterns_per_resolved_path() {
 fn task_requirement_confines_plan_artifact_grants() {
     check_group("grants");
 }
+
+#[test]
+fn task_requirement_resolves_grant_roots_on_the_delivery_filesystem() {
+    use std::process::Command;
+
+    use gobby_workflows::seams::{
+        CheckoutFacts, NodeReply, NodeRequest, PathFact, PathKind, memory::ScriptedRead,
+    };
+    use serde_json::json;
+    use uuid::Uuid;
+
+    const CHILD: &str = "GOBBY_PAIR_E_GRANT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Give Path("") an isolated process cwd without changing the test harness's cwd.
+        let fixture = tempfile::tempdir().expect("isolated checkout");
+        let plans = fixture.path().join(".gobby/plans");
+        fs::create_dir_all(&plans).expect("plans directory");
+        symlink("loop.md", plans.join("loop.md")).expect("looping plan link");
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "task_requirement_resolves_grant_roots_on_the_delivery_filesystem",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .current_dir(fixture.path())
+            .output()
+            .expect("run grant cases from the fixture");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let grant_args = |path: &str, project: Option<&str>| {
+        let mut event = json!({"canonical_structured_mutation": true});
+        if let Some(project) = project {
+            event["project_path"] = json!(project);
+        }
+        Args {
+            positional: vec![value(&json!({"file_path": path}))],
+            keywords: vec![
+                ("event_data".into(), value(&event)),
+                ("allow_plan_artifacts".into(), Value::Bool(true)),
+            ],
+        }
+    };
+    let root = std::env::current_dir().expect("fixture cwd");
+    let root = root.to_str().expect("UTF-8 fixture cwd");
+    let local = LocalCheckout::default();
+    let host = PathHost::default();
+    let mut node = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut node);
+    for (path, project, expected) in [
+        (".gobby/plans/loop.md", Some(root), true),
+        (".gobby/plans/new.md", Some(""), false),
+        (".gobby/plans/new.md", None, true),
+    ] {
+        let actual = call_path_helper(
+            &mut reads,
+            &host,
+            &mut NativeCompiler,
+            HELPER,
+            &grant_args(path, project),
+        );
+        assert!(
+            matches!(actual, Some(Ok(Value::Bool(answer))) if answer == expected),
+            "{path} with root {project:?}: expected {expected}, got {actual:?}"
+        );
+    }
+    assert!(node.is_complete(), "local grants used the node seam");
+
+    let machine = Uuid::from_u128(0x7e);
+    let delivery_cwd = "/synthetic/delivery";
+    let remote_root = "/synthetic/delivery/project";
+    let plan = ".gobby/plans/new.md";
+    let scripted_read = |cwd: &str, path: &str, resolved: &str, kind: PathKind| ScriptedRead {
+        machine_id: machine,
+        request: NodeRequest::Files {
+            cwd: cwd.into(),
+            paths: vec![path.into()],
+            read_limit: None,
+        },
+        reply: Ok(NodeReply::Files(CheckoutFacts {
+            root: remote_root.into(),
+            project_id: "synthetic".into(),
+            home: "/synthetic/home".into(),
+            temp_dir: "/synthetic/temp".into(),
+            files: vec![PathFact {
+                path: path.into(),
+                resolved: resolved.into(),
+                kind,
+                checkout_root: None,
+                git_common_dir: None,
+                project_root: None,
+                project_id: None,
+                data: None,
+                truncated: false,
+            }],
+        })),
+    };
+    let mut node = ScriptedCheckout::new([
+        scripted_read(delivery_cwd, "project", remote_root, PathKind::Dir),
+        scripted_read(
+            remote_root,
+            plan,
+            "/synthetic/delivery/project/.gobby/plans/new.md",
+            PathKind::Missing,
+        ),
+    ]);
+    let mut reads =
+        CheckoutReads::new(EpochScope::Remote(machine), delivery_cwd, &local, &mut node);
+    let actual = call_path_helper(
+        &mut reads,
+        &host,
+        &mut NativeCompiler,
+        HELPER,
+        &grant_args(plan, Some("project")),
+    );
+    assert!(matches!(actual, Some(Ok(Value::Bool(false)))), "{actual:?}");
+    assert!(node.is_complete(), "node plan grant requests: {node:?}");
+}

@@ -21,6 +21,8 @@ use crate::normalize::paths::{join, normpath, pure_path};
 use crate::normalize::python_source::{DepthLimit, PythonSourceError, parse_module};
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
 
+pub(super) mod task_requirement;
+
 /// `_PROVIDER_TEMP_ROOT`: the per-user macOS temp tree.
 const PROVIDER_TEMP_ROOT: &str = "/private/var/folders";
 
@@ -131,14 +133,17 @@ pub(super) fn is_plan_file(args: &Args) -> Result<Value, HelperError> {
     let Value::Str(path) = path else {
         return Err(HelperError::Exception);
     };
-    let normalized = normpath(&path);
-    let is_plan = normalized.rsplit_once('/').is_some_and(|(dirs, file)| {
+    Ok(Value::Bool(is_plan_path(&path)))
+}
+
+fn is_plan_path(path: &str) -> bool {
+    let normalized = normpath(path);
+    normalized.rsplit_once('/').is_some_and(|(dirs, file)| {
         file.ends_with(".md")
             && dirs
                 .split('/')
                 .any(|dir| dir == ".gobby" || AGENT_STATE_HOME_DIRS.contains(&dir))
-    });
-    Ok(Value::Bool(is_plan))
+    })
 }
 
 /// `_event_and_tool_paths`: canonical event paths, then the tool's path fields, then the

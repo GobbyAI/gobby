@@ -130,7 +130,6 @@ const DEFERRED: &[(&str, u8, Owner)] = &[
     ("missing_claimed_task_extra_skills", 11, Owner::Claims),
     ("first_unloaded_instruction", 11, Owner::Claims),
     ("context_instructions", 11, Owner::Claims),
-    ("requires_task_for_any_touched_file", 11, Owner::Claims),
     ("skill_fetch_batch_directive", 11, Owner::Claims),
     ("skill_fetch_directive", 11, Owner::Claims),
     // Gates: safe_evaluator.py:610-615,700-713,728-732;
@@ -203,6 +202,7 @@ const ANSWERED: &[&str] = &[
     "normalize_path",
     "operator_session",
     "pending_message_count",
+    "requires_task_for_any_touched_file",
     "seat_readiness_completed",
     "send_keys_target_in_scope",
     "send_message_target_allowed",
