@@ -296,6 +296,7 @@ macro_rules! pause {
 
 #[cfg(unix)]
 pub(crate) mod export_unix;
+pub mod held_folder;
 #[cfg(unix)]
 pub(crate) mod sys;
 #[cfg(unix)]

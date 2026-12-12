@@ -420,3 +420,6 @@ fn not_regular() -> io::Error {
         "transcript is not a regular file",
     )
 }
+
+#[cfg(all(test, unix))]
+mod tests;

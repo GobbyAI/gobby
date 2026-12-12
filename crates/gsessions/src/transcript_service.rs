@@ -420,3 +420,6 @@ fn effective_source(path: &Path, stored_source: &str) -> io::Result<String> {
         .map(|source| source.effective)
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
 }
+
+#[cfg(all(test, unix))]
+mod tests;
