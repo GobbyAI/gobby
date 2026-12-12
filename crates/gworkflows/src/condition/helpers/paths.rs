@@ -9,10 +9,12 @@ use icu_casemap::CaseMapper;
 use regex::Regex;
 
 use super::read_path_patterns::HostEnvironment;
-use crate::condition::HelperError;
+use super::{bind, bind_with};
 use crate::condition::regex_specs::{MatchMode, PatternCompiler, RegexSpec};
 use crate::condition::value::{Dict, Value, truthy};
-use crate::normalize::paths::{join, pure_path};
+use crate::condition::{Args, HelperError};
+use crate::normalize::path_scope::AGENT_STATE_HOME_DIRS;
+use crate::normalize::paths::{join, normpath, pure_path};
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
 
 /// `_PROVIDER_TEMP_ROOT`: the per-user macOS temp tree.
@@ -98,6 +100,41 @@ fn push_unique(paths: &mut Vec<String>, candidate: &str) {
     if !candidate.is_empty() && !paths.iter().any(|path| path == candidate) {
         paths.push(candidate.to_owned());
     }
+}
+
+pub(super) fn normalize_path(args: &Args) -> Result<Value, HelperError> {
+    let [Value::Str(path)] = bind(args, &["p"])? else {
+        return Err(HelperError::Exception);
+    };
+    Ok(Value::Str(path.replace('\\', "/").into()))
+}
+
+pub(super) fn get_touched_file_paths(args: &Args) -> Result<Value, HelperError> {
+    let [tool_input] = bind(args, &["tool_input"])?;
+    Ok(Value::List(
+        touched_file_paths(&tool_input)
+            .into_iter()
+            .map(|path| Value::Str(path.into()))
+            .collect(),
+    ))
+}
+
+pub(super) fn is_plan_file(args: &Args) -> Result<Value, HelperError> {
+    let [path, _] = bind_with(args, &["file_path", "source"], 1)?;
+    if !truthy(&path) {
+        return Ok(Value::Bool(false));
+    }
+    let Value::Str(path) = path else {
+        return Err(HelperError::Exception);
+    };
+    let normalized = normpath(&path);
+    let is_plan = normalized.rsplit_once('/').is_some_and(|(dirs, file)| {
+        file.ends_with(".md")
+            && dirs
+                .split('/')
+                .any(|dir| dir == ".gobby" || AGENT_STATE_HOME_DIRS.contains(&dir))
+    });
+    Ok(Value::Bool(is_plan))
 }
 
 /// `_event_and_tool_paths`: canonical event paths, then the tool's path fields, then the
