@@ -96,7 +96,10 @@ impl Envelope {
             .map(|id| EnvelopeKey(id.to_owned()));
         let mut input_data = self.input_data.clone();
         if let Some(data) = input_data.as_object_mut() {
-            // Only an adapter's own derivation sets the tool-output completeness signal.
+            // Only admitted processing may establish a tool outcome or its completeness.
+            data.remove("tool_outcome");
+            data.remove("_tool_outcome_locked");
+            data.remove("_tool_outcome_trust");
             data.remove("tool_output_completeness");
             data.remove("tool_output_reference");
             if let Some(key) = &key {

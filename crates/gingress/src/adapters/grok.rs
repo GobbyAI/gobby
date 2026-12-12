@@ -417,6 +417,14 @@ impl<'a> GrokAdapter<'a> {
             return Ok(continue_only());
         }
 
+        let refused = denied || response.permission_decision == Some(PermissionDecision::Deny);
+        // Grok cannot deliver context with a pre-tool refusal. Leave its queue untouched.
+        let mut no_page = |_: &[ContextPart]| Ok(String::new());
+        let page: &mut PageContext<'_> = if canonical == "pre_tool_use" && refused {
+            &mut no_page
+        } else {
+            page
+        };
         let mut result = acp::render_response(&provider, hook_type, response, page, &|event| {
             self.record(event);
         })?;
@@ -435,16 +443,10 @@ impl<'a> GrokAdapter<'a> {
             }),
             None => response.auto_approve.then_some("allow"),
         };
-        let refused = result.get("decision").and_then(Value::as_str) == Some("deny")
-            || permission == Some("deny");
         if refused {
             result.insert("decision".into(), Value::from("deny"));
             if permission.is_some() {
                 permission = Some("deny");
-            }
-            // Grok drops a denied call's additionalContext.
-            if let Some(Value::Object(output)) = result.get_mut("hookSpecificOutput") {
-                output.remove("additionalContext");
             }
         }
         let rewrite = response.modified_input.as_ref().filter(|_| !refused);
