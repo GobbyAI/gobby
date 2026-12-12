@@ -123,7 +123,7 @@ pub(super) fn text<'a>(raw: &'a Map<String, Value>, key: &str) -> Option<&'a str
     raw.get(key)?.as_str()
 }
 
-pub(super) fn dump_json(value: &Value, style: gobby_core::json::Style) -> String {
+pub(crate) fn dump_json(value: &Value, style: gobby_core::json::Style) -> String {
     gobby_core::json::dumps(&value.into(), style).unwrap_or_else(|_| value.to_string())
 }
 
@@ -140,7 +140,7 @@ pub(super) fn unknown_content(block_type: &str, raw: &Map<String, Value>) -> Str
     format!("[unsupported block: {block_type}]")
 }
 
-pub(super) fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(value) => *value,

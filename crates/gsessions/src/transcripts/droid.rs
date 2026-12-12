@@ -123,7 +123,7 @@ static INJECTED_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid Droid injected-block pattern")
 });
 
-fn strip_injected_blocks(text: &str) -> String {
+pub(super) fn strip_injected_blocks(text: &str) -> String {
     py_strip(&INJECTED_BLOCK.replace_all(text, "")).into()
 }
 

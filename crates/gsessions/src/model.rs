@@ -423,7 +423,7 @@ fn sorted(value: &Value) -> Value {
 }
 
 /// Python's `assistant_text_tail`: the last 500 characters.
-fn text_tail(text: &str) -> String {
+pub(crate) fn text_tail(text: &str) -> String {
     let count = text.chars().count();
     text.chars().skip(count.saturating_sub(500)).collect()
 }
