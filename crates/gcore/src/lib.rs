@@ -23,6 +23,7 @@ pub mod acp;
 pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
+pub mod casefold;
 #[cfg(feature = "child-process")]
 pub mod child;
 pub mod config;
@@ -55,6 +56,7 @@ pub(crate) mod mid_spawn;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;
+pub mod pyyaml;
 pub mod session_credential;
 pub mod startup_step;
 pub mod tailscale;

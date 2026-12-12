@@ -13,6 +13,8 @@ use postgres::fallible_iterator::FallibleIterator;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 
+mod common;
+
 const PROJECT_ID: &str = "7f3c0b6e-1d2a-4c55-9e10-00000000c7a1";
 const ORACLE: &str = include_str!("fixtures/variable_sync_oracle.json");
 const CATALOG: &str = include_str!("../../../tests/contracts/catalog/catalog_tpl/sync.json");
@@ -394,6 +396,28 @@ fn embedded_variable_publication_is_idempotent() {
     assert_eq!(repeated.skipped, report.synced);
     assert_eq!(fixture.rows(), rows);
     assert_eq!(fixture.revision(), revision);
+}
+
+#[test]
+fn stale_fence_refuses_variable_publication_and_orphan_cleanup() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let tree = |name| {
+        BTreeMap::from([(
+            format!("shared/workflows/variables/{name}.yaml"),
+            format!("variables: {{{name}: {{value: 1}}}}"),
+        )])
+    };
+    assert_eq!(fixture.sync(&tree("synth_previous"))["synced"], 1);
+    let before = (fixture.rows(), fixture.revision());
+    common::bind_stale_fence(&mut fixture.client, &fixture.pool);
+
+    let report = fixture.sync(&tree("synth_replacement"));
+
+    assert_eq!((fixture.rows(), fixture.revision()), before);
+    assert!(!report["errors"].as_array().unwrap().is_empty());
 }
 
 #[test]

@@ -1,0 +1,74 @@
+{
+  "local": "2a000000-0000-4000-8000-000000000001",
+  "remote": "2a000000-0000-4000-8000-000000000002",
+  "primary": "transcripts/sample.jsonl",
+  "supplementals": [
+    "transcripts/sample/subagents/agent-example.jsonl"
+  ],
+  "archive_candidate": "archives/sample.jsonl.gz",
+  "archive_mtime_secs": 1735689600,
+  "attempted": [
+    "transcripts/sample.jsonl",
+    "transcripts/sample/subagents/agent-example.jsonl",
+    "archives/sample.jsonl.gz"
+  ],
+  "primary_contents": "primary\n",
+  "archive_hex": "1f8b08000000000002ff4b2c4acec82c4be50200a125bbcb08000000",
+  "missing_resolves_to": null,
+  "missing_attempted": [
+    "transcripts/missing.jsonl",
+    "archives/missing.jsonl.gz"
+  ],
+  "no_transcript_resolves_to": null,
+  "missing_open_error": "FileNotFoundError",
+  "missing_archive_open_error": "FileNotFoundError",
+  "unreadable_open_error": "IsADirectoryError",
+  "unreadable_archive_open_error": "IsADirectoryError",
+  "unreadable_archive_stat_error": "OSError",
+  "foreign_no_path_error": "RemoteSessionOwnershipError",
+  "foreign_outside_error": "RemoteSessionOwnershipError",
+  "direct_path_within_roots": false,
+  "linked_primary_within_roots": false,
+  "linked_supplemental_within_roots": false,
+  "archive_id_admitted": [
+    [
+      "",
+      false
+    ],
+    [
+      ".",
+      false
+    ],
+    [
+      "..",
+      false
+    ],
+    [
+      "nested/other",
+      false
+    ],
+    [
+      "nested\\other",
+      false
+    ]
+  ],
+  "window_guard": {
+    "start_index": 37,
+    "text": "{\"timestamp\": \"2025-01-01T12:50:00Z\", \"type\": \"response_item\", \"payload\": {\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"kept one\"}]}}\n\n{\"timestamp\": \"2025-01-01T12:51:00Z\", \"type\": \"response_item\", \"payload\": {\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"kept two\"}]}}\n",
+    "selected_raw_lines": [
+      1,
+      3,
+      4
+    ],
+    "event_positions": [
+      [
+        37,
+        1
+      ],
+      [
+        38,
+        4
+      ]
+    ]
+  }
+}

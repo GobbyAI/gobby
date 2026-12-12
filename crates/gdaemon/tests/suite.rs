@@ -130,10 +130,22 @@ mod heartbeat;
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
+#[path = "sessions_artifact_dispatch.rs"]
+mod sessions_artifact_dispatch;
+
+#[path = "sessions_message_dispatch.rs"]
+mod sessions_message_dispatch;
+
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
 mod sessions_readonly;
 mod sessions_reads;
+
+#[path = "sessions_ports.rs"]
+mod sessions_ports;
+
+#[path = "sessions_transcripts.rs"]
+mod sessions_transcripts;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;
@@ -348,6 +360,15 @@ mod terminal_family_inventory;
 mod terminal_family_tools;
 mod terminal_family_writes;
 mod terminal_family_ws;
+
+#[path = "tpl_agent_http.rs"]
+mod tpl_agent_http;
+
+#[path = "tpl_retention.rs"]
+mod tpl_retention;
+
+#[path = "tpl_startup.rs"]
+mod tpl_startup;
 
 #[path = "ui_dispatch.rs"]
 mod ui_dispatch;

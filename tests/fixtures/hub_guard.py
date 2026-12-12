@@ -6,7 +6,7 @@ guard reads too. The rules, first failing rule refuses:
 - R2: PGHOSTADDR, PGSERVICE or PGSERVICEFILE is set; libpq would redirect the connection.
 - R3: the URL, parsed by psycopg's libpq conninfo parser, names exactly one loopback host
   and one port, carries no hostaddr, service or options, and has the test hub's user and
-  database (gobby_test on port 60892). Identity query keys are refused even when equal.
+  database (gobby_test on port 60892 or 60893). Identity query keys are refused even when equal.
 - R4: rehearsal mode only, when a profile path is given (or GOBBY_HUB_REHEARSAL_PROFILE is
   set): the owner-private profile names the same user and database on its own port.
 - ARG: the URL, or a per-run name, is missing or malformed.
@@ -36,7 +36,8 @@ from tests.fixtures.shared_hub import shared_hub_lock_waits
 
 PROFILE_ENV = "GOBBY_HUB_REHEARSAL_PROFILE"
 REDIRECT_ENV = ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")
-TEST_HUB_PORT = 60892
+# The two isolated test hubs' ports: exactly this pair.
+TEST_HUB_PORTS = (60892, 60893)
 TEST_HUB_USER = "gobby_test"
 TEST_HUB_DBNAME = "gobby_test"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -46,7 +47,7 @@ FORBIDDEN_QUERY_KEYS = frozenset(
 )
 # Copy of gobby.cli.hub_backup.rehearsal._SHARED_PORTS; a test asserts equality with it.
 SHARED_PORTS = frozenset(
-    {5432, 6333, 6334, 6379, 16379, *range(60887, 60893), 60987, 60988, *range(60990, 61000)}
+    {5432, 6333, 6334, 6379, 16379, *range(60887, 60894), 60987, 60988, *range(60990, 61000)}
 )
 HARNESS_DATABASE_PATTERN = re.compile(r"gobby_harness_([1-9][0-9]{0,6})_[0-9a-f]{12}")
 FIXTURE_DATABASE_PATTERN = re.compile(r"gobby_test_([1-9][0-9]{0,6})_[0-9a-f]{12}")
@@ -123,8 +124,8 @@ def _check_endpoint(fields: Mapping[str, str]) -> None:
 
 
 def _check_test_hub_identity(fields: Mapping[str, str], *, dbname: str = TEST_HUB_DBNAME) -> None:
-    if fields.get("port") != str(TEST_HUB_PORT):
-        raise HubGuardError("R3", f"DATABASE_URL must use port {TEST_HUB_PORT}")
+    if fields.get("port") not in {str(port) for port in TEST_HUB_PORTS}:
+        raise HubGuardError("R3", "DATABASE_URL must use port 60892 or 60893")
     if fields.get("user") != TEST_HUB_USER:
         raise HubGuardError("R3", f"DATABASE_URL must use user {TEST_HUB_USER}")
     if fields.get("dbname") != dbname:

@@ -234,10 +234,52 @@ impl Json {
     /// its last value, and integers keep their digits. It is stricter in two ways:
     /// the `NaN`, `Infinity` and `-Infinity` literals and a lone surrogate escape,
     /// which `json.loads` accepts, are refused.
+    ///
+    /// Text nesting more than [`MAX_DEPTH`] containers is refused with a data error, where
+    /// Python follows its recursion limit.
     pub fn parse(text: &str) -> Result<Json, serde_json::Error> {
+        // Validating as a raw value does not recurse, so the depth scan runs on valid text
+        // and `from_raw` below recurses at most `MAX_DEPTH` levels.
         let raw: &serde_json::value::RawValue = serde_json::from_str(text)?;
+        if depth_exceeds(raw.get()) {
+            return Err(serde::de::Error::custom(format!(
+                "JSON nests deeper than {MAX_DEPTH} containers"
+            )));
+        }
         from_raw(raw.get())
     }
+}
+
+/// Deepest container nesting [`Json::parse`] admits; `[]` is depth 1.
+pub const MAX_DEPTH: usize = 128;
+
+/// Whether valid JSON text opens more than [`MAX_DEPTH`] containers at once. Brackets
+/// inside strings do not count.
+fn depth_exceeds(text: &str) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0_usize, false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Builds a value from validated JSON text, reading each number from its own digits.

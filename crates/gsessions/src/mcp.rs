@@ -26,11 +26,15 @@ use crate::readonly_query::{self, DEFAULT_ROW_LIMIT};
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::status_line::{TranscriptFlush, TranscriptFlusher};
 use crate::store::session_row;
+use crate::transcript_service::TranscriptHost;
 use crate::usage::usage_breakdown;
 
 mod control;
 mod handoff;
+mod transcripts;
 mod writes;
+
+pub(crate) use transcripts::Transcripts;
 
 pub const SERVER: &str = "gobby-sessions";
 /// The server description every `gobby-sessions` contributor must register.
@@ -70,6 +74,7 @@ pub struct SessionsTools {
     checkouts: Arc<dyn CheckoutRead>,
     machine: LocalMachine,
     flusher: Arc<TranscriptFlusher>,
+    transcripts: Option<Arc<TranscriptHost>>,
     composer_release: Option<ComposerReleasePort>,
 }
 
@@ -86,8 +91,16 @@ impl SessionsTools {
             checkouts,
             machine,
             flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
+            transcripts: None,
             composer_release: None,
         }
+    }
+
+    /// Bind the transcript service the HTTP routes share. Unbound, the tools use the
+    /// family's.
+    pub fn with_transcripts(mut self, host: Arc<TranscriptHost>) -> Self {
+        self.transcripts = Some(host);
+        self
     }
 
     pub fn with_composer_release(mut self, port: ComposerReleasePort) -> Self {
@@ -254,11 +267,25 @@ impl ToolFamily for SessionsTools {
         tools.extend(writes::tools(&self.pool, &self.flusher));
         tools.extend(handoff::tools(&self.pool));
         tools.extend(control::tools(&self.pool, self.composer_release.as_ref()));
+        let transcripts = Transcripts::new(Arc::clone(&self.pool), self.transcripts.clone());
+        let message_reader = transcripts.clone();
+        tools.push(ToolDefinition::new(
+            "get_session_messages",
+            "Get messages for a session. Returns rendered messages with content blocks, paged by rendered group. Per-call usage and totals come from gobby-metrics:get_usage_ledger. Accepts <project>#N, local #N/N, UUID, or prefix for session_id.",
+            move |ctx, args| crate::messages::get_session_messages(message_reader.clone(), ctx, args),
+        ).read_only(true));
+        let message_search = transcripts.clone();
+        tools.push(ToolDefinition::new(
+            "search_session_messages",
+            "Search rendered transcript messages by substring. Accepts <project>#N, local #N/N, UUID, or prefix for session_id. Each call scans a bounded number of messages; when truncated, pass next_cursor back as cursor to continue.",
+            move |ctx, args| crate::message_search::search_session_messages(message_search.clone(), ctx, args),
+        ).read_only(true));
+        tools.extend(transcripts::tools(transcripts));
         ToolServer::new(SERVER, SERVER_DESCRIPTION, tools)
     }
 }
 
-fn failed(error: impl Display) -> ToolError {
+pub(crate) fn failed(error: impl Display) -> ToolError {
     ToolError::Failed {
         code: "internal".into(),
         message: error.to_string(),
@@ -282,7 +309,10 @@ fn id(value: Option<&str>) -> Result<Option<Uuid>, ToolError> {
         .transpose()
 }
 
-fn context_project(ctx: &ToolContext) -> Result<Option<Uuid>, ToolError> {
+/// The calling project as a uuid; an empty one is no project. A context project the
+/// hub cannot compare as a uuid fails the lookup's statement in Python, so it fails
+/// here.
+pub(crate) fn context_project(ctx: &ToolContext) -> Result<Option<Uuid>, ToolError> {
     ctx.project_id
         .as_deref()
         .filter(|project| !project.is_empty())

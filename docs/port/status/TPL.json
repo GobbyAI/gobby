@@ -1,0 +1,100 @@
+{
+  "chunk": "TPL",
+  "rows": [
+    {
+      "row": "HTTP DELETE /api/agents/definitions/{definition_id}",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP GET /api/agents/definitions",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP GET /api/agents/definitions/{name}",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP GET /api/agents/definitions/{name}/export",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP PATCH /api/agents/definitions/{definition_id}/rule-selectors",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP PATCH /api/agents/definitions/{definition_id}/rules",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP PATCH /api/agents/definitions/{definition_id}/variables",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP POST /api/agents/definitions",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP POST /api/agents/definitions/import/{name}",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP POST /api/agents/definitions/{definition_id}/restore",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "HTTP PUT /api/agents/definitions/{definition_id}",
+      "status": "specced",
+      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+    },
+    {
+      "row": "MCP gobby-workflows:create_agent_definition",
+      "status": "specced",
+      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: the inert descriptors' brief and full description text is a neutral label that differs from Python's tool text; it is resolved to Python's bytes before any descriptor is served."
+    },
+    {
+      "row": "MCP gobby-workflows:delete_agent_definition",
+      "status": "specced",
+      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+    },
+    {
+      "row": "MCP gobby-workflows:get_agent_definition",
+      "status": "specced",
+      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+    },
+    {
+      "row": "MCP gobby-workflows:list_agent_definitions",
+      "status": "specced",
+      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+    },
+    {
+      "row": "MCP gobby-workflows:toggle_agent_definition",
+      "status": "specced",
+      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+    },
+    {
+      "row": "MCP gobby-workflows:update_agent_rules",
+      "status": "specced",
+      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+    },
+    {
+      "row": "MCP gobby-workflows:update_agent_step_workflow",
+      "status": "specced",
+      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+    },
+    {
+      "row": "MCP gobby-workflows:update_agent_variables",
+      "status": "specced",
+      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+    }
+  ]
+}

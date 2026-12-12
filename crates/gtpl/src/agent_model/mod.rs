@@ -31,6 +31,44 @@ pub struct ValidationIssue {
     pub message: String,
 }
 
+/// Ordinary presentation metadata supplied by a row reader.
+/// This projection neither reads the definition body nor decides access.
+pub struct AgentRowMetadata<'a> {
+    pub source: &'a str,
+    pub enabled: bool,
+    pub db_id: &'a str,
+    /// The reader supplies the canonical ISO 8601 timestamp, if any.
+    pub deleted_at: Option<&'a str>,
+    pub tags: Option<&'a [String]>,
+    pub sources: Option<&'a [String]>,
+    pub has_template_update: bool,
+}
+
+impl AgentRowMetadata<'_> {
+    /// Project row metadata independently of the definition document.
+    pub fn document(&self) -> Value {
+        serde_json::json!({
+            "source": self.source,
+            "enabled": self.enabled,
+            "db_id": self.db_id,
+            "deleted_at": self.deleted_at,
+            "tags": self.tags,
+            "sources": self.sources,
+            "has_template_update": self.has_template_update,
+        })
+    }
+}
+
+/// Present a UTC timestamp at database microsecond precision in Python's ISO format.
+pub fn format_deleted_at(at: &chrono::DateTime<chrono::Utc>) -> String {
+    let precision = if at.timestamp_subsec_micros() == 0 {
+        chrono::SecondsFormat::Secs
+    } else {
+        chrono::SecondsFormat::Micros
+    };
+    at.to_rfc3339_opts(precision, false)
+}
+
 pub struct AgentDefinitionBody {
     normalized: Value,
     capabilities: Vec<String>,
@@ -74,6 +112,28 @@ impl AgentDefinitionBody {
         &self.normalized
     }
 
+    /// Project the validated model into the definition document body, omitting
+    /// null model fields while preserving arbitrary JSON data and field order.
+    pub fn document_body(&self) -> Value {
+        let mut body = self.normalized.clone();
+        omit_model_nones(&schema::AGENT_BODY, &mut body);
+        body
+    }
+
+    /// Serialize a validated body as an agent definition document.
+    pub fn export_yaml(&self) -> Result<String, serde_yaml::Error> {
+        let mut document = serde_json::json!({"type": "agent"});
+        if let (Some(output), Value::Object(body)) =
+            (document.as_object_mut(), self.document_body())
+        {
+            output.extend(body);
+        }
+        Ok(gobby_core::pyyaml::safe_dump(
+            &gobby_core::json::Json::from(&document),
+            gobby_core::pyyaml::KeyOrder::Insertion,
+        ))
+    }
+
     /// Whether this definition passes a restriction check; the wildcard passes every one.
     pub fn holds(&self, capability: &str) -> bool {
         holds_capability(&self.capabilities, capability)
@@ -83,6 +143,74 @@ impl AgentDefinitionBody {
     pub fn declares(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|held| held == capability)
     }
+}
+
+fn omit_model_nones(model: &schema::Model, value: &mut Value) {
+    if let Value::Object(fields) = value {
+        fields.retain(|_, value| !value.is_null());
+        for field in model.fields {
+            if let Some(value) = fields.get_mut(field.name) {
+                omit_type_nones(&field.ty, value);
+            }
+        }
+    }
+}
+
+fn omit_type_nones(ty: &schema::Ty, value: &mut Value) {
+    use schema::Ty;
+    match (ty, value) {
+        (Ty::Model(model), value) => omit_model_nones(model, value),
+        (Ty::Optional(inner), value) => omit_type_nones(inner, value),
+        (Ty::List(inner) | Ty::ListMin1(inner), Value::Array(values)) => {
+            for value in values {
+                omit_type_nones(inner, value);
+            }
+        }
+        (Ty::DictOf(inner), Value::Object(values)) => {
+            for value in values.values_mut() {
+                omit_type_nones(inner, value);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Errors while resolving an embedded, inert agent definition document.
+#[derive(Debug)]
+pub enum EmbeddedDocumentError {
+    InvalidName,
+    Missing,
+    Invalid(FileCheckError),
+}
+
+/// Resolve and validate a document from an immutable asset tree.
+pub fn embedded_document(
+    assets: &gobby_assets::AssetTree,
+    name: &str,
+) -> Result<AgentDefinitionBody, EmbeddedDocumentError> {
+    let bytes = name.as_bytes();
+    if bytes.len() > 128
+        || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-'))
+    {
+        return Err(EmbeddedDocumentError::InvalidName);
+    }
+    let asset = assets
+        .get(&format!("workflows/agents/{name}.yaml"))
+        .ok_or(EmbeddedDocumentError::Missing)?;
+    let invalid = EmbeddedDocumentError::Invalid;
+    let text = std::str::from_utf8(asset)
+        .map_err(|error| invalid(FileCheckError::Decode(error.to_string())))?;
+    let mut raw = yaml::decode(text).map_err(|error| invalid(FileCheckError::Decode(error)))?;
+    if let Some(fields) = raw.as_object_mut() {
+        fields
+            .entry("name")
+            .or_insert_with(|| Value::String(name.to_owned()));
+    }
+    AgentDefinitionBody::validate(raw, InputMode::IgnoreExtras)
+        .map_err(|issues| invalid(FileCheckError::Invalid(issues)))
 }
 
 #[derive(Debug)]

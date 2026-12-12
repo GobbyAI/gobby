@@ -16,6 +16,7 @@ use gobby_daemon::{
     },
 };
 use gobby_terminals::write_api::WriteRefused;
+use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 
 use serde_json::json;
 use std::fs;
@@ -159,7 +160,7 @@ async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<
     ensure!(
         config.get_dbname() == Some("gobby_test")
             && config.get_hosts() == [tokio_postgres::config::Host::Tcp("127.0.0.1".into())]
-            && config.get_ports() == [60892]
+            && matches!(config.get_ports(), [port] if TEST_HUB_PORTS.contains(port))
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "lifecycle tests require protected isolated test hub"
     );
