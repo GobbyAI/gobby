@@ -547,6 +547,12 @@ async fn unreadable_definition_is_a_typed_nonverdict() {
             Err(HelperError::Deadline),
             DriverError::DeadlineExceeded,
         ),
+        // hooks.py:889-895: a canceled statement counts as a timeout.
+        (
+            "read canceled",
+            Err(HelperError::Cancelled),
+            DriverError::DeadlineExceeded,
+        ),
         (
             "read failure",
             Err(HelperError::Seam),
