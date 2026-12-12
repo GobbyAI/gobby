@@ -24,7 +24,7 @@ use std::sync::Arc;
 use num_bigint::BigInt;
 
 use super::regex_specs::PatternCompiler;
-use super::value::Value;
+use super::value::{Value, require_hashable, truthy};
 use super::{Args, Cause, ConditionError, HelperError, deterministic};
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use paths::{FileIdentities, PathHost};
@@ -586,13 +586,11 @@ fn uuid_candidate(value: &Value) -> Arc<str> {
 /// `tool_name in MESSAGE_DELIVERY_TOOLS if tool_name else False`: a falsy value is false and an
 /// unhashable one raises.
 fn delivery_tool(tool: &Value) -> Result<bool, HelperError> {
-    match tool {
-        Value::Str(name) => Ok(message_delivery::is_message_delivery_tool(Some(&**name))),
-        Value::List(_) | Value::Dict(_) | Value::View(_)
-            if crate::condition::value::truthy(tool) =>
-        {
-            Err(HelperError::Exception)
-        }
-        _ => Ok(false),
+    if let Value::Str(name) = tool {
+        return Ok(message_delivery::is_message_delivery_tool(Some(name)));
     }
+    if truthy(tool) {
+        require_hashable(tool).map_err(|_| HelperError::Exception)?;
+    }
+    Ok(false)
 }
