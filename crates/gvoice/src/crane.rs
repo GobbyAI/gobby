@@ -82,6 +82,10 @@ impl CraneLimits {
 pub struct CraneEngine {
     settings: CraneSettings,
     generation: Mutex<Option<ClientGeneration>>,
+    #[cfg(test)]
+    preflight_gate: Mutex<Option<tests::PreflightGate>>,
+    #[cfg(test)]
+    queue_probe: Mutex<Option<tokio::sync::oneshot::Sender<usize>>>,
 }
 
 #[derive(Clone)]
@@ -97,6 +101,10 @@ impl CraneEngine {
         Self {
             settings,
             generation: Mutex::new(None),
+            #[cfg(test)]
+            preflight_gate: Mutex::new(None),
+            #[cfg(test)]
+            queue_probe: Mutex::new(None),
         }
     }
 
@@ -136,6 +144,15 @@ impl CraneEngine {
         }
         let path =
             expand_home(&self.settings.reference_audio).ok_or(EngineError::InvalidReference)?;
+        #[cfg(test)]
+        {
+            let gate = self.preflight_gate.lock().expect("preflight gate").take();
+            if let Some(gate) = gate {
+                tokio::task::spawn_blocking(move || gate.pause())
+                    .await
+                    .expect("preflight gate completed");
+            }
+        }
         let wav = tokio::fs::read(path)
             .await
             .map_err(|_| EngineError::InvalidReference)?;
@@ -219,7 +236,14 @@ impl SpeechEngine for CraneEngine {
             }));
             let response = self.request(request, &generation.cancel).await?;
             let rate = sample_rate(response.headers())?;
-            Ok(pcm_stream(response, rate, generation.cancel, lease))
+            Ok(pcm_stream(
+                response,
+                rate,
+                generation.cancel,
+                lease,
+                #[cfg(test)]
+                self.queue_probe.lock().expect("queue probe").take(),
+            ))
         })
     }
 
@@ -320,8 +344,13 @@ fn pcm_stream(
     rate: u32,
     cancel: CancellationToken,
     lease: TaskTrackerToken,
+    #[cfg(test)] queue_probe: Option<tokio::sync::oneshot::Sender<usize>>,
 ) -> SpeechStream {
     let (tx, rx) = mpsc::channel(1);
+    #[cfg(test)]
+    if let Some(probe) = queue_probe {
+        let _ = probe.send(rx.max_capacity());
+    }
     let worker_cancel = cancel.clone();
     tokio::spawn(async move {
         // Keep the response in the worker so unload or receiver drop releases even an unpolled body.
@@ -378,4 +407,160 @@ async fn forward_pcm(
         let _ = tx.send(Ok(SpeechChunk { pcm, sample_rate })).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::Response;
+    use futures_util::StreamExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
+
+    use super::{CraneEngine, CraneLimits, CraneSettings, EngineError, SpeechEngine, timeout};
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    const WAV: &[u8] = b"RIFF\x2a\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x06\x00\x00\x00\x01\x00\x02\x00\x03\x00";
+
+    pub(super) struct PreflightGate {
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    impl PreflightGate {
+        pub(super) fn pause(self) {
+            let _ = self.entered.send(());
+            let _ = self.release.blocking_recv();
+        }
+    }
+
+    struct Fixture {
+        settings: CraneSettings,
+        posts: Arc<AtomicUsize>,
+        server: JoinHandle<()>,
+        _home: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let home = tempfile::tempdir().expect("fixture tempdir");
+            let path = home.path().join("reference.wav");
+            std::fs::write(&path, WAV).expect("fixture WAV");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fake");
+            let url = format!("http://{}", listener.local_addr().expect("fake address"));
+            let posts = Arc::new(AtomicUsize::new(0));
+            let counted = posts.clone();
+            let router = Router::new().route(
+                "/v1/audio/speech",
+                axum::routing::post(move || {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::Relaxed);
+                        Response::builder()
+                            .header("content-type", "audio/pcm")
+                            .header("x-audio-channels", "1")
+                            .header("x-audio-format", "s16le")
+                            .header("x-sample-rate", "24000")
+                            .body(Body::from(&b"\x01\x00"[..]))
+                            .expect("fake PCM reply")
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.expect("serve fake");
+            });
+            Self {
+                settings: CraneSettings::new(url, path, "Reference."),
+                posts,
+                server,
+                _home: home,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn actual_reply_queue_capacity(engine: &mut CraneEngine) -> usize {
+        let (send, recv) = oneshot::channel();
+        *engine.queue_probe.get_mut().expect("queue probe") = Some(send);
+        let stream = timeout(WAIT, engine.synthesize("Hello."))
+            .await
+            .expect("synthesis deadline")
+            .expect("synthesis response");
+        let capacity = timeout(WAIT, recv)
+            .await
+            .expect("queue creation deadline")
+            .expect("queue capacity");
+        drop(stream);
+        capacity
+    }
+
+    #[tokio::test]
+    async fn default_reply_queue_buffers_one_chunk() {
+        let fixture = Fixture::new().await;
+        let mut engine = CraneEngine::new(fixture.settings.clone());
+        assert_eq!(actual_reply_queue_capacity(&mut engine).await, 1);
+    }
+
+    #[tokio::test]
+    async fn overridden_reply_queue_capacity_is_honored() {
+        let fixture = Fixture::new().await;
+        let limits = CraneLimits::new(WAV.len(), 3).expect("positive fixture limits");
+        let mut engine = CraneEngine::with_limits(fixture.settings.clone(), limits);
+        assert_eq!(actual_reply_queue_capacity(&mut engine).await, 3);
+    }
+
+    #[tokio::test]
+    async fn unload_cancels_reference_preflight_before_post() {
+        let fixture = Fixture::new().await;
+        let mut engine = CraneEngine::new(fixture.settings.clone());
+        let (entered, observed) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        *engine.preflight_gate.get_mut().expect("preflight gate") = Some(PreflightGate {
+            entered,
+            release: gate,
+        });
+
+        let mut synthesis = engine.synthesize("Retired.");
+        tokio::select! {
+            phase = timeout(WAIT, observed) => phase.expect("preflight deadline").expect("preflight entered"),
+            _ = &mut synthesis => panic!("synthesis skipped the preflight gate"),
+        }
+        let mut unload = engine.unload();
+        let pending = futures_util::poll!(&mut unload).is_pending();
+        release.send(()).expect("release reference preflight");
+        let (retired, ()) = timeout(WAIT, async {
+            tokio::join!(synthesis, async {
+                if pending {
+                    unload.await;
+                }
+            })
+        })
+        .await
+        .expect("unload and retired synthesis finish");
+
+        assert_eq!(retired.err(), Some(EngineError::Unavailable));
+        assert_eq!(fixture.posts.load(Ordering::Relaxed), 0);
+        let mut live = timeout(WAIT, engine.synthesize("New."))
+            .await
+            .expect("new synthesis deadline")
+            .expect("new synthesis after unload");
+        assert!(
+            timeout(WAIT, live.next())
+                .await
+                .expect("PCM deadline")
+                .expect("PCM item")
+                .is_ok()
+        );
+        assert_eq!(fixture.posts.load(Ordering::Relaxed), 1);
+    }
 }

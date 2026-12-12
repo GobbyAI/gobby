@@ -16,7 +16,7 @@ use axum::http::{Method, Request, Response, StatusCode};
 use base64::Engine;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
-use gobby_voice::crane::{CraneEngine, CraneSettings};
+use gobby_voice::crane::{CraneEngine, CraneLimits, CraneSettings};
 use gobby_voice::engine::{EngineError, SpeechEngine, SpeechStream, select_speech_engine};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -589,4 +589,142 @@ fn unregistered_providers_are_unknown() {
             Some(EngineError::UnknownProvider)
         );
     }
+}
+
+const DEFAULT_REFERENCE_BYTES: usize = 16 * 1024 * 1024;
+
+#[test]
+fn crane_catalog_defaults_are_registered() {
+    use gobby_core::config::exact_key_default;
+
+    assert_eq!(
+        exact_key_default("voice.tts_crane_reference_max_bytes").and_then(Value::as_u64),
+        Some(16_777_216)
+    );
+    assert_eq!(
+        exact_key_default("voice.tts_crane_reply_queue_capacity").and_then(Value::as_u64),
+        Some(1)
+    );
+}
+
+#[test]
+fn crane_limits_refuse_zero() {
+    assert!(CraneLimits::new(0, 1).is_none());
+    assert!(CraneLimits::new(DEFAULT_REFERENCE_BYTES, 0).is_none());
+}
+
+fn sized_reference(reference: &Reference, name: &str, len: usize) -> PathBuf {
+    use std::io::Write;
+
+    const HEADER_BYTES: usize = 44;
+    let path = reference.home.path().join(name);
+    let mut header = WAV[..HEADER_BYTES].to_vec();
+    let riff_size = u32::try_from(len - 8).expect("fixture RIFF length");
+    let data_size = u32::try_from(len - HEADER_BYTES).expect("fixture data length");
+    header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    header[40..44].copy_from_slice(&data_size.to_le_bytes());
+    let mut file = std::fs::File::create(&path).expect("create reference WAV");
+    file.write_all(&header).expect("reference WAV header");
+    file.set_len(u64::try_from(len).expect("fixture length"))
+        .expect("reference PCM samples");
+    path
+}
+
+#[tokio::test]
+async fn reference_above_default_limit_is_refused_without_a_request() {
+    let mut server = Server::new(vec![Reply::status(StatusCode::OK)]).await;
+    let reference = Reference::new();
+    let engine = CraneEngine::new(CraneSettings {
+        reference_audio: sized_reference(&reference, "over.wav", DEFAULT_REFERENCE_BYTES + 2),
+        ..reference.settings(&server)
+    });
+
+    assert_eq!(engine.ready().await, Err(EngineError::InvalidReference));
+    server.no_request();
+}
+
+#[tokio::test]
+async fn reference_at_default_limit_is_accepted() {
+    let mut server = Server::new(vec![Reply::status(StatusCode::OK)]).await;
+    let reference = Reference::new();
+    let engine = CraneEngine::new(CraneSettings {
+        reference_audio: sized_reference(&reference, "at.wav", DEFAULT_REFERENCE_BYTES),
+        ..reference.settings(&server)
+    });
+
+    assert_eq!(engine.ready().await, Ok(()));
+    server.request(Method::GET, "/ready");
+    server.no_request();
+}
+
+#[tokio::test]
+async fn reference_above_overridden_limit_is_refused_without_a_request() {
+    let mut server = Server::new(vec![Reply::status(StatusCode::OK)]).await;
+    let reference = Reference::new();
+    let limits = CraneLimits::new(WAV.len() - 1, 1).expect("positive fixture limits");
+    let engine = CraneEngine::with_limits(reference.settings(&server), limits);
+
+    assert_eq!(engine.ready().await, Err(EngineError::InvalidReference));
+    server.no_request();
+}
+
+#[tokio::test]
+async fn directory_reference_is_refused_without_a_request() {
+    let mut server = Server::new(Vec::new()).await;
+    let reference = Reference::new();
+    let engine = CraneEngine::new(CraneSettings {
+        reference_audio: reference.home.path().to_path_buf(),
+        ..reference.settings(&server)
+    });
+
+    assert_eq!(engine.ready().await, Err(EngineError::InvalidReference));
+    server.no_request();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_reference_is_refused_without_opening_it() {
+    use std::process::Command;
+
+    let mut server = Server::new(Vec::new()).await;
+    let reference = Reference::new();
+    let path = reference.home.path().join("fifo.wav");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("create FIFO")
+            .success()
+    );
+    let engine = CraneEngine::new(CraneSettings {
+        reference_audio: path.clone(),
+        ..reference.settings(&server)
+    });
+
+    // No writer exists during observation, so opening the FIFO for reading would block.
+    let observed = timeout(WAIT, engine.ready()).await;
+    if observed.is_err() {
+        // Release the old blocking reader after recording the timeout so the runtime can exit.
+        let mut writer = Command::new("sh")
+            .arg("-c")
+            .arg("exec 3>\"$1\"")
+            .arg("crane-fifo-fixture")
+            .arg(&path)
+            .spawn()
+            .expect("start FIFO cleanup writer");
+        let _ = timeout(WAIT, async {
+            while writer.try_wait().expect("check FIFO writer").is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let _ = writer.kill();
+        let _ = writer.wait();
+    }
+
+    assert!(
+        matches!(observed, Ok(Err(EngineError::InvalidReference))),
+        "FIFO must be refused before opening it, got {observed:?}"
+    );
+    server.no_request();
 }
