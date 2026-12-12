@@ -22,10 +22,12 @@ mod tests;
 use std::sync::Arc;
 
 use num_bigint::BigInt;
+use serde_json::{Map, Value as Json};
 
 use super::regex_specs::PatternCompiler;
 use super::value::Value;
 use super::{Args, Cause, ConditionError, HelperError, deterministic};
+use crate::engine::observers::mcp_skills::instruction_identity;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use paths::{FileIdentities, PathHost};
 use sessions::{HelperQueries, Reads};
@@ -196,7 +198,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("schema_lease_key", Unwired),
         ("skill_fetch_batch_directive", Claims),
         ("skill_fetch_directive", Claims),
-        ("skill_loaded", Unwired),
         ("task_has_no_commits", Claims),
         ("task_label_update_allowed", Claims),
         ("task_mutation_requires_tasks_skill", Unwired),
@@ -209,6 +210,36 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("wrapped_validation_command", Gates),
     ]
 };
+
+/// Checks the exact instruction identity in its corresponding loaded ledger.
+pub(crate) fn instruction_is_loaded<'a>(
+    value: &str,
+    variable: impl FnOnce(&str) -> Option<&'a Json>,
+) -> bool {
+    let Some((identity, reference)) = instruction_identity(value) else {
+        return false;
+    };
+    let ledger = if reference {
+        "loaded_skill_references"
+    } else {
+        "loaded_skills"
+    };
+    variable(ledger)
+        .and_then(Json::as_array)
+        .is_some_and(|loaded| {
+            loaded
+                .iter()
+                .any(|entry| entry.as_str() == Some(identity.as_str()))
+        })
+}
+
+/// Checks whether the requested instruction has been loaded in this pass.
+pub fn skill_loaded(variables: &Map<String, Json>, args: &Args) -> Result<Value, HelperError> {
+    let [name] = bind(args, &["name"])?;
+    Ok(Value::Bool(text(&name).is_some_and(|name| {
+        instruction_is_loaded(name, |key| variables.get(key))
+    })))
+}
 
 /// The owner of a helper not bound yet, or `None` when `name` is bound or no helper.
 pub fn unbound_owner(name: &str) -> Option<UnboundOwner> {
