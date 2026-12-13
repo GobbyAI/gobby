@@ -1110,3 +1110,83 @@ async fn claude_capability_collector_required_parse_failure() {
     actual_calls.sort();
     assert_eq!(actual_calls, claude_expected_calls(&case));
 }
+
+const CLAUDE_LATEST_OVERVIEW: &str =
+    include_str!("../../../tests/contracts/fixtures/ai_1c/claude_latest_models.md");
+
+async fn publish_claude_overview_fixture(pool: &Arc<Pool>, overview: &str) -> Vec<Value> {
+    let mut case = vector("collector_claude_ok");
+    case["kwargs"]["documents"]["models-overview"]["result"] = json!(overview);
+    let observed: DateTime<Utc> = SEED_CLOCK.parse().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = claude_fixture_collector(claude_fixture_fetch(&case, calls), observed);
+    let service = claude_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("claude").await);
+    published_claude_models(pool).await
+}
+
+#[tokio::test]
+async fn claude_capability_collector_reads_latest_models_heading() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let models = publish_claude_overview_fixture(&pool, CLAUDE_LATEST_OVERVIEW).await;
+    let ids: Vec<_> = models
+        .iter()
+        .map(|model| model["canonical_model"].as_str().unwrap())
+        .collect();
+    let case = vector("collector_claude_ok");
+    let mut expected_ids: Vec<_> = case["expect"]["result"]["snapshot"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["canonical_model"].as_str().unwrap())
+        .collect();
+    expected_ids.sort_unstable();
+    assert_eq!(
+        ids, expected_ids,
+        "Latest models table supplies the full catalog"
+    );
+}
+
+#[tokio::test]
+async fn claude_capability_collector_uses_documented_default_effort() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    // Keep the legacy heading here so this case isolates the new source row.
+    let overview = CLAUDE_LATEST_OVERVIEW.replacen("## Latest models", "## Compare models", 1);
+    let models = publish_claude_overview_fixture(&pool, &overview).await;
+    let opus = models.iter().find(|model| {
+        model["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|alias| alias == "opus")
+    });
+    assert_eq!(
+        opus.map(|model| &model["default_effort"]),
+        Some(&json!("medium"))
+    );
+    let opus = opus.unwrap();
+    assert_eq!(
+        opus["provenance"]["default_effort"],
+        opus["provenance"]["context_length"]
+    );
+    assert_eq!(
+        opus["provenance"]["default_effort"]["source_key"],
+        "models-overview"
+    );
+    assert_eq!(
+        opus["provenance"]["supported_efforts"]["source_key"],
+        "effort-docs"
+    );
+}
