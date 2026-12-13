@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::engine::driver::DriverError;
+use gobby_workflows::engine::pass::CheckoutHelpers;
 use gobby_workflows::event::HookDecision;
 use serde_json::{Map, Value, json};
 
@@ -15,6 +16,8 @@ use super::lifecycle_rewrite::{
 struct ScriptedSteps {
     verdicts: Mutex<VecDeque<StepVerdict>>,
     reads: Mutex<Vec<Value>>,
+    /// Whether each check was lent checkout helpers.
+    lent: Mutex<Vec<bool>>,
 }
 
 impl ToolEnforcement for ScriptedSteps {
@@ -29,8 +32,10 @@ impl ToolEnforcement for ScriptedSteps {
     fn step<'a>(
         &'a self,
         input: EnforcementInput<'a>,
+        checkout: Option<&'a mut dyn CheckoutHelpers>,
     ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
         Box::pin(async move {
+            self.lent.lock().unwrap().push(checkout.is_some());
             self.reads.lock().unwrap().push(written(input.variables));
             self.verdicts
                 .lock()
@@ -56,6 +61,35 @@ fn verdict(write: &str, denied: bool) -> StepVerdict {
     }
 }
 
+/// The check of the original input and the check of the rewritten one each borrow the pass
+/// runner's checkout helpers.
+#[tokio::test]
+async fn each_step_check_is_lent_the_checkout_helpers() {
+    let steps = Arc::new(ScriptedSteps {
+        verdicts: Mutex::new([verdict("first", false), verdict("second", false)].into()),
+        reads: Mutex::default(),
+        lent: Mutex::default(),
+    });
+    let lifecycle = subject(Seams {
+        enforcement: steps.clone(),
+        ..Seams::default()
+    });
+    let rewrite = object(json!({"command": "fixture rewritten"}));
+    let mut passes = ScriptedPasses::new([
+        pass(Some(rewrite), vec![proxy_hook()], Vec::new()),
+        replay(Vec::new()),
+    ]);
+    run_before_tool(
+        &lifecycle,
+        json!({"tool_name": "Bash", "tool_input": {"command": "fixture original"}}),
+        false,
+        &mut passes,
+    )
+    .await
+    .unwrap();
+    assert_eq!(*steps.lent.lock().unwrap(), [true, true]);
+}
+
 /// enforcement_handlers.py:118-198 and enforcement_checks.py:605-631 write the session
 /// variables in place, before the answer is known; core.py:764-781 repeats the check on the
 /// rewritten input.
@@ -79,6 +113,7 @@ async fn step_check_writes_reach_later_checks_rules_and_storage() {
         let steps = Arc::new(ScriptedSteps {
             verdicts: Mutex::new(verdicts.into()),
             reads: Mutex::default(),
+            lent: Mutex::default(),
         });
         let lifecycle = subject(Seams {
             enforcement: steps.clone(),

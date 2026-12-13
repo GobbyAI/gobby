@@ -5,13 +5,15 @@ use driver_cases::*;
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
     condition::{
-        HelperError,
+        Args, HelperError,
         rule_queries::{DefinitionRecord, InvalidDefinition, RuleSelection},
+        value::Value as ConditionValue,
     },
     definitions::{RuleTriggerEvent, StoredRule},
     engine::{
         allow_audit,
         driver::{DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver},
+        pass::Outcome,
         tool_class::ToolClassPolicy,
     },
     event::{HookDecision, HookEventType, SessionSource},
@@ -717,6 +719,73 @@ async fn replay_block_audit_uses_the_projected_full_pass_step_without_persisting
     assert_eq!(
         probe.block_audit.lock().expect("audit rows").as_slice(),
         [("fixture-block".to_owned(), "fixture-projected".to_owned())]
+    );
+}
+
+/// Asks the lent checkout helpers about a relative path, and answers as a variable.
+struct MatchesWritePath;
+
+impl DriverLifecycle for MatchesWritePath {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let args = [
+                json!({}),
+                json!({"file_path": "docs/a.md"}),
+                json!("/synthetic/work/docs/.*"),
+            ];
+            let args = Args {
+                positional: args
+                    .iter()
+                    .map(|value| ConditionValue::from_json(value).expect("a condition value"))
+                    .collect(),
+                keywords: Vec::new(),
+            };
+            let answer = pass.checkout().map(|checkout| {
+                checkout
+                    .call(None, context.variables, "write_paths_match", args)
+                    .expect("the matcher answers")
+                    .to_json()
+            });
+            Ok(DriverOutcome {
+                response: Default::default(),
+                eager_changes: answer
+                    .map(|answer| ("fixture_match".to_owned(), answer))
+                    .into_iter()
+                    .collect(),
+                staged_effects: Default::default(),
+                outcome: Outcome::ZeroMatch,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+}
+
+/// The driver lends the helpers over the delivery's own checkout.
+#[tokio::test]
+async fn the_lent_checkout_helpers_read_from_the_delivery_directory() {
+    let probe = Arc::new(Probe::default());
+    let driver = subject(vec![], probe, Arc::new(MatchesWritePath));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.cwd = Some("/synthetic/work".into());
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(505)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("completed lifecycle");
+    assert_eq!(
+        outcome.eager_changes.get("fixture_match"),
+        Some(&json!(true))
     );
 }
 
