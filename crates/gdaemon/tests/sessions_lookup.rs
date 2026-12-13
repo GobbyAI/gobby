@@ -1,5 +1,6 @@
 //! Native Sessions lookup contracts over synthetic callers and isolated hub rows.
 
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,13 +15,17 @@ use gobby_core::mcp::{ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::cors::CorsPolicy;
-use gobby_daemon::hook_rule_queries::HookRuleSessionQueries;
+use gobby_daemon::hook_rule_queries::{HookRuleSessionQueries, bind_hook_transcript_evidence};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::stop;
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{SessionQueries, SessionRecord};
+use gobby_workflows::evidence::{ReverseRequest, SuffixRequest, TranscriptEvidenceReads};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower_service::Service;
@@ -323,6 +328,149 @@ fn hook_rule_session_role_is_absent_without_stored_value_or_default() {
         );
         let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
         assert_eq!(roles, (Ok(None), Ok(None)));
+    });
+}
+
+async fn transcript_session_row(pool: &Pool, session: &str) -> SessionRow {
+    let id = session.parse().expect("fixture session UUID");
+    pool.transaction(None, async |txn| {
+        session_rows(txn, SessionSelector::SessionIds(&[id]), RowLock::None).await
+    })
+    .await
+    .expect("read fixture session")
+    .pop()
+    .expect("fixture session exists")
+}
+
+#[test]
+fn hook_rule_transcript_evidence_opens_only_the_bound_scope() {
+    fixture(false, async |pool| {
+        let root = tempfile::tempdir().expect("transcript root");
+        let path = root.path().join("session.jsonl");
+        let other = root.path().join("other.jsonl");
+        let bytes = b"{\"type\":\"user\"}\n";
+        std::fs::write(&path, bytes).expect("write transcript");
+        std::fs::write(&other, b"{}\n").expect("write alternate transcript");
+        let roots = TranscriptRoots {
+            transcript_roots: &[root.path().to_path_buf()],
+            archive_dir: root.path(),
+        };
+        let mut row = transcript_session_row(&pool, SESSION).await;
+        let path_text = path.to_str().expect("fixture path is UTF-8");
+        row.transcript_path = Some(path_text.to_owned());
+        let bound = bind_hook_transcript_evidence(
+            ProjectScope::Confined(row.project_id),
+            &row,
+            row.machine_id,
+            &roots,
+        );
+        assert!(bound.is_ok(), "admitted local transcript must bind");
+        let (scope, mut reader) = bound.expect("bind real transcript");
+        assert_eq!(scope.session, SESSION);
+        assert_eq!(scope.transcript, path_text);
+        assert_eq!(scope.provider, row.source);
+
+        let mut reverse_bytes = Vec::new();
+        reader
+            .open_reverse(&ReverseRequest {
+                scope: &scope,
+                needle: "user",
+                chunk_bytes: 64,
+            })
+            .expect("open reverse evidence")
+            .read_to_end(&mut reverse_bytes)
+            .expect("read reverse evidence handle");
+        assert_eq!(reverse_bytes, bytes);
+
+        let mut suffix_bytes = Vec::new();
+        reader
+            .open_suffix(&SuffixRequest {
+                scope: &scope,
+                tail_start: 0,
+                tail_len: 0,
+                suffix_start: 0,
+            })
+            .expect("open suffix evidence")
+            .read_to_end(&mut suffix_bytes)
+            .expect("read suffix evidence handle");
+        assert_eq!(suffix_bytes, bytes);
+
+        let mut wrong_session = scope.clone();
+        wrong_session.session = AWAY_SESSION.to_owned();
+        let mut wrong_transcript = scope.clone();
+        wrong_transcript.transcript = other.to_str().expect("fixture path is UTF-8").to_owned();
+        let mut wrong_provider = scope;
+        wrong_provider.provider = "codex".to_owned();
+        for scope in [&wrong_session, &wrong_transcript, &wrong_provider] {
+            assert!(
+                reader
+                    .open_reverse(&ReverseRequest {
+                        scope,
+                        needle: "user",
+                        chunk_bytes: 64
+                    })
+                    .is_err()
+            );
+            assert!(
+                reader
+                    .open_suffix(&SuffixRequest {
+                        scope,
+                        tail_start: 0,
+                        tail_len: 0,
+                        suffix_start: 0
+                    })
+                    .is_err()
+            );
+        }
+    });
+}
+
+#[test]
+fn hook_rule_transcript_evidence_refuses_foreign_and_outside_rows_born_passing() {
+    fixture(false, async |pool| {
+        let root = tempfile::tempdir().expect("transcript root");
+        let outside = tempfile::tempdir().expect("outside root");
+        let inside_path = root.path().join("session.jsonl");
+        let outside_path = outside.path().join("session.jsonl");
+        std::fs::write(&inside_path, b"{}\n").expect("write local transcript");
+        std::fs::write(&outside_path, b"{}\n").expect("write outside transcript");
+        let roots = TranscriptRoots {
+            transcript_roots: &[root.path().to_path_buf()],
+            archive_dir: root.path(),
+        };
+        let mut row = transcript_session_row(&pool, SESSION).await;
+        let local_machine_id = row.machine_id;
+
+        assert!(
+            bind_hook_transcript_evidence(ProjectScope::Unconfined, &row, local_machine_id, &roots)
+                .is_err()
+        );
+        row.transcript_path = Some(
+            outside_path
+                .to_str()
+                .expect("fixture path is UTF-8")
+                .to_owned(),
+        );
+        assert!(
+            bind_hook_transcript_evidence(ProjectScope::Unconfined, &row, local_machine_id, &roots)
+                .is_err()
+        );
+
+        row.transcript_path = Some(
+            inside_path
+                .to_str()
+                .expect("fixture path is UTF-8")
+                .to_owned(),
+        );
+        let away = ProjectScope::Confined(AWAY.parse().expect("fixture project UUID"));
+        assert!(bind_hook_transcript_evidence(away, &row, local_machine_id, &roots).is_err());
+        row.machine_id = "54000000-0000-4000-8000-000000000002"
+            .parse()
+            .expect("fixture machine UUID");
+        assert!(
+            bind_hook_transcript_evidence(ProjectScope::Unconfined, &row, local_machine_id, &roots)
+                .is_err()
+        );
     });
 }
 

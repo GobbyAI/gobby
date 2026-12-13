@@ -23,8 +23,9 @@ use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
 use gobby_source::SOURCE_CONTROL;
-use gobby_templates::http::TEMPLATES;
+use gobby_templates::http::TemplatesFamily;
 use gobby_workflows::RULES;
+use gobby_workflows::condition::regex_specs::cap_patterns;
 
 #[cfg(unix)]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
@@ -41,6 +42,9 @@ use crate::ui_serving::UI;
 #[cfg(all(test, unix))]
 #[path = "registry/tests.rs"]
 mod tests;
+
+/// The one templates family the daemon registers, capping regexes as the rule engine reads them.
+static TEMPLATES: TemplatesFamily = TemplatesFamily::new(cap_patterns);
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]

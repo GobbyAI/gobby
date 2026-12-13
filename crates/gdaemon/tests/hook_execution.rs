@@ -2,13 +2,18 @@
 //! adapter, its project and session bind the admitted machine, and the rule pass decides.
 //! Every case runs on a migrated run database on the isolated test hub.
 
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
     config_channel,
@@ -20,7 +25,7 @@ use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
     CodexObservationsPort, CwdMarkerCheckouts, HookExecution, HookStatusSink, ReceiptStore,
-    RulePass, UnboundCheckoutBackend, project_error,
+    RulePass, UnboundCheckoutBackend, project_error, session_codex_observations,
 };
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -38,6 +43,7 @@ use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, Rece
 use gobby_ingress::project::ProjectError;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::seams::HandlerError;
+use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::engine::driver::{
@@ -74,6 +80,8 @@ struct Hub {
     project_dir: String,
     database: RunDatabase,
     pool: Arc<Pool>,
+    /// The transcript service whose permits bound every blocking read.
+    transcripts: TranscriptHost,
 }
 
 impl Hub {
@@ -114,12 +122,14 @@ impl Hub {
             project.path().join(".gobby/project.json"),
             json!({"id": PROJECT, "name": "hook-execution-hub"}).to_string(),
         )?;
+        let home_path = home.path().to_path_buf();
         Ok(Self {
-            home: home.path().to_path_buf(),
+            home: home_path.clone(),
             _home: home,
             project_dir: project.path().to_string_lossy().into_owned(),
             _project: project,
             database,
+            transcripts: TranscriptHost::new(Arc::clone(&pool), home_path),
             pool,
         })
     }
@@ -139,6 +149,41 @@ impl Hub {
         ))?;
         Ok(())
     }
+
+    /// Records `path` as the session's transcript.
+    fn transcript(&self, id: &str, path: &Path) -> Result<()> {
+        let mut admin = connect_readwrite_without_grant(self.database.url())?;
+        admin.batch_execute(&format!(
+            "UPDATE sessions SET transcript_path = '{}' WHERE id = '{id}';",
+            path.display()
+        ))?;
+        Ok(())
+    }
+}
+
+/// A private OS home whose `relative` rollout records high reasoning effort, and that
+/// rollout's path. Its directories are owner-only on Unix; other platforms keep the default.
+fn codex_home(relative: &str) -> Result<(tempfile::TempDir, PathBuf)> {
+    let home = tempfile::tempdir()?;
+    let rollout = home.path().join(relative);
+    let mut directory = home.path().to_path_buf();
+    #[cfg(unix)]
+    std::fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
+    for part in Path::new(relative)
+        .parent()
+        .iter()
+        .flat_map(|parent| parent.iter())
+    {
+        directory.push(part);
+        std::fs::create_dir(&directory)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
+    }
+    std::fs::write(
+        &rollout,
+        "{\"type\":\"turn_context\",\"payload\":{\"effort\":\"high\"}}\n",
+    )?;
+    Ok((home, rollout))
 }
 
 /// What the rule pass saw of one delivery.
@@ -150,6 +195,7 @@ struct Seen {
     deadline: Instant,
     tool_response: Option<Value>,
     tool_output: Option<Value>,
+    effort: Option<Value>,
 }
 
 type Reply = fn() -> Result<DriverOutcome, DriverError>;
@@ -199,6 +245,7 @@ impl RuleDriver for Recorder {
                 deadline: input.deadline,
                 tool_response: input.event.data.get("tool_response").cloned(),
                 tool_output: input.event.data.get("tool_output").cloned(),
+                effort: input.event.data.get("effort").cloned(),
             });
         }
         let reply = (self.reply)();
@@ -378,7 +425,7 @@ type Built = Arc<Mutex<Vec<(EpochScope, Uuid, Option<(Uuid, Uuid)>)>>>;
 
 fn codex_port(built: &Built) -> CodexObservationsPort {
     let built = Arc::clone(built);
-    CodexObservationsPort(Arc::new(move |scope, hub, row| {
+    CodexObservationsPort(Arc::new(move |scope, hub, row, _limits| {
         if let Ok(mut built) = built.lock() {
             built.push((scope, hub, row.map(|row| (row.id, row.machine_id))));
         }
@@ -392,6 +439,8 @@ struct Parts {
     pass: Option<Arc<Recorder>>,
     sink: bool,
     codex: Option<CodexObservationsPort>,
+    transcripts: bool,
+    config: ConfigEpoch,
     checkouts: Option<Arc<Checkouts>>,
     receipts: Option<Arc<dyn ReceiptPreparation>>,
 }
@@ -403,6 +452,8 @@ impl Parts {
             pass: Some(Arc::clone(pass)),
             sink: true,
             codex: None,
+            transcripts: true,
+            config: ConfigEpoch::unpublished(),
             checkouts: Some(Checkouts::new(admitted)),
             receipts: None,
         }
@@ -430,13 +481,16 @@ fn binding(hub: &Hub, parts: Parts) -> HookExecution {
     if let Some(port) = parts.codex {
         extensions.insert(port);
     }
+    if parts.transcripts {
+        extensions.insert(hub.transcripts.clone());
+    }
     if let Some(checkouts) = parts.checkouts {
         extensions.insert(CwdMarkerCheckouts(checkouts));
     }
     if let Some(receipts) = parts.receipts {
         extensions.insert(ReceiptStore(receipts));
     }
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let (config_publisher, config) = config_channel(parts.config);
     HookExecution::new(FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
@@ -595,6 +649,7 @@ fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
             deadline: delivery.deadline,
             tool_response: None,
             tool_output: None,
+            effort: None,
         })
     );
     Ok(())
@@ -785,6 +840,35 @@ fn a_node_delivery_never_binds_a_hub_owned_session() -> Result<()> {
     assert_eq!(
         pass.seen().map(|seen| (seen.session_id, seen.project)),
         Some((None, PassProject::Project(uuid(NODE_PROJECT)?)))
+    );
+    Ok(())
+}
+
+/// Python's `find_active_by_external_id` (storage/sessions/_discovery.py:74-103) passes over
+/// an ended session, however recent.
+#[test]
+fn a_live_session_names_the_project_over_a_newer_ended_one() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let ended = "22222222-3333-4444-8555-666666666666";
+    hub.session(SESSION, EXTERNAL, HUB, "claude", NODE_PROJECT)?;
+    hub.session(ended, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.batch_execute(&format!(
+        "UPDATE sessions SET status = 'active', updated_at = now() - interval '1 hour'
+             WHERE id = '{SESSION}';
+         UPDATE sessions SET status = 'closed', updated_at = now() WHERE id = '{ended}';"
+    ))?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(
+        pass.seen().map(|seen| seen.project),
+        Some(PassProject::Project(uuid(NODE_PROJECT)?))
     );
     Ok(())
 }
@@ -1377,6 +1461,8 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         pass: None,
         sink: true,
         codex: None,
+        transcripts: true,
+        config: ConfigEpoch::unpublished(),
         checkouts: Some(Checkouts::new(admitted)),
         receipts: None,
     };
@@ -1584,6 +1670,141 @@ fn codex_observations_get_no_row_that_fails_the_session_check() -> Result<()> {
     Ok(())
 }
 
+/// The effort the pass sees for a checked Codex session whose transcript is `rollout`, under
+/// the production observations of `home`.
+fn observed_effort(
+    hub: &Hub,
+    home: &Path,
+    rollout: &Path,
+    config: ConfigEpoch,
+) -> Result<Option<Value>> {
+    hub.transcript(SESSION, rollout)?;
+    let pass = Recorder::new(allow);
+    let parts = Parts {
+        codex: Some(session_codex_observations(Some(home))),
+        config,
+        ..Parts::with(&pass)
+    };
+    let mut delivery = Delivery::claude(
+        "PreToolUse",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    delivery.source = "codex";
+    let outcome = run(&binding(hub, parts), &delivery)?;
+    ensure!(outcome.is_ok(), "{outcome:?}");
+    let seen = pass.seen().context("the rule pass ran")?;
+    Ok(seen.effort)
+}
+
+/// Only a rollout under the OS home's Codex sessions directory is read. Both cases hold the
+/// same file, so its location alone decides.
+#[test]
+fn a_codex_rollout_is_observed_only_under_the_codex_sessions_directory() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    for (relative, effort) in [
+        (".codex/sessions/2026/rollout.jsonl", Some(json!("high"))),
+        (".codex/elsewhere/rollout.jsonl", None),
+    ] {
+        let (home, rollout) = codex_home(relative)?;
+        let seen = observed_effort(&hub, home.path(), &rollout, ConfigEpoch::unpublished())?;
+        assert_eq!(seen, effort, "{relative}");
+    }
+    Ok(())
+}
+
+/// Eight bytes hold no whole record, so the configured limit hides what the default reads.
+#[test]
+fn codex_observations_read_within_the_active_configurations_limits() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    let (home, rollout) = codex_home(".codex/sessions/rollout.jsonl")?;
+    for (tail_bytes, effort) in [(4096, Some(json!("high"))), (8, None)] {
+        let config = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(Map::from_iter([(
+                "codex_hook_observations.tail_bytes".to_owned(),
+                json!(tail_bytes),
+            )])),
+        };
+        let seen = observed_effort(&hub, home.path(), &rollout, config)?;
+        assert_eq!(seen, effort, "{tail_bytes}");
+    }
+    Ok(())
+}
+
+/// The observations read files, so translation and rendering both run off the async worker
+/// and hold one of the transcript service's permits.
+#[test]
+fn codex_steps_run_on_a_blocking_thread_under_a_transcript_permit() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let permits = Arc::clone(hub.transcripts.permits());
+    let free = permits.available_permits();
+    let steps: Arc<Mutex<Vec<(ThreadId, usize)>>> = Arc::default();
+    let pass = Recorder::new(allow);
+    let parts = Parts {
+        codex: Some(CodexObservationsPort(Arc::new({
+            let (steps, permits) = (Arc::clone(&steps), Arc::clone(&permits));
+            move |_scope, _hub, _row, _limits| {
+                if let Ok(mut steps) = steps.lock() {
+                    steps.push((std::thread::current().id(), permits.available_permits()));
+                }
+                Box::new(Unobserved) as Box<dyn CodexObservations>
+            }
+        }))),
+        ..Parts::with(&pass)
+    };
+    let mut delivery = Delivery::claude(
+        "PreToolUse",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    delivery.source = "codex";
+    let outcome = run(&binding(&hub, parts), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    // `run` blocks this thread on the runtime, so this thread is the async worker.
+    let worker = std::thread::current().id();
+    let steps = steps
+        .lock()
+        .map(|steps| {
+            steps
+                .iter()
+                .map(|(thread, left)| (*thread == worker, *left))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    assert_eq!(steps, [(false, free - 1), (false, free - 1)]);
+    assert_eq!(
+        permits.available_permits(),
+        free,
+        "each step frees its permit"
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_without_the_transcript_service_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let parts = Parts {
+        codex: Some(codex_port(&Built::default())),
+        transcripts: false,
+        ..Parts::with(&pass)
+    };
+    let mut delivery = Delivery::claude(
+        "PreToolUse",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    delivery.source = "codex";
+    let outcome = run(&binding(&hub, parts), &delivery)?;
+    assert_eq!(outcome, unavailable("no transcript service is bound"));
+    assert_eq!(pass.seen(), None);
+    Ok(())
+}
+
 /// Python's find_project_root accepts only .gobby/project.json (project_context.py:67-86):
 /// a gcode.json marker alone names no project.
 #[test]
@@ -1612,7 +1833,8 @@ fn a_gcode_json_marker_alone_is_an_invalid_request() -> Result<()> {
 }
 
 /// Python resolves the cwd before it walks up: a link to a project's subdirectory finds
-/// the project the link's target belongs to.
+/// the project the link's target belongs to. Unix only: the test makes a Unix symlink.
+#[cfg(unix)]
 #[test]
 fn a_symlinked_cwd_resolves_through_its_target() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
