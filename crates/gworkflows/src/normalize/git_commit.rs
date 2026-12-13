@@ -28,9 +28,43 @@ const GIT_GLOBAL_OPTIONS_WITH_VALUE: [&str; 6] = [
 /// git_commit_parsing.py:302.
 const NESTED_SHELLS: [&str; 5] = ["bash", "sh", "zsh", "dash", "ksh"];
 
+/// A shell segment that may run a Git commit, with its literal checkout and path selection.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub(crate) struct GitCommitInvocation {
+    pub(crate) pathspecs: Vec<String>,
+    pub(crate) chdir: Option<String>,
+    pub(crate) work_tree: Option<String>,
+    pub(crate) root_options: Vec<String>,
+    pub(crate) cwd_unverified: bool,
+    pub(crate) include_staged: bool,
+    pub(crate) all_tracked: bool,
+}
+
+pub(crate) fn parse_git_commit_invocations(command: &str) -> Vec<GitCommitInvocation> {
+    if parses_commit(command, 0) {
+        vec![GitCommitInvocation::default()]
+    } else {
+        Vec::new()
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "the staged-ownership producer consumes this helper"
+)]
+pub(crate) fn resolve_commit_inspect_cwd(
+    _chdir: Option<&str>,
+    _work_tree: Option<&str>,
+    _event_cwd: Option<&str>,
+    project_path: &str,
+) -> String {
+    project_path.into()
+}
+
 /// `bool(parse_git_commit_invocations(command))`.
 pub(crate) fn has_git_commit_invocation(command: &str) -> bool {
-    parses_commit(command, 0)
+    !parse_git_commit_invocations(command).is_empty()
 }
 
 /// `bool(_parse_git_commit_invocations(command, depth))` (git_commit_parsing.py:57-188).
@@ -189,3 +223,7 @@ fn skip_git_global_options(tokens: &[String], mut index: usize) -> usize {
     }
     index
 }
+
+#[cfg(test)]
+#[path = "git_commit_invocation_tests.rs"]
+mod tests;
