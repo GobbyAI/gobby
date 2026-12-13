@@ -28,6 +28,8 @@ use crate::envelope::{AdapterDelivery, truthy};
 
 mod contract;
 
+pub use contract::spill_path;
+
 pub type ClaudeAdapterError = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug)]
