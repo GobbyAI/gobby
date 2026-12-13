@@ -455,6 +455,7 @@ struct PassScope<'s, 'i> {
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
 const ASSISTANT_RESPONSE_MATCHES_ANY: &str = "assistant_response_matches_any";
+const SKILL_LOADED: &str = "skill_loaded";
 
 impl Scope for PassScope<'_, '_> {
     fn variable(&self, name: &str) -> Option<Value> {
@@ -486,7 +487,10 @@ impl Scope for PassScope<'_, '_> {
 
 /// Whether a condition's helper is answered here or by the host.
 pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
-    name == IS_OPERATOR_TOOL || name == ASSISTANT_RESPONSE_MATCHES_ANY || host.has_function(name)
+    name == IS_OPERATOR_TOOL
+        || name == ASSISTANT_RESPONSE_MATCHES_ANY
+        || name == SKILL_LOADED
+        || host.has_function(name)
 }
 
 pub(super) fn call_helper<'a>(
@@ -498,6 +502,7 @@ pub(super) fn call_helper<'a>(
 ) -> HelperFuture<'a> {
     let result = match name {
         IS_OPERATOR_TOOL => tool_classes.call(&args),
+        SKILL_LOADED => helpers::skill_loaded(context.variables, &args),
         ASSISTANT_RESPONSE_MATCHES_ANY => {
             let text = assistant_response_text(
                 &Json::Object(context.data.clone()),

@@ -4,7 +4,7 @@
 use serde_json::{Map, Value};
 
 use super::values::Scratch;
-use crate::engine::skill_loading::instruction_identity;
+pub(crate) use crate::engine::skill_loading::instruction_identity;
 use crate::normalize::segments::truthy;
 
 const LOADED_SKILLS: &str = "loaded_skills";

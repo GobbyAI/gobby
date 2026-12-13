@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_workflows::condition::value::Value as ConditionValue;
-use gobby_workflows::condition::{Args, HelperFuture};
+use gobby_workflows::condition::{Args, Condition, HelperFuture, Scope};
 use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::compiled::{
     CompiledRuleSource, CompiledRules, FunctionNames, RevisionVector, rule_functions,
 };
-use gobby_workflows::engine::pass::{HelperContext, HelperHost, PassDriver, PassInput};
+use gobby_workflows::engine::pass::{
+    HelperContext, HelperHost, Outcome, PassDriver, PassInput, PassOutcome,
+};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::seams::memory::ScriptedCheckout;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
@@ -159,4 +161,171 @@ async fn the_project_path_is_the_callers_and_never_a_rule_variable() {
 
     assert_eq!(given[0]["project_path"], "/synthetic/checkout");
     assert_eq!(absent[0]["project_path"], Value::Null);
+}
+
+fn skill_rule(id: u128, condition: Option<&str>, effects: Value) -> StoredRule {
+    let mut definition = json!({
+        "event": "before_tool",
+        "mandatory": true,
+        "effects": effects,
+    });
+    if let Some(condition) = condition {
+        definition["when"] = json!(condition);
+    }
+    StoredRule {
+        id: Uuid::from_u128(id),
+        project_id: None,
+        name: format!("instruction-fixture-{id}"),
+        priority: i32::try_from(id).expect("small id"),
+        definition: Some(definition),
+        tags: Vec::new(),
+        source: "installed".to_owned(),
+    }
+}
+
+async fn skill_pass(rules: Vec<StoredRule>, variables: &Map<String, Value>) -> PassOutcome {
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let host = Recorder::default();
+    let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::new(std::iter::empty());
+    let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
+    let input = PassInput {
+        event: RuleTriggerEvent::BeforeTool,
+        project_id: None,
+        project_path: None,
+        data: &Map::new(),
+        metadata: &Map::new(),
+        variables,
+        is_spawned_agent: false,
+        agent: None,
+        tool_classes: &tool_classes,
+        host: &host,
+        can_rewrite_input: false,
+    };
+    let outcome = driver
+        .evaluate(&Rows(rules), &input, &mut reads)
+        .await
+        .expect("instruction fixture pass completes");
+    assert!(host.0.into_inner().unwrap().is_empty());
+    outcome
+}
+
+#[derive(serde::Deserialize)]
+struct LoadedSkillCase {
+    label: String,
+    name: Value,
+    variables: Map<String, Value>,
+    mode: String,
+    python: Value,
+}
+
+#[tokio::test]
+async fn skill_loaded_matches_python_instruction_ledgers() {
+    let cases: Vec<LoadedSkillCase> =
+        serde_json::from_str(include_str!("fixtures/rule_1h/skill_loaded.json"))
+            .expect("Python skill_loaded oracle");
+    let mut mismatches = Vec::new();
+    for mut case in cases {
+        let expression = match case.mode.as_str() {
+            "positional" => "skill_loaded(variables.requested_instruction)",
+            "keyword" => "skill_loaded(name=variables.requested_instruction)",
+            "missing" => "skill_loaded()",
+            "extra" => "skill_loaded(variables.requested_instruction, None)",
+            other => panic!("Unknown fixture argument mode: {other}"),
+        };
+        case.variables
+            .insert("requested_instruction".to_owned(), case.name);
+        let rules = vec![skill_rule(
+            1,
+            None,
+            json!([
+                { "type": "set_variable", "variable": "instruction_checked", "value": true, "when": expression },
+                { "type": "block", "reason": "Instruction fixture", "when": expression },
+            ]),
+        )];
+        let outcome = skill_pass(rules, &case.variables).await;
+        let expected = match case.python.as_bool() {
+            Some(answer) => (answer, answer),
+            None => {
+                assert_eq!(case.python, "TypeError", "{}", case.label);
+                (true, false)
+            }
+        };
+        let actual = (
+            outcome.outcome == Outcome::Block,
+            outcome.eager_changes.contains_key("instruction_checked"),
+        );
+        if actual != expected {
+            mismatches.push((case.label, expected, actual));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn skill_loaded_reads_a_ledger_written_earlier_in_the_same_pass() {
+    let rules = vec![
+        skill_rule(
+            1,
+            None,
+            json!([
+                { "type": "set_variable", "variable": "loaded_skills", "value": ["fixture-spruce-v7"] },
+            ]),
+        ),
+        skill_rule(
+            2,
+            Some("skill_loaded('fixture-spruce-v7')"),
+            json!([
+                { "type": "set_variable", "variable": "instruction_checked", "value": true },
+            ]),
+        ),
+    ];
+    let outcome = skill_pass(rules, &map(json!({ "loaded_skills": [] }))).await;
+    assert_eq!(
+        outcome.eager_changes.get("instruction_checked"),
+        Some(&Value::Bool(true))
+    );
+}
+
+#[derive(Default)]
+struct StepSkillScope(Vec<(String, Args)>);
+
+impl Scope for StepSkillScope {
+    fn variable(&self, _: &str) -> Option<ConditionValue> {
+        None
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        name == "skill_loaded"
+    }
+
+    fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
+        self.0.push((name.to_owned(), args));
+        Box::pin(async { Ok(ConditionValue::Bool(true)) })
+    }
+}
+
+#[tokio::test]
+async fn skill_loaded_reaches_a_scope_that_claims_it() {
+    let condition = Condition::prepare("skill_loaded('fixture-spruce-v7')", &rule_functions)
+        .expect("registered helper prepares");
+    let mut scope = StepSkillScope::default();
+    let answer = condition.evaluate(&mut scope).await;
+    assert!(
+        matches!(&answer, Ok(ConditionValue::Bool(true))),
+        "{answer:?}"
+    );
+    let [(name, args)] = scope.0.as_slice() else {
+        panic!("expected exactly one call, got {}", scope.0.len());
+    };
+    assert_eq!(name, "skill_loaded");
+    assert!(matches!(
+        args.positional.as_slice(),
+        [ConditionValue::Str(name)] if name.as_ref() == "fixture-spruce-v7"
+    ));
+    assert!(args.keywords.is_empty());
 }

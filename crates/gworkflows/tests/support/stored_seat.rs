@@ -163,6 +163,10 @@ impl SessionQueries for StoredSeat {
         unimplemented!("not an authority read")
     }
 
+    fn has_pending_stop_signal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
+        unimplemented!("not an authority read")
+    }
+
     fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
         unimplemented!("not an authority read")
     }
