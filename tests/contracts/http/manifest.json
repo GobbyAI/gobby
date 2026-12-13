@@ -26,7 +26,8 @@
     "code_index_backend_down.json",
     "sessions_list_missing_auth.json",
     "sessions_stop_status_missing_auth.json",
-    "hooks_execute_missing_auth.json"
+    "hooks_execute_missing_auth.json",
+    "templates_definitions_missing_auth.json"
   ],
   "families": {
     "cron": {
@@ -122,6 +123,10 @@
       "origin": "python"
     },
     "code_index": {
+      "parity": "native",
+      "origin": "python"
+    },
+    "templates": {
       "parity": "native",
       "origin": "python"
     },

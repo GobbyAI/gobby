@@ -24,8 +24,8 @@ use crate::{
         compaction::{BoundaryQuery, BoundaryScan, CompactionReader},
         health::{HealthMonitor, HealthStatus},
         ordering::{
-            AdmittedDelivery, DispatchPorts, HookManager, ResponseObservers, SessionPreparation,
-            Webhooks,
+            AdmittedDelivery, DispatchPorts, HookCallerScope, HookManager, ResponseObservers,
+            SessionPreparation, Webhooks,
         },
         project::{ProjectCheckout, ProjectReads, ProjectSession},
     },
@@ -520,6 +520,7 @@ fn dispatch(script: &Script, event: &mut HookEvent) -> Result<HookResponse, Disp
         AdmittedDelivery {
             event,
             scope: EpochScope::Local,
+            caller: Some(HookCallerScope::Operator),
             received_at: OffsetDateTime::UNIX_EPOCH,
             deadline: script.deadline,
             admission: &mut release,
@@ -1032,6 +1033,7 @@ impl ProjectReads for Script {
 
 mod corpus;
 mod replay;
+mod scope;
 
 #[test]
 fn unavailable_driver_does_not_continue_to_webhook_or_handler() {
@@ -1257,6 +1259,7 @@ fn unbound_rule_driver_refuses_at_real_dispatch_boundary() {
             AdmittedDelivery {
                 event: &mut delivery,
                 scope: EpochScope::Local,
+                caller: Some(HookCallerScope::Operator),
                 received_at: OffsetDateTime::UNIX_EPOCH,
                 deadline: script.deadline,
                 admission: &mut release,

@@ -39,6 +39,7 @@ pub mod refs;
 pub mod register;
 mod rendered;
 pub mod status_line;
+pub mod step_instances;
 pub mod stop;
 mod stop_ws;
 pub mod store;

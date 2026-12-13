@@ -26,6 +26,10 @@ const EVIDENCE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../tests/contracts/sessions_transcripts/cases/index.json"
 ));
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/contracts/sessions_transcripts/fixtures"
+);
 
 struct TestHome(PathBuf);
 
@@ -193,6 +197,131 @@ index = asyncio.run(get_or_build_index(path, "claude", "synthetic-session",
                                        mtime_ns=stat.st_mtime_ns, size=stat.st_size))
 print(json.dumps([index.raw_record_count, index.parsed_message_count]))
 "#;
+
+const PYTHON_EXCHANGE_INDEX: &str = r#"
+import asyncio
+import json
+import os
+import sys
+from gobby.sessions.transcript_index import build_index_from_file, get_or_build_index
+from gobby.sessions.transcript_index_sidecar import _encode_adjustment_value, load_index_sidecar
+
+sys.path.insert(0, "tests/contracts")
+from sessions_transcripts_recorder import frozen_parser_clock
+from sessions_transcripts_support import to_json
+
+path, source, session, operation = sys.argv[1:]
+stat = os.stat(path)
+snapshot = dict(mtime_ns=stat.st_mtime_ns, size=stat.st_size)
+with frozen_parser_clock():
+    rebuilt = build_index_from_file(path, source, session, **snapshot)
+    if operation == "load":
+        index = load_index_sidecar(path, source, session, seek_mode="byte", **snapshot)
+    elif operation == "publish":
+        index = asyncio.run(get_or_build_index(path, source, session, **snapshot))
+    else:
+        raise ValueError(operation)
+assert index is not None, f"{source}: Python could not load the native sidecar"
+assert index == rebuilt, f"{source}: {operation} differs from a Python full rebuild"
+# The sidecar tags TokenUsage values. The generic recorder dump leaves the tag out.
+payload = to_json(rebuilt)
+for item, adjustment in zip(payload["post_pass_adjustments"], rebuilt.post_pass_adjustments):
+    item["value"] = _encode_adjustment_value(adjustment.value)
+print(json.dumps(payload))
+"#;
+
+fn python_exchange(home: &Path, path: &Path, source: &str, operation: &str) -> Result<Value> {
+    python_count(
+        python(home, PYTHON_EXCHANGE_INDEX, path)
+            .args([source, SESSION, operation])
+            .output()?,
+    )
+    .with_context(|| format!("{source} {operation}: {}", path.display()))
+}
+
+#[test]
+fn provider_sidecars_exchange_with_python_after_an_append() -> Result<()> {
+    for (source, format, fixture) in [
+        ("codex", CliFormat::Codex, "codex-golden-path"),
+        ("droid", CliFormat::Droid, "droid-golden-path"),
+        ("grok", CliFormat::Grok, "grok-golden-path"),
+        ("agy", CliFormat::Agy, "agy-print-tool-calls"),
+    ] {
+        let home = TestHome::new()?;
+        let cache = home.0.join(".gobby/cache/transcript-indexes");
+        let name = format!("{fixture}.jsonl");
+        let text = fs::read_to_string(Path::new(FIXTURES).join(&name))?;
+        let prefix = text.trim_end_matches('\n');
+        let (prefix, last) = prefix.rsplit_once('\n').context("fixture tail")?;
+        let settings = format!("{fixture}.settings.json");
+        for (writer, native_first) in [("rust", true), ("python", false)] {
+            let dir = home.0.join(writer);
+            fs::create_dir(&dir)?;
+            let path = dir.join(&name);
+            fs::write(&path, format!("{prefix}\n"))?;
+            if format == CliFormat::Droid {
+                fs::copy(Path::new(FIXTURES).join(&settings), dir.join(&settings))?;
+            }
+
+            let native =
+                || get_or_build_index_with_clock(&path, &cache, format, SESSION, fixed_clock);
+            let load = || load_index_sidecar(&path, &cache, format, SESSION);
+            let expected = if native_first {
+                let initial = native()?;
+                let oracle = python_exchange(&home.0, &path, source, "load")?;
+                assert_eq!(
+                    serde_json::to_value(initial)?,
+                    oracle,
+                    "{source} initial Rust"
+                );
+                oracle
+            } else {
+                python_exchange(&home.0, &path, source, "publish")?
+            };
+            let exchanged = load()?.context("native loads the exchanged index")?;
+            assert_eq!(
+                serde_json::to_value(exchanged)?,
+                expected,
+                "{source} prefix"
+            );
+            let key = format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()));
+            let journal = cache.join(format!("{key}.gobby-index.json.journal"));
+            assert_eq!(fs::metadata(&journal)?.len(), 0, "{source} initial journal");
+
+            writeln!(OpenOptions::new().append(true).open(&path)?, "{last}")?;
+            let oracle = if native_first {
+                python_exchange(&home.0, &path, source, "publish")?
+            } else {
+                native()?;
+                python_exchange(&home.0, &path, source, "load")?
+            };
+            // Droid rebuilds after append so its final settings adjustment can move.
+            assert_eq!(
+                fs::metadata(&journal)?.len() > 0,
+                format != CliFormat::Droid,
+                "{source} append publication after {writer} write"
+            );
+            let exchanged = load()?.context("native loads the index after append")?;
+            let rebuilt = get_or_build_index_with_clock(
+                &path,
+                &dir.join("rebuild"),
+                format,
+                SESSION,
+                fixed_clock,
+            )?;
+            assert_eq!(
+                exchanged, rebuilt,
+                "{source} native rebuild after {writer} append"
+            );
+            assert_eq!(
+                serde_json::to_value(exchanged)?,
+                oracle,
+                "{source} after {writer} append"
+            );
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn sidecars_and_resume_are_shared_with_python() -> Result<()> {

@@ -304,6 +304,9 @@ impl Workspace<LiveDaemon> {
                     Err(error @ FrameError::Finalized { .. }) => {
                         record.warn("frame_recovery_gave_up", error_class(error));
                     }
+                    Err(FrameError::AttachRefused { code }) if code == "capacity" => {
+                        record.warn("frame_recovery_gave_up", code);
+                    }
                     Err(error) if error_class(error) == "timeout" => {
                         record.warn("direct_attach_timed_out", "timeout");
                     }

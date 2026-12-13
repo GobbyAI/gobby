@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::paths::absolute_path;
 use super::raw_read::open_regular_io;
 
-pub(super) const DEFAULT_BLOCK_SIZE: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_BLOCK_SIZE: usize = 8 * 1024 * 1024;
 const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

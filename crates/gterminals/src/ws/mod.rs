@@ -261,6 +261,7 @@ pub enum AttachFailure {
     LocatorInvalid,
     HostUnavailable,
     FrameInvalid,
+    HostCapacity,
     ProxyStartFailed,
     HostOpenTimeout,
     ProxyStartTimeout,
@@ -304,6 +305,7 @@ impl AttachFailure {
                 "frame_invalid",
                 "proxy frame opener returned an unusable frame",
             ),
+            Self::HostCapacity => ("capacity", "terminal host attachment capacity is full"),
             Self::ProxyStartFailed => (
                 "proxy_start_failed",
                 "proxy frame handshake or relay start failed",
