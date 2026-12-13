@@ -25,6 +25,7 @@ use super::compiled::{
     CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
     CompiledRules,
 };
+use super::eval_context::{OWED_VARIABLES, is_fact_name};
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
 
@@ -153,6 +154,14 @@ pub enum PassMode {
     BlockEffectsOnly,
 }
 
+/// How far one rule loop goes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LoopScope {
+    pub(super) mode: PassMode,
+    /// When false, the first blocking rule ends the loop.
+    pub(super) aggregate_blocks: bool,
+}
+
 /// The compiled-rule cache and the pass over it.
 pub struct PassDriver {
     rules: CompiledRules,
@@ -188,10 +197,15 @@ impl PassDriver {
             data: &data,
             ..*input
         };
-        self.evaluate_normalized(source, input, reads, PassMode::Full, None)
+        let scope = LoopScope {
+            mode: PassMode::Full,
+            aggregate_blocks: true,
+        };
+        self.evaluate_normalized(source, input, &Map::new(), reads, scope, None)
             .await
     }
 
+    /// `facts` answer bare names ahead of the variables, the writes of earlier rules included.
     pub(super) async fn evaluate_normalized<
         S: CompiledRuleSource,
         B: NodeCheckoutBackend + Send,
@@ -199,16 +213,18 @@ impl PassDriver {
         &self,
         source: &S,
         input: &PassInput<'_>,
+        facts: &Map<String, Json>,
         reads: &mut CheckoutReads<'_, B>,
-        mode: PassMode,
+        scope: LoopScope,
         mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
         let load = self.load(source, input.event, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
             input,
+            facts,
             reads,
-            mode,
+            mode: scope.mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
             response: HookResponse::default(),
@@ -223,6 +239,10 @@ impl PassDriver {
             {
                 matched.push(rule.id);
             }
+            // evaluation.py:831-835.
+            if !scope.aggregate_blocks && !gates.is_empty() {
+                break;
+            }
         }
         Ok(run.finish(gates, matched))
     }
@@ -231,6 +251,7 @@ impl PassDriver {
 pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
     rules: &'p CompiledRules,
     input: &'p PassInput<'i>,
+    facts: &'p Map<String, Json>,
     reads: &'p mut CheckoutReads<'c, B>,
     mode: PassMode,
     pub(super) variables: Map<String, Json>,
@@ -423,6 +444,7 @@ impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
     fn scope(&mut self) -> PassScope<'_, 'i, 'c, B> {
         PassScope {
             input: self.input,
+            facts: self.facts,
             variables: &self.variables,
             reads: self.reads,
         }
@@ -434,7 +456,7 @@ impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
         if !source.contains("{{") && !source.contains("{%") {
             return Ok(source.to_owned());
         }
-        let context = context_map(self.input, &self.variables);
+        let context = context_map(self.input, self.facts, &self.variables);
         let templates = self.rules.shared_templates();
         match templates
             .render_rule_with_scope(source, context, &mut self.scope())
@@ -465,22 +487,55 @@ fn combined_condition(rule: Option<&str>, effect: Option<&str>) -> Option<Json> 
     }
 }
 
-/// The names a condition or template reads: the variables flattened, then `variables`,
-/// `event`, `tool_input`, `source` and `project`.
-fn context_map(input: &PassInput<'_>, variables: &Map<String, Json>) -> Map<String, Json> {
+/// The names a condition or template reads: the variables flattened, then the facts, then the
+/// owed variables, then `variables`, `event`, `tool_input`, `source` and `project`. No variable
+/// answers for a fact.
+fn context_map(
+    input: &PassInput<'_>,
+    facts: &Map<String, Json>,
+    variables: &Map<String, Json>,
+) -> Map<String, Json> {
     let mut context = variables.clone();
+    context.retain(|name, _| !is_fact_name(name));
+    context.extend(
+        facts
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone())),
+    );
+    context.extend(owed_variables());
     for name in ["variables", "event", "tool_input", "source", "project"] {
         context.insert(
             name.to_owned(),
-            named(input, variables, name).unwrap_or(Json::Null),
+            named(input, facts, variables, name).unwrap_or(Json::Null),
         );
     }
     context
 }
 
-fn named(input: &PassInput<'_>, variables: &Map<String, Json>, name: &str) -> Option<Json> {
+fn owed_variables() -> impl Iterator<Item = (String, Json)> {
+    OWED_VARIABLES
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.into()))
+}
+
+/// One name of [`context_map`].
+fn named(
+    input: &PassInput<'_>,
+    facts: &Map<String, Json>,
+    variables: &Map<String, Json>,
+    name: &str,
+) -> Option<Json> {
+    if let Some((_, value)) = OWED_VARIABLES.iter().find(|(owed, _)| *owed == name) {
+        return Some((*value).into());
+    }
     Some(match name {
-        "variables" => Json::Object(variables.clone()),
+        "variables" => Json::Object(
+            variables
+                .clone()
+                .into_iter()
+                .chain(owed_variables())
+                .collect(),
+        ),
         "event" => json!({
             "event_type": input.event.as_str(),
             "data": input.data,
@@ -494,12 +549,17 @@ fn named(input: &PassInput<'_>, variables: &Map<String, Json>, name: &str) -> Op
         ),
         "source" => Json::Null,
         "project" => variables.get("project").cloned().unwrap_or(Json::Null),
-        other => variables.get(other)?.clone(),
+        other => match facts.get(other) {
+            Some(fact) => fact.clone(),
+            None if is_fact_name(other) => return None,
+            None => variables.get(other)?.clone(),
+        },
     })
 }
 
 struct PassScope<'s, 'i, 'c, B: NodeCheckoutBackend> {
     input: &'s PassInput<'i>,
+    facts: &'s Map<String, Json>,
     variables: &'s Map<String, Json>,
     reads: &'s mut CheckoutReads<'c, B>,
 }
@@ -522,7 +582,7 @@ const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
 impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
-        let json = named(self.input, self.variables, name)?;
+        let json = named(self.input, self.facts, self.variables, name)?;
         Value::from_json(&json).ok()
     }
 

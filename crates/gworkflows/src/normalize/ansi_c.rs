@@ -128,7 +128,7 @@ pub(super) fn decode_ansi_c_escape(
     Ok((text.iter().skip(index).take(2).collect(), index + 2))
 }
 
-pub(super) fn opens_ansi_c_quote(text: &[char], index: usize) -> Result<bool, ShellParseError> {
+pub(crate) fn opens_ansi_c_quote(text: &[char], index: usize) -> Result<bool, ShellParseError> {
     if !text
         .get(index..)
         .is_some_and(|rest| rest.starts_with(&['$', '\'']))

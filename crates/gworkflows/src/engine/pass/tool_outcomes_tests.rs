@@ -88,6 +88,7 @@ pub(super) async fn evaluate(
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let mut scope = PassScope {
         input: &input,
+        facts: &empty,
         variables,
         reads: &mut reads,
     };

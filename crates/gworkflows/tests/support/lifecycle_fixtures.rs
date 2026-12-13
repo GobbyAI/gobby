@@ -194,6 +194,7 @@ pub async fn run_case(
                 is_spawned_agent: false,
                 deadline: Instant::now() + Duration::from_secs(5),
                 base_merge_write: false,
+                config: Default::default(),
             },
             pass,
         )

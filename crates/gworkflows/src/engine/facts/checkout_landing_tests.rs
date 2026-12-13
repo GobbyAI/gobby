@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::time::Duration;
 
+use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::route_family::BoxFut;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -105,6 +107,30 @@ impl FactReads for FakeReads {
         branch: &'a str,
     ) -> BoxFut<'a, Read<Option<String>>> {
         Box::pin(async move { self.branch_owner("clone", &self.clones, project_id, branch) })
+    }
+
+    fn git<'a>(
+        &'a self,
+        _cwd: &'a str,
+        _args: &'a [&'a str],
+        _timeout: Duration,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+        Box::pin(async { panic!("checkout and landing facts must not run Git") })
+    }
+
+    fn main_checkout_target<'a>(
+        &'a self,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Read<(String, String)>> {
+        Box::pin(async { panic!("checkout and landing facts must not read the main checkout") })
+    }
+
+    fn session_has_capability<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _capability: &'a str,
+    ) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { panic!("checkout and landing facts must not read capabilities") })
     }
 }
 

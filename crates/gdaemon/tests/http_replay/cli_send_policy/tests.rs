@@ -29,7 +29,7 @@ fn shipped_shape(rows: Value) -> Value {
             "@root:cwd@": "cwd",
             "@run:database_url@": "database_url",
         },
-        "reserved_ports": [60887, 60888, 60889, 60890, 60891, 60892, 60893],
+        "reserved_ports": [60887, 60888, 60889, 60890, 60891, 60892, 60893, 60894, 60895],
         "url_schemes": {
             "http": "loopback",
             "https": "loopback",

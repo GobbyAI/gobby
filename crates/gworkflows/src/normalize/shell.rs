@@ -208,7 +208,7 @@ pub(super) fn looks_file_like(candidate: &str) -> bool {
         && (candidate.contains('/') || candidate.contains('.') && !matches!(candidate, "." | ".."))
 }
 
-pub(super) fn contains_unexpanded_shell_reference(path: &str) -> bool {
+pub(crate) fn contains_unexpanded_shell_reference(path: &str) -> bool {
     REFERENCE.is_match(path)
 }
 
