@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::regexes::over_cap;
 use super::steps::{EXIT, SEEDED_CHILD, STEP_REQUEST, STEPS_TEXT};
 use super::{
-    ABSENT, DEFINITIONS, LIVE, QUIET, Refusal, SEEDED_AT, Stored, TWIN_LIVE, Writes, definition,
-    detail, internal, seeded_body, settled,
+    ABSENT, DEFINITIONS, LIVE, QUIET, Refusal, SEEDED_AT, Stored, TWIN_LIVE, WIDENED_GONE, Writes,
+    definition, detail, internal, seeded_body, settled,
 };
 use crate::common;
 
@@ -458,6 +458,53 @@ async fn agent_definition_update_refusals_answer_as_python() {
         writes.everything().await,
         before,
         "a refused update writes nothing"
+    );
+    common::assert_never_dialed(&writes.dialed, QUIET).await;
+}
+
+/// `_refuse_locked_network` (`agents.py:83-90`) selects the body uncast, so the pool's loader
+/// (`postgres_pool.py:694-707`) decodes a stored JSON string before `decode_json_object` parses
+/// it: a widened `network` inside the string refuses the write. A hydrated read parses once and
+/// takes the body as empty, so the update sends every field that validation needs.
+#[tokio::test]
+async fn a_widened_network_in_a_string_body_refuses_the_locked_writes() {
+    let Some(writes) = Writes::open().await else {
+        return;
+    };
+    let (live, gone) = ("synthetic-tpl-ag-widened", "synthetic-tpl-ag-gone");
+    for (id, name, deleted) in [(WIDENED, live, false), (WIDENED_GONE, gone, true)] {
+        let widened = with_keys(seeded(name), &json!({"network": "trusted"}));
+        let stored = Value::String(widened.to_string()).to_string();
+        writes.seed(id, name, &stored, "[]", deleted).await;
+    }
+    let before = writes.everything().await;
+    let program: Value = serde_json::from_str(STEP_REQUEST).expect("the step program");
+    let created = seeded(live);
+    let stepped = with_keys(created.clone(), &json!({"step_workflow": program}));
+    let refused = |status| detail(status, "network is sync-owned");
+    let rows = vec![
+        (
+            Method::POST,
+            DEFINITIONS.to_owned(),
+            Some(created.to_string()),
+            None,
+            refused(400),
+        ),
+        put(WIDENED, &stepped, refused(400)),
+        (
+            Method::POST,
+            format!("{DEFINITIONS}/{WIDENED_GONE}/restore"),
+            None,
+            Some(WIDENED_GONE),
+            refused(404),
+        ),
+    ];
+    let (observed, expected) = writes.refusals(rows).await;
+    assert_eq!(observed, expected, "refusals of a widened string body");
+    assert_eq!(
+        writes.everything().await,
+        before,
+        "a refused write changes nothing"
     );
     common::assert_never_dialed(&writes.dialed, QUIET).await;
 }
