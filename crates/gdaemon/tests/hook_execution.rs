@@ -47,6 +47,7 @@ use gobby_ingress::seams::HandlerError;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use gobby_workflows::definitions::PermissionDecision;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
     RuleDriver,
@@ -60,7 +61,9 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::fixture_database::migrated_database;
-use crate::hooks_ingress::{Home, PEER, delivery, live_post, observe, scripted_door};
+use crate::hooks_ingress::{
+    Home, PEER, delivery, hook_post, live_post, observe, scripted_door, session_post,
+};
 
 const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
@@ -279,10 +282,6 @@ fn deny() -> Result<DriverOutcome, DriverError> {
         reason: Some(DENY_REASON.to_owned()),
         ..HookResponse::default()
     }))
-}
-
-fn past_deadline() -> Result<DriverOutcome, DriverError> {
-    Err(DriverError::DeadlineExceeded)
 }
 
 fn staged() -> StagedEffects {
@@ -607,10 +606,15 @@ fn run(
 
 /// Claude's own rendering of `response` for a before-tool hook.
 fn claude_render(response: HookResponse) -> Map<String, Value> {
+    claude_render_for("pre-tool-use", response)
+}
+
+/// Claude's own rendering of `response` for `hook_type`.
+fn claude_render_for(hook_type: &str, response: HookResponse) -> Map<String, Value> {
     let local = LocalCheckout::default();
     let mut backend = UnboundCheckoutBackend;
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut backend);
-    let adapter = ClaudeAdapter::new("pre-tool-use", EpochScope::Local, &mut reads);
+    let adapter = ClaudeAdapter::new(hook_type, EpochScope::Local, &mut reads);
     adapter
         .translate_from_hook_response(response)
         .unwrap_or_default()
@@ -1459,22 +1463,390 @@ fn an_unparseable_project_id_fails() -> Result<()> {
     Ok(())
 }
 
+/// How one failed rule pass is answered.
+enum Failing {
+    Retries,
+    Continues,
+    /// Blocks for this reason, with one audit row under this rule id and tool name.
+    Blocks(&'static str, &'static str, &'static str),
+}
+
+/// Every audit row written since the last call: session, step, kind, rule, result, tool,
+/// condition and reason.
+fn taken_audit_rows(hub: &Hub) -> Result<Vec<[Option<String>; 8]>> {
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let rows = admin.query(
+        "DELETE FROM workflow_audit_log RETURNING session_id::text, step, event_type, rule_id,
+             result, tool_name, condition, reason",
+        &[],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|row| std::array::from_fn(|column| row.get(column)))
+        .collect())
+}
+
+/// Python's answer to each rule pass failure (rule_evaluator.py:185-203, workflows/hooks.py:385-405):
+/// a timeout is retried except on Stop and StopFailure, any other failure blocks a tool
+/// decision, unread session variables block Stop, and every other hook continues. A block
+/// is audited under the bound session.
 #[test]
-fn a_rule_pass_error_fails() -> Result<()> {
+fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
+    const SAFETY: &str = "hook-before-tool-safety";
+    const DEFINITIONS: &str =
+        "Workflow evaluation failed; blocking tool call for safety: DefinitionsUnavailable";
+    const INPUT: &str =
+        "Workflow evaluation failed; blocking tool call for safety: InputUnavailable";
+    const SEAM: &str = "Workflow evaluation failed; blocking tool call for safety: SeamUnavailable";
+    let deadline: Reply = || Err(DriverError::DeadlineExceeded);
+    let definitions: Reply = || Err(DriverError::DefinitionsUnavailable);
+    let input: Reply = || Err(DriverError::InputUnavailable);
+    let seam: Reply = || Err(DriverError::SeamUnavailable);
+    let stop_load: Reply = || Err(DriverError::StopLoadFailure);
+    let read = json!({"tool_name": "Read", "tool_input": {"file_path": "README.md"}});
+    let proxied = json!({
+        "tool_name": "mcp__gobby__call_tool",
+        "tool_input": {"server_name": "synthetic", "tool_name": "probe", "arguments": {}},
+    });
+    let prompt = json!({"prompt": "hello"});
+    let none = json!({});
+    let tool = ("pre-tool-use", "PreToolUse", &read);
+    let proxy = ("pre-tool-use", "PreToolUse", &proxied);
+    let permission = ("permission-request", "PermissionRequest", &read);
+    let submit = ("user-prompt-submit", "UserPromptSubmit", &prompt);
+    let stop = ("stop", "Stop", &none);
+    let stop_failure = ("stop-failure", "StopFailure", &none);
+
     let hub = Hub::new(Some(HUB))?;
-    let pass = Recorder::new(past_deadline);
-    let delivery = Delivery::claude(
-        "pre-tool-use",
-        EpochScope::Local,
-        hub_tool_call(&hub.project_dir),
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut expected = Vec::new();
+    let mut observed = Vec::new();
+    for (name, (hook_type, event_name, fields), reply, bound, failing) in [
+        ("tool deadline", tool, deadline, true, Failing::Retries),
+        (
+            "tool definitions",
+            tool,
+            definitions,
+            true,
+            Failing::Blocks(DEFINITIONS, SAFETY, "Read"),
+        ),
+        (
+            "tool input",
+            tool,
+            input,
+            true,
+            Failing::Blocks(INPUT, SAFETY, "Read"),
+        ),
+        (
+            "tool seam",
+            tool,
+            seam,
+            true,
+            Failing::Blocks(SEAM, SAFETY, "Read"),
+        ),
+        (
+            "proxied tool seam",
+            proxy,
+            seam,
+            true,
+            Failing::Blocks(SEAM, SAFETY, "synthetic:probe"),
+        ),
+        (
+            "unbound tool seam",
+            tool,
+            seam,
+            false,
+            Failing::Blocks(SEAM, SAFETY, "Read"),
+        ),
+        (
+            "permission deadline",
+            permission,
+            deadline,
+            true,
+            Failing::Retries,
+        ),
+        (
+            "permission seam",
+            permission,
+            seam,
+            true,
+            Failing::Blocks(SEAM, SAFETY, "Read"),
+        ),
+        ("prompt deadline", submit, deadline, true, Failing::Retries),
+        ("prompt seam", submit, seam, true, Failing::Continues),
+        ("stop deadline", stop, deadline, true, Failing::Continues),
+        ("stop seam", stop, seam, true, Failing::Continues),
+        (
+            "stop load",
+            stop,
+            stop_load,
+            true,
+            Failing::Blocks(
+                "Could not load session state. Try again.",
+                "variable-load-failure",
+                "-",
+            ),
+        ),
+        (
+            "stop failure deadline",
+            stop_failure,
+            deadline,
+            true,
+            Failing::Continues,
+        ),
+        (
+            "stop failure seam",
+            stop_failure,
+            seam,
+            true,
+            Failing::Continues,
+        ),
+    ] {
+        let mut body = json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": event_name,
+        });
+        if let (Some(body), Some(fields)) = (body.as_object_mut(), fields.as_object()) {
+            body.extend(fields.clone());
+        }
+        let mut delivery = Delivery::claude(hook_type, EpochScope::Local, body);
+        if bound {
+            delivery = delivery.header(SESSION);
+        }
+        let outcome = run(
+            &binding(&hub, Parts::with(&Recorder::new(reply))),
+            &delivery,
+        )?;
+        observed.push((name, outcome, taken_audit_rows(&hub)?));
+
+        let answered = |response| {
+            Ok(AdapterOutcome {
+                response: claude_render_for(hook_type, response),
+                evaluated: bound && matches!(hook_type, "pre-tool-use" | "permission-request"),
+            })
+        };
+        expected.push(match failing {
+            Failing::Retries => (
+                name,
+                Err(AdapterExecutionError::EvaluationTimedOut {
+                    message: "DeadlineExceeded".to_owned(),
+                }),
+                Vec::new(),
+            ),
+            Failing::Continues => (name, answered(HookResponse::default()), Vec::new()),
+            Failing::Blocks(reason, rule, tool_name) => (
+                name,
+                answered(HookResponse {
+                    decision: HookDecision::Block,
+                    reason: Some(reason.to_owned()),
+                    ..HookResponse::default()
+                }),
+                bound
+                    .then(|| {
+                        [
+                            SESSION,
+                            "-",
+                            "rule_eval",
+                            rule,
+                            "block",
+                            tool_name,
+                            "-",
+                            reason,
+                        ]
+                        .map(|column| Some(column.to_owned()))
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
+        });
+    }
+    let wrong: Vec<_> = observed
+        .iter()
+        .zip(&expected)
+        .filter(|(observed, expected)| observed != expected)
+        .collect();
+    assert!(wrong.is_empty(), "(observed, expected): {wrong:#?}");
+    Ok(())
+}
+
+/// Context that needs two pages.
+fn two_pages() -> String {
+    "synthetic context line\n".repeat(600)
+}
+
+/// `outcome` with `context` in its response.
+fn carrying(
+    outcome: Result<DriverOutcome, DriverError>,
+    context: String,
+) -> Result<DriverOutcome, DriverError> {
+    let mut outcome = outcome?;
+    outcome.response.context = Some(context);
+    Ok(outcome)
+}
+
+/// A denial whose context fits no single page still reaches the CLI with its reason. The
+/// binding has no carried queue, so that context is not shown, and the pass's staged effects
+/// go with it: a receipt must not mark unseen messages delivered. Python keeps such a denial
+/// only for a session whose queue it can read (degradation.py:168-221) and otherwise lets the
+/// tool run (degradation.py:197-200, hooks.py:863-882). An allow keeps that answer.
+#[test]
+fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
+    const CODEX_SESSION: &str = "22222222-3333-4444-8555-666666666666";
+    let denial: Reply = || carrying(staging_deny(), two_pages());
+    let unbroken: Reply = || carrying(staging_deny(), "x".repeat(10_000));
+    let refused_permission: Reply = || {
+        let mut outcome = carrying(staging(), two_pages())?;
+        outcome.response.permission_decision = Some(PermissionDecision::Deny);
+        Ok(outcome)
+    };
+    let allowed: Reply = || carrying(staging(), two_pages());
+
+    let claude_prompt = claude_render_for(
+        "user-prompt-submit",
+        HookResponse {
+            decision: HookDecision::Deny,
+            reason: Some(DENY_REASON.to_owned()),
+            ..HookResponse::default()
+        },
     );
-    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
-    assert_eq!(
-        outcome,
-        Err(AdapterExecutionError::Failed {
-            message: "rule pass failed: DeadlineExceeded".to_owned(),
-        })
-    );
+    let claude_permission = claude_render(HookResponse {
+        permission_decision: Some(PermissionDecision::Deny),
+        ..HookResponse::default()
+    });
+    let codex_tool = json!({
+        "decision": "block",
+        "reason": DENY_REASON,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": DENY_REASON,
+        },
+    });
+    let codex_permission = json!({
+        "continue": true,
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "deny", "message": DENY_REASON},
+        },
+    });
+    let proceeds = json!({
+        "continue": true,
+        "systemMessage": "Gobby hook error (non-fatal): cannot carry context without a readable \
+                          queue: response.context (page 1/2), response.context (page 2/2). Tool \
+                          execution will proceed normally.",
+    });
+
+    let claude_tool = ("claude", "pre-tool-use", "PreToolUse");
+    let claude_submit = ("claude", "user-prompt-submit", "UserPromptSubmit");
+    let codex_pre = ("codex", "PreToolUse", "PreToolUse");
+    let codex_ask = ("codex", "PermissionRequest", "PermissionRequest");
+    let claude = Some(SESSION);
+    let codex = Some(CODEX_SESSION);
+
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(CODEX_SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    let home = Home::new(Some(HUB));
+    let peer: SocketAddr = PEER.parse()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut wrong = Vec::new();
+    for (name, (source, hook_type, event_name), session, reply, want) in [
+        (
+            "claude tool",
+            claude_tool,
+            claude,
+            denial,
+            json!(rendered_deny()),
+        ),
+        (
+            "claude tool unbound",
+            claude_tool,
+            None,
+            denial,
+            json!(rendered_deny()),
+        ),
+        (
+            "claude tool unbroken context",
+            claude_tool,
+            claude,
+            unbroken,
+            json!(rendered_deny()),
+        ),
+        (
+            "claude tool permission decision",
+            claude_tool,
+            claude,
+            refused_permission,
+            json!(claude_permission),
+        ),
+        (
+            "claude prompt",
+            claude_submit,
+            claude,
+            denial,
+            json!(claude_prompt),
+        ),
+        ("codex tool", codex_pre, codex, denial, codex_tool.clone()),
+        ("codex tool unbound", codex_pre, None, denial, codex_tool),
+        (
+            "codex permission",
+            codex_ask,
+            codex,
+            denial,
+            codex_permission,
+        ),
+        (
+            "claude tool allow",
+            claude_tool,
+            claude,
+            allowed,
+            proceeds.clone(),
+        ),
+    ] {
+        let receipts = Receipts::new(no_receipt);
+        let execution = binding(
+            &hub,
+            Parts {
+                codex: Some(codex_port(&Built::default())),
+                ..with_receipts(&Recorder::new(reply), &receipts)
+            },
+        );
+        let door = scripted_door(&home.path, Arc::new(execution), json!({}));
+        let mut input = hub_tool_call(&hub.project_dir);
+        input["hook_event_name"] = json!(event_name);
+        input["prompt"] = json!("hello");
+        let body = delivery(source, hook_type, input);
+        let envelope_id = format!("n-1767225600000-{}", name.replace(' ', "-"));
+        let request = match session {
+            Some(session) => session_post(&envelope_id, &body, session),
+            None => hook_post(&envelope_id, &body, None),
+        };
+        let answer =
+            runtime.block_on(async { observe(door.handle(request, peer, false).await).await });
+
+        let asks = session
+            .filter(|_| want != proceeds)
+            .map(|session| {
+                asked(
+                    session,
+                    &envelope_id,
+                    json!(StagedEffects::default()),
+                    hook_type != "user-prompt-submit",
+                )
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        let observed = (answer, receipts.seen());
+        let expected = (json!({"status": 200, "body": want}), asks);
+        if observed != expected {
+            wrong.push((name, observed, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
     Ok(())
 }
 

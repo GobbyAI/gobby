@@ -75,6 +75,9 @@ pub enum AdapterExecutionError {
     AgentRunIdentityPending { reason: String },
     /// `DaemonNotReadyError`: 503 ingress backpressure, reason `daemon_not_ready`.
     DaemonNotReady { reason: String },
+    /// `WorkflowEvaluationTimeout`: the rule pass ran out of time; 503 retry,
+    /// retry kind `adapter_timeout`.
+    EvaluationTimedOut { message: String },
     /// `ValueError`: the adapter refused the request; the CLI receives its exception response.
     InvalidRequest { message: String },
     /// Any other adapter failure; the CLI receives its exception response.
@@ -91,6 +94,9 @@ impl fmt::Display for AdapterExecutionError {
                 write!(formatter, "agent run identity pending: {reason}")
             }
             Self::DaemonNotReady { reason } => write!(formatter, "daemon not ready: {reason}"),
+            Self::EvaluationTimedOut { message } => {
+                write!(formatter, "rule evaluation timed out: {message}")
+            }
             Self::InvalidRequest { message } => {
                 write!(formatter, "invalid hook request: {message}")
             }

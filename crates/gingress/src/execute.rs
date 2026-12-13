@@ -268,6 +268,11 @@ async fn settle(
             release(claim).await;
             answer::backpressure("daemon_not_ready")
         }
+        Err(AdapterExecutionError::EvaluationTimedOut { message }) => {
+            tracing::warn!(target: LOG, "retrying hook after rule evaluation timeout: {message}");
+            release(claim).await;
+            answer::retry("adapter_timeout")
+        }
         Err(
             AdapterExecutionError::InvalidRequest { message }
             | AdapterExecutionError::Failed { message },

@@ -228,7 +228,7 @@ fn envelope(machine_id: &str, hook_type: Value) -> Value {
     })
 }
 
-fn hook_post(envelope_id: &str, body: &Value, bearer: Option<&str>) -> Request<Body> {
+pub(crate) fn hook_post(envelope_id: &str, body: &Value, bearer: Option<&str>) -> Request<Body> {
     let mut request = Request::post(HOOK_PATH)
         .body(Body::from(
             serde_json::to_vec(body).expect("envelope bytes"),
@@ -1009,6 +1009,39 @@ async fn adapter_retry_classes_answer_retry() {
     rows.finish();
 }
 
+/// A rule pass that runs out of time answers the adapter timeout's retry and releases the
+/// claim, so the same envelope runs again (hooks.py:757-826).
+#[tokio::test]
+async fn a_rule_evaluation_timeout_answers_retry_and_releases_the_claim() {
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let timed_out = || {
+        Step::Fail(AdapterExecutionError::EvaluationTimedOut {
+            message: "synthetic rule timeout".into(),
+        })
+    };
+    let adapter = ScriptedAdapter::new([timed_out(), timed_out()]);
+    let door = scripted_door(&home.path, Arc::clone(&adapter), json!({}));
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = envelope(HUB_MACHINE_ID, json!("Stop"));
+    let mut rows = Rows::default();
+    for (name, calls) in [("first", 1), ("redelivered", 2)] {
+        let response = door
+            .handle(
+                hook_post("n-1767225600000-fixture-rule-timeout", &body, None),
+                peer,
+                false,
+            )
+            .await;
+        rows.check(
+            name,
+            with_calls(&retry["adapter_timeout"], calls),
+            observe_with_calls(response, &adapter).await,
+        );
+    }
+    rows.finish();
+}
+
 /// Writes a processed STOP marker whose hold was recorded `age` ago.
 fn stop_marker(home: &Home, envelope_id: &str, age: time::Duration) {
     let processed_at = (time::OffsetDateTime::now_utc() - age)
@@ -1078,7 +1111,7 @@ const SESSION_HEADER: &str = "x-gobby-session-id";
 /// A hook post that names its platform session, so the door admits it per session. It carries
 /// what ghook sends for a bound caller: the session's own token as the bearer, the session it
 /// names and its project.
-fn session_post(envelope_id: &str, body: &Value, session: &str) -> Request<Body> {
+pub(crate) fn session_post(envelope_id: &str, body: &Value, session: &str) -> Request<Body> {
     minted_post(envelope_id, body, session, HUB_MACHINE_ID)
 }
 
