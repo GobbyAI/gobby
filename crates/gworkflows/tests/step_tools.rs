@@ -1232,6 +1232,43 @@ fn conditional(
     ]
 }
 
+#[test]
+fn before_handler_condition_reads_paths_written_this_turn() {
+    const CALL: &str = "paths_written_this_turn('src/a.rs')";
+    let written = json!(["src/a.rs"]);
+    let mut rows = Vec::new();
+    rows.extend(conditional(CALL, None, Some(true), |call| {
+        call.variables[0]["turn_written_paths"] = written.clone();
+    }));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        call.variables[0]["turn_written_paths"] = written.clone();
+        call.variables[1]["turn_written_paths"] = json!(["src/b.rs"]);
+    }));
+    rows.extend(conditional(
+        "paths_written_this_turn('src/a.rs', ['src/a.rs'])",
+        None,
+        None,
+        |call| {
+            call.variables[0]["turn_written_paths"] = written.clone();
+        },
+    ));
+
+    let call = erase(json!([
+        {"when": format!("not {CALL}"), "variable": "before_write", "value": true},
+        write("turn_written_paths", written.clone()),
+        {"when": CALL, "variable": "after_write", "value": true},
+    ]));
+    rows.push((
+        call,
+        wrote(&[
+            ("before_write", json!(true)),
+            ("turn_written_paths", written),
+            ("after_write", json!(true)),
+        ]),
+    ));
+    assert_answers(rows);
+}
+
 /// A directory that holds the fixture project's marker, and its resolved path.
 fn project_checkout() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().expect("temporary checkout");

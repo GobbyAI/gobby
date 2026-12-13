@@ -647,3 +647,80 @@ async fn navigation_conditions_see_an_earlier_set_variable_effect() {
         (Some(&Value::Bool(true)), Some(&Value::Bool(true))),
     );
 }
+
+#[derive(serde::Deserialize)]
+struct WrittenPathsCase {
+    label: String,
+    variables: Map<String, Value>,
+    expression: String,
+    python: Value,
+}
+
+#[tokio::test]
+async fn paths_written_this_turn_matches_the_python_rule_table() {
+    let cases: Vec<WrittenPathsCase> = serde_json::from_str(include_str!(
+        "fixtures/rule_1h/paths_written_this_turn.json"
+    ))
+    .expect("Python written paths oracle");
+    let mut mismatches = Vec::new();
+    for case in cases {
+        let rule = skill_rule(
+            1,
+            None,
+            json!([
+                {"when": case.expression, "type": "set_variable", "variable": "path_checked", "value": true},
+                {"when": case.expression, "type": "block", "reason": "Written paths fixture"},
+            ]),
+        );
+        let outcome = skill_pass(vec![rule], &case.variables).await;
+        // True does both, false does neither, and a bind error blocks but skips the write.
+        let expected = match case.python.as_bool() {
+            Some(answer) => (answer, answer),
+            None => {
+                assert_eq!(case.python, "TypeError", "{}", case.label);
+                (true, false)
+            }
+        };
+        let actual = (
+            outcome.outcome == Outcome::Block,
+            outcome.eager_changes.get("path_checked") == Some(&Value::Bool(true)),
+        );
+        if actual != expected {
+            mismatches.push((case.label, expected, actual));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn paths_written_this_turn_reads_an_earlier_write_in_the_pass() {
+    let rules = vec![
+        skill_rule(
+            1,
+            Some("not paths_written_this_turn('src/a.rs')"),
+            json!([{"type": "set_variable", "variable": "before_write", "value": true}]),
+        ),
+        skill_rule(
+            2,
+            None,
+            json!([{"type": "set_variable", "variable": "turn_written_paths", "value": ["src/a.rs"]}]),
+        ),
+        skill_rule(
+            3,
+            Some("paths_written_this_turn('src/a.rs')"),
+            json!([{"type": "set_variable", "variable": "after_write", "value": true}]),
+        ),
+    ];
+    let outcome = skill_pass(rules, &map(json!({"turn_written_paths": []}))).await;
+    assert_eq!(
+        outcome.eager_changes.get("turn_written_paths"),
+        Some(&json!(["src/a.rs"]))
+    );
+    assert_eq!(
+        (
+            outcome.eager_changes.get("before_write"),
+            outcome.eager_changes.get("after_write"),
+        ),
+        (Some(&Value::Bool(true)), Some(&Value::Bool(true))),
+    );
+}
