@@ -1,9 +1,17 @@
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Write as _};
 use std::path::{Path, PathBuf};
 
-use super::{PublishOps, RestoreError, StdPublishOps, link_unsupported, restore_transcript};
+use gobby_core::files_home::held_folder::HeldFolder;
+
+use super::{
+    PublishOps, RestoreError, StdPublishOps, Target, rename_unsupported, restore_transcript,
+};
 use crate::transcripts::gzip_seek::write_blocked_gzip;
+
+#[path = "tests/archive_corpus.rs"]
+mod archive_corpus;
 
 const TEXT: &str = "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n";
 
@@ -106,25 +114,71 @@ fn restore_creates_missing_parent_directories() {
     assert_eq!(leftovers(parent, &["restored.jsonl"]), Vec::<String>::new());
 }
 
-/// Hard links that fail for any reason but an unsupported filesystem.
-struct LinkFails;
+#[test]
+fn a_parent_step_after_a_missing_folder_creates_nothing() {
+    let temp = tempdir();
+    let archive = archive(temp.path());
+    let destination = temp.path().join("absent/../new/restored.jsonl");
+    let outcome = restore_transcript(&archive, &destination, &StdPublishOps);
+    assert!(matches!(outcome, Err(RestoreError::Io(_))), "{outcome:?}");
+    assert_eq!(leftovers(temp.path(), &ARCHIVE_FILES), Vec::<String>::new());
+}
 
-impl PublishOps for LinkFails {
-    fn hard_link(&self, _staged: &Path, _destination: &Path) -> io::Result<()> {
+#[cfg(unix)]
+#[test]
+fn a_target_is_located_by_its_transcript_folder() {
+    let temp = tempdir();
+    let [present, absent, linked, dangling] =
+        ["present", "absent", "linked", "dangling"].map(|name| temp.path().join(name));
+    fs::create_dir(&present).expect("present folder");
+    std::os::unix::fs::symlink(&present, &linked).expect("linked folder");
+    std::os::unix::fs::symlink(temp.path().join("gone"), &dangling).expect("dangling folder");
+    let located = |root: &PathBuf, destination: &str| {
+        Target::locate(
+            &temp.path().join(destination),
+            Some(std::slice::from_ref(root)),
+        )
+        .is_ok()
+    };
+    assert!(located(&present, "present/new/restored.jsonl"));
+    assert!(located(&absent, "absent/new/restored.jsonl"));
+    assert!(!located(&absent, "absent-too/restored.jsonl"));
+    assert!(!located(&absent, "present/restored.jsonl"));
+    assert!(!located(&linked, "linked/restored.jsonl"));
+    assert!(!located(&dangling, "dangling/restored.jsonl"));
+    assert!(!located(&present, "present/new/../../other/restored.jsonl"));
+    assert!(!absent.exists());
+}
+
+/// Renames that fail for any reason but an unsupported filesystem.
+struct RenameFails;
+
+impl PublishOps for RenameFails {
+    fn rename_new(
+        &self,
+        _folder: &HeldFolder,
+        _staged: &OsStr,
+        _destination: &OsStr,
+    ) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::PermissionDenied))
     }
 
-    fn copy_new(&self, _staged: &Path, _destination: &Path) -> io::Result<u64> {
+    fn copy_new(
+        &self,
+        _folder: &HeldFolder,
+        _staged: &OsStr,
+        _destination: &OsStr,
+    ) -> io::Result<u64> {
         panic!("only an unsupported filesystem takes the copy fallback")
     }
 }
 
 #[test]
-fn other_link_errors_fail_without_the_fallback() {
+fn other_rename_errors_fail_without_the_fallback() {
     let temp = tempdir();
     let archive = archive(temp.path());
     let destination = temp.path().join("restored.jsonl");
-    let outcome = restore_transcript(&archive, &destination, &LinkFails);
+    let outcome = restore_transcript(&archive, &destination, &RenameFails);
     assert!(matches!(outcome, Err(RestoreError::Io(_))), "{outcome:?}");
     assert!(!destination.exists());
     assert_eq!(leftovers(temp.path(), &ARCHIVE_FILES), Vec::<String>::new());
@@ -132,34 +186,45 @@ fn other_link_errors_fail_without_the_fallback() {
 
 /// A writer creates the destination between the refusal check and publication.
 struct Racing {
-    link_supported: bool,
+    rename_supported: bool,
 }
 
 impl PublishOps for Racing {
-    fn hard_link(&self, staged: &Path, destination: &Path) -> io::Result<()> {
-        fs::write(destination, b"racer")?;
-        if self.link_supported {
-            fs::hard_link(staged, destination)
+    fn rename_new(
+        &self,
+        folder: &HeldFolder,
+        staged: &OsStr,
+        destination: &OsStr,
+    ) -> io::Result<()> {
+        let mut racer = folder.create(destination).map_err(io::Error::other)?;
+        racer.write_all(b"racer")?;
+        if self.rename_supported {
+            StdPublishOps.rename_new(folder, staged, destination)
         } else {
             Err(io::Error::from(io::ErrorKind::Unsupported))
         }
     }
 
-    fn copy_new(&self, staged: &Path, destination: &Path) -> io::Result<u64> {
-        StdPublishOps.copy_new(staged, destination)
+    fn copy_new(
+        &self,
+        folder: &HeldFolder,
+        staged: &OsStr,
+        destination: &OsStr,
+    ) -> io::Result<u64> {
+        StdPublishOps.copy_new(folder, staged, destination)
     }
 }
 
 #[test]
 fn a_racing_writer_keeps_its_bytes_on_both_paths() {
-    for link_supported in [true, false] {
+    for rename_supported in [true, false] {
         let temp = tempdir();
         let archive = archive(temp.path());
         let destination = temp.path().join("restored.jsonl");
-        let outcome = restore_transcript(&archive, &destination, &Racing { link_supported });
+        let outcome = restore_transcript(&archive, &destination, &Racing { rename_supported });
         assert!(
             matches!(outcome, Err(RestoreError::DestinationExists)),
-            "{link_supported}: {outcome:?}"
+            "{rename_supported}: {outcome:?}"
         );
         assert_eq!(fs::read(&destination).expect("racer"), b"racer");
         let keep = [ARCHIVE_FILES[0], ARCHIVE_FILES[1], "restored.jsonl"];
@@ -174,33 +239,46 @@ fn a_failed_fallback_copy_removes_the_destination_it_created() {
     let staged = temp.path().join("staged");
     fs::create_dir(&staged).expect("staged directory");
     let destination = temp.path().join("restored.jsonl");
-    assert!(StdPublishOps.copy_new(&staged, &destination).is_err());
+    let resolved = temp.path().canonicalize().expect("resolve the folder");
+    let folder = HeldFolder::hold(&resolved).expect("hold the folder");
+    let copied = StdPublishOps.copy_new(&folder, "staged".as_ref(), "restored.jsonl".as_ref());
+    assert!(copied.is_err());
     assert!(!destination.exists());
 }
 
 #[test]
-fn only_unsupported_link_errors_take_the_fallback() {
-    assert!(link_unsupported(&io::Error::from(
+fn only_unsupported_rename_errors_take_the_fallback() {
+    assert!(rename_unsupported(&io::Error::from(
         io::ErrorKind::Unsupported
     )));
-    assert!(!link_unsupported(&io::Error::from(
+    assert!(!rename_unsupported(&io::Error::from(
         io::ErrorKind::PermissionDenied
     )));
-    assert!(!link_unsupported(&io::Error::from(
+    assert!(!rename_unsupported(&io::Error::from(
         io::ErrorKind::AlreadyExists
     )));
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
     {
-        assert!(link_unsupported(&io::Error::from_raw_os_error(
-            libc::ENOTSUP
-        )));
-        assert!(link_unsupported(&io::Error::from_raw_os_error(
-            libc::EOPNOTSUPP
-        )));
-        assert!(!link_unsupported(&io::Error::from_raw_os_error(
+        // renameat2 answers EINVAL on a filesystem without RENAME_NOREPLACE.
+        for code in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert!(rename_unsupported(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!rename_unsupported(&io::Error::from_raw_os_error(
             libc::EPERM
         )));
-        assert!(!link_unsupported(&io::Error::from_raw_os_error(
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(rename_unsupported(&io::Error::from_raw_os_error(
+            libc::ENOTSUP
+        )));
+        assert!(rename_unsupported(&io::Error::from_raw_os_error(
+            libc::EOPNOTSUPP
+        )));
+        assert!(!rename_unsupported(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(!rename_unsupported(&io::Error::from_raw_os_error(
             libc::EXDEV
         )));
     }
@@ -251,8 +329,10 @@ fn the_fallback_copy_is_readable_only_by_its_owner() {
     let staged = temp.path().join("staged");
     fs::write(&staged, TEXT).expect("staged");
     let destination = temp.path().join("restored.jsonl");
+    let resolved = temp.path().canonicalize().expect("resolve the folder");
+    let folder = HeldFolder::hold(&resolved).expect("hold the folder");
     StdPublishOps
-        .copy_new(&staged, &destination)
+        .copy_new(&folder, "staged".as_ref(), "restored.jsonl".as_ref())
         .expect("copied");
     let mode = fs::metadata(&destination)
         .expect("destination")

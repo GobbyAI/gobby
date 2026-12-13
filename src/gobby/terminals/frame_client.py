@@ -21,6 +21,14 @@ class FrameProtocolError(RuntimeError):
     """Length, version, or bincode decode failure on the frame socket."""
 
 
+class HostFrameAttachRefused(FrameProtocolError):
+    """The host declined to attach this frame stream."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(f"host frame attach refused ({code})")
+
+
 class FrameLagError(RuntimeError):
     """Bounded frame queue overflow; the attachment must close."""
 
@@ -432,10 +440,18 @@ def decode_relay_frame(raw: bytes) -> dict[str, Any]:
 class FrameClient:
     """Reader-only length-prefixed bincode client."""
 
-    def __init__(self, reader: asyncio.StreamReader, writer: FrameSocketWriter) -> None:
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: FrameSocketWriter,
+        *,
+        attach_ack_timeout_seconds: float | None = None,
+    ) -> None:
         self._reader = reader
         self._writer = writer
+        self._attach_ack_timeout_seconds = attach_ack_timeout_seconds
         self.attached = False
+        self._has_attached = False
         self.closed = False
         self._queue: list[dict[str, Any]] = []
         self._queue_bytes = 0
@@ -547,13 +563,30 @@ class FrameClient:
         *,
         reservation_id: str | None = None,
     ) -> None:
+        host_terminal_id = locator.host_terminal_id or ""
         payload: dict[str, Any] = {
             "type": "attach_terminal",
-            "host_terminal_id": locator.host_terminal_id or "",
+            "host_terminal_id": host_terminal_id,
             "reservation_id": reservation_id,
         }
-        await self._send(payload)
+        async with asyncio.timeout(self._attach_ack_timeout_seconds):
+            await self._send(payload)
+            reply = await self.read_message()
+            # A reused stream can still have frames from its previous attachment.
+            while self._has_attached and reply["type"] in {
+                "frame",
+                "terminal",
+                "graphics",
+                "attach_history",
+                "scroll_offset_applied",
+            }:
+                reply = await self.read_message()
+        if reply["type"] == "error":
+            raise HostFrameAttachRefused(reply["code"])
+        if reply["type"] != "attached" or reply["host_terminal_id"] != host_terminal_id:
+            raise FrameProtocolError("expected attach acknowledgement for the requested terminal")
         self.attached = True
+        self._has_attached = True
 
     async def set_viewport(self, rows: int, cols: int) -> None:
         await self._send({"type": "set_viewport", "rows": rows, "cols": cols})
@@ -594,6 +627,7 @@ __all__ = [
     "FrameClient",
     "FrameLagError",
     "FrameProtocolError",
+    "HostFrameAttachRefused",
     "decode_frame",
     "decode_relay_frame",
     "encode_frame",

@@ -10,11 +10,11 @@ use serde_json::{Value, json};
 use super::gzip_seek::{
     GzipBlockIndex, GzipReader, PositionedLine, load_gzip_block_index_for, visit_gzip_lines,
 };
-use super::index::build_index;
+use super::index::build_index_with_clock;
 use super::normalize::normalize_transcript_records;
 use super::parser::{CliFormat, TranscriptParser};
 use super::protocol::{ParsedMessage, TranscriptRecord};
-use super::raw_read::open_regular_io;
+use super::raw_read::{TranscriptFile, open_regular_io};
 use super::render_blocks::skip_render;
 use super::source::resolve_effective_source;
 
@@ -42,8 +42,17 @@ pub fn strict_live_counts(
     stored_source: Option<&str>,
     session_id: &str,
 ) -> TranscriptCounts {
+    live_counts(path.into(), stored_source, session_id)
+}
+
+/// [`strict_live_counts`] over a transcript whose folder may be held.
+pub(crate) fn live_counts(
+    transcript: TranscriptFile<'_>,
+    stored_source: Option<&str>,
+    session_id: &str,
+) -> TranscriptCounts {
     let read = || -> io::Result<TranscriptCounts> {
-        let mut file = BufReader::new(open_regular_io(path)?);
+        let mut file = BufReader::new(transcript.open()?);
         let mut sample = Vec::new();
         let mut bytes = Vec::new();
         for _ in 0..64 {
@@ -53,9 +62,10 @@ pub fn strict_live_counts(
             sample.push(strict_text(&bytes)?.to_owned());
         }
         let refs: Vec<_> = sample.iter().map(String::as_str).collect();
-        let source = resolve_effective_source(stored_source, Some(path), &refs)
+        let source = resolve_effective_source(stored_source, Some(transcript.path), &refs)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        let index = build_index(path, cli_format(&source.effective), session_id)?;
+        let format = cli_format(&source.effective);
+        let index = build_index_with_clock(transcript, format, session_id, Utc::now)?;
         Ok(TranscriptCounts {
             raw_record_count: index.raw_record_count,
             parsed_message_count: index.parsed_message_count,
@@ -163,10 +173,11 @@ pub(super) enum LineSource {
 }
 
 impl LineSource {
-    pub(super) fn open(path: &Path) -> io::Result<(Self, Metadata)> {
-        let metadata = open_regular_io(path)?.metadata()?;
-        if is_archive(path) {
-            let index = load_gzip_block_index_for(path, &metadata)?;
+    pub(super) fn open<'a>(file: impl Into<TranscriptFile<'a>>) -> io::Result<(Self, Metadata)> {
+        let file = file.into();
+        let metadata = file.open()?.metadata()?;
+        if is_archive(file.path) {
+            let index = load_gzip_block_index_for(file, &metadata)?;
             Ok((Self::Archive(index), metadata))
         } else {
             Ok((
@@ -178,20 +189,20 @@ impl LineSource {
         }
     }
 
-    pub(super) fn visit(
+    pub(super) fn visit<'a>(
         &self,
-        path: &Path,
+        file: impl Into<TranscriptFile<'a>>,
         start_byte: u64,
         start_line: usize,
         mut visit: impl FnMut(PositionedLine) -> bool,
     ) -> io::Result<u64> {
         let size = match self {
             Self::Archive(index) => {
-                return visit_gzip_lines(path, index.as_ref(), start_byte, start_line, visit);
+                return visit_gzip_lines(file, index.as_ref(), start_byte, start_line, visit);
             }
             Self::Live { size } => *size,
         };
-        let mut file = open_regular_io(path)?;
+        let mut file = file.into().open()?;
         file.seek(SeekFrom::Start(start_byte))?;
         let mut reader = BufReader::new(file.take(size.saturating_sub(start_byte)));
         let mut offset = start_byte;

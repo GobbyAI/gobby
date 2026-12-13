@@ -19,6 +19,7 @@ from gobby.storage.terminals import (
     TerminalManager,
 )
 from gobby.terminals import TerminalRuntime, TerminalRuntimeRegistry
+from gobby.terminals.frame_client import HostFrameAttachRefused
 from gobby.terminals.leases import TerminalLeaseRegistry
 from gobby.terminals.write_coordinator import WriteCoordinator
 from tests.servers.terminal_fakes import MockWebSocket
@@ -375,6 +376,58 @@ async def test_proxy_attach_failures_are_typed_and_finalized(
     control = ws.messages_of_type("terminal_control_result")[-1]
     assert control["granted"] is False
     assert control["reason"] == "stale_attachment"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [None, "capacity"], ids=["acknowledged", "capacity"])
+async def test_proxy_attach_reply_can_arrive_after_handshake_budget(
+    refusal: str | None,
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handshake_budget = 0.01
+    monkeypatch.setattr(terminal_ws, "PROXY_START_SECONDS", handshake_budget)
+    server = _ws_server()
+    terminal_id = _live_row(temp_db, sample_project)
+    _configure(server, temp_db, "no_opener")
+
+    class DelayedReplyFrame(_AttachExplodingFrame):
+        async def attach_terminal(
+            self, locator: AttachLocator, *, reservation_id: str | None = None
+        ) -> None:
+            reply_ready = asyncio.Event()
+            timer = asyncio.get_running_loop().call_later(2 * handshake_budget, reply_ready.set)
+            try:
+                await reply_ready.wait()
+            finally:
+                timer.cancel()
+            if refusal is not None:
+                raise HostFrameAttachRefused(refusal)
+
+        async def read_relay_message(self) -> dict[str, Any]:
+            await asyncio.Event().wait()
+            raise AssertionError("no output was scripted")
+
+    frame = DelayedReplyFrame()
+
+    async def open_frame(_locator: AttachLocator) -> DelayedReplyFrame:
+        return frame
+
+    server.open_proxy_frame = open_frame
+    ws = MockWebSocket()
+    server.clients[ws] = {"subscriptions": {"*"}}
+    try:
+        await _send(server, ws, {"type": "terminal_attach", "terminal_id": terminal_id})
+        result = ws.messages_of_type("terminal_attach_result")[-1]
+        success = refusal is None
+        assert (result["success"], result.get("code")) == (success, refusal)
+        attachment = result["attachment_id"]
+        assert (server.lease_registry.get(attachment) is not None) is success
+        assert (attachment in server._proxy().attachments) is success
+        assert frame.closed == (not success)
+    finally:
+        await server._cleanup_terminal_client(ws)
 
 
 @pytest.mark.asyncio

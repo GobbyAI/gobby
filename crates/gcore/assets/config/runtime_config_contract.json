@@ -2226,6 +2226,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 16777216,
+      "description": "Maximum complete rollout size for pending shell workdir evidence",
+      "key": "codex_hook_observations.pending_bytes",
+      "machineExport": false,
+      "namespace": "codex_hook_observations",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 1048576,
+      "description": "Maximum rollout tail size for completed commands and reasoning effort",
+      "key": "codex_hook_observations.tail_bytes",
+      "machineExport": false,
+      "namespace": "codex_hook_observations",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": true,
       "key": "communications.auto_create_sessions",
       "machineExport": false,
@@ -5045,6 +5069,66 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": null,
+      "description": "Directory of AGY transcripts; unset uses ~/.gemini/antigravity-cli/brain",
+      "key": "session_lifecycle.agy_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": null,
+      "description": "Directory of Claude Code transcripts; unset uses ~/.claude/projects",
+      "key": "session_lifecycle.claude_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": null,
+      "description": "Directory of Codex transcripts; unset uses ~/.codex/sessions",
+      "key": "session_lifecycle.codex_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": null,
+      "description": "Directory of Droid transcripts; unset uses ~/.factory/sessions",
+      "key": "session_lifecycle.droid_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 60,
       "description": "How often to check for stale sessions (minutes)",
       "key": "session_lifecycle.expire_check_interval_minutes",
@@ -5052,6 +5136,21 @@
       "namespace": "session_lifecycle",
       "secrecy": "none",
       "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": null,
+      "description": "Directory of Grok transcripts; unset uses ~/.grok/sessions",
+      "key": "session_lifecycle.grok_transcript_dir",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
       "visibility": "public"
     },
     {
@@ -5496,6 +5595,18 @@
       "namespace": "terminal_host",
       "secrecy": "none",
       "type": "boolean",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 5.0,
+      "description": "Maximum wait for the host to acknowledge a frame attachment.",
+      "key": "terminal_host.frame_attach_ack_timeout_seconds",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "number",
       "visibility": "public"
     },
     {

@@ -1,12 +1,15 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use gobby_core::admission::{is_py_space, json_decode_error, py_strip};
+use gobby_core::files_home::held_folder::HeldFolder;
 use serde_json::{Map, Value};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use super::protocol::{ParseEvent, ParsedAdjustment, ParsedMessage, TokenUsage, TranscriptRecord};
+use super::raw_read::TranscriptFile;
 use super::{agy, claude, codex, droid, grok};
 
 pub(super) fn read_tail(
@@ -60,10 +63,19 @@ impl CliFormat {
 pub(super) struct ParserContext {
     pub(super) session_id: Option<String>,
     pub(super) path: Option<PathBuf>,
+    folder: Option<Arc<HeldFolder>>,
     clock: Box<dyn Fn() -> DateTime<Utc> + Send>,
 }
 
 impl ParserContext {
+    /// The transcript being parsed, for the files read beside it.
+    pub(super) fn file(&self) -> Option<TranscriptFile<'_>> {
+        Some(TranscriptFile {
+            path: self.path.as_deref()?,
+            folder: self.folder.as_ref(),
+        })
+    }
+
     pub(super) fn timestamp(&self, value: Option<&str>) -> String {
         if let Some(value) = value {
             if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
@@ -263,6 +275,7 @@ impl TranscriptParser {
         let context = ParserContext {
             session_id: session_id.map(str::to_owned),
             path: transcript_path.map(Path::to_path_buf),
+            folder: None,
             clock: Box::new(clock),
         };
         let provider = match format {
@@ -279,6 +292,12 @@ impl TranscriptParser {
         }
     }
 
+    /// Reads the files beside the transcript through `folder`, the folder held for it.
+    pub(super) fn in_folder(mut self, folder: Option<&Arc<HeldFolder>>) -> Self {
+        self.context.folder = folder.cloned();
+        self
+    }
+
     pub(super) fn fresh_scan(&self) -> Self {
         Self::new(
             self.format,
@@ -286,6 +305,7 @@ impl TranscriptParser {
             self.context.path.as_deref(),
             Utc::now,
         )
+        .in_folder(self.context.folder.as_ref())
     }
 
     pub(super) fn format(&self) -> CliFormat {

@@ -244,6 +244,28 @@ impl<'a> HookRows<'a> {
         Ok(rows.pop())
     }
 
+    /// Most recently updated live session matching the external identity across projects.
+    pub async fn find_active_by_external_id(
+        &self,
+        external_id: &str,
+        source: &str,
+        session_type: &str,
+    ) -> Row {
+        let mut rows = self
+            .query_rows(
+                "WHERE s.external_id = $1 AND s.source = $2 AND s.session_type = $3
+                   AND s.status = ANY($4) ORDER BY s.updated_at DESC LIMIT 1",
+                &[
+                    &external_id,
+                    &source,
+                    &session_type,
+                    &&TERMINAL_OWNER_STATUSES[..],
+                ],
+            )
+            .await?;
+        Ok(rows.pop())
+    }
+
     pub async fn get_session_id(
         &self,
         query: HookExternalSession<'_>,

@@ -125,7 +125,7 @@ fn provider_paths_match_corpus() -> Result<()> {
                             .unwrap_or(90),
                     };
                     let found = paths::find_transcript_on_disk(
-                        &home.0,
+                        &paths::TranscriptFolders::new(&home.0, None),
                         required_text(&query["source"])?,
                         required_text(&query["external_id"])?,
                         options,

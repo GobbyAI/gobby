@@ -243,9 +243,13 @@ pub enum ClientMessage {
     /// re-theme). Each declaration applies on arrival, so the newest declaration
     /// across the pane's streams wins. Send only to hosts whose control hello advertises
     /// the `terminal_theme` capability: older hosts cannot decode this tag.
-    /// Keep this variant last so earlier tags stay stable.
     SetTerminalTheme {
         theme: crate::terminal_theme::ThemeDeclaration,
+    },
+    /// An ordinary attachment opened by the daemon relay. Advertised by
+    /// `proxy_attachment_counts`; the kind is diagnostic and grants nothing.
+    AttachProxyTerminal {
+        host_terminal_id: String,
     },
 }
 

@@ -21,18 +21,20 @@ use uuid::Uuid;
 
 use crate::model::SessionRow;
 use crate::refs::python_uuid;
-use crate::transcript_restore::{RestoreError, RestoreOutcome, StdPublishOps, restore_transcript};
+use crate::transcript_restore::{RestoreError, RestoreOutcome, StdPublishOps, Target};
 use crate::transcript_store::literal_row;
-use crate::transcripts::index::build_index;
-use crate::transcripts::paths::{DiscoveryContext, DiscoveryOptions, find_transcript_on_disk};
-use crate::transcripts::raw_read::{
-    TranscriptReference, TranscriptReferenceError, TranscriptRoots, archive_file_name,
-    archive_lines, open_regular_io, regular_file_metadata,
+use crate::transcripts::index::{build_index, build_index_with_clock};
+use crate::transcripts::paths::{
+    DiscoveryContext, DiscoveryOptions, TranscriptFolders, find_transcript_on_disk,
 };
-use crate::transcripts::reader::{TranscriptCounts, cli_format, strict_live_counts};
+use crate::transcripts::raw_read::{
+    ConfinedPrimary, TranscriptFile, TranscriptReference, TranscriptReferenceError,
+    TranscriptRoots, archive_file_name, archive_lines, open_regular_io, regular_file_metadata,
+};
+use crate::transcripts::reader::{TranscriptCounts, cli_format, live_counts};
 use crate::transcripts::render::RenderedMessage;
 use crate::transcripts::source::resolve_effective_source;
-use crate::transcripts::window::{WindowOrder, WindowRequest, render_window_with_clock};
+use crate::transcripts::window::{WindowOrder, WindowRequest, render_indexed_window};
 
 /// Blocking steps the transcript surfaces may run at once, across both transports.
 const BLOCKING_PERMITS: usize = 4;
@@ -96,6 +98,7 @@ impl TranscriptHost {
         match local {
             Some(machine) if !machine.is_nil() && machine == row.machine_id => Ok(Owned {
                 archive_root: archive_root(&self.home, config),
+                folders: std::env::home_dir().map(|home| TranscriptFolders::new(&home, config)),
                 row,
             }),
             _ => Err(NotOwned),
@@ -125,10 +128,12 @@ pub(crate) async fn blocking_step<T: Send + 'static>(
 #[derive(Debug)]
 pub(crate) struct NotOwned;
 
-/// A session row this machine owns, and the archive root its surfaces use.
+/// A session row this machine owns, and the folders its surfaces use. Without a user home
+/// there are no transcript folders to search.
 pub(crate) struct Owned {
     pub(crate) row: SessionRow,
     pub(crate) archive_root: PathBuf,
+    folders: Option<TranscriptFolders>,
 }
 
 impl Owned {
@@ -142,17 +147,51 @@ impl Owned {
         fs::create_dir_all(&self.archive_root)
     }
 
-    /// Restore the archive to `destination`, creating the root first.
-    pub(crate) async fn restore(
+    /// The transcript folders. Without a user home there are none, so nothing is inside them.
+    fn roots(&self) -> Vec<PathBuf> {
+        self.folders
+            .as_ref()
+            .map_or_else(Vec::new, TranscriptFolders::roots)
+    }
+
+    /// Holds the folder of the transcript `path` when it resolves inside a transcript folder.
+    pub(crate) fn confine(&self, path: &Path) -> Result<ConfinedPrimary, TranscriptReferenceError> {
+        ConfinedPrimary::new(path.to_path_buf(), &self.roots())
+    }
+
+    /// Restore the archive to the recorded path `destination`, which must lie inside a
+    /// transcript folder.
+    pub(crate) async fn restore_recorded(
         self,
         host: &TranscriptHost,
         destination: PathBuf,
     ) -> Result<RestoreOutcome, RestoreError> {
+        let roots = self.roots();
+        self.restore(host, destination, Some(roots)).await
+    }
+
+    /// Restore the archive to `destination`, a path an operator chose.
+    pub(crate) async fn restore_chosen(
+        self,
+        host: &TranscriptHost,
+        destination: PathBuf,
+    ) -> Result<RestoreOutcome, RestoreError> {
+        self.restore(host, destination, None).await
+    }
+
+    /// The destination is refused before anything is created.
+    async fn restore(
+        self,
+        host: &TranscriptHost,
+        destination: PathBuf,
+        roots: Option<Vec<PathBuf>>,
+    ) -> Result<RestoreOutcome, RestoreError> {
         let archive = self.archive_file();
         host.blocking(move || {
+            let target = Target::locate(&destination, roots.as_deref())?;
             self.create_root().map_err(RestoreError::Io)?;
             let archive = archive.ok_or(RestoreError::ArchiveMissing)?;
-            restore_transcript(&archive, &destination, &StdPublishOps)
+            target.restore(&archive, &StdPublishOps)
         })
         .await
         .map_err(RestoreError::Io)?
@@ -161,14 +200,17 @@ impl Owned {
 
 /// The configured archive directory, or `<home>/session_transcripts` when it is unset.
 pub(crate) fn archive_root(home: &Path, config: Option<&ConfigEpoch>) -> PathBuf {
-    let configured = config
-        .and_then(|epoch| epoch.active_values.get(ARCHIVE_DIR_KEY))
-        .and_then(Value::as_str)
-        .filter(|directory| !directory.is_empty());
-    match configured {
-        Some(directory) => expand_user(directory),
-        None => home.join("session_transcripts"),
-    }
+    configured_folder(config, ARCHIVE_DIR_KEY).unwrap_or_else(|| home.join("session_transcripts"))
+}
+
+/// The folder the setting `key` names. A null or empty value names none.
+pub(crate) fn configured_folder(config: Option<&ConfigEpoch>, key: &str) -> Option<PathBuf> {
+    config?
+        .active_values
+        .get(key)?
+        .as_str()
+        .filter(|directory| !directory.is_empty())
+        .map(expand_user)
 }
 
 pub(crate) fn expand_user(path: &str) -> PathBuf {
@@ -220,13 +262,13 @@ fn missing_status(session_id: &str) -> Value {
 }
 
 fn inspect(owned: &Owned, session_id: &str) -> Value {
-    let live = live_path(&owned.row);
+    let live = live_transcript(owned);
     let archive = owned
         .archive_file()
         .filter(|path| regular_file_metadata(path).is_some());
     let source = owned.row.source.as_str();
     let counts = match (&live, &archive) {
-        (Some(path), _) => strict_live_counts(path, Some(source), session_id),
+        (Some(live), _) => live_counts(live.file(), Some(source), session_id),
         (None, Some(path)) => archive_counts(path, source, session_id),
         (None, None) => TranscriptCounts::default(),
     };
@@ -241,15 +283,17 @@ fn inspect(owned: &Owned, session_id: &str) -> Value {
 
 /// The recorded live transcript, else one re-derived on disk. A re-derived path counts only
 /// when it resolves to a regular file, and it is not persisted: Compare mode runs this read
-/// too and must not write.
-fn live_path(row: &SessionRow) -> Option<PathBuf> {
+/// too and must not write. Either counts only inside the transcript folders.
+fn live_transcript(owned: &Owned) -> Option<ConfinedPrimary> {
+    let row = &owned.row;
+    let live = |path: &Path| owned.confine(path).ok().filter(ConfinedPrimary::is_live);
     let recorded = row
         .transcript_path
         .as_deref()
         .filter(|path| !path.is_empty() && *path != MISSING_TRANSCRIPT_PATH)
-        .map(PathBuf::from);
-    if let Some(path) = recorded.filter(|path| regular_file_metadata(path).is_some()) {
-        return Some(path);
+        .and_then(|path| live(Path::new(path)));
+    if recorded.is_some() {
+        return recorded;
     }
     let source = Some(row.source.as_str())
         .filter(|source| !source.is_empty())
@@ -259,11 +303,11 @@ fn live_path(row: &SessionRow) -> Option<PathBuf> {
         cwd: None,
         max_age_days: RECOVERY_MAX_AGE_DAYS,
     };
-    let derived =
-        find_transcript_on_disk(&std::env::home_dir()?, source, &row.external_id, options)
-            .ok()
-            .flatten()?;
-    regular_file_metadata(&derived).map(|_| derived)
+    let folders = owned.folders.as_ref()?;
+    let derived = find_transcript_on_disk(folders, source, &row.external_id, options)
+        .ok()
+        .flatten()?;
+    live(&derived)
 }
 
 fn archive_counts(path: &Path, stored_source: &str, session_id: &str) -> TranscriptCounts {
@@ -379,31 +423,49 @@ pub async fn get_rendered_messages(
     let session = row.id.to_string();
     let source = row.source;
     tokio::task::spawn_blocking(move || {
-        let path = reference
-            .map(|reference| reference.primary)
-            .filter(|path| regular_file_metadata(path).is_some())
-            .or_else(|| archive.filter(|path| regular_file_metadata(path).is_some()));
-        let Some(path) = path else {
-            return Ok(Vec::new());
-        };
-        let format = cli_format(&effective_source(&path, &source)?);
-        render_window_with_clock(&path, format, &session, request, None, chrono::Utc::now)
-            .map(|window| window.groups)
+        render_reference(reference, archive, &source, &session, request)
     })
     .await
     .map_err(|_| TranscriptReaderError::Unavailable)?
     .map_err(|_: io::Error| TranscriptReaderError::Unavailable)
 }
 
-pub(crate) fn effective_source(path: &Path, stored_source: &str) -> io::Result<String> {
-    let file = open_regular_io(path)?;
+/// Renders the referenced live transcript, else the archive; neither is an empty page.
+fn render_reference(
+    reference: Option<TranscriptReference>,
+    archive: Option<PathBuf>,
+    source: &str,
+    session: &str,
+    request: WindowRequest,
+) -> io::Result<Vec<RenderedMessage>> {
+    let live = match &reference {
+        Some(reference) => reference.live()?,
+        None => None,
+    };
+    let archive = archive.filter(|path| regular_file_metadata(path).is_some());
+    let Some(file) = live.or_else(|| archive.as_deref().map(TranscriptFile::from)) else {
+        return Ok(Vec::new());
+    };
+    let format = cli_format(&effective_source(file, source)?);
+    let clock = chrono::Utc::now;
+    let index = build_index_with_clock(file, format, session, clock)?;
+    render_indexed_window(file, format, session, &index, request, clock).map(|window| window.groups)
+}
+
+pub(crate) fn effective_source<'a>(
+    file: impl Into<TranscriptFile<'a>>,
+    stored_source: &str,
+) -> io::Result<String> {
+    let file = file.into();
+    let path = file.path;
+    let opened = file.open()?;
     let sample = if path.extension().is_some_and(|extension| extension == "gz") {
-        archive_lines(file)
+        archive_lines(opened)
             .take(SOURCE_SAMPLE_LINES)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?
     } else {
-        BufReader::new(file)
+        BufReader::new(opened)
             .lines()
             .take(SOURCE_SAMPLE_LINES)
             .collect::<io::Result<Vec<_>>>()?
@@ -413,3 +475,6 @@ pub(crate) fn effective_source(path: &Path, stored_source: &str) -> io::Result<S
         .map(|source| source.effective)
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
 }
+
+#[cfg(all(test, unix))]
+mod tests;

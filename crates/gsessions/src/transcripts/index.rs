@@ -14,7 +14,7 @@ use super::message_stats::MessageStats;
 use super::normalize::normalize_transcript_records;
 use super::parser::{CliFormat, TranscriptParser};
 use super::protocol::{ParsedMessage, TokenUsage, TranscriptRecord};
-use super::raw_read::open_regular_io;
+use super::raw_read::TranscriptFile;
 use super::reader::LineSource;
 use super::render::{rendered_id, starts_group};
 use super::render_blocks::{classify_role, role_after_text, skip_render};
@@ -78,15 +78,16 @@ pub fn build_index(
     build_index_with_clock(path, format, session_id, Utc::now)
 }
 
-pub(super) fn build_index_with_clock(
-    path: &Path,
+pub(crate) fn build_index_with_clock<'a>(
+    file: impl Into<TranscriptFile<'a>>,
     format: CliFormat,
     session_id: &str,
     clock: impl Fn() -> DateTime<Utc> + Send + 'static,
 ) -> io::Result<TranscriptIndex> {
-    let (lines, metadata) = LineSource::open(path)?;
-    let index = scan_index(path, &lines, &metadata, format, session_id, None, clock)?;
-    check_snapshot(path, &metadata)?;
+    let file = file.into();
+    let (lines, metadata) = LineSource::open(file)?;
+    let index = scan_index(file, &lines, &metadata, format, session_id, None, clock)?;
+    check_snapshot(file, &metadata)?;
     Ok(index)
 }
 
@@ -119,8 +120,11 @@ pub(super) fn mtime_ns(metadata: &Metadata) -> io::Result<i64> {
     i64::try_from(nanos).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-pub(super) fn check_snapshot(path: &Path, before: &Metadata) -> io::Result<()> {
-    check_same_snapshot(before, &open_regular_io(path)?.metadata()?)
+pub(super) fn check_snapshot<'a>(
+    file: impl Into<TranscriptFile<'a>>,
+    before: &Metadata,
+) -> io::Result<()> {
+    check_same_snapshot(before, &file.into().open()?.metadata()?)
 }
 
 pub(super) fn check_same_snapshot(before: &Metadata, after: &Metadata) -> io::Result<()> {
@@ -184,8 +188,8 @@ impl TranscriptIndex {
     }
 }
 
-pub(super) fn scan_index(
-    path: &Path,
+pub(super) fn scan_index<'a>(
+    file: impl Into<TranscriptFile<'a>>,
     lines: &LineSource,
     metadata: &Metadata,
     format: CliFormat,
@@ -193,7 +197,9 @@ pub(super) fn scan_index(
     prior: Option<TranscriptIndex>,
     clock: impl Fn() -> DateTime<Utc> + Send + 'static,
 ) -> io::Result<TranscriptIndex> {
-    let mut parser = TranscriptParser::new(format, Some(session_id), Some(path), clock);
+    let file = file.into();
+    let mut parser = TranscriptParser::new(format, Some(session_id), Some(file.path), clock)
+        .in_folder(file.folder);
     parser.start_positioned();
     let (mut index, start_byte) = if let Some(prior) = prior {
         parser.hydrate_state(&prior.parser_state);
@@ -207,7 +213,7 @@ pub(super) fn scan_index(
         .last()
         .map(|boundary| (boundary.role.clone(), boundary.rendered_id.clone()));
     let mut parser_index = index.next_parser_index;
-    let logical_end = lines.visit(path, start_byte, index.next_raw_line_no, |line| {
+    let logical_end = lines.visit(file, start_byte, index.next_raw_line_no, |line| {
         index.next_raw_line_no = line.raw_line_no + 1;
         if !py_strip(&line.text).is_empty() {
             index.raw_record_count += 1;

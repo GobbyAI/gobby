@@ -56,6 +56,7 @@ pub(crate) mod mid_spawn;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;
+pub mod pyyaml;
 pub mod session_credential;
 pub mod startup_step;
 pub mod tailscale;
@@ -135,6 +136,9 @@ pub mod session_ref;
 
 #[cfg(any(test, feature = "vite-process"))]
 pub mod vite_process;
+
+#[cfg(feature = "webhook-transport")]
+pub mod webhook_transport;
 
 #[cfg(test)]
 pub(crate) mod test_http;

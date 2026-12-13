@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use gobby_assets::BUNDLED;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use serde_json::{Map, Value};
 use tokio_postgres::error::SqlState;
 
@@ -13,7 +13,7 @@ use crate::rule_normalization::truthy;
 use crate::yaml;
 
 use super::BUNDLED_TAG;
-use super::revisions::database_error;
+use super::revisions::pool_database_error;
 use super::variable_store::{self, Publication};
 
 const VARIABLES_ROOT: &str = "workflows/variables";
@@ -56,6 +56,13 @@ pub async fn sync_embedded_variables(pool: &Pool) -> VariableSyncReport {
 
 /// Publish a complete bundled scan, retiring missing defaults only after a clean scan.
 pub async fn sync_bundled_variables(pool: &Pool, files: &[VariableFile<'_>]) -> VariableSyncReport {
+    FenceCapture::current()
+        .unwrap_or_else(|| pool.capture_fence())
+        .scope(sync_variables(pool, files))
+        .await
+}
+
+async fn sync_variables(pool: &Pool, files: &[VariableFile<'_>]) -> VariableSyncReport {
     let mut report = VariableSyncReport::default();
     let mut candidates: Vec<_> = files
         .iter()
@@ -71,15 +78,6 @@ pub async fn sync_bundled_variables(pool: &Pool, files: &[VariableFile<'_>]) -> 
         return report;
     }
     candidates.sort_by_key(|file| file.relative_path);
-    let mut client = match pool.get().await {
-        Ok(client) => client,
-        Err(error) => {
-            report
-                .errors
-                .push(format!("Failed to open variable registry: {error}"));
-            return report;
-        }
-    };
     let mut on_disk = HashSet::new();
     for file in candidates {
         let body = match file
@@ -121,9 +119,9 @@ pub async fn sync_bundled_variables(pool: &Pool, files: &[VariableFile<'_>]) -> 
             };
             on_disk.insert(name.clone());
             let result = match prepare(name, entry, &tags) {
-                Ok(template) => variable_store::publish(&mut client, &template)
+                Ok(template) => variable_store::publish(pool, &template)
                     .await
-                    .map_err(|error| publication_error(name, &error)),
+                    .map_err(|error| publication_error(name, error)),
                 Err(error) => Err(error.to_owned()),
             };
             match result {
@@ -138,11 +136,11 @@ pub async fn sync_bundled_variables(pool: &Pool, files: &[VariableFile<'_>]) -> 
     }
     if report.errors.is_empty()
         && let Err(error) =
-            variable_store::retire_missing(&mut client, &on_disk, &mut report.orphaned).await
+            variable_store::retire_missing(pool, &on_disk, &mut report.orphaned).await
     {
         report.errors.push(format!(
             "Failed to retire variables: {}",
-            database_error(&error)
+            pool_database_error(error)
         ));
     }
     report
@@ -203,15 +201,17 @@ fn file_error(path: &Path, error: &str) -> String {
     )
 }
 
-fn publication_error(name: &str, error: &tokio_postgres::Error) -> String {
-    if error.as_db_error().is_some_and(|error| {
-        error.code() == &SqlState::UNIQUE_VIOLATION
-            && error.constraint() == Some("uq_session_var_defs_live_name")
-    }) {
+fn publication_error(name: &str, error: TransactionError) -> String {
+    if let TransactionError::Server(server) = &error
+        && server.as_db_error().is_some_and(|error| {
+            error.code() == &SqlState::UNIQUE_VIOLATION
+                && error.constraint() == Some("uq_session_var_defs_live_name")
+        })
+    {
         return format!(
             "Session variable default {} already exists in global",
             repr(name)
         );
     }
-    database_error(error)
+    pool_database_error(error)
 }
