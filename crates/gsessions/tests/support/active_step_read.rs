@@ -1,8 +1,10 @@
 use anyhow::Result;
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::step_instances::{
-    ActiveStepInstance, StepMetadata, StepWorkflowMetadata, active_step_instance,
+    ActiveStepInstance, StepMetadata, StepWorkflowMetadata, StoredStepPolicy, active_step_instance,
+    stored_step_policy,
 };
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::support::{PROJECT, SESSION, with_session};
@@ -12,6 +14,12 @@ async fn read(pool: &Pool, session_id: Uuid) -> Result<Option<ActiveStepInstance
         .transaction(None, async |txn| {
             active_step_instance(txn, session_id).await
         })
+        .await?)
+}
+
+async fn read_policy(pool: &Pool, session_id: Uuid) -> Result<Option<StoredStepPolicy>> {
+    Ok(pool
+        .transaction(None, async |txn| stored_step_policy(txn, session_id).await)
         .await?)
 }
 
@@ -95,6 +103,82 @@ fn active_step_read_resolves_installed_metadata_and_preserves_snapshot() -> Resu
                 )))),
                 Some(instance(Some(metadata("global", None, false, true)))),
                 Some(instance(None)),
+                None,
+                None,
+            ]
+        );
+        Ok(())
+    })
+}
+
+/// The snapshot here does not validate: the caller judges it, so this read still returns it.
+#[test]
+fn stored_step_policy_returns_the_workflows_as_stored() -> Result<()> {
+    with_session("active", async |pool| {
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                r#"INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
+                                                     variables, snapshot_json)
+                   VALUES (gen_random_uuid(), '{SESSION}', 'fixture-step-seat', 'wait',
+                       '{{"count":2}}', '{{"steps":[{{"allowed_tools":7}}]}}');
+                   INSERT INTO agent_definitions (id, project_id, name, definition_json)
+                   VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-step-seat', '{{}}'),
+                          (gen_random_uuid(), NULL, 'fixture-step-seat', '{{}}');
+                   INSERT INTO agent_step_workflows
+                       (id, agent_definition_id, variables_json, steps_json, exit_condition)
+                   SELECT gen_random_uuid(), id, '{{"count":1,"hue":"red"}}'::jsonb,
+                       CASE WHEN project_id IS NULL THEN '[{{"name":"global"}}]'::jsonb
+                            ELSE '[{{"name":"wait","blocked_tools":["Write"]}}]'::jsonb END,
+                       CASE WHEN project_id IS NULL THEN 'done' END
+                   FROM agent_definitions WHERE name = 'fixture-step-seat';"#
+            ))
+            .await?;
+
+        let mut reads = vec![read_policy(&pool, SESSION).await?];
+        for scope in ["project_id IS NOT NULL", "project_id IS NULL"] {
+            client
+                .batch_execute(&format!(
+                    "UPDATE agent_definitions SET deleted_at = now()
+                     WHERE name = 'fixture-step-seat' AND {scope}"
+                ))
+                .await?;
+            reads.push(read_policy(&pool, SESSION).await?);
+        }
+        client
+            .execute(
+                "UPDATE agent_step_instances SET enabled = false WHERE session_id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        reads.push(read_policy(&pool, SESSION).await?);
+        reads.push(read_policy(&pool, Uuid::nil()).await?);
+
+        let policy = |installed: Option<Value>| {
+            Some(StoredStepPolicy {
+                agent_name: "fixture-step-seat".into(),
+                current_step: Some("wait".into()),
+                variables: Map::from_iter([("count".to_owned(), json!(2))]),
+                snapshot: json!({"steps": [{"allowed_tools": 7}]}),
+                installed,
+            })
+        };
+        let installed = |steps: Value, exit_condition: Value| {
+            Some(json!({
+                "steps": steps,
+                "variables": {"count": 1, "hue": "red"},
+                "exit_condition": exit_condition,
+            }))
+        };
+        assert_eq!(
+            reads,
+            vec![
+                policy(installed(
+                    json!([{"name": "wait", "blocked_tools": ["Write"]}]),
+                    Value::Null,
+                )),
+                policy(installed(json!([{"name": "global"}]), json!("done"))),
+                policy(None),
                 None,
                 None,
             ]
