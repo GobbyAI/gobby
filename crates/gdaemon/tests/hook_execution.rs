@@ -25,8 +25,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
-    ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, HookExecution, HookStatusSink,
-    ReceiptStore, RulePass, UnboundCheckoutBackend, project_error, session_codex_observations,
+    ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, GrokSessionsRoot, HookExecution,
+    HookStatusSink, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
+    session_codex_observations,
 };
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -200,6 +201,8 @@ struct Seen {
     deadline: Instant,
     tool_response: Option<Value>,
     tool_output: Option<Value>,
+    completeness: Option<Value>,
+    reference: Option<Value>,
     effort: Option<Value>,
 }
 
@@ -250,6 +253,8 @@ impl RuleDriver for Recorder {
                 deadline: input.deadline,
                 tool_response: input.event.data.get("tool_response").cloned(),
                 tool_output: input.event.data.get("tool_output").cloned(),
+                completeness: input.event.data.get("tool_output_completeness").cloned(),
+                reference: input.event.data.get("tool_output_reference").cloned(),
                 effort: input.event.data.get("effort").cloned(),
             });
         }
@@ -441,6 +446,7 @@ struct Parts {
     sink: bool,
     codex: Option<CodexObservationsPort>,
     projects: Option<ClaudeProjectsRoot>,
+    grok_sessions: Option<GrokSessionsRoot>,
     transcripts: bool,
     config: ConfigEpoch,
     checkouts: Option<Arc<Checkouts>>,
@@ -455,6 +461,7 @@ impl Parts {
             sink: true,
             codex: None,
             projects: None,
+            grok_sessions: None,
             transcripts: true,
             config: ConfigEpoch::unpublished(),
             checkouts: Some(Checkouts::new(admitted)),
@@ -485,6 +492,9 @@ fn binding(hub: &Hub, parts: Parts) -> HookExecution {
         extensions.insert(port);
     }
     if let Some(root) = parts.projects {
+        extensions.insert(root);
+    }
+    if let Some(root) = parts.grok_sessions {
         extensions.insert(root);
     }
     if parts.transcripts {
@@ -663,6 +673,8 @@ fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
             deadline: delivery.deadline,
             tool_response: None,
             tool_output: None,
+            completeness: None,
+            reference: None,
             effort: None,
         })
     );
@@ -757,7 +769,7 @@ mod saved_results {
     }
 
     /// The claims of a session token minted on `machine`.
-    fn claims(session: &str, machine: &str) -> AgentClaims {
+    pub(super) fn claims(session: &str, machine: &str) -> AgentClaims {
         AgentClaims {
             kind: "session".to_owned(),
             session_id: session.to_owned(),
@@ -1146,6 +1158,292 @@ mod saved_results {
         let delivery = post_tool(node()?, "/srv/node-app", &saved);
         let parts = parts(&Recorder::new(allow), &home);
         assert_eq!(response(&hub, parts, &delivery)?, notice(&saved));
+        Ok(())
+    }
+}
+
+/// Grok cuts a large MCP result short in the hook and names the file that holds all of it
+/// (Python's `_spilled_mcp_output`, grok.py:44-60).
+mod grok_overflow {
+    use std::os::unix::fs::symlink;
+
+    use gobby_daemon::front_door::hook_execution::grok_sessions_root;
+
+    use super::saved_results::claims;
+    use super::*;
+
+    const SESSIONS: &str = ".grok/sessions";
+    const FOLDER: &str = "%2Fsrv%2Fapp";
+    const OTHER_SESSION: &str = "grok-external-other";
+    const CALL: &str = "call_7";
+
+    /// Creates `path` and each missing folder above it at `mode`.
+    fn folder(path: &Path, mode: u32) -> Result<()> {
+        if path.exists() {
+            return Ok(());
+        }
+        folder(path.parent().context("a parent folder")?, mode)?;
+        std::fs::create_dir(path)?;
+        std::fs::set_permissions(path, Permissions::from_mode(mode))?;
+        Ok(())
+    }
+
+    /// An OS home whose Grok sessions folder is owner-only, as Grok makes it.
+    fn grok_home() -> Result<(tempfile::TempDir, PathBuf)> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().canonicalize()?;
+        folder(&path.join(SESSIONS), 0o700)?;
+        Ok((home, path))
+    }
+
+    /// Writes a whole result as `<session>/<leaf>/<call>.json` at Grok's modes: the session is
+    /// owner-only, and the folder in it is open to other users.
+    fn spill(session: &Path, leaf: &str, call: &str) -> Result<String> {
+        folder(session, 0o700)?;
+        folder(&session.join(leaf), 0o755)?;
+        let file = session.join(leaf).join(format!("{call}.json"));
+        std::fs::write(&file, r#"{"complete":true}"#)?;
+        std::fs::set_permissions(&file, Permissions::from_mode(0o644))?;
+        Ok(file.display().to_string())
+    }
+
+    fn own_session(home: &Path) -> PathBuf {
+        home.join(SESSIONS).join(FOLDER).join(EXTERNAL)
+    }
+
+    fn notice(path: &str) -> String {
+        format!(
+            "partial\n\n[MCP output truncated: 10 of 20 bytes shown. \
+             Full output written to: {path}. The full output is valid JSON]"
+        )
+    }
+
+    /// A post-tool delivery in Grok's own spelling of its keys.
+    fn post_tool(scope: EpochScope, cwd: &str, path: &str) -> Delivery {
+        let machine = if scope == EpochScope::Local {
+            HUB
+        } else {
+            NODE
+        };
+        let input = json!({
+            "sessionId": EXTERNAL,
+            "cwd": cwd,
+            "machine_id": machine,
+            "hookEventName": "post_tool_use",
+            "toolName": "mcp__tracker__list_tasks",
+            "toolUseId": CALL,
+            "toolInput": {"status": "open"},
+            "toolResult": {"type": "MCP", "output": {"OkayOutput": notice(path)}},
+        });
+        Delivery {
+            source: "grok",
+            agent: Some(claims(SESSION, machine)),
+            ..Delivery::claude("post_tool_use", scope, input)
+        }
+    }
+
+    /// The tool output the rule pass sees, its completeness and its reference.
+    type Output = (Option<Value>, Option<Value>, Option<Value>);
+
+    fn whole() -> Output {
+        (
+            Some(json!({"complete": true})),
+            Some(json!("complete")),
+            None,
+        )
+    }
+
+    fn truncated(path: &str) -> Output {
+        (
+            Some(json!(notice(path))),
+            Some(json!("incomplete")),
+            Some(json!(path)),
+        )
+    }
+
+    fn parts(pass: &Arc<Recorder>, home: &Path) -> Parts {
+        Parts {
+            grok_sessions: Some(grok_sessions_root(Some(home))),
+            ..Parts::with(pass)
+        }
+    }
+
+    fn seen(pass: &Recorder) -> Result<Output> {
+        let seen = pass.seen().context("the rule pass ran")?;
+        Ok((seen.tool_output, seen.completeness, seen.reference))
+    }
+
+    fn output(hub: &Hub, parts: Parts, delivery: &Delivery) -> Result<Output> {
+        let pass = parts.pass.clone().context("a rule pass is bound")?;
+        let outcome = run(&binding(hub, parts), delivery)?;
+        ensure!(outcome.is_ok(), "{outcome:?}");
+        seen(&pass)
+    }
+
+    /// A hub that holds the Grok session `EXTERNAL` as `SESSION`.
+    fn grok_hub() -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "grok", PROJECT)?;
+        Ok(hub)
+    }
+
+    /// A managed run names the file through its own Grok home, whose sessions folder links to
+    /// the real one (grok_sandbox_home.py).
+    #[test]
+    fn a_sessions_own_overflow_replaces_its_truncated_output() -> Result<()> {
+        let hub = grok_hub()?;
+        let (_guard, home) = grok_home()?;
+        let direct = spill(&own_session(&home), "mcp", CALL)?;
+        let managed = format!(
+            "/srv/gobby/run/sandbox/run-1/cache/grok-home/sessions/{FOLDER}/{EXTERNAL}/mcp/{CALL}.json"
+        );
+        let mut wrong = Vec::new();
+        for (case, path) in [("its own path", direct), ("a managed run's path", managed)] {
+            let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+            let seen = output(&hub, parts(&Recorder::new(allow), &home), &delivery)?;
+            if seen != whole() {
+                wrong.push((case, seen));
+            }
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
+
+    /// The read holds one of the transcript service's permits, so the delivery waits while
+    /// none is free.
+    #[test]
+    fn an_overflow_is_read_under_a_transcript_permit() -> Result<()> {
+        let hub = grok_hub()?;
+        let (_guard, home) = grok_home()?;
+        let path = spill(&own_session(&home), "mcp", CALL)?;
+        let permits = Arc::clone(hub.transcripts.permits());
+        let free = permits.available_permits();
+        let held = Arc::clone(&permits).try_acquire_many_owned(u32::try_from(free)?)?;
+        let pass = Recorder::new(allow);
+        let binding = binding(&hub, parts(&pass, &home));
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let outcome = runtime.block_on(async {
+            let mut execution = binding.execute(delivery.admitted());
+            let early = tokio::time::timeout(Duration::from_secs(1), &mut execution).await;
+            ensure!(early.is_err(), "the delivery did not wait: {early:?}");
+            drop(held);
+            Ok(execution.await)
+        })?;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(seen(&pass)?, whole());
+        assert_eq!(permits.available_permits(), free);
+        Ok(())
+    }
+
+    #[test]
+    fn an_overflow_needs_a_proven_session_on_the_hub() -> Result<()> {
+        const ON_NODE: &str = "22222222-2222-4333-8444-555555555555";
+        const CODEX: &str = "33333333-2222-4333-8444-555555555555";
+        const OTHER: &str = "44444444-2222-4333-8444-555555555555";
+        const UNKNOWN: &str = "55555555-2222-4333-8444-555555555555";
+        let hub = grok_hub()?;
+        hub.session(ON_NODE, EXTERNAL, NODE, "grok", NODE_PROJECT)?;
+        hub.session(CODEX, EXTERNAL, HUB, "codex", PROJECT)?;
+        hub.session(OTHER, OTHER_SESSION, HUB, "grok", PROJECT)?;
+        let (_guard, home) = grok_home()?;
+        let path = spill(&own_session(&home), "mcp", CALL)?;
+        let local = |agent| Delivery {
+            agent,
+            ..post_tool(EpochScope::Local, &hub.project_dir, &path).header(SESSION)
+        };
+        let mut wrong = Vec::new();
+        for (case, delivery) in [
+            ("no verified token", local(None)),
+            (
+                "a token minted on a node",
+                local(Some(claims(SESSION, NODE))),
+            ),
+            (
+                "a token that names no machine",
+                local(Some(claims(SESSION, ""))),
+            ),
+            ("a session without a row", local(Some(claims(UNKNOWN, HUB)))),
+            ("a session on a node", local(Some(claims(ON_NODE, HUB)))),
+            ("another CLI's session", local(Some(claims(CODEX, HUB)))),
+            ("another Grok session", local(Some(claims(OTHER, HUB)))),
+            (
+                "a node delivery",
+                post_tool(node()?, "/srv/node-app", &path),
+            ),
+        ] {
+            let seen = output(&hub, parts(&Recorder::new(allow), &home), &delivery)?;
+            if seen != truncated(&path) {
+                wrong.push((case, seen));
+            }
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
+
+    /// Every path here but the missing one leads to a real file, so only the refusal keeps the
+    /// truncated output.
+    #[test]
+    fn a_path_that_is_not_this_calls_overflow_keeps_the_truncated_output() -> Result<()> {
+        let hub = grok_hub()?;
+        let (_guard, home) = grok_home()?;
+        let sessions = home.join(SESSIONS);
+        let root = sessions.display();
+        let own = own_session(&home);
+        let path = spill(&own, "mcp", CALL)?;
+        let tail = format!("{EXTERNAL}/mcp/{CALL}.json");
+        spill(&sessions.join(EXTERNAL), "mcp", CALL)?;
+        spill(&home.join(".grok").join(EXTERNAL), "mcp", CALL)?;
+        symlink(sessions.join(FOLDER), sessions.join("linked"))?;
+        let twice = sessions.join("twice").join(EXTERNAL);
+        let hard_linked = spill(&twice, "mcp", CALL)?;
+        std::fs::hard_link(&hard_linked, twice.join("mcp/call_9.json"))?;
+        let bound = || parts(&Recorder::new(allow), &home);
+        let mut wrong = Vec::new();
+        for (case, path) in [
+            (
+                "another session",
+                spill(&sessions.join(FOLDER).join(OTHER_SESSION), "mcp", CALL)?,
+            ),
+            ("another call", spill(&own, "mcp", "call_8")?),
+            ("a folder that is not mcp", spill(&own, "other", CALL)?),
+            ("an empty project part", format!("{root}//{tail}")),
+            ("a dot as the project", format!("{root}/./{tail}")),
+            ("a parent part as the project", format!("{root}/../{tail}")),
+            ("a linked project folder", format!("{root}/linked/{tail}")),
+            ("a hard-linked file", hard_linked),
+            ("a missing file", format!("{root}/%2Fsrv%2Fgone/{tail}")),
+        ] {
+            let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+            let seen = output(&hub, bound(), &delivery)?;
+            if seen != truncated(&path) {
+                wrong.push((case, seen));
+            }
+        }
+
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+        let unbound = Parts::with(&Recorder::new(allow));
+        let unserved = Parts {
+            transcripts: false,
+            ..bound()
+        };
+        for (case, parts) in [
+            ("no root is bound", unbound),
+            ("no transcript service is bound", unserved),
+        ] {
+            let seen = output(&hub, parts, &delivery)?;
+            if seen != truncated(&path) {
+                wrong.push((case, seen));
+            }
+        }
+        std::fs::set_permissions(&sessions, Permissions::from_mode(0o755))?;
+        let seen = output(&hub, bound(), &delivery)?;
+        if seen != truncated(&path) {
+            wrong.push(("a root open to other users", seen));
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
         Ok(())
     }
 }
@@ -2442,6 +2740,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         sink: true,
         codex: None,
         projects: None,
+        grok_sessions: None,
         transcripts: true,
         config: ConfigEpoch::unpublished(),
         checkouts: Some(Checkouts::new(admitted)),

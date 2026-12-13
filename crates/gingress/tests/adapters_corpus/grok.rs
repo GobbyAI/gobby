@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gobby_core::hook_ledger::EpochScope;
+#[cfg(unix)]
+use gobby_ingress::adapters::grok::names_overflow;
 use gobby_ingress::adapters::grok::{GrokAdapter, GrokSpillReader};
 use gobby_ingress::envelope::AdapterDelivery;
 use gobby_workflows::definitions::PermissionDecision;
@@ -144,7 +146,10 @@ impl SpillFixture {
             match builder.create(&path) {
                 Ok(()) => {
                     let path = path.canonicalize().unwrap();
-                    builder.create(path.join("mcp")).unwrap();
+                    builder
+                        .recursive(true)
+                        .create(path.join("project/session/mcp"))
+                        .unwrap();
                     return Self(path);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -154,11 +159,11 @@ impl SpillFixture {
     }
 
     fn reader(&self) -> GrokSpillReader {
-        GrokSpillReader::new(&self.0.join("mcp")).unwrap()
+        GrokSpillReader::new(&self.0, "session").unwrap()
     }
 
     fn spill_path(&self) -> PathBuf {
-        self.0.join("mcp").join("call_7.json")
+        self.0.join("project/session/mcp/call_7.json")
     }
 }
 
@@ -235,9 +240,12 @@ fn grok_spill_refuses_wrong_parent_or_name() {
     let fixture = SpillFixture::new();
     let reader = fixture.reader();
     for path in [
-        fixture.0.join("other").join("call_7.json"),
-        fixture.0.join("mcp").join("another_call.json"),
+        fixture.0.join("project/session/other/call_7.json"),
+        fixture.0.join("project/session/mcp/another_call.json"),
     ] {
+        // The file is there, so only the refusal keeps the truncated text.
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{}").unwrap();
         let (notice, input) = spill_input(path.to_str().unwrap());
         let event = translate(
             EpochScope::Local,
@@ -255,6 +263,30 @@ fn grok_spill_refuses_wrong_parent_or_name() {
     )
     .expect("drive-native notice retains its truncated text");
     assert_eq!(event.data["tool_output"], notice);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_post_tool_notice_names_an_overflow() {
+    let (_, input) = spill_input("/fixture/project/session/mcp/call_7.json");
+    let mut canonical = input.clone();
+    canonical["tool_output"] = canonical["toolResult"].take();
+    let mut whole = input.clone();
+    whole["toolResult"]["output"]["OkayOutput"] = json!("{}");
+    for (hook_type, input, expected) in [
+        ("post_tool_use", &input, true),
+        ("PostToolUse", &input, true),
+        ("post_tool_use_failure", &input, true),
+        ("post_tool_use", &canonical, true),
+        ("pre_tool_use", &input, false),
+        ("post_tool_use", &whole, false),
+    ] {
+        assert_eq!(
+            names_overflow(hook_type, input),
+            expected,
+            "{hook_type}: {input}"
+        );
+    }
 }
 
 #[cfg(unix)]
