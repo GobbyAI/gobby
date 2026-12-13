@@ -106,12 +106,16 @@ pub trait FactReads: Send + Sync {
         task_ids: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>>;
 
+    /// Ok contains one kind per input path in order. Missing proves absence; Outside
+    /// means outside the admitted scope. Err means the host could not finish the read.
     fn path_kinds<'a>(
         &'a self,
         cwd: Option<&'a str>,
         paths: &'a [&'a str],
     ) -> BoxFut<'a, Result<Vec<PathKind>, OwnershipReadError>>;
 
+    /// Ok contains the live foreign owners for the checkout and requested paths.
+    /// An empty map proves no matches. Err means ownership could not be inspected.
     fn live_path_owners<'a>(
         &'a self,
         root: &'a str,
@@ -119,11 +123,16 @@ pub trait FactReads: Send + Sync {
         paths: Option<&'a BTreeSet<String>>,
     ) -> BoxFut<'a, Result<PathOwners, OwnershipReadError>>;
 
+    /// Ok(Some(identity)) identifies the observed Git operation; Ok(None) proves
+    /// there is no active operation marker. Err means the host could not verify it.
     fn operation_identity<'a>(
         &'a self,
         root: &'a str,
     ) -> BoxFut<'a, Result<Option<String>, OwnershipReadError>>;
 
+    /// Available(Some(hash)) proves a complete fingerprint; Available(None) proves
+    /// the path is absent. Missing supplies no verified fingerprint.
+    /// Report a truncated or unreadable file as Unavailable. Never hash a prefix.
     fn file_fingerprints<'a>(
         &'a self,
         root: &'a str,
