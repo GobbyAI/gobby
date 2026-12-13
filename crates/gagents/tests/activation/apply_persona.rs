@@ -24,15 +24,23 @@ fn input(agent: &str) -> ApplyPersonaInput<'_> {
 }
 
 fn persona_body() -> Value {
-    json!({"surfaces": ["persona"], "prompts": {"persona": "Fixture persona."}})
+    json!({
+        "surfaces": ["persona"],
+        "prompts": {"persona": "Fixture persona."},
+        "workflows": {"rule_selectors": {}},
+    })
 }
 
 fn seat_body() -> Value {
-    json!({"surfaces": ["spawn"], "prompts": {"agent": "Fixture seat."}})
+    json!({
+        "surfaces": ["spawn"],
+        "prompts": {"agent": "Fixture seat."},
+        "workflows": {"rule_selectors": {}},
+    })
 }
 
 fn select_skill(body: &mut Value, skill: &str) {
-    body["workflows"] = json!({"skill_selectors": {"include": [format!("name:{skill}")]}});
+    body["workflows"]["skill_selectors"] = json!({"include": [format!("name:{skill}")]});
 }
 
 async fn seed_definition(pool: &Pool, name: &str, enabled: bool, body: &Value) -> Result<()> {
@@ -347,7 +355,7 @@ fn persona_accepts_disabled_definitions_pipelines_and_spawned_sessions() -> Resu
         disabled["enabled"] = json!(false);
         seed_definition(&pool, "fixture-persona-disabled", false, &disabled).await?;
         let mut pipeline = persona_body();
-        pipeline["workflows"] = json!({"pipeline": "fixture-persona-pipeline"});
+        pipeline["workflows"]["pipeline"] = json!("fixture-persona-pipeline");
         seed_definition(&pool, "fixture-persona-with-pipeline", true, &pipeline).await?;
         seed_definition(&pool, PERSONA, true, &persona_body()).await?;
         for (agent, spawned) in [
