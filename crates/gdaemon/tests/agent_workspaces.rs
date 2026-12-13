@@ -16,6 +16,9 @@ use tempfile::TempDir;
 
 use crate::fixture_database::migrated_database;
 
+#[path = "agent_workspaces_persistent.rs"]
+mod persistent;
+
 const PROJECT: &str = "a1000000-0000-4000-8000-000000000001";
 const OTHER_PROJECT: &str = "a1000000-0000-4000-8000-000000000002";
 const SESSION: &str = "a2000000-0000-4000-8000-000000000001";
