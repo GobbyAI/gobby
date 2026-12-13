@@ -90,7 +90,7 @@ pub async fn operator_session(
 }
 
 /// `session_has_capability_or_operator`.
-async fn capability_or_operator(
+pub(crate) async fn capability_or_operator(
     reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
     session_id: &str,
     capability: &str,

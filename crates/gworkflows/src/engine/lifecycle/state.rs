@@ -163,7 +163,7 @@ impl State {
 }
 
 /// `agent_context_key` (block_batching.py:38-44).
-fn agent_context_key(data: &Map<String, Value>) -> String {
+pub(in crate::engine) fn agent_context_key(data: &Map<String, Value>) -> String {
     AGENT_CONTEXT_KEYS
         .iter()
         .filter_map(|key| data.get(*key).and_then(Value::as_str))
@@ -173,7 +173,7 @@ fn agent_context_key(data: &Map<String, Value>) -> String {
 }
 
 /// Python truthiness of a JSON value.
-pub(super) fn truthy(value: Option<&Value>) -> bool {
+pub(in crate::engine) fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,

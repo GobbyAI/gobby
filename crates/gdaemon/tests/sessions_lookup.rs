@@ -6,6 +6,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use chrono::{DateTime, Utc};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::family::Extensions;
 use gobby_core::json::{Json, RAW_CANONICAL, dumps};
@@ -16,9 +17,10 @@ use gobby_daemon::front_door::cors::CorsPolicy;
 use gobby_daemon::hook_rule_queries::HookRuleSessionQueries;
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_sessions::ports::ProjectScope;
+use gobby_sessions::stop;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::condition::HelperError;
-use gobby_workflows::condition::rule_queries::{SessionQueries, SessionRecord};
+use gobby_workflows::condition::rule_queries::{SessionQueries, SessionRecord, SessionRole};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower_service::Service;
@@ -146,6 +148,192 @@ fn hook_rule_session_queries_separate_misses_from_unavailable_reads() {
             queries.has_pending_messages(SESSION).await,
             Err(HelperError::UnavailableReader)
         );
+    });
+}
+
+#[test]
+fn hook_rule_stop_signal_reads_pending_without_acknowledging() {
+    fixture(false, async |pool| {
+        let mut queries = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let requested_at = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let acknowledged_at = DateTime::<Utc>::from_timestamp(1_700_000_001, 0).unwrap();
+        let pending = stop::signal_stop(&pool, SESSION, "fixture", None, requested_at)
+            .await
+            .unwrap();
+
+        assert_eq!(queries.has_pending_stop_signal(SESSION).await, Ok(true));
+        assert_eq!(
+            stop::get_signal(&pool, SESSION).await.unwrap(),
+            Some(pending)
+        );
+
+        assert!(
+            stop::acknowledge(&pool, SESSION, acknowledged_at)
+                .await
+                .unwrap()
+        );
+        assert_eq!(queries.has_pending_stop_signal(SESSION).await, Ok(false));
+
+        assert!(stop::clear(&pool, SESSION).await.unwrap());
+        assert_eq!(queries.has_pending_stop_signal(SESSION).await, Ok(false));
+    });
+}
+
+#[test]
+fn hook_rule_stop_signal_respects_the_admitted_project() {
+    fixture(false, async |pool| {
+        let requested_at = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let pending = stop::signal_stop(&pool, AWAY_SESSION, "fixture", None, requested_at)
+            .await
+            .unwrap();
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+
+        assert_eq!(
+            confined.has_pending_stop_signal(AWAY_SESSION).await,
+            Ok(false)
+        );
+        assert_eq!(
+            unconfined.has_pending_stop_signal(AWAY_SESSION).await,
+            Ok(true)
+        );
+        assert_eq!(
+            stop::get_signal(&pool, AWAY_SESSION).await.unwrap(),
+            Some(pending)
+        );
+        assert_eq!(
+            unconfined
+                .has_pending_stop_signal("not-a-session-uuid")
+                .await,
+            Err(HelperError::Seam),
+        );
+    });
+}
+
+#[test]
+fn hook_rule_stop_signal_uses_project_at_read_time() {
+    let seed = format!(
+        "UPDATE sessions SET external_id = 'lookup-away-only' WHERE id = '{AWAY_SESSION}';"
+    );
+    seeded(&seed, async |pool| {
+        let requested_at = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let pending = stop::signal_stop(&pool, SESSION, "fixture", None, requested_at)
+            .await
+            .unwrap();
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let before_move = confined.session(SESSION, None).await.unwrap().unwrap();
+        assert_eq!(before_move.project_id.as_deref(), Some(PROJECT));
+
+        let moved = pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET project_id = $1::text::uuid, seq_num = 2
+                 WHERE id = $2::text::uuid",
+                &[&AWAY, &SESSION],
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+
+        assert_eq!(confined.has_pending_stop_signal(SESSION).await, Ok(false));
+        assert_eq!(
+            stop::get_signal(&pool, SESSION).await.unwrap(),
+            Some(pending)
+        );
+    });
+}
+
+#[test]
+fn hook_rule_session_role_reads_stored_json_within_scope() {
+    let seed = format!(
+        "INSERT INTO session_variables (session_id, variables) VALUES
+         ('{SESSION}', jsonb_build_object('_agent_type', 'fixture-role'::text)),
+         ('{AWAY_SESSION}', jsonb_build_object('_agent_type', 7));
+         INSERT INTO session_variable_defaults (id, project_id, name, default_value, source)
+         VALUES ('55000000-0000-4000-8000-000000000001', '{PROJECT}',
+                 '_agent_type', to_jsonb('fixture-default'::text), 'project');"
+    );
+    seeded(&seed, async |pool| {
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+
+        assert_eq!(
+            confined.role(SESSION).await,
+            Ok(SessionRole::Admitted(Some(json!("fixture-role"))))
+        );
+        assert_eq!(
+            confined.role(AWAY_SESSION).await,
+            Ok(SessionRole::Admitted(None))
+        );
+        assert_eq!(
+            unconfined.role(AWAY_SESSION).await,
+            Ok(SessionRole::Admitted(Some(json!(7))))
+        );
+    });
+}
+
+#[test]
+fn hook_rule_session_role_uses_project_default_until_explicitly_unset() {
+    let seed = format!(
+        "INSERT INTO session_variable_defaults (id, project_id, name, default_value, source)
+         VALUES ('55000000-0000-4000-8000-000000000001', '{PROJECT}',
+                 '_agent_type', to_jsonb('fixture-default'::text), 'project');"
+    );
+    seeded(&seed, async |pool| {
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
+        let expected = SessionRole::Admitted(Some(json!("fixture-default")));
+        assert_eq!(roles, (Ok(expected.clone()), Ok(expected)));
+        assert_eq!(
+            unconfined.role(AWAY_SESSION).await,
+            Ok(SessionRole::Admitted(None))
+        );
+
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO session_variables (session_id, variables)
+                 VALUES ($1::text::uuid, jsonb_build_object('_agent_type', NULL::text))",
+                &[&SESSION],
+            )
+            .await
+            .unwrap();
+        let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
+        let expected = SessionRole::Admitted(None);
+        assert_eq!(roles, (Ok(expected.clone()), Ok(expected)));
+    });
+}
+
+#[test]
+fn hook_rule_session_role_is_absent_without_stored_value_or_default() {
+    fixture(false, async |pool| {
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
+        let expected = SessionRole::Admitted(None);
+        assert_eq!(roles, (Ok(expected.clone()), Ok(expected)));
     });
 }
 

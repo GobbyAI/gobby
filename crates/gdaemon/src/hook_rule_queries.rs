@@ -3,7 +3,9 @@
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::refs::{SessionReference, resolve_session_ref};
+use gobby_sessions::stop;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_sessions::variables::effective_agent_role;
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord, SessionRole,
@@ -75,16 +77,35 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         unavailable()
     }
 
-    fn has_pending_stop_signal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
-        unavailable()
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            let signal = match self.scope {
+                ProjectScope::Unconfined => stop::get_signal(self.pool, session_id).await,
+                ProjectScope::Confined(project) => {
+                    stop::get_signal_scoped(self.pool, session_id, project).await
+                }
+            }
+            .map_err(|_| HelperError::Seam)?;
+            Ok(signal.is_some_and(|signal| signal.acknowledged_at.is_none()))
+        })
     }
 
     fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
         unavailable()
     }
 
-    fn role<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, SessionRole> {
-        unavailable()
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
+        Box::pin(async move {
+            let session_id = Uuid::parse_str(session_id).map_err(|_| HelperError::Seam)?;
+            let project_id = match self.scope {
+                ProjectScope::Unconfined => None,
+                ProjectScope::Confined(project) => Some(project),
+            };
+            effective_agent_role(self.pool, session_id, project_id)
+                .await
+                .map(SessionRole::Admitted)
+                .map_err(|_| HelperError::Seam)
+        })
     }
 
     fn live_terminal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {

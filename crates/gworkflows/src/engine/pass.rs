@@ -502,7 +502,7 @@ struct PassScope<'s, 'i, 'c, B: NodeCheckoutBackend> {
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
 const ASSISTANT_RESPONSE_MATCHES_ANY: &str = "assistant_response_matches_any";
-const SKILL_LOADED: &str = "skill_loaded";
+pub(super) const SKILL_LOADED: &str = "skill_loaded";
 const CONTEXT_INSTRUCTIONS: &str = "context_instructions";
 const FIRST_UNLOADED_INSTRUCTION: &str = "first_unloaded_instruction";
 const MISSING_CLAIMED_TASK_EXTRA_SKILLS: &str = "missing_claimed_task_extra_skills";
@@ -522,83 +522,96 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     }
 
     fn has_function(&self, name: &str) -> bool {
-        matches!(
-            name,
-            IS_OPERATOR_TOOL
-                | ASSISTANT_RESPONSE_MATCHES_ANY
-                | CHECKOUT_WRITE_PATHS_MATCH
-                | SKILL_LOADED
-                | CONTEXT_INSTRUCTIONS
-                | FIRST_UNLOADED_INSTRUCTION
-                | MISSING_CLAIMED_TASK_EXTRA_SKILLS
-                | TIME_IN_WINDOWS
-                | MCP_CALLED
-                | MCP_RESULT_IS_NULL
-                | MCP_FAILED
-                | MCP_RESULT_HAS
-                | HAS_OPEN_TOOL_ERROR
-                | TOOL_CALL_SUCCEEDED
-                | TOOL_CALL_FAILED
-        ) || self.input.host.has_function(name)
+        name == CHECKOUT_WRITE_PATHS_MATCH || has_helper(self.input.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
-        let result = match name {
-            IS_OPERATOR_TOOL => self.input.tool_classes.call(&args),
-            SKILL_LOADED => helpers::skill_loaded(self.variables, &args),
-            CONTEXT_INSTRUCTIONS => {
-                helpers::instructions::context_instructions(self.variables, &args)
-            }
-            FIRST_UNLOADED_INSTRUCTION => {
-                helpers::instructions::first_unloaded_instruction(self.variables, &args)
-            }
-            MISSING_CLAIMED_TASK_EXTRA_SKILLS => {
-                helpers::instructions::missing_claimed_task_extra_skills(self.variables, &args)
-            }
-            TIME_IN_WINDOWS => {
-                helpers::time_windows::time_in_windows(&args, || self.input.host.rule_now())
-            }
-            MCP_CALLED => helpers::mcp_conditions::mcp_called(self.variables, &args),
-            MCP_RESULT_IS_NULL => {
-                helpers::mcp_conditions::mcp_result_is_null(self.variables, &args)
-            }
-            MCP_FAILED => helpers::mcp_conditions::mcp_failed(self.variables, &args),
-            MCP_RESULT_HAS => helpers::mcp_conditions::mcp_result_has(self.variables, &args),
-            HAS_OPEN_TOOL_ERROR => {
-                helpers::tool_outcomes::has_open_tool_error(self.variables, &args)
-            }
-            TOOL_CALL_SUCCEEDED | TOOL_CALL_FAILED => helpers::tool_outcomes::tool_call_matches(
-                self.input.data,
-                self.input.metadata,
+        if name == CHECKOUT_WRITE_PATHS_MATCH && !self.input.host.has_function(name) {
+            let result = helpers::call_checkout_write_paths_match(
+                self.reads,
+                self.input.project_id,
+                self.input.project_path,
                 &args,
-                name == TOOL_CALL_SUCCEEDED,
-            ),
-            ASSISTANT_RESPONSE_MATCHES_ANY => {
-                let text = assistant_response_text(
-                    &Json::Object(self.input.data.clone()),
-                    &Json::Object(self.variables.clone()),
-                );
-                helpers::assistant_response_matches_any(&text, &args)
-            }
-            CHECKOUT_WRITE_PATHS_MATCH if !self.input.host.has_function(name) => {
-                helpers::call_checkout_write_paths_match(
-                    self.reads,
-                    self.input.project_id,
-                    self.input.project_path,
-                    &args,
-                )
-            }
-            _ => {
-                let context = HelperContext {
-                    variables: self.variables,
-                    data: self.input.data,
-                    metadata: self.input.metadata,
-                    tool_input: super::selection::tool_input(self.input.data),
-                    project_path: self.input.project_path,
-                };
-                return self.input.host.call(context, name, args);
-            }
+            );
+            return Box::pin(async move { result });
+        }
+        let context = HelperContext {
+            variables: self.variables,
+            data: self.input.data,
+            metadata: self.input.metadata,
+            tool_input: super::selection::tool_input(self.input.data),
+            project_path: self.input.project_path,
         };
-        Box::pin(async move { result })
+        call_helper(
+            self.input.host,
+            self.input.tool_classes,
+            context,
+            name,
+            args,
+        )
     }
+}
+
+/// Whether a condition's helper is answered here or by the host.
+pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
+    name == IS_OPERATOR_TOOL
+        || name == ASSISTANT_RESPONSE_MATCHES_ANY
+        || name == SKILL_LOADED
+        || name == CONTEXT_INSTRUCTIONS
+        || name == FIRST_UNLOADED_INSTRUCTION
+        || name == MISSING_CLAIMED_TASK_EXTRA_SKILLS
+        || name == TIME_IN_WINDOWS
+        || name == MCP_CALLED
+        || name == MCP_RESULT_IS_NULL
+        || name == MCP_FAILED
+        || name == MCP_RESULT_HAS
+        || name == HAS_OPEN_TOOL_ERROR
+        || name == TOOL_CALL_SUCCEEDED
+        || name == TOOL_CALL_FAILED
+        || host.has_function(name)
+}
+
+pub(super) fn call_helper<'a>(
+    host: &'a dyn HelperHost,
+    tool_classes: &ToolClassPolicy,
+    context: HelperContext<'a>,
+    name: &'a str,
+    args: Args,
+) -> HelperFuture<'a> {
+    let result = match name {
+        IS_OPERATOR_TOOL => tool_classes.call(&args),
+        SKILL_LOADED => helpers::skill_loaded(context.variables, &args),
+        CONTEXT_INSTRUCTIONS => {
+            helpers::instructions::context_instructions(context.variables, &args)
+        }
+        FIRST_UNLOADED_INSTRUCTION => {
+            helpers::instructions::first_unloaded_instruction(context.variables, &args)
+        }
+        MISSING_CLAIMED_TASK_EXTRA_SKILLS => {
+            helpers::instructions::missing_claimed_task_extra_skills(context.variables, &args)
+        }
+        TIME_IN_WINDOWS => helpers::time_windows::time_in_windows(&args, || host.rule_now()),
+        MCP_CALLED => helpers::mcp_conditions::mcp_called(context.variables, &args),
+        MCP_RESULT_IS_NULL => helpers::mcp_conditions::mcp_result_is_null(context.variables, &args),
+        MCP_FAILED => helpers::mcp_conditions::mcp_failed(context.variables, &args),
+        MCP_RESULT_HAS => helpers::mcp_conditions::mcp_result_has(context.variables, &args),
+        HAS_OPEN_TOOL_ERROR => {
+            helpers::tool_outcomes::has_open_tool_error(context.variables, &args)
+        }
+        TOOL_CALL_SUCCEEDED | TOOL_CALL_FAILED => helpers::tool_outcomes::tool_call_matches(
+            context.data,
+            context.metadata,
+            &args,
+            name == TOOL_CALL_SUCCEEDED,
+        ),
+        ASSISTANT_RESPONSE_MATCHES_ANY => {
+            let text = assistant_response_text(
+                &Json::Object(context.data.clone()),
+                &Json::Object(context.variables.clone()),
+            );
+            helpers::assistant_response_matches_any(&text, &args)
+        }
+        _ => return host.call(context, name, args),
+    };
+    Box::pin(async move { result })
 }

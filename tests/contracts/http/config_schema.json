@@ -1919,6 +1919,26 @@
           "default": 300.0,
           "description": "Timeout for each per-file graph/vector projection sync command"
         },
+        "codex_hook_observations.pending_bytes": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Maximum complete rollout size for pending shell workdir evidence"
+        },
+        "codex_hook_observations.tail_bytes": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum rollout tail size for completed commands and reasoning effort"
+        },
         "communications.auto_create_sessions": {
           "type": "boolean",
           "namespace": "communications",
@@ -4971,6 +4991,16 @@
           "machineExport": false,
           "default": true,
           "description": "Enable gterm host supervision for native terminals."
+        },
+        "terminal_host.frame_attach_ack_timeout_seconds": {
+          "type": "number",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Maximum wait for the host to acknowledge a frame attachment."
         },
         "terminal_host.health_interval_seconds": {
           "type": "number",

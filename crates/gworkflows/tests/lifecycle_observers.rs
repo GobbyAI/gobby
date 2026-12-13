@@ -8,6 +8,8 @@ pub mod lifecycle_fixtures;
 pub mod lifecycle_rewrite;
 #[path = "support/observer_reads.rs"]
 pub mod observer_reads;
+#[path = "support/step_verdict.rs"]
+mod step_verdict;
 
 use std::sync::Arc;
 
@@ -4891,11 +4893,11 @@ async fn task_bindings_cleanup_born_passing_controls() {
 }
 
 // Observer pair 4a red: the claimed-task reconcile (workflows/observers.py:292-388) without its
-// lineage-preservation arm, which is pair 4b, and without the extra-skill refresh (:388), which
-// is its own pair. It rehydrates the found-work arm from the
+// lineage-preservation arm, which is pair 4b. It rehydrates the found-work arm from the
 // session's task links, drops a held claim the store no longer gives this session, rebuilds
-// the claims from the store when none are held, and keeps `active_task_id` only for a held
-// claim. A key is Changed only when its new value differs from the held one
+// the claims from the store when none are held, keeps `active_task_id` only for a held claim,
+// and last reads each claim again for the extra-skill refresh (:388), whose values have their
+// own tables below. A key is Changed only when its new value differs from the held one
 // (workflows/hooks.py:842). Changed maps compare as maps: their key order is Python's dict
 // write order and is not pinned. The helpers run the one observer kind over scripted reads.
 
@@ -4934,6 +4936,7 @@ fn claimed_held(entries: serde_json::Value) -> Map<String, serde_json::Value> {
         "task_claimed": false,
         "active_task_id": null,
     }));
+    held.extend(red9c_vars(refreshed(json!({}))));
     held.extend(red9c_vars(entries));
     held
 }
@@ -4970,8 +4973,8 @@ fn claimed_task_call(id: &str) -> observer_reads::ReadCall {
 
 // A held claim stays only while its task is open and owned by this session; an escalated
 // task stays (state_semantics.py:175-177). A missing task, a closed one and an unowned one
-// are dropped whatever the lineage (observers.py:328-363). The refresh's second task read
-// belongs to the extra-skill pair, so each held claim is read once here.
+// are dropped whatever the lineage (observers.py:328-363). The refresh then reads only the
+// claims that stayed.
 #[tokio::test]
 async fn claimed_tasks_prune_drops_unheld_claims() {
     let owner = claimed_owner();
@@ -5013,6 +5016,8 @@ async fn claimed_tasks_prune_drops_unheld_claims() {
             claimed_task_call("fixture-task-closed"),
             claimed_task_call("fixture-task-unowned"),
             claimed_task_call("fixture-task-escalated"),
+            claimed_task_call("fixture-task-own"),
+            claimed_task_call("fixture-task-escalated"),
         ]
     );
 }
@@ -5040,8 +5045,9 @@ fn claimed_rebuild_calls() -> Vec<observer_reads::ReadCall> {
 
 // With no claim held, the claims are rebuilt from the tasks the store says this session
 // owns: `#seq` when the sequence number is truthy, else the first eight characters of the id;
-// a sole claim becomes the active task (observers.py:364-384). Every row's result and calls
-// are collected and asserted once against the full table.
+// a sole claim becomes the active task (observers.py:364-384). The refresh then reads each
+// rebuilt claim, none of which is scripted here. Every row's result and calls are collected and
+// asserted once against the full table.
 #[tokio::test]
 async fn claimed_tasks_rebuild_from_owned_tasks() {
     let numbered = |id: &str, seq_num: Option<i64>| observer_reads::TaskRow {
@@ -5077,6 +5083,8 @@ async fn claimed_tasks_rebuild_from_owned_tasks() {
             }),
         ),
     ] {
+        let mut made = claimed_rebuild_calls();
+        made.extend(owned.iter().map(|task| claimed_task_call(&task.id)));
         let (result, calls) = claimed_reconcile(
             observer_reads::ScriptedReads {
                 claimed_tasks: observer_reads::Read::Available(owned),
@@ -5086,11 +5094,7 @@ async fn claimed_tasks_rebuild_from_owned_tasks() {
         )
         .await;
         observed.push((label.into(), result, calls));
-        expected.push((
-            label.into(),
-            claimed_result(written),
-            claimed_rebuild_calls(),
-        ));
+        expected.push((label.into(), claimed_result(written), made));
     }
     assert_eq!(observed, expected);
 }
@@ -5124,6 +5128,7 @@ async fn claimed_tasks_keep_active_only_when_claimed() {
             claimed_result(written),
             vec![
                 observer_reads::ReadCall::TaskLinks,
+                claimed_task_call("fixture-task-own"),
                 claimed_task_call("fixture-task-own"),
             ],
         ));
@@ -5359,7 +5364,7 @@ fn lineage_calls(tail: Vec<observer_reads::ReadCall>) -> Vec<observer_reads::Rea
     calls
 }
 
-/// The forced claim repair and the claimed link of a preserved claim.
+/// The forced claim repair and the claimed link of a preserved claim, then the refresh's read.
 fn lineage_repair() -> Vec<observer_reads::ReadCall> {
     vec![
         observer_reads::ReadCall::ClaimTask {
@@ -5370,6 +5375,7 @@ fn lineage_repair() -> Vec<observer_reads::ReadCall> {
             id: LINEAGE_TASK.into(),
             action: "claimed".into(),
         },
+        claimed_task_call(LINEAGE_TASK),
     ]
 }
 
@@ -5792,14 +5798,38 @@ fn claim_observed(delta: serde_json::Value) -> ObserverResult {
     }
 }
 
-/// `add_claimed_task` with the arm (task_claim_state.py:203-207, observers.py:273-276).
+/// `add_claimed_task` with the arm (task_claim_state.py:203-207, observers.py:273-277).
 fn claim_added(task_ref: &str) -> ObserverResult {
-    claim_observed(json!({
+    claim_observed(refreshed(json!({
         "_found_work_gate_armed_at": CLAIM_ARMED,
         "task_claimed": true,
         "claimed_tasks": {CLAIM_TASK: task_ref},
         "active_task_id": CLAIM_TASK,
-    }))
+    })))
+}
+
+/// `delta` with the extra-skill refresh of claims that carry no extras, as every claim of the
+/// tables before the refresh's own does (claimed_task_extra_skills.py:54-96).
+fn refreshed(mut delta: serde_json::Value) -> serde_json::Value {
+    let entries = delta.as_object_mut().expect("fixture object");
+    entries.extend(red9c_vars(refresh_values(
+        json!([]),
+        json!([]),
+        false,
+        false,
+    )));
+    delta
+}
+
+/// The store calls of a claim_task of the sole claim: the ref, the re-read, the refresh's read
+/// and the link.
+fn claim_calls() -> Vec<observer_reads::ReadCall> {
+    vec![
+        claim_by_ref_call(),
+        claim_reread_call(),
+        claimed_task_call(CLAIM_TASK),
+        claim_link_call(),
+    ]
 }
 
 #[tokio::test]
@@ -5925,24 +5955,26 @@ async fn task_claim_resolves_claim_create_and_update() {
         observed.push((label, result, calls));
     }
     let expected: Vec<ClaimRow> = vec![
-        (
-            "claim by ref",
-            claim_added("#7"),
-            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()],
-        ),
+        ("claim by ref", claim_added("#7"), claim_calls()),
         (
             "claim beside a held claim",
-            claim_observed(json!({
+            claim_observed(refreshed(json!({
                 "task_claimed": true,
                 "claimed_tasks": {CLAIM_HELD: "#3", CLAIM_TASK: "#7"},
                 "active_task_id": CLAIM_TASK,
-            })),
-            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()],
+            }))),
+            vec![
+                claim_by_ref_call(),
+                claim_reread_call(),
+                claimed_task_call(CLAIM_HELD),
+                claimed_task_call(CLAIM_TASK),
+                claim_link_call(),
+            ],
         ),
         (
             "claim with a zero seq",
             claim_added(CLAIM_TASK),
-            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()],
+            claim_calls(),
         ),
         (
             "claim ref not found",
@@ -5958,16 +5990,16 @@ async fn task_claim_resolves_claim_create_and_update() {
         (
             "create with claim",
             claim_added(CLAIM_TASK),
-            vec![claim_reread_call()],
+            vec![claim_reread_call(), claimed_task_call(CLAIM_TASK)],
         ),
         (
             "create in another project",
-            claim_observed(json!({
+            claim_observed(refreshed(json!({
                 "task_claimed": false,
                 "claimed_tasks": {},
                 "active_task_id": null,
                 "task_has_commits": false,
-            })),
+            }))),
             vec![claim_reread_call()],
         ),
         ("create without claim", ObserverResult::Unchanged, vec![]),
@@ -5975,7 +6007,11 @@ async fn task_claim_resolves_claim_create_and_update() {
         (
             "update to in progress",
             claim_added("#7"),
-            vec![claim_by_ref_call(), claim_reread_call()],
+            vec![
+                claim_by_ref_call(),
+                claim_reread_call(),
+                claimed_task_call(CLAIM_TASK),
+            ],
         ),
         (
             "update to another status",
@@ -6039,31 +6075,37 @@ async fn task_claim_releases_a_lost_claim() {
     let expected: Vec<ClaimRow> = vec![
         (
             "another session's task",
-            claim_observed(json!({
+            claim_observed(refreshed(json!({
                 "task_claimed": true,
                 "claimed_tasks": {CLAIM_HELD: "#3"},
                 "active_task_id": null,
-            })),
-            read(),
+            }))),
+            [read(), vec![claimed_task_call(CLAIM_HELD)]].concat(),
         ),
         (
             "the task is gone",
-            claim_observed(json!({
+            claim_observed(refreshed(json!({
                 "task_claimed": false,
                 "claimed_tasks": {},
                 "active_task_id": null,
                 "task_has_commits": false,
-            })),
+            }))),
             read(),
         ),
         (
             "a closed task still owned",
-            claim_observed(json!({
+            claim_observed(refreshed(json!({
                 "task_claimed": true,
                 "claimed_tasks": {CLAIM_TASK: "#7", CLAIM_HELD: "#3"},
                 "active_task_id": CLAIM_TASK,
-            })),
-            [read(), vec![claim_link_call()]].concat(),
+            }))),
+            vec![
+                claim_by_ref_call(),
+                claim_reread_call(),
+                claimed_task_call(CLAIM_TASK),
+                claimed_task_call(CLAIM_HELD),
+                claim_link_call(),
+            ],
         ),
         ("the task read raised", claim_observed(json!({})), read()),
     ];
@@ -6081,13 +6123,7 @@ async fn task_claim_link_failure_keeps_the_claim() {
     };
     let event = claim_event("claim_task", json!({"task_id": "#7"}), json!({}));
     let observed = claim_observe(reads, &event, &Map::new()).await;
-    assert_eq!(
-        observed,
-        (
-            claim_added("#7"),
-            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()]
-        )
-    );
+    assert_eq!(observed, (claim_added("#7"), claim_calls()));
 }
 
 // Born passing: an error output returns before any read (observers.py:189-194).
@@ -6166,14 +6202,15 @@ fn close_held() -> Map<String, serde_json::Value> {
 }
 
 /// `remove_claimed_task` of the closed task from `close_held` with no ledgers held
-/// (task_claim_state.py:279-296): `task_edited_files` is written even when not held.
+/// (task_claim_state.py:279-296): `task_edited_files` is written even when not held. The
+/// refresh follows (observers.py:170).
 fn close_removed() -> serde_json::Value {
-    json!({
+    refreshed(json!({
         "task_claimed": true,
         "claimed_tasks": {CLAIM_HELD: "#3"},
         "active_task_id": null,
         "task_edited_files": {},
-    })
+    }))
 }
 
 fn close_changed(delta: serde_json::Value) -> ObserverResult {
@@ -6348,38 +6385,56 @@ async fn task_claim_close_removes_the_closed_claim() {
     }
     let mut armed_removed = close_removed();
     armed_removed["_found_work_gate_armed_at"] = json!(CLAIM_ARMED);
+    // The refresh reads the claim that stays.
+    let other_read = || vec![claimed_task_call(CLAIM_HELD)];
     let expected: Vec<ClaimRow> = vec![
-        ("close by held ref", close_changed(close_removed()), vec![]),
+        (
+            "close by held ref",
+            close_changed(close_removed()),
+            other_read(),
+        ),
         (
             // No claim remains, so task_has_commits is written false (task_claim_state.py:
             // 269-275).
             "close the last remaining claim",
-            close_changed(json!({
+            close_changed(refreshed(json!({
                 "task_claimed": false,
                 "claimed_tasks": {},
                 "active_task_id": null,
                 "task_has_commits": false,
                 "task_edited_files": {},
-            })),
+            }))),
             vec![],
         ),
-        ("close by bare seq", close_changed(close_removed()), vec![]),
-        ("close by held id", close_changed(close_removed()), vec![]),
+        (
+            "close by bare seq",
+            close_changed(close_removed()),
+            other_read(),
+        ),
+        (
+            "close by held id",
+            close_changed(close_removed()),
+            other_read(),
+        ),
         (
             "close inside the result",
             close_changed(close_removed()),
-            vec![],
+            other_read(),
         ),
-        ("close arms the gate", close_changed(armed_removed), vec![]),
+        (
+            "close arms the gate",
+            close_changed(armed_removed),
+            other_read(),
+        ),
         (
             "close resolved by the store",
-            close_changed(json!({
+            close_changed(refreshed(json!({
                 "task_claimed": true,
                 "claimed_tasks": {CLAIM_HELD: "#3"},
                 "active_task_id": CLAIM_HELD,
                 "task_edited_files": {},
-            })),
-            vec![claim_by_ref_call()],
+            }))),
+            vec![claim_by_ref_call(), claimed_task_call(CLAIM_HELD)],
         ),
         (
             "close ref not found",
@@ -6399,7 +6454,7 @@ async fn task_claim_close_removes_the_closed_claim() {
         ("close not confirmed", ObserverResult::Unchanged, vec![]),
         (
             "close with edit ledgers",
-            close_changed(json!({
+            close_changed(refreshed(json!({
                 "task_claimed": true,
                 "claimed_tasks": {CLAIM_HELD: "#3"},
                 "active_task_id": null,
@@ -6412,18 +6467,472 @@ async fn task_claim_close_removes_the_closed_claim() {
                 },
                 "task_edited_file_times": {CLAIM_HELD: {"a.rs": 2.0}},
                 "task_live_edit_starts": {},
-            })),
+            }))),
             vec![
                 close_root_call("/fixture/repo"),
                 close_root_call("/fixture/repo"),
                 close_root_call("relative"),
                 close_root_call("~/fixture-root"),
+                claimed_task_call(CLAIM_HELD),
             ],
         ),
         (
             "close root resolve raised",
             ObserverResult::Failed,
             vec![close_root_call("/fixture/repo")],
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// Observer pair: the claimed-task extra-skill refresh (claimed_task_extra_skills.py:36-106,
+// :127-142). Each claim change rebuilds four variables from the stored rows of every task then
+// claimed, in claim order. The skill a task needing TDD adds is the one the host declares;
+// Python hardcodes it (:33). These tables drive it by an update to another status, which
+// refreshes and assigns nothing else (observers.py:230-235).
+
+const REFRESH_TDD: &str = "fixture-tdd";
+
+/// A refresh table case: label, declared TDD skill, held unresolvable skills, claimed tasks and
+/// the four refreshed values.
+type RefreshCase = (
+    &'static str,
+    Option<&'static str>,
+    serde_json::Value,
+    Vec<observer_reads::Read<observer_reads::TaskRow>>,
+    serde_json::Value,
+);
+
+/// The four variables a refresh assigns, in Python's order.
+fn refresh_values(
+    extras: serde_json::Value,
+    unresolvable: serde_json::Value,
+    requires_tdd: bool,
+    is_source_work: bool,
+) -> serde_json::Value {
+    json!({
+        "claimed_task_extra_skills": extras,
+        "unresolvable_claimed_task_extra_skills": unresolvable,
+        "claimed_task_requires_tdd": requires_tdd,
+        "claimed_task_is_source_work": is_source_work,
+    })
+}
+
+fn refresh_row(row: observer_reads::TaskRow) -> Vec<observer_reads::Read<observer_reads::TaskRow>> {
+    vec![observer_reads::Read::Available(row)]
+}
+
+fn refresh_labels(labels: serde_json::Value) -> observer_reads::TaskRow {
+    observer_reads::TaskRow {
+        labels: Some(labels),
+        ..Default::default()
+    }
+}
+
+fn refresh_skills(skills: serde_json::Value) -> observer_reads::TaskRow {
+    observer_reads::TaskRow {
+        additional_skills: Some(skills),
+        ..Default::default()
+    }
+}
+
+fn refresh_criteria(criteria: &str) -> observer_reads::TaskRow {
+    observer_reads::TaskRow {
+        validation_criteria: Some(criteria.into()),
+        ..Default::default()
+    }
+}
+
+/// Run each case with its tasks claimed in order, and assert every row's result and reads once.
+async fn refresh_table(cases: Vec<RefreshCase>) {
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    let mut expected: Vec<ClaimRow> = Vec::new();
+    for (label, declared, unresolvable, tasks, values) in cases {
+        let ids: Vec<String> = (0..tasks.len())
+            .map(|index| format!("fixture-task-{index}"))
+            .collect();
+        let claimed: Map<String, serde_json::Value> =
+            ids.iter().map(|id| (id.clone(), json!("#1"))).collect();
+        let held = red9c_vars(json!({
+            "claimed_tasks": claimed,
+            "unresolvable_claimed_task_extra_skills": unresolvable,
+        }));
+        let reads = observer_reads::ScriptedReads {
+            tdd_skill: declared.map(String::from),
+            tasks: ids.iter().cloned().zip(tasks).collect(),
+            ..Default::default()
+        };
+        let event = claim_event(
+            "update_task",
+            json!({"task_id": "#7", "status": "open"}),
+            json!({"success": true}),
+        );
+        let (result, calls) = claim_observe(reads, &event, &held).await;
+        observed.push((label, result, calls));
+        expected.push((
+            label,
+            close_changed(values),
+            ids.iter().map(|id| claimed_task_call(id)).collect(),
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// Extras keep first-seen order over the claims: a task's own skills, stripped, then the declared
+// TDD skill when that task needs it (:65-86). A value that is not a list lists nothing, and an
+// item that is not text is dropped (:145-148).
+#[tokio::test]
+async fn extra_skills_keep_claim_order_once() {
+    let tdd = Some(REFRESH_TDD);
+    refresh_table(vec![
+        (
+            "a task's skills, then its TDD skill, then the next task's",
+            tdd,
+            json!([]),
+            vec![
+                observer_reads::Read::Available(observer_reads::TaskRow {
+                    labels: Some(json!(["tdd:required"])),
+                    ..refresh_skills(json!([
+                        "  skill-b ",
+                        "skill-a",
+                        "skill-b",
+                        7,
+                        "",
+                        "  ",
+                        null
+                    ]))
+                }),
+                observer_reads::Read::Available(refresh_skills(json!(["skill-c", "skill-a"]))),
+            ],
+            refresh_values(
+                json!(["skill-b", "skill-a", REFRESH_TDD, "skill-c"]),
+                json!([]),
+                true,
+                false,
+            ),
+        ),
+        (
+            "the TDD skill keeps its first place",
+            tdd,
+            json!([]),
+            vec![
+                observer_reads::Read::Available(refresh_labels(json!([" tdd:required "]))),
+                observer_reads::Read::Available(refresh_skills(json!(["skill-a", REFRESH_TDD]))),
+            ],
+            refresh_values(json!([REFRESH_TDD, "skill-a"]), json!([]), true, false),
+        ),
+        (
+            "Python's whitespace is stripped",
+            tdd,
+            json!([]),
+            refresh_row(refresh_skills(json!(["\u{1f}skill-a\u{1f}", "\u{1f}"]))),
+            refresh_values(json!(["skill-a"]), json!([]), false, false),
+        ),
+        (
+            "neither value a list",
+            tdd,
+            json!([]),
+            refresh_row(observer_reads::TaskRow {
+                labels: Some(json!("tdd:required")),
+                ..refresh_skills(json!("skill-a"))
+            }),
+            refresh_values(json!([]), json!([]), false, false),
+        ),
+    ])
+    .await;
+}
+
+// What makes a claimed task need TDD (:36-51): the label, the declared skill listed or named in
+// the criteria, or one of three phrases there, in any case and by whole words.
+#[tokio::test]
+async fn extra_skills_select_tdd_from_the_task() {
+    let required = [
+        ("label", refresh_labels(json!(["other", "tdd:required"]))),
+        ("listed", refresh_skills(json!([REFRESH_TDD]))),
+        ("named", refresh_criteria("Follow FIXTURE-TDD.")),
+        ("evidence", refresh_criteria("Record TDD Evidence")),
+        (
+            "three words",
+            refresh_criteria("Red, then green; refactor last"),
+        ),
+        (
+            "failing test first",
+            refresh_criteria("A Failing Test lands before implementation"),
+        ),
+    ];
+    let not_required = [
+        ("another label", refresh_labels(json!(["tdd"]))),
+        ("two words", refresh_criteria("red then green")),
+        ("inside a word", refresh_criteria("bored green refactor")),
+        (
+            "joined by an underscore",
+            refresh_criteria("red_ green refactor"),
+        ),
+        ("failing test alone", refresh_criteria("a failing test")),
+    ];
+    let case = |(label, row): (&'static str, observer_reads::TaskRow), extras, needs_tdd| {
+        (
+            label,
+            Some(REFRESH_TDD),
+            json!([]),
+            refresh_row(row),
+            refresh_values(extras, json!([]), needs_tdd, false),
+        )
+    };
+    refresh_table(
+        required
+            .into_iter()
+            .map(|row| case(row, json!([REFRESH_TDD]), true))
+            .chain(
+                not_required
+                    .into_iter()
+                    .map(|row| case(row, json!([]), false)),
+            )
+            .collect(),
+    )
+    .await;
+}
+
+// With no TDD skill declared the label and the phrases still mark the task, nothing is added to
+// the extras, and a listed or named skill selects nothing. Python always has a name (:33).
+#[tokio::test]
+async fn extra_skills_without_a_declared_tdd_skill() {
+    refresh_table(vec![
+        (
+            "label",
+            None,
+            json!([]),
+            refresh_row(refresh_labels(json!(["tdd:required"]))),
+            refresh_values(json!([]), json!([]), true, false),
+        ),
+        (
+            "evidence",
+            None,
+            json!([]),
+            refresh_row(refresh_criteria("Record TDD Evidence")),
+            refresh_values(json!([]), json!([]), true, false),
+        ),
+        (
+            "listed",
+            None,
+            json!([]),
+            refresh_row(refresh_skills(json!([REFRESH_TDD]))),
+            refresh_values(json!([REFRESH_TDD]), json!([]), false, false),
+        ),
+        (
+            "named",
+            None,
+            json!([]),
+            refresh_row(refresh_criteria("Follow fixture-tdd.")),
+            refresh_values(json!([]), json!([]), false, false),
+        ),
+    ])
+    .await;
+}
+
+// Held unresolvable skills come first and stay only while still an extra; an extra that is not
+// an instruction identity can never load, so it joins them (:88-93).
+#[tokio::test]
+async fn extra_skills_carry_the_unresolvable_ones() {
+    refresh_table(vec![
+        (
+            "held and malformed",
+            Some(REFRESH_TDD),
+            json!(["Bad Name", "gone-skill", " skill-a ", 7]),
+            refresh_row(refresh_skills(json!([
+                "skill-a",
+                "skill-b:notes.md",
+                "Bad Name",
+                "skill-b:references/ok.md",
+            ]))),
+            refresh_values(
+                json!([
+                    "skill-a",
+                    "skill-b:notes.md",
+                    "Bad Name",
+                    "skill-b:references/ok.md",
+                ]),
+                json!(["Bad Name", "skill-a", "skill-b:notes.md"]),
+                false,
+                false,
+            ),
+        ),
+        (
+            "held value not a list",
+            Some(REFRESH_TDD),
+            json!("skill-a"),
+            refresh_row(refresh_skills(json!(["skill-a", "Bad Name"]))),
+            refresh_values(
+                json!(["skill-a", "Bad Name"]),
+                json!(["Bad Name"]),
+                false,
+                false,
+            ),
+        ),
+        (
+            "declared name malformed",
+            Some("Fixture TDD"),
+            json!([]),
+            refresh_row(refresh_labels(json!(["tdd:required"]))),
+            refresh_values(json!(["Fixture TDD"]), json!(["Fixture TDD"]), true, false),
+        ),
+    ])
+    .await;
+}
+
+// A claimed code, refactor or test task is source work (:32, :74-76). A task that is gone or
+// whose read raised is skipped and the others still count (:66-68, :127-142).
+#[tokio::test]
+async fn extra_skills_mark_source_work_and_skip_unread_tasks() {
+    let mut cases: Vec<RefreshCase> = [
+        ("code", Some("code"), true),
+        ("refactor", Some("refactor"), true),
+        ("test", Some("test"), true),
+        ("padded and capitalized", Some(" Code "), true),
+        ("docs", Some("docs"), false),
+        ("no category", None, false),
+    ]
+    .into_iter()
+    .map(|(label, category, is_source_work)| {
+        (
+            label,
+            Some(REFRESH_TDD),
+            json!([]),
+            refresh_row(observer_reads::TaskRow {
+                category: category.map(String::from),
+                ..Default::default()
+            }),
+            refresh_values(json!([]), json!([]), false, is_source_work),
+        )
+    })
+    .collect();
+    cases.push((
+        "gone and unreadable tasks",
+        Some(REFRESH_TDD),
+        json!([]),
+        vec![
+            observer_reads::Read::Missing,
+            observer_reads::Read::Unavailable,
+            observer_reads::Read::Available(observer_reads::TaskRow {
+                category: Some("code".into()),
+                ..refresh_skills(json!(["skill-a"]))
+            }),
+        ],
+        refresh_values(json!(["skill-a"]), json!([]), false, true),
+    ));
+    refresh_table(cases).await;
+}
+
+// The refresh on an update needs only a truthy `claimed_tasks` and any status but in_progress,
+// an absent one included (observers.py:230-235). A truthy value that is not a mapping claims
+// nothing, so nothing is read (claimed_task_extra_skills.py:64).
+#[tokio::test]
+async fn extra_skills_refresh_on_an_update_without_a_status() {
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, claimed) in [
+        ("held claim", json!({CLAIM_HELD: "#3"})),
+        ("not a mapping", json!([CLAIM_HELD])),
+    ] {
+        let reads = observer_reads::ScriptedReads {
+            tasks: [(
+                CLAIM_HELD.to_string(),
+                observer_reads::Read::Available(refresh_skills(json!(["skill-a"]))),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let event = claim_event("update_task", json!({"task_id": "#3"}), json!({}));
+        let held = red9c_vars(json!({"claimed_tasks": claimed}));
+        let (result, calls) = claim_observe(reads, &event, &held).await;
+        observed.push((label, result, calls));
+    }
+    let expected: Vec<ClaimRow> = vec![
+        (
+            "held claim",
+            close_changed(refresh_values(json!(["skill-a"]), json!([]), false, false)),
+            vec![claimed_task_call(CLAIM_HELD)],
+        ),
+        (
+            "not a mapping",
+            close_changed(refresh_values(json!([]), json!([]), false, false)),
+            vec![],
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// The reconcile refreshes last (observers.py:388) and, like its other keys, assigns only the
+// values that differ from the held ones (workflows/hooks.py:838-842).
+#[tokio::test]
+async fn claimed_tasks_refresh_assigns_changed_extras() {
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, held_extras, written) in [
+        (
+            "stale extras",
+            refresh_values(json!(["skill-old"]), json!([]), false, false),
+            json!({
+                "claimed_task_extra_skills": ["skill-a"],
+                "claimed_task_is_source_work": true,
+            }),
+        ),
+        (
+            "current extras",
+            refresh_values(json!(["skill-a"]), json!([]), false, true),
+            json!({}),
+        ),
+    ] {
+        let mut held = claimed_held(json!({
+            "claimed_tasks": {"fixture-task-own": "#1"},
+            "task_claimed": true,
+        }));
+        held.extend(red9c_vars(held_extras));
+        let own = observer_reads::TaskRow {
+            additional_skills: Some(json!(["skill-a"])),
+            category: Some("code".into()),
+            ..claimed_task("fixture-task-own", Some(&claimed_owner()), false)
+        };
+        let (result, calls) = claimed_reconcile(claimed_reads(vec![own]), &held).await;
+        observed.push((label.into(), result, calls));
+        expected.push((
+            label.into(),
+            claimed_result(written),
+            vec![
+                observer_reads::ReadCall::TaskLinks,
+                claimed_task_call("fixture-task-own"),
+                claimed_task_call("fixture-task-own"),
+            ],
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// Born passing: an update that reports an error returns before the refresh (observers.py:
+// 189-194), and an update to in_progress whose ref does not resolve returns without one
+// (:236-252), so neither refreshes a held claim.
+#[tokio::test]
+async fn extra_skills_born_passing_controls() {
+    let held = red9c_vars(json!({"claimed_tasks": {CLAIM_HELD: "#3"}}));
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, status, output) in [
+        ("error output", "open", json!({"error": "fixture failure"})),
+        ("unresolved ref", "in_progress", json!({"success": true})),
+    ] {
+        let event = claim_event(
+            "update_task",
+            json!({"task_id": "#7", "status": status}),
+            output,
+        );
+        let (result, calls) = claim_observe(Default::default(), &event, &held).await;
+        observed.push((label, result, calls));
+    }
+    let expected: Vec<ClaimRow> = vec![
+        ("error output", ObserverResult::Unchanged, vec![]),
+        (
+            "unresolved ref",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
         ),
     ];
     assert_eq!(observed, expected);
