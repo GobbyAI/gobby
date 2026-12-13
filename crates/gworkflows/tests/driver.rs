@@ -266,6 +266,38 @@ async fn native_driver_binds_argument_only_condition_helpers() {
 }
 
 #[tokio::test]
+async fn native_driver_renders_argument_only_template_helpers() {
+    let probe = Arc::new(Probe::default());
+    let rule = marker(
+        210,
+        "template-display",
+        &[],
+        json!({"effects": [{
+            "type": "set_display_content",
+            "template": "{{ 'indexed' if shell_command_invokes_gcode(command='gcode outline fixture.rs') else 'unindexed' }}"
+        }]}),
+    );
+    let driver = subject(
+        vec![rule],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe)),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    let result = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(121)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("fixture pass");
+    assert_eq!(result.response.display_content.as_deref(), Some("indexed"));
+}
+
+#[tokio::test]
 async fn completed_pass_persists_note_and_counts_once() {
     let probe = Arc::new(Probe::default());
     let driver = subject(
