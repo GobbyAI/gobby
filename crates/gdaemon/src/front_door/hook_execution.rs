@@ -230,6 +230,7 @@ impl HookExecution {
                 event: &mut event,
                 session_id,
                 project: PassProject::Project(project),
+                checkout_origin: delivery.scope,
                 tool_classes: &pass.tool_classes,
                 deadline: delivery.deadline,
                 admission: &mut *delivery.admission,

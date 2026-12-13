@@ -415,6 +415,28 @@ async fn response_and_effect_plan_preserve_aggregation_and_fields() {
 }
 
 #[tokio::test]
+async fn rule_template_awaits_a_helper_using_current_pass_state() {
+    let mut repo = Repository::new(vec![row(
+        1,
+        "fixture-template-host",
+        10,
+        None,
+        json!({"event": "before_tool", "effects": [
+            {"type": "set_variable", "variable": "fixture_status", "value": "ready"},
+            {"type": "set_display_content", "template": "Status: {{ fixture_read_current('fixture_status') }}"}
+        ]}),
+    )]);
+    let result = subject()
+        .evaluate(&mut repo, &PassInput::default())
+        .await
+        .expect("fixture pass");
+    assert_eq!(
+        result.response.display_content.as_deref(),
+        Some("Status: ready")
+    );
+}
+
+#[tokio::test]
 async fn complete_assistant_value_reaches_observational_rule() {
     let mut repo = Repository::new(vec![row(
         1,
