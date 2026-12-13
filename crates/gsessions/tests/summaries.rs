@@ -592,6 +592,8 @@ fn summary_git_state_follows_the_workspace() -> Result<()> {
     let clean = repo("clean")?;
     let dirty = repo("dirty")?;
     fs::write(dirty.join("notes.txt"), "one\ntwo\nthree\n")?;
+    let nested = dirty.join("nested");
+    fs::create_dir(&nested)?;
     let restored = repo("restored")?;
     fs::write(restored.join("notes.txt"), "staged\n")?;
     git(&restored, &["add", "."], None)?;
@@ -665,11 +667,28 @@ fn summary_git_state_follows_the_workspace() -> Result<()> {
         // Python reads the empty path list as no limit and sends the whole workspace's diff.
         GitCase {
             label: "every path outside the workspace",
-            workspace: dirty,
+            workspace: dirty.clone(),
             files: vec![text(folder.path().join("outside.txt"))],
             status: String::new(),
             changes: String::new(),
             diff: String::new(),
+        },
+        // Git accepts these paths, because the repository is larger than the workspace.
+        GitCase {
+            label: "parent folder of the workspace",
+            workspace: nested.clone(),
+            files: vec!["../notes.txt".into(), text(nested.join("../notes.txt"))],
+            status: String::new(),
+            changes: String::new(),
+            diff: String::new(),
+        },
+        GitCase {
+            label: "parent folder inside the workspace",
+            workspace: dirty,
+            files: vec!["nested/../notes.txt".into()],
+            status: " M notes.txt".into(),
+            changes: "Modified/Deleted:\nM\tnotes.txt".into(),
+            diff: dirty_diff.into(),
         },
         GitCase {
             label: "staged, then restored on disk",
