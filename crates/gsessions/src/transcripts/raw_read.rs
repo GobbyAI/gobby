@@ -311,7 +311,7 @@ impl ConfiningRoots {
 }
 
 /// `root` resolved, or `None` when it names a link or no folder. Links above it are followed.
-fn resolve_root(root: &Path) -> io::Result<Option<PathBuf>> {
+pub(crate) fn resolve_root(root: &Path) -> io::Result<Option<PathBuf>> {
     // Rebuilt from its components, since a trailing separator makes the stat follow a link.
     let named = root.components().collect::<PathBuf>().symlink_metadata()?;
     let resolved = root.canonicalize()?;
@@ -319,15 +319,15 @@ fn resolve_root(root: &Path) -> io::Result<Option<PathBuf>> {
     Ok((named.is_dir() && same).then_some(resolved))
 }
 
-/// A recorded transcript that resolved inside a transcript root, its folder held.
-struct ConfinedPrimary {
+/// A transcript that resolved inside a transcript root, its folder held.
+pub(crate) struct ConfinedPrimary {
     path: PathBuf,
     roots: ConfiningRoots,
     folder: Arc<HeldFolder>,
 }
 
 impl ConfinedPrimary {
-    fn new(path: PathBuf, roots: &[PathBuf]) -> Result<Self, TranscriptReferenceError> {
+    pub(crate) fn new(path: PathBuf, roots: &[PathBuf]) -> Result<Self, TranscriptReferenceError> {
         let roots = ConfiningRoots::new(roots);
         roots.confine(&resolve_path(&path)?)?;
         let folder = Arc::new(roots.hold(&resolve_parent(&path)?)?);
@@ -338,6 +338,30 @@ impl ConfinedPrimary {
         })
     }
 
+    pub(crate) fn file(&self) -> TranscriptFile<'_> {
+        TranscriptFile {
+            path: &self.path,
+            folder: Some(&self.folder),
+        }
+    }
+
+    pub(crate) fn open(&self) -> Result<File, TranscriptReferenceError> {
+        self.file().open().map_err(reference_error)
+    }
+
+    /// Whether the name is a regular file with one link. One that cannot be read still is.
+    pub(crate) fn is_live(&self) -> bool {
+        self.file().open().map_or_else(
+            |error| {
+                !matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                )
+            },
+            |_| true,
+        )
+    }
+
     /// The primary's supplementals, found through its held folder and confined to the same
     /// roots.
     fn supplementals(&self, source: &str) -> Result<Vec<PathBuf>, TranscriptReferenceError> {
@@ -346,11 +370,7 @@ impl ConfinedPrimary {
         }
         match source {
             "claude" => self.subagents(),
-            "droid" => Ok(droid_parents(TranscriptFile {
-                path: &self.path,
-                folder: Some(&self.folder),
-            })
-            .unwrap_or_default()),
+            "droid" => Ok(droid_parents(self.file()).unwrap_or_default()),
             _ => Ok(Vec::new()),
         }
     }

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::gzip_seek::{
     GzipBlockIndex, GzipReader, PositionedLine, load_gzip_block_index_for, visit_gzip_lines,
 };
-use super::index::build_index;
+use super::index::build_index_with_clock;
 use super::normalize::normalize_transcript_records;
 use super::parser::{CliFormat, TranscriptParser};
 use super::protocol::{ParsedMessage, TranscriptRecord};
@@ -42,8 +42,17 @@ pub fn strict_live_counts(
     stored_source: Option<&str>,
     session_id: &str,
 ) -> TranscriptCounts {
+    live_counts(path.into(), stored_source, session_id)
+}
+
+/// [`strict_live_counts`] over a transcript whose folder may be held.
+pub(crate) fn live_counts(
+    transcript: TranscriptFile<'_>,
+    stored_source: Option<&str>,
+    session_id: &str,
+) -> TranscriptCounts {
     let read = || -> io::Result<TranscriptCounts> {
-        let mut file = BufReader::new(open_regular_io(path)?);
+        let mut file = BufReader::new(transcript.open()?);
         let mut sample = Vec::new();
         let mut bytes = Vec::new();
         for _ in 0..64 {
@@ -53,9 +62,10 @@ pub fn strict_live_counts(
             sample.push(strict_text(&bytes)?.to_owned());
         }
         let refs: Vec<_> = sample.iter().map(String::as_str).collect();
-        let source = resolve_effective_source(stored_source, Some(path), &refs)
+        let source = resolve_effective_source(stored_source, Some(transcript.path), &refs)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        let index = build_index(path, cli_format(&source.effective), session_id)?;
+        let format = cli_format(&source.effective);
+        let index = build_index_with_clock(transcript, format, session_id, Utc::now)?;
         Ok(TranscriptCounts {
             raw_record_count: index.raw_record_count,
             parsed_message_count: index.parsed_message_count,

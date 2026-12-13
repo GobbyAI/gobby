@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gobby_core::files_home::held_folder::HeldFolder;
 
 use super::{
-    PublishOps, RestoreError, StdPublishOps, hold_or_create, rename_unsupported, restore_transcript,
+    PublishOps, RestoreError, StdPublishOps, Target, rename_unsupported, restore_transcript,
 };
 use crate::transcripts::gzip_seek::write_blocked_gzip;
 
@@ -124,6 +124,32 @@ fn a_parent_step_after_a_missing_folder_creates_nothing() {
     assert_eq!(leftovers(temp.path(), &ARCHIVE_FILES), Vec::<String>::new());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_target_is_located_by_its_transcript_folder() {
+    let temp = tempdir();
+    let [present, absent, linked, dangling] =
+        ["present", "absent", "linked", "dangling"].map(|name| temp.path().join(name));
+    fs::create_dir(&present).expect("present folder");
+    std::os::unix::fs::symlink(&present, &linked).expect("linked folder");
+    std::os::unix::fs::symlink(temp.path().join("gone"), &dangling).expect("dangling folder");
+    let located = |root: &PathBuf, destination: &str| {
+        Target::locate(
+            &temp.path().join(destination),
+            Some(std::slice::from_ref(root)),
+        )
+        .is_ok()
+    };
+    assert!(located(&present, "present/new/restored.jsonl"));
+    assert!(located(&absent, "absent/new/restored.jsonl"));
+    assert!(!located(&absent, "absent-too/restored.jsonl"));
+    assert!(!located(&absent, "present/restored.jsonl"));
+    assert!(!located(&linked, "linked/restored.jsonl"));
+    assert!(!located(&dangling, "dangling/restored.jsonl"));
+    assert!(!located(&present, "present/new/../../other/restored.jsonl"));
+    assert!(!absent.exists());
+}
+
 /// Renames that fail for any reason but an unsupported filesystem.
 struct RenameFails;
 
@@ -213,7 +239,8 @@ fn a_failed_fallback_copy_removes_the_destination_it_created() {
     let staged = temp.path().join("staged");
     fs::create_dir(&staged).expect("staged directory");
     let destination = temp.path().join("restored.jsonl");
-    let folder = hold_or_create(temp.path()).expect("hold the folder");
+    let resolved = temp.path().canonicalize().expect("resolve the folder");
+    let folder = HeldFolder::hold(&resolved).expect("hold the folder");
     let copied = StdPublishOps.copy_new(&folder, "staged".as_ref(), "restored.jsonl".as_ref());
     assert!(copied.is_err());
     assert!(!destination.exists());
@@ -302,7 +329,8 @@ fn the_fallback_copy_is_readable_only_by_its_owner() {
     let staged = temp.path().join("staged");
     fs::write(&staged, TEXT).expect("staged");
     let destination = temp.path().join("restored.jsonl");
-    let folder = hold_or_create(temp.path()).expect("hold the folder");
+    let resolved = temp.path().canonicalize().expect("resolve the folder");
+    let folder = HeldFolder::hold(&resolved).expect("hold the folder");
     StdPublishOps
         .copy_new(&folder, "staged".as_ref(), "restored.jsonl".as_ref())
         .expect("copied");

@@ -21,17 +21,17 @@ use uuid::Uuid;
 
 use crate::model::SessionRow;
 use crate::refs::python_uuid;
-use crate::transcript_restore::{RestoreError, RestoreOutcome, StdPublishOps, restore_transcript};
+use crate::transcript_restore::{RestoreError, RestoreOutcome, StdPublishOps, Target};
 use crate::transcript_store::literal_row;
 use crate::transcripts::index::{build_index, build_index_with_clock};
 use crate::transcripts::paths::{
     DiscoveryContext, DiscoveryOptions, TranscriptFolders, find_transcript_on_disk,
 };
 use crate::transcripts::raw_read::{
-    TranscriptFile, TranscriptReference, TranscriptReferenceError, TranscriptRoots,
-    archive_file_name, archive_lines, open_regular_io, regular_file_metadata,
+    ConfinedPrimary, TranscriptFile, TranscriptReference, TranscriptReferenceError,
+    TranscriptRoots, archive_file_name, archive_lines, open_regular_io, regular_file_metadata,
 };
-use crate::transcripts::reader::{TranscriptCounts, cli_format, strict_live_counts};
+use crate::transcripts::reader::{TranscriptCounts, cli_format, live_counts};
 use crate::transcripts::render::RenderedMessage;
 use crate::transcripts::source::resolve_effective_source;
 use crate::transcripts::window::{WindowOrder, WindowRequest, render_indexed_window};
@@ -147,17 +147,51 @@ impl Owned {
         fs::create_dir_all(&self.archive_root)
     }
 
-    /// Restore the archive to `destination`, creating the root first.
-    pub(crate) async fn restore(
+    /// The transcript folders. Without a user home there are none, so nothing is inside them.
+    fn roots(&self) -> Vec<PathBuf> {
+        self.folders
+            .as_ref()
+            .map_or_else(Vec::new, TranscriptFolders::roots)
+    }
+
+    /// Holds the folder of the transcript `path` when it resolves inside a transcript folder.
+    pub(crate) fn confine(&self, path: &Path) -> Result<ConfinedPrimary, TranscriptReferenceError> {
+        ConfinedPrimary::new(path.to_path_buf(), &self.roots())
+    }
+
+    /// Restore the archive to the recorded path `destination`, which must lie inside a
+    /// transcript folder.
+    pub(crate) async fn restore_recorded(
         self,
         host: &TranscriptHost,
         destination: PathBuf,
     ) -> Result<RestoreOutcome, RestoreError> {
+        let roots = self.roots();
+        self.restore(host, destination, Some(roots)).await
+    }
+
+    /// Restore the archive to `destination`, a path an operator chose.
+    pub(crate) async fn restore_chosen(
+        self,
+        host: &TranscriptHost,
+        destination: PathBuf,
+    ) -> Result<RestoreOutcome, RestoreError> {
+        self.restore(host, destination, None).await
+    }
+
+    /// The destination is refused before anything is created.
+    async fn restore(
+        self,
+        host: &TranscriptHost,
+        destination: PathBuf,
+        roots: Option<Vec<PathBuf>>,
+    ) -> Result<RestoreOutcome, RestoreError> {
         let archive = self.archive_file();
         host.blocking(move || {
+            let target = Target::locate(&destination, roots.as_deref())?;
             self.create_root().map_err(RestoreError::Io)?;
             let archive = archive.ok_or(RestoreError::ArchiveMissing)?;
-            restore_transcript(&archive, &destination, &StdPublishOps)
+            target.restore(&archive, &StdPublishOps)
         })
         .await
         .map_err(RestoreError::Io)?
@@ -228,13 +262,13 @@ fn missing_status(session_id: &str) -> Value {
 }
 
 fn inspect(owned: &Owned, session_id: &str) -> Value {
-    let live = live_path(&owned.row, owned.folders.as_ref());
+    let live = live_transcript(owned);
     let archive = owned
         .archive_file()
         .filter(|path| regular_file_metadata(path).is_some());
     let source = owned.row.source.as_str();
     let counts = match (&live, &archive) {
-        (Some(path), _) => strict_live_counts(path, Some(source), session_id),
+        (Some(live), _) => live_counts(live.file(), Some(source), session_id),
         (None, Some(path)) => archive_counts(path, source, session_id),
         (None, None) => TranscriptCounts::default(),
     };
@@ -249,15 +283,17 @@ fn inspect(owned: &Owned, session_id: &str) -> Value {
 
 /// The recorded live transcript, else one re-derived on disk. A re-derived path counts only
 /// when it resolves to a regular file, and it is not persisted: Compare mode runs this read
-/// too and must not write.
-fn live_path(row: &SessionRow, folders: Option<&TranscriptFolders>) -> Option<PathBuf> {
+/// too and must not write. Either counts only inside the transcript folders.
+fn live_transcript(owned: &Owned) -> Option<ConfinedPrimary> {
+    let row = &owned.row;
+    let live = |path: &Path| owned.confine(path).ok().filter(ConfinedPrimary::is_live);
     let recorded = row
         .transcript_path
         .as_deref()
         .filter(|path| !path.is_empty() && *path != MISSING_TRANSCRIPT_PATH)
-        .map(PathBuf::from);
-    if let Some(path) = recorded.filter(|path| regular_file_metadata(path).is_some()) {
-        return Some(path);
+        .and_then(|path| live(Path::new(path)));
+    if recorded.is_some() {
+        return recorded;
     }
     let source = Some(row.source.as_str())
         .filter(|source| !source.is_empty())
@@ -267,10 +303,11 @@ fn live_path(row: &SessionRow, folders: Option<&TranscriptFolders>) -> Option<Pa
         cwd: None,
         max_age_days: RECOVERY_MAX_AGE_DAYS,
     };
-    let derived = find_transcript_on_disk(folders?, source, &row.external_id, options)
+    let folders = owned.folders.as_ref()?;
+    let derived = find_transcript_on_disk(folders, source, &row.external_id, options)
         .ok()
         .flatten()?;
-    regular_file_metadata(&derived).map(|_| derived)
+    live(&derived)
 }
 
 fn archive_counts(path: &Path, stored_source: &str, session_id: &str) -> TranscriptCounts {

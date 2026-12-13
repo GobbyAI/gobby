@@ -1,12 +1,13 @@
 //! Pool-free transcript restore: decompress a session's archive beside its destination and
 //! publish it without replacing anything already there.
 //!
-//! The order is fixed: destination refusals, archive lookup, missing parent directories,
-//! staging, publication. Owner and caller authority are checked by the transport before
-//! this module touches a path. The destination's folder is held before anything is written,
-//! and every write names an entry in it. Publication renames the staged file to the
-//! destination, which fails when the destination exists, and falls back to an exclusive copy
-//! only when the filesystem does not support that rename.
+//! The order is fixed: destination folder lookup and confinement, destination refusals,
+//! archive lookup, missing parent directories, staging, publication. Owner and caller
+//! authority are checked by the transport before this module touches a path. The
+//! destination's folder is held before anything is written, and every write names an entry
+//! in it. Publication renames the staged file to the destination, which fails when the
+//! destination exists, and falls back to an exclusive copy only when the filesystem does not
+//! support that rename.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -18,7 +19,7 @@ use uuid::Uuid;
 
 use crate::transcripts::archive::decompress_archive;
 use crate::transcripts::gzip_seek::{DEFAULT_BLOCK_SIZE, write_blocked_gzip};
-use crate::transcripts::raw_read::{archive_file_name, held_error, open_regular_io};
+use crate::transcripts::raw_read::{archive_file_name, held_error, open_regular_io, resolve_root};
 
 /// The two filesystem calls publication makes, so a test can inject a filesystem without
 /// a no-replace rename, a racing writer or a failing copy.
@@ -129,26 +130,69 @@ pub fn restore_transcript(
     destination: &Path,
     ops: &impl PublishOps,
 ) -> Result<RestoreOutcome, RestoreError> {
-    refuse_destination(destination)?;
-    let source = open_regular_io(archive).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => RestoreError::ArchiveMissing,
-        _ => RestoreError::Io(error),
-    })?;
-    let destination = std::path::absolute(destination).map_err(RestoreError::Io)?;
-    let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
-        return Err(RestoreError::Io(io::ErrorKind::InvalidInput.into()));
-    };
-    let folder = hold_or_create(parent).map_err(RestoreError::Io)?;
-    let staged = Staged::create(&folder, name)?;
-    let bytes = staged.fill(source)?;
-    staged.publish(name, ops)?;
-    Ok(RestoreOutcome { bytes })
+    Target::locate(destination, None)?.restore(archive, ops)
 }
 
-/// Holds the folder at the absolute path `path`, creating what is missing of it. Links in the
-/// part that exists are followed before it is held. The rest is created by name below it, so a
-/// `..` there is refused before anything is created.
-fn hold_or_create(path: &Path) -> io::Result<HeldFolder> {
+/// Where a restore writes: the deepest folder that exists, held, and what is missing below it.
+pub(crate) struct Target {
+    path: PathBuf,
+    existing: HeldFolder,
+    missing: Vec<OsString>,
+    name: OsString,
+}
+
+impl Target {
+    /// Finds `destination` without creating anything. With `roots`, one outside them all is
+    /// refused.
+    pub(crate) fn locate(
+        destination: &Path,
+        roots: Option<&[PathBuf]>,
+    ) -> Result<Self, RestoreError> {
+        let path = std::path::absolute(destination).map_err(RestoreError::Io)?;
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(RestoreError::Io(io::ErrorKind::InvalidInput.into()));
+        };
+        let (existing, missing) = resolve_existing(parent).map_err(RestoreError::Io)?;
+        let resolved = existing.join(missing.iter().collect::<PathBuf>());
+        if roots.is_some_and(|roots| !roots.iter().any(|root| is_inside(&resolved, root))) {
+            return Err(RestoreError::UnsafeDestination);
+        }
+        let existing =
+            HeldFolder::hold(&existing).map_err(|error| RestoreError::Io(held_error(error)))?;
+        let name = name.to_os_string();
+        Ok(Self {
+            path,
+            existing,
+            missing,
+            name,
+        })
+    }
+
+    pub(crate) fn restore(
+        self,
+        archive: &Path,
+        ops: &impl PublishOps,
+    ) -> Result<RestoreOutcome, RestoreError> {
+        refuse_destination(&self.path)?;
+        let source = open_regular_io(archive).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => RestoreError::ArchiveMissing,
+            _ => RestoreError::Io(error),
+        })?;
+        let folder = self
+            .missing
+            .iter()
+            .try_fold(self.existing, |folder, name| folder.create_folder(name))
+            .map_err(|error| RestoreError::Io(held_error(error)))?;
+        let staged = Staged::create(&folder, &self.name)?;
+        let bytes = staged.fill(source)?;
+        staged.publish(&self.name, ops)?;
+        Ok(RestoreOutcome { bytes })
+    }
+}
+
+/// The deepest folder of the absolute path `path` that exists, its links followed, and the
+/// names missing below it. The names are created one by one, so a `..` there is refused.
+fn resolve_existing(path: &Path) -> io::Result<(PathBuf, Vec<OsString>)> {
     let mut existing = path;
     let mut missing = Vec::new();
     let resolved = loop {
@@ -157,18 +201,31 @@ fn hold_or_create(path: &Path) -> io::Result<HeldFolder> {
                 let (Some(above), Some(name)) = (existing.parent(), existing.file_name()) else {
                     return Err(io::ErrorKind::InvalidInput.into());
                 };
-                missing.push(name);
+                missing.push(name.to_os_string());
                 existing = above;
             }
             resolved => break resolved?,
         }
     };
-    HeldFolder::hold(&resolved)
-        .and_then(|held| {
-            let mut names = missing.iter().rev();
-            names.try_fold(held, |folder, name| folder.create_folder(name))
-        })
-        .map_err(held_error)
+    missing.reverse();
+    Ok((resolved, missing))
+}
+
+/// Whether `resolved` is inside the transcript folder `root`. A root that is a link holds
+/// nothing, even when its target is missing. One that does not exist holds what a restore
+/// would create in it.
+fn is_inside(resolved: &Path, root: &Path) -> bool {
+    // Rebuilt from its components, since a trailing separator makes the check follow a link.
+    let linked = root.components().collect::<PathBuf>().is_symlink();
+    let root = match resolve_root(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !linked => {
+            std::path::absolute(root)
+                .and_then(|root| resolve_existing(&root))
+                .map(|(existing, missing)| Some(existing.join(missing.iter().collect::<PathBuf>())))
+        }
+        root => root,
+    };
+    matches!(root, Ok(Some(root)) if resolved.starts_with(&root))
 }
 
 /// Refuse an existing, symbolic-link or non-regular destination. A dangling symbolic link
