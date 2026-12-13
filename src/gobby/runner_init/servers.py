@@ -744,7 +744,9 @@ def _bind_proxy_frame_opener(runner: GobbyRunner) -> None:
             raise HostUnavailableError("gterm host unavailable")
         path = locator.host_socket or str(frames_socket_path(host.socket_dir))
         reader, writer = await asyncio.open_unix_connection(path)
-        return FrameClient(reader, writer)
+        return FrameClient(
+            reader, writer, attach_ack_timeout_seconds=host.config.frame_attach_ack_timeout_seconds
+        )
 
     server.open_proxy_frame = open_proxy_frame
 

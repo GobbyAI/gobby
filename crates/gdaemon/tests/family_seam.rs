@@ -680,6 +680,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "cron",
             "code_index",
             "health",
+            "hooks",
             "obs",
             "projects",
             "providers",
@@ -688,7 +689,9 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "sessions",
             "source_control",
             "startup_progress",
+            "templates",
             "terminal_ws",
+            "webhooks",
             "ui",
         ]
     );
@@ -804,6 +807,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "projects",
             "source_control",
             "ui",
+            "webhooks",
             "ws_native"
         ]
     );
@@ -823,6 +827,7 @@ fn families_list_holds_no_surface() {
             "cron",
             "code_index",
             "health",
+            "hooks",
             "obs",
             "projects",
             "providers",
@@ -831,8 +836,10 @@ fn families_list_holds_no_surface() {
             "sessions",
             "source_control",
             "startup_progress",
+            "templates",
             "terminal_ws",
             "ui",
+            "webhooks",
         ]
     );
 }
@@ -1328,6 +1335,7 @@ fn activation_plan_excludes_surfaces() {
             "cron",
             "code_index",
             "health",
+            "hooks",
             "obs",
             "projects",
             "providers",
@@ -1336,7 +1344,9 @@ fn activation_plan_excludes_surfaces() {
             "sessions",
             "source_control",
             "startup_progress",
+            "templates",
             "terminal_ws",
+            "webhooks",
             "ui",
         ],
         "no surface is activated"
@@ -1381,6 +1391,7 @@ async fn composition_preserves_startup() {
             "cron",
             "code_index",
             "health",
+            "hooks",
             "obs",
             "projects",
             "providers",
@@ -1389,7 +1400,9 @@ async fn composition_preserves_startup() {
             "sessions",
             "source_control",
             "startup_progress",
+            "templates",
             "terminal_ws",
+            "webhooks",
             "ui",
         ],
         "projects sits at its sorted place without a pool"
@@ -1419,6 +1432,7 @@ async fn composition_preserves_startup() {
                 "cron",
                 "code_index",
                 "health",
+                "hooks",
                 "obs",
                 "projects",
                 "providers",
@@ -1427,7 +1441,9 @@ async fn composition_preserves_startup() {
                 "sessions",
                 "source_control",
                 "startup_progress",
+                "templates",
                 "terminal_ws",
+                "webhooks",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.
                 "ui",
@@ -1643,6 +1659,14 @@ fn serve_builds_families_through_the_registry_and_shares_the_pool() {
             "serve.rs still composes families with {gone}"
         );
     }
+}
+
+/// A source check: no test can read the context a running serve builds.
+#[test]
+fn serve_binds_the_production_codex_observations_once() {
+    let serve = production_text(include_str!("../src/serve.rs"));
+
+    assert_eq!(serve.matches("session_codex_observations(").count(), 1);
 }
 
 #[test]

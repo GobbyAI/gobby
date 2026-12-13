@@ -7,7 +7,9 @@ use chrono::Utc;
 use gobby_core::admission::py_strip;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
-use gobby_core::session_variables::{SessionVariableError, load_defaults, mutate_in};
+use gobby_core::session_variables::{
+    SessionVariableError, decode_default_value, load_defaults, mutate_in,
+};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -37,7 +39,7 @@ const SKILL_LISTS: [&str; 3] = [
     "additional_skills",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLES`: only trusted runtime code writes these.
-pub const RESERVED: [&str; 33] = [
+pub const RESERVED: [&str; 39] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
@@ -71,6 +73,12 @@ pub const RESERVED: [&str; 33] = [
     "tool_block_pending",
     "turn_interrupt_initiated",
     "unlocked_tools",
+    "_agent_blocked_tools",
+    "_agent_blocked_mcp_tools",
+    "is_subagent",
+    "subagent_count",
+    "is_spawned_agent",
+    "_enforcement_denial_counts",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLE_PREFIXES`.
 pub const RESERVED_PREFIXES: [&str; 4] = [
@@ -94,7 +102,13 @@ pub struct VariableWrite<'a> {
 }
 
 /// Python's `AgentStepInstanceMutation` lock target.
-struct StepInstanceMutation(Uuid);
+pub struct StepInstanceMutation(Uuid);
+
+impl StepInstanceMutation {
+    pub fn new(session_id: Uuid) -> Self {
+        Self(session_id)
+    }
+}
 
 impl LockTarget for StepInstanceMutation {
     fn priority(&self) -> i32 {
@@ -143,9 +157,49 @@ pub async fn stored_or_default(
     Ok(layered(txn, session_id).await?.remove(name))
 }
 
+/// Read the effective agent role and check session ownership in one snapshot.
+pub async fn effective_agent_role(
+    pool: &Pool,
+    session_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<Option<Value>, DomainError> {
+    let client = pool.get().await.map_err(DomainError::internal)?;
+    let row = client
+        .query_opt(
+            "SELECT stored.variables -> $3::text IS NULL AS from_default,
+                    COALESCE(stored.variables -> $3::text, role_default.default_value) AS role
+             FROM sessions AS session_row
+             LEFT JOIN session_variables AS stored ON stored.session_id = session_row.id
+             LEFT JOIN LATERAL (
+                 SELECT default_value FROM session_variable_defaults
+                 WHERE name = $3 AND enabled AND deleted_at IS NULL
+                   AND (project_id = session_row.project_id OR project_id IS NULL)
+                 ORDER BY project_id IS NULL LIMIT 1
+             ) AS role_default ON stored.variables -> $3::text IS NULL
+             WHERE session_row.id = $1 AND ($2::uuid IS NULL OR session_row.project_id = $2)",
+            &[&session_id, &project_id, &AGENT_TYPE],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let from_default: bool = row.try_get("from_default").map_err(DomainError::internal)?;
+    let role: Option<Value> = row.try_get("role").map_err(DomainError::internal)?;
+    Ok(role
+        .map(|value| {
+            if from_default {
+                decode_default_value(value)
+            } else {
+                value
+            }
+        })
+        .filter(|value| !value.is_null()))
+}
+
 /// The session's step variables over the defaults of its definition's current step workflow,
 /// or none without a step instance. A disabled instance reads its stored variables only.
-pub(crate) async fn step_variables(
+pub async fn step_variables(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<Map<String, Value>>, TransactionError> {

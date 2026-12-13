@@ -61,6 +61,7 @@
       "S-COND-ERR-NONBLOCK",
       "S-DEADLINE",
       "S-DUP-BEFORE",
+      "S-EFFECT-WHEN",
       "S-F4-RECHECK-BLOCK",
       "S-F4-RECHECK-ONCE",
       "S-FAM-BINDING-ALLOW",

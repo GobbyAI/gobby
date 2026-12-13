@@ -91,6 +91,10 @@ use routed::{RoutedActivation, routed_backend_command};
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
 
+// The native owner can be enabled once every bundled kind, including skills, is ready.
+#[cfg(unix)]
+const NATIVE_BUNDLED_CONTENT: bool = false;
+
 /// How often the configuration poller reads the active configuration.
 #[cfg(unix)]
 const CONFIG_POLL: Duration = Duration::from_secs(5);
@@ -453,6 +457,11 @@ where
             Arc::clone(&pool),
             home.to_owned(),
         ));
+        extensions.insert(
+            crate::front_door::hook_execution::session_codex_observations(
+                std::env::home_dir().as_deref(),
+            ),
+        );
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
@@ -474,6 +483,10 @@ where
             &pool,
         );
         supervisor = wired;
+        if NATIVE_BUNDLED_CONTENT && form == StartForm::Worker && runner == RunnerMode::Rust {
+            supervisor =
+                supervisor.with_native_templates(native_templates::worker_template_publisher(&pool));
+        }
         if let Some(ports) = ports {
             extensions.insert(ports);
         }
@@ -620,7 +633,7 @@ where
             async move { native_ws.retire_on_backend_change(backend).await }
         });
         if let Ok(started) = started.as_ref() {
-            supervisor = supervisor.with_native_families(&started.activation, started.ctx.serve_pool());
+            supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
         }
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
@@ -961,6 +974,8 @@ mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
 mod entry;
+#[cfg(unix)]
+mod native_templates;
 #[cfg(unix)]
 mod owned;
 #[cfg(unix)]

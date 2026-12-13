@@ -1,6 +1,1736 @@
 {
   "cases": [
     {
+      "id": "synthetic-rule-1h-short-circuit-operand-values-unfaulted",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-short-circuit-operand-values",
+          "event": "before_tool",
+          "when": "(('synthetic' or has_pending_messages('11111111-1111-4111-8111-111111111111')) == 'synthetic') and ((0 and pending_message_count('11111111-1111-4111-8111-111111111111')) == 0) and ((4 and 9) == 9) and ((0 or 7) == 7)",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic operands preserved"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_observations": [
+            {
+              "category": "general",
+              "message": "synthetic operands preserved",
+              "timestamp": "<volatile>",
+              "rule": "synthetic-rule-1h-short-circuit-operand-values"
+            }
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "observe",
+            "delivery": "eager",
+            "rule": "synthetic-rule-1h-short-circuit-operand-values"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-short-circuit-operand-values",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "observe",
+                "delivery": "eager",
+                "rule": "synthetic-rule-1h-short-circuit-operand-values"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-short-circuit-operand-values",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_observations": [
+                {
+                  "category": "general",
+                  "message": "synthetic operands preserved",
+                  "timestamp": "<volatile>",
+                  "rule": "synthetic-rule-1h-short-circuit-operand-values"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-rule-1h-short-circuit-operand-values",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-short-circuit-operand-values",
+          "event": "before_tool",
+          "when": "(('synthetic' or has_pending_messages('11111111-1111-4111-8111-111111111111')) == 'synthetic') and ((0 and pending_message_count('11111111-1111-4111-8111-111111111111')) == 0) and ((4 and 9) == 9) and ((0 or 7) == 7)",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic operands preserved"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "faults": [
+        {
+          "kind": "hub_query",
+          "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL"
+        }
+      ],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_observations": [
+            {
+              "category": "general",
+              "message": "synthetic operands preserved",
+              "timestamp": "<volatile>",
+              "rule": "synthetic-rule-1h-short-circuit-operand-values"
+            }
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "observe",
+            "delivery": "eager",
+            "rule": "synthetic-rule-1h-short-circuit-operand-values"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-short-circuit-operand-values",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "observe",
+                "delivery": "eager",
+                "rule": "synthetic-rule-1h-short-circuit-operand-values"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-short-circuit-operand-values",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_observations": [
+                {
+                  "category": "general",
+                  "message": "synthetic operands preserved",
+                  "timestamp": "<volatile>",
+                  "rule": "synthetic-rule-1h-short-circuit-operand-values"
+                }
+              ]
+            },
+            "faults": []
+          }
+        ]
+      },
+      "twin_of": "synthetic-rule-1h-short-circuit-operand-values-unfaulted",
+      "differs_at": [
+        "faults"
+      ]
+    },
+    {
+      "id": "synthetic-rule-1h-pending-message-invalid-session-unfaulted",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-pending-message-invalid-session",
+          "event": "before_tool",
+          "when": "not has_pending_messages('synthetic-not-a-uuid') and pending_message_count('synthetic-not-a-uuid') == 0",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic invalid session returns false and zero"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_observations": [
+            {
+              "category": "general",
+              "message": "synthetic invalid session returns false and zero",
+              "timestamp": "<volatile>",
+              "rule": "synthetic-rule-1h-pending-message-invalid-session"
+            }
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "observe",
+            "delivery": "eager",
+            "rule": "synthetic-rule-1h-pending-message-invalid-session"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-pending-message-invalid-session",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "observe",
+                "delivery": "eager",
+                "rule": "synthetic-rule-1h-pending-message-invalid-session"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-pending-message-invalid-session",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_observations": [
+                {
+                  "category": "general",
+                  "message": "synthetic invalid session returns false and zero",
+                  "timestamp": "<volatile>",
+                  "rule": "synthetic-rule-1h-pending-message-invalid-session"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-rule-1h-pending-message-invalid-session",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-pending-message-invalid-session",
+          "event": "before_tool",
+          "when": "not has_pending_messages('synthetic-not-a-uuid') and pending_message_count('synthetic-not-a-uuid') == 0",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic invalid session returns false and zero"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "faults": [
+        {
+          "kind": "hub_query",
+          "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL"
+        }
+      ],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_observations": [
+            {
+              "category": "general",
+              "message": "synthetic invalid session returns false and zero",
+              "timestamp": "<volatile>",
+              "rule": "synthetic-rule-1h-pending-message-invalid-session"
+            }
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "observe",
+            "delivery": "eager",
+            "rule": "synthetic-rule-1h-pending-message-invalid-session"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-pending-message-invalid-session",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "observe",
+                "delivery": "eager",
+                "rule": "synthetic-rule-1h-pending-message-invalid-session"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-pending-message-invalid-session",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_observations": [
+                {
+                  "category": "general",
+                  "message": "synthetic invalid session returns false and zero",
+                  "timestamp": "<volatile>",
+                  "rule": "synthetic-rule-1h-pending-message-invalid-session"
+                }
+              ]
+            },
+            "faults": []
+          }
+        ]
+      },
+      "twin_of": "synthetic-rule-1h-pending-message-invalid-session-unfaulted",
+      "differs_at": [
+        "faults"
+      ]
+    },
+    {
+      "id": "synthetic-rule-1h-pending-message-valid-session",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-pending-message-valid-session",
+          "event": "before_tool",
+          "when": "not has_pending_messages('11111111-1111-4111-8111-111111111111') and pending_message_count('11111111-1111-4111-8111-111111111111') == 0",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic valid session has no pending messages"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "seed": {
+        "session": true
+      },
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "synthetic-project",
+            "id": "<uuid>",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_observations": [
+            {
+              "category": "general",
+              "message": "synthetic valid session has no pending messages",
+              "timestamp": "<volatile>",
+              "rule": "synthetic-rule-1h-pending-message-valid-session"
+            }
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "observe",
+            "delivery": "eager",
+            "rule": "synthetic-rule-1h-pending-message-valid-session"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-pending-message-valid-session",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "observe",
+                "delivery": "eager",
+                "rule": "synthetic-rule-1h-pending-message-valid-session"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-pending-message-valid-session",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "synthetic-project",
+                "id": "<uuid>",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_observations": [
+                {
+                  "category": "general",
+                  "message": "synthetic valid session has no pending messages",
+                  "timestamp": "<volatile>",
+                  "rule": "synthetic-rule-1h-pending-message-valid-session"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-rule-1h-condition-read-fault-block-unfaulted",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-condition-read-fault-block",
+          "event": "before_tool",
+          "when": "has_pending_messages('11111111-1111-4111-8111-111111111111')",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic pending-message read unavailable"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-rule-1h-condition-read-fault-block",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-condition-read-fault-block",
+          "event": "before_tool",
+          "when": "has_pending_messages('11111111-1111-4111-8111-111111111111')",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic pending-message read unavailable"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "faults": [
+        {
+          "kind": "hub_query",
+          "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL"
+        }
+      ],
+      "requires": [
+        {
+          "fault_hit": true
+        }
+      ],
+      "expect": {
+        "outcome_class": "block",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_last_blocked_tool": "Bash",
+          "_last_blocked_rule_name": "synthetic-rule-1h-condition-read-fault-block",
+          "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-rule-1h-condition-read-fault-block]\nsynthetic pending-message read unavailable",
+          "_last_blocked_recovery_conditions": [],
+          "_block_reasons_shown": [
+            "synthetic-rule-1h-condition-read-fault-block:<token>"
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "seam": "metrics_events",
+            "call": "record_events",
+            "outcome": "ok"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-condition-read-fault-block",
+            "result": "block",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "decision": "block",
+          "reason": "Rule enforced by Gobby: [synthetic-rule-1h-condition-read-fault-block]\nsynthetic pending-message read unavailable"
+        },
+        "passes": [
+          {
+            "outcome_class": "block",
+            "response": {
+              "decision": "block",
+              "reason": "Rule enforced by Gobby: [synthetic-rule-1h-condition-read-fault-block]\nsynthetic pending-message read unavailable"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "seam": "metrics_events",
+                "call": "record_events",
+                "outcome": "ok"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              },
+              {
+                "write": "workflow_audit_log",
+                "call": "log",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-condition-read-fault-block",
+                "result": "block",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_last_blocked_tool": "Bash",
+              "_last_blocked_rule_name": "synthetic-rule-1h-condition-read-fault-block",
+              "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-rule-1h-condition-read-fault-block]\nsynthetic pending-message read unavailable",
+              "_last_blocked_recovery_conditions": [],
+              "_block_reasons_shown": [
+                "synthetic-rule-1h-condition-read-fault-block:<token>"
+              ]
+            },
+            "faults": [
+              {
+                "fault": "hub_query",
+                "index": 0,
+                "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL",
+                "outcome": "failed"
+              }
+            ]
+          }
+        ]
+      },
+      "twin_of": "synthetic-rule-1h-condition-read-fault-block-unfaulted",
+      "differs_at": [
+        "faults"
+      ]
+    },
+    {
+      "id": "synthetic-rule-1h-condition-read-fault-observe-unfaulted",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-condition-read-fault-observe",
+          "event": "before_tool",
+          "when": "has_pending_messages('11111111-1111-4111-8111-111111111111')",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic pending-message read allowed"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-rule-1h-condition-read-fault-observe",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-condition-read-fault-observe",
+          "event": "before_tool",
+          "when": "has_pending_messages('11111111-1111-4111-8111-111111111111')",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic pending-message read allowed"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "faults": [
+        {
+          "kind": "hub_query",
+          "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL"
+        }
+      ],
+      "requires": [
+        {
+          "fault_hit": true
+        }
+      ],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            },
+            "faults": [
+              {
+                "fault": "hub_query",
+                "index": 0,
+                "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL",
+                "outcome": "failed"
+              }
+            ]
+          }
+        ]
+      },
+      "twin_of": "synthetic-rule-1h-condition-read-fault-observe-unfaulted",
+      "differs_at": [
+        "faults"
+      ]
+    },
+    {
+      "id": "synthetic-rule-1h-condition-read-fault-mixed-unfaulted",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-condition-read-fault-mixed",
+          "event": "before_tool",
+          "when": "has_pending_messages('11111111-1111-4111-8111-111111111111')",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic mixed read"
+            },
+            {
+              "type": "block",
+              "reason": "synthetic mixed read unavailable"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-rule-1h-condition-read-fault-mixed",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-condition-read-fault-mixed",
+          "event": "before_tool",
+          "when": "has_pending_messages('11111111-1111-4111-8111-111111111111')",
+          "effects": [
+            {
+              "type": "observe",
+              "message": "synthetic mixed read"
+            },
+            {
+              "type": "block",
+              "reason": "synthetic mixed read unavailable"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "faults": [
+        {
+          "kind": "hub_query",
+          "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL"
+        }
+      ],
+      "requires": [
+        {
+          "fault_hit": true
+        }
+      ],
+      "expect": {
+        "outcome_class": "block",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_observations": [
+            {
+              "category": "general",
+              "message": "synthetic mixed read",
+              "timestamp": "<volatile>",
+              "rule": "synthetic-rule-1h-condition-read-fault-mixed"
+            }
+          ],
+          "_last_blocked_tool": "Bash",
+          "_last_blocked_rule_name": "synthetic-rule-1h-condition-read-fault-mixed",
+          "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-rule-1h-condition-read-fault-mixed]\nsynthetic mixed read unavailable",
+          "_last_blocked_recovery_conditions": [],
+          "_block_reasons_shown": [
+            "synthetic-rule-1h-condition-read-fault-mixed:<token>"
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "observe",
+            "delivery": "eager",
+            "rule": "synthetic-rule-1h-condition-read-fault-mixed"
+          },
+          {
+            "seam": "metrics_events",
+            "call": "record_events",
+            "outcome": "ok"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-condition-read-fault-mixed",
+            "result": "block",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "decision": "block",
+          "reason": "Rule enforced by Gobby: [synthetic-rule-1h-condition-read-fault-mixed]\nsynthetic mixed read unavailable"
+        },
+        "passes": [
+          {
+            "outcome_class": "block",
+            "response": {
+              "decision": "block",
+              "reason": "Rule enforced by Gobby: [synthetic-rule-1h-condition-read-fault-mixed]\nsynthetic mixed read unavailable"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "observe",
+                "delivery": "eager",
+                "rule": "synthetic-rule-1h-condition-read-fault-mixed"
+              },
+              {
+                "seam": "metrics_events",
+                "call": "record_events",
+                "outcome": "ok"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              },
+              {
+                "write": "workflow_audit_log",
+                "call": "log",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-condition-read-fault-mixed",
+                "result": "block",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_observations": [
+                {
+                  "category": "general",
+                  "message": "synthetic mixed read",
+                  "timestamp": "<volatile>",
+                  "rule": "synthetic-rule-1h-condition-read-fault-mixed"
+                }
+              ],
+              "_last_blocked_tool": "Bash",
+              "_last_blocked_rule_name": "synthetic-rule-1h-condition-read-fault-mixed",
+              "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-rule-1h-condition-read-fault-mixed]\nsynthetic mixed read unavailable",
+              "_last_blocked_recovery_conditions": [],
+              "_block_reasons_shown": [
+                "synthetic-rule-1h-condition-read-fault-mixed:<token>"
+              ]
+            },
+            "faults": [
+              {
+                "fault": "hub_query",
+                "index": 0,
+                "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL",
+                "outcome": "failed"
+              }
+            ]
+          }
+        ]
+      },
+      "twin_of": "synthetic-rule-1h-condition-read-fault-mixed-unfaulted",
+      "differs_at": [
+        "faults"
+      ]
+    },
+    {
+      "id": "synthetic-rule-1h-effect-condition-read-fault-unfaulted",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-effect-condition-read-fault",
+          "event": "before_tool",
+          "when": "True",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic effect read unavailable",
+              "when": "has_pending_messages('11111111-1111-4111-8111-111111111111')"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-effect-condition-read-fault",
+            "result": "allow",
+            "event": "before_tool"
+          }
+        ],
+        "response": {},
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {},
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-effect-condition-read-fault",
+                "result": "allow",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "synthetic-rule-1h-effect-condition-read-fault",
+      "kind": "rule_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-effect-condition-read-fault",
+          "event": "before_tool",
+          "when": "True",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic effect read unavailable",
+              "when": "has_pending_messages('11111111-1111-4111-8111-111111111111')"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "before_tool",
+        "source": "claude",
+        "data": {
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "echo synthetic"
+          }
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "faults": [
+        {
+          "kind": "hub_query",
+          "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL"
+        }
+      ],
+      "requires": [
+        {
+          "fault_hit": true
+        }
+      ],
+      "expect": {
+        "outcome_class": "block",
+        "eager_variable_delta": {
+          "project": {
+            "name": "Unknown",
+            "id": "unknown",
+            "path": ""
+          },
+          "_gobby_feedback_survey_active": false,
+          "_last_blocked_tool": "Bash",
+          "_last_blocked_rule_name": "synthetic-rule-1h-effect-condition-read-fault",
+          "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-rule-1h-effect-condition-read-fault]\nsynthetic effect read unavailable",
+          "_last_blocked_recovery_conditions": [],
+          "_block_reasons_shown": [
+            "synthetic-rule-1h-effect-condition-read-fault:<token>"
+          ]
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "before_tool"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "seam": "metrics_events",
+            "call": "record_events",
+            "outcome": "ok"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          },
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-effect-condition-read-fault",
+            "result": "block",
+            "event": "before_tool"
+          }
+        ],
+        "response": {
+          "decision": "block",
+          "reason": "Rule enforced by Gobby: [synthetic-rule-1h-effect-condition-read-fault]\nsynthetic effect read unavailable"
+        },
+        "passes": [
+          {
+            "outcome_class": "block",
+            "response": {
+              "decision": "block",
+              "reason": "Rule enforced by Gobby: [synthetic-rule-1h-effect-condition-read-fault]\nsynthetic effect read unavailable"
+            },
+            "effect_log": [
+              {
+                "event": "before_tool"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "seam": "metrics_events",
+                "call": "record_events",
+                "outcome": "ok"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              },
+              {
+                "write": "workflow_audit_log",
+                "call": "log",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-effect-condition-read-fault",
+                "result": "block",
+                "event": "before_tool"
+              }
+            ],
+            "eager_variable_delta": {
+              "project": {
+                "name": "Unknown",
+                "id": "unknown",
+                "path": ""
+              },
+              "_gobby_feedback_survey_active": false,
+              "_last_blocked_tool": "Bash",
+              "_last_blocked_rule_name": "synthetic-rule-1h-effect-condition-read-fault",
+              "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-rule-1h-effect-condition-read-fault]\nsynthetic effect read unavailable",
+              "_last_blocked_recovery_conditions": [],
+              "_block_reasons_shown": [
+                "synthetic-rule-1h-effect-condition-read-fault:<token>"
+              ]
+            },
+            "faults": [
+              {
+                "fault": "hub_query",
+                "index": 0,
+                "sql_contains": "WHERE to_session = %s AND delivered_at IS NULL",
+                "outcome": "failed"
+              }
+            ]
+          }
+        ]
+      },
+      "twin_of": "synthetic-rule-1h-effect-condition-read-fault-unfaulted",
+      "differs_at": [
+        "faults"
+      ]
+    },
+    {
+      "id": "synthetic-rule-1h-background-notice-delivery",
+      "kind": "seam_caller",
+      "posix_only": true,
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": null,
+      "observer": null,
+      "transition": null,
+      "caller": "background_delivery",
+      "input": {
+        "command": [
+          "/bin/sh",
+          "-c",
+          "echo '{\"additionalContext\": \"synthetic\"}'"
+        ],
+        "cwd": "/",
+        "timeout_seconds": 30,
+        "rule_name": "synthetic-rule-1h-background-notice",
+        "rule_id": "synthetic-rule-id",
+        "platform_session_id": "11111111-1111-4111-8111-111111111111"
+      },
+      "rules": [],
+      "event": {},
+      "seam_failures": [],
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {},
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "write": "workflow_audit_log",
+            "call": "log",
+            "outcome": "ok"
+          },
+          {
+            "seam": "inter_session_messages",
+            "call": "create_message",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [],
+        "response": {},
+        "returned": null,
+        "reached": []
+      },
+      "seed": {
+        "session": true
+      }
+    },
+    {
       "id": "synthetic-seam-fail-rule-definitions",
       "kind": "rule_pass",
       "provenance": "synthetic",

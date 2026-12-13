@@ -11,6 +11,7 @@ mod common;
 #[cfg(unix)]
 mod admin_lifecycle;
 mod fixture_database;
+mod hook_session_end_termination;
 
 #[path = "fixtures/host_process.rs"]
 mod host_process_fixture;
@@ -126,6 +127,15 @@ mod full_daemon_session_token;
 
 #[path = "heartbeat.rs"]
 mod heartbeat;
+
+#[path = "hook_execution.rs"]
+mod hook_execution;
+
+#[path = "hooks_ingress.rs"]
+mod hooks_ingress;
+
+#[path = "hooks_webhooks.rs"]
+mod hooks_webhooks;
 
 #[path = "http_contracts.rs"]
 mod http_contracts;
@@ -360,6 +370,15 @@ mod terminal_family_inventory;
 mod terminal_family_tools;
 mod terminal_family_writes;
 mod terminal_family_ws;
+
+#[path = "tpl_agent_http.rs"]
+mod tpl_agent_http;
+
+#[path = "tpl_retention.rs"]
+mod tpl_retention;
+
+#[path = "tpl_startup.rs"]
+mod tpl_startup;
 
 #[path = "ui_dispatch.rs"]
 mod ui_dispatch;
