@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 
 use crate::mcp_runtime::ContextHandles;
 
+#[path = "mcp_apply_persona.rs"]
+mod mcp_apply_persona;
+
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(
         Pool::build(
@@ -179,6 +182,7 @@ fn the_production_hook_contributes_the_task_and_session_reads_on_proxy() {
         .map(str::to_owned)
         .to_vec(),
     ));
+    expected.push(("gobby-agents".to_owned(), vec!["apply_persona".to_owned()]));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
@@ -221,6 +225,41 @@ fn the_production_registry_serves_the_python_sessions_description() {
     );
 }
 
+#[test]
+fn the_production_registry_lists_the_python_apply_persona_schema_on_proxy() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    assert_eq!(
+        registry.servers().find(|(name, _)| *name == "gobby-agents"),
+        Some((
+            "gobby-agents",
+            "Agent spawning - start, monitor, and manage subagents"
+        ))
+    );
+    assert!(
+        registry
+            .tools("gobby-agents")
+            .map(|tool| tool.name())
+            .eq(["apply_persona"])
+    );
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/agents_mcp_schema_apply_persona.json"
+    ))
+    .expect("apply_persona recording");
+    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+    let tool = registry
+        .tool("gobby-agents", "apply_persona")
+        .expect("apply_persona tool");
+    assert_eq!(Some(tool.name()), expected["name"].as_str());
+    assert_eq!(Some(tool.description()), expected["description"].as_str());
+    assert_eq!(tool.input_schema(), &expected["inputSchema"]);
+    assert!(!tool.read_only());
+    assert_eq!(
+        BackendTable::compiled_default(&registry).backend("gobby-agents", "apply_persona"),
+        Backend::Proxy
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn the_production_hook_registers_terminal_tools_without_activating_them() {
@@ -228,7 +267,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len() + 1
+        task_fragments().len() + session_fragments().len() + 2
     );
     let registry = production_registry(&mut deps).expect("registry");
     let terminal_tools = [
@@ -276,7 +315,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let table = BackendTable::compiled_default(&registry);
     assert_eq!(
         table.entries().count(),
-        task_tool_count() + session_tool_count() + terminal_tools.len()
+        task_tool_count() + session_tool_count() + terminal_tools.len() + 1
     );
     assert!(
         table
@@ -304,12 +343,10 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len()
+        task_fragments().len() + session_fragments().len() + 1
     );
     let registry = production_registry(&mut deps).expect("registry");
-    // The read fragments list four servers: gobby-tasks, gobby-tasks-ops, gobby-hub and
-    // gobby-sessions.
-    assert_eq!(registry.servers().count(), 4);
+    assert_eq!(registry.servers().count(), 5);
     assert!(
         registry
             .tools("gobby-sessions")
@@ -318,7 +355,7 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     );
     assert_eq!(
         BackendTable::compiled_default(&registry).entries().count(),
-        task_tool_count() + session_tool_count()
+        task_tool_count() + session_tool_count() + 1
     );
 }
 
