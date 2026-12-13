@@ -13,8 +13,11 @@ mod step_verdict;
 
 use std::sync::Arc;
 
+use driver_cases::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
+use gobby_core::route_family::BoxFut;
 use gobby_workflows::definitions::RuleTriggerEvent;
-use gobby_workflows::engine::driver::DriverError;
+use gobby_workflows::engine::driver::{DriverError, DriverOutcome};
+use gobby_workflows::engine::pass::PassOutcome;
 use gobby_workflows::event::{HookDecision, HookEventType};
 use lifecycle_fixtures::{
     NoteGate, ObservationKind as Kind, ObserverResult, ScriptedObservers, ScriptedPass, hook, note,
@@ -3412,6 +3415,23 @@ async fn driver_observes_merge_history_on_the_admitted_node() {
             &stored,
             0,
         ),
+        // Neither of these records a commit, whatever the output says.
+        (
+            "git -C side merge --abort",
+            "[fixture abc1234] fixture\n",
+            true,
+            false,
+            &stored,
+            0,
+        ),
+        (
+            "git -C side add -- shared.txt",
+            "[fixture abc1234] fixture\n",
+            true,
+            false,
+            &stored,
+            0,
+        ),
     ] {
         let probe = Arc::new(Probe::default());
         probe
@@ -3471,15 +3491,49 @@ async fn driver_observes_merge_history_on_the_admitted_node() {
     }
 }
 
+/// The native pass does not produce deferred proxy hooks yet. Only that output is synthetic.
+struct WithProxyHook<'a>(&'a mut dyn PassRunner);
+
+impl PassRunner for WithProxyHook<'_> {
+    fn evaluate<'a>(
+        &'a mut self,
+        triggers: &'a [RuleTriggerEvent],
+        data: &'a Map<String, serde_json::Value>,
+        variables: &'a Map<String, serde_json::Value>,
+        facts: &'a Map<String, serde_json::Value>,
+        mode: PassMode,
+    ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+        Box::pin(async move {
+            let mut result = self
+                .0
+                .evaluate(triggers, data, variables, facts, mode)
+                .await?;
+            if mode == PassMode::Full {
+                result.proxy_hooks.push(lifecycle_rewrite::proxy_hook());
+            }
+            Ok(result)
+        })
+    }
+}
+
+struct ProxyFixture<L>(L);
+
+impl<L: DriverLifecycle> DriverLifecycle for ProxyFixture<L> {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move { self.0.run(context, &mut WithProxyHook(pass)).await })
+    }
+}
+
 #[tokio::test]
 async fn driver_admits_only_the_original_conflicted_write() {
-    use driver_cases::{
-        Admission, DriverLifecycle, LifecycleContext, PassMode, PassRunner, Probe, input,
-    };
-    use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
-    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
+    use driver_cases::{Admission, Probe, input};
+    use gobby_core::hook_ledger::EpochScope;
+    use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
     use gobby_workflows::engine::native_driver::BaseMergeBranches;
-    use gobby_workflows::engine::pass::PassOutcome;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::event::SessionSource;
     use gobby_workflows::seams::{
@@ -3488,7 +3542,6 @@ async fn driver_admits_only_the_original_conflicted_write() {
     };
     use lifecycle_rewrite::{
         EnforcementCall, ProxyResult, RecordingEnforcement, ScriptedProxy, Seams, object,
-        proxy_hook,
     };
     use observer_reads::event;
     use serde_json::Value;
@@ -3503,43 +3556,6 @@ async fn driver_admits_only_the_original_conflicted_write() {
     const MACHINE: Uuid = Uuid::from_u128(508);
     const SESSION: Uuid = Uuid::from_u128(509);
     const PROJECT: Uuid = Uuid::from_u128(510);
-
-    // The native pass does not produce deferred proxy hooks yet. Only that output is synthetic.
-    struct WithProxyHook<'a>(&'a mut dyn PassRunner);
-
-    impl PassRunner for WithProxyHook<'_> {
-        fn evaluate<'a>(
-            &'a mut self,
-            triggers: &'a [RuleTriggerEvent],
-            data: &'a Map<String, Value>,
-            variables: &'a Map<String, Value>,
-            facts: &'a Map<String, Value>,
-            mode: PassMode,
-        ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
-            Box::pin(async move {
-                let mut result = self
-                    .0
-                    .evaluate(triggers, data, variables, facts, mode)
-                    .await?;
-                if mode == PassMode::Full {
-                    result.proxy_hooks.push(proxy_hook());
-                }
-                Ok(result)
-            })
-        }
-    }
-
-    struct ProxyFixture<L>(L);
-
-    impl<L: DriverLifecycle> DriverLifecycle for ProxyFixture<L> {
-        fn run<'a>(
-            &'a self,
-            context: LifecycleContext<'a>,
-            pass: &'a mut dyn PassRunner,
-        ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-            Box::pin(async move { self.0.run(context, &mut WithProxyHook(pass)).await })
-        }
-    }
 
     struct WriteCheckout(Arc<AtomicUsize>);
 
@@ -8287,8 +8303,9 @@ mod eval_context {
         }
     }
 
+    /// The write admission belongs to the original input.
     #[tokio::test]
-    async fn replay_reads_the_facts_of_the_first_pass() {
+    async fn replay_reads_the_first_facts_less_the_write_admission() {
         let changed = red9c_vars(json!({"command": "fixture rewritten"}));
         let seams = Seams {
             proxies: Arc::new(ScriptedProxy::new(ProxyResult::Changed(changed))),
@@ -8313,8 +8330,8 @@ mod eval_context {
         )
         .await;
         let names = OWED.map(|(name, _)| name);
-        let expected = facts(true, &names[..2]);
-        assert_eq!(seen.facts, [expected.clone(), expected]);
+        let expected = [true, false].map(|admitted| facts(admitted, &names[..2]));
+        assert_eq!(seen.facts, expected);
     }
 
     #[test]
@@ -8778,5 +8795,569 @@ mod eval_context {
             .await;
             assert_eq!(outcome.response.decision, HookDecision::Block, "{name}");
         }
+    }
+}
+
+/// The git step of an admitted base merge (workflows/base_merge_commits.py:68-128).
+mod base_merge_git_step {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use gobby_core::hook_ledger::EpochScope;
+    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
+    use gobby_workflows::engine::native_driver::BaseMergeBranches;
+    use gobby_workflows::engine::tool_class::ToolClassPolicy;
+    use gobby_workflows::event::SessionSource;
+    use gobby_workflows::seams::{
+        CheckoutFacts, NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
+        PathFact, PathKind,
+    };
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    use super::driver_cases::{Admission, Probe, input, note_row};
+    use super::lifecycle_rewrite::{ProxyResult, ScriptedProxy, Seams, object};
+    use super::observer_reads::event;
+    use super::*;
+    use gobby_workflows::definitions::StoredRule;
+
+    const ROOT: &str = "/synthetic/node/task-checkout";
+    const OTHER: &str = "/synthetic/node/other-checkout";
+    const INTEGRATION_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const LANDING_TIP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const UNRELATED_TIP: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const MERGE_BASE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    /// The adapter's metadata mark for a shell call whose directory it cannot prove.
+    const UNPROVEN: &str = "_native_shell_cwd_unproven";
+    const MACHINE: Uuid = Uuid::from_u128(520);
+    const SESSION: Uuid = Uuid::from_u128(521);
+    const PROJECT: Uuid = Uuid::from_u128(522);
+
+    /// The git state of ROOT. The merge brings in shared.txt and incoming.txt.
+    #[derive(Clone)]
+    struct Checkout {
+        merge_head: Option<&'static str>,
+        status: &'static str,
+        staged: &'static str,
+        conflicted: &'static str,
+        /// The first argument of a git read that fails.
+        failing: Option<&'static str>,
+        reads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Checkout {
+        fn clean() -> Self {
+            Self {
+                merge_head: None,
+                status: "",
+                staged: "",
+                conflicted: "",
+                failing: None,
+                reads: Arc::default(),
+            }
+        }
+
+        /// The conflict is resolved and staged.
+        fn merging() -> Self {
+            Self {
+                merge_head: Some(INTEGRATION_TIP),
+                status: "M  shared.txt\n",
+                staged: "shared.txt\0incoming.txt\0",
+                ..Self::clean()
+            }
+        }
+
+        fn conflicted() -> Self {
+            Self {
+                status: "UU shared.txt\n",
+                staged: "shared.txt\0incoming.txt\0",
+                conflicted: "shared.txt\0",
+                ..Self::merging()
+            }
+        }
+    }
+
+    impl NodeCheckoutBackend for Checkout {
+        fn read(
+            &mut self,
+            machine_id: Uuid,
+            request: NodeRequest,
+        ) -> Result<NodeReply, NodeReadError> {
+            assert_eq!(machine_id, MACHINE);
+            let (cwd, args) = match request {
+                NodeRequest::Files { paths, .. } => {
+                    let files = paths
+                        .into_iter()
+                        .map(|path| {
+                            let resolved =
+                                Path::new(ROOT).join(&path).to_string_lossy().into_owned();
+                            let root = if resolved.starts_with(OTHER) {
+                                OTHER
+                            } else {
+                                ROOT
+                            };
+                            PathFact {
+                                kind: if resolved == root {
+                                    PathKind::Dir
+                                } else {
+                                    PathKind::File
+                                },
+                                path,
+                                resolved,
+                                checkout_root: Some(root.into()),
+                                git_common_dir: None,
+                                project_root: Some(root.into()),
+                                project_id: Some(PROJECT.to_string()),
+                                data: None,
+                                truncated: false,
+                            }
+                        })
+                        .collect();
+                    return Ok(NodeReply::Files(CheckoutFacts {
+                        root: ROOT.into(),
+                        project_id: PROJECT.to_string(),
+                        home: "/synthetic/node".into(),
+                        temp_dir: "/synthetic/tmp".into(),
+                        files,
+                    }));
+                }
+                NodeRequest::Git { cwd, args, .. } => (cwd, args),
+            };
+            assert_eq!(cwd, ROOT);
+            let args: Vec<_> = args
+                .iter()
+                .map(|arg| arg.to_str().expect("fixture argument"))
+                .collect();
+            self.reads
+                .lock()
+                .expect("fixture reads")
+                .push(args.join(" "));
+            let answer = match args.as_slice() {
+                [verb, ..] if self.failing == Some(*verb) => None,
+                ["rev-parse", "--verify", "-q", revision] => match *revision {
+                    "MERGE_HEAD" => self.merge_head,
+                    "refs/heads/fixture-integration^{commit}" | "integration^{commit}" => {
+                        Some(INTEGRATION_TIP)
+                    }
+                    "refs/heads/fixture-landing^{commit}" | "landing^{commit}" => Some(LANDING_TIP),
+                    "feature^{commit}" => Some(UNRELATED_TIP),
+                    _ => None,
+                },
+                ["merge-base", "HEAD", INTEGRATION_TIP] => Some(MERGE_BASE),
+                ["status", "--porcelain", "--untracked-files=no"] => Some(self.status),
+                ["diff", "-z", "--name-only", "--cached"] => Some(self.staged),
+                ["diff", "-z", "--name-only", "--diff-filter=U"] => Some(self.conflicted),
+                ["diff", "-z", "--name-only", MERGE_BASE, INTEGRATION_TIP] => {
+                    Some("shared.txt\0incoming.txt\0")
+                }
+                _ => panic!("unexpected read-only Git request {args:?}"),
+            };
+            Ok(NodeReply::Git(NodeGitResult {
+                exit_code: Some(i32::from(answer.is_none())),
+                timed_out: false,
+                stdout: answer.unwrap_or_default().as_bytes().to_vec(),
+                stderr: String::new(),
+                truncated: false,
+            }))
+        }
+    }
+
+    /// Whether a rule condition sees the git step admitted.
+    async fn admitted(checkout: &Checkout, granted: bool, cwd: &str, data: Value) -> bool {
+        let rule = rule(json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "when": "base_merge_git_step",
+            "effects": [{"type": "set_variable", "variable": "fixture_step", "value": true}],
+        }));
+        let lifecycle = Arc::new(lifecycle_rewrite::subject(Seams::default()));
+        let outcome = drive(checkout, granted, cwd, data, vec![rule], lifecycle).await;
+        outcome.eager_changes.get("fixture_step") == Some(&json!(true))
+    }
+
+    fn rule(body: Value) -> StoredRule {
+        StoredRule {
+            id: Uuid::from_u128(523),
+            name: "fixture-git-step".into(),
+            definition: Some(body),
+            ..note_row()
+        }
+    }
+
+    async fn drive(
+        checkout: &Checkout,
+        granted: bool,
+        cwd: &str,
+        data: Value,
+        rules: Vec<StoredRule>,
+        lifecycle: Arc<dyn DriverLifecycle>,
+    ) -> DriverOutcome {
+        let probe = Arc::new(Probe::default());
+        if granted {
+            probe
+                .base_merge_branches
+                .lock()
+                .expect("fixture merge authority")
+                .insert(
+                    (SESSION, PROJECT, PathBuf::from(ROOT)),
+                    BaseMergeBranches {
+                        integration: "fixture-integration".into(),
+                        landing: "fixture-landing".into(),
+                    },
+                );
+        }
+        let backend = checkout.clone();
+        let driver = driver_cases::subject(rules, probe, lifecycle)
+            .with_node_checkout(move || Box::new(backend.clone()));
+        let mut hook = event(HookEventType::BeforeTool, SessionSource::Claude, data);
+        if let Some(mark) = hook.data.remove(UNPROVEN) {
+            hook.metadata.insert(UNPROVEN.into(), mark);
+        }
+        hook.cwd = (!cwd.is_empty()).then(|| cwd.into());
+        let classes = ToolClassPolicy::default();
+        let mut admission = Admission(0);
+        driver
+            .evaluate(DriverInput {
+                project: PassProject::Project(PROJECT),
+                checkout_origin: EpochScope::Remote(MACHINE),
+                ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+            })
+            .await
+            .expect("completed fixture pass")
+    }
+
+    fn shell(command: &str) -> Value {
+        json!({"tool_name": "Bash", "tool_input": {"command": command}})
+    }
+
+    // RED: every row is false before the green.
+    #[tokio::test]
+    async fn admitted_merge_steps_reach_the_rules() {
+        let (clean, merging, conflicted) = (
+            Checkout::clean(),
+            Checkout::merging(),
+            Checkout::conflicted(),
+        );
+        let nothing_staged = Checkout {
+            staged: "",
+            ..Checkout::merging()
+        };
+        let targeted = format!("git -C {ROOT} merge --abort");
+        let side = format!("{ROOT}/side");
+        let mut answers = Vec::new();
+        for (checkout, cwd, command) in [
+            (&clean, ROOT, "git merge integration"),
+            (&clean, ROOT, "git merge --no-ff --no-edit landing"),
+            (&merging, ROOT, "git commit --no-edit"),
+            (
+                &merging,
+                ROOT,
+                "git commit -m 'Merge base: #1 (task/main), fixture.'",
+            ),
+            (&merging, ROOT, "git merge --continue"),
+            (&merging, ROOT, "git merge --abort"),
+            (&nothing_staged, ROOT, "git commit --no-edit"),
+            (&conflicted, ROOT, "git add -- shared.txt"),
+            (&conflicted, ROOT, "git add -- shared.txt ./shared.txt"),
+            (&merging, OTHER, targeted.as_str()),
+            (&merging, side.as_str(), "git merge --abort"),
+        ] {
+            answers.push((command, admitted(checkout, true, cwd, shell(command)).await));
+        }
+        // A call's own directory never selects the root: it equals the event's, or an absolute
+        // `-C` names the root.
+        for (name, command, workdir) in [
+            ("same directory", "git merge --abort", ROOT),
+            ("absolute target", targeted.as_str(), OTHER),
+        ] {
+            let data = json!({
+                "tool_name": "Bash", "tool_input": {"command": command, "workdir": workdir},
+            });
+            answers.push((name, admitted(&merging, true, ROOT, data).await));
+        }
+        let refused: Vec<_> = answers.iter().filter(|(_, admitted)| !admitted).collect();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    // Born passing: today's default is false.
+    #[tokio::test]
+    async fn other_git_steps_stay_gated() {
+        let (clean, merging, conflicted) = (
+            Checkout::clean(),
+            Checkout::merging(),
+            Checkout::conflicted(),
+        );
+        let foreign = Checkout {
+            merge_head: Some(UNRELATED_TIP),
+            ..Checkout::merging()
+        };
+        let foreign_conflict = Checkout {
+            merge_head: Some(UNRELATED_TIP),
+            ..Checkout::conflicted()
+        };
+        let unclean = Checkout {
+            status: " M task.txt\n",
+            ..Checkout::clean()
+        };
+        let extra_staged = Checkout {
+            staged: "shared.txt\0task.txt\0",
+            ..Checkout::merging()
+        };
+        let failing = |verb| Checkout {
+            failing: Some(verb),
+            ..Checkout::merging()
+        };
+        let (no_base, no_diff) = (failing("merge-base"), failing("diff"));
+        let no_status = Checkout {
+            failing: Some("status"),
+            ..Checkout::clean()
+        };
+        let other = format!("git -C {OTHER} merge --abort");
+        for (name, checkout, command) in [
+            ("ref off the tips", &clean, "git merge feature"),
+            ("unknown ref", &clean, "git merge fixture-unknown"),
+            ("tracked changes", &unclean, "git merge integration"),
+            ("status fails", &no_status, "git merge integration"),
+            ("no merge to commit", &clean, "git commit --no-edit"),
+            ("no merge to continue", &clean, "git merge --continue"),
+            ("no merge to abort", &clean, "git merge --abort"),
+            ("no merge to stage for", &clean, "git add -- shared.txt"),
+            ("merge inside a merge", &merging, "git merge integration"),
+            ("unadmitted merge, commit", &foreign, "git commit --no-edit"),
+            ("unadmitted merge, abort", &foreign, "git merge --abort"),
+            (
+                "unadmitted merge, add",
+                &foreign_conflict,
+                "git add -- shared.txt",
+            ),
+            (
+                "staged path of its own",
+                &extra_staged,
+                "git commit --no-edit",
+            ),
+            ("merge base fails", &no_base, "git commit --no-edit"),
+            ("diff fails", &no_diff, "git commit --no-edit"),
+            ("path not conflicted", &conflicted, "git add -- task.txt"),
+            (
+                "one path not conflicted",
+                &conflicted,
+                "git add -- shared.txt task.txt",
+            ),
+            ("resolved path", &merging, "git add -- shared.txt"),
+            ("other checkout", &merging, other.as_str()),
+        ] {
+            assert!(
+                !admitted(checkout, true, ROOT, shell(command)).await,
+                "{name}"
+            );
+        }
+        assert!(
+            !admitted(&merging, false, ROOT, shell("git merge --abort")).await,
+            "no grant"
+        );
+        let targeted = format!("git -C {ROOT} merge --abort");
+        for (name, data) in [
+            (
+                "own directory elsewhere",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "workdir": OTHER,
+                }}),
+            ),
+            (
+                "unproven directory",
+                json!({"tool_name": "Bash", "tool_input": {"command": "git merge --abort"},
+                    UNPROVEN: true}),
+            ),
+            (
+                "unproven directory, same path",
+                json!({"tool_name": "Bash", UNPROVEN: true, "tool_input": {
+                    "command": "git merge --abort", "workdir": ROOT,
+                }}),
+            ),
+            (
+                "unproven directory, absolute target",
+                json!({"tool_name": "Bash", UNPROVEN: true, "tool_input": {"command": targeted}}),
+            ),
+            (
+                "own directory below the root",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "workdir": format!("{ROOT}/side"),
+                }}),
+            ),
+            (
+                "own directory elsewhere, cwd key",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "cwd": OTHER,
+                }}),
+            ),
+            (
+                "own directory below the root, cwd key",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "cwd": format!("{ROOT}/side"),
+                }}),
+            ),
+            (
+                "own directory elsewhere, relative target",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git -C . merge --abort", "workdir": OTHER,
+                }}),
+            ),
+            (
+                "not a shell tool",
+                json!({"tool_name": "Read", "tool_input": {
+                    "file_path": "task.txt", "command": "git merge --abort",
+                }}),
+            ),
+            (
+                "two command texts",
+                json!({"tool_name": "Bash", "command": "git status",
+                    "tool_input": {"command": "git merge --abort"}}),
+            ),
+        ] {
+            assert!(!admitted(&merging, true, ROOT, data).await, "{name}");
+        }
+        let borrowed = json!({"tool_name": "Bash", "tool_input": {
+            "command": "git merge --abort", "workdir": ROOT,
+        }});
+        assert!(
+            !admitted(&merging, true, OTHER, borrowed).await,
+            "own directory selects the root"
+        );
+        // An event without a directory, or with a relative one, proves no worktree.
+        for cwd in ["", "task-checkout"] {
+            for command in ["git merge --abort", targeted.as_str()] {
+                assert!(
+                    !admitted(&merging, true, cwd, shell(command)).await,
+                    "directory {cwd:?}, {command}"
+                );
+            }
+        }
+        // Operands resolve against the directory the command runs in (:210-222).
+        assert!(
+            !admitted(
+                &conflicted,
+                true,
+                &format!("{ROOT}/side"),
+                shell("git add -- shared.txt")
+            )
+            .await,
+            "same name in a subdirectory"
+        );
+    }
+
+    // Born passing. Text outside the closed grammar is refused before any read.
+    #[tokio::test]
+    async fn text_outside_the_grammar_reads_nothing() {
+        for command in [
+            "git merge --ff-only integration",
+            "git merge --no-commit integration",
+            "git merge --quit",
+            "git add shared.txt",
+            "git commit -m \"fixture message\"",
+            "git commit -F message.txt",
+            "git commit --no-edit ",
+            "git commit --no-edit\n",
+            "git commit --no-edit && git status",
+            "git status",
+        ] {
+            let checkout = Checkout::merging();
+            assert!(
+                !admitted(&checkout, true, ROOT, shell(command)).await,
+                "{command:?}"
+            );
+            assert!(
+                checkout.reads.lock().expect("fixture reads").is_empty(),
+                "{command:?}"
+            );
+        }
+    }
+
+    // RED: the first row only. The gate reads the final command, so it blocks in the replay alone,
+    // and only while the replay still holds the step.
+    #[tokio::test]
+    async fn replay_keeps_the_step_only_behind_the_launcher() {
+        const COMMIT: &str = "git commit --no-edit";
+        let input = |command: &str| json!({"command": command});
+        let mut answers = Vec::new();
+        for (name, updates, proxied, last) in [
+            (
+                "launcher",
+                None,
+                Some(input("rtk git commit --no-edit")),
+                "rtk git commit --no-edit",
+            ),
+            (
+                "launcher, other text",
+                None,
+                Some(input("rtk git merge --abort")),
+                "rtk git merge --abort",
+            ),
+            (
+                "launcher, two spaces",
+                None,
+                Some(input("rtk  git commit --no-edit")),
+                "rtk  git commit --no-edit",
+            ),
+            (
+                "launcher, more text",
+                None,
+                Some(input("rtk git commit --no-edit && git status")),
+                "rtk git commit --no-edit && git status",
+            ),
+            (
+                "launcher, another field",
+                None,
+                Some(json!({"command": "rtk git commit --no-edit", "workdir": OTHER})),
+                "rtk git commit --no-edit",
+            ),
+            (
+                "another admitted form",
+                Some(input("git merge --continue")),
+                None,
+                "git merge --continue",
+            ),
+        ] {
+            let mut rules = vec![rule(json!({
+                "event": "before_tool",
+                "mandatory": true,
+                "when": format!("base_merge_git_step and tool_input.get('command') == '{last}'"),
+                "effects": [{"type": "block", "reason": "fixture"}],
+            }))];
+            if let Some(updates) = updates {
+                rules.push(StoredRule {
+                    id: Uuid::from_u128(524),
+                    name: "fixture-rewrite".into(),
+                    ..rule(json!({
+                        "event": "before_tool",
+                        "mandatory": true,
+                        "effects": [{"type": "rewrite_input", "input_updates": updates}],
+                    }))
+                });
+            }
+            let proxy = Arc::new(ScriptedProxy::new(
+                proxied.map_or(ProxyResult::Unchanged, |input| {
+                    ProxyResult::Changed(object(input))
+                }),
+            ));
+            let lifecycle = Arc::new(ProxyFixture(lifecycle_rewrite::subject(Seams {
+                proxies: proxy.clone(),
+                ..Seams::default()
+            })));
+            let merging = Checkout::merging();
+            let outcome = drive(&merging, true, ROOT, shell(COMMIT), rules, lifecycle).await;
+            assert_eq!(proxy.calls().len(), 1, "{name}");
+            answers.push((name, outcome.response.decision == HookDecision::Block));
+        }
+        assert_eq!(
+            answers,
+            [
+                ("launcher", true),
+                ("launcher, other text", false),
+                ("launcher, two spaces", false),
+                ("launcher, more text", false),
+                ("launcher, another field", false),
+                ("another admitted form", false),
+            ]
+        );
     }
 }
