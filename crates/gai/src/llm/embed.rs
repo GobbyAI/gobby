@@ -207,15 +207,16 @@ fn parse_payload(body: &[u8]) -> Result<Payload, Vec<Value>> {
     // These optional string fields have the same validation shape; the two
     // reserved hints never enter the provider selection or cache key.
     for field in ["model", "project_id", "provider"] {
-        if let Some(value) = fields.get(field) {
-            if !value.is_null() && !value.is_string() {
-                errors.push(validation_error(
-                    "string_type",
-                    json!(["body", field]),
-                    "Input should be a valid string",
-                    value,
-                ));
-            }
+        if let Some(value) = fields.get(field)
+            && !value.is_null()
+            && !value.is_string()
+        {
+            errors.push(validation_error(
+                "string_type",
+                json!(["body", field]),
+                "Input should be a valid string",
+                value,
+            ));
         }
     }
     if !errors.is_empty() {
@@ -234,10 +235,8 @@ fn parse_payload(body: &[u8]) -> Result<Payload, Vec<Value>> {
 }
 
 fn prefixed(text: &str, query: bool, model: &str, query_prefix: Option<&str>) -> String {
-    if query {
-        if let Some(prefix) = query_prefix.filter(|prefix| !prefix.is_empty()) {
-            return format!("{prefix}{text}");
-        }
+    if query && let Some(prefix) = query_prefix.filter(|prefix| !prefix.is_empty()) {
+        return format!("{prefix}{text}");
     }
     if model.to_ascii_lowercase().contains("nomic") {
         let prefix = if query {
@@ -282,10 +281,11 @@ fn vector(value: &Value) -> Option<Vec<f64>> {
             if bytes.len() % 4 != 0 {
                 return None;
             }
-            bytes
-                .chunks_exact(4)
+            let (chunks, _) = bytes.as_chunks::<4>();
+            chunks
+                .iter()
                 .map(|chunk| {
-                    let number = f32::from_le_bytes(chunk.try_into().ok()?);
+                    let number = f32::from_le_bytes(*chunk);
                     number.is_finite().then_some(f64::from(number))
                 })
                 .collect()
