@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, TransactionError};
-use tokio_postgres::Row;
+use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
 const SELECT_SIGNAL: &str = "SELECT session_id, source, reason, requested_at, acknowledged_at
@@ -75,6 +75,13 @@ pub async fn get_signal_scoped(
         .await
         .and_then(|row| row.as_ref().map(stop_signal).transpose())
         .map_err(DomainError::internal)
+}
+
+pub async fn count_active_waits(
+    _client: &Client,
+    _waiter_session_id: Uuid,
+) -> Result<u64, tokio_postgres::Error> {
+    Ok(0)
 }
 
 pub async fn acknowledge(
