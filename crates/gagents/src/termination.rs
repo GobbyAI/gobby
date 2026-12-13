@@ -105,6 +105,7 @@ pub async fn terminate_ended_session_run(
                 incomplete_step: None,
                 remediation: None,
                 signoff_message: None,
+                error: None,
             }),
             message: format!("Agent {run_id} completed with status {status}"),
         })

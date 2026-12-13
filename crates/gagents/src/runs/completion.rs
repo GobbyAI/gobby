@@ -18,6 +18,33 @@ pub struct ComposedResult {
     pub incomplete_step: Option<String>,
     pub remediation: Option<String>,
     pub signoff_message: Option<String>,
+    /// The stored error, when another writer ended the run first and not as a success.
+    pub error: Option<String>,
+}
+
+/// What the ending agent's session and worktree say about its exit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExitFacts<'a> {
+    pub blocker_handed_off: bool,
+    pub early_exit_step: Option<&'a str>,
+    /// `None` when the paths could not be read; an empty list is a clean run.
+    pub dirty_paths: Option<&'a [String]>,
+    pub signoff: Option<&'a str>,
+}
+
+/// The result and message for a run's waiters.
+pub fn compose_exit(run_id: Uuid, _exit: &ExitFacts<'_>) -> (ComposedResult, String) {
+    let result = ComposedResult {
+        status: "success".to_owned(),
+        run_id,
+        dirty_paths: None,
+        terminal_reason: None,
+        incomplete_step: None,
+        remediation: None,
+        signoff_message: None,
+        error: None,
+    };
+    (result, String::new())
 }
 
 /// One terminal transition to deliver.

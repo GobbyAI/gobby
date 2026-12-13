@@ -248,6 +248,7 @@ fn expected_delivery(run_id: Uuid, status: &str) -> Delivery {
                 incomplete_step: None,
                 remediation: None,
                 signoff_message: None,
+                error: None,
             }),
             message: format!("Agent {run_id} completed with status {status}"),
         },
@@ -2181,6 +2182,8 @@ fn terminate(
 fn termination(run_id: Uuid, action: TerminalAction) -> RunTermination<'static> {
     RunTermination {
         intent: intent(run_id, action),
+        terminal_reason: None,
+        close_details: None,
         counters: [0, 0],
         sandbox_violations: None,
         held_terminals: &[],
@@ -2934,6 +2937,7 @@ fn retry(
         let request = TerminationRetry {
             candidate,
             counters,
+            close_details: None,
             sandbox_violations: None,
             held_terminals: &[],
         };

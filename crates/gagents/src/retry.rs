@@ -32,6 +32,8 @@ pub struct TerminationRetry<'a> {
     pub candidate: &'a TerminationCandidate,
     /// The highest tool calls, then turns, that the run, its session or its transcript holds.
     pub counters: [i32; 2],
+    /// The closed task's details, appended once to a completed run's result.
+    pub close_details: Option<&'a str>,
     /// `None` when the run has no trusted violation log, which keeps a stored count.
     pub sandbox_violations: Option<SandboxViolations>,
     /// Terminals whose spawn is still in doubt, which keep their state.
@@ -140,6 +142,8 @@ pub async fn retry_termination(
             reason: recorded.or(default_reason),
             result_prefix: None,
         },
+        terminal_reason: None,
+        close_details: retry.close_details,
         counters: retry.counters,
         sandbox_violations: retry.sandbox_violations,
         held_terminals: retry.held_terminals,

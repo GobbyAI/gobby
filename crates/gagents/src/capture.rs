@@ -77,6 +77,10 @@ pub enum StopFailure {
 #[derive(Debug, Clone, Copy)]
 pub struct RunTermination<'a> {
     pub intent: TerminationIntent<'a>,
+    /// Stored for a completed run. A cancelled run stores the intent's reason.
+    pub terminal_reason: Option<&'a str>,
+    /// The closed task's details, appended once to a completed run's result.
+    pub close_details: Option<&'a str>,
     /// Tool calls, then turns. A cancelled run keeps its stored counts.
     pub counters: [i32; 2],
     /// `None` when the run has no trusted violation log, which keeps a stored count.

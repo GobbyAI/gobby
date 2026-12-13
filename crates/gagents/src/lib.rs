@@ -12,6 +12,7 @@ pub mod retry;
 pub mod run_reads;
 pub mod run_store;
 pub mod runs;
+pub mod structured_end;
 pub mod termination;
 pub mod turn;
 
