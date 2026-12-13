@@ -1,5 +1,5 @@
-//! The step check over the hub's stored state
-//! (`src/gobby/workflows/engine/enforcement_checks.py:529-897`).
+//! The step check, then the agent check, over the hub's stored state
+//! (`src/gobby/workflows/engine/enforcement_checks.py:378-897`).
 
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
@@ -7,17 +7,24 @@ pub mod driver_cases;
 pub mod step_state_fixtures;
 mod support;
 
+use std::future::ready;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use driver_cases::event;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_sessions::variables::StepInstanceMutation;
-use gobby_workflows::condition::rule_queries::QueryFuture;
+use gobby_workflows::condition::rule_queries::{
+    AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture,
+};
 use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::{DriverError, PassProject};
 use gobby_workflows::engine::hub_enforcement::{HubToolEnforcement, ToolRegistrations};
-use gobby_workflows::engine::lifecycle::{EnforcementInput, StepVerdict};
+use gobby_workflows::engine::lifecycle::{
+    EnforcementDenial, EnforcementInput, StepVerdict, ToolEnforcement,
+};
 use gobby_workflows::engine::pass::{HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEventType, SessionSource};
@@ -34,6 +41,8 @@ const RUN: Uuid = Uuid::from_u128(101);
 /// The agent name `seed_step_fixture` stores.
 const AGENT: &str = "synthetic-fixture";
 const COUNTS: &str = "_enforcement_denial_counts";
+/// The agent definition a session variable can assign.
+const ROLE: &str = "quartz";
 
 type Answer = Result<StepVerdict, DriverError>;
 
@@ -42,6 +51,7 @@ type Answer = Result<StepVerdict, DriverError>;
 struct Hub {
     pool: Arc<Pool>,
     registry: Arc<Registry>,
+    definitions: Definitions,
     enforcement: HubToolEnforcement,
     /// The session variables every check is given.
     session_variables: Map<String, Value>,
@@ -61,14 +71,62 @@ fn with_hub(test: impl AsyncFnOnce(Hub)) {
             answer: Mutex::new(Ok(false)),
             locks: Mutex::default(),
         });
+        let definitions = Definitions(Arc::new(Mutex::new(Ok(None))));
+        let reads = definitions.clone();
         test(Hub {
-            enforcement: HubToolEnforcement::new(pool.clone(), Arc::new(Helpers), registry.clone()),
+            enforcement: HubToolEnforcement::new(
+                pool.clone(),
+                Arc::new(Helpers),
+                registry.clone(),
+                Arc::new(move || Box::new(reads.clone())),
+            ),
             pool,
             registry,
+            definitions,
             session_variables: Map::new(),
         })
         .await;
     });
+}
+
+/// The one agent definition, for the session and for its name.
+#[derive(Clone)]
+struct Definitions(Arc<Mutex<Result<Option<DefinitionRecord>, HelperError>>>);
+
+impl Definitions {
+    fn set(&self, answer: Result<Option<&[&str]>, HelperError>) {
+        *self.0.lock().expect("definition") = answer.map(|held| {
+            held.map(|held| DefinitionRecord {
+                name: ROLE.to_owned(),
+                enabled: true,
+                capabilities: held.iter().map(ToString::to_string).collect(),
+                ..DefinitionRecord::default()
+            })
+        });
+    }
+
+    fn get(&self) -> Result<Option<DefinitionRecord>, HelperError> {
+        self.0.lock().expect("definition").clone()
+    }
+}
+
+impl AgentDefinitions for Definitions {
+    fn session_definition<'a>(
+        &'a mut self,
+        session_id: &'a str,
+    ) -> QueryFuture<'a, Option<DefinitionRecord>> {
+        assert_eq!(session_id, SESSION.to_string());
+        Box::pin(ready(self.get()))
+    }
+
+    fn named_definition<'a>(
+        &'a mut self,
+        name: &'a str,
+        project_id: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
+        assert_eq!((name, project_id), (ROLE, Some(&*PROJECT.to_string())));
+        Box::pin(ready(self.get().map(|found| found.map(Ok))))
+    }
 }
 
 /// The registered tools' one answer, and the locks the database held at each question.
@@ -194,20 +252,51 @@ impl Hub {
         self.check_as(Some(SESSION), (tool, input)).await
     }
 
-    async fn check_as(&self, session_id: Option<Uuid>, (tool, input): (&str, Value)) -> Answer {
+    async fn check_as(&self, session_id: Option<Uuid>, call: (&str, Value)) -> Answer {
+        self.judge(session_id, call, async |input| {
+            self.enforcement.step(input).await
+        })
+        .await
+    }
+
+    async fn judge<T>(
+        &self,
+        session_id: Option<Uuid>,
+        (tool, input): (&str, Value),
+        check: impl AsyncFnOnce(EnforcementInput<'_>) -> T,
+    ) -> T {
         let classes = ToolClassPolicy::new([""; 0]);
         let mut hook = event(SessionSource::Claude);
         hook.event_type = HookEventType::BeforeTool;
-        self.enforcement
-            .step(EnforcementInput {
-                event: &hook,
-                session_id,
-                project: PassProject::Project(PROJECT),
-                tool_classes: &classes,
-                data: &object(json!({"tool_name": tool, "tool_input": input})),
-                variables: &self.session_variables,
-            })
-            .await
+        check(EnforcementInput {
+            event: &hook,
+            session_id,
+            project: PassProject::Project(PROJECT),
+            tool_classes: &classes,
+            data: &object(json!({"tool_name": tool, "tool_input": input})),
+            variables: &self.session_variables,
+        })
+        .await
+    }
+
+    /// The agent check's answer.
+    async fn agent_as(
+        &self,
+        session_id: Option<Uuid>,
+        call: (&str, Value),
+    ) -> Result<Option<EnforcementDenial>, DriverError> {
+        self.judge(session_id, call, async |input| {
+            self.enforcement.agent(input, false).await
+        })
+        .await
+    }
+
+    /// The reason the agent check refuses a call with, and `None` for an admitted one.
+    async fn agent_refusal(&self, call: (&str, Value)) -> Option<String> {
+        let denial = self.agent_as(Some(SESSION), call).await;
+        denial
+            .expect("the agent check answers")
+            .map(|denial| denial.reason)
     }
 
     /// The reason a call is refused with, and `None` for an admitted one.
@@ -673,6 +762,195 @@ fn only_an_active_step_restricts_a_call() {
         assert_eq!(
             answers,
             [free(), free(), free(), Err(DriverError::InputUnavailable)]
+        );
+    });
+}
+
+/// :224-283, :451-470, definition_binding.py:16-44: for a run, the agent check's refusals count on
+/// the active step, the missing definition's too. They leave no row of the step check's audit. An
+/// admitted base-merge write is not counted.
+#[test]
+fn agent_refusals_are_counted_on_the_active_step() {
+    with_hub(async |mut hub| {
+        hub.on_step(
+            "polish",
+            json!({"hue": "blue"}),
+            json!([{"name": "polish"}]),
+        )
+        .await;
+        hub.session_variables = object(json!({
+            "_agent_type": ROLE,
+            "_agent_blocked_tools": ["Write"],
+        }));
+        hub.definitions.set(Ok(Some(&[])));
+        let plain = hub.agent_refusal(write_file()).await.expect("a refusal");
+        assert_eq!(hub.variables().await, (json!({"hue": "blue"}), vec![]));
+
+        hub.add_run(None).await;
+        let mut reasons = Vec::new();
+        for _ in 0..3 {
+            reasons.push(hub.agent_refusal(write_file()).await.expect("a refusal"));
+        }
+        let third = format!(
+            "{plain}\nThe third identical denial transitioned agent run {RUN} to a terminal \
+             blocked state. The guarded step was not advanced."
+        );
+        assert_eq!(reasons, [plain.clone(), plain, third]);
+        let merge = hub.judge(Some(SESSION), write_file(), async |input| {
+            hub.enforcement.agent(input, true).await
+        });
+        assert_eq!(merge.await, Ok(None));
+
+        hub.definitions.set(Ok(None));
+        let missing = hub.agent_refusal(write_file()).await.expect("a refusal");
+        assert!(missing.contains("is missing or disabled"), "{missing}");
+        let (variables, mut counts) = hub.variables().await;
+        counts.sort();
+        assert_eq!(variables, json!({"hue": "blue"}));
+        assert_eq!(
+            counts,
+            [counted("definition:quartz", 1), counted("tool:write", 3)]
+        );
+        assert_eq!(hub.audit().await, []);
+    });
+}
+
+/// :233-243: a refusal that cannot be counted stands as it is. That is one without a session, on a
+/// count that cannot be read, on a snapshot that does not validate, or without an active step.
+#[test]
+fn uncounted_agent_refusal_stands() {
+    with_hub(async |mut hub| {
+        hub.on_step("polish", json!({}), json!([{"name": "polish"}]))
+            .await;
+        hub.add_run(None).await;
+        hub.session_variables = object(json!({"_agent_blocked_tools": ["Write"]}));
+        let plain = hub.agent_refusal(write_file()).await;
+        assert!(plain.is_some());
+        assert_eq!(hub.variables().await.1, [counted("tool:write", 1)]);
+
+        let sessionless = hub.agent_as(None, write_file()).await;
+        let sessionless = sessionless.expect("the agent check answers");
+        assert_eq!(sessionless.map(|denial| denial.reason), plain);
+        assert_eq!(hub.variables().await.1, [counted("tool:write", 1)]);
+        for change in [
+            "snapshot_json = '{}'",
+            r#"snapshot_json = '{"steps": [{"name": "polish"}]}', enabled = false"#,
+            r#"variables = replace(variables::text, ': 1}', ': "many"}')::jsonb, enabled = true"#,
+        ] {
+            hub.change(&format!("UPDATE agent_step_instances SET {change}"))
+                .await;
+            let before = hub.instance().await;
+            assert_eq!(hub.agent_refusal(write_file()).await, plain, "{change}");
+            assert_eq!(hub.instance().await, before, "{change}");
+        }
+    });
+}
+
+/// The count is read and saved under the session's step-instance lock, so a step check that runs
+/// at the same time loses neither its own count nor this one.
+#[test]
+fn agent_refusal_is_counted_under_the_step_instance_lock() {
+    with_hub(async |mut hub| {
+        hub.on_step("polish", json!({}), json!([{"name": "polish"}]))
+            .await;
+        hub.add_run(None).await;
+        hub.session_variables = object(json!({"_agent_blocked_tools": ["Write"]}));
+        let mut refusal = pin!(hub.agent_refusal(write_file()));
+        let lock = StepInstanceMutation::new(SESSION);
+        let waited: Result<bool, TransactionError> = hub
+            .registry
+            .observer
+            .transaction(Some(&lock), async |txn| {
+                loop {
+                    let pause = Duration::from_millis(20);
+                    if tokio::time::timeout(pause, &mut refusal).await.is_ok() {
+                        return Ok(false);
+                    }
+                    let waiting = "SELECT EXISTS (SELECT 1 FROM pg_locks
+                         WHERE locktype = 'advisory' AND NOT granted AND database =
+                             (SELECT oid FROM pg_database WHERE datname = current_database()))";
+                    if txn.query_one(waiting, &[]).await?.get(0) {
+                        return Ok(true);
+                    }
+                }
+            })
+            .await;
+        assert!(
+            waited.expect("hold the lock"),
+            "the refusal waits for the lock"
+        );
+        assert!(refusal.await.is_some());
+        assert_eq!(hub.variables().await.1, [counted("tool:write", 1)]);
+    });
+}
+
+/// idle_declaration.py:50-104: a native variable write without a live role is an operator's, unless
+/// the session holds a seat. A stored snapshot that does not validate still counts as one, and a
+/// run that ended does not. A seat with its role writes what its definition grants.
+#[test]
+fn native_variable_write_is_judged_on_the_stored_seat() {
+    with_hub(async |mut hub| {
+        let write = |name: &str, scope: &str, target: &str| {
+            let input = json!({"name": name, "value": 1, "scope": scope, "session_id": target});
+            ("mcp__gobby__set_variable", input)
+        };
+        let hue = || write("hue", "session", "#1");
+        let seatless = "The calling seat has no protected active agent definition.";
+        let refused = |refusal: Option<String>, reason: &str| {
+            assert!(
+                refusal.as_deref().is_some_and(|text| text.contains(reason)),
+                "{refusal:?}"
+            );
+        };
+        // The seeded instance is enabled, and its snapshot does not validate.
+        refused(hub.agent_refusal(hue()).await, seatless);
+        hub.change("UPDATE agent_step_instances SET enabled = false")
+            .await;
+        assert_eq!(hub.agent_refusal(hue()).await, None);
+        hub.add_run(None).await;
+        refused(hub.agent_refusal(hue()).await, seatless);
+        hub.change("UPDATE agent_runs SET status = 'success'").await;
+        assert_eq!(hub.agent_refusal(hue()).await, None);
+
+        hub.session_variables = object(json!({"_agent_type": ROLE}));
+        hub.change(&format!(
+            "INSERT INTO session_variables (session_id, variables)
+             VALUES ('{SESSION}', '{{\"_agent_type\": \"{ROLE}\"}}')"
+        ))
+        .await;
+        hub.definitions.set(Ok(Some(&[])));
+        refused(
+            hub.agent_refusal(hue()).await,
+            "does not grant write_session_variables.",
+        );
+        hub.definitions.set(Ok(Some(&["write_session_variables"])));
+        assert_eq!(hub.agent_refusal(hue()).await, None);
+
+        hub.definitions.set(Ok(Some(&["write_own_step_phase"])));
+        assert_eq!(hub.agent_refusal(write("phase", "step", "#1")).await, None);
+        refused(
+            hub.agent_refusal(write("phase", "step", "#2")).await,
+            "may write only its own step variable",
+        );
+    });
+}
+
+/// A read that fails is an error, so the caller refuses the call.
+#[test]
+fn unreadable_definition_is_a_typed_error() {
+    with_hub(async |mut hub| {
+        hub.session_variables = object(json!({"_agent_type": ROLE}));
+        let mut answers = Vec::new();
+        for error in [HelperError::UnavailableReader, HelperError::Deadline] {
+            hub.definitions.set(Err(error));
+            answers.push(hub.agent_as(Some(SESSION), write_file()).await);
+        }
+        assert_eq!(
+            answers,
+            [
+                Err(DriverError::SeamUnavailable),
+                Err(DriverError::DeadlineExceeded)
+            ]
         );
     });
 }

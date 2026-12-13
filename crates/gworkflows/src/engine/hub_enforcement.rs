@@ -18,7 +18,10 @@ use crate::condition::rule_queries::{
 };
 
 use super::driver::DriverError;
-use super::lifecycle::{EnforcementInput, StepVerdict, read_error};
+use super::lifecycle::{
+    EnforcementDenial, EnforcementInput, StepVerdict, ToolEnforcement, read_error,
+};
+use super::native_driver::DefinitionReads;
 use super::pass::HelperHost;
 use super::step_audit::{audit_rows, write};
 use super::step_reads::{active_step, bound_task, counted_run, task_id};
@@ -40,26 +43,23 @@ pub struct HubToolEnforcement {
     pool: Arc<Pool>,
     host: Arc<dyn HelperHost>,
     registrations: Arc<dyn ToolRegistrations>,
+    definitions: DefinitionReads,
 }
 
-impl HubToolEnforcement {
-    /// `host` answers the rule helpers that a before-call handler's `when` names.
-    pub fn new(
-        pool: Arc<Pool>,
-        host: Arc<dyn HelperHost>,
-        registrations: Arc<dyn ToolRegistrations>,
-    ) -> Self {
-        Self {
-            pool,
-            host,
-            registrations,
-        }
+impl ToolEnforcement for HubToolEnforcement {
+    fn agent<'a>(
+        &'a self,
+        _: EnforcementInput<'a>,
+        _: bool,
+    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>> {
+        let _ = &self.definitions;
+        Box::pin(async { Ok(None) })
     }
 
     /// The step check (`enforcement_checks.py:529-897`) in one transaction under the session's
     /// step-instance lock. A refusal commits what it counted and audited. An error keeps nothing,
     /// the rewind of a lost binding included, and the caller refuses the call.
-    pub fn step<'a>(
+    fn step<'a>(
         &'a self,
         input: EnforcementInput<'a>,
     ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
@@ -74,6 +74,24 @@ impl HubToolEnforcement {
                 })
                 .await
         })
+    }
+}
+
+impl HubToolEnforcement {
+    /// `host` answers the rule helpers that a before-call handler's `when` names. `definitions`
+    /// reads the agent definitions that give a session its authority.
+    pub fn new(
+        pool: Arc<Pool>,
+        host: Arc<dyn HelperHost>,
+        registrations: Arc<dyn ToolRegistrations>,
+        definitions: DefinitionReads,
+    ) -> Self {
+        Self {
+            pool,
+            host,
+            registrations,
+            definitions,
+        }
     }
 
     async fn locked_step(
