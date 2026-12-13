@@ -13,12 +13,37 @@ use uuid::Uuid;
 use crate::run_store::{RunCandidateRead, RunCandidates, RunCursor};
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus};
 
-/// Read whether the session holds a durable subscription to an active agent run.
+/// Read whether the session subscribes to an active or recoverable agent run.
 pub async fn has_active_agent_wait(
-    _client: &Client,
-    _session_id: Uuid,
+    client: &Client,
+    session_id: Uuid,
 ) -> Result<bool, tokio_postgres::Error> {
-    Ok(false)
+    // Subscriber membership and parked-run conditions: storage/pipeline_subscribers.py:90–121.
+    // Active statuses: storage/agents/_constants.py:44–48.
+    // Empty and absent resume markers: storage/daemon_resume_keys.py:12–17,36–55.
+    client
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM completion_subscribers AS subscriber
+                 JOIN agent_runs AS run ON run.id = subscriber.completion_id
+                 WHERE subscriber.session_id = $1
+                   AND (
+                       run.status IN ('queued', 'pending', 'running')
+                       OR (
+                           run.status = 'cancelled'
+                           AND run.terminal_reason = 'daemon_stop'
+                           AND COALESCE(run.resume_metadata_json ->> 'daemon_stop_resume_consumed_at', '') = ''
+                           AND COALESCE(run.resume_metadata_json ->> 'daemon_stop_orphan_reap_requested_at', '') = ''
+                           AND COALESCE(run.resume_metadata_json ->> 'daemon_stop_orphan_reap_started_at', '') = ''
+                           AND COALESCE(run.resume_metadata_json ->> 'daemon_stop_orphan_reaped_at', '') = ''
+                       )
+                   )
+             )",
+            &[&session_id],
+        )
+        .await?
+        .try_get(0)
 }
 
 /// List metadata without any raw capture or prompt content.
