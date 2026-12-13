@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
+use gobby_core::json::Json;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
+use gobby_core::pyyaml::{KeyOrder, safe_dump};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -11,7 +13,7 @@ use super::RuleServices;
 use super::agent_evaluation::{self, EvaluateAgent};
 use super::rule_store::{self, BodyFilter};
 use super::rules::mutations::{self, Failure};
-use super::{validation, views};
+use super::{validation, variable_store, views};
 
 /// The rule tools, sharing the routes' services.
 pub(crate) struct RuleTools(pub(crate) Arc<RuleServices>);
@@ -37,6 +39,22 @@ struct GetRule {
 struct ToggleRule {
     name: String,
     enabled: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ListVariables {
+    enabled: Option<bool>,
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct NamedVariable {
+    name: String,
+}
+
+enum VariableRead {
+    Definition,
+    Yaml,
 }
 
 /// A failure Python raises: the gateway's raised-exception envelope, with the code its
@@ -90,10 +108,48 @@ impl ToolFamily for RuleTools {
             },
         )
         .read_only(true);
+        let variables = Arc::clone(&self.0);
+        let list_variables = ToolDefinition::new(
+            "list_variables",
+            "List variable definitions. Supports filtering by enabled status.",
+            move |ctx: ToolContext, request: ListVariables| {
+                let services = Arc::clone(&variables);
+                async move { list_variables(&services, &ctx, request).await }
+            },
+        )
+        .read_only(true);
+        let variables = Arc::clone(&self.0);
+        let get_variable = ToolDefinition::new(
+            "get_variable_definition",
+            "Get a variable definition by name. Returns the definition details including default value.",
+            move |ctx: ToolContext, request: NamedVariable| {
+                let services = Arc::clone(&variables);
+                async move { read_variable(&services, &ctx, request, VariableRead::Definition).await }
+            },
+        )
+        .read_only(true);
+        let variables = Arc::clone(&self.0);
+        let export_variable = ToolDefinition::new(
+            "export_variable",
+            "Export a variable definition as YAML content.",
+            move |ctx: ToolContext, request: NamedVariable| {
+                let services = Arc::clone(&variables);
+                async move { read_variable(&services, &ctx, request, VariableRead::Yaml).await }
+            },
+        )
+        .read_only(true);
         ToolServer::new(
             "gobby-workflows",
             "Workflow management - list, activate, status, transition, end",
-            vec![evaluate, list, get, toggle],
+            vec![
+                evaluate,
+                list,
+                get,
+                toggle,
+                list_variables,
+                get_variable,
+                export_variable,
+            ],
         )
     }
 }
@@ -110,6 +166,82 @@ fn caller_project(ctx: &ToolContext) -> Result<Option<&str>, Value> {
 
 fn refused(message: impl Into<String>) -> Value {
     json!({"success": false, "error": message.into()})
+}
+
+async fn list_variables(
+    services: &RuleServices,
+    ctx: &ToolContext,
+    request: ListVariables,
+) -> Result<Value, ToolError> {
+    let caller_scope = match caller_project(ctx) {
+        Ok(project) => project,
+        Err(refusal) => return Ok(refusal),
+    };
+    let requested = request.project_id.as_deref();
+    if matches!(
+        ctx.caller,
+        Some(ToolCaller::Session { .. } | ToolCaller::Agent { .. })
+    ) && requested.is_some()
+        && requested != caller_scope
+    {
+        return Ok(refused(
+            "Variable project does not match the caller project",
+        ));
+    }
+    let project = requested.or(caller_scope);
+    let rows = services
+        .pool()
+        .transaction(None, async |txn| {
+            variable_store::list(txn, request.enabled, project).await
+        })
+        .await
+        .map_err(|_| raised())?;
+    let variables: Vec<_> = rows
+        .iter()
+        .map(variable_store::VariableRow::summary)
+        .collect();
+    Ok(json!({"success": true, "count": variables.len(), "variables": variables}))
+}
+
+async fn read_variable(
+    services: &RuleServices,
+    ctx: &ToolContext,
+    request: NamedVariable,
+    read: VariableRead,
+) -> Result<Value, ToolError> {
+    if let Err(refusal) = caller_project(ctx) {
+        return Ok(refusal);
+    }
+    let name = request.name;
+    let row = services
+        .pool()
+        .transaction(None, async |txn| {
+            variable_store::global_by_name(txn, &name).await
+        })
+        .await
+        .map_err(|_| raised())?;
+    let Some(row) = row else {
+        return Ok(refused(format!("Variable '{name}' not found")));
+    };
+    match read {
+        VariableRead::Definition => Ok(json!({"success": true, "variable": row.summary()})),
+        VariableRead::Yaml => {
+            let mut document = json!({
+                "name": row.name,
+                "type": "variable",
+                "variable": row.name,
+                "value": row.value,
+            });
+            if let Some(description) = row
+                .description
+                .filter(|description| !description.is_empty())
+            {
+                document["description"] = json!(description);
+            }
+            let yaml_content = safe_dump(&Json::from(&document), KeyOrder::Insertion);
+            Ok(json!({"success": true, "yaml_content": yaml_content}))
+        }
+    }
 }
 
 async fn get_rule(

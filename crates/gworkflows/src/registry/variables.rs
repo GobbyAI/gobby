@@ -6,7 +6,7 @@ use gobby_sessions::variables::{RESERVED, RESERVED_PREFIXES};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use super::variable_store::{self, StoreError, VariableRow, VariableUpdate};
+use super::variable_store::{self, DefinitionRow, StoreError, VariableUpdate};
 
 enum Failure {
     Invalid(&'static str),
@@ -92,7 +92,7 @@ fn update_body(body: Value) -> Result<VariableUpdate, Failure> {
     })
 }
 
-async fn update(pool: &Pool, selector: &str, body: Value) -> Result<VariableRow, Failure> {
+async fn update(pool: &Pool, selector: &str, body: Value) -> Result<DefinitionRow, Failure> {
     let update = update_body(body)?;
     pool.transaction(None, async |txn| {
         let row = variable_store::lock_by_ref(txn, selector).await?;
@@ -105,23 +105,10 @@ async fn update(pool: &Pool, selector: &str, body: Value) -> Result<VariableRow,
     .await
 }
 
-fn summary(row: &VariableRow) -> Map<String, Value> {
-    Map::from_iter([
-        ("id".into(), json!(row.id)),
-        ("name".into(), json!(row.name)),
-        ("variable".into(), json!(row.name)),
-        ("value".into(), row.value.clone()),
-        ("description".into(), json!(row.description)),
-        ("enabled".into(), Value::Bool(row.enabled)),
-        ("source".into(), json!(row.source)),
-        ("tags".into(), json!(row.tags)),
-        ("project_id".into(), json!(row.project_id)),
-    ])
-}
-
-fn definition(row: &VariableRow) -> Value {
-    let mut fields = summary(row);
-    let body = json!({"description": row.description, "value": row.value, "variable": row.name});
+fn definition(row: &DefinitionRow) -> Value {
+    let variable = &row.variable;
+    let mut fields = variable.summary();
+    let body = json!({"description": variable.description, "value": variable.value, "variable": variable.name});
     let style = Style {
         sort_keys: true,
         ..PYTHON
@@ -139,7 +126,7 @@ pub mod test_support {
     //! Direct access to mutation contracts for the isolated replay harness.
     use super::*;
 
-    fn reply(result: Result<VariableRow, Failure>, selector: &str) -> (u16, Value) {
+    fn reply(result: Result<DefinitionRow, Failure>, selector: &str) -> (u16, Value) {
         match result {
             Ok(row) => (
                 200,
