@@ -8,7 +8,7 @@ use crate::seams::NodeCheckoutBackend;
 
 use super::PassError;
 use super::compiled::{CompiledEffect, CompiledRule};
-use super::pass::Run;
+use super::pass::{DeferredProxyHook, Run};
 use super::selection::tool_input;
 
 /// `_TOOL_INPUT_FIELD_ALIASES`: provider field, canonical field.
@@ -116,13 +116,20 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
                 }
                 Ok(true)
             }
-            // Blocks become gates in the pass; external effects are pair 3.
+            EffectType::ProxyHook => {
+                self.proxy_hooks.push(DeferredProxyHook {
+                    rule_id: rule.id,
+                    rule_name: rule.name.clone(),
+                    effect: effect.clone(),
+                });
+                Ok(true)
+            }
+            // Blocks become gates in the pass; inline external effects are pair 3.
             EffectType::Block
             | EffectType::McpCall
             | EffectType::Observe
             | EffectType::LoadSkill
-            | EffectType::RunCommand
-            | EffectType::ProxyHook => Ok(false),
+            | EffectType::RunCommand => Ok(false),
         }
     }
 

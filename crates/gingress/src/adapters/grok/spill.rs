@@ -1,15 +1,17 @@
 //! The defensive Grok MCP spill reader (coordinator rulings 83b0f12e and 06f04bdb).
 //!
 //! Grok keeps only the first ~19.5 KB of a large MCP result in the hook payload and names
-//! the file holding the full JSON, `<session>/mcp/<toolUseId>.json`. The notice path is a
-//! predicate only: the one file ever opened is `<toolUseId>.json` below the trusted root
-//! the caller bound, through `files_home`'s descriptor-confined, single-link admission.
-//! The read hydrates only when descriptor snapshots taken before and after it match each
-//! other and the admission, it returns exactly the admitted length, no byte follows, and the
-//! content is one whole JSON value (coordinator ruling 6562cc4d). Every refusal keeps
-//! Grok's text, notice and path included, marked incomplete; no content is logged.
+//! the file holding the full JSON, `<project>/<session>/mcp/<toolUseId>.json` below its
+//! sessions directory. A managed run prints that path through its own Grok home, so only the
+//! notice's last four parts are used. They are opened below the trusted root the caller
+//! bound, through `files_home`'s descriptor-confined, no-follow, single-link admission, and
+//! only for the caller's proven session and this call. The read hydrates only when descriptor
+//! snapshots taken before and after it match each other and the admission, it returns exactly
+//! the admitted length, no byte follows, and the content is one whole JSON value (coordinator
+//! ruling 6562cc4d). Every refusal keeps Grok's text, notice and path included, marked
+//! incomplete; no content is logged.
 
-use std::{fs::File, io, path::Path, path::PathBuf, time::SystemTime};
+use std::{fs::File, io, path::Path, time::SystemTime};
 
 use gobby_core::files_home::{Identity, ReadOnlyFilesHome, RelPath};
 use serde_json::{Map, Value};
@@ -21,46 +23,50 @@ const NOTICE_HEAD: &str = "\n\n[MCP output truncated: ";
 const NOTICE_WRITTEN: &str = " Full output written to: ";
 const NOTICE_TAIL: &str = ".json. The full output is valid JSON";
 
-/// A reader bound at ingress to one trusted local provider-session spill directory.
-/// Delivery text never supplies the root or the path that is opened.
+/// A reader bound at ingress to Grok's trusted local sessions directory and one proven
+/// session. Delivery text never supplies the root.
 pub struct GrokSpillReader {
-    root: PathBuf,
     home: ReadOnlyFilesHome,
+    session: String,
 }
 
 impl GrokSpillReader {
-    /// Admit an independently trusted spill directory supplied by the caller: the
-    /// provider session's `mcp` directory, spelled exactly as Grok prints it (canonical).
-    /// `files_home` refuses a root that is not private to this user or sits below a
-    /// writable ancestor.
-    pub fn new(trusted_root: &Path) -> io::Result<Self> {
-        let home = ReadOnlyFilesHome::hold(trusted_root).map_err(io::Error::other)?;
+    /// Hold the sessions directory `trusted_root` for `session`, the Grok session id the
+    /// caller has proven. `files_home` refuses a root that is not private to this user or
+    /// sits below a writable ancestor.
+    pub fn new(trusted_root: &Path, session: &str) -> io::Result<Self> {
         Ok(Self {
-            root: trusted_root.to_path_buf(),
-            home,
+            home: ReadOnlyFilesHome::hold(trusted_root).map_err(io::Error::other)?,
+            session: session.to_owned(),
         })
     }
 
-    /// The full output for a notice that names `<tool_use_id>.json` in this root, when that
+    /// The full output for a notice that names this session's `<tool_use_id>.json`, when that
     /// file is an admitted regular file within [`GROK_SPILL_LIMIT`] holding one complete
     /// UTF-8 JSON document; otherwise `None`, and the caller keeps the truncated text.
     pub(super) fn hydrate(&self, text: &str, tool_use_id: &str) -> Option<String> {
-        if tool_use_id.is_empty() {
-            return None;
-        }
-        let named = Path::new(notice_path(text)?);
-        let name = format!("{tool_use_id}.json");
-        let parent = named.parent()?;
-        if named.file_name()? != name.as_str()
-            || parent.file_name()? != "mcp"
-            || parent != self.root
-        {
-            return None;
-        }
-        let bytes = read_stable(&self.home, &RelPath::new(&name).ok()?, GROK_SPILL_LIMIT)?;
+        let file = overflow_file(notice_path(text)?, &self.session, tool_use_id)?;
+        let bytes = read_stable(&self.home, &file, GROK_SPILL_LIMIT)?;
         let full = String::from_utf8(bytes).ok()?;
         whole_document(&full).then_some(full)
     }
+}
+
+/// `<project>/<session>/mcp/<tool_use_id>.json`, the last four parts of the notice's `path`,
+/// when they name this session and call. `RelPath` refuses a part that is not a plain name.
+fn overflow_file(path: &str, session: &str, tool_use_id: &str) -> Option<RelPath> {
+    // Split as text, so a `.`, `..` or empty part stays visible.
+    let mut parts = path.rsplitn(5, '/');
+    let (file, folder, owner, project) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if tool_use_id.is_empty()
+        || file.strip_suffix(".json") != Some(tool_use_id)
+        || folder != "mcp"
+        || owner != session
+    {
+        return None;
+    }
+    RelPath::new(&format!("{project}/{owner}/{folder}/{file}")).ok()
 }
 
 /// The whole content of the regular file `rel` below `home`, when it holds at most `limit`
@@ -225,7 +231,7 @@ pub(super) fn record(completeness: Option<Completeness>, data: &mut Map<String, 
 /// `\n\n\[MCP output truncated: [^\]]*? Full output written to: (?P<path>/.+?\.json)\.
 /// The full output is valid JSON[^\]]*\]\Z`, leftmost match, lazy quantifiers shortest.
 /// The pattern is slash-only on every OS; a drive-native notice never matches.
-fn notice_path(text: &str) -> Option<&str> {
+pub(super) fn notice_path(text: &str) -> Option<&str> {
     for (start, _) in text.match_indices(NOTICE_HEAD) {
         let rest = &text[start + NOTICE_HEAD.len()..];
         for (gap, _) in rest.match_indices(NOTICE_WRITTEN) {

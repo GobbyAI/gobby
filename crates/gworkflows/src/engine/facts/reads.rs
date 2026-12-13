@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::route_family::BoxFut;
-use serde_json::Value;
+use gobby_runtime::classifier::ValidationDetectionConfig;
+use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 use crate::engine::observers::Read;
+use crate::evidence::{TranscriptEvidenceReads, TranscriptScope};
 use crate::seams::PathKind;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +88,13 @@ pub struct FoundWorkLinkedTask {
     pub title: String,
     pub description: Option<String>,
     pub delegated_to_session_id: Option<String>,
+}
+
+/// A session row admitted for stop transcript evidence.
+#[derive(Debug)]
+pub struct StopSessionRow {
+    pub project_id: Option<String>,
+    pub created_at: OffsetDateTime,
 }
 
 /// External reads used to assemble rule facts.
@@ -229,6 +238,27 @@ pub trait FactReads: Send + Sync {
         &'a self,
         session_id: &'a str,
     ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>>;
+
+    /// Project identity and creation time from the admitted stop session row.
+    fn found_work_stop_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFut<'a, Read<StopSessionRow>>;
+
+    /// The host's typed validation settings with daemon defaults applied.
+    fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>>;
+
+    /// Missing proves project metadata is absent. Unavailable includes admission refusal.
+    fn found_work_project_metadata<'a>(
+        &'a self,
+        project_path: &'a str,
+    ) -> BoxFut<'a, Read<Map<String, Value>>>;
+
+    /// An owned reader and scope from the same admitted session and origin.
+    fn found_work_transcript<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFut<'a, Read<(TranscriptScope, Box<dyn TranscriptEvidenceReads + Send>)>>;
 
     /// Available carries the host confirmation verdict. Missing and Unavailable carry no verdict.
     fn confirm_found_work_shirk<'a>(

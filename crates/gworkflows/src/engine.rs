@@ -20,7 +20,7 @@ pub mod external_commands;
 mod facts;
 pub use facts::reads::{
     ClaimedTaskCarriers, FactReads, ForeignPathOwner, FoundWorkAssistantRow, FoundWorkLinkedTask,
-    OwnershipReadError, PathOwners, UnclaimedFoundWorkRow,
+    OwnershipReadError, PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
 mod git_lone_command;
 pub mod hub_enforcement;
