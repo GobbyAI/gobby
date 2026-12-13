@@ -3,7 +3,7 @@ use super::{FilesHomeError, RunMode, front_door::yaml_bool};
 pub(super) const LOCAL_HUB_URL_REFUSAL: &str =
     "hub_daemon_url is not allowed on a local bootstrap; this process is the owner";
 
-pub(super) fn python_strip(value: &str) -> &str {
+pub(crate) fn python_strip(value: &str) -> &str {
     // Python str.strip() also treats the four ASCII separators as whitespace.
     value.trim_matches(|character: char| {
         character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')

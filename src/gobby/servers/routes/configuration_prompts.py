@@ -146,14 +146,25 @@ def register_prompt_routes(router: APIRouter, context: ConfigurationRouteContext
             project_id = context.server.services.project_id
 
             frontmatter, body = parse_frontmatter(request.content)
-            description = frontmatter.get("description", "")
-            version = str(frontmatter.get("version", "1.0"))
-            variables = frontmatter.get("variables")
             stripped_body = body.strip()
             if not stripped_body:
                 raise HTTPException(status_code=400, detail="Prompt content must not be empty")
 
             existing_override = manager.get_override(path, project_id=project_id)
+            # A field the frontmatter omits keeps the override's value, else the effective one's.
+            inherited = existing_override or manager.get_by_name(path, project_id=project_id)
+            if "description" in frontmatter:
+                description = frontmatter["description"]
+            else:
+                description = inherited.description if inherited else ""
+            if "version" in frontmatter:
+                version = str(frontmatter["version"])
+            else:
+                version = inherited.version if inherited else "1.0"
+            if "variables" in frontmatter:
+                variables = frontmatter["variables"]
+            else:
+                variables = inherited.variables if inherited else None
 
             if existing_override:
                 manager.update_prompt(

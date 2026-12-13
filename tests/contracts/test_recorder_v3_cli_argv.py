@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
@@ -23,7 +24,7 @@ import pytest
 from tests.contracts import pilot_writer, recorder_v3, recorder_v3_cli, recorder_v3_cli_fixtures
 from tests.contracts.recorder_v3 import RunDatabase
 from tests.contracts.recorder_v3_redact import SecretRegistry
-from tests.fixtures.hub_guard import harness_database_name
+from tests.fixtures.hub_guard import harness_database_name, hub_database_url
 
 pytestmark = pytest.mark.unit
 
@@ -46,9 +47,16 @@ exit 0
 """
 
 
-def _run_database() -> RunDatabase:
+def _run_database(hub: str = HUB) -> RunDatabase:
     name = harness_database_name(os.getpid(), uuid4().hex[:12])
-    return RunDatabase(name=name, url=f"{HUB}/{name}", base_url=f"{HUB}/gobby_test")
+    return RunDatabase(name=name, url=f"{hub}/{name}", base_url=f"{hub}/gobby_test")
+
+
+def _run_hub() -> str:
+    """The run's own test hub, written as HUB is. The real `gobby service install` reads its
+    configuration from the hub its home names, so that home names this run's hub."""
+    endpoint = urlsplit(hub_database_url()).netloc.rpartition("@")[2]
+    return f"postgresql://gobby_test:gobby_test@{endpoint}"
 
 
 def _credential() -> str:
@@ -149,7 +157,7 @@ def test_a_recorded_service_install_names_the_launchctl_domain_and_plist_by_alia
     template = _template("cli_probe_service_install", ["service", "install"])
     template["side_effects"] = [{"channel": "external_argv", "match": {"tools": ["launchctl"]}}]
     case, _tags = recorder_v3.observe_template(
-        _run_database(), _daemon(tmp_path), template, operator={}, scratch=tmp_path
+        _run_database(_run_hub()), _daemon(tmp_path), template, operator={}, scratch=tmp_path
     )
     assert case["response"]["exit"] == 0, case["response"]
     assert [effect.get("recorded") for effect in case["side_effects"]] == [

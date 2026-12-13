@@ -325,7 +325,7 @@ async fn select_projection(
         variables.insert("claimed_tasks".into(), Value::Object(tasks));
         variables.insert("active_task_id".into(), Value::String(task_id.to_owned()));
         variables.insert("session_unclaimed_edits".into(), Value::Null);
-        true
+        ((), true)
     })
     .await?;
     Ok(())
@@ -359,7 +359,7 @@ async fn release_projection(
             changed |= variables.get(key).unwrap_or(&Value::Null) != &value;
             variables.insert(key.to_owned(), value);
         }
-        changed
+        ((), changed)
     })
     .await?;
     Ok(())

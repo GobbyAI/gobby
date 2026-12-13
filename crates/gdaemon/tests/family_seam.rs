@@ -672,15 +672,26 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(
         selected,
         [
+            "ai",
+            "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "hooks",
+            "obs",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "sessions",
+            "source_control",
             "startup_progress",
-            "tasks",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "ui",
         ]
     );
 
@@ -741,9 +752,9 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
 }
 
-/// Only the Tasks reads declare preflight ownership, so every other route-table family's
-/// preflights, and those of the task writes, still reach Python. A family that answers its
-/// own preflights overrides `preflight_owned` and changes this list in the same commit.
+/// No registered family declares preflight ownership, so every route-table family's
+/// preflights still reach Python. A family that answers its own preflights overrides
+/// `preflight_owned` and changes this list in the same commit.
 #[test]
 fn no_registered_family_owns_its_route_table_preflights() {
     let methods: Vec<Method> = [
@@ -759,7 +770,7 @@ fn no_registered_family_owns_its_route_table_preflights() {
             | PathMatch::Segment(path)
             | PathMatch::RawPrefix(path)
             | PathMatch::Template(path) => path,
-            PathMatch::Any => "/",
+            PathMatch::Any | PathMatch::AnyExcept(_) => "/",
         });
         for path in family.prefixes().iter().copied().chain(claimed) {
             for method in &methods {
@@ -769,9 +780,7 @@ fn no_registered_family_owns_its_route_table_preflights() {
             }
         }
     }
-    let expected =
-        ["GET", "HEAD", "OPTIONS"].map(|method| ("tasks", method.to_owned(), "/api/tasks"));
-    assert_eq!(owning, expected);
+    assert_eq!(owning, Vec::<(&str, String, &str)>::new());
 }
 
 /// Only the families answering a route Python serves to a caller a class B cookie
@@ -787,7 +796,19 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["cron", "health", "projects", "tasks", "ws_native"]);
+    assert_eq!(
+        scoped,
+        [
+            "auth",
+            "cron",
+            "code_index",
+            "health",
+            "projects",
+            "source_control",
+            "ui",
+            "ws_native"
+        ]
+    );
 }
 
 #[test]
@@ -796,15 +817,26 @@ fn families_list_holds_no_surface() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "hooks",
+            "obs",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "sessions",
+            "source_control",
             "startup_progress",
-            "tasks",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "ui",
         ]
     );
 }
@@ -1292,15 +1324,26 @@ fn activation_plan_excludes_surfaces() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "hooks",
+            "obs",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "sessions",
+            "source_control",
             "startup_progress",
-            "tasks",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "ui",
         ],
         "no surface is activated"
     );
@@ -1336,15 +1379,26 @@ async fn composition_preserves_startup() {
     assert_eq!(
         family_names(&families),
         [
+            "ai",
+            "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "hooks",
+            "obs",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "sessions",
+            "source_control",
             "startup_progress",
-            "tasks",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "ui",
         ],
         "projects sits at its sorted place without a pool"
     );
@@ -1365,16 +1419,28 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "ai",
+                "ai-embedding-switch",
+                "auth",
                 "admin_lifecycle",
+                "checkouts",
                 "cron",
+                "code_index",
                 "health",
+                "hooks",
+                "obs",
                 "projects",
+                "providers",
                 "rules",
                 "runtime_signed",
+                "sessions",
+                "source_control",
                 "startup_progress",
-                "tasks",
+                "templates",
                 "terminal_ws",
-                "runtime"
+                "runtime",
+                // G3 gives UiFamily the maximum start_rank.
+                "ui",
             ],
             "projects sits at its sorted place with a pool"
         );

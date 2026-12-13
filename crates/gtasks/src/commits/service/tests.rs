@@ -1,8 +1,5 @@
 //! Persistence and history contracts for the private auto-link service.
 
-#[path = "../../../tests/support/mod.rs"]
-mod support;
-
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,7 +15,7 @@ use tokio_postgres::Client;
 
 use super::auto_link_authorized;
 use crate::commits::authority::{AuthorizedAutoLink, AuthorizedTask, ClaimActor};
-use support::{CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
+use crate::commits::test_support::{CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
 
 const FENCE: &str = "commit-service-fixture";
 

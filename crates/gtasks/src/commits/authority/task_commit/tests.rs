@@ -5,7 +5,6 @@ use std::path::Path;
 use anyhow::Result;
 use serde_json::json;
 
-use super::super::tests::support::{CHILD, FOREIGN, PROJECT, ROOT};
 use super::super::tests::{
     CALLER, CheckoutRepo, Fixture, MACHINE, OWNER, claim, operator_kinds, refusal, session_caller,
     with_fixture,
@@ -15,6 +14,7 @@ use super::super::{
     SESSION_REQUIRED, TASK_CLAIM_CONFLICT,
 };
 use super::*;
+use crate::commits::test_support::{CHILD, FOREIGN, PROJECT, ROOT};
 
 fn request<'a>(
     action: CommitAction,

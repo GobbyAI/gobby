@@ -109,7 +109,7 @@ async fn variables(client: &Client, session: &str) -> Result<Value> {
 
 async fn links(client: &Client, task: &str) -> Result<Value> {
     Ok(client.query_one(
-        "SELECT COALESCE(jsonb_agg(jsonb_build_array(session_id, action) ORDER BY session_id, action), '[]'::jsonb)
+        "SELECT COALESCE(jsonb_agg(jsonb_build_array(session_id, action) ORDER BY session_id, action COLLATE \"C\"), '[]'::jsonb)
          FROM session_tasks WHERE task_id=$1::text::uuid", &[&task]
     ).await?.get(0))
 }

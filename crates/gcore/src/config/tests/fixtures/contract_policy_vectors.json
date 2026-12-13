@@ -1468,6 +1468,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "codex_hook_observations.pending_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "codex_hook_observations.tail_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "communications.auto_create_sessions",
       "public": "plain",
       "removed": false
@@ -3604,6 +3620,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "terminal_host.frame_attach_ack_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "terminal_host.health_interval_seconds",
       "public": "plain",
       "removed": false
@@ -4285,12 +4309,12 @@
       "removed": false
     },
     {
-      "activation": "live",
-      "export": "plain",
+      "activation": null,
+      "export": "skip",
       "identityField": null,
       "key": "voice.tts_chatterbox_max_generation_tokens",
-      "public": "plain",
-      "removed": false
+      "public": "skip",
+      "removed": true
     },
     {
       "activation": "live",
@@ -4325,12 +4349,12 @@
       "removed": false
     },
     {
-      "activation": "live",
-      "export": "plain",
+      "activation": null,
+      "export": "skip",
       "identityField": null,
       "key": "voice.tts_mps_memory_limit_gb",
-      "public": "plain",
-      "removed": false
+      "public": "skip",
+      "removed": true
     },
     {
       "activation": "live",
@@ -4357,12 +4381,12 @@
       "removed": false
     },
     {
-      "activation": "live",
-      "export": "plain",
+      "activation": null,
+      "export": "skip",
       "identityField": null,
       "key": "voice.tts_temperature",
-      "public": "plain",
-      "removed": false
+      "public": "skip",
+      "removed": true
     },
     {
       "activation": "live",

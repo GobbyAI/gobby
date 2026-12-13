@@ -1,0 +1,133 @@
+{
+  "literal_exec_calls": [
+    {
+      "name": "one_literal_call",
+      "arguments": "text(await tools.exec_command({cmd: \"echo one\"}))",
+      "expected": [
+        {
+          "cmd": "echo one"
+        }
+      ]
+    },
+    {
+      "name": "literal_workdir",
+      "arguments": "text(await tools.exec_command({cmd: \"echo two\", workdir: \"/fixture\"}))",
+      "expected": [
+        {
+          "cmd": "echo two",
+          "workdir": "/fixture"
+        }
+      ]
+    },
+    {
+      "name": "literal_batch",
+      "arguments": "text(await tools.exec_command({cmd: \"echo one\"}));\ntext(await tools.exec_command({cmd: \"echo two\", workdir: \"/fixture\"}));",
+      "expected": [
+        {
+          "cmd": "echo one"
+        },
+        {
+          "cmd": "echo two",
+          "workdir": "/fixture"
+        }
+      ]
+    },
+    {
+      "name": "nonliteral_command",
+      "arguments": "text(await tools.exec_command({cmd: command}));",
+      "expected": null
+    },
+    {
+      "name": "call_in_loop",
+      "arguments": "for (let i = 0; i < 2; i++) { text(await tools.exec_command({cmd: \"echo one\"})); }",
+      "expected": null
+    },
+    {
+      "name": "no_call",
+      "arguments": "text(\"hello\");",
+      "expected": null
+    }
+  ],
+  "is_simple_native_exec_cell": [
+    {
+      "name": "simple_call",
+      "arguments": "text(await tools.exec_command({cmd: \"echo one\"}))",
+      "expected": true
+    },
+    {
+      "name": "simple_call_with_workdir",
+      "arguments": "\n text(await tools.exec_command({cmd: \"echo two\", workdir: \"/fixture\"})); \n",
+      "expected": true
+    },
+    {
+      "name": "extra_statement",
+      "arguments": "text(await tools.exec_command({cmd: \"echo one\"})); text(\"hello\");",
+      "expected": false
+    },
+    {
+      "name": "nested_brace",
+      "arguments": "text(await tools.exec_command({cmd: \"echo one\", extra: {}}));",
+      "expected": false
+    },
+    {
+      "name": "nonstring",
+      "arguments": null,
+      "expected": false
+    }
+  ],
+  "observed_reasoning_effort": [
+    {
+      "name": "effective_precedes_fallback",
+      "arguments": {
+        "effective_reasoning_effort": "high",
+        "reasoning_effort": "low"
+      },
+      "expected": "high"
+    },
+    {
+      "name": "nested_source",
+      "arguments": {
+        "launch_metadata": {
+          "requestedReasoningEffort": "medium"
+        }
+      },
+      "expected": "medium"
+    },
+    {
+      "name": "turn_context_payload",
+      "arguments": {
+        "type": "turn_context",
+        "payload": {
+          "effectiveReasoningEffort": "high"
+        }
+      },
+      "expected": "high"
+    },
+    {
+      "name": "level_map",
+      "arguments": {
+        "reasoningEffort": {
+          "level": " medium "
+        }
+      },
+      "expected": "medium"
+    },
+    {
+      "name": "blank_value",
+      "arguments": {
+        "effective_reasoning_effort": "  "
+      },
+      "expected": null
+    },
+    {
+      "name": "other_type_ignores_payload",
+      "arguments": {
+        "type": "response_item",
+        "payload": {
+          "effective_reasoning_effort": "high"
+        }
+      },
+      "expected": null
+    }
+  ]
+}

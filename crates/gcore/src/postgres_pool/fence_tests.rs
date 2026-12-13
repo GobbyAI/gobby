@@ -146,6 +146,94 @@ fn stale(outcome: Result<(), TransactionError>) -> Option<StaleAuthority> {
 }
 
 #[tokio::test]
+async fn savepoint_statement_failure_allows_fenced_sibling_commit() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    insert(&pool, "existing").await?;
+
+    let outcome = pool
+        .transaction_with_savepoints(None, async |txn| {
+            let duplicate = txn
+                .with_savepoint(async |child| {
+                    child
+                        .execute(
+                            "INSERT INTO writes (id) VALUES ('child-before-failure')",
+                            &[],
+                        )
+                        .await?;
+                    child
+                        .execute("INSERT INTO writes (id) VALUES ('existing')", &[])
+                        .await
+                })
+                .await?;
+            assert!(matches!(duplicate, Err(TransactionError::Server(error))
+                if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)));
+            let holders = scratch
+                .fence_holders()
+                .await
+                .map_err(|_| TransactionError::Aborted)?;
+            assert_eq!(
+                holders.len(),
+                1,
+                "child rollback must retain the outer fence"
+            );
+            txn.execute("INSERT INTO writes (id) VALUES ('sibling')", &[])
+                .await?;
+            Ok::<_, TransactionError>(())
+        })
+        .await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert!(
+        outcome.is_ok(),
+        "child rollback must allow sibling commit: {outcome:?}"
+    );
+    assert_eq!(written, ["existing", "sibling"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_outer_fence_refuses_savepoint_body_and_siblings() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    insert(&pool, "existing").await?;
+    scratch.rotate(2).await?;
+    let mut entered = false;
+
+    let outcome = pool
+        .transaction_with_savepoints(None, async |txn| {
+            entered = true;
+            txn.with_savepoint(async |child| {
+                child
+                    .execute("INSERT INTO writes (id) VALUES ('child')", &[])
+                    .await
+            })
+            .await??;
+            txn.execute("INSERT INTO writes (id) VALUES ('sibling')", &[])
+                .await?;
+            Ok(())
+        })
+        .await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert_eq!(stale(outcome), Some(ROTATED));
+    assert!(
+        !entered,
+        "stale authority must refuse before the outer callback"
+    );
+    assert_eq!(written, ["existing"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn armed_transaction_refuses_a_rotated_epoch() -> Result<()> {
     let Some(url) = database_url() else {
         return Ok(());
@@ -453,4 +541,151 @@ fn stale_authority_is_not_a_pool_outage() {
         !matches!(error, TransactionError::Pool(_)),
         "stale authority never reads as an unavailable pool"
     );
+}
+
+#[tokio::test]
+async fn read_snapshot_reports_database_mode() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let snapshot: Result<(String, String), TransactionError> = pool
+        .read_snapshot(async |txn| {
+            let row = txn
+                .query_one(
+                    "SELECT current_setting('transaction_read_only'), \
+                     current_setting('transaction_isolation')",
+                    &[],
+                )
+                .await?;
+            Ok((row.get(0), row.get(1)))
+        })
+        .await;
+    scratch.close().await?;
+    assert!(snapshot.is_ok(), "snapshot did not open: {snapshot:?}");
+    assert_eq!(
+        snapshot.unwrap(),
+        ("on".to_owned(), "repeatable read".to_owned())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_keeps_stable_view_across_committed_write() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let reader = scratch.pool()?.with_fence(scratch.fence(1));
+    let writer = scratch.pool()?.with_fence(scratch.fence(1));
+    insert(&writer, "first").await?;
+    let snapshot: Result<(Vec<String>, Vec<String>), TransactionError> = reader
+        .read_snapshot(async |txn| {
+            let before = txn
+                .query("SELECT id FROM writes ORDER BY id", &[])
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            insert(&writer, "later").await?;
+            let after = txn
+                .query("SELECT id FROM writes ORDER BY id", &[])
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            Ok((before, after))
+        })
+        .await;
+    let committed = scratch.written().await?;
+    scratch.close().await?;
+    assert!(snapshot.is_ok(), "snapshot did not open: {snapshot:?}");
+    let (before, after) = snapshot.unwrap();
+    assert_eq!(before, ["first"]);
+    assert_eq!(after, before);
+    assert_eq!(committed, ["first", "later"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_database_refuses_writes() -> Result<()> {
+    use tokio_postgres::error::SqlState;
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, false).await?;
+    let pool = scratch.pool()?;
+    let refused: Result<(), TransactionError> = pool
+        .read_snapshot(async |txn| {
+            txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&"fixture"])
+                .await
+                .map(drop)
+        })
+        .await;
+    let committed = scratch.written().await?;
+    scratch.close().await?;
+    assert!(matches!(
+        refused,
+        Err(TransactionError::Server(error))
+            if error.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION)
+    ));
+    assert!(committed.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_rejects_after_commit_registration() -> Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let called = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&called);
+    let refused: Result<(), TransactionError> = pool
+        .read_snapshot(async move |txn| {
+            txn.after_commit(Box::new(move || {
+                marker.store(true, Ordering::SeqCst);
+                Ok(())
+            }));
+            Ok(())
+        })
+        .await;
+    scratch.close().await?;
+    assert!(matches!(
+        refused,
+        Err(TransactionError::SnapshotCallbackRegistered)
+    ));
+    assert!(!called.load(Ordering::SeqCst));
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_revoked_pool_refuses_before_checkout() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    pool.revoke_fence();
+    let called = AtomicBool::new(false);
+    let refused: Result<(), TransactionError> = pool
+        .read_snapshot(async |_| {
+            called.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    let connections = pool.status().size;
+    scratch.close().await?;
+    assert_eq!(stale(refused), Some(StaleAuthority::revoked()));
+    assert!(!called.load(Ordering::SeqCst));
+    assert_eq!(connections, 0, "no connection was opened");
+    Ok(())
 }

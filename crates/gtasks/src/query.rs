@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
@@ -7,6 +8,63 @@ use uuid::Uuid;
 
 use crate::model::task_projections;
 use crate::ordering::{Key, hierarchy};
+
+/// Why the lineage of a task could not be read.
+#[derive(Debug)]
+pub enum TaskLineageError {
+    NotFound(Uuid),
+    Database(Error),
+}
+
+impl fmt::Display for TaskLineageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(task_id) => write!(formatter, "task {task_id} not found"),
+            Self::Database(error) => write!(formatter, "read task lineage: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TaskLineageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotFound(_) => None,
+            Self::Database(error) => Some(error),
+        }
+    }
+}
+
+/// Read the task ID followed by each distinct parent ID in traversal order.
+/// The chain ends at a null parent or a repeated ID. A dangling parent is
+/// included once, while a missing starting task returns `TaskLineageError::NotFound`.
+pub async fn task_lineage(
+    client: &impl GenericClient,
+    task_id: Uuid,
+) -> Result<Vec<Uuid>, TaskLineageError> {
+    let rows = client
+        .query(
+            "WITH RECURSIVE lineage(id, parent_task_id, visited, depth) AS (
+                SELECT id, parent_task_id, ARRAY[id], 0 FROM tasks WHERE id = $1
+                UNION ALL
+                SELECT lineage.parent_task_id, parent.parent_task_id,
+                       array_append(lineage.visited, lineage.parent_task_id), lineage.depth + 1
+                FROM lineage
+                LEFT JOIN tasks AS parent ON parent.id = lineage.parent_task_id
+                WHERE lineage.parent_task_id IS NOT NULL
+                  AND NOT (lineage.parent_task_id = ANY(lineage.visited))
+            )
+            SELECT id FROM lineage ORDER BY depth",
+            &[&task_id],
+        )
+        .await
+        .map_err(TaskLineageError::Database)?;
+    if rows.is_empty() {
+        return Err(TaskLineageError::NotFound(task_id));
+    }
+    rows.into_iter()
+        .map(|row| row.try_get(0).map_err(TaskLineageError::Database))
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 pub enum TaskQueue {

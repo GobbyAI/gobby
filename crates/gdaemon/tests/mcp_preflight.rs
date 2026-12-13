@@ -543,8 +543,12 @@ fn refused() -> Json {
     failure("policy evaluation refused")
 }
 
+/// The answer to a dispatched call of the fixture tool, whose handler returns
+/// `{"success": true, "tool": name}`. Python strips a top-level `"success": true` from every
+/// internal result before after-workflow and offload (tool_execution.py:760 through
+/// internal.py:80-91), and the native dispatch does the same.
 fn native_answer(tool: &str) -> Json {
-    json!({"success": true, "tool": tool})
+    json!({"tool": tool})
 }
 
 // ---------------------------------------------------------------------------------------

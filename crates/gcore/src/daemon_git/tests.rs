@@ -69,3 +69,58 @@ async fn deadline_includes_slow_spawn() {
     let exists = unsafe { libc::kill(pid, 0) } == 0;
     assert!(!exists, "child {pid} survived or was left unreaped");
 }
+
+/// A spool read error after the leader is reaped signals nobody. The reaped leader's pid,
+/// which is also its group's id, may already name another process, so the error is
+/// reported without a kill (security review F1, ruling ccc0c1e8). A group member that
+/// outlives the leader stands in for that process: it must end by the test's SIGTERM,
+/// never by the runner's SIGKILL.
+#[test]
+fn spool_error_after_reap_signals_no_group() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let git = DaemonGit::with_environment([("PATH", root.path().as_os_str().to_owned())]);
+    let (_plan, control) = git
+        .prepare(
+            vec!["status".into()],
+            root.path(),
+            Duration::from_secs(30),
+            None,
+        )
+        .expect("a launch plan");
+    let mut leader = Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("spawn the leader");
+    let group = libc::pid_t::try_from(leader.id()).expect("leader pid");
+    let mut member = Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(group)
+        .spawn()
+        .expect("spawn a member of the leader's group");
+    let member_pid = libc::pid_t::try_from(member.id()).expect("member pid");
+    leader.kill().expect("end the leader");
+    let status = leader.wait().expect("reap the leader");
+    // A pipe cannot seek, so reading back the stderr spool fails with ESPIPE.
+    let (reader, _writer) = std::io::pipe().expect("pipe");
+    let unseekable = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+    let stdout = tempfile::tempfile().expect("stdout spool");
+
+    let report = stream::finish_stream(&control, &mut leader, Ok(status), stdout, unseekable);
+
+    assert!(
+        matches!(report, stream::Report::SpawnFailed(_)),
+        "an unreadable spool is reported as a failure"
+    );
+    // SAFETY: `member` is this test's own unreaped child, so `member_pid` still names it.
+    assert_eq!(unsafe { libc::kill(member_pid, libc::SIGTERM) }, 0);
+    let ended = member.wait().expect("reap the member");
+    assert_eq!(
+        ended.signal(),
+        Some(libc::SIGTERM),
+        "the runner signalled the group of a leader it had already reaped"
+    );
+}

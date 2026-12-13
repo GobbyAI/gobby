@@ -31,6 +31,10 @@ tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serd
 tracing = "0.1"
 uuid = "1"
 
+# The checkout walk opens each component relative to its parent (`openat`, `fstatat`).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
@@ -51,6 +55,10 @@ path = "tests/detail.rs"
 [[test]]
 name = "mcp"
 path = "tests/mcp.rs"
+
+[[test]]
+name = "session_refs"
+path = "tests/session_refs.rs"
 
 [[test]]
 name = "write_core"

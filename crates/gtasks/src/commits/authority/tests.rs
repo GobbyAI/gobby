@@ -12,14 +12,9 @@ use gobby_core::write_fence::WriteFence;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 
+use super::super::test_support::{CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
 use super::super::{AutoLinkRequest, CommitError};
 use super::*;
-
-#[allow(dead_code)] // Shared with the integration targets; this module uses a subset.
-#[path = "../../../tests/support/mod.rs"]
-pub(super) mod support;
-
-use support::{CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
 
 pub(super) const MACHINE: &str = "30000000-0000-4000-8000-000000000001";
 const OTHER_MACHINE: &str = "30000000-0000-4000-8000-000000000002";

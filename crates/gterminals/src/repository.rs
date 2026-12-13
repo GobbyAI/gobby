@@ -114,6 +114,53 @@ async fn read(
         .transpose()
 }
 
+pub async fn inventory(
+    tx: &Transaction<'_>,
+    query: crate::inventory::InventoryQuery,
+) -> Result<crate::inventory::InventoryPage, RepositoryError> {
+    let projects = query
+        .projects
+        .map(|ids| ids.into_iter().map(|id| id.to_string()).collect::<Vec<_>>());
+    let states: Vec<_> = query.states.into_iter().map(State::as_str).collect();
+    let backend = query.backend.map(|Backend::Native| "native");
+    let (created_at, id) = query.before.unzip();
+    let created_at = created_at.map(|value| value.to_rfc3339());
+    let id = id.map(|id| id.to_string());
+    let fetch = i64::try_from(query.limit)
+        .unwrap_or(i64::MAX)
+        .saturating_add(1);
+    let mut rows = tx
+        .query(
+            "SELECT to_jsonb(t)::text AS terminal FROM terminals t
+             WHERE machine_id=$1::text::uuid
+               AND ($2::text[] IS NULL OR project_id=ANY($2::text[]::uuid[]))
+               AND state=ANY($3::text[])
+               AND ($4::text IS NULL OR backend=$4)
+               AND ($5::text IS NULL OR (created_at,id)>($5::text::timestamptz,$6::text::uuid))
+             ORDER BY created_at,id LIMIT $7",
+            &[
+                &query.machine.to_string(),
+                &projects,
+                &states,
+                &backend,
+                &created_at,
+                &id,
+                &fetch,
+            ],
+        )
+        .await?;
+    let has_more = rows.len() > query.limit;
+    rows.truncate(query.limit);
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            let encoded: String = row.try_get("terminal").map_err(TransactionError::from)?;
+            Ok(serde_json::from_str(&encoded)?)
+        })
+        .collect::<Result<_, RepositoryError>>()?;
+    Ok(crate::inventory::InventoryPage { rows, has_more })
+}
+
 pub async fn list_reconcilable(
     tx: &Transaction<'_>,
     machine: Uuid,
@@ -131,6 +178,28 @@ pub async fn list_reconcilable(
         Ok(serde_json::from_str(&encoded)?)
     })
     .collect()
+}
+
+pub async fn record_dimensions(
+    tx: &Transaction<'_>,
+    row: &Terminal,
+    rows: u16,
+    cols: u16,
+) -> Result<(), RepositoryError> {
+    tx.execute(
+        "UPDATE terminals SET rows=$4, cols=$5, updated_at=now()
+         WHERE id=$1::text::uuid AND state='live' AND attempt_generation=$2
+           AND host_epoch IS NOT DISTINCT FROM $3",
+        &[
+            &row.id.to_string(),
+            &row.attempt_generation,
+            &row.host_epoch,
+            &i32::from(rows),
+            &i32::from(cols),
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Write only settlement-owned columns, fenced by the captured row identity.

@@ -1,23 +1,32 @@
 //! Database mutations for rule publication and disposition migration.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
+use gobby_core::postgres_pool::{Pool, Transaction as PoolTransaction, TransactionError};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio_postgres::{Client, Error, Transaction};
+use tokio_postgres::{Error, Row};
 
 use super::BUNDLED_TAG;
-use super::revisions::{database_error, touch_revision};
+use super::revisions::{database_error, pool_database_error, touch_revision_in_pool};
 use crate::agent_model::python::{integer_text, lax_int, repr};
 
 const PROJECT_IMPORT_TAG: &str = "project-workflow-import";
 const REGEX_CAP_KEY: &str = "workflow.definition_regex_max_length";
 const DEFAULT_REGEX_CAP: usize = 2048;
+// An unchanged locked JSONB body need not be revalidated against a lowered cap.
+const SELECT_REGEX_CAP: &str = "SELECT (SELECT value FROM config_store WHERE key = $1)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM rule_definitions
+        WHERE id = $2::text::uuid AND definition_json IS NOT DISTINCT FROM $3::text::jsonb
+    )";
 // The Python config reader uses json.loads and Pydantic's integer conversion.
 const PYTHON_MAX_INTEGER_DIGITS: usize = 4300;
 
-pub(super) struct RuleWrite<'a> {
+/// A rule publication and its ownership metadata.
+pub struct RuleWrite<'a> {
     pub name: &'a str,
     pub definition: PreparedRule,
     pub project_id: Option<&'a str>,
@@ -26,7 +35,8 @@ pub(super) struct RuleWrite<'a> {
     pub override_bundled: bool,
 }
 
-pub(super) struct PreparedRule {
+/// A normalized rule body and the fields projected into its registry row.
+pub struct PreparedRule {
     pub body: Value,
     pub description: Option<String>,
     pub enabled: bool,
@@ -40,8 +50,11 @@ pub(super) enum Publication {
     Skipped,
 }
 
-pub(super) enum PublishError {
+/// A database failure or a rejected regex cap during rule publication.
+#[derive(Debug)]
+pub enum PublishError {
     Database(Error),
+    Pool(TransactionError),
     RegexCap(String),
 }
 
@@ -51,11 +64,38 @@ impl From<Error> for PublishError {
     }
 }
 
+impl From<TransactionError> for PublishError {
+    fn from(error: TransactionError) -> Self {
+        Self::Pool(error)
+    }
+}
+
 impl fmt::Display for PublishError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Database(error) => f.write_str(&database_error(error)),
+            Self::Pool(TransactionError::Server(error)) => f.write_str(&database_error(error)),
+            Self::Pool(error) => error.fmt(f),
             Self::RegexCap(message) => f.write_str(message),
+        }
+    }
+}
+
+impl PublishError {
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Pool(error) => pool_database_error(error),
+            error => error.to_string(),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::Pool(error) => Some(error),
+            Self::RegexCap(_) => None,
         }
     }
 }
@@ -86,28 +126,33 @@ fn has_tag(tags: Option<&str>, tag: &str) -> bool {
 }
 
 pub(super) async fn bundled_collision(
-    client: &Client,
+    pool: &Pool,
     name: &str,
     tag: &str,
-) -> Result<bool, Error> {
+) -> Result<bool, TransactionError> {
     if tag == BUNDLED_TAG {
         return Ok(false);
     }
-    let row = client
-        .query_opt(
-            "SELECT tags::text FROM rule_definitions
+    let row = pool
+        .transaction(None, async |txn| {
+            txn.query_opt(
+                "SELECT tags::text FROM rule_definitions
              WHERE name = $1 AND project_id IS NULL AND deleted_at IS NULL",
-            &[&name],
-        )
+                &[&name],
+            )
+            .await
+        })
         .await?;
     Ok(row.is_some_and(|row| has_tag(row.get::<_, Option<&str>>(0), BUNDLED_TAG)))
 }
 
 pub(super) async fn publish(
-    client: &mut Client,
+    pool: &Pool,
     mut rule: RuleWrite<'_>,
 ) -> Result<Publication, PublishError> {
-    let mut txn = client.transaction().await?;
+    let body = rule.definition.body.to_string();
+    let sources = rule.sources.map(Value::to_string);
+    let committed = pool.transaction(None, async |txn| {
     let existing = txn
         .query_opt(
             "SELECT id::text, project_id::text, source, tags::text, deleted_at IS NOT NULL
@@ -138,12 +183,10 @@ pub(super) async fn publish(
         rule.definition.tags.push(Value::from(BUNDLED_TAG));
     }
 
-    let body = rule.definition.body.to_string();
-    let sources = rule.sources.map(Value::to_string);
     let tags = Value::Array(std::mem::take(&mut rule.definition.tags)).to_string();
     if let Some(existing) = &existing {
         if rule.override_bundled || existing.managed_by(&rule) {
-            validate_regex_cap(&txn, &rule, &body, Some(&existing.id)).await?;
+            validate_regex_cap_in_pool(txn, &rule, &body, Some(&existing.id), &|_| Vec::new()).await?;
             let updated = txn
                 .execute(
                     "UPDATE rule_definitions
@@ -172,32 +215,49 @@ pub(super) async fn publish(
                 )
                 .await?;
             if updated == 0 {
-                txn.commit().await?;
-                return Ok(Publication::Skipped);
+                return Ok::<_, PublishError>(Ok(Publication::Skipped));
             }
-            touch_revision(&txn, "rules").await?;
-            txn.commit().await?;
-            return Ok(Publication::Updated);
+            touch_revision_in_pool(txn, "rules").await?;
+            return Ok(Ok(Publication::Updated));
         }
         if !existing.deleted {
-            txn.commit().await?;
-            return Ok(Publication::Skipped);
+            return Ok(Ok(Publication::Skipped));
         }
     }
 
     // Validate adoption before deleting the custom tombstone.
-    validate_regex_cap(&txn, &rule, &body, None).await?;
+    validate_regex_cap_in_pool(txn, &rule, &body, None, &|_| Vec::new()).await?;
     if let Some(existing) = existing {
         txn.execute(
             "DELETE FROM rule_definitions WHERE id = $1::text::uuid",
             &[&existing.id],
         )
         .await?;
-        touch_revision(&txn, "rules").await?;
-        txn.commit().await?;
-        txn = client.transaction().await?;
+        touch_revision_in_pool(txn, "rules").await?;
+        return Ok(Err(tags));
     }
+    insert(txn, &rule, &body, &sources, &tags).await?;
+    Ok(Ok(Publication::Created))
+    }).await?;
 
+    let tags = match committed {
+        Ok(publication) => return Ok(publication),
+        Err(tags) => tags,
+    };
+    pool.transaction(None, async |txn| {
+        insert(txn, &rule, &body, &sources, &tags).await
+    })
+    .await?;
+    Ok(Publication::Created)
+}
+
+async fn insert(
+    txn: &PoolTransaction<'_>,
+    rule: &RuleWrite<'_>,
+    body: &str,
+    sources: &Option<String>,
+    tags: &str,
+) -> Result<(), TransactionError> {
     txn.execute(
         "INSERT INTO rule_definitions
              (id, name, project_id, definition_json, description, enabled, priority, sources, tags)
@@ -210,41 +270,44 @@ pub(super) async fn publish(
             &rule.definition.description,
             &rule.definition.enabled,
             &rule.definition.priority,
-            &sources,
+            sources,
             &tags,
         ],
     )
     .await?;
-    touch_revision(&txn, "rules").await?;
-    txn.commit().await?;
-    Ok(Publication::Created)
+    touch_revision_in_pool(txn, "rules").await
 }
 
-async fn validate_regex_cap(
-    txn: &Transaction<'_>,
+/// Enforce the regex cap before publishing a rule in a pool transaction.
+/// The caller supplies an ordered literal inventory for non-plain string values.
+/// When updating an existing row, lock it in this transaction before calling.
+pub async fn validate_regex_cap_in_pool(
+    txn: &PoolTransaction<'_>,
     rule: &RuleWrite<'_>,
     body: &str,
     existing_id: Option<&str>,
+    extract: &(dyn Fn(&str) -> Vec<String> + Sync),
+) -> Result<(), PublishError> {
+    validate_regex_cap_with(rule, extract, async || {
+        Ok(txn
+            .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &existing_id, &body])
+            .await?)
+    })
+    .await
+}
+
+async fn validate_regex_cap_with(
+    rule: &RuleWrite<'_>,
+    extract: &(dyn Fn(&str) -> Vec<String> + Sync),
+    load_cap: impl AsyncFnOnce() -> Result<Option<Row>, PublishError>,
 ) -> Result<(), PublishError> {
     let mut patterns = Vec::new();
-    collect_regex_fields(&rule.definition.body, "", &mut patterns);
+    collect_regex_fields(&rule.definition.body, "", &mut patterns, extract);
     if patterns.is_empty() {
         return Ok(());
     }
 
-    // The existing row is locked. Metadata-only updates of the same JSONB
-    // body do not revalidate against a newly lowered cap.
-    let value = txn
-        .query_opt(
-            "SELECT (SELECT value FROM config_store WHERE key = $1)
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM rule_definitions
-                 WHERE id = $2::text::uuid AND definition_json IS NOT DISTINCT FROM $3::text::jsonb
-             )",
-            &[&REGEX_CAP_KEY, &existing_id, &body],
-        )
-        .await?;
-    let Some(row) = value else {
+    let Some(row) = load_cap().await? else {
         return Ok(());
     };
     let raw: Option<String> = row.get(0);
@@ -310,7 +373,14 @@ fn positive_decimal_cap(text: &str) -> Option<usize> {
     Some(digits.parse().unwrap_or(usize::MAX))
 }
 
-fn collect_regex_fields<'a>(value: &'a Value, path: &str, patterns: &mut Vec<(String, &'a str)>) {
+/// Collect plain regex fields and caller-extracted literal patterns in document order.
+/// Plain fields are handled directly; the extractor sees only other string values.
+pub fn collect_regex_fields<'a>(
+    value: &'a Value,
+    path: &str,
+    patterns: &mut Vec<(String, Cow<'a, str>)>,
+    extract: &(dyn Fn(&str) -> Vec<String> + Sync),
+) {
     match value {
         Value::Object(entries) => {
             for (key, value) in entries {
@@ -324,44 +394,55 @@ fn collect_regex_fields<'a>(value: &'a Value, path: &str, patterns: &mut Vec<(St
                     || key.ends_with("_regex")
                 {
                     if let Some(pattern) = value.as_str() {
-                        patterns.push((field, pattern));
+                        patterns.push((field, Cow::Borrowed(pattern)));
                     } else if let Some(values) = value.as_array() {
                         for (index, pattern) in values.iter().enumerate() {
                             if let Some(pattern) = pattern.as_str() {
-                                patterns.push((format!("{field}[{index}]"), pattern));
+                                patterns
+                                    .push((format!("{field}[{index}]"), Cow::Borrowed(pattern)));
                             }
                         }
                     }
                 } else {
-                    collect_regex_fields(value, &field, patterns);
+                    collect_regex_fields(value, &field, patterns, extract);
                 }
             }
         }
         Value::Array(values) => {
             for (index, value) in values.iter().enumerate() {
-                collect_regex_fields(value, &format!("{path}[{index}]"), patterns);
+                collect_regex_fields(value, &format!("{path}[{index}]"), patterns, extract);
             }
+        }
+        Value::String(text) => {
+            patterns.extend(
+                extract(text)
+                    .into_iter()
+                    .map(|pattern| (path.to_owned(), Cow::Owned(pattern))),
+            );
         }
         _ => {}
     }
 }
 
 pub(super) async fn retire_missing(
-    client: &mut Client,
+    pool: &Pool,
     on_disk: &HashSet<(String, Option<String>)>,
     tag: &str,
     project_id: Option<&str>,
     orphaned: &mut usize,
-) -> Result<(), Error> {
-    let rows = client
-        .query(
-            "SELECT id::text, name, project_id::text, updated_at::text
+) -> Result<(), TransactionError> {
+    let rows = pool
+        .transaction(None, async |txn| {
+            txn.query(
+                "SELECT id::text, name, project_id::text, updated_at::text
              FROM rule_definitions
              WHERE deleted_at IS NULL AND source = 'installed' AND tags ? $1
                  AND (project_id IS NULL OR project_id = $2::text::uuid)
              ORDER BY name",
-            &[&tag, &project_id],
-        )
+                &[&tag, &project_id],
+            )
+            .await
+        })
         .await?;
     for row in rows {
         if on_disk.contains(&(row.get(1), row.get(2))) {
@@ -369,21 +450,100 @@ pub(super) async fn retire_missing(
         }
         let id: &str = row.get(0);
         let stamp: &str = row.get(3);
-        let txn = client.transaction().await?;
-        let count = txn
-            .execute(
-                "UPDATE rule_definitions
+        let count = pool
+            .transaction(None, async |txn| {
+                let count = txn
+                    .execute(
+                        "UPDATE rule_definitions
                  SET deleted_at = clock_timestamp(), updated_at = clock_timestamp()
                  WHERE id = $1::text::uuid AND deleted_at IS NULL
                      AND updated_at = $2::text::timestamptz",
-                &[&id, &stamp],
-            )
+                        &[&id, &stamp],
+                    )
+                    .await?;
+                if count > 0 {
+                    touch_revision_in_pool(txn, "rules").await?;
+                }
+                Ok::<_, TransactionError>(count)
+            })
             .await?;
-        if count > 0 {
-            touch_revision(&txn, "rules").await?;
-        }
-        txn.commit().await?;
         *orphaned += usize::from(count > 0);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn regex_inventory_combines_plain_fields_and_callback_in_document_order() {
+        let body = serde_json::json!({
+            "description": "label",
+            "pattern": "a",
+            "items": [{"note": "label", "regex": ["b", "c"], "number": 1}],
+        });
+        let mut inventory = Vec::new();
+        collect_regex_fields(&body, "", &mut inventory, &|text| {
+            if text == "label" {
+                vec!["first".into(), "second".into()]
+            } else {
+                Vec::new()
+            }
+        });
+        let actual: Vec<_> = inventory
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_ref()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("description", "first"),
+                ("description", "second"),
+                ("pattern", "a"),
+                ("items[0].note", "first"),
+                ("items[0].note", "second"),
+                ("items[0].regex[0]", "b"),
+                ("items[0].regex[1]", "c"),
+            ]
+        );
+    }
+
+    #[test]
+    fn regex_inventory_only_extracts_other_strings_and_keeps_plain_control() {
+        let body = serde_json::json!({
+            "pattern": "label",
+            "line_regex": ["label"],
+            "description": "note",
+            "items": ["label"],
+        });
+        let mut inventory = Vec::new();
+        collect_regex_fields(&body, "", &mut inventory, &|text| {
+            if text == "label" {
+                vec!["literal".into()]
+            } else {
+                Vec::new()
+            }
+        });
+        let actual: Vec<_> = inventory
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_ref()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("pattern", "label"),
+                ("line_regex[0]", "label"),
+                ("items[0]", "literal")
+            ]
+        );
+
+        inventory.clear();
+        collect_regex_fields(&body, "", &mut inventory, &|_| Vec::new());
+        let actual: Vec<_> = inventory
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_ref()))
+            .collect();
+        assert_eq!(actual, [("pattern", "label"), ("line_regex[0]", "label")]);
+    }
 }

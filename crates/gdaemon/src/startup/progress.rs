@@ -27,6 +27,14 @@ pub const PUBLIC_STEP_NAMES: &[&str] = &[
     "runtime_services",
     "Agent lifecycle monitor",
     "Pipeline recovery",
+    // The subsystem ids a worker start reply may report (lifecycle::services).
+    "mcp_servers",
+    "embeddings",
+    "terminal_host",
+    "code_index_bm25",
+    "code_index_tasks",
+    "ui_development_server",
+    "communications",
 ];
 
 /// The name shown for any step or subsystem outside [`PUBLIC_STEP_NAMES`].

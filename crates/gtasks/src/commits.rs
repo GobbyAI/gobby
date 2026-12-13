@@ -11,6 +11,10 @@ mod authority;
 mod history;
 mod service;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
 pub use authority::{auto_link_commits, auto_link_session_commits};
 
 /// Inputs to a task-filtered or project-wide commit history scan.

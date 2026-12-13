@@ -315,8 +315,9 @@
     },
     {
       "id": "task:workflow-skill-prewarm",
-      "owner_kind": "none",
-      "reason": "the map gives the workflow skill prewarm no owner",
+      "owner_kind": "r5_start",
+      "entry": "http_serve",
+      "note": "scheduled after the bind; the ordered stop cancels and awaits it",
       "loop_list_id": "workflow-skill-prewarm",
       "successor": "no-successor",
       "cut": "CP-RUNNER-CUT"
@@ -1178,6 +1179,10 @@
       "owner_kind": "sigterm_shutdown"
     },
     {
+      "id": "shutdown:cancel:_skill_prewarm_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
       "id": "shutdown:cancel:_hook_quarantine_retention_task",
       "owner_kind": "sigterm_shutdown"
     },
@@ -1403,6 +1408,10 @@
     },
     {
       "id": "shutdown:step:_hook_inbox_task cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:_skill_prewarm_task cancellation",
       "owner_kind": "sigterm_shutdown"
     },
     {
