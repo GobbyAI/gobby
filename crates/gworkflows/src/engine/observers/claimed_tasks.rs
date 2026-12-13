@@ -269,9 +269,11 @@ pub(super) fn isoformat_utc(at: OffsetDateTime) -> String {
     )
 }
 
-/// Whether a held arm is a valid time (found_work_gate.py:55-68): a string that, with `Z` read
-/// as `+00:00`, is `YYYY-MM-DD`, then `T` or a space and `HH:MM:SS`, an optional fraction and an
-/// optional `±HH:MM` offset. `datetime.fromisoformat` reads more shapes than this. Unpinned.
+/// The time a held arm names (found_work_gate.py:55-68), with its own offset or UTC if no
+/// offset was supplied. Returns `None` for an invalid time. Reads `YYYY-MM-DD` followed by
+/// `T` or a space and `HH:MM:SS`, an optional fraction, and an optional `±HH:MM` offset,
+/// with `Z` equivalent to `+00:00`. Drops fractional digits past the sixth.
+/// Other shapes accepted by `datetime.fromisoformat` are unpinned.
 pub(in crate::engine) fn arm_time(value: &Value) -> Option<OffsetDateTime> {
     let text = value.as_str()?.replace('Z', "+00:00");
     let bytes = text.as_bytes();
