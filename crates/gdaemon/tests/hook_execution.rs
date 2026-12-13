@@ -24,8 +24,8 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
-    CodexObservationsPort, CwdMarkerCheckouts, HookExecution, HookStatusSink, ReceiptStore,
-    RulePass, UnboundCheckoutBackend, project_error, session_codex_observations,
+    ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, HookExecution, HookStatusSink,
+    ReceiptStore, RulePass, UnboundCheckoutBackend, project_error, session_codex_observations,
 };
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -439,6 +439,7 @@ struct Parts {
     pass: Option<Arc<Recorder>>,
     sink: bool,
     codex: Option<CodexObservationsPort>,
+    projects: Option<ClaudeProjectsRoot>,
     transcripts: bool,
     config: ConfigEpoch,
     checkouts: Option<Arc<Checkouts>>,
@@ -452,6 +453,7 @@ impl Parts {
             pass: Some(Arc::clone(pass)),
             sink: true,
             codex: None,
+            projects: None,
             transcripts: true,
             config: ConfigEpoch::unpublished(),
             checkouts: Some(Checkouts::new(admitted)),
@@ -480,6 +482,9 @@ fn binding(hub: &Hub, parts: Parts) -> HookExecution {
     }
     if let Some(port) = parts.codex {
         extensions.insert(port);
+    }
+    if let Some(root) = parts.projects {
+        extensions.insert(root);
     }
     if parts.transcripts {
         extensions.insert(hub.transcripts.clone());
@@ -691,6 +696,314 @@ fn a_saved_result_notice_is_not_read_back_from_disk() -> Result<()> {
         Some((notice.clone(), notice))
     );
     Ok(())
+}
+
+/// Reading a saved result back. Claude's notice names a slash path, so these run on Unix.
+#[cfg(unix)]
+mod saved_results {
+    use std::os::unix::fs::symlink;
+
+    use gobby_daemon::front_door::hook_execution::claude_projects_root;
+
+    use super::*;
+
+    const PROJECTS: &str = ".claude/projects";
+    const FOLDER: &str = ".claude/projects/-srv-app";
+    const FILE: &str = "tool-results/mcp-tracker-list_tasks-1.txt";
+    const TEXT: &str = "the saved result text";
+
+    /// An OS home whose Claude projects directory is owner-only, as Claude makes it.
+    fn claude_home() -> Result<(tempfile::TempDir, PathBuf)> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().canonicalize()?;
+        std::fs::create_dir_all(path.join(PROJECTS))?;
+        std::fs::set_permissions(path.join(PROJECTS), Permissions::from_mode(0o700))?;
+        Ok((home, path))
+    }
+
+    /// Writes `bytes` as the saved result of `session` (a path below `home`), at the modes
+    /// Claude gives its folders and files.
+    fn save(home: &Path, session: &str, bytes: impl AsRef<[u8]>) -> Result<PathBuf> {
+        let mut directory = home.to_path_buf();
+        for part in Path::new(session).join("tool-results").iter() {
+            directory.push(part);
+            if !directory.exists() {
+                std::fs::create_dir(&directory)?;
+                std::fs::set_permissions(&directory, Permissions::from_mode(0o755))?;
+            }
+        }
+        let file = home.join(session).join(FILE);
+        std::fs::write(&file, bytes)?;
+        std::fs::set_permissions(&file, Permissions::from_mode(0o644))?;
+        Ok(file)
+    }
+
+    fn own_session() -> String {
+        format!("{FOLDER}/{EXTERNAL}")
+    }
+
+    fn notice(saved: &Path) -> Value {
+        Value::String(format!(
+            "Error: result (120,000 characters) exceeds maximum allowed tokens. \
+             Output has been saved to {}.",
+            saved.display()
+        ))
+    }
+
+    fn post_tool(scope: EpochScope, cwd: &str, saved: &Path) -> Delivery {
+        let machine = if scope == EpochScope::Local {
+            HUB
+        } else {
+            NODE
+        };
+        let input = json!({
+            "session_id": EXTERNAL,
+            "cwd": cwd,
+            "machine_id": machine,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__tracker__list_tasks",
+            "tool_input": {"status": "open"},
+            "tool_response": notice(saved),
+        });
+        Delivery::claude("post-tool-use", scope, input)
+    }
+
+    fn parts(pass: &Arc<Recorder>, home: &Path) -> Parts {
+        Parts {
+            projects: Some(claude_projects_root(Some(home))),
+            ..Parts::with(pass)
+        }
+    }
+
+    /// The tool response the rule pass sees for `delivery`, after checking that the pass's
+    /// tool output is the same.
+    fn response(hub: &Hub, parts: Parts, delivery: &Delivery) -> Result<Value> {
+        let pass = parts.pass.clone().context("a rule pass is bound")?;
+        let outcome = run(&binding(hub, parts), delivery)?;
+        ensure!(outcome.is_ok(), "{outcome:?}");
+        let seen = pass.seen().context("the rule pass ran")?;
+        ensure!(seen.tool_output == seen.tool_response, "{seen:?}");
+        seen.tool_response.context("a tool response")
+    }
+
+    /// `response` for a local delivery naming `saved`, under `home`'s projects directory.
+    fn read_back(hub: &Hub, home: &Path, saved: &Path) -> Result<Value> {
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, saved);
+        response(hub, parts(&Recorder::new(allow), home), &delivery)
+    }
+
+    /// Python opens the file as text, so CRLF and CR line ends arrive as LF.
+    #[test]
+    fn a_sessions_own_saved_result_replaces_its_notice() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        for (saved, expected) in [(TEXT, TEXT), ("a\r\nb\rc\n", "a\nb\nc\n")] {
+            let path = save(&home, &own_session(), saved)?;
+            assert_eq!(read_back(&hub, &home, &path)?, json!(expected), "{saved:?}");
+        }
+        Ok(())
+    }
+
+    /// Python's text read fails the hook on bytes that are not UTF-8.
+    #[test]
+    fn a_saved_result_that_is_not_utf8_fails_the_hook() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), b"text \xff\xfe")?;
+        let pass = Recorder::new(allow);
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &saved);
+        let outcome = run(&binding(&hub, parts(&pass, &home)), &delivery)?;
+        assert!(
+            matches!(outcome, Err(AdapterExecutionError::Failed { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(pass.seen(), None);
+        Ok(())
+    }
+
+    /// `read_back` with the configured limit set to `limit`.
+    fn read_within(hub: &Hub, home: &Path, saved: &Path, limit: &Value) -> Result<Value> {
+        let parts = Parts {
+            config: ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(Map::from_iter([(
+                    "hooks.claude_saved_result_bytes".to_owned(),
+                    limit.clone(),
+                )])),
+            },
+            ..parts(&Recorder::new(allow), home)
+        };
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, saved);
+        response(hub, parts, &delivery)
+    }
+
+    #[test]
+    fn the_configured_limit_is_inclusive() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        for (limit, expected) in [(TEXT.len(), json!(TEXT)), (TEXT.len() - 1, notice(&saved))] {
+            let seen = read_within(&hub, &home, &saved, &json!(limit))?;
+            assert_eq!(seen, expected, "{limit}");
+        }
+        Ok(())
+    }
+
+    /// A limit that is not a positive integer means the 16 MiB default, never no limit.
+    #[test]
+    fn an_unusable_limit_means_the_default() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let oversized = saved.with_file_name("mcp-oversized-1.txt");
+        std::fs::File::create(&oversized)?.set_len(16 * 1024 * 1024 + 1)?;
+        for limit in [json!(null), json!(0), json!(-1), json!(1.5), json!("many")] {
+            let seen = read_within(&hub, &home, &saved, &limit)?;
+            assert_eq!(seen, json!(TEXT), "{limit}");
+            let seen = read_within(&hub, &home, &oversized, &limit)?;
+            assert!(
+                seen == notice(&oversized),
+                "{limit} read the oversized file"
+            );
+        }
+        Ok(())
+    }
+
+    /// The read holds one of the transcript service's permits, so the delivery waits while
+    /// none is free.
+    #[test]
+    fn a_saved_result_is_read_under_a_transcript_permit() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let permits = Arc::clone(hub.transcripts.permits());
+        let free = permits.available_permits();
+        let held = Arc::clone(&permits).try_acquire_many_owned(u32::try_from(free)?)?;
+        let pass = Recorder::new(allow);
+        let binding = binding(&hub, parts(&pass, &home));
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &saved);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let outcome = runtime.block_on(async {
+            let mut execution = binding.execute(delivery.admitted());
+            let early = tokio::time::timeout(Duration::from_secs(1), &mut execution).await;
+            ensure!(early.is_err(), "the delivery did not wait: {early:?}");
+            drop(held);
+            Ok(execution.await)
+        })?;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(
+            pass.seen().and_then(|seen| seen.tool_response),
+            Some(json!(TEXT))
+        );
+        assert_eq!(permits.available_permits(), free);
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_that_is_not_the_sessions_own_saved_result_keeps_its_notice() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let own = own_session();
+        let outside = format!(".claude/projects-old/-srv-app/{EXTERNAL}");
+        save(&home, &own, TEXT)?;
+        let folder = home.join(&own).join("tool-results/mcp-folder-1.txt");
+        std::fs::create_dir(&folder)?;
+        for (case, path) in [
+            ("outside the root", save(&home, &outside, TEXT)?),
+            (
+                "too shallow",
+                save(&home, &format!("{PROJECTS}/{EXTERNAL}"), TEXT)?,
+            ),
+            (
+                "too deep",
+                save(&home, &format!("{FOLDER}/nested/{EXTERNAL}"), TEXT)?,
+            ),
+            (
+                "another session",
+                save(&home, &format!("{FOLDER}/{EXTERNAL}-other"), TEXT)?,
+            ),
+            (
+                "a parent part inside the root",
+                home.join(format!("{FOLDER}/../-srv-app/{EXTERNAL}/{FILE}")),
+            ),
+            (
+                "a parent part that leaves the root",
+                home.join(format!(
+                    "{PROJECTS}/../projects-old/-srv-app/{EXTERNAL}/{FILE}"
+                )),
+            ),
+            ("a directory", folder),
+            (
+                "a missing file",
+                home.join(&own).join("tool-results/mcp-missing-1.txt"),
+            ),
+        ] {
+            assert_eq!(read_back(&hub, &home, &path)?, notice(&path), "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_saved_result_keeps_its_notice() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let results = home.join(own_session()).join("tool-results");
+        let symlinked = results.join("mcp-symlink-1.txt");
+        symlink(&saved, &symlinked)?;
+        let twice = results.join("mcp-twice-1.txt");
+        std::fs::write(&twice, TEXT)?;
+        std::fs::hard_link(&twice, results.join("mcp-twice-2.txt"))?;
+        let linked = home.join(PROJECTS).join("-srv-linked");
+        std::fs::create_dir(&linked)?;
+        symlink(home.join(own_session()), linked.join(EXTERNAL))?;
+        for (case, path) in [
+            ("a symlinked file", symlinked),
+            ("a hard-linked file", twice),
+            ("a symlinked folder", linked.join(EXTERNAL).join(FILE)),
+        ] {
+            assert_eq!(read_back(&hub, &home, &path)?, notice(&path), "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_root_open_to_other_users_keeps_the_notice() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        std::fs::set_permissions(home.join(PROJECTS), Permissions::from_mode(0o755))?;
+        assert_eq!(read_back(&hub, &home, &saved)?, notice(&saved));
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_result_without_a_transcript_service_keeps_its_notice() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let parts = Parts {
+            transcripts: false,
+            ..parts(&Recorder::new(allow), &home)
+        };
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &saved);
+        assert_eq!(response(&hub, parts, &delivery)?, notice(&saved));
+        Ok(())
+    }
+
+    /// A node's path names a file on the node, so the hub never opens it.
+    #[test]
+    fn a_node_saved_result_keeps_its_notice() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let delivery = post_tool(node()?, "/srv/node-app", &saved);
+        let parts = parts(&Recorder::new(allow), &home);
+        assert_eq!(response(&hub, parts, &delivery)?, notice(&saved));
+        Ok(())
+    }
 }
 
 #[test]
@@ -1461,6 +1774,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         pass: None,
         sink: true,
         codex: None,
+        projects: None,
         transcripts: true,
         config: ConfigEpoch::unpublished(),
         checkouts: Some(Checkouts::new(admitted)),
