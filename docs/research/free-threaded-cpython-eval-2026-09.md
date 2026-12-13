@@ -43,7 +43,7 @@ rpds-py, watchfiles, websockets, pyyaml.
 | psutil | 6.1.1 | only 7.2.2 | major-version bump required |
 | All other natives above | locked | available | import with the GIL still disabled |
 
-Optional ML extras (torch/ctranslate2/chatterbox family) also lack cp314t wheels. They
+Optional ML extras (Torch, CTranslate2, and the former embedded TTS stack) also lack cp314t wheels. They
 are not on the daemon's core import path.
 
 ## Import results

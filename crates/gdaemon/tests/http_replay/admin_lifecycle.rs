@@ -217,7 +217,6 @@ fn native_admission_refusals_match_python_recordings() {
                 status: StatusCode::FORBIDDEN,
                 body: json!({"detail": MANAGED_ACTIVATION_REFUSED}),
             }),
-            cookie: Ok(recipe == "cookie_live"),
             ..Script::default()
         };
         let (stop, _requests) = StopControl::new();

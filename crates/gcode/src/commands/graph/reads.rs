@@ -165,8 +165,9 @@ struct GraphPathEndpoint {
     display_name: String,
 }
 
+/// The JSON response shared by the CLI and the hub graph path route.
 #[derive(Serialize)]
-struct GraphPathResponse {
+pub struct GraphPathResponse {
     project_id: String,
     found: bool,
     from: GraphPathEndpoint,
@@ -222,43 +223,34 @@ pub(super) fn format_symbol_path_text(
     lines.join("\n")
 }
 
-fn print_symbol_path_response(
+pub(crate) fn read_symbol_path(
     ctx: &Context,
-    from: GraphPathEndpoint,
-    to: GraphPathEndpoint,
+    symbol_a: &str,
+    symbol_b: &str,
     max_depth: usize,
-    path: Vec<GraphPathStep>,
-    format: Format,
-) -> anyhow::Result<()> {
+    mut resolve: impl FnMut(&str) -> anyhow::Result<Option<ResolvedGraphSymbol>>,
+) -> anyhow::Result<GraphPathResponse> {
+    let from = resolve(symbol_a)?;
+    let to = resolve(symbol_b)?;
+    let max_depth = max_depth.clamp(1, code_graph::MAX_SYMBOL_PATH_DEPTH);
+    let path = match (&from, &to) {
+        (Some(from), Some(to)) => {
+            code_graph::shortest_symbol_path(ctx, &from.id, &to.id, max_depth)?
+        }
+        _ => Vec::new(),
+    };
     let found = !path.is_empty();
-    let response = GraphPathResponse {
+    Ok(GraphPathResponse {
         project_id: ctx.project_id.clone(),
         found,
         hops: found.then_some(path.len().saturating_sub(1)),
-        from,
-        to,
+        from: path_endpoint(symbol_a, from.as_ref()),
+        to: path_endpoint(symbol_b, to.as_ref()),
         max_depth,
         path,
         hint: hint_for(ctx),
         warnings: pending_projection_warnings(ctx),
-    };
-
-    match format {
-        Format::Json => output::print_json(&response),
-        Format::Text => {
-            token_budget::print_warnings_text(&response.warnings);
-            output::print_text(&format_symbol_path_text(
-                &response.from.display_name,
-                &response.to.display_name,
-                &response.path,
-                max_depth,
-            ))?;
-            if !response.found {
-                print_graph_hint_text(ctx, None);
-            }
-            Ok(())
-        }
-    }
+    })
 }
 
 pub(super) fn resolve_symbol_with_connection(
@@ -620,20 +612,25 @@ pub fn path(
     max_depth: usize,
     format: Format,
 ) -> anyhow::Result<()> {
-    let from = resolve_symbol(ctx, symbol_a)?;
-    let to = resolve_symbol(ctx, symbol_b)?;
-    let from_endpoint = path_endpoint(symbol_a, from.as_ref());
-    let to_endpoint = path_endpoint(symbol_b, to.as_ref());
-    let max_depth = max_depth.clamp(1, code_graph::MAX_SYMBOL_PATH_DEPTH);
-
-    let path = match (&from, &to) {
-        (Some(from), Some(to)) => {
-            code_graph::shortest_symbol_path(ctx, &from.id, &to.id, max_depth)?
+    let response = read_symbol_path(ctx, symbol_a, symbol_b, max_depth, |input| {
+        resolve_symbol(ctx, input)
+    })?;
+    match format {
+        Format::Json => output::print_json(&response),
+        Format::Text => {
+            token_budget::print_warnings_text(&response.warnings);
+            output::print_text(&format_symbol_path_text(
+                &response.from.display_name,
+                &response.to.display_name,
+                &response.path,
+                response.max_depth,
+            ))?;
+            if !response.found {
+                print_graph_hint_text(ctx, None);
+            }
+            Ok(())
         }
-        _ => Vec::new(),
-    };
-
-    print_symbol_path_response(ctx, from_endpoint, to_endpoint, max_depth, path, format)
+    }
 }
 
 pub fn blast_radius(

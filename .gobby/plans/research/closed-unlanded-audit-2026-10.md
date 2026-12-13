@@ -1168,7 +1168,7 @@ Landed evidence: `ae583ae11d52b03309291a632239ab078e9b48bf` (#17765 — Codewiki
 
 ### `8f37a3d5394132af97edcf4222242054f59f8914`
 
-[gobby-#15896] fix: serialize chatterbox inference after cancellation
+[gobby-#15896] fix: serialize embedded TTS inference after cancellation
 
 Superseded draft: later landed revision of the same task covers every changed path.
 
@@ -3361,7 +3361,7 @@ These 512 tasks contain 491 distinct SHA strings absent from the main checkout o
 | #18176 — Document the installed review-learning rule group | 2026-07-14T06:33:02.465719+00:00 | `56c352a8e` | Cannot resolve: object absent |
 | #18177 — Harden Whisper temporary audio handling and remove dead state | 2026-07-14T06:47:05.952191+00:00 | `72aafd04d` | Cannot resolve: object absent |
 | #18178 — Surface TTS provider factory failures and remove the unused provider listing API | 2026-07-14T07:06:20.063952+00:00 | `3d4933685` | Cannot resolve: object absent |
-| #18179 — Suppress zero-length Chatterbox audio frames | 2026-07-14T07:28:25.068927+00:00 | `3967238d6` | Cannot resolve: object absent |
+| #18179 — Suppress zero-length audio frames in embedded TTS | 2026-07-14T07:28:25.068927+00:00 | `3967238d6` | Cannot resolve: object absent |
 | #18180 — Harden project-verification mutating-command and frontend classification | 2026-07-14T07:47:21.573555+00:00 | `3154037d8` | Cannot resolve: object absent |
 | #18181 — Preserve evidence-derived confidence for existing verification commands | 2026-07-14T08:06:02.964844+00:00 | `91451c5a8` | Cannot resolve: object absent |
 | #18195 — Refactor src/gobby/sync/tasks.py below 1000 lines | 2026-07-15T02:59:17.750882+00:00 | `6439f87b4` | Cannot resolve: object absent |

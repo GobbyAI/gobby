@@ -11,4 +11,5 @@ pub use current::run;
 pub use invalidate::invalidate;
 pub use projects::projects;
 pub use prune::prune;
+pub(crate) use prune::prune_project_unattended;
 pub use repo_outline::repo_outline;

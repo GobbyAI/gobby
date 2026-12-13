@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_admission_get_source_control_branches_branch_name_path_commits_machine_key_selector",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4732d5209eee8bce13e076c3b15b3f724d0f64fc"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/branches/{branch_name:path}/commits",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/branches/trunk/commits",
+    "query": {
+      "project_id": "51b6b9c1-3c08-59b6-abe0-54bed18a177e"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "129b3eba-1e9d-567b-b65f-e2a3b561c727"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1256,12 +1256,12 @@ fn invalidate_removes_community_rows_with_project_state() {
         "old",
     );
 
-    crate::index::indexer::invalidate(&mut conn, &project_id, None).expect("invalidate project");
+    let machine_id = gobby_core::machine::read_local_machine_id().expect("machine id");
+    crate::index::indexer::invalidate(&mut conn, &machine_id, &project_id)
+        .expect("invalidate project");
 
     let project_uuid = db::id_param(&project_id).expect("project id");
-    let machine_uuid =
-        db::id_param(&gobby_core::machine::read_local_machine_id().expect("machine id"))
-            .expect("machine uuid");
+    let machine_uuid = db::id_param(&machine_id).expect("machine uuid");
     let communities: i64 = conn
         .query_one(
             "SELECT count(*) FROM code_communities WHERE machine_id = $1 AND project_id = $2",

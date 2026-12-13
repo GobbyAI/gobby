@@ -1,0 +1,27 @@
+[package]
+name = "gobby-agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private gdaemon agents and checkouts families"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+gobby-core = { path = "../gcore", features = ["route-family", "postgres-pool"] }
+gobby-sessions = { path = "../gsessions" }
+gobby-workflows = { path = "../gworkflows" }
+chrono = "0.4"
+serde_json = "1"
+tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+anyhow = "1"
+gobby-test-support = { path = "../gtest-support" }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }

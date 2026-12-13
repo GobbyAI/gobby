@@ -672,14 +672,27 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(
         selected,
         [
+            "ai",
+            "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "hooks",
+            "obs",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "sessions",
+            "source_control",
             "startup_progress",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "webhooks",
+            "ui",
         ]
     );
 
@@ -758,7 +771,7 @@ fn no_registered_family_owns_its_route_table_preflights() {
             | PathMatch::Segment(path)
             | PathMatch::RawPrefix(path)
             | PathMatch::Template(path) => path,
-            PathMatch::Any => "/",
+            PathMatch::Any | PathMatch::AnyExcept(_) => "/",
         });
         for path in family.prefixes().iter().copied().chain(claimed) {
             for method in &methods {
@@ -784,7 +797,20 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["cron", "health", "projects", "ws_native"]);
+    assert_eq!(
+        scoped,
+        [
+            "auth",
+            "cron",
+            "code_index",
+            "health",
+            "projects",
+            "source_control",
+            "ui",
+            "webhooks",
+            "ws_native"
+        ]
+    );
 }
 
 #[test]
@@ -793,14 +819,27 @@ fn families_list_holds_no_surface() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "hooks",
+            "obs",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "sessions",
+            "source_control",
             "startup_progress",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "ui",
+            "webhooks",
         ]
     );
 }
@@ -1288,14 +1327,27 @@ fn activation_plan_excludes_surfaces() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "hooks",
+            "obs",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "sessions",
+            "source_control",
             "startup_progress",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "webhooks",
+            "ui",
         ],
         "no surface is activated"
     );
@@ -1331,14 +1383,27 @@ async fn composition_preserves_startup() {
     assert_eq!(
         family_names(&families),
         [
+            "ai",
+            "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "hooks",
+            "obs",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "sessions",
+            "source_control",
             "startup_progress",
-            "terminal_ws"
+            "templates",
+            "terminal_ws",
+            "webhooks",
+            "ui",
         ],
         "projects sits at its sorted place without a pool"
     );
@@ -1359,15 +1424,29 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "ai",
+                "ai-embedding-switch",
+                "auth",
                 "admin_lifecycle",
+                "checkouts",
                 "cron",
+                "code_index",
                 "health",
+                "hooks",
+                "obs",
                 "projects",
+                "providers",
                 "rules",
                 "runtime_signed",
+                "sessions",
+                "source_control",
                 "startup_progress",
+                "templates",
                 "terminal_ws",
-                "runtime"
+                "webhooks",
+                "runtime",
+                // G3 gives UiFamily the maximum start_rank.
+                "ui",
             ],
             "projects sits at its sorted place with a pool"
         );
@@ -1580,6 +1659,14 @@ fn serve_builds_families_through_the_registry_and_shares_the_pool() {
             "serve.rs still composes families with {gone}"
         );
     }
+}
+
+/// A source check: no test can read the context a running serve builds.
+#[test]
+fn serve_binds_the_production_codex_observations_once() {
+    let serve = production_text(include_str!("../src/serve.rs"));
+
+    assert_eq!(serve.matches("session_codex_observations(").count(), 1);
 }
 
 #[test]

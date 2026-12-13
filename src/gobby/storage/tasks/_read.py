@@ -19,10 +19,10 @@ def _is_task_uuid(value: str) -> bool:
 def get_task(db: HubDatabase, task_id: str, project_id: str | None = None) -> Task:
     """Get a task by ID or reference.
 
-    Accepts UUIDs directly, plus project-scoped ``#N`` and ``N`` seq_num
-    references when ``project_id`` is provided.
+    Accepts UUIDs directly, plus project-scoped ``#N``, ``<project>#N``, and
+    ``N`` seq_num references when ``project_id`` is provided.
     """
-    is_seq_ref = task_id.startswith("#") or task_id.isdigit()
+    is_seq_ref = "#" in task_id or task_id.isdigit()
 
     if is_seq_ref:
         if not project_id:

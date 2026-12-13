@@ -884,6 +884,29 @@ fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
         ),
         ("call_tool", json!({"intent": 5}), "intent"),
         ("call_tool", json!({"arguments": [1]}), "arguments"),
+        // Python stdio_tools.py:122-132 excludes arrays from both fields. MCP SDK
+        // 2.2.0 func_metadata.py:145-147,254-266 pre-parses JSON text before validation
+        // (gmcp arguments.rs:62-72), so the array string is refused locally too.
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "args": [1]}),
+            "args",
+        ),
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": [1]}),
+            "arguments",
+        ),
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "args": "[1]"}),
+            "args",
+        ),
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "[1]"}),
+            "arguments",
+        ),
         (
             "call_tool",
             json!({"server_name": "a", "tool_name": "b", "preflight_enabled": null}),
@@ -918,6 +941,69 @@ fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
         );
     }
     assert!(request_targets(&daemon).is_empty());
+
+    // Ambiguity is a wrapper-level refusal with an ordinary unsuccessful result.
+    let result = gmcp.call_tool(
+        "call_tool",
+        json!({
+            "server_name": "fixture-server", "tool_name": "fixture_tool",
+            "arguments": {}, "args": {"attempt": true},
+        }),
+    )?;
+    let expected = json!({
+        "success": false,
+        "error": "Ambiguous call_tool input in 'arguments,args': both 'arguments' and 'args' were provided; pass exactly one.",
+    });
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["structuredContent"], expected);
+    let text = result["content"][0]["text"]
+        .as_str()
+        .context("wrapper refusal text")?;
+    assert_eq!(serde_json::from_str::<Value>(text)?, expected);
+    assert!(request_targets(&daemon).is_empty());
+    Ok(())
+}
+
+#[test]
+fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
+    // Python _call_tool_wrapper.py:119-128 preserves raw arguments for a complete
+    // route. Python stdio_proxy.py:553-568 and gmcp send the ordinary tool's
+    // arguments as the JSON body. The stub decodes that body as a JSON Value.
+    // The daemon owns pre-dispatch validation; this stub is transport only.
+    for field in ["arguments", "args"] {
+        let raw = json!("{");
+        // start_daemon prepends launch health; call_tool also fetches its budgets.
+        let mut responses = vec![Response::json(
+            200,
+            json!({"success": true, "tool_timeouts": {}}),
+        )];
+        responses.extend(
+            (0..8).map(|_| {
+                Response::json(200, json!({"success": false, "error": "fixture refusal"}))
+            }),
+        );
+        let daemon = start_daemon(responses)?;
+        let home = tempfile::tempdir()?;
+        let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
+        daemon.wait_for_requests(1);
+        gmcp.initialize()?;
+        let mut arguments = json!({"server_name": "fixture-server", "tool_name": "fixture_tool"});
+        arguments[field] = raw.clone();
+        let result = gmcp.call_tool("call_tool", arguments)?;
+        assert_eq!(result["isError"], false, "{field} {raw}");
+        assert_eq!(
+            result["structuredContent"],
+            json!({"success": false, "error": "fixture refusal"}),
+            "{field} {raw}",
+        );
+        let calls: Vec<_> = daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/mcp/fixture-server/tools/fixture_tool")
+            .collect();
+        assert_eq!(calls.len(), 1, "{field}");
+        assert_eq!(calls[0].body, raw, "{field}");
+    }
     Ok(())
 }
 

@@ -1,0 +1,198 @@
+//! Setup-free oracle rows of `_normalization_tools.py`, `_normalization_notifications.py`
+//! and `_normalization_paths._extract_change_path`.
+//! Checkout-backed rows replay through the RULE-N2 tool handlers.
+
+use gobby_core::hook_ledger::EpochScope;
+use serde_json::{Map, Value, json};
+
+use crate::matching::navigation::metadata::sed_line_count;
+use crate::normalize::notifications::normalize_notification_input;
+use crate::normalize::tools::paths::extract_change_path;
+use crate::normalize::tools::{
+    normalize_tool_display_fields, normalize_tool_fields, provider_native_input_updates,
+};
+use crate::seams::memory::ScriptedCheckout;
+use crate::seams::{CheckoutReads, LocalCheckout};
+
+const ENTRIES: [&str; 4] = [
+    "gobby.hooks._normalization_notifications.normalize_notification_input",
+    "gobby.hooks._normalization_tools.normalize_tool_display_fields",
+    "gobby.hooks._normalization_tools.provider_native_input_updates",
+    "gobby.hooks._normalization_paths._extract_change_path",
+];
+
+fn object(value: &Value) -> Map<String, Value> {
+    value.as_object().cloned().expect("object argument")
+}
+
+/// Normalizes with a backend that holds no script, so any checkout request fails.
+fn without_checkout(
+    run: impl FnOnce(&mut CheckoutReads<'_, ScriptedCheckout>) -> Result<(), String>,
+) {
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, "/", &local, &mut backend);
+    run(&mut reads).expect("no checkout read");
+}
+
+#[test]
+fn setup_free_tool_rows_equal() {
+    let oracle: Value = serde_json::from_str(include_str!(
+        "../../../../../tests/contracts/rules/normalize_vectors.json"
+    ))
+    .expect("Python normalization oracle");
+    let rows: Vec<&Value> = oracle["vectors"]
+        .as_array()
+        .expect("vector array")
+        .iter()
+        .filter(|row| ENTRIES.iter().any(|entry| row["entry"] == *entry))
+        .collect();
+    assert_eq!(rows.len(), 8, "setup-free tool rows");
+    for row in rows {
+        let args = &row["input"]["args"];
+        let expected = row["expect"].get("result").unwrap_or(&row["expect"]);
+        let actual = match row["entry"].as_str().unwrap_or_default() {
+            entry if entry == ENTRIES[0] => {
+                let mut data = object(&args[0]);
+                normalize_notification_input(&mut data);
+                Value::Object(data)
+            }
+            entry if entry == ENTRIES[1] => {
+                let mut data = object(&args[0]);
+                without_checkout(|reads| {
+                    normalize_tool_display_fields(reads, &mut data).map_err(|e| format!("{e:?}"))
+                });
+                Value::Object(data)
+            }
+            entry if entry == ENTRIES[3] => json!(extract_change_path(&args[0])),
+            _ => Value::Object(provider_native_input_updates(
+                &object(&args[0]),
+                &object(&args[1]),
+            )),
+        };
+        assert_eq!(&actual, expected, "{}", row["id"]);
+    }
+}
+
+/// `test_case_arm_boundary_preserves_write_scope`: an arm command fused to its pattern,
+/// even one retokenized out of a word crossing the terminator, keeps its write scope.
+#[test]
+fn case_arm_boundary_preserves_write_scope() {
+    let root = tempfile::tempdir().expect("temporary project");
+    let root_text = root.path().to_str().expect("UTF-8 temporary path");
+    for (command, paths) in [
+        ("case x in a)(touch a.py);; esac", json!(["a.py"])),
+        ("case x in a) (touch a.py);; esac", json!(["a.py"])),
+        ("case x in a)(rm -rf src);; esac", json!(["src"])),
+        ("case x in a) (rm -rf src);; esac", json!(["src"])),
+        ("case x in (a)(touch a.py);; esac", json!(["a.py"])),
+        ("case x in (a) (touch a.py);; esac", json!(["a.py"])),
+        (
+            "case x in a)(touch a.py)&&(touch b.py);; esac",
+            json!(["a.py", "b.py"]),
+        ),
+        (
+            "case x in a) (touch a.py)&&(touch b.py);; esac",
+            json!(["a.py", "b.py"]),
+        ),
+        ("case x in ${x:-(})touch a.py;; esac", json!(["a.py"])),
+        ("case x in ${x:-)})touch a.py;; esac", json!(["a.py"])),
+    ] {
+        let mut data = object(&json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command, "cwd": root_text},
+            "project_path": root_text,
+        }));
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root_text, &local, &mut backend);
+        normalize_tool_fields(&mut reads, &mut data, false).expect("hub-local read");
+        assert_eq!(data["canonical_tool_kind"], "write", "{command}");
+        assert_eq!(data["canonical_repo_mutation"], true, "{command}");
+        assert_eq!(data["canonical_file_paths"], paths, "{command}");
+        assert!(
+            data.get("canonical_repo_mutation_scope_unknown").is_none(),
+            "{command}"
+        );
+    }
+}
+
+/// A head bound times its stdin repeats past `u64` stays broad, as Python's big int does.
+#[test]
+fn overflowing_head_bound_stays_broad() {
+    let root = tempfile::tempdir().expect("temporary project");
+    let root_text = root.path().to_str().expect("UTF-8 temporary path");
+    let mut data = object(&json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": "cat big.py | head -n 9223372036854775808 - -", "cwd": root_text},
+        "project_path": root_text,
+    }));
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, root_text, &local, &mut backend);
+    normalize_tool_fields(&mut reads, &mut data, false).expect("hub-local read");
+    assert_eq!(data["canonical_code_navigation_broad"], true);
+    assert!(data.get("canonical_source_line_count").is_none());
+}
+
+#[test]
+fn non_tool_events_keep_their_payload() {
+    let mut data = object(&json!({"type": "turn_end", "exit_code": 7}));
+    without_checkout(|reads| {
+        normalize_tool_fields(reads, &mut data, false).map_err(|e| format!("{e:?}"))
+    });
+    assert_eq!(
+        Value::Object(data),
+        json!({"type": "turn_end", "exit_code": 7, "canonical_code_navigation_segments": []})
+    );
+}
+
+/// Normalizes one hub-local Bash command and returns its fields, or the panic it raised.
+fn bash_fields(command: &str) -> std::thread::Result<Map<String, Value>> {
+    let root = tempfile::tempdir().expect("temporary project");
+    let root_text = root.path().to_str().expect("UTF-8 temporary path");
+    let mut data = object(&json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": command, "cwd": root_text},
+        "project_path": root_text,
+    }));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root_text, &local, &mut backend);
+        normalize_tool_fields(&mut reads, &mut data, false).expect("hub-local read");
+    }))
+    .map(|()| data)
+}
+
+/// Python counts a sed window in unbounded integers: a window reaching past `u64::MAX`
+/// stays broad, and neither bound may overflow.
+#[test]
+fn sed_windows_past_u64_stay_broad() {
+    for command in [
+        "sed -n -e 1p -e 0,18446744073709551615p src/x.py",
+        "sed -e 1!d -e 0,18446744073709551615!d src/x.py",
+        "sed -n -e 18446744073709551616,99999999999999999999999p src/x.py",
+    ] {
+        let fields = bash_fields(command);
+        assert!(fields.is_ok(), "{command} panicked");
+        let fields = fields.unwrap_or_default();
+        assert_eq!(
+            fields.get("canonical_code_navigation_broad"),
+            Some(&Value::Bool(true)),
+            "{command}"
+        );
+    }
+}
+
+/// Windows whose bounds both exceed `u64` keep Python's exact difference and its reversed
+/// window, which counts no lines.
+#[test]
+fn sed_windows_between_large_bounds_keep_their_size() {
+    let count = |window: &str| {
+        let parts: Vec<String> = ["sed", "-n", window, "src/x.py"].map(str::to_owned).into();
+        sed_line_count(&parts, &parts[2..])
+    };
+    assert_eq!(count("18446744073709551616,18446744073709551620p"), Some(5));
+    assert_eq!(count("99999999999999999999999,18446744073709551616p"), None);
+}

@@ -115,15 +115,61 @@ pub fn document_candidate(values: &[(String, Json)]) -> Result<Json, TreeError> 
     config(values, &BTreeMap::new())
 }
 
+/// One validation error of a candidate: its dotted `DaemonConfig` location, empty for a
+/// root error, and its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocatedError {
+    pub loc: String,
+    pub message: String,
+}
+
+/// [`TreeError`] with each validation error kept apart instead of joined.
+#[derive(Debug)]
+pub enum LocatedTreeError {
+    Invalid(Vec<LocatedError>),
+    Integrity(String),
+    Unported(String),
+}
+
+/// [`document_candidate`], with each validation error kept apart.
+pub fn document_candidate_located(values: &[(String, Json)]) -> Result<Json, LocatedTreeError> {
+    checked(values, &BTreeMap::new()).map_err(|failure| match failure {
+        Failure::Integrity(message) => LocatedTreeError::Integrity(message),
+        Failure::Invalid(errors) => LocatedTreeError::Invalid(
+            messages::located(&errors)
+                .into_iter()
+                .map(|(loc, message)| LocatedError { loc, message })
+                .collect(),
+        ),
+        Failure::Unported(functions) => LocatedTreeError::Unported(join(functions)),
+    })
+}
+
 fn config(
     values: &[(String, Json)],
     bindings: &BTreeMap<String, Binding>,
 ) -> Result<Json, TreeError> {
-    let tree =
-        assemble(values, bindings).map_err(|failure| TreeError::Integrity(failure.text()))?;
+    checked(values, bindings).map_err(|failure| match failure {
+        Failure::Integrity(message) => TreeError::Integrity(message),
+        Failure::Invalid(errors) => TreeError::Invalid(messages::detail(&errors)),
+        Failure::Unported(functions) => TreeError::Unported(join(functions)),
+    })
+}
+
+enum Failure {
+    Integrity(String),
+    Invalid(Vec<LineError>),
+    Unported(BTreeSet<String>),
+}
+
+fn checked(
+    values: &[(String, Json)],
+    bindings: &BTreeMap<String, Binding>,
+) -> Result<Json, Failure> {
+    let tree = assemble(values, bindings).map_err(|failure| Failure::Integrity(failure.text()))?;
     validate_tree(&tree).map_err(|refusal| match refusal {
-        Refusal::Invalid(errors) => TreeError::Invalid(messages::detail(&errors)),
-        Refusal::Unported(functions) => TreeError::Unported(join(functions)),
+        Refusal::Invalid(errors) => Failure::Invalid(errors),
+        Refusal::Unported(functions) => Failure::Unported(functions),
     })
 }
 
