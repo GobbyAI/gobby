@@ -37,6 +37,15 @@ static RECORDS: OnceLock<Mutex<Records>> = OnceLock::new();
 
 /// Probes the `agy` found on `path_env`. `Err` carries the refusal reason.
 pub fn ensure_agy_support(path_env: &str, cwd: &Path) -> Result<(), String> {
+    ensure_agy_support_within(path_env, cwd, PROBE_TIMEOUT)
+}
+
+/// [`ensure_agy_support`] with `probe_timeout` as the limit of each probe.
+pub fn ensure_agy_support_within(
+    path_env: &str,
+    cwd: &Path,
+    probe_timeout: Duration,
+) -> Result<(), String> {
     let Some(binary) = find_on_path(path_env, "agy") else {
         return Err(refusal("none"));
     };
@@ -47,7 +56,7 @@ pub fn ensure_agy_support(path_env: &str, cwd: &Path) -> Result<(), String> {
         if let Some(record) = records().get(&before).cloned() {
             return record;
         }
-        let output = probe(&binary, cwd);
+        let output = probe(&binary, cwd, probe_timeout);
         // A binary replaced during its own probe has no trustworthy record; probe the new one.
         if identity(&binary).as_ref() != Some(&before) {
             continue;
@@ -132,7 +141,7 @@ fn identity(binary: &Path) -> Option<Identity> {
 /// Runs `binary --version` and returns its stdout. A timeout or a spawn failure reads as empty.
 /// Stdout drains on its own thread while the child runs, so a large version output cannot
 /// fill the pipe and stall the child into the timeout.
-fn probe(binary: &Path, cwd: &Path) -> String {
+fn probe(binary: &Path, cwd: &Path, timeout: Duration) -> String {
     let Ok(mut child) = Command::new(binary)
         .arg("--version")
         .current_dir(cwd)
@@ -151,7 +160,7 @@ fn probe(binary: &Path, cwd: &Path) -> String {
             let _ = sender.send(output);
         });
     }
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
