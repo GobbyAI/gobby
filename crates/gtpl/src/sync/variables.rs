@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use gobby_assets::BUNDLED;
+use gobby_assets::{AssetTree, BUNDLED};
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use serde_json::{Map, Value};
 use tokio_postgres::error::SqlState;
@@ -17,6 +17,27 @@ use super::revisions::pool_database_error;
 use super::variable_store::{self, Publication};
 
 const VARIABLES_ROOT: &str = "workflows/variables";
+
+/// The fields used to restore a bundled variable and detect template drift.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EmbeddedVariableTemplate {
+    pub default_value: Value,
+    pub description: Option<String>,
+    pub definition_hash: String,
+}
+
+/// Looks up an exact variable name in the embedded bundle.
+pub fn embedded_variable_template(name: &str) -> Option<EmbeddedVariableTemplate> {
+    variable_template_from(&BUNDLED, name)
+}
+
+fn variable_template_from(_assets: &AssetTree, _name: &str) -> Option<EmbeddedVariableTemplate> {
+    None
+}
+
+#[cfg(test)]
+#[path = "variables/tests.rs"]
+mod tests;
 
 /// One enumerated variable candidate, including any asset read failure.
 pub struct VariableFile<'a> {
