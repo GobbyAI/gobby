@@ -2,31 +2,46 @@
 //! Python builders (`safe_evaluator.py`, `condition_helpers*.py`, `engine/templating.py`); a
 //! name outside it is no helper.
 
+pub(super) mod arguments;
+pub(crate) use arguments::{call_argument_helper, has_argument_helper};
 pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
+pub(crate) mod instruction_requirements;
+pub(crate) mod instructions;
+pub(crate) mod mcp_conditions;
 pub mod message_delivery;
+pub(crate) mod navigation;
 pub mod paths;
 pub mod posix_glob;
+pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
 pub mod seats;
 pub mod sessions;
 pub mod spawn;
+mod tasks;
+pub(crate) mod time_windows;
+pub(crate) mod tool_outcomes;
+
+pub use tasks::call_task_helper;
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]
 mod tests;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use num_bigint::BigInt;
+use serde_json::{Map, Value as Json};
+use uuid::Uuid;
 
-use super::regex_specs::PatternCompiler;
-use super::value::Value;
+use super::regex_specs::{NativeCompiler, PatternCompiler};
+use super::value::{Dict, Value, require_hashable, truthy};
 use super::{Args, Cause, ConditionError, HelperError, deterministic};
+use crate::engine::observers::mcp_skills::instruction_identity;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
-use paths::{FileIdentities, PathHost};
+use paths::{Fault, FileIdentities, PathHost};
 use sessions::{HelperQueries, Reads};
 
 /// Every helper name a condition may call, sorted.
@@ -136,52 +151,88 @@ pub fn is_helper(name: &str) -> bool {
 pub enum UnboundOwner {
     /// Transcript evidence.
     Evidence,
-    /// Task claims.
-    Claims,
     /// Gates.
     Gates,
     /// Served by Python until its team binding.
     Dormant,
+    /// No module dispatches it yet.
+    Unwired,
 }
 
 impl UnboundOwner {
     fn reason(self) -> &'static str {
         match self {
             Self::Evidence => "helper owned by the transcript evidence module is not bound",
-            Self::Claims => "helper owned by the task claim module is not bound",
             Self::Gates => "helper owned by the gate module is not bound",
             Self::Dormant => "helper served by Python until its team binding",
+            Self::Unwired => "helper has no dispatcher yet",
         }
     }
 }
 
 /// Helpers whose owning module is not bound yet; a call fails closed.
 const UNBOUND: &[(&str, UnboundOwner)] = {
-    use UnboundOwner::{Claims, Dormant, Evidence, Gates};
+    use UnboundOwner::{Dormant, Gates, Unwired};
     &[
-        ("all_tasks_have_label", Claims),
-        ("claimed_task_source_code_write", Claims),
-        ("claims_without_edit_target", Claims),
-        ("context_instructions", Claims),
         ("dev_pod_launch_refusal", Dormant),
-        ("first_unloaded_instruction", Claims),
-        ("has_open_tool_error", Evidence),
-        ("has_stop_signal", Gates),
-        ("is_validation_command", Evidence),
-        ("missing_claimed_task_extra_skills", Claims),
+        ("is_tool_unlocked", Unwired),
         ("outstanding_monolith_paths", Gates),
+        ("paths_written_this_turn", Unwired),
+        ("pending_selection_fence_calls", Unwired),
+        ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
-        ("requires_task_for_any_touched_file", Claims),
-        ("skill_fetch_batch_directive", Claims),
-        ("skill_fetch_directive", Claims),
-        ("task_has_no_commits", Claims),
-        ("task_label_update_allowed", Claims),
-        ("task_needs_human_review", Claims),
-        ("task_state_in", Claims),
-        ("task_type_in", Claims),
+        ("remote_fetch_execution", Unwired),
         ("wrapped_validation_command", Gates),
     ]
 };
+
+/// Checks the exact instruction identity in its corresponding loaded ledger.
+pub(crate) fn instruction_is_loaded<'a>(
+    value: &str,
+    variable: impl FnOnce(&str) -> Option<&'a Json>,
+) -> bool {
+    let Some((identity, reference)) = instruction_identity(value) else {
+        return false;
+    };
+    let ledger = if reference {
+        "loaded_skill_references"
+    } else {
+        "loaded_skills"
+    };
+    variable(ledger)
+        .and_then(Json::as_array)
+        .is_some_and(|loaded| {
+            loaded
+                .iter()
+                .any(|entry| entry.as_str() == Some(identity.as_str()))
+        })
+}
+
+/// Checks whether the requested instruction has been loaded in this pass.
+pub fn skill_loaded(variables: &Map<String, Json>, args: &Args) -> Result<Value, HelperError> {
+    let [name] = bind(args, &["name"])?;
+    Ok(Value::Bool(text(&name).is_some_and(|name| {
+        instruction_is_loaded(name, |key| variables.get(key))
+    })))
+}
+
+/// Whether the wait named by `fact` holds. Python answers false for an absent fact; only a step
+/// handler, which has no facts, does so here. A rule pass without the fact refuses.
+pub(crate) fn wait_holds(
+    facts: Option<&Map<String, Json>>,
+    fact: &str,
+    args: &Args,
+) -> Result<Value, HelperError> {
+    let [] = bind(args, &[])?;
+    let holds = match facts {
+        None => false,
+        Some(facts) => {
+            let fact = facts.get(fact).ok_or(HelperError::Exception)?;
+            truthy(&Value::from_json(fact).map_err(|_| HelperError::Exception)?)
+        }
+    };
+    Ok(Value::Bool(holds))
+}
 
 /// The owner of a helper not bound yet, or `None` when `name` is bound or no helper.
 pub fn unbound_owner(name: &str) -> Option<UnboundOwner> {
@@ -228,6 +279,16 @@ pub async fn call_session_helper(
     args: &Args,
 ) -> Option<Result<Value, HelperError>> {
     let result = match name {
+        "has_stop_signal" => match bind(args, &["session_id"]) {
+            Ok([Value::None]) => Ok(Value::Bool(false)),
+            Ok([Value::Str(session_id)]) => reads
+                .queries()
+                .has_pending_stop_signal(&session_id)
+                .await
+                .map(Value::Bool),
+            Ok(_) => Err(HelperError::Exception),
+            Err(error) => Err(error),
+        },
         "has_pending_messages" => match bind(args, &["session_id"]) {
             Ok([session]) => {
                 let session = uuid_candidate(&session);
@@ -391,6 +452,8 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         )
     };
     Some(match name {
+        "is_current_plan_artifact" => paths::plan_write::current_artifact(host, args),
+        "plan_write_paths_allowed" => paths::plan_write::allowed(reads, host, args),
         "credential_file_access" => bind(args, &event_tool).and_then(|[event, tool]| {
             credential_file::credential_file_access(reads, host, &event, &tool).map(Value::Bool)
         }),
@@ -401,12 +464,14 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
                 paths::write_paths_within(reads, &event, &tool, &dirs).map(Value::Bool)
             })
         }
-        "write_paths_match" => bind(args, &["event_data", "tool_input", "pattern"]).and_then(
-            |[event, tool, pattern]| {
+        CHECKOUT_WRITE_PATHS_MATCH => bind(args, &["event_data", "tool_input", "pattern"])
+            .and_then(|[event, tool, pattern]| {
                 paths::write_paths_match(reads, host, compiler, &event, &tool, &pattern)
                     .map(Value::Bool)
-            },
-        ),
+            }),
+        "requires_task_for_any_touched_file" => {
+            paths::task_requirement::requires_task_for_any_touched_file(reads, host, compiler, args)
+        }
         "agent_workspace_write_dirs" => bind(args, &["variables"])
             .and_then(|[variables]| paths::agent_workspace_write_dirs(&variables))
             .map(directories),
@@ -421,6 +486,71 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         }),
         _ => return None,
     })
+}
+
+pub(crate) const CHECKOUT_WRITE_PATHS_MATCH: &str = "write_paths_match";
+
+/// Bind the path matcher to the delivery's checkout and verified project, ignoring
+/// cwd and project-path assertions in the rule-visible event data.
+pub(crate) fn call_checkout_write_paths_match<B: NodeCheckoutBackend>(
+    reads: &mut CheckoutReads<'_, B>,
+    project_id: Option<Uuid>,
+    project_path: Option<&str>,
+    args: &Args,
+) -> Result<Value, HelperError> {
+    let [event, tool, pattern] = bind(args, &["event_data", "tool_input", "pattern"])?;
+    let Value::Str(pattern_text) = &pattern else {
+        return Err(HelperError::Exception);
+    };
+    let mut data = match event {
+        Value::Dict(data) => data,
+        _ => Dict::new(),
+    };
+    let project_path = match project_path
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+    {
+        Some(root) => Some(root),
+        None if pattern_text.starts_with("./") => {
+            let project = project_id.ok_or(HelperError::Exception)?;
+            Some(
+                reads
+                    .admitted_project_root(project)
+                    .map_err(Fault::from)?
+                    .ok_or(HelperError::Exception)?,
+            )
+        }
+        None => None,
+    };
+    for (key, value) in [
+        ("cwd", reads.delivery_cwd()),
+        (
+            "project_path",
+            project_path.as_deref().and_then(std::path::Path::to_str),
+        ),
+    ] {
+        data.insert(
+            Value::Str(Arc::from(key)),
+            value.map_or(Value::None, |value| Value::Str(Arc::from(value))),
+        )
+        .map_err(|_| HelperError::Exception)?;
+    }
+    let mut host = PathHost::default();
+    if pattern_text.starts_with("~/") {
+        host.resolved_home = reads
+            .hub_home()
+            .map_err(Fault::from)?
+            .ok_or(HelperError::Exception)?;
+    }
+    paths::write_paths_match(
+        reads,
+        &host,
+        &mut NativeCompiler,
+        &Value::Dict(data),
+        &tool,
+        &pattern,
+    )
+    .map(Value::Bool)
 }
 
 /// The session-bound workspace helpers (`condition_helpers_sessions.py:608-619`); the write
@@ -557,13 +687,11 @@ fn uuid_candidate(value: &Value) -> Arc<str> {
 /// `tool_name in MESSAGE_DELIVERY_TOOLS if tool_name else False`: a falsy value is false and an
 /// unhashable one raises.
 fn delivery_tool(tool: &Value) -> Result<bool, HelperError> {
-    match tool {
-        Value::Str(name) => Ok(message_delivery::is_message_delivery_tool(Some(&**name))),
-        Value::List(_) | Value::Dict(_) | Value::View(_)
-            if crate::condition::value::truthy(tool) =>
-        {
-            Err(HelperError::Exception)
-        }
-        _ => Ok(false),
+    if let Value::Str(name) = tool {
+        return Ok(message_delivery::is_message_delivery_tool(Some(name)));
     }
+    if truthy(tool) {
+        require_hashable(tool).map_err(|_| HelperError::Exception)?;
+    }
+    Ok(false)
 }

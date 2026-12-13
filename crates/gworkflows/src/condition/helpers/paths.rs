@@ -1,19 +1,29 @@
 //! Path-scope condition helpers (`condition_helpers_paths.py` and the path readers of
 //! `condition_helpers.py`). Facts that need the filesystem come from the checkout seam.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use gobby_core::admission::py_strip;
 use icu_casemap::CaseMapper;
 use regex::Regex;
+use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
+use ruff_python_ast::{AnyNodeRef, ExceptHandler, Expr, Stmt};
 
 use super::read_path_patterns::HostEnvironment;
-use crate::condition::HelperError;
+use super::{bind, bind_with};
 use crate::condition::regex_specs::{MatchMode, PatternCompiler, RegexSpec};
 use crate::condition::value::{Dict, Value, truthy};
-use crate::normalize::paths::{join, pure_path};
+use crate::condition::{Args, HelperError};
+use crate::normalize::path_scope::AGENT_STATE_HOME_DIRS;
+use crate::normalize::paths::{join, normpath, pure_path};
+use crate::normalize::python_source::{DepthLimit, PythonSourceError, parse_module};
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
+
+pub(super) mod plan_write;
+pub(super) mod task_requirement;
+pub(crate) use task_requirement::is_resolved_plan_artifact;
 
 /// `_PROVIDER_TEMP_ROOT`: the per-user macOS temp tree.
 const PROVIDER_TEMP_ROOT: &str = "/private/var/folders";
@@ -41,6 +51,16 @@ pub struct PathHost {
     /// `credential_file_access` roots: `get_gobby_home()` and `Path.home() / ".gobby"`, each
     /// as `resolve_tool_path` gives it and as `Path.absolute()`. Empty answers protected.
     pub credential_roots: Vec<PathBuf>,
+    /// Project path from the trusted hook context.
+    pub plan_project_path: Option<String>,
+    /// Singular canonical file path from the trusted hook event data.
+    pub plan_canonical_file_path: Option<String>,
+    /// Provider-to-user-directory metadata in registry order. It must cover every
+    /// provider so an inactive provider's linked directory cannot qualify as temp.
+    /// An empty mapping grants no scratch writes.
+    pub plan_provider_dirs: Vec<(String, String)>,
+    /// The hub's configured OS temp root for plan-mode scratch writes.
+    pub plan_temp_root: Option<PathBuf>,
 }
 
 /// Python `str.casefold`: Unicode full case folding.
@@ -100,6 +120,44 @@ fn push_unique(paths: &mut Vec<String>, candidate: &str) {
     }
 }
 
+pub(super) fn normalize_path(args: &Args) -> Result<Value, HelperError> {
+    let [Value::Str(path)] = bind(args, &["p"])? else {
+        return Err(HelperError::Exception);
+    };
+    Ok(Value::Str(path.replace('\\', "/").into()))
+}
+
+pub(super) fn get_touched_file_paths(args: &Args) -> Result<Value, HelperError> {
+    let [tool_input] = bind(args, &["tool_input"])?;
+    Ok(Value::List(
+        touched_file_paths(&tool_input)
+            .into_iter()
+            .map(|path| Value::Str(path.into()))
+            .collect(),
+    ))
+}
+
+pub(super) fn is_plan_file(args: &Args) -> Result<Value, HelperError> {
+    let [path, _] = bind_with(args, &["file_path", "source"], 1)?;
+    if !truthy(&path) {
+        return Ok(Value::Bool(false));
+    }
+    let Value::Str(path) = path else {
+        return Err(HelperError::Exception);
+    };
+    Ok(Value::Bool(is_plan_path(&path)))
+}
+
+fn is_plan_path(path: &str) -> bool {
+    let normalized = normpath(path);
+    normalized.rsplit_once('/').is_some_and(|(dirs, file)| {
+        file.ends_with(".md")
+            && dirs
+                .split('/')
+                .any(|dir| dir == ".gobby" || AGENT_STATE_HOME_DIRS.contains(&dir))
+    })
+}
+
 /// `_event_and_tool_paths`: canonical event paths, then the tool's path fields, then the
 /// paths a write-like tool input touches, without duplicates.
 pub fn event_and_tool_paths(event_data: &Value, tool_input: &Value) -> Vec<String> {
@@ -125,6 +183,349 @@ pub fn event_and_tool_paths(event_data: &Value, tool_input: &Value) -> Vec<Strin
         push_unique(&mut paths, &path);
     }
     paths
+}
+
+pub(super) fn touches_path(
+    args: &Args,
+    matches_path: fn(&str) -> bool,
+) -> Result<Value, HelperError> {
+    let [event_data, tool_input] = bind(args, &["event_data", "tool_input"])?;
+    if truthy(&event_data) && !matches!(event_data, Value::Dict(_)) {
+        return Err(HelperError::Exception);
+    }
+    Ok(Value::Bool(
+        event_and_tool_paths(&event_data, &tool_input)
+            .iter()
+            .any(|path| matches_path(path)),
+    ))
+}
+
+pub(super) fn is_claude_memory_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<_> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.windows(2).any(|parts| parts == [".claude", "memory"])
+        || parts
+            .windows(4)
+            .any(|parts| matches!(parts, [".claude", "projects", _, "memory"]))
+}
+
+pub(super) fn is_ui_design_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let Some((_, extension)) = normalized.rsplit_once('.') else {
+        return false;
+    };
+    match extension {
+        "tsx" | "jsx" | "vue" | "svelte" | "astro" | "css" | "scss" | "html" => true,
+        "ts" | "js" | "mjs" | "cjs" => {
+            normalized.starts_with("web/") || normalized.contains("/web/")
+        }
+        _ => false,
+    }
+}
+
+const TASK_COMMIT_PATHS: &[&str] = &[
+    "src/gobby/mcp_proxy/tools/task_commits.py",
+    "src/gobby/mcp_proxy/tools/tasks/_lifecycle_close.py",
+    "src/gobby/mcp_proxy/tools/_lifecycle_close.py",
+];
+const SOURCE_FRAGMENT_KEYS: &[&str] = &[
+    "content",
+    "new_string",
+    "newStr",
+    "new_text",
+    "newText",
+    "replacement",
+    "text",
+];
+static DIRECT_PROJECT_PATH_CWD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bcwd[\s\x1c-\x1f]*=[\s\x1c-\x1f]*(?:(?:str|Path)\([\s\x1c-\x1f]*)?project_path\b")
+        .expect("project path cwd pattern compiles")
+});
+
+pub(super) fn task_commit_project_path_allowlist_violation(
+    args: &Args,
+) -> Result<Value, HelperError> {
+    let [event_data, tool_input] = bind(args, &["event_data", "tool_input"])?;
+    if truthy(&event_data) && !matches!(event_data, Value::Dict(_)) {
+        return Err(HelperError::Exception);
+    }
+    let canonical_paths = sequence(field(&event_data, "canonical_file_paths"))
+        .iter()
+        .chain(field(&event_data, "canonical_file_path"))
+        .filter_map(|value| match value {
+            Value::Str(path) => Some(path.as_ref()),
+            _ => None,
+        });
+    let write_paths = touched_file_paths(&tool_input);
+    let touches_guarded_file = canonical_paths
+        .chain(write_paths.iter().map(String::as_str))
+        .any(|path| {
+            let normalized = path.replace('\\', "/");
+            TASK_COMMIT_PATHS
+                .iter()
+                .any(|suffix| normalized.trim_start_matches(['.', '/']).ends_with(*suffix))
+        });
+    Ok(Value::Bool(
+        touches_guarded_file && payload_uses_raw_project_path_cwd(&tool_input)?,
+    ))
+}
+
+fn payload_uses_raw_project_path_cwd(tool_input: &Value) -> Result<bool, HelperError> {
+    let mut pending = vec![tool_input];
+    while let Some(value) = pending.pop() {
+        if matches!(value, Value::Dict(_)) {
+            for key in SOURCE_FRAGMENT_KEYS {
+                if let Some(Value::Str(source)) = field(value, key)
+                    && !py_strip(source).is_empty()
+                    && source_uses_raw_project_path_cwd(source)?
+                {
+                    return Ok(true);
+                }
+            }
+            for key in ["edits", "changes"] {
+                pending.extend(sequence(field(value, key)).iter().rev());
+            }
+        } else {
+            pending.extend(sequence(Some(value)).iter().rev());
+        }
+    }
+    Ok(false)
+}
+
+fn source_uses_raw_project_path_cwd(source: &str) -> Result<bool, HelperError> {
+    let dedented = dedent_source_fragment(source);
+    let parse = |candidate: &str| match parse_module(candidate) {
+        Ok(module) => Ok(Some(statements_use_raw_project_path_cwd(
+            module.body(),
+            HashSet::from(["project_path"]),
+        ))),
+        // Python reports its tokenizer depth ceilings as SyntaxError or IndentationError.
+        Err(
+            PythonSourceError::Syntax { .. }
+            | PythonSourceError::UnsupportedSyntax { .. }
+            | PythonSourceError::Depth {
+                limit:
+                    DepthLimit::Brackets
+                    | DepthLimit::Indentation
+                    | DepthLimit::InterpolatedStrings
+                    | DepthLimit::FormatSpec,
+            },
+        ) => Ok(None),
+        Err(_) => Err(HelperError::Exception),
+    };
+    if let Some(result) = parse(&dedented)? {
+        return Ok(result);
+    }
+    let mut wrapped = String::from("def _guard_fragment():\n");
+    for line in dedented.split_inclusive('\n') {
+        if !py_strip(line).is_empty() {
+            wrapped.push_str("    ");
+        }
+        wrapped.push_str(line);
+    }
+    Ok(parse(&wrapped)?.unwrap_or_else(|| DIRECT_PROJECT_PATH_CWD.is_match(source)))
+}
+
+fn dedent_source_fragment(source: &str) -> String {
+    let indent = source
+        .split('\n')
+        .filter(|line| !line.trim_matches([' ', '\t']).is_empty())
+        .map(|line| &line[..line.len() - line.trim_start_matches([' ', '\t']).len()])
+        .reduce(|left, right| {
+            let common = left
+                .bytes()
+                .zip(right.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            &left[..common]
+        })
+        .unwrap_or("");
+    source
+        .split('\n')
+        .map(|line| {
+            if line.trim_matches([' ', '\t']).is_empty() {
+                ""
+            } else {
+                &line[indent.len()..]
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn statements_use_raw_project_path_cwd<'a>(body: &'a [Stmt], mut names: HashSet<&'a str>) -> bool {
+    for stmt in body {
+        // Python checks the entire statement with inherited names before tracking
+        // assignments separately within each nested body.
+        if ast_contains(stmt.into(), |node| {
+            let AnyNodeRef::ExprCall(call) = node else {
+                return false;
+            };
+            call.arguments.keywords.iter().any(|keyword| {
+                keyword
+                    .arg
+                    .as_ref()
+                    .is_some_and(|arg| arg.as_str() == "cwd")
+                    && uses_unresolved_name(&keyword.value, &names)
+            })
+        }) || nested_body_uses_raw_cwd(stmt, &names)
+        {
+            return true;
+        }
+        let (targets, value) = match stmt {
+            Stmt::Assign(stmt) => (stmt.targets.as_slice(), Some(&*stmt.value)),
+            Stmt::AnnAssign(stmt) => (std::slice::from_ref(&*stmt.target), stmt.value.as_deref()),
+            Stmt::AugAssign(stmt) => (std::slice::from_ref(&*stmt.target), Some(&*stmt.value)),
+            _ => continue,
+        };
+        let unresolved = value.is_some_and(|value| {
+            !is_task_path_resolver(value) && uses_unresolved_name(value, &names)
+        });
+        let mut pending: Vec<_> = targets.iter().collect();
+        while let Some(target) = pending.pop() {
+            match target {
+                Expr::Name(name) => {
+                    if unresolved {
+                        names.insert(name.id.as_str());
+                    } else {
+                        names.remove(name.id.as_str());
+                    }
+                }
+                Expr::Tuple(tuple) => pending.extend(&tuple.elts),
+                Expr::List(list) => pending.extend(&list.elts),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn nested_body_uses_raw_cwd<'a>(stmt: &'a Stmt, names: &HashSet<&'a str>) -> bool {
+    let branch = |body: &'a [Stmt]| statements_use_raw_project_path_cwd(body, names.clone());
+    match stmt {
+        Stmt::FunctionDef(stmt) => {
+            statements_use_raw_project_path_cwd(&stmt.body, HashSet::from(["project_path"]))
+        }
+        Stmt::If(stmt) => {
+            branch(&stmt.body)
+                || stmt
+                    .elif_else_clauses
+                    .iter()
+                    .any(|clause| branch(&clause.body))
+        }
+        Stmt::For(stmt) => branch(&stmt.body) || branch(&stmt.orelse),
+        Stmt::While(stmt) => branch(&stmt.body) || branch(&stmt.orelse),
+        Stmt::With(stmt) => branch(&stmt.body),
+        Stmt::Try(stmt) if !stmt.is_star => {
+            branch(&stmt.body)
+                || branch(&stmt.orelse)
+                || branch(&stmt.finalbody)
+                || stmt.handlers.iter().any(|handler| {
+                    let ExceptHandler::ExceptHandler(handler) = handler;
+                    branch(&handler.body)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_task_path_resolver(value: &Expr) -> bool {
+    let Expr::Call(call) = value else {
+        return false;
+    };
+    let name = match &*call.func {
+        Expr::Name(name) => name.id.as_str(),
+        Expr::Attribute(attr) => attr.attr.as_str(),
+        _ => return false,
+    };
+    matches!(name, "resolve_task_repo_path" | "_get_task_and_repo_path")
+}
+
+fn uses_unresolved_name(expr: &Expr, names: &HashSet<&str>) -> bool {
+    ast_contains(
+        expr.into(),
+        |node| matches!(node, AnyNodeRef::ExprName(name) if names.contains(name.id.as_str())),
+    )
+}
+
+fn ast_contains<'a>(
+    root: AnyNodeRef<'a>,
+    mut predicate: impl FnMut(AnyNodeRef<'a>) -> bool,
+) -> bool {
+    struct Children<'a>(Vec<AnyNodeRef<'a>>);
+    impl<'a> SourceOrderVisitor<'a> for Children<'a> {
+        fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
+            if matches!(node, AnyNodeRef::Arguments(_)) {
+                return TraversalSignal::Traverse;
+            }
+            self.0.push(node);
+            TraversalSignal::Skip
+        }
+    }
+
+    let mut children = Children(vec![root]);
+    while let Some(node) = children.0.pop() {
+        if predicate(node) {
+            return true;
+        }
+        node.visit_source_order(&mut children);
+    }
+    false
+}
+
+const SOURCE_CODE_EXTENSIONS: &[&str] = &[
+    ".py", ".rs", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".html", ".css", ".scss", ".sass",
+    ".less", ".vue", ".svelte", ".astro", ".go", ".java", ".kt", ".kts", ".scala", ".groovy", ".c",
+    ".h", ".cpp", ".hpp", ".cc", ".hh", ".cxx", ".hxx", ".cs", ".fs", ".fsx", ".swift", ".m",
+    ".mm", ".rb", ".php", ".phtml", ".pl", ".pm", ".lua", ".r", ".R", ".jl", ".ex", ".exs", ".erl",
+    ".hrl", ".hs", ".lhs", ".ml", ".mli", ".sql", ".graphql", ".gql", ".proto", ".thrift", ".sh",
+    ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd",
+];
+const SOURCE_CODE_FILENAMES: &[&str] = &[
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+    "Dockerfile",
+    "dockerfile",
+    "Containerfile",
+    "Rakefile",
+    "rakefile",
+    "meson.build",
+    "SConstruct",
+    "SConscript",
+];
+
+pub(super) fn claimed_task_source_code_write(args: &Args) -> Result<Value, HelperError> {
+    let [tool_input, event_data] = bind_with(args, &["tool_input", "event_data"], 1)?;
+    let canonical = match field(&event_data, "canonical_file_path") {
+        Some(Value::Str(path)) => Some(path.as_ref()),
+        _ => None,
+    };
+    let paths = write_file_paths(&tool_input, canonical);
+    Ok(Value::Bool(
+        paths.is_empty() || paths.iter().any(|path| is_source_code_path(path)),
+    ))
+}
+
+fn write_file_paths(tool_input: &Value, canonical: Option<&str>) -> Vec<String> {
+    let mut paths = touched_file_paths(tool_input);
+    if paths.is_empty()
+        && let Some(path) = canonical.map(py_strip).filter(|path| !path.is_empty())
+    {
+        paths.push(path.to_owned());
+    }
+    paths
+}
+
+fn is_source_code_path(path: &str) -> bool {
+    let normalized = normpath(path);
+    let basename = normalized.rsplit('/').next().unwrap_or_default();
+    // Python splitext skips a run of leading dots when looking for an extension.
+    SOURCE_CODE_FILENAMES.contains(&basename)
+        || SOURCE_CODE_EXTENSIONS.contains(&py_suffix(basename.trim_start_matches('.')))
 }
 
 /// `get_touched_file_paths` (`enforcement/blocking.py`): the paths a write-like input touches.

@@ -279,6 +279,10 @@
             "profile": "feature_low"
           }
         },
+        "codex_hook_observations": {
+          "pending_bytes": 16777216,
+          "tail_bytes": 1048576
+        },
         "communications": {
           "auto_create_sessions": true,
           "enabled": false,
@@ -628,6 +632,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },
         "import_mcp_server": {
@@ -942,6 +947,7 @@
           "binary_path": null,
           "commit_deadline_ms": 30000,
           "enabled": true,
+          "frame_attach_ack_timeout_seconds": 5.0,
           "health_interval_seconds": 5.0,
           "max_attachments_per_terminal": 8,
           "max_attachments_total": 128,
@@ -1427,6 +1433,10 @@
             "profile": "feature_low"
           }
         },
+        "codex_hook_observations": {
+          "pending_bytes": 16777216,
+          "tail_bytes": 1048576
+        },
         "communications": {
           "auto_create_sessions": true,
           "enabled": false,
@@ -1776,6 +1786,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },
         "import_mcp_server": {
@@ -2090,6 +2101,7 @@
           "binary_path": null,
           "commit_deadline_ms": 30000,
           "enabled": true,
+          "frame_attach_ack_timeout_seconds": 5.0,
           "health_interval_seconds": 5.0,
           "max_attachments_per_terminal": 8,
           "max_attachments_total": 128,

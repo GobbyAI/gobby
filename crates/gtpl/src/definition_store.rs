@@ -1,6 +1,6 @@
 //! The stored agent-definition rows the routes serve and write, read and written as Python's
 //! `AgentDefinitionManager` does (`storage/definitions/agents.py:46-57,141-175,258-300,
-//! 395-410,493-540,563-586,641-718`).
+//! 395-475,493-540,563-586,641-718,811-847`).
 //!
 //! Each row is selected with its step-workflow child, its body is decoded as
 //! `AgentDefinitionRow.from_row` decodes it, and the child is read back into the body. A
@@ -10,14 +10,16 @@
 
 use chrono::NaiveDateTime;
 use gobby_core::json::{self as python_json, Json};
-use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
+use gobby_core::postgres_pool::{LockTarget, Pool, PoolError, Transaction, TransactionError};
 use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
+use uuid::Uuid;
 
-use crate::agent_model::format_deleted_at;
+use crate::agent_model::{AgentDefinitionBody, InputMode, format_deleted_at};
 use crate::agent_store::{StoreError, decode_tags, stored_parent, write_child};
 use crate::sync::python_value::value_repr;
 use crate::sync::revisions::touch_revision_in_pool;
+use crate::sync::rule_store::{PublishError, RegexExtractor, validate_regex_cap};
 
 /// Python's `_SELECT_HYDRATED` (`agents.py:46-57`). Every JSON column is read as its text,
 /// and each time as UTC at microsecond precision, whatever the session's settings.
@@ -57,6 +59,12 @@ pub(crate) struct ReadFailed;
 
 impl From<PoolError> for ReadFailed {
     fn from(_: PoolError) -> Self {
+        Self
+    }
+}
+
+impl From<TransactionError> for ReadFailed {
+    fn from(_: TransactionError) -> Self {
         Self
     }
 }
@@ -231,6 +239,70 @@ pub(crate) async fn get_by_name(
     row.as_ref().map(StoredRow::from_row).transpose()
 }
 
+/// Why the live, enabled row of a name yields no definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefinitionUnread {
+    /// The pool, the database or a column's decoding failed.
+    Failed,
+    /// The whole stored body, step workflow included, is not a valid definition.
+    Invalid,
+}
+
+impl std::fmt::Display for DefinitionUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Failed => "agent definition read failed",
+            Self::Invalid => "agent definition is invalid",
+        })
+    }
+}
+
+impl std::error::Error for DefinitionUnread {}
+
+/// The definition the live row of `name` holds for a project, under the row's own name
+/// (`agent_resolver.py:33-40`). `None` when no row answers or the row is disabled.
+pub async fn enabled_definition(
+    pool: &Pool,
+    name: &str,
+    project_id: Uuid,
+) -> Result<Option<AgentDefinitionBody>, DefinitionUnread> {
+    let row = get_by_name(pool, name, Some(&project_id.to_string()))
+        .await
+        .map_err(|_| DefinitionUnread::Failed)?;
+    let Some(StoredRow { name, mut body, .. }) = row.filter(|row| row.enabled) else {
+        return Ok(None);
+    };
+    body.insert("name".to_owned(), Value::String(name));
+    AgentDefinitionBody::validate(Value::Object(body), InputMode::IgnoreExtras)
+        .map(Some)
+        .map_err(|_| DefinitionUnread::Invalid)
+}
+
+/// The live row each name resolves to, a project's row ahead of the global one
+/// (`get_by_name` and `list_resolved`, `agents.py:395-410,588-596`): every name, or `name`
+/// alone. With no project only global rows match. For one name only the row it resolves to is
+/// read, so a row it shadows cannot fail the read.
+pub(crate) async fn resolved(
+    txn: &Transaction<'_>,
+    name: Option<&str>,
+    project_id: Option<Uuid>,
+) -> Result<Vec<StoredRow>, ReadFailed> {
+    let sql = format!(
+        "{SELECT_HYDRATED} WHERE ($1::text IS NULL OR a.name = $1) \
+         AND (a.project_id = $2::text::uuid OR a.project_id IS NULL) \
+         AND a.deleted_at IS NULL ORDER BY a.name, a.project_id IS NULL \
+         LIMIT CASE WHEN $1::text IS NOT NULL THEN 1 END"
+    );
+    let project_id = project_id.map(|id| id.to_string());
+    let rows = txn.query(&sql, &[&name, &project_id]).await?;
+    let mut rows = rows
+        .iter()
+        .map(StoredRow::from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.dedup_by(|later, first| later.name == first.name);
+    Ok(rows)
+}
+
 /// A write Python refuses or fails, by the exception it raises; each route maps them to its
 /// own status codes.
 #[derive(Debug)]
@@ -239,6 +311,8 @@ pub(crate) enum WriteFailed {
     Conflict(String),
     /// A `ValueError`.
     Invalid(String),
+    /// A `TypeError`.
+    Mistyped(String),
     /// `DefinitionNotFoundError`.
     NotFound(String),
     /// Anything else: the pool, the database or a column.
@@ -263,9 +337,24 @@ impl From<ReadFailed> for WriteFailed {
     }
 }
 
+/// A retired `terminal_backend` is a `ValueError`.
 impl From<StoreError> for WriteFailed {
-    fn from(_: StoreError) -> Self {
-        Self::Failed
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::RetiredTerminalBackend => Self::Invalid(error.to_string()),
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// A regex over the cap and an invalid cap are `ValueError`s; a stored cap that is not JSON
+/// is not (`storage/config_repository.py:78-83`).
+impl From<PublishError> for WriteFailed {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::RegexCap(text) => Self::Invalid(text),
+            _ => Self::Failed,
+        }
     }
 }
 
@@ -280,10 +369,15 @@ pub(crate) struct NewRow {
     pub dumped: Map<String, Value>,
 }
 
-/// `upsert_with_steps(..., create_only=True)` (`agents.py:641-718`): refuse a widened
-/// `network` coming in, then, under the live row's lock, one already holding the name in the
-/// row's scope; else insert the row and its step workflow. Returns the row as `get` reads it.
-pub(crate) async fn create_only(pool: &Pool, row: NewRow) -> Result<StoredRow, WriteFailed> {
+/// `upsert_with_steps(..., create_only=True)` (`agents.py:641-718`): refuse a regex
+/// over the configured cap, then a widened `network` coming in, then, under the live row's
+/// lock, one already holding the name in the row's scope; else insert the row and its step
+/// workflow. Returns the row as `get` reads it.
+pub(crate) async fn create_only(
+    pool: &Pool,
+    row: NewRow,
+    extract: RegexExtractor,
+) -> Result<StoredRow, WriteFailed> {
     let NewRow {
         name,
         project_id,
@@ -292,18 +386,21 @@ pub(crate) async fn create_only(pool: &Pool, row: NewRow) -> Result<StoredRow, W
         tags,
         mut dumped,
     } = row;
+    let whole = Value::Object(dumped.clone());
     let step_workflow = dumped
         .shift_remove("step_workflow")
         .filter(|workflow| !workflow.is_null());
     // `_with_enabled(_parent_body(...))` (`agents.py:141-143`).
     let mut parent = stored_parent(dumped);
     parent.insert("enabled".to_owned(), Value::Bool(enabled));
-    if widened(&parent) {
-        return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
-    }
+    let widening = widened(&parent);
     let body = Value::Object(parent).to_string();
     let tags = tags.map(|tags| Value::from(tags).to_string());
     pool.transaction(None, async |txn| {
+        validate_regex_cap(txn, &name, &whole, extract).await?;
+        if widening {
+            return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
+        }
         // `_find_live` (`agents.py:164-175`).
         let existing = txn
             .query_opt(
@@ -316,14 +413,7 @@ pub(crate) async fn create_only(pool: &Pool, row: NewRow) -> Result<StoredRow, W
         if let Some(existing) = existing {
             let id: String = existing.try_get(0)?;
             refuse_locked_network(txn, &id).await?;
-            let scope = match &project_id {
-                None => "global".to_owned(),
-                Some(project_id) => format!("project {project_id}"),
-            };
-            let name = value_repr(&Value::String(name.clone()));
-            return Err(WriteFailed::Conflict(format!(
-                "{WHAT} {name} already exists in {scope}"
-            )));
+            return Err(name_conflict(&name, project_id.as_deref()));
         }
         let id: String = txn
             .query_one(
@@ -415,25 +505,7 @@ pub(crate) async fn restore(pool: &Pool, id: &str) -> Result<StoredRow, WriteFai
         };
         let name: String = current.try_get(0)?;
         let project_id: Option<String> = current.try_get(1)?;
-        // `assert_live_name_free` (`_shared.py:162-198`).
-        let taken = txn
-            .query_opt(
-                "SELECT 1 FROM agent_definitions WHERE name = $1 AND deleted_at IS NULL \
-                 AND project_id IS NOT DISTINCT FROM $2::text::uuid AND id <> $3::text::uuid",
-                &[&name, &project_id, &id],
-            )
-            .await?
-            .is_some();
-        if taken {
-            let scope = match &project_id {
-                None => "global".to_owned(),
-                Some(project_id) => format!("project {project_id}"),
-            };
-            let name = value_repr(&Value::String(name));
-            return Err(WriteFailed::Conflict(format!(
-                "{WHAT} {name} already exists in {scope}"
-            )));
-        }
+        refuse_taken_name(txn, &name, project_id.as_deref(), id).await?;
         txn.execute(
             "UPDATE agent_definitions SET deleted_at = NULL, updated_at = statement_timestamp() \
              WHERE id = $1::text::uuid",
@@ -446,8 +518,153 @@ pub(crate) async fn restore(pool: &Pool, id: &str) -> Result<StoredRow, WriteFai
     .await
 }
 
+/// Python's `WorkflowDefinitionMutation`: one definition's read-modify-write lock
+/// (`storage/hub/protocol.py:268-273`, `postgres_pool.py:919-920`).
+struct DefinitionMutation<'a>(&'a str);
+
+impl LockTarget for DefinitionMutation<'_> {
+    fn priority(&self) -> i32 {
+        850
+    }
+
+    fn keys(&self) -> Vec<String> {
+        vec![format!("workflow_definition:{}", self.0)]
+    }
+}
+
+/// What an edit writes over a live row. A field left `None` was not sent and keeps its column.
+#[derive(Default)]
+pub(crate) struct Edit {
+    /// The whole new body, the step workflow included.
+    pub body: Map<String, Value>,
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    /// A null fails the column's NOT NULL, as in Python.
+    pub enabled: Option<Option<bool>>,
+    pub tags: Option<Option<Vec<String>>>,
+    /// The step program as the request sent it, or null to remove the stored one.
+    pub step_workflow: Option<Value>,
+}
+
+/// The read-modify-write of PUT and the PATCH routes (`agents.py:366-430,506-522`): under the
+/// definition's mutation lock, `change` builds the edit from the live row, a sent step
+/// workflow is written (`set_step_workflow`, `:825-847`), and then the row
+/// (`_write_update`, `:422-475`). A refusal rolls both back. Returns the row as `get` reads it
+/// and what `change` returned beside its edit.
+pub(crate) async fn edit<T: Send>(
+    pool: &Pool,
+    id: &str,
+    extract: RegexExtractor,
+    change: impl FnOnce(&StoredRow) -> Result<(Edit, T), WriteFailed> + Send,
+) -> Result<(StoredRow, T), WriteFailed> {
+    let not_found = || WriteFailed::NotFound(format!("{WHAT} {id} not found"));
+    if Uuid::parse_str(id).is_err() {
+        return Err(not_found());
+    }
+    pool.transaction(Some(&DefinitionMutation(id)), async move |txn| {
+        let sql = format!(
+            "{SELECT_HYDRATED} WHERE a.id = $1::text::uuid AND a.deleted_at IS NULL \
+             FOR UPDATE OF a"
+        );
+        let Some(row) = txn.query_opt(&sql, &[&id]).await? else {
+            return Err(not_found());
+        };
+        let current = StoredRow::from_row(&row)?;
+        let (edit, answer) = change(&current)?;
+        if let Some(step_workflow) = &edit.step_workflow {
+            validate_regex_cap(txn, &current.name, step_workflow, extract).await?;
+            refuse_locked_network(txn, id).await?;
+            let program = Some(step_workflow).filter(|program| !program.is_null());
+            if write_child(txn, id, program).await? {
+                touch_revision_in_pool(txn, AGENTS).await?;
+                touch_revision_in_pool(txn, STEPS).await?;
+            }
+        }
+        let name = edit.name.as_ref().unwrap_or(&current.name);
+        let whole = Value::Object(edit.body);
+        validate_regex_cap(txn, name, &whole, extract).await?;
+        let Value::Object(whole) = whole else {
+            return Err(WriteFailed::Failed);
+        };
+        let mut parent = stored_parent(whole);
+        if parent.contains_key("terminal_backend") {
+            return Err(StoreError::RetiredTerminalBackend.into());
+        }
+        let stored: Option<String> = row.try_get("definition_json")?;
+        if widened(&parent) || stored.as_deref().is_some_and(locked) {
+            return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
+        }
+        if edit.name.is_some() {
+            refuse_taken_name(txn, name, current.project_id.as_deref(), id).await?;
+        }
+        let enabled = edit.enabled.unwrap_or(Some(current.enabled));
+        parent.insert("enabled".to_owned(), Value::Bool(enabled.unwrap_or(false)));
+        let body = Value::Object(parent).to_string();
+        let pinned = current.enabled_pinned || edit.enabled.is_some();
+        let description = edit.description.unwrap_or(current.description);
+        let retagged = edit.tags.is_some();
+        let tags = edit
+            .tags
+            .flatten()
+            .map(|tags| Value::from(tags).to_string());
+        txn.execute(
+            "UPDATE agent_definitions SET name = $2, description = $3, enabled = $4, \
+                 enabled_pinned = $5, definition_json = $6::text::jsonb, \
+                 tags = CASE WHEN $7::boolean THEN $8::text::jsonb ELSE tags END, \
+                 updated_at = statement_timestamp() \
+             WHERE id = $1::text::uuid",
+            &[
+                &id,
+                name,
+                &description,
+                &enabled,
+                &pinned,
+                &body,
+                &retagged,
+                &tags,
+            ],
+        )
+        .await?;
+        touch_revision_in_pool(txn, AGENTS).await?;
+        Ok((hydrated(txn, id).await?, answer))
+    })
+    .await
+}
+
+/// `assert_live_name_free` (`_shared.py:162-198`): refuse a name another live row holds in the
+/// row's scope.
+async fn refuse_taken_name(
+    txn: &Transaction<'_>,
+    name: &str,
+    project_id: Option<&str>,
+    id: &str,
+) -> Result<(), WriteFailed> {
+    let taken = txn
+        .query_opt(
+            "SELECT 1 FROM agent_definitions WHERE name = $1 AND deleted_at IS NULL \
+             AND project_id IS NOT DISTINCT FROM $2::text::uuid AND id <> $3::text::uuid",
+            &[&name, &project_id, &id],
+        )
+        .await?
+        .is_some();
+    if taken {
+        return Err(name_conflict(name, project_id));
+    }
+    Ok(())
+}
+
+/// `DefinitionNameConflictError`, as `_shared.py:197-198` words it.
+fn name_conflict(name: &str, project_id: Option<&str>) -> WriteFailed {
+    let scope = match project_id {
+        None => "global".to_owned(),
+        Some(project_id) => format!("project {project_id}"),
+    };
+    let name = value_repr(&Value::String(name.to_owned()));
+    WriteFailed::Conflict(format!("{WHAT} {name} already exists in {scope}"))
+}
+
 /// `_refuse_locked_network` (`agents.py:83-90`): lock the row, live or deleted, and refuse
-/// the write when its stored `network` is widened.
+/// the write when its stored body is [`locked`].
 async fn refuse_locked_network(txn: &Transaction<'_>, id: &str) -> Result<(), WriteFailed> {
     let row = txn
         .query_opt(
@@ -458,15 +675,25 @@ async fn refuse_locked_network(txn: &Transaction<'_>, id: &str) -> Result<(), Wr
         .await?;
     if let Some(row) = row {
         let raw: Option<String> = row.try_get(0)?;
-        if raw
-            .as_deref()
-            .and_then(object)
-            .is_some_and(|body| widened(&body))
-        {
+        // The pool decodes a stored JSON string before `decode_json_object` parses its text
+        // (`postgres_pool.py:703-707`).
+        let raw = raw.map(|raw| serde_json::from_str::<String>(&raw).unwrap_or(raw));
+        if raw.as_deref().is_some_and(locked) {
             return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
         }
     }
     Ok(())
+}
+
+/// Whether a stored body refuses a request's write: its `network` is widened, or native cannot
+/// read it. Python accepts the write when it reads such a body as not widened, or cannot read
+/// it either.
+fn locked(stored: &str) -> bool {
+    match serde_json::from_str(stored) {
+        Ok(Value::Object(body)) => widened(&body),
+        Ok(_) => false,
+        Err(_) => true,
+    }
 }
 
 /// Python's `body.get("network", "none") != "none"` (`agents.py:70-80`).

@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "=0.10.4"
 # Exact pin: attestation value_pattern falls back to it (coordinator ruling, RULE-1A commit 2).
 fancy-regex = "=0.11.0"
 # Python `str.casefold` for case-insensitive path checks.
@@ -41,8 +43,9 @@ gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger",
 # Transcript evidence reuses SES-3A/3B readers and the validation classifier (RULE-1H pair 6-7).
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
+gobby-tasks = { path = "../gtasks" }
 # The native driver's per-session FIFO slot and deadline (coordinator ruling ea7c8e37).
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 uuid = "1"
 tracing = "0.1.44"
 time = "0.3"

@@ -49,6 +49,8 @@ const WRITE_BODY: &[u8] = br#"{"name":"original-request"}"#;
 
 /// POSTs that reached the native router; compare must never send one there.
 static NATIVE_POSTS: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_BODY_LIMIT: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_BODY_BOUNDARY: AtomicUsize = AtomicUsize::new(0);
 /// Every `check_proxied` call: path, request bytes and proxied status.
 static CHECKED: Mutex<Vec<(String, Vec<u8>, u16)>> = Mutex::new(Vec::new());
 
@@ -99,6 +101,20 @@ impl RouteFamily<FrontDoorState> for CompareFamily {
             .route("/cmp/broken", get(broken_body))
             .route("/cmp/panics", get(panics))
             .route("/cmp/write", post(native_post))
+            .route(
+                "/cmp/body-limit",
+                get(|| async {
+                    NATIVE_BODY_LIMIT.fetch_add(1, Ordering::SeqCst);
+                    reply(StatusCode::OK, JSON, SAME)
+                }),
+            )
+            .route(
+                "/cmp/body-boundary",
+                get(|| async {
+                    NATIVE_BODY_BOUNDARY.fetch_add(1, Ordering::SeqCst);
+                    reply(StatusCode::OK, JSON, SAME)
+                }),
+            )
             .route("/cmp/write-bad", post(native_post))
             .route("/cmp/unchecked", post(native_post))
     }
@@ -245,6 +261,73 @@ fn records(home: &Path) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).expect("record line"))
         .collect()
+}
+
+// The public behavior uses the shared MAX_MANAGED_BODY (1 MiB) policy.
+const COMPARE_BODY_LIMIT: usize = 1024 * 1024;
+
+async fn compare_body_case(path: &str, length: usize) -> Value {
+    let (backend, seen) = python().await;
+    let home = tempfile::tempdir().expect("home");
+    let (state, table) = compare_state(backend, home.path());
+    let mut data = vec![b'a'; length];
+    data[length - 1] = b'z';
+    let data = Bytes::from(data);
+    let split = length / 2;
+    let chunks = [
+        Ok::<_, Infallible>(data.slice(..split)),
+        Ok(data.slice(split..)),
+    ];
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("host", "localhost")
+        .header("content-length", length.to_string())
+        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+        .expect("request");
+    let response = tokio::time::timeout(TIMEOUT, table.dispatch(&state, request))
+        .await
+        .expect("dispatch timed out");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(body, Bytes::from_static(SAME.as_bytes()));
+    let seen = seen.lock().expect("seen");
+    assert_eq!(seen.len(), 1, "one Python request");
+    assert_eq!(seen[0].0, "GET");
+    assert_eq!(seen[0].1, path);
+    assert_eq!(seen[0].2.len(), length, "entire body reached Python");
+    assert!(
+        seen[0].2.as_slice() == data.as_ref(),
+        "forwarded body bytes"
+    );
+    let mut rows = records(home.path());
+    assert_eq!(rows.len(), 1, "one compare record");
+    rows.pop().expect("compare record")
+}
+
+#[tokio::test]
+async fn compare_body_limit_forwards_only_to_python() {
+    let row = compare_body_case("/cmp/body-limit", COMPARE_BODY_LIMIT + 1).await;
+    assert_eq!(NATIVE_BODY_LIMIT.load(Ordering::SeqCst), 0, "native leg");
+    assert_eq!(row["outcome"], "skipped");
+    assert_eq!(row["detail"], "body_limit");
+    assert_eq!(row["native_status"], Value::Null);
+    assert_eq!(row["proxied_status"], 200);
+}
+
+#[tokio::test]
+async fn compare_body_boundary_still_pairs() {
+    let row = compare_body_case("/cmp/body-boundary", COMPARE_BODY_LIMIT).await;
+    assert_eq!(NATIVE_BODY_BOUNDARY.load(Ordering::SeqCst), 1, "native leg");
+    assert_eq!(row["outcome"], "match");
+    assert_eq!(row["detail"], Value::Null);
+    assert_eq!(row["native_status"], 200);
+    assert_eq!(row["proxied_status"], 200);
 }
 
 fn now() -> i64 {

@@ -859,8 +859,8 @@ mod recovery_publication {
 async fn periodic_admission_waits_for_open_and_sealed_or_superseded_generations_start_no_group() {
     use crate::lifecycle::worker_handshake::RunnerMode;
     use crate::periodic::{
-        self, AdmissionDeps, Attachment, Cadence, Delivered, GroupSpec, PeriodicRequest, PortError,
-        PortFuture, Registry, SegmentSpec, WorkerPort,
+        self, AdmissionDeps, Attachment, Cadence, Delivered, GroupOrigin, GroupSpec,
+        PeriodicRequest, PortError, PortFuture, Registry, SegmentSpec, WorkerPort,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -890,6 +890,7 @@ async fn periodic_admission_waits_for_open_and_sealed_or_superseded_generations_
     let (writer, handle) = AdmissionWriter::new();
     let registry = Registry::new(vec![GroupSpec {
         group: "fixture".into(),
+        origin: GroupOrigin::WorkerRow,
         segments: vec![SegmentSpec::Python {
             steps: vec!["fixture".into()],
         }],

@@ -1,0 +1,594 @@
+[
+  {
+    "label": "extras_order_duplicates_trim_filter",
+    "helper": "missing_claimed_task_extra_skills",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ],
+      "claimed_task_extra_skills": [
+        "  fixture-birch-v7",
+        "fixture-alder-v7",
+        "fixture-birch-v7",
+        "fixture-spruce-v7",
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-willow-v7",
+        "",
+        17
+      ],
+      "unresolvable_claimed_task_extra_skills": [
+        "\u001cfixture-willow-v7\u001c"
+      ],
+      "unavailable_instructions": [
+        "fixture-alder-v7"
+      ]
+    },
+    "args": [],
+    "python": {
+      "value": [
+        "fixture-birch-v7",
+        "fixture-alder-v7",
+        "fixture-birch-v7"
+      ]
+    }
+  },
+  {
+    "label": "extras_scalar_ignored",
+    "helper": "missing_claimed_task_extra_skills",
+    "variables": {
+      "claimed_task_extra_skills": "fixture-birch-v7"
+    },
+    "args": [],
+    "python": {
+      "value": []
+    }
+  },
+  {
+    "label": "extras_unresolved_scalar_ignored",
+    "helper": "missing_claimed_task_extra_skills",
+    "variables": {
+      "claimed_task_extra_skills": [
+        "fixture-birch-v7"
+      ],
+      "unresolvable_claimed_task_extra_skills": "fixture-birch-v7"
+    },
+    "args": [],
+    "python": {
+      "value": [
+        "fixture-birch-v7"
+      ]
+    }
+  },
+  {
+    "label": "extras_absent",
+    "helper": "missing_claimed_task_extra_skills",
+    "variables": {},
+    "args": [],
+    "python": {
+      "value": []
+    }
+  },
+  {
+    "label": "first_string",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      "fixture-birch-v7"
+    ],
+    "python": {
+      "value": "fixture-birch-v7"
+    }
+  },
+  {
+    "label": "first_loaded_string",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      "fixture-spruce-v7"
+    ],
+    "python": {
+      "value": null
+    }
+  },
+  {
+    "label": "first_empty_string",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      ""
+    ],
+    "python": {
+      "value": ""
+    }
+  },
+  {
+    "label": "first_list_order_and_reference",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      [
+        "fixture-spruce-v7",
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-alder-v7",
+        "fixture-birch-v7"
+      ]
+    ],
+    "python": {
+      "value": "fixture-alder-v7"
+    }
+  },
+  {
+    "label": "first_loaded_list",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      [
+        "fixture-spruce-v7",
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    ],
+    "python": {
+      "value": null
+    }
+  },
+  {
+    "label": "first_falsy_scalar",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      0
+    ],
+    "python": {
+      "value": null
+    }
+  },
+  {
+    "label": "first_falsy_list",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      []
+    ],
+    "python": {
+      "value": null
+    }
+  },
+  {
+    "label": "first_nontext_item_returned",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      [
+        "fixture-spruce-v7",
+        17,
+        "fixture-alder-v7"
+      ]
+    ],
+    "python": {
+      "value": 17
+    }
+  },
+  {
+    "label": "first_numeric_ledger_entry_is_not_a_valid_identity",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "17"
+      ]
+    },
+    "args": [
+      [
+        17,
+        "fixture-birch-v7"
+      ]
+    ],
+    "python": {
+      "value": 17
+    }
+  },
+  {
+    "label": "first_nontext_container_returned",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      [
+        [
+          "fixture-spruce-v7"
+        ],
+        "fixture-alder-v7"
+      ]
+    ],
+    "python": {
+      "value": [
+        "fixture-spruce-v7"
+      ]
+    }
+  },
+  {
+    "label": "first_truthy_noniterable",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      17
+    ],
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "first_dictionary_iterates_keys",
+    "helper": "first_unloaded_instruction",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ]
+    },
+    "args": [
+      {
+        "fixture-spruce-v7": 1,
+        "fixture-birch-v7": 2
+      }
+    ],
+    "python": {
+      "value": "fixture-birch-v7"
+    }
+  },
+  {
+    "label": "context_omitted_core",
+    "helper": "context_instructions",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ],
+      "claimed_task_extra_skills": [
+        "  fixture-birch-v7",
+        "fixture-alder-v7",
+        "fixture-birch-v7",
+        "fixture-spruce-v7",
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-willow-v7",
+        "",
+        17
+      ],
+      "unresolvable_claimed_task_extra_skills": [
+        "\u001cfixture-willow-v7\u001c"
+      ],
+      "unavailable_instructions": [
+        "fixture-alder-v7"
+      ],
+      "_seat_procedure": "fixture-birch-v7",
+      "_seat_references": [
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-elm-v7:references/guide.md",
+        "fixture-birch-v7",
+        false
+      ],
+      "required_skills": [
+        "fixture-spruce-v7",
+        "fixture-ash-v7",
+        ""
+      ]
+    },
+    "args": [],
+    "python": {
+      "value": [
+        "fixture-birch-v7",
+        "fixture-elm-v7:references/guide.md",
+        "fixture-ash-v7"
+      ]
+    }
+  },
+  {
+    "label": "context_core_precedence_dedup_filters",
+    "helper": "context_instructions",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ],
+      "claimed_task_extra_skills": [
+        "  fixture-birch-v7",
+        "fixture-alder-v7",
+        "fixture-birch-v7",
+        "fixture-spruce-v7",
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-willow-v7",
+        "",
+        17
+      ],
+      "unresolvable_claimed_task_extra_skills": [
+        "\u001cfixture-willow-v7\u001c"
+      ],
+      "unavailable_instructions": [
+        "fixture-alder-v7"
+      ],
+      "_seat_procedure": "fixture-birch-v7",
+      "_seat_references": [
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-elm-v7:references/guide.md",
+        "fixture-birch-v7",
+        false
+      ],
+      "required_skills": [
+        "fixture-spruce-v7",
+        "fixture-ash-v7",
+        ""
+      ]
+    },
+    "args": [
+      [
+        "fixture-alder-v7",
+        "fixture-ash-v7",
+        "fixture-spruce-v7",
+        "fixture-willow-v7",
+        "fixture-birch-v7",
+        3
+      ]
+    ],
+    "python": {
+      "value": [
+        "fixture-ash-v7",
+        "fixture-willow-v7",
+        "fixture-birch-v7",
+        "fixture-elm-v7:references/guide.md"
+      ]
+    }
+  },
+  {
+    "label": "context_plain_core_iterated_as_given",
+    "helper": "context_instructions",
+    "variables": {},
+    "args": [
+      "aba"
+    ],
+    "python": {
+      "value": [
+        "a",
+        "b"
+      ]
+    }
+  },
+  {
+    "label": "context_falsy_core",
+    "helper": "context_instructions",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ],
+      "claimed_task_extra_skills": [
+        "  fixture-birch-v7",
+        "fixture-alder-v7",
+        "fixture-birch-v7",
+        "fixture-spruce-v7",
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-willow-v7",
+        "",
+        17
+      ],
+      "unresolvable_claimed_task_extra_skills": [
+        "\u001cfixture-willow-v7\u001c"
+      ],
+      "unavailable_instructions": [
+        "fixture-alder-v7"
+      ],
+      "_seat_procedure": "fixture-birch-v7",
+      "_seat_references": [
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-elm-v7:references/guide.md",
+        "fixture-birch-v7",
+        false
+      ],
+      "required_skills": [
+        "fixture-spruce-v7",
+        "fixture-ash-v7",
+        ""
+      ]
+    },
+    "args": [
+      false
+    ],
+    "python": {
+      "value": [
+        "fixture-birch-v7",
+        "fixture-elm-v7:references/guide.md",
+        "fixture-ash-v7"
+      ]
+    }
+  },
+  {
+    "label": "context_other_seat_shapes",
+    "helper": "context_instructions",
+    "variables": {
+      "_seat_procedure": [
+        "fixture-birch-v7",
+        ""
+      ],
+      "_seat_references": "fixture-spruce-v7:references/guide.md",
+      "required_skills": "fixture-alder-v7"
+    },
+    "args": [],
+    "python": {
+      "value": [
+        "fixture-birch-v7",
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-alder-v7"
+      ]
+    }
+  },
+  {
+    "label": "context_bad_seat_shapes_ignored",
+    "helper": "context_instructions",
+    "variables": {
+      "_seat_procedure": false,
+      "_seat_references": {
+        "fixture-spruce-v7:references/guide.md": 1
+      },
+      "required_skills": 17
+    },
+    "args": [],
+    "python": {
+      "value": []
+    }
+  },
+  {
+    "label": "context_truthy_noniterable_core",
+    "helper": "context_instructions",
+    "variables": {
+      "loaded_skills": [
+        "fixture-spruce-v7"
+      ],
+      "loaded_skill_references": [
+        "fixture-spruce-v7:references/guide.md"
+      ],
+      "claimed_task_extra_skills": [
+        "  fixture-birch-v7",
+        "fixture-alder-v7",
+        "fixture-birch-v7",
+        "fixture-spruce-v7",
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-willow-v7",
+        "",
+        17
+      ],
+      "unresolvable_claimed_task_extra_skills": [
+        "\u001cfixture-willow-v7\u001c"
+      ],
+      "unavailable_instructions": [
+        "fixture-alder-v7"
+      ],
+      "_seat_procedure": "fixture-birch-v7",
+      "_seat_references": [
+        "fixture-spruce-v7:references/guide.md",
+        "fixture-elm-v7:references/guide.md",
+        "fixture-birch-v7",
+        false
+      ],
+      "required_skills": [
+        "fixture-spruce-v7",
+        "fixture-ash-v7",
+        ""
+      ]
+    },
+    "args": [
+      17
+    ],
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "context_unavailable_scalar_ignored",
+    "helper": "context_instructions",
+    "variables": {
+      "unavailable_instructions": "fixture-birch-v7",
+      "claimed_task_extra_skills": [
+        "fixture-birch-v7"
+      ]
+    },
+    "args": [],
+    "python": {
+      "value": [
+        "fixture-birch-v7"
+      ]
+    }
+  },
+  {
+    "label": "context_unavailable_nested_unhashable",
+    "helper": "context_instructions",
+    "variables": {
+      "unavailable_instructions": [
+        [
+          "fixture-birch-v7"
+        ]
+      ]
+    },
+    "args": [],
+    "python": {
+      "error": "TypeError"
+    }
+  }
+]

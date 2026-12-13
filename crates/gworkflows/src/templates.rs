@@ -9,6 +9,7 @@
 mod ast;
 mod filters;
 mod sandbox;
+mod scoped;
 
 use std::fmt;
 use std::ops::Range;
@@ -196,7 +197,7 @@ impl Templates {
         source: &str,
         context: &Map<String, Value>,
     ) -> Result<String, ValidationRenderError> {
-        self.render_raw(&self.rule, source, context, &[])
+        self.render_raw(&self.rule, source, || sandbox::context(context, &[]))
             .map_err(|error| {
                 let mut cause = std::error::Error::source(&error);
                 while let Some(current) = cause {
@@ -219,9 +220,9 @@ impl Templates {
         helpers: &[(&str, TemplateHelper)],
     ) -> Result<String, RenderError> {
         match mode {
-            TemplateMode::Rule => self.render_rule(source, context, helpers),
+            TemplateMode::Rule => self.render_rule(source, || sandbox::context(context, helpers)),
             TemplateMode::Prompt => self
-                .render_raw(&self.prompt, source, context, helpers)
+                .render_raw(&self.prompt, source, || sandbox::context(context, helpers))
                 .map_err(|error| self.classify(&self.prompt, source, context, error)),
         }
     }
@@ -231,13 +232,12 @@ impl Templates {
     fn render_rule(
         &self,
         source: &str,
-        context: &Map<String, Value>,
-        helpers: &[(&str, TemplateHelper)],
+        context: impl FnOnce() -> minijinja::Value,
     ) -> Result<String, RenderError> {
         if !source.contains("{{") && !source.contains("{%") {
             return Ok(source.to_owned());
         }
-        let error = match self.render_raw(&self.rule, source, context, helpers) {
+        let error = match self.render_raw(&self.rule, source, context) {
             Ok(rendered) => return Ok(rendered),
             Err(error) => error,
         };
@@ -262,15 +262,14 @@ impl Templates {
         &self,
         env: &Environment<'static>,
         source: &str,
-        context: &Map<String, Value>,
-        helpers: &[(&str, TemplateHelper)],
+        context: impl FnOnce() -> minijinja::Value,
     ) -> Result<String, minijinja::Error> {
         let template = env.template_from_str(source)?;
         // Never run a literal Python would read differently; rule mode returns the source.
         ast::check_source_literals(source).map_err(|error| {
             minijinja::Error::new(minijinja::ErrorKind::SyntaxError, error.to_string())
         })?;
-        template.render(sandbox::context(context, helpers))
+        template.render(context())
     }
 
     fn classify(
