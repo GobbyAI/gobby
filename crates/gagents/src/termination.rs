@@ -9,6 +9,7 @@
 //! looked up from the session afterwards.
 
 use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use uuid::Uuid;
 
@@ -44,6 +45,9 @@ pub struct EndedSessionRun<'a> {
     pub turns_used: i32,
     /// `None` when the run has no trusted violation log, which keeps a stored count.
     pub sandbox_violations: Option<SandboxViolations>,
+    /// Terminals whose spawn is still in doubt, which keep their state. The caller reads them
+    /// before the run is locked.
+    pub held_terminals: &'a [Uuid],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +77,7 @@ pub enum EndedRunOutcome {
 pub async fn terminate_ended_session_run(
     pool: &Pool,
     delivery: &dyn CompletionDelivery,
+    _sessions: StatusSink,
     request: &EndedSessionRun<'_>,
 ) -> Result<EndedRunOutcome, RunReadError> {
     let outcome = pool

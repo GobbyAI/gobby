@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_agents::runs::{
@@ -15,6 +15,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::{StaleAuthority, WriteFence};
+use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{HubGuard, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -254,7 +255,12 @@ fn complete_request(run_id: Uuid) -> EndedSessionRun<'static> {
         tool_calls_count: 7,
         turns_used: 3,
         sandbox_violations: None,
+        held_terminals: &[],
     }
+}
+
+fn ignore_transitions() -> StatusSink {
+    Arc::new(|_| {})
 }
 
 fn assert_completed_row(row: &Value) {
@@ -279,9 +285,14 @@ fn completes_pending_and_running_before_delivery() {
         let mut actual = Vec::new();
         for run_id in [pending_run, running_run] {
             let recorder = Recorder::new(&fixture, run_id, false);
-            let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(run_id))
-                .await
-                .expect("end active run");
+            let outcome = terminate_ended_session_run(
+                &pool,
+                &recorder,
+                ignore_transitions(),
+                &complete_request(run_id),
+            )
+            .await
+            .expect("end active run");
             let row = read_row(&pool, run_id).await.expect("stored run");
             actual.push((outcome, row, recorder.finish()));
         }
@@ -317,7 +328,7 @@ fn fails_active_run_and_preserves_result_when_none_is_supplied() {
     let (outcome, row, deliveries) = runtime().block_on(async {
         let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, false);
-        let outcome = terminate_ended_session_run(&pool, &recorder, &request)
+        let outcome = terminate_ended_session_run(&pool, &recorder, ignore_transitions(), &request)
             .await
             .expect("fail active run");
         let row = read_row(&pool, RUN).await.expect("stored run");
@@ -360,9 +371,14 @@ fn already_terminal_delivers_stored_status_without_mutating_the_row() {
                 .await
                 .expect("stored run before entry");
             let recorder = Recorder::new(&fixture, run_id, false);
-            let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(run_id))
-                .await
-                .expect("inspect terminal run");
+            let outcome = terminate_ended_session_run(
+                &pool,
+                &recorder,
+                ignore_transitions(),
+                &complete_request(run_id),
+            )
+            .await
+            .expect("inspect terminal run");
             let after = read_row(&pool, run_id)
                 .await
                 .expect("stored run after entry");
@@ -404,9 +420,14 @@ fn pending_terminal_actions_leave_the_run_to_its_terminator() {
                 .await
                 .expect("stored run before entry");
             let recorder = Recorder::new(&fixture, run_id, false);
-            let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(run_id))
-                .await
-                .expect("inspect terminator ownership");
+            let outcome = terminate_ended_session_run(
+                &pool,
+                &recorder,
+                ignore_transitions(),
+                &complete_request(run_id),
+            )
+            .await
+            .expect("inspect terminator ownership");
             let after = read_row(&pool, run_id)
                 .await
                 .expect("stored run after entry");
@@ -455,10 +476,14 @@ fn rechecks_terminator_ownership_after_the_row_lock_releases() {
     let recorder = Recorder::new(&fixture, RUN, false);
     let (entry, blocked) = runtime.block_on(async {
         let entry = tokio::spawn(async move {
-            let outcome =
-                terminate_ended_session_run(&candidate, &recorder, &complete_request(RUN))
-                    .await
-                    .expect("end run after ownership check");
+            let outcome = terminate_ended_session_run(
+                &candidate,
+                &recorder,
+                ignore_transitions(),
+                &complete_request(RUN),
+            )
+            .await
+            .expect("end run after ownership check");
             (outcome, recorder.finish())
         });
         let blocked = tokio::time::timeout(Duration::from_secs(5), async {
@@ -523,9 +548,14 @@ fn closed_delivery_admission_leaves_the_transition_committed() {
     let (outcome, row, deliveries) = runtime().block_on(async {
         let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, true);
-        let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(RUN))
-            .await
-            .expect("end run despite closed delivery admission");
+        let outcome = terminate_ended_session_run(
+            &pool,
+            &recorder,
+            ignore_transitions(),
+            &complete_request(RUN),
+        )
+        .await
+        .expect("end run despite closed delivery admission");
         let row = read_row(&pool, RUN).await.expect("stored run");
         (outcome, row, recorder.finish())
     });
@@ -546,9 +576,14 @@ fn missing_run_has_no_delivery() {
     let (outcome, row, deliveries) = runtime().block_on(async {
         let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, false);
-        let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(RUN))
-            .await
-            .expect("inspect missing run");
+        let outcome = terminate_ended_session_run(
+            &pool,
+            &recorder,
+            ignore_transitions(),
+            &complete_request(RUN),
+        )
+        .await
+        .expect("inspect missing run");
         (outcome, read_row(&pool, RUN).await, recorder.finish())
     });
     fixture.teardown();
@@ -608,9 +643,10 @@ fn unbound_sessions_leave_the_run_and_its_delivery_untouched() {
                 session_id,
                 ..complete_request(run_id)
             };
-            let outcome = terminate_ended_session_run(&pool, &recorder, &request)
-                .await
-                .expect("inspect the session binding");
+            let outcome =
+                terminate_ended_session_run(&pool, &recorder, ignore_transitions(), &request)
+                    .await
+                    .expect("inspect the session binding");
             let after = read_row(&pool, run_id)
                 .await
                 .expect("stored run after entry");
@@ -640,9 +676,14 @@ fn run_without_a_recorded_child_ends_with_the_session_that_names_it() {
     let (outcome, row, deliveries) = runtime().block_on(async {
         let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, false);
-        let outcome = terminate_ended_session_run(&pool, &recorder, &complete_request(RUN))
-            .await
-            .expect("end run without a recorded child");
+        let outcome = terminate_ended_session_run(
+            &pool,
+            &recorder,
+            ignore_transitions(),
+            &complete_request(RUN),
+        )
+        .await
+        .expect("end run without a recorded child");
         let row = read_row(&pool, RUN).await.expect("stored run");
         (outcome, row, recorder.finish())
     });
@@ -669,7 +710,7 @@ fn empty_fail_reason_and_result_fall_back_on_a_pending_run() {
     let (outcome, row, deliveries) = runtime().block_on(async {
         let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let recorder = Recorder::new(&fixture, RUN, false);
-        let outcome = terminate_ended_session_run(&pool, &recorder, &request)
+        let outcome = terminate_ended_session_run(&pool, &recorder, ignore_transitions(), &request)
             .await
             .expect("fail pending run without a reason");
         let row = read_row(&pool, RUN).await.expect("stored run");
@@ -698,9 +739,14 @@ fn refused_end(
         let observer = fixture.pool("gobby-gdaemon-ended-run-refusal-observer");
         let before = read_row(&observer, RUN).await.expect("seeded run");
         let recorder = Recorder::new(fixture, RUN, false);
-        let refused = terminate_ended_session_run(pool, &recorder, &complete_request(RUN))
-            .await
-            .err();
+        let refused = terminate_ended_session_run(
+            pool,
+            &recorder,
+            ignore_transitions(),
+            &complete_request(RUN),
+        )
+        .await
+        .err();
         let after = read_row(&observer, RUN).await.expect("stored run");
         (refused, [before, after], recorder.finish())
     })
@@ -781,10 +827,14 @@ fn waits_for_the_exclusive_fence_holder_before_ending_the_run() {
     let recorder = Recorder::new(&fixture, RUN, false);
     let (entry, blocked, waiting) = runtime.block_on(async {
         let entry = tokio::spawn(async move {
-            let outcome =
-                terminate_ended_session_run(&candidate, &recorder, &complete_request(RUN))
-                    .await
-                    .expect("end run after the fence is free");
+            let outcome = terminate_ended_session_run(
+                &candidate,
+                &recorder,
+                ignore_transitions(),
+                &complete_request(RUN),
+            )
+            .await
+            .expect("end run after the fence is free");
             (outcome, recorder.finish())
         });
         let blocked = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1433,7 +1483,7 @@ fn end_with_metadata(
         let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
         let before = read_row(&pool, run_id).await.expect("stored run");
         let recorder = Recorder::new(fixture, run_id, false);
-        let outcome = terminate_ended_session_run(&pool, &recorder, request)
+        let outcome = terminate_ended_session_run(&pool, &recorder, ignore_transitions(), request)
             .await
             .expect("end run with metadata");
         let after = read_row(&pool, run_id).await.expect("stored run");

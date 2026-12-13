@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
@@ -40,6 +41,7 @@ fn dormant_session_end_preserves_missing_run_outcome() -> anyhow::Result<()> {
         tool_calls_count: 0,
         turns_used: 0,
         sandbox_violations: None,
+        held_terminals: &[],
     };
     let outcome = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -54,7 +56,9 @@ fn dormant_session_end_preserves_missing_run_outcome() -> anyhow::Result<()> {
                 },
             )?
             .with_fence(WriteFence::new(DEPLOYMENT, 1));
-            Ok::<_, anyhow::Error>(terminate_session_end(&pool, &NoCompletion, &request).await)
+            Ok::<_, anyhow::Error>(
+                terminate_session_end(&pool, &NoCompletion, Arc::new(|_| {}), &request).await,
+            )
         });
     database.teardown()?;
     let outcome = outcome?;
