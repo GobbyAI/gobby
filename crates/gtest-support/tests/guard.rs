@@ -256,7 +256,6 @@ fn the_admitted_ports_are_exactly_the_vector_files_test_hub_ports() {
     assert_eq!(admitted, listed);
 }
 
-/// A port beside the pair is refused with the text that names both admitted ports.
 #[test]
 fn third_and_fourth_test_hub_ports_are_admitted() {
     let admitted = [60894, 60895].map(|port| {
