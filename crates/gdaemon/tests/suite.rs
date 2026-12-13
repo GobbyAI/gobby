@@ -383,6 +383,9 @@ mod terminal_family_ws;
 #[path = "tpl_agent_http.rs"]
 mod tpl_agent_http;
 
+#[path = "tpl_agent_mcp.rs"]
+mod tpl_agent_mcp;
+
 #[path = "tpl_retention.rs"]
 mod tpl_retention;
 

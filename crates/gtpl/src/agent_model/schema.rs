@@ -138,7 +138,7 @@ pub(super) static WORKFLOWS: Model = Model {
     checks: &[],
 };
 
-static STEP_WORKFLOW: Model = Model {
+pub(super) static STEP_WORKFLOW: Model = Model {
     name: "AgentStepWorkflowBody",
     forbid: false,
     pre: None,

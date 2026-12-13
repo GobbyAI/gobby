@@ -55,3 +55,4 @@ pub mod usage;
 pub mod variables;
 
 pub use family::{SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker};
+pub use operator::{fingerprint, git_blob_sha1};

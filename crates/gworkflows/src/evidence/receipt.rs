@@ -307,3 +307,35 @@ fn decimal_value(ch: char) -> Option<i64> {
     }
     Some(i64::from((code - start) % 10))
 }
+
+static BACKGROUND_JOB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\ACommand (?:did not complete within its [0-9]+s timeout and was moved to the ",
+        r"background \(ID: |running in background with ID: )([A-Za-z0-9_-]+)",
+        r"\)?\. Output is being written to: (/[^\r\n]+?\.output)\. "
+    ))
+    .expect("Claude background launch pattern")
+});
+
+pub(crate) fn background_job_receipt(output: &str) -> Option<(&str, &str)> {
+    let parts = BACKGROUND_JOB.captures(output)?;
+    Some((parts.get(1)?.as_str(), parts.get(2)?.as_str()))
+}
+
+pub(crate) fn background_notice_exit_code(
+    summary: &str,
+    status: &str,
+    command: &str,
+    description: Option<&str>,
+) -> Option<i64> {
+    let parts = SUMMARY.captures(summary)?;
+    let (subject, _) = summary
+        .strip_prefix("Background command \"")?
+        .rsplit_once("\" ")?;
+    if subject != command && description != Some(subject) {
+        return None;
+    }
+    let code = python_int(parts.get(1).or_else(|| parts.get(2))?.as_str())?;
+    let expected = if code == 0 { "completed" } else { "failed" };
+    (status == expected).then_some(code)
+}

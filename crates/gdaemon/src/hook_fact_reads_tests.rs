@@ -310,3 +310,425 @@ async fn invalid_enabled_definition_cannot_supply_a_capability() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn stop_wait_counts_only_live_coordination_for_the_admitted_session() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let owner = Uuid::from_u128(302);
+    let terminal_owner = Uuid::from_u128(303);
+    let client = pool.get().await?;
+    // Preserve stale rows to prove the reader filters them independently of the resolver.
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+                 ('{owner}', 'coordination-owner', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active'),
+                 ('{terminal_owner}', 'finished-owner', '{MACHINE}', 'codex', '{PROJECT}', 3, 'completed');
+             INSERT INTO coordination_waits
+                 (id, waiter_session_id, owner_session_id, condition_key, coordination_key, expires_at, outcome)
+             VALUES
+                 ('live', '{SESSION}', '{owner}', 'live', 'live', now() + interval '1 hour', 'waiting'),
+                 ('expired', '{SESSION}', '{owner}', 'expired', 'expired', now() - interval '1 hour', 'waiting'),
+                 ('released', '{SESSION}', '{owner}', 'released', 'released', now() + interval '1 hour', 'released'),
+                 ('finished', '{SESSION}', '{terminal_owner}', 'finished', 'finished', now() + interval '1 hour', 'waiting'),
+                 ('other', '{owner}', '{SESSION}', 'other', 'other', now() + interval '1 hour', 'waiting');"
+        ))
+        .await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let session = SESSION.to_string();
+    let live = reads.active_coordination_wait_count(&session).await;
+    let outside = reads
+        .active_coordination_wait_count(&owner.to_string())
+        .await;
+    client
+        .execute("DELETE FROM coordination_waits WHERE id = 'live'", &[])
+        .await?;
+    let none = reads.active_coordination_wait_count(&session).await;
+    assert_eq!(
+        [live, outside, none],
+        [Read::Available(1), Read::Unavailable, Read::Available(0)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_wait_counts_only_live_agent_subscriptions_for_the_admitted_session() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let parent = Uuid::from_u128(302);
+    let run = Uuid::from_u128(401);
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+                 ('{parent}', 'observer-run-parent', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt)
+             VALUES ('{run}', '{MACHINE}', '{parent}', 'codex', 'running', 'fixture');
+             INSERT INTO completion_subscribers (completion_id, session_id)
+             VALUES ('{run}', '{parent}'), (gen_random_uuid(), '{SESSION}');"
+        ))
+        .await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let session = SESSION.to_string();
+    let unsubscribed = reads.has_active_agent_wait(&session).await;
+    let outside = reads.has_active_agent_wait(&parent.to_string()).await;
+    client
+        .execute(
+            "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+            &[&run, &SESSION],
+        )
+        .await?;
+    let active = reads.has_active_agent_wait(&session).await;
+    client
+        .execute(
+            "UPDATE agent_runs SET status = 'cancelled' WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    let cancelled = reads.has_active_agent_wait(&session).await;
+    client
+        .execute(
+            "UPDATE agent_runs SET terminal_reason = 'daemon_stop' WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    let recoverable = reads.has_active_agent_wait(&session).await;
+    let mut results = vec![unsubscribed, outside, active, cancelled, recoverable];
+    for key in [
+        "daemon_stop_resume_consumed_at",
+        "daemon_stop_orphan_reap_requested_at",
+        "daemon_stop_orphan_reap_started_at",
+        "daemon_stop_orphan_reaped_at",
+    ] {
+        client
+            .execute(
+                "UPDATE agent_runs SET resume_metadata_json = jsonb_build_object($2::text, 'fixture')
+                 WHERE id = $1",
+                &[&run, &key],
+            )
+            .await?;
+        results.push(reads.has_active_agent_wait(&session).await);
+    }
+    assert_eq!(
+        results,
+        [
+            Read::Available(false),
+            Read::Unavailable,
+            Read::Available(true),
+            Read::Available(false),
+            Read::Available(true),
+            Read::Available(false),
+            Read::Available(false),
+            Read::Available(false),
+            Read::Available(false),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_wait_requires_every_resolved_project_task_to_have_a_durable_wait() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let blocked = Uuid::from_u128(401);
+    let escalated = Uuid::from_u128(402);
+    let ordinary = Uuid::from_u128(403);
+    let blank = Uuid::from_u128(404);
+    let foreign = Uuid::from_u128(405);
+    let external = Uuid::from_u128(406);
+    let internal = Uuid::from_u128(407);
+    let closed = Uuid::from_u128(408);
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            "INSERT INTO tasks (id, project_id, seq_num, title, is_escalated, escalation_reason, closed_at, closed_reason)
+             VALUES
+                 ('{blocked}', '{PROJECT}', 13, 'blocked', false, NULL, NULL, NULL),
+                 ('{escalated}', '{PROJECT}', 14, 'escalated', true, ' awaiting review ', NULL, NULL),
+                 ('{ordinary}', '{PROJECT}', 15, 'ordinary', false, 'reason without flag', NULL, NULL),
+                 ('{blank}', '{PROJECT}', 16, 'blank reason', true, E' \\t ', NULL, NULL),
+                 ('{foreign}', '{OTHER_PROJECT}', 14, 'foreign escalation', true, 'awaiting review', NULL, NULL),
+                 ('{external}', '{PROJECT}', 17, 'external dependency', false, NULL, NULL, NULL),
+                 ('{closed}', '{PROJECT}', 18, 'closed dependency', false, NULL, now(), 'fixture closure');
+             INSERT INTO tasks (id, project_id, seq_num, title, parent_task_id)
+             VALUES ('{internal}', '{PROJECT}', 19, 'internal dependency', '{ordinary}');
+             INSERT INTO task_dependencies (task_id, depends_on, dep_type) VALUES
+                 ('{blocked}', '{external}', 'blocks'),
+                 ('{ordinary}', '{internal}', 'blocks'),
+                 ('{ordinary}', '{closed}', 'blocks');"
+        ))
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let escalated = escalated.to_string();
+    let foreign = foreign.to_string();
+    let mut results = Vec::new();
+    for refs in [
+        &["13", escalated.as_str()][..],
+        &["#13"][..],
+        &["#13", "#15"][..],
+        &["#16"][..],
+        &["#14"][..],
+        &[foreign.as_str()][..],
+        &["#999"][..],
+        &[][..],
+    ] {
+        results.push(reads.all_tasks_have_durable_stop_wait(refs).await);
+    }
+    assert_eq!(
+        results,
+        [true, true, false, false, false, false, false, false].map(Read::Available)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+mod ownership {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use gobby_workflows::engine::OwnershipReadError;
+    use gobby_workflows::seams::{CheckoutFacts, PathFact, PathKind};
+
+    use super::*;
+
+    const REMOTE_CHECKOUT: &str = "/fixture/node-checkout";
+    const HELLO_BLOB: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
+
+    struct OwnershipNode;
+
+    impl NodeCheckoutBackend for OwnershipNode {
+        fn read(
+            &mut self,
+            machine: Uuid,
+            request: NodeRequest,
+        ) -> Result<NodeReply, NodeReadError> {
+            assert_eq!(machine, REMOTE);
+            let NodeRequest::Files {
+                paths, read_limit, ..
+            } = request
+            else {
+                return Err(NodeReadError::TransportClosed);
+            };
+            let files = paths
+                .into_iter()
+                .map(|path| {
+                    let name = path.rsplit('/').next().unwrap_or_default();
+                    let (kind, content, truncated) = match name {
+                        "fixture.txt" => (PathKind::File, Some(b"hello\n".to_vec()), false),
+                        "partial.txt" => (PathKind::File, Some(b"hello".to_vec()), true),
+                        "unreadable.txt" => (PathKind::File, None, false),
+                        "nested" => (PathKind::Dir, None, false),
+                        "dangling" => (PathKind::Other, None, false),
+                        "outside" => (PathKind::Outside, None, false),
+                        _ => (PathKind::Missing, None, false),
+                    };
+                    let resolved = if Path::new(&path).is_absolute() {
+                        path.clone()
+                    } else {
+                        format!("{REMOTE_CHECKOUT}/{path}")
+                    };
+                    let inside = kind != PathKind::Outside;
+                    PathFact {
+                        path,
+                        resolved,
+                        kind,
+                        checkout_root: inside.then(|| REMOTE_CHECKOUT.into()),
+                        git_common_dir: inside.then(|| format!("{REMOTE_CHECKOUT}/.git")),
+                        project_root: inside.then(|| REMOTE_CHECKOUT.into()),
+                        project_id: inside.then(|| PROJECT.to_string()),
+                        data: read_limit.and(content),
+                        truncated: read_limit.is_some() && truncated,
+                    }
+                })
+                .collect();
+            Ok(NodeReply::Files(CheckoutFacts {
+                root: REMOTE_CHECKOUT.into(),
+                project_id: PROJECT.to_string(),
+                home: "/fixture".into(),
+                temp_dir: "/tmp".into(),
+                files,
+            }))
+        }
+    }
+
+    fn ownership_node_host(pool: Arc<Pool>, deadline: Instant) -> HookFactReads<OwnershipNode> {
+        HookFactReads::new(
+            pool,
+            EpochScope::Remote(REMOTE),
+            PROJECT,
+            SESSION,
+            Some(MACHINE),
+            deadline,
+            || OwnershipNode,
+        )
+    }
+
+    fn ownership_checkout(root: &Path) -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        std::fs::create_dir_all(root.join(".gobby"))?;
+        std::fs::write(
+            root.join(".gobby/project.json"),
+            serde_json::json!({"id": PROJECT}).to_string(),
+        )?;
+        checkout_command(root, &["init", "-b", "main"])?;
+        std::fs::write(root.join("fixture.txt"), b"hello\n")?;
+        std::fs::create_dir(root.join("nested"))?;
+        symlink("missing-target", root.join("dangling"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_path_kinds_are_ordered_and_admitted_on_each_origin() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let root = parent.join("checkout");
+        ownership_checkout(&root)?;
+        let outside = parent.join("outside");
+        std::fs::write(&outside, "fixture")?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = ownership_node_host(pool, deadline);
+        let [file, dir, link, absent] = ["fixture.txt", "nested", "dangling", "missing"];
+        let local = local
+            .path_kinds(
+                Some(&root.to_string_lossy()),
+                &[file, dir, link, absent, &outside.to_string_lossy(), file],
+            )
+            .await;
+        let remote = remote
+            .path_kinds(
+                Some(REMOTE_CHECKOUT),
+                &[file, dir, link, absent, "/fixture/outside", file],
+            )
+            .await;
+        let expected = [
+            PathKind::File,
+            PathKind::Dir,
+            PathKind::Other,
+            PathKind::Missing,
+            PathKind::Outside,
+            PathKind::File,
+        ];
+        assert!(
+            matches!(&local, Ok(kinds) if kinds == &expected)
+                && matches!(&remote, Ok(kinds) if kinds == &expected),
+            "expected {expected:?}, local {local:?}, remote {remote:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_fingerprints_distinguish_absent_unreadable_and_truncated_paths() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        ownership_checkout(&root)?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = ownership_node_host(pool, deadline);
+        let paths = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let local = local
+            .file_fingerprints(
+                &root.to_string_lossy(),
+                &paths(&["fixture.txt", "dangling", "missing", "nested"]),
+            )
+            .await;
+        let remote = remote
+            .file_fingerprints(
+                REMOTE_CHECKOUT,
+                &paths(&["fixture.txt", "missing", "partial.txt", "unreadable.txt"]),
+            )
+            .await;
+        let hash = |hash: &str| Read::Available(Some(hash.to_owned()));
+        assert_eq!(
+            [local, remote],
+            [
+                BTreeMap::from([
+                    ("fixture.txt".into(), hash(HELLO_BLOB)),
+                    (
+                        "dangling".into(),
+                        hash("2050c51309015cf65b86e480b4d354ff82237eb7")
+                    ),
+                    ("missing".into(), Read::Available(None)),
+                    ("nested".into(), Read::Unavailable),
+                ]),
+                BTreeMap::from([
+                    ("fixture.txt".into(), hash(HELLO_BLOB)),
+                    ("missing".into(), Read::Available(None)),
+                    ("partial.txt".into(), Read::Unavailable),
+                    ("unreadable.txt".into(), Read::Unavailable),
+                ]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_operation_identity_tracks_marker_precedence_and_incarnation() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        ownership_checkout(&root)?;
+        let git = root.join(".git");
+        std::fs::write(git.join("REBASE_HEAD"), "not an operation marker\n")?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = ownership_node_host(pool, deadline);
+        let root = root.to_string_lossy();
+        let none = local.operation_identity(&root).await;
+        let remote = remote.operation_identity(REMOTE_CHECKOUT).await;
+        let merge = git.join("MERGE_HEAD");
+        std::fs::write(git.join("REVERT_HEAD"), "lower priority\n")?;
+        std::fs::write(&merge, "merge marker\n")?;
+        let expected_identity = |path: &Path| -> Result<serde_json::Value> {
+            let metadata = std::fs::metadata(path)?;
+            Ok(serde_json::json!([
+                path,
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
+                "merge marker\n",
+            ]))
+        };
+        let first_expected = expected_identity(&merge)?;
+        let first = local.operation_identity(&root).await;
+        let replacement = git.join("replacement");
+        std::fs::write(&replacement, "merge marker\n")?;
+        std::fs::rename(&replacement, &merge)?;
+        let second_expected = expected_identity(&merge)?;
+        let second = local.operation_identity(&root).await;
+        let decode = |read: Result<Option<String>, OwnershipReadError>| {
+            read.ok()
+                .flatten()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        };
+        assert_eq!(
+            (
+                matches!(none, Ok(None)),
+                matches!(remote, Err(OwnershipReadError::Unavailable(_))),
+                decode(first),
+                decode(second),
+                first_expected == second_expected,
+            ),
+            (
+                true,
+                true,
+                Some(first_expected),
+                Some(second_expected),
+                false
+            )
+        );
+        Ok(())
+    }
+}

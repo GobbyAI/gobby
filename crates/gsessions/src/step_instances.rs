@@ -9,6 +9,7 @@ use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
+use tokio_postgres::types::Json;
 use uuid::Uuid;
 
 const BOUND_TASK: &str = "assigned_task_id";
@@ -43,8 +44,11 @@ pub struct ActiveStepInstance {
 /// An enabled instance with its workflows as stored.
 #[derive(PartialEq, Eq)]
 pub struct StoredStepPolicy {
+    pub id: Uuid,
     pub agent_name: String,
     pub current_step: Option<String>,
+    pub step_entered_at: Option<DateTime<Utc>>,
+    pub total_action_count: i32,
     pub variables: Map<String, Value>,
     pub snapshot: Value,
     pub installed: Option<Value>,
@@ -57,8 +61,11 @@ impl fmt::Debug for StoredStepPolicy {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("StoredStepPolicy")
+            .field("id", &self.id)
             .field("agent_name", &self.agent_name)
             .field("current_step", &self.current_step)
+            .field("step_entered_at", &self.step_entered_at)
+            .field("total_action_count", &self.total_action_count)
             .field("variables", &self.variables)
             .field("snapshot", &self.snapshot)
             .field("installed", &self.installed)
@@ -292,6 +299,23 @@ pub async fn stored_step_policy(
     step_policy(txn, session_id, false).await
 }
 
+/// Replace the variables of the session's instance. The caller must hold the session's
+/// `StepInstanceMutation` lock in `txn` from before it read them until this save. Returns whether
+/// the session has an instance.
+pub async fn save_step_variables(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    variables: &Map<String, Value>,
+) -> Result<bool, TransactionError> {
+    let updated = txn
+        .execute(
+            "UPDATE agent_step_instances SET variables = $1, updated_at = $2 WHERE session_id = $3",
+            &[&Json(variables), &Utc::now(), &session_id],
+        )
+        .await?;
+    Ok(updated != 0)
+}
+
 /// The stored policy of the session's instance. A disabled one has no installed workflow, because
 /// Python does not resolve its definition (`src/gobby/workflows/step_instances.py:214-216`).
 pub(crate) async fn step_policy(
@@ -307,8 +331,11 @@ pub(crate) async fn step_policy(
 
 fn row_policy(row: &Row, session_id: Uuid) -> Result<StoredStepPolicy, RowError> {
     Ok(StoredStepPolicy {
+        id: row.try_get("id")?,
         agent_name: row.try_get("agent_name")?,
         current_step: row.try_get("current_step")?,
+        step_entered_at: row.try_get("step_entered_at")?,
+        total_action_count: row.try_get("total_action_count")?,
         variables: instance_variables(row, session_id)?,
         snapshot: row.try_get("snapshot")?,
         installed: row.try_get("installed")?,
@@ -323,6 +350,7 @@ async fn step_instance_row(
 ) -> Result<Option<Row>, TransactionError> {
     txn.query_opt(
         "SELECT i.id, i.agent_name, i.current_step, i.variables, i.updated_at,
+                    i.step_entered_at, i.total_action_count,
                     i.snapshot_json AS snapshot, definition.definition_json AS definition,
                     CASE WHEN i.enabled AND w.id IS NOT NULL THEN jsonb_build_object(
                         'steps', w.steps_json, 'variables', w.variables_json,
@@ -360,7 +388,7 @@ async fn load_step_instance(
         return Ok(None);
     };
     Ok(Some(StoredStepInstance {
-        id: row.try_get("id").map_err(RowError::from)?,
+        id: policy.id,
         updated_at: row.try_get("updated_at").map_err(RowError::from)?,
         agent_name: policy.agent_name,
         current_step: policy.current_step,
