@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BindingCall {
+    BindUnchanged(DefinitionBindingRequest),
     Rebind(DefinitionBindingRequest),
     Rollback {
         receipt: String,
@@ -50,6 +51,25 @@ impl FixtureDefinitionWorkspaceBinding {
 
 impl DefinitionWorkspaceBinding for FixtureDefinitionWorkspaceBinding {
     type Receipt = String;
+
+    fn bind_unchanged<'a>(
+        &'a self,
+        _tx: &'a Transaction<'_>,
+        request: &'a DefinitionBindingRequest,
+    ) -> BoxFut<'a, Result<String, WorkspaceUnavailable>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(BindingCall::BindUnchanged(request.clone()));
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted reply")
+                .map(|reply| reply.dir)
+        })
+    }
 
     fn rebind<'a>(
         &'a self,

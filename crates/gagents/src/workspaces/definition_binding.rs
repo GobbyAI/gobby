@@ -32,6 +32,13 @@ pub trait DefinitionWorkspaceBinding: Send + Sync {
     /// Owned transition evidence, consumed if the caller rolls back the transition.
     type Receipt: Send;
 
+    /// Binds the current definition without creating a transition receipt.
+    fn bind_unchanged<'a>(
+        &'a self,
+        tx: &'a Transaction<'_>,
+        request: &'a DefinitionBindingRequest,
+    ) -> BoxFut<'a, Result<String, WorkspaceUnavailable>>;
+
     /// Runs inside the caller's step lock (875) and before its variable lock (950).
     /// While Python shares the folders, persistent binding takes its advisory lock
     /// on this transaction using `hashtext('persistent-workspace:{project_id}:{definition}')`.

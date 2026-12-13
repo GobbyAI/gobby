@@ -7,6 +7,7 @@
 pub mod activation;
 pub mod activation_reads;
 pub mod admission;
+pub mod apply_definition;
 pub mod definition_changes;
 pub mod definitions;
 pub mod effects;
