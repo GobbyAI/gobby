@@ -1,0 +1,347 @@
+//! HTTP rule updates and toggles.
+
+use axum::RequestPartsExt;
+use axum::body::Body;
+use axum::extract::Path;
+use axum::http::{StatusCode as Status, request::Parts};
+use gobby_core::admission::{self, Admission, Caller, Refusal};
+use gobby_core::postgres_pool::TransactionError;
+use gobby_templates::rule_normalization::prepare_rule_definition_for_persist;
+use serde_json::{Map, Value, json};
+
+use super::super::rule_store::{self, RuleRow, RuleUpdate};
+use super::super::{RuleServices, validation, views};
+use super::{
+    Query, Refused, Reply, Route, admit_regexes, detail, internal_error, json_body, success,
+    unprocessable,
+};
+use crate::definitions::RuleDefinitionBody;
+
+pub(super) async fn serve(
+    services: &RuleServices,
+    parts: &mut Parts,
+    route: Route,
+    body: Body,
+) -> Reply {
+    if !matches!(
+        admission::of(parts),
+        Admission::Admitted(Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. })
+    ) {
+        return Err(Box::new(
+            Refusal::new(Status::UNAUTHORIZED, Some("route_not_permitted")).into_response(),
+        ));
+    }
+
+    let body = json_body(&parts.headers, body).await?;
+    let request = body.as_object().ok_or_else(|| invalid_type("body"))?;
+    if matches!(route, Route::BulkToggle) {
+        return bulk_toggle(services, request).await;
+    }
+
+    let name = match parts.uri.path() {
+        "/api/rules/groups" => "groups".into(),
+        "/api/rules/tags" => "tags".into(),
+        _ => {
+            let Path(name) = parts
+                .extract::<Path<String>>()
+                .await
+                .map_err(|_| detail(Status::BAD_REQUEST, "Invalid rule name"))?;
+            name
+        }
+    };
+    let query = Query::of(parts);
+    let target = Target::Name(&name, query.last("project_id"));
+    let toggle = matches!(route, Route::Toggle);
+    let fields = if toggle {
+        toggle_fields(request)?
+    } else {
+        update_fields(&name, request)?
+    };
+    let (row, warnings) = write(services, target, fields)
+        .await
+        .map_err(|failure| failure.http())?;
+    let body = row.body().unwrap_or_default();
+    let mut rule = views::detail(&row, &body, warnings);
+    if !toggle && let Some(fields) = rule.as_object_mut() {
+        for name in ["audience", "agent_scope", "project_id"] {
+            fields.remove(name);
+        }
+    }
+    success(Status::OK, Map::from_iter([("rule".into(), rule)]))
+}
+
+fn invalid_type(key: &str) -> Refused {
+    unprocessable(&["body", key], "type_error", "Input has an invalid type")
+}
+
+fn required<'a>(request: &'a Map<String, Value>, key: &str) -> Result<&'a Value, Refused> {
+    request
+        .get(key)
+        .ok_or_else(|| unprocessable(&["body", key], "missing", "Field required"))
+}
+
+fn toggle_fields(request: &Map<String, Value>) -> Result<RuleUpdate, Refused> {
+    let enabled = required(request, "enabled")?
+        .as_bool()
+        .ok_or_else(|| invalid_type("enabled"))?;
+    Ok(RuleUpdate {
+        enabled: Some(enabled),
+        ..RuleUpdate::default()
+    })
+}
+
+fn update_fields(name: &str, request: &Map<String, Value>) -> Result<RuleUpdate, Refused> {
+    let mut fields = RuleUpdate::default();
+    let mut metadata = Map::new();
+    if let Some(definition) = request.get("definition").filter(|value| !value.is_null()) {
+        admit_regexes(definition)?;
+        let mut body = definition
+            .as_object()
+            .cloned()
+            .ok_or_else(|| invalid_type("definition"))?;
+        body.remove("name");
+        for key in ["description", "enabled", "priority", "tags"] {
+            if let Some(value) = body.remove(key) {
+                metadata.insert(key.to_owned(), value);
+            }
+        }
+        fields.definition = Some(
+            prepare_rule_definition_for_persist(name, body)
+                .map_err(|error| detail(Status::BAD_REQUEST, error))?,
+        );
+    }
+    let optional = |key| request.get(key).or_else(|| metadata.get(key));
+    let text = |key| {
+        optional(key)
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid_type(key))
+            })
+            .transpose()
+    };
+    fields.name = text("name")?;
+    if optional("description").is_some() {
+        fields.description = Some(text("description")?);
+    }
+    if let Some(value) = optional("enabled").filter(|value| !value.is_null()) {
+        fields.enabled = Some(value.as_bool().ok_or_else(|| invalid_type("enabled"))?);
+    }
+    if let Some(value) = optional("priority").filter(|value| !value.is_null()) {
+        fields.priority = Some(
+            value
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .ok_or_else(|| invalid_type("priority"))?,
+        );
+    }
+    if let Some(tags) = optional("tags") {
+        if !tags.is_null()
+            && !tags
+                .as_array()
+                .is_some_and(|tags| tags.iter().all(Value::is_string))
+        {
+            return Err(invalid_type("tags"));
+        }
+        fields.tags = Some(tags.clone());
+    }
+    if fields.is_empty() {
+        return Err(detail(Status::BAD_REQUEST, "No fields to update"));
+    }
+    Ok(fields)
+}
+
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Name(&'a str, Option<&'a str>),
+    SourceRow(&'a RuleRow),
+}
+
+impl Target<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Name(name, _) => name,
+            Self::SourceRow(row) => &row.name,
+        }
+    }
+}
+
+enum Failure {
+    Missing(String),
+    Conflict(String),
+    Invalid(String),
+    Store,
+}
+
+impl From<TransactionError> for Failure {
+    fn from(_: TransactionError) -> Self {
+        Self::Store
+    }
+}
+
+impl From<rule_store::ReadError> for Failure {
+    fn from(_: rule_store::ReadError) -> Self {
+        Self::Store
+    }
+}
+
+impl From<validation::CapFailure> for Failure {
+    fn from(error: validation::CapFailure) -> Self {
+        match error {
+            validation::CapFailure::Refused(message) => Self::Invalid(message),
+            validation::CapFailure::Store(error) => error.into(),
+        }
+    }
+}
+
+impl Failure {
+    fn http(self) -> Refused {
+        match self {
+            Self::Missing(name) => detail(Status::NOT_FOUND, format!("Rule '{name}' not found")),
+            Self::Conflict(name) => {
+                detail(Status::CONFLICT, format!("Rule '{name}' already exists"))
+            }
+            Self::Invalid(message) => detail(Status::BAD_REQUEST, message),
+            Self::Store => internal_error(),
+        }
+    }
+
+    fn bulk_message(self) -> String {
+        match self {
+            Self::Missing(name) => format!("Rule '{name}' not found"),
+            Self::Conflict(name) => format!("Rule '{name}' already exists"),
+            Self::Invalid(message) => message,
+            Self::Store => "operation failed".into(),
+        }
+    }
+}
+
+async fn write(
+    services: &RuleServices,
+    target: Target<'_>,
+    mut fields: RuleUpdate,
+) -> Result<(RuleRow, Vec<Value>), Failure> {
+    services
+        .pool()
+        .transaction(None, async |txn| {
+            let row = match target {
+                Target::Name(name, project) => rule_store::lock_name(txn, name, project).await?,
+                Target::SourceRow(row) => {
+                    rule_store::lock_source_row(txn, &row.id, &row.source).await?
+                }
+            }
+            .ok_or_else(|| Failure::Missing(target.name().to_owned()))?;
+            let bundled = row.tag_names().any(|tag| tag == "gobby");
+            let name = fields.name.as_deref().unwrap_or(&row.name);
+            if name != row.name {
+                if bundled {
+                    return Err(Failure::Invalid(
+                        "Bundled template rules cannot be renamed".into(),
+                    ));
+                }
+                if rule_store::name_taken(txn, name, &row.id).await? {
+                    return Err(Failure::Conflict(name.to_owned()));
+                }
+            }
+            if bundled && let Some(tags) = &mut fields.tags {
+                if tags.is_null() {
+                    *tags = json!(["gobby"]);
+                } else if let Some(tags) = tags.as_array_mut()
+                    && !tags.iter().any(|tag| tag == "gobby")
+                {
+                    tags.push(json!("gobby"));
+                }
+            }
+            let warnings = check_edit(txn, &row, name, &fields).await?;
+            let updated = rule_store::update_locked(txn, &row.id, &fields).await.map_err(|error| {
+            if matches!(&error, rule_store::ReadError::Database(TransactionError::Server(error))
+                if error.code().is_some_and(|code| code.code() == "23505"))
+            {
+                Failure::Conflict(name.to_owned())
+            } else {
+                error.into()
+            }
+        })?;
+            Ok((updated, warnings))
+        })
+        .await
+}
+
+async fn check_edit(
+    txn: &gobby_core::postgres_pool::Transaction<'_>,
+    row: &RuleRow,
+    name: &str,
+    fields: &RuleUpdate,
+) -> Result<Vec<Value>, Failure> {
+    let body = match &fields.definition {
+        Some(body) => Value::Object(body.clone()),
+        None => row.body().map_or(Value::Null, Value::Object),
+    };
+    let parsed = RuleDefinitionBody::parse(&body);
+    if fields.disable_only() {
+        return match parsed {
+            Ok(definition) => Ok(validation::dry_run(name, &definition).await.warnings),
+            Err(_) => Ok(Vec::new()),
+        };
+    }
+    let parsed = parsed.map_err(|error| Failure::Invalid(format!("Validation failed: {error}")))?;
+    let report = validation::dry_run(name, &parsed).await;
+    if !report.errors.is_empty() {
+        return Err(Failure::Invalid(format!(
+            "Rule '{name}': {}",
+            report.errors.join("; ")
+        )));
+    }
+    if fields.definition.is_some() {
+        validation::check_cap(txn, name, &body, Some(&row.id)).await?;
+    }
+    Ok(report.warnings)
+}
+
+async fn bulk_toggle(services: &RuleServices, request: &Map<String, Value>) -> Reply {
+    let source = required(request, "source")?
+        .as_str()
+        .ok_or_else(|| invalid_type("source"))?;
+    let fields = toggle_fields(request)?;
+    if !matches!(source, "installed" | "project") {
+        return Err(detail(
+            Status::BAD_REQUEST,
+            "source must be 'installed' or 'project'",
+        ));
+    }
+    let rows = services
+        .pool()
+        .transaction(None, async |txn| {
+            rule_store::list_live(txn, None, None, None).await
+        })
+        .await
+        .map_err(|_| internal_error())?;
+    let mut count = 0;
+    let mut failures = Vec::new();
+    for row in rows.iter().filter(|row| row.source == source) {
+        let fields = RuleUpdate {
+            enabled: fields.enabled,
+            ..RuleUpdate::default()
+        };
+        match write(services, Target::SourceRow(row), fields).await {
+            Ok(_) => count += 1,
+            Err(failure) => failures.push(json!({
+                "rule_id": row.id,
+                "rule_name": row.name,
+                "source": row.source,
+                "error": failure.bulk_message(),
+            })),
+        }
+    }
+    let partial = !failures.is_empty();
+    success(
+        Status::OK,
+        Map::from_iter([
+            ("count".into(), json!(count)),
+            ("failures".into(), Value::Array(failures)),
+            ("partial".into(), json!(partial)),
+        ]),
+    )
+}

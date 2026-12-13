@@ -133,6 +133,7 @@ pub(super) async fn check_cap(
     txn: &Transaction<'_>,
     name: &str,
     body: &Value,
+    existing_id: Option<&str>,
 ) -> Result<(), CapFailure> {
     let rule = RuleWrite {
         name,
@@ -159,7 +160,8 @@ pub(super) async fn check_cap(
             Vec::new()
         }
     };
-    let result = validate_regex_cap_in_pool(txn, &rule, &body.to_string(), None, &extract).await;
+    let result =
+        validate_regex_cap_in_pool(txn, &rule, &body.to_string(), existing_id, &extract).await;
     if let Some(error) = first_error
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner)

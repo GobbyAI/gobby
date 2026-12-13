@@ -1,4 +1,4 @@
-//! Reads for the native rule registry.
+//! Storage for the native rule registry.
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_templates::sync::rules::touch_revision_in_pool;
@@ -157,15 +157,146 @@ pub(crate) async fn by_name(
     name: &str,
     project: Option<&str>,
 ) -> Result<Option<RuleRow>, ReadError> {
+    find_name(txn, name, project, "").await
+}
+
+pub(super) async fn lock_name(
+    txn: &Transaction<'_>,
+    name: &str,
+    project: Option<&str>,
+) -> Result<Option<RuleRow>, ReadError> {
+    find_name(txn, name, project, " FOR UPDATE").await
+}
+
+async fn find_name(
+    txn: &Transaction<'_>,
+    name: &str,
+    project: Option<&str>,
+    lock: &str,
+) -> Result<Option<RuleRow>, ReadError> {
     let sql = format!(
         "SELECT {COLUMNS} FROM rule_definitions WHERE name = $1 AND deleted_at IS NULL \
          AND (project_id::text = $2 OR project_id IS NULL) \
-         ORDER BY project_id NULLS LAST LIMIT 1"
+         ORDER BY project_id NULLS LAST LIMIT 1{lock}"
     );
     match txn.query_opt(&sql, &[&name, &project]).await? {
         Some(row) => Ok(Some(rule_row!(&row))),
         None => Ok(None),
     }
+}
+
+pub(super) async fn lock_source_row(
+    txn: &Transaction<'_>,
+    id: &str,
+    source: &str,
+) -> Result<Option<RuleRow>, ReadError> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM rule_definitions WHERE id = $1::text::uuid \
+         AND source = $2 AND deleted_at IS NULL FOR UPDATE"
+    );
+    match txn.query_opt(&sql, &[&id, &source]).await? {
+        Some(row) => Ok(Some(rule_row!(&row))),
+        None => Ok(None),
+    }
+}
+
+pub(super) async fn name_taken(
+    txn: &Transaction<'_>,
+    name: &str,
+    id: &str,
+) -> Result<bool, TransactionError> {
+    txn.query_opt(
+        "SELECT 1 FROM rule_definitions WHERE name = $1 AND id <> $2::text::uuid \
+         AND deleted_at IS NULL LIMIT 1",
+        &[&name, &id],
+    )
+    .await
+    .map(|row| row.is_some())
+}
+
+#[derive(Default)]
+pub(super) struct RuleUpdate {
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    pub enabled: Option<bool>,
+    pub priority: Option<i32>,
+    pub tags: Option<Value>,
+    pub definition: Option<serde_json::Map<String, Value>>,
+}
+
+impl RuleUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none() && !self.has_other_fields()
+    }
+
+    pub fn disable_only(&self) -> bool {
+        self.enabled == Some(false) && !self.has_other_fields()
+    }
+
+    fn has_other_fields(&self) -> bool {
+        self.name.is_some()
+            || self.description.is_some()
+            || self.priority.is_some()
+            || self.tags.is_some()
+            || self.definition.is_some()
+    }
+}
+
+pub(super) async fn update_locked(
+    txn: &Transaction<'_>,
+    id: &str,
+    fields: &RuleUpdate,
+) -> Result<RuleRow, ReadError> {
+    let columns = [
+        fields.name.as_ref().map(|_| "name = input.new_name"),
+        fields
+            .description
+            .as_ref()
+            .map(|_| "description = input.new_description"),
+        fields
+            .enabled
+            .map(|_| "enabled = input.new_enabled, enabled_pinned = true"),
+        fields.priority.map(|_| "priority = input.new_priority"),
+        fields.tags.as_ref().map(|_| "tags = input.new_tags"),
+        fields
+            .definition
+            .as_ref()
+            .map(|_| "definition_json = input.new_definition"),
+        Some("updated_at = clock_timestamp()"),
+    ];
+    let assignments = columns.into_iter().flatten().collect::<Vec<_>>().join(", ");
+    let sql = format!(
+        "WITH input AS (SELECT $2::text AS new_name, $3::text AS new_description, \
+         $4::bool AS new_enabled, $5::int AS new_priority, $6::text::jsonb AS new_tags, \
+         $7::text::jsonb AS new_definition) \
+         UPDATE rule_definitions SET {assignments} FROM input \
+         WHERE id = $1::text::uuid RETURNING {COLUMNS}"
+    );
+    let tags = fields.tags.as_ref().map(Value::to_string);
+    let definition = fields
+        .definition
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .expect("JSON values serialize to JSON text");
+    let description = fields.description.as_ref().and_then(Option::as_deref);
+    let row = txn
+        .query_one(
+            &sql,
+            &[
+                &id,
+                &fields.name,
+                &description,
+                &fields.enabled,
+                &fields.priority,
+                &tags,
+                &definition,
+            ],
+        )
+        .await?;
+    let row = rule_row!(&row);
+    touch_revision_in_pool(txn, "rules").await?;
+    Ok(row)
 }
 
 /// Publish one globally scoped HTTP-authored rule and its revision together.

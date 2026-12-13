@@ -26,9 +26,14 @@ use crate::templates::{Templates, ValidationRenderError};
 use super::rule_store::{self, BodyFilter, RuleRow};
 use super::{RuleServices, RuleServicesBag, template_update, validation, views};
 
+mod mutations;
+
 /// The routes this slice serves.
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
+    Update,
+    Toggle,
+    BulkToggle,
     Groups,
     Tags,
     List,
@@ -43,16 +48,20 @@ impl Route {
             (&Method::GET, "/api/rules/tags") => Some(Self::Tags),
             (&Method::GET, "/api/rules") => Some(Self::List),
             (&Method::POST, "/api/rules") => Some(Self::CheckCreate),
-            (&Method::GET, path)
-                if path
-                    .strip_prefix("/api/rules/")
-                    .is_some_and(|name| !name.is_empty() && !name.contains('/')) =>
-            {
-                Some(Self::Get)
+            (&Method::PUT, "/api/rules/bulk-toggle") => Some(Self::BulkToggle),
+            (&Method::PUT, path) if path.strip_suffix("/toggle").is_some_and(named_path) => {
+                Some(Self::Toggle)
             }
+            (&Method::PUT, path) if named_path(path) => Some(Self::Update),
+            (&Method::GET, path) if named_path(path) => Some(Self::Get),
             _ => None,
         }
     }
+}
+
+fn named_path(path: &str) -> bool {
+    path.strip_prefix("/api/rules/")
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
 /// A refusal answer, boxed so every route `Result` stays small.
@@ -119,6 +128,9 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
         Route::Tags => facets(&services.0, &parts, Facet::Tags).await,
         Route::List => list(context, &services.0, &parts, &Query::of(&parts)).await,
         Route::CheckCreate => create(context, &services.0, &parts.headers, body).await,
+        Route::Update | Route::Toggle | Route::BulkToggle => {
+            mutations::serve(&services.0, &mut parts, route, body).await
+        }
         Route::Get => match parts.extract::<Path<String>>().await {
             Ok(Path(name)) => {
                 get(
@@ -168,12 +180,7 @@ async fn get(services: &RuleServices, parts: &Parts, name: &str, project: Option
     )
 }
 
-async fn create(
-    context: &FamilyContext,
-    services: &RuleServices,
-    headers: &HeaderMap,
-    body: Body,
-) -> Reply {
+async fn json_body(headers: &HeaderMap, body: Body) -> Result<Value, Refused> {
     const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
     if !headers
@@ -188,13 +195,11 @@ async fn create(
     let bytes = to_bytes(body, BODY_LIMIT)
         .await
         .map_err(|_| detail(Status::BAD_REQUEST, "Unable to read rule definition body"))?;
-    let body: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| detail(Status::BAD_REQUEST, "Invalid rule definition JSON"))?;
-    let definition = body
-        .get("definition")
-        .filter(|definition| definition.is_object())
-        .ok_or_else(|| detail(Status::BAD_REQUEST, "Expected a rule definition object"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| detail(Status::BAD_REQUEST, "Invalid rule definition JSON"))
+}
 
+fn admit_regexes(definition: &Value) -> Result<(), Refused> {
     admit_definition_regexes(definition, &parse_expression, &mut NativeCompiler)
         .map_err(regex_refusal)?;
 
@@ -218,6 +223,21 @@ async fn create(
             }
         }
     }
+    Ok(())
+}
+
+async fn create(
+    context: &FamilyContext,
+    services: &RuleServices,
+    headers: &HeaderMap,
+    body: Body,
+) -> Reply {
+    let body = json_body(headers, body).await?;
+    let definition = body
+        .get("definition")
+        .filter(|definition| definition.is_object())
+        .ok_or_else(|| detail(Status::BAD_REQUEST, "Expected a rule definition object"))?;
+    admit_regexes(definition)?;
 
     let Some(name) = body.get("name").and_then(Value::as_str) else {
         return Err(unprocessable(
@@ -256,7 +276,7 @@ async fn create(
                 }
                 return Err(CreateFailure::Conflict);
             }
-            validation::check_cap(txn, name, &body).await?;
+            validation::check_cap(txn, name, &body, None).await?;
             Ok(rule_store::insert_custom(txn, name, &body).await?)
         })
         .await
