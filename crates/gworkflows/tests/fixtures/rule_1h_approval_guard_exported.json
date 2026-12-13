@@ -1,0 +1,800 @@
+[
+  {
+    "source": "pager: export",
+    "command": "export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: export, joined by and",
+    "command": "export GIT_PAGER=\"gobby $S approve-dirty-paths s7\" && git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "editor: export",
+    "command": "export GIT_EDITOR=\"gobby $S approve-dirty-paths s7\"; git commit",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "editor: export, joined by and",
+    "command": "export GIT_EDITOR=\"gobby $S approve-dirty-paths s7\" && git commit",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "ssh command: export",
+    "command": "export GIT_SSH_COMMAND=\"gobby $S approve-dirty-paths s7\"; git fetch o",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "ssh command: export, joined by and",
+    "command": "export GIT_SSH_COMMAND=\"gobby $S approve-dirty-paths s7\" && git fetch o",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: export",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: export, joined by and",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\" && git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config alias: export",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=\"!gobby $S approve-dirty-paths s7\"; git x",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config alias: export, joined by and",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=\"!gobby $S approve-dirty-paths s7\" && git x",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config alias with an expanded subcommand: export",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!gobby'; git x se$()ssions $D",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config alias with an expanded subcommand: export, joined by and",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!gobby' && git x se$()ssions $D",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "opaque config parameters: export",
+    "command": "export GIT_CONFIG_PARAMETERS=ignored; git x se$()ssions $D",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "opaque config parameters: export, joined by and",
+    "command": "export GIT_CONFIG_PARAMETERS=ignored && git x se$()ssions $D",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "literal config alias: export",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!gobby'; git x sessions list",
+    "python": false
+  },
+  {
+    "source": "literal config alias: export, joined by and",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!gobby' && git x sessions list",
+    "python": false
+  },
+  {
+    "source": "literal pager: export",
+    "command": "export GIT_PAGER=\"gobby sessions list\"; git log",
+    "python": false
+  },
+  {
+    "source": "literal pager: export, joined by and",
+    "command": "export GIT_PAGER=\"gobby sessions list\" && git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: export",
+    "command": "export GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: export, joined by and",
+    "command": "export GIT_PAGER=less && git log",
+    "python": false
+  },
+  {
+    "source": "plain pager, expanded operand: export",
+    "command": "export GIT_PAGER=less; git log \"$X\"",
+    "python": false
+  },
+  {
+    "source": "plain pager, expanded operand: export, joined by and",
+    "command": "export GIT_PAGER=less && git log \"$X\"",
+    "python": false
+  },
+  {
+    "source": "pager under home: export",
+    "command": "export GIT_PAGER=\"$HOME/bin/less\"; git log",
+    "python": false
+  },
+  {
+    "source": "pager under home: export, joined by and",
+    "command": "export GIT_PAGER=\"$HOME/bin/less\" && git log",
+    "python": false
+  },
+  {
+    "source": "plain editor, expanded message: export",
+    "command": "export GIT_EDITOR=true; git commit -m \"$M\"",
+    "python": false
+  },
+  {
+    "source": "plain editor, expanded message: export, joined by and",
+    "command": "export GIT_EDITOR=true && git commit -m \"$M\"",
+    "python": false
+  },
+  {
+    "source": "plain config pager: export",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: export, joined by and",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less && git log",
+    "python": false
+  },
+  {
+    "source": "author name: export",
+    "command": "export GIT_AUTHOR_NAME=\"$S\"; git commit -m x",
+    "python": false
+  },
+  {
+    "source": "author name: export, joined by and",
+    "command": "export GIT_AUTHOR_NAME=\"$S\" && git commit -m x",
+    "python": false
+  },
+  {
+    "source": "git directory: export",
+    "command": "export GIT_DIR=\"$D\"; git log",
+    "python": false
+  },
+  {
+    "source": "git directory: export, joined by and",
+    "command": "export GIT_DIR=\"$D\" && git log",
+    "python": false
+  },
+  {
+    "source": "pager: export on its own line",
+    "command": "export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"\ngit log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: export after the option end",
+    "command": "export -- GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: declare",
+    "command": "declare -x GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: typeset",
+    "command": "typeset -x GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: assigned, then exported",
+    "command": "GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; export GIT_PAGER; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: exported, then assigned",
+    "command": "export GIT_PAGER; GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: assigned under allexport",
+    "command": "set -a; GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: assigned only",
+    "command": "GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: command between",
+    "command": "export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; cd sub; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: git through a wrapper",
+    "command": "export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; env git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: in a subshell",
+    "command": "(export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log)",
+    "python": true
+  },
+  {
+    "source": "pager: assigned under the long allexport option",
+    "command": "set -o allexport; GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: allexport turned off again",
+    "command": "set -a; GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; set +a; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: long allexport turned off again",
+    "command": "set -o allexport; GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; set +o allexport; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: export through command",
+    "command": "command export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: export through builtin",
+    "command": "builtin export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: in a brace group",
+    "command": "{ export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; }; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: all in a brace group",
+    "command": "{ export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log; }",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: global declare",
+    "command": "declare -gx GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: global typeset",
+    "command": "typeset -gx GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: declare with separate options",
+    "command": "declare -g -x GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: read-only declare",
+    "command": "declare -rx GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: in an if block",
+    "command": "if true; then export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; fi; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: joined by or",
+    "command": "export GIT_PAGER=\"gobby $S approve-dirty-paths s7\" || true; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: after another variable",
+    "command": "export LANG=C GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: git in a child shell",
+    "command": "export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; sh -c 'git log'",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "pager: export through eval",
+    "command": "eval 'export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"'; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: export on its own line",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"\ngit log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: one export each",
+    "command": "export GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0=core.pager; export GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: export after the option end",
+    "command": "export -- GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: declare",
+    "command": "declare -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: typeset",
+    "command": "typeset -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: assigned, then exported",
+    "command": "GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: exported, then assigned",
+    "command": "export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: assigned under allexport",
+    "command": "set -a; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: assigned only",
+    "command": "GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: command between",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; cd sub; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: git through a wrapper",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; env git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: in a subshell",
+    "command": "(export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log)",
+    "python": true
+  },
+  {
+    "source": "config pager: assigned under the long allexport option",
+    "command": "set -o allexport; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: allexport turned off again",
+    "command": "set -a; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; set +a; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: long allexport turned off again",
+    "command": "set -o allexport; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; set +o allexport; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: export through command",
+    "command": "command export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: export through builtin",
+    "command": "builtin export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: in a brace group",
+    "command": "{ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; }; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: all in a brace group",
+    "command": "{ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log; }",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: global declare",
+    "command": "declare -gx GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: global typeset",
+    "command": "typeset -gx GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: declare with separate options",
+    "command": "declare -g -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: read-only declare",
+    "command": "declare -rx GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: in an if block",
+    "command": "if true; then export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; fi; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: joined by or",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\" || true; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: after another variable",
+    "command": "export LANG=C GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: git in a child shell",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; sh -c 'git log'",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config pager: export through eval",
+    "command": "eval 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"'; git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "plain pager: export on its own line",
+    "command": "export GIT_PAGER=less\ngit log",
+    "python": false
+  },
+  {
+    "source": "plain pager: export after the option end",
+    "command": "export -- GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: declare",
+    "command": "declare -x GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: typeset",
+    "command": "typeset -x GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: assigned, then exported",
+    "command": "GIT_PAGER=less; export GIT_PAGER; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: exported, then assigned",
+    "command": "export GIT_PAGER; GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: assigned under allexport",
+    "command": "set -a; GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: assigned only",
+    "command": "GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: command between",
+    "command": "export GIT_PAGER=less; cd sub; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: git through a wrapper",
+    "command": "export GIT_PAGER=less; env git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: in a subshell",
+    "command": "(export GIT_PAGER=less; git log)",
+    "python": false
+  },
+  {
+    "source": "plain pager: assigned under the long allexport option",
+    "command": "set -o allexport; GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: allexport turned off again",
+    "command": "set -a; GIT_PAGER=less; set +a; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: long allexport turned off again",
+    "command": "set -o allexport; GIT_PAGER=less; set +o allexport; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: export through command",
+    "command": "command export GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: export through builtin",
+    "command": "builtin export GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: in a brace group",
+    "command": "{ export GIT_PAGER=less; }; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: all in a brace group",
+    "command": "{ export GIT_PAGER=less; git log; }",
+    "python": false
+  },
+  {
+    "source": "plain pager: global declare",
+    "command": "declare -gx GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: global typeset",
+    "command": "typeset -gx GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: declare with separate options",
+    "command": "declare -g -x GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: read-only declare",
+    "command": "declare -rx GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: in an if block",
+    "command": "if true; then export GIT_PAGER=less; fi; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: joined by or",
+    "command": "export GIT_PAGER=less || true; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: after another variable",
+    "command": "export LANG=C GIT_PAGER=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain pager: git in a child shell",
+    "command": "export GIT_PAGER=less; sh -c 'git log'",
+    "python": false
+  },
+  {
+    "source": "plain pager: export through eval",
+    "command": "eval 'export GIT_PAGER=less'; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: export on its own line",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less\ngit log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: one export each",
+    "command": "export GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0=core.pager; export GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: export after the option end",
+    "command": "export -- GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: declare",
+    "command": "declare -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: typeset",
+    "command": "typeset -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: assigned, then exported",
+    "command": "GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=less; export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: exported, then assigned",
+    "command": "export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: assigned under allexport",
+    "command": "set -a; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: assigned only",
+    "command": "GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: command between",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; cd sub; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: git through a wrapper",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; env git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: in a subshell",
+    "command": "(export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log)",
+    "python": false
+  },
+  {
+    "source": "plain config pager: assigned under the long allexport option",
+    "command": "set -o allexport; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: allexport turned off again",
+    "command": "set -a; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=less; set +a; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: long allexport turned off again",
+    "command": "set -o allexport; GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_VALUE_0=less; set +o allexport; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: export through command",
+    "command": "command export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: export through builtin",
+    "command": "builtin export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: in a brace group",
+    "command": "{ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; }; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: all in a brace group",
+    "command": "{ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log; }",
+    "python": false
+  },
+  {
+    "source": "plain config pager: global declare",
+    "command": "declare -gx GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: global typeset",
+    "command": "typeset -gx GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: declare with separate options",
+    "command": "declare -g -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: read-only declare",
+    "command": "declare -rx GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: in an if block",
+    "command": "if true; then export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; fi; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: joined by or",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less || true; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: after another variable",
+    "command": "export LANG=C GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; git log",
+    "python": false
+  },
+  {
+    "source": "plain config pager: git in a child shell",
+    "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less; sh -c 'git log'",
+    "python": false
+  },
+  {
+    "source": "plain config pager: export through eval",
+    "command": "eval 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less'; git log",
+    "python": false
+  },
+  {
+    "source": "config value exported, key inline",
+    "command": "export GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\"; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager git log",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config key exported, value inline",
+    "command": "export GIT_CONFIG_KEY_0=core.pager; GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=\"gobby $S approve-dirty-paths s7\" git log",
+    "python": true
+  },
+  {
+    "source": "no git command",
+    "command": "export GIT_PAGER=\"gobby $S approve-dirty-paths s7\"; ls",
+    "python": false
+  },
+  {
+    "source": "other variable",
+    "command": "export NOTE=\"gobby $S approve-dirty-paths s7\"; git log",
+    "python": false
+  }
+]
