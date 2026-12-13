@@ -6,6 +6,9 @@ use gobby_agents::capture::{
     StoppedTerminal, capture_then_stop, terminate_run,
 };
 use gobby_agents::effects::EffectFailure;
+use gobby_agents::retry::{
+    TerminationCandidate, TerminationRetry, retry_termination, termination_candidates,
+};
 use gobby_agents::runs::{
     RunReadError, RunStatus, TerminalAction,
     completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult},
@@ -2886,4 +2889,421 @@ fn a_daemon_stop_parks_the_runs_sessions() {
     for (before, after, stored) in statuses {
         assert_eq!(stored, json!(after), "{before}");
     }
+}
+
+const NO_ACTIVITY: &str = "Agent completed with no activity (0 tool calls, 0 turns)";
+
+fn interrupted(
+    run_id: Uuid,
+    action: Option<TerminalAction>,
+    reason: Option<&str>,
+) -> TerminationCandidate {
+    TerminationCandidate {
+        run_id,
+        terminal_id: Some(terminal_for(run_id)),
+        child_session_id: Some(session_for(run_id)),
+        action,
+        reason: reason.map(str::to_owned),
+        counters: [1, 2],
+    }
+}
+
+fn candidates(fixture: &Fixture, limit: i64) -> Vec<TerminationCandidate> {
+    let pool = fixture.pool("gobby-gdaemon-candidate-reader");
+    let machine = "60000000-0000-0000-0000-000000000001";
+    runtime()
+        .block_on(termination_candidates(
+            &pool,
+            machine.parse().expect("fixture machine"),
+            limit,
+        ))
+        .expect("read candidates")
+}
+
+/// Retries the run and returns the outcome with the completions handed off.
+fn retry(
+    fixture: &Fixture,
+    terminal: &FakeTerminal,
+    candidate: &TerminationCandidate,
+    counters: [i32; 2],
+    admission_closed: bool,
+) -> (Result<EndedRun, StopFailure>, Vec<Delivery>) {
+    runtime().block_on(async {
+        let pool = fixture.armed_pool("gobby-gdaemon-retry-candidate");
+        let recorder = Recorder::new(fixture, candidate.run_id, admission_closed);
+        let request = TerminationRetry {
+            candidate,
+            counters,
+            sandbox_violations: None,
+            held_terminals: &[],
+        };
+        let outcome =
+            retry_termination(&pool, terminal, &recorder, ignore_transitions(), &request).await;
+        (outcome, recorder.finish())
+    })
+}
+
+fn existing_delivery(run_id: Uuid, status: &str, verb: &str) -> Delivery {
+    Delivery {
+        handoff: CompletionHandoff::Existing {
+            run_id,
+            message: Some(format!("Agent {run_id} {verb}")),
+        },
+        stored_status: Some(status.to_owned()),
+    }
+}
+
+fn with_output(reason: &str) -> Value {
+    json!(format!(
+        "{reason}\n\n--- Last 20 lines of terminal output ---\nsynthetic output\n\
+         [full capture in agent_runs.result]"
+    ))
+}
+
+/// `src/gobby/agents/lifecycle_reconciliation.py:65-216`. The first stop fails, a retry ends the
+/// run, and a late second retry finds it ended.
+#[test]
+fn interrupted_stop_retries_to_one_terminal_and_delivery() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    let stuck = FakeTerminal {
+        stop: StopReply::Stays,
+        ..FakeTerminal::live()
+    };
+    let interruption = terminate(&fixture, &stuck, &termination(RUN, TerminalAction::Timeout));
+    let listed = candidates(&fixture, 100);
+    let candidate = interrupted(RUN, Some(TerminalAction::Timeout), Some(TERMINATE_REASON));
+    let terminal = FakeTerminal::live();
+    let (outcome, deliveries) = retry(&fixture, &terminal, &candidate, [3, 4], false);
+    let ended = stored_run(&fixture, RUN);
+    let states = [
+        fixture.stored(TERMINAL_ROW, terminal_for(RUN))["state"].take(),
+        fixture.stored(SESSION_ROW, session_for(RUN))["status"].take(),
+    ];
+    let late_terminal = FakeTerminal::live();
+    let (late, late_deliveries) = retry(&fixture, &late_terminal, &candidate, [9, 9], false);
+    let after = stored_run(&fixture, RUN);
+    let left = candidates(&fixture, 100);
+    fixture.teardown();
+    assert!(
+        matches!(interruption, Err(StopFailure::Stop(None))),
+        "{interruption:?}"
+    );
+    assert_done(
+        &outcome,
+        &EndedRun {
+            status: RunStatus::Timeout,
+            ended_here: true,
+            effect: StopEffect::Killed,
+        },
+    );
+    assert_eq!(terminal.effects(), ["capture", "stop"]);
+    assert_eq!(deliveries, [existing_delivery(RUN, "timeout", "failed")]);
+    assert_eq!(ended["status"], json!("timeout"));
+    assert_eq!(ended["error"], with_output(TERMINATE_REASON));
+    assert_eq!(ended["tool_calls_count"], json!(3));
+    assert_eq!(ended["turns_used"], json!(4));
+    assert_eq!(states, [json!("exited"), json!("expired")]);
+    assert!(
+        matches!(
+            late,
+            Err(StopFailure::NotActive {
+                status: RunStatus::Timeout
+            })
+        ),
+        "{late:?}"
+    );
+    assert!(late_terminal.effects().is_empty());
+    assert!(late_deliveries.is_empty(), "{late_deliveries:?}");
+    assert_eq!(after, ended);
+    assert_eq!(listed, [candidate]);
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// `src/gobby/agents/agent_cleanup.py:403-411`. Python notifies only for its own transition.
+#[test]
+fn a_retry_hands_off_only_an_ending_it_stored() {
+    let fixture = Fixture::new();
+    let second = Uuid::from_u128(RUN.as_u128() + 1);
+    for run_id in [RUN, second] {
+        fixture.seed_run(run_id, "running", Some("fail"));
+        fixture.seed_terminal(run_id, "live");
+    }
+    let ended_elsewhere = FakeTerminal::live().meanwhile(
+        &fixture,
+        "stop",
+        format!(
+            "UPDATE agent_runs SET status = 'success', pending_terminal_action = NULL,
+                 completed_at = to_timestamp(42)
+             WHERE id = '{RUN}'"
+        ),
+    );
+    let captured_elsewhere = FakeTerminal::live().meanwhile(
+        &fixture,
+        "capture",
+        format!(
+            "UPDATE agent_runs SET capture_id = '{CAPTURE_ID}', capture_revision = 1
+             WHERE id = '{second}'"
+        ),
+    );
+    let fail = Some(TerminalAction::Fail);
+    let (lost, lost_deliveries) = retry(
+        &fixture,
+        &ended_elsewhere,
+        &interrupted(RUN, fail, Some(TERMINATE_REASON)),
+        [1, 2],
+        false,
+    );
+    let (conflict, conflict_deliveries) = retry(
+        &fixture,
+        &captured_elsewhere,
+        &interrupted(second, fail, Some(TERMINATE_REASON)),
+        [1, 2],
+        false,
+    );
+    let run = stored_run(&fixture, second);
+    fixture.teardown();
+    assert_done(
+        &lost,
+        &EndedRun {
+            status: RunStatus::Success,
+            ended_here: false,
+            effect: StopEffect::Killed,
+        },
+    );
+    assert!(lost_deliveries.is_empty(), "{lost_deliveries:?}");
+    assert!(
+        matches!(conflict, Err(StopFailure::CaptureConflict)),
+        "{conflict:?}"
+    );
+    assert!(conflict_deliveries.is_empty(), "{conflict_deliveries:?}");
+    assert_eq!(run["status"], json!("running"));
+    assert_eq!(run["pending_terminal_action"], json!("fail"));
+}
+
+/// `src/gobby/agents/lifecycle_reconciliation.py:115-156`. Without a recorded action, a run with
+/// no activity failed and any other run completed.
+#[test]
+fn a_retry_picks_the_ending_from_the_intent_or_the_activity() {
+    let fixture = Fixture::new();
+    let unnamed = with_output("Agent termination requested");
+    let idle = with_output(NO_ACTIVITY);
+    let cancelled = json!("prior synthetic error");
+    let cases = [
+        (None, [0, 0], "error", idle.clone(), Value::Null, "failed"),
+        (
+            None,
+            [0, 1],
+            "success",
+            Value::Null,
+            Value::Null,
+            "completed",
+        ),
+        (
+            None,
+            [1, 0],
+            "success",
+            Value::Null,
+            Value::Null,
+            "completed",
+        ),
+        (
+            Some(TerminalAction::Complete),
+            [0, 0],
+            "success",
+            Value::Null,
+            Value::Null,
+            "completed",
+        ),
+        (
+            Some(TerminalAction::Fail),
+            [3, 4],
+            "error",
+            idle,
+            Value::Null,
+            "failed",
+        ),
+        (
+            Some(TerminalAction::Timeout),
+            [3, 4],
+            "timeout",
+            unnamed,
+            Value::Null,
+            "failed",
+        ),
+        (
+            Some(TerminalAction::Cancel),
+            [3, 4],
+            "cancelled",
+            cancelled,
+            json!("user_cancelled"),
+            "cancelled",
+        ),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, case) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
+        let (outcome, deliveries) = retry(
+            &fixture,
+            &FakeTerminal::live(),
+            &interrupted(run_id, case.0, None),
+            case.1,
+            false,
+        );
+        actual.push((
+            run_id,
+            case,
+            outcome,
+            deliveries,
+            stored_run(&fixture, run_id),
+        ));
+    }
+    fixture.teardown();
+    for (run_id, case, outcome, deliveries, run) in actual {
+        let (action, counters, status, error, reason, verb) = case;
+        assert!(
+            matches!(
+                outcome,
+                Ok(EndedRun {
+                    ended_here: true,
+                    ..
+                })
+            ),
+            "{action:?}: {outcome:?}"
+        );
+        assert_eq!(deliveries, [existing_delivery(run_id, status, verb)]);
+        assert_eq!(run["status"], json!(status), "{action:?}");
+        assert_eq!(run["error"], error, "{action:?}");
+        assert_eq!(run["terminal_reason"], reason, "{action:?}");
+        // A cancelled run keeps its stored counts.
+        let stored = if status == "cancelled" {
+            [1, 2]
+        } else {
+            counters
+        };
+        assert_eq!(
+            [&run["tool_calls_count"], &run["turns_used"]],
+            [&json!(stored[0]), &json!(stored[1])],
+            "{action:?}"
+        );
+    }
+}
+
+/// A closing daemon refuses hand-offs. The run is already ended by then.
+#[test]
+fn a_refused_hand_off_leaves_the_retried_run_ended() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", Some("complete"));
+    fixture.seed_terminal(RUN, "live");
+    let (outcome, deliveries) = retry(
+        &fixture,
+        &FakeTerminal::live(),
+        &interrupted(RUN, Some(TerminalAction::Complete), None),
+        [1, 2],
+        true,
+    );
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert_done(
+        &outcome,
+        &EndedRun {
+            status: RunStatus::Success,
+            ended_here: true,
+            effect: StopEffect::Killed,
+        },
+    );
+    assert_eq!(deliveries, [existing_delivery(RUN, "success", "completed")]);
+    assert_eq!(run["status"], json!("success"));
+}
+
+/// `list_termination_candidates`, `src/gobby/storage/agents/_termination.py:116-150`.
+#[test]
+fn candidates_are_this_machines_unfinished_terminations() {
+    let fixture = Fixture::new();
+    let run = |offset: u128| Uuid::from_u128(RUN.as_u128() + offset);
+    let [late, early, child_gone, linked_gone] = [run(0), run(1), run(2), run(3)];
+    let [exited, attached, finished, foreign] = [run(4), run(5), run(6), run(7)];
+    fixture.seed_run(late, "running", Some("fail"));
+    fixture.seed_run(early, "pending", Some("cancel"));
+    fixture.seed_run(child_gone, "running", None);
+    fixture.seed_run(linked_gone, "pending", None);
+    fixture.seed_run(exited, "running", None);
+    fixture.seed_run(attached, "running", None);
+    fixture.seed_run(finished, "success", Some("complete"));
+    fixture.seed_run(foreign, "running", Some("fail"));
+    for (run_id, state) in [
+        (child_gone, "live"),
+        (linked_gone, "pending"),
+        (exited, "exited"),
+        (attached, "live"),
+        (finished, "live"),
+    ] {
+        fixture.seed_terminal(run_id, state);
+    }
+    // One session is found only from its run, the other only from the session row.
+    for (session, change) in [
+        (
+            session_for(child_gone),
+            "status = 'expired', agent_run_id = NULL",
+        ),
+        (session_for(linked_gone), "status = 'deleted'"),
+        (session_for(exited), "status = 'expired'"),
+        (session_for(finished), "status = 'expired'"),
+    ] {
+        fixture.change_binding(&format!(
+            "UPDATE sessions SET {change} WHERE id = '{session}'"
+        ));
+    }
+    let other_machine = "60000000-0000-0000-0000-000000000002";
+    fixture.change_binding(&format!(
+        "INSERT INTO machines (id, hostname, owner_user_id) VALUES
+           ('{other_machine}', 'other-machine', '50000000-0000-0000-0000-000000000001')"
+    ));
+    for (run_id, change) in [
+        (
+            late,
+            "termination_requested_at = to_timestamp(20), updated_at = to_timestamp(1),
+             pending_terminal_reason = 'synthetic termination'"
+                .to_owned(),
+        ),
+        (
+            early,
+            "termination_requested_at = to_timestamp(10), updated_at = to_timestamp(9)".to_owned(),
+        ),
+        (child_gone, "updated_at = to_timestamp(3)".to_owned()),
+        (
+            linked_gone,
+            "updated_at = to_timestamp(2), child_session_id = NULL, tool_calls_count = NULL,
+             turns_used = NULL"
+                .to_owned(),
+        ),
+        (foreign, format!("machine_id = '{other_machine}'")),
+    ] {
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET {change} WHERE id = '{run_id}'"
+        ));
+    }
+    let all = candidates(&fixture, 100);
+    let first = candidates(&fixture, 2);
+    fixture.teardown();
+    let expected = [
+        TerminationCandidate {
+            terminal_id: None,
+            ..interrupted(early, Some(TerminalAction::Cancel), None)
+        },
+        TerminationCandidate {
+            terminal_id: None,
+            ..interrupted(late, Some(TerminalAction::Fail), Some(TERMINATE_REASON))
+        },
+        TerminationCandidate {
+            child_session_id: None,
+            counters: [0, 0],
+            ..interrupted(linked_gone, None, None)
+        },
+        interrupted(child_gone, None, None),
+    ];
+    assert_eq!(all, expected);
+    assert_eq!(first, expected[..2]);
 }
