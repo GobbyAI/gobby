@@ -485,3 +485,250 @@ async fn stop_wait_requires_every_resolved_project_task_to_have_a_durable_wait()
     );
     Ok(())
 }
+
+#[cfg(unix)]
+mod ownership {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use gobby_workflows::engine::OwnershipReadError;
+    use gobby_workflows::seams::{CheckoutFacts, PathFact, PathKind};
+
+    use super::*;
+
+    const REMOTE_CHECKOUT: &str = "/fixture/node-checkout";
+    const HELLO_BLOB: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
+
+    struct OwnershipNode;
+
+    impl NodeCheckoutBackend for OwnershipNode {
+        fn read(
+            &mut self,
+            machine: Uuid,
+            request: NodeRequest,
+        ) -> Result<NodeReply, NodeReadError> {
+            assert_eq!(machine, REMOTE);
+            let NodeRequest::Files {
+                paths, read_limit, ..
+            } = request
+            else {
+                return Err(NodeReadError::TransportClosed);
+            };
+            let files = paths
+                .into_iter()
+                .map(|path| {
+                    let name = path.rsplit('/').next().unwrap_or_default();
+                    let (kind, content, truncated) = match name {
+                        "fixture.txt" => (PathKind::File, Some(b"hello\n".to_vec()), false),
+                        "partial.txt" => (PathKind::File, Some(b"hello".to_vec()), true),
+                        "unreadable.txt" => (PathKind::File, None, false),
+                        "nested" => (PathKind::Dir, None, false),
+                        "dangling" => (PathKind::Other, None, false),
+                        "outside" => (PathKind::Outside, None, false),
+                        _ => (PathKind::Missing, None, false),
+                    };
+                    let resolved = if Path::new(&path).is_absolute() {
+                        path.clone()
+                    } else {
+                        format!("{REMOTE_CHECKOUT}/{path}")
+                    };
+                    let inside = kind != PathKind::Outside;
+                    PathFact {
+                        path,
+                        resolved,
+                        kind,
+                        checkout_root: inside.then(|| REMOTE_CHECKOUT.into()),
+                        git_common_dir: inside.then(|| format!("{REMOTE_CHECKOUT}/.git")),
+                        project_root: inside.then(|| REMOTE_CHECKOUT.into()),
+                        project_id: inside.then(|| PROJECT.to_string()),
+                        data: read_limit.and(content),
+                        truncated: read_limit.is_some() && truncated,
+                    }
+                })
+                .collect();
+            Ok(NodeReply::Files(CheckoutFacts {
+                root: REMOTE_CHECKOUT.into(),
+                project_id: PROJECT.to_string(),
+                home: "/fixture".into(),
+                temp_dir: "/tmp".into(),
+                files,
+            }))
+        }
+    }
+
+    fn ownership_node_host(pool: Arc<Pool>, deadline: Instant) -> HookFactReads<OwnershipNode> {
+        HookFactReads::new(
+            pool,
+            EpochScope::Remote(REMOTE),
+            PROJECT,
+            SESSION,
+            Some(MACHINE),
+            deadline,
+            || OwnershipNode,
+        )
+    }
+
+    fn ownership_checkout(root: &Path) -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        std::fs::create_dir_all(root.join(".gobby"))?;
+        std::fs::write(
+            root.join(".gobby/project.json"),
+            serde_json::json!({"id": PROJECT}).to_string(),
+        )?;
+        checkout_command(root, &["init", "-b", "main"])?;
+        std::fs::write(root.join("fixture.txt"), b"hello\n")?;
+        std::fs::create_dir(root.join("nested"))?;
+        symlink("missing-target", root.join("dangling"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_path_kinds_are_ordered_and_admitted_on_each_origin() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let root = parent.join("checkout");
+        ownership_checkout(&root)?;
+        let outside = parent.join("outside");
+        std::fs::write(&outside, "fixture")?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = ownership_node_host(pool, deadline);
+        let [file, dir, link, absent] = ["fixture.txt", "nested", "dangling", "missing"];
+        let local = local
+            .path_kinds(
+                Some(&root.to_string_lossy()),
+                &[file, dir, link, absent, &outside.to_string_lossy(), file],
+            )
+            .await;
+        let remote = remote
+            .path_kinds(
+                Some(REMOTE_CHECKOUT),
+                &[file, dir, link, absent, "/fixture/outside", file],
+            )
+            .await;
+        let expected = [
+            PathKind::File,
+            PathKind::Dir,
+            PathKind::Other,
+            PathKind::Missing,
+            PathKind::Outside,
+            PathKind::File,
+        ];
+        assert!(
+            matches!(&local, Ok(kinds) if kinds == &expected)
+                && matches!(&remote, Ok(kinds) if kinds == &expected),
+            "expected {expected:?}, local {local:?}, remote {remote:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_fingerprints_distinguish_absent_unreadable_and_truncated_paths() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        ownership_checkout(&root)?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = ownership_node_host(pool, deadline);
+        let paths = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let local = local
+            .file_fingerprints(
+                &root.to_string_lossy(),
+                &paths(&["fixture.txt", "dangling", "missing", "nested"]),
+            )
+            .await;
+        let remote = remote
+            .file_fingerprints(
+                REMOTE_CHECKOUT,
+                &paths(&["fixture.txt", "missing", "partial.txt", "unreadable.txt"]),
+            )
+            .await;
+        let hash = |hash: &str| Read::Available(Some(hash.to_owned()));
+        assert_eq!(
+            [local, remote],
+            [
+                BTreeMap::from([
+                    ("fixture.txt".into(), hash(HELLO_BLOB)),
+                    (
+                        "dangling".into(),
+                        hash("2050c51309015cf65b86e480b4d354ff82237eb7")
+                    ),
+                    ("missing".into(), Read::Available(None)),
+                    ("nested".into(), Read::Unavailable),
+                ]),
+                BTreeMap::from([
+                    ("fixture.txt".into(), hash(HELLO_BLOB)),
+                    ("missing".into(), Read::Available(None)),
+                    ("partial.txt".into(), Read::Unavailable),
+                    ("unreadable.txt".into(), Read::Unavailable),
+                ]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_operation_identity_tracks_marker_precedence_and_incarnation() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        ownership_checkout(&root)?;
+        let git = root.join(".git");
+        std::fs::write(git.join("REBASE_HEAD"), "not an operation marker\n")?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = ownership_node_host(pool, deadline);
+        let root = root.to_string_lossy();
+        let none = local.operation_identity(&root).await;
+        let remote = remote.operation_identity(REMOTE_CHECKOUT).await;
+        let merge = git.join("MERGE_HEAD");
+        std::fs::write(git.join("REVERT_HEAD"), "lower priority\n")?;
+        std::fs::write(&merge, "merge marker\n")?;
+        let expected_identity = |path: &Path| -> Result<serde_json::Value> {
+            let metadata = std::fs::metadata(path)?;
+            Ok(serde_json::json!([
+                path,
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
+                "merge marker\n",
+            ]))
+        };
+        let first_expected = expected_identity(&merge)?;
+        let first = local.operation_identity(&root).await;
+        let replacement = git.join("replacement");
+        std::fs::write(&replacement, "merge marker\n")?;
+        std::fs::rename(&replacement, &merge)?;
+        let second_expected = expected_identity(&merge)?;
+        let second = local.operation_identity(&root).await;
+        let decode = |read: Result<Option<String>, OwnershipReadError>| {
+            read.ok()
+                .flatten()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        };
+        assert_eq!(
+            (
+                matches!(none, Ok(None)),
+                matches!(remote, Err(OwnershipReadError::Unavailable(_))),
+                decode(first),
+                decode(second),
+                first_expected == second_expected,
+            ),
+            (
+                true,
+                true,
+                Some(first_expected),
+                Some(second_expected),
+                false
+            )
+        );
+        Ok(())
+    }
+}
