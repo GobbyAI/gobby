@@ -15,7 +15,9 @@ use gobby_core::mcp::{ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::cors::CorsPolicy;
-use gobby_daemon::hook_rule_queries::{HookRuleSessionQueries, bind_hook_transcript_evidence};
+use gobby_daemon::hook_rule_queries::{
+    HookRuleSessionQueries, HookRuleTaskQueries, bind_hook_transcript_evidence,
+};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
@@ -24,7 +26,9 @@ use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::condition::HelperError;
-use gobby_workflows::condition::rule_queries::{SessionQueries, SessionRecord, SessionRole};
+use gobby_workflows::condition::rule_queries::{
+    SessionQueries, SessionRecord, SessionRole, TaskQueries, TaskRecord,
+};
 use gobby_workflows::evidence::{ReverseRequest, SuffixRequest, TranscriptEvidenceReads};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -533,6 +537,76 @@ fn hook_rule_transcript_evidence_refuses_foreign_and_outside_rows_born_passing()
             bind_hook_transcript_evidence(ProjectScope::Unconfined, &row, local_machine_id, &roots)
                 .is_err()
         );
+    });
+}
+
+const HOME_TASK: &str = "55000000-0000-4000-8000-000000000001";
+const AWAY_TASK: &str = "55000000-0000-4000-8000-000000000002";
+
+#[test]
+fn hook_rule_task_queries_read_the_projected_record() {
+    let seed = format!(
+        r#"INSERT INTO tasks
+            (id, project_id, title, seq_num, task_type, labels, commits, blocked_by_merge)
+           VALUES ('{HOME_TASK}', '{PROJECT}', 'Home', 9, 'bug',
+                   '["urgent","fixture"]', '["0123456789abcdef"]', true),
+                  ('{AWAY_TASK}', '{AWAY}', 'Away', 4, NULL, NULL, NULL, false);"#
+    );
+    seeded(&seed, async |pool| {
+        let scope = ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID"));
+        let mut confined = HookRuleTaskQueries::new(&pool, scope);
+        let mut unconfined = HookRuleTaskQueries::new(&pool, ProjectScope::Unconfined);
+        let home = TaskRecord {
+            has_linked_commits: true,
+            projected_state: "blocked".into(),
+            task_type: Some("bug".into()),
+            labels: vec!["urgent".into(), "fixture".into()],
+        };
+        let away = TaskRecord {
+            has_linked_commits: false,
+            projected_state: "open".into(),
+            task_type: None,
+            labels: Vec::new(),
+        };
+        let actual = [
+            confined.task("#9").await,
+            confined.task(HOME_TASK).await,
+            unconfined.task("4").await,
+        ];
+        assert_eq!(
+            actual,
+            [Ok(Some(home.clone())), Ok(Some(home)), Ok(Some(away))]
+        );
+    });
+}
+
+#[test]
+fn hook_rule_task_queries_refuse_ambiguous_and_out_of_scope_refs() {
+    let seed = format!(
+        "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+         VALUES ('{HOME_TASK}', '{PROJECT}', 'Home', 9, '{SESSION}'),
+                ('{AWAY_TASK}', '{AWAY}', 'Away', 9, '{AWAY_SESSION}'),
+                ('55000000-0000-4000-8000-000000000003', '{AWAY}', 'Other', 4, NULL);"
+    );
+    seeded(&seed, async |pool| {
+        let scope = ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID"));
+        let mut confined = HookRuleTaskQueries::new(&pool, scope);
+        let mut unconfined = HookRuleTaskQueries::new(&pool, ProjectScope::Unconfined);
+        let records = [
+            confined.task("#9").await,
+            unconfined.task("9").await,
+            confined.task(AWAY_TASK).await,
+            confined.task("#4").await,
+            unconfined.task("#99").await,
+        ];
+        assert_eq!(records, [Ok(None), Ok(None), Ok(None), Ok(None), Ok(None)]);
+
+        let grants = [
+            confined.label_update_allowed(SESSION, HOME_TASK).await,
+            confined.label_update_allowed(AWAY_SESSION, AWAY_TASK).await,
+            confined.label_update_allowed(SESSION, AWAY_TASK).await,
+        ];
+        assert_eq!(grants, [Ok(false), Ok(false), Ok(false)]);
     });
 }
 
