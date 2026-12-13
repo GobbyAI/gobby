@@ -128,7 +128,6 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 // No module dispatches these yet. Remove a name only when its dispatcher lands.
 // safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
 const UNWIRED: &[&str] = &[
-    "is_tool_unlocked",
     "pending_selection_fence_calls",
     "projected_definition_pins",
     "remote_fetch_execution",
@@ -169,6 +168,7 @@ const ANSWERED: &[&str] = &[
     "is_message_delivery_tool",
     "is_operator_tool",
     "is_plan_file",
+    "is_tool_unlocked",
     "is_validation_command",
     "isinstance",
     "len",
