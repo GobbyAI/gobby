@@ -94,4 +94,19 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
     ) -> BoxFut<'a, Read<bool>> {
         Box::pin(async { Read::Unavailable })
     }
+
+    fn active_coordination_wait_count<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<u64>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn has_active_agent_wait<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn all_tasks_have_durable_stop_wait<'a>(
+        &'a self,
+        _task_ids: &'a [&'a str],
+    ) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { Read::Unavailable })
+    }
 }
