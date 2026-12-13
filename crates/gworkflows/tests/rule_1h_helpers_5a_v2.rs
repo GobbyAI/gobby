@@ -1,5 +1,9 @@
 use std::collections::VecDeque;
 
+use gobby_workflows::condition::helpers::call_session_helper;
+use gobby_workflows::condition::helpers::sessions::Reads;
+use gobby_workflows::condition::value::{Value as Native, call_method};
+use gobby_workflows::condition::{Args, HelperError};
 use serde_json::{Value, json};
 
 const CALLER: &str = "11111111-1111-4111-8111-111111111111";
@@ -96,6 +100,108 @@ fn definition(name: &str, capabilities: Value, scope: Value, fallback: Option<&s
         "name": name, "enabled": true, "capabilities": capabilities,
         "spawnable_agents": scope, "spawner_capabilities": [], "fallback_agent": fallback,
     })
+}
+
+fn membership_values() -> [Native; 4] {
+    let mapping = Native::from_json(&json!({"capability": "quartz.read"})).expect("test mapping");
+    [
+        Native::Tuple(vec![Native::List(vec![])]),
+        call_method(&mapping, "values", vec![]).expect("dict values view"),
+        Native::List(vec![]),
+        Native::None,
+    ]
+}
+
+async fn bound_bool(
+    helper: &str,
+    positional: Vec<Native>,
+    seam: Seam<'_>,
+) -> Result<bool, HelperError> {
+    let mut queries = native::Scripted { seam };
+    let mut reads = Reads::new(&mut queries);
+    let result = call_session_helper(
+        &mut reads,
+        helper,
+        &Args {
+            positional,
+            ..Args::default()
+        },
+    )
+    .await
+    .expect("bound session helper");
+    result.map(|value| match value {
+        Native::Bool(value) => value,
+        _ => panic!("{helper} returned a non-boolean value: {value:?}"),
+    })
+}
+
+#[tokio::test]
+async fn delivery_membership_hashes_only_truthy_names() {
+    let mut outcomes = Vec::new();
+    for name in membership_values() {
+        outcomes.push(
+            bound_bool("is_message_delivery_tool", vec![name], &mut |kind, _| {
+                panic!("delivery membership attempted a {kind} read")
+            })
+            .await,
+        );
+    }
+    // Tuple containing a list, dict values view, empty list, and None, in that order.
+    assert_eq!(
+        outcomes,
+        [Err(HelperError::Exception), Ok(false), Ok(false), Ok(false)]
+    );
+}
+
+#[tokio::test]
+async fn launch_authority_membership_hashes_every_value_except_none() {
+    let fixture = [
+        session(CALLER, None, root(CALLER)),
+        session_definition(definition(
+            "quartz-caller",
+            json!(["quartz.read"]),
+            json!(["*"]),
+            None,
+        )),
+        named_definition(
+            "quartz",
+            definition("quartz", json!(["quartz.read"]), json!([]), None),
+        ),
+    ];
+    let mut outcomes = Vec::new();
+    for authority in membership_values() {
+        let mut pending = fixture.iter();
+        let mut seam = |kind: &str, input: Value| {
+            let (expected_kind, expected_input, answer) = pending.next().expect("scripted read");
+            assert_eq!(kind, *expected_kind);
+            assert_eq!(&input, expected_input);
+            answer.clone()
+        };
+        outcomes.push(
+            bound_bool(
+                "spawn_capabilities_allowed",
+                vec![
+                    Native::Str(CALLER.into()),
+                    Native::Str("quartz".into()),
+                    Native::None,
+                    Native::None,
+                    authority,
+                ],
+                &mut seam,
+            )
+            .await,
+        );
+    }
+    // The empty list is unhashable even though it is falsy. A miss uses containment.
+    assert_eq!(
+        outcomes,
+        [
+            Err(HelperError::Exception),
+            Ok(true),
+            Err(HelperError::Exception),
+            Ok(true)
+        ]
+    );
 }
 
 #[test]

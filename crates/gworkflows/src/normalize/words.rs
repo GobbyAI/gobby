@@ -241,7 +241,7 @@ fn wrapper_values(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-fn assignment(word: &str) -> Option<(&str, &str)> {
+pub(crate) fn assignment(word: &str) -> Option<(&str, &str)> {
     let (key, value) = word.split_once('=')?;
     let key = key.strip_suffix('+').unwrap_or(key);
     let mut bytes = key.bytes();

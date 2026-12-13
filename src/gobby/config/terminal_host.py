@@ -47,6 +47,11 @@ class TerminalHostConfig(BaseModel):
         ge=1_000,
         description="Maximum wait for a prepared child to cross the exec-status barrier.",
     )
+    frame_attach_ack_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description="Maximum wait for the host to acknowledge a frame attachment.",
+    )
     max_attachments_per_terminal: int = Field(
         default=8,
         ge=1,

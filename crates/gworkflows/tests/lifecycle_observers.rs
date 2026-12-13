@@ -1,3 +1,5 @@
+#[path = "support/current_step.rs"]
+mod current_step;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
 #[path = "support/lifecycle_fixtures.rs"]

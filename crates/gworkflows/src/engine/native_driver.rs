@@ -601,6 +601,10 @@ impl NodeCheckoutBackend for DeliveryNode {
 struct ArgumentHelpers;
 
 impl HelperHost for ArgumentHelpers {
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
     fn has_function(&self, name: &str) -> bool {
         has_argument_helper(name)
     }

@@ -4,22 +4,25 @@ use std::sync::Arc;
 use serde_json::{Map, Value as Json};
 
 use super::sessions::{NamedDefinition, Reads};
-use super::{bind_with, call_session_helper};
+use super::{bind_with, call_session_helper, is_helper};
 use crate::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, MessageRecord, QueryFuture, SessionQueries,
     SessionRecord,
 };
 use crate::condition::value::{Dict, Value};
-use crate::condition::{Args, HelperError};
+use crate::condition::{Args, Cause, Condition, ConditionError, HelperError, HelperFuture, Scope};
 
-/// Answers no read: every case below decides before its first one.
-struct NoReads;
+#[derive(Default)]
+struct SessionQueryStub {
+    stop_signal: Option<Result<bool, HelperError>>,
+    stop_signal_reads: Vec<String>,
+}
 
 fn refused<T: Send + 'static>() -> QueryFuture<'static, T> {
     Box::pin(ready(Err(HelperError::Seam)))
 }
 
-impl SessionQueries for NoReads {
+impl SessionQueries for SessionQueryStub {
     fn session<'a>(
         &'a mut self,
         _: &'a str,
@@ -29,6 +32,10 @@ impl SessionQueries for NoReads {
     }
     fn has_pending_messages<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
         refused()
+    }
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        self.stop_signal_reads.push(session_id.to_owned());
+        Box::pin(ready(self.stop_signal.unwrap_or(Err(HelperError::Seam))))
     }
     fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
         refused()
@@ -63,7 +70,7 @@ impl SessionQueries for NoReads {
     }
 }
 
-impl AgentDefinitions for NoReads {
+impl AgentDefinitions for SessionQueryStub {
     fn session_definition<'a>(
         &'a mut self,
         _: &'a str,
@@ -97,9 +104,89 @@ fn call(name: &str, args: &Args) -> Option<Result<Value, HelperError>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("current-thread runtime");
-    let mut queries = NoReads;
+    let mut queries = SessionQueryStub::default();
     let mut reads = Reads::new(&mut queries);
     runtime.block_on(call_session_helper(&mut reads, name, args))
+}
+
+struct StopSignalScope<'a>(&'a mut SessionQueryStub);
+
+impl Scope for StopSignalScope<'_> {
+    fn variable(&self, _: &str) -> Option<Value> {
+        None
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        is_helper(name)
+    }
+
+    fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
+        Box::pin(async move {
+            let mut reads = Reads::new(self.0);
+            call_session_helper(&mut reads, name, &args)
+                .await
+                .unwrap_or(Err(HelperError::Exception))
+        })
+    }
+}
+
+async fn evaluate_stop_signal(
+    arguments: &str,
+    queries: &mut SessionQueryStub,
+) -> Result<Value, ConditionError> {
+    let source = format!("has_stop_signal({arguments})");
+    let condition = Condition::prepare(&source, &is_helper).expect("registered helper prepares");
+    condition.evaluate(&mut StopSignalScope(queries)).await
+}
+
+#[tokio::test]
+async fn stop_signal_reports_pending_and_leaves_it_pending() {
+    for (arguments, session_id, pending) in [
+        ("' exact-id '", " exact-id ", true),
+        ("session_id='acknowledged'", "acknowledged", false),
+        ("'missing'", "missing", false),
+    ] {
+        let mut queries = SessionQueryStub {
+            stop_signal: Some(Ok(pending)),
+            ..SessionQueryStub::default()
+        };
+        for _ in 0..2 {
+            let actual = evaluate_stop_signal(arguments, &mut queries).await;
+            assert!(
+                matches!(&actual, Ok(Value::Bool(value)) if *value == pending),
+                "{arguments}: expected {pending}, got {actual:?}"
+            );
+            assert_eq!(queries.stop_signal_reads.as_slice(), [session_id]);
+            queries.stop_signal_reads.clear();
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_signal_checks_argument_shape_before_reading() {
+    let mut queries = SessionQueryStub::default();
+    for arguments in ["42", "", "'id', 'extra'"] {
+        let actual = evaluate_stop_signal(arguments, &mut queries).await;
+        assert!(
+            matches!(&actual, Err(ConditionError::Deterministic(error)) if error.cause == Cause::Helper),
+            "{arguments}: expected helper error, got {actual:?}"
+        );
+        assert!(queries.stop_signal_reads.is_empty());
+    }
+    let actual = evaluate_stop_signal("None", &mut queries).await;
+    assert!(matches!(&actual, Ok(Value::Bool(false))), "got {actual:?}");
+    assert!(queries.stop_signal_reads.is_empty());
+}
+
+#[tokio::test]
+async fn stop_signal_propagates_a_read_failure() {
+    let mut queries = SessionQueryStub::default();
+    let actual = evaluate_stop_signal("'failed-read'", &mut queries).await;
+    assert!(
+        matches!(&actual, Err(ConditionError::Deterministic(error)) if error.cause == Cause::Seam),
+        "expected seam error, got {actual:?}"
+    );
+    assert_eq!(queries.stop_signal_reads.as_slice(), ["failed-read"]);
 }
 
 fn shown(result: Option<Result<Value, HelperError>>) -> Option<Result<String, HelperError>> {

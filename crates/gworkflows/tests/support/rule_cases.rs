@@ -221,6 +221,10 @@ impl CompiledRuleSource for RepositorySource<'_> {
 struct FixtureHost(Option<HelperError>);
 
 impl HelperHost for FixtureHost {
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
     fn has_function(&self, name: &str) -> bool {
         matches!(name, FIXTURE_READ | FIXTURE_READ_CURRENT)
     }

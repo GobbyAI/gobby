@@ -24,6 +24,10 @@ enum Key {
     ValuesView(usize),
 }
 
+pub(crate) fn require_hashable(value: &Value) -> Result<()> {
+    key(value).map(|_| ())
+}
+
 fn key(value: &Value) -> Result<Option<Key>> {
     Ok(match value {
         Value::None => Some(Key::None),
@@ -250,7 +254,10 @@ impl DictView {
     }
 }
 
-fn contains_equal<'a>(values: impl Iterator<Item = &'a Value>, item: &Value) -> Result<bool> {
+pub(crate) fn contains_equal<'a>(
+    values: impl Iterator<Item = &'a Value>,
+    item: &Value,
+) -> Result<bool> {
     for value in values {
         if element_eq(value, item)? {
             return Ok(true);

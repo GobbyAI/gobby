@@ -307,6 +307,245 @@ fn compaction_remote_same_path_never_reads_hub_transcript() {
     reader.finished();
 }
 
+#[cfg(unix)]
+#[test]
+fn guarded_session_transcript_settles_only_local_regular_files() {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gobby_sessions::transcripts::raw_read::TranscriptRoots;
+    use uuid::Uuid;
+
+    use crate::pipeline::compaction::SessionTranscriptReader;
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).expect("remove isolated transcript directory");
+        }
+    }
+
+    struct CountedReader<'a> {
+        reader: SessionTranscriptReader<'a>,
+        calls: AtomicUsize,
+    }
+
+    impl CompactionReader for CountedReader<'_> {
+        fn scan<'a>(
+            &'a self,
+            event: &'a HookEvent,
+            query: BoundaryQuery,
+        ) -> BoxFut<'a, Result<Option<BoundaryScan>, DispatchError>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.reader.scan(event, query)
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Observation {
+        initially_held: bool,
+        replays: Vec<(HookEventType, bool)>,
+        hold_open: bool,
+        repeat_was_empty: bool,
+        owner_calls: usize,
+    }
+
+    let directory = std::env::temp_dir().join(format!(
+        "hook-1-guarded-{}-{}",
+        std::process::id(),
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let fixture = Fixture(directory);
+    let roots = TranscriptRoots {
+        transcript_roots: std::slice::from_ref(&fixture.0),
+        archive_dir: &fixture.0,
+    };
+    let regular = fixture.0.join("regular.jsonl");
+    let target = fixture.0.join("target.jsonl");
+    let link = fixture.0.join("link.jsonl");
+    let baseline = b"{\"subtype\":\"compact_boundary\",\"uuid\":\"old\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n";
+    let appended = b"{\"subtype\":\"compact_boundary\",\"uuid\":\"new\",\"timestamp\":\"1970-01-01T00:00:01Z\"}\n";
+    fs::write(&regular, baseline).unwrap();
+    fs::write(&target, baseline).unwrap();
+    symlink(&target, &link).unwrap();
+
+    let local_machine = Uuid::from_u128(3);
+    let cases = [
+        ("regular", EpochScope::Local, &regular, Some(&regular)),
+        ("final symlink", EpochScope::Local, &link, Some(&target)),
+        (
+            "remote same path",
+            EpochScope::Remote(Uuid::from_u128(4)),
+            &regular,
+            None,
+        ),
+    ];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut actual = Vec::new();
+    for (label, scope, path, append_to) in cases {
+        let row = transcript_session_row(local_machine, path);
+        let reader = CountedReader {
+            reader: SessionTranscriptReader::new(&row, local_machine, &roots),
+            calls: AtomicUsize::new(0),
+        };
+        let mut manager = CompactionOwnership::default();
+        let hook = |kind, trigger| {
+            let mut hook = event(kind, trigger);
+            hook.data.insert("transcript_path".into(), json!(path));
+            hook
+        };
+        let clock = OffsetDateTime::UNIX_EPOCH;
+        let mut start = hook(HookEventType::SessionStart, "compact");
+        let mut settle = hook(HookEventType::BeforeAgent, "settle");
+        let mut repeat = hook(HookEventType::BeforeAgent, "repeat");
+        let result: Result<Observation, DispatchError> = runtime.block_on(async {
+            let start = manager.route(&mut start, scope, clock, &reader).await?;
+            if let Some(path) = append_to {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .unwrap()
+                    .write_all(appended)
+                    .unwrap();
+            }
+            let settle_route = manager
+                .route(&mut settle, scope, clock + Duration::seconds(1), &reader)
+                .await?;
+            let repeat_route = manager
+                .route(&mut repeat, scope, clock + Duration::seconds(2), &reader)
+                .await?;
+            Ok(Observation {
+                initially_held: start.held,
+                replays: settle_route
+                    .replays
+                    .into_iter()
+                    .map(|replay| {
+                        (
+                            replay.event_type,
+                            replay.metadata.get("_compaction_settled") == Some(&json!(true)),
+                        )
+                    })
+                    .collect(),
+                hold_open: settle.metadata.get("_compaction_hold_open") == Some(&json!(true)),
+                repeat_was_empty: repeat_route == CompactionRoute::default(),
+                owner_calls: reader.calls.load(Ordering::Relaxed),
+            })
+        });
+        actual.push((label, result));
+    }
+
+    let waiting = |owner_calls| Observation {
+        initially_held: true,
+        replays: vec![],
+        hold_open: true,
+        repeat_was_empty: true,
+        owner_calls,
+    };
+    assert_eq!(
+        actual,
+        [
+            (
+                "regular",
+                Ok(Observation {
+                    initially_held: true,
+                    replays: vec![(HookEventType::SessionStart, true)],
+                    hold_open: false,
+                    repeat_was_empty: true,
+                    owner_calls: 2,
+                }),
+            ),
+            ("final symlink", Ok(waiting(3))),
+            ("remote same path", Ok(waiting(0))),
+        ]
+    );
+}
+
+#[cfg(unix)]
+fn transcript_session_row(
+    machine_id: uuid::Uuid,
+    path: &std::path::Path,
+) -> gobby_sessions::model::SessionRow {
+    use chrono::{DateTime, Utc};
+    use gobby_sessions::model::SessionRow;
+    use uuid::Uuid;
+
+    SessionRow {
+        id: Uuid::from_u128(1),
+        external_id: "main".to_owned(),
+        machine_id,
+        source: "claude".to_owned(),
+        project_id: Uuid::from_u128(2),
+        status: None,
+        transcript_path: Some(path.to_str().unwrap().to_owned()),
+        summary_path: None,
+        summary_markdown: None,
+        handoff_markdown: None,
+        summary_source_context_hash: None,
+        summary_generation_mode: None,
+        summary_generated_at: None,
+        git_branch: None,
+        parent_session_id: None,
+        transcript_processed: None,
+        transcript_processing_failure_count: 0,
+        transcript_processing_last_error_code: None,
+        transcript_processing_last_error: None,
+        transcript_processing_last_failed_at: None,
+        reasoning_effort: None,
+        agent_depth: None,
+        spawned_by_agent_id: None,
+        workflow_name: None,
+        agent_run_id: None,
+        context_injected: None,
+        original_prompt: None,
+        usage_input_tokens: None,
+        usage_output_tokens: None,
+        usage_cache_creation_tokens: None,
+        usage_cache_read_tokens: None,
+        context_window: None,
+        context_used_tokens: None,
+        context_usage_ratio: None,
+        context_usage_source: None,
+        context_usage_confidence: None,
+        context_usage_updated_at: None,
+        last_prompt_input_tokens: None,
+        last_prompt_uncached_input_tokens: None,
+        last_prompt_cache_read_tokens: None,
+        last_prompt_cache_creation_tokens: None,
+        last_completion_output_tokens: None,
+        terminal_context: None,
+        seq_num: None,
+        model: None,
+        is_local: true,
+        had_edits: None,
+        chat_mode: None,
+        message_count: None,
+        turn_count: None,
+        tool_call_count: None,
+        last_assistant_content: None,
+        approved_tools_json: None,
+        session_type: "terminal".to_owned(),
+        sandbox_enabled: None,
+        sandbox_policy_hash: None,
+        created_at: DateTime::<Utc>::UNIX_EPOCH,
+        updated_at: DateTime::<Utc>::UNIX_EPOCH,
+        last_activity: DateTime::<Utc>::UNIX_EPOCH,
+        workspace_path: None,
+        workspace_generation: 0,
+        startup_claim_generation: 0,
+        startup_claim_owner: None,
+        startup_claim_state: "none".to_owned(),
+        status_line: None,
+        project_name: None,
+    }
+}
+
 #[test]
 fn unbound_compaction_reader_reports_typed_unavailable() {
     let delivery = event(HookEventType::SessionStart, "compact");

@@ -22,7 +22,7 @@ mod found_work;
 mod handoff_epoch;
 mod interrupt;
 mod mcp;
-mod mcp_skills;
+pub(crate) mod mcp_skills;
 mod plan;
 mod plan_markers;
 mod reads;

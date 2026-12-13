@@ -12,7 +12,7 @@ use crate::condition::helpers::{
     self, CHECKOUT_WRITE_PATHS_MATCH, assistant_response::assistant_response_text,
 };
 use crate::condition::value::{Value, truthy};
-use crate::condition::{Args, ConditionError, HelperFuture, Scope};
+use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
 use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
@@ -27,6 +27,14 @@ use super::compiled::{
 };
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
+
+#[cfg(test)]
+#[path = "pass/mcp_conditions_tests.rs"]
+mod mcp_conditions_tests;
+
+#[cfg(test)]
+#[path = "pass/tool_outcomes_tests.rs"]
+mod tool_outcomes_tests;
 
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
@@ -49,6 +57,9 @@ pub struct HelperContext<'a> {
 /// Helpers the caller binds: everything the pass itself does not answer.
 pub trait HelperHost: Send + Sync {
     fn has_function(&self, name: &str) -> bool;
+    /// Supplies the current UTC instant for rule evaluation.
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError>;
+
     /// A name the host does not bind must fail, never answer a default.
     fn call<'a>(
         &'a self,
@@ -491,6 +502,18 @@ struct PassScope<'s, 'i, 'c, B: NodeCheckoutBackend> {
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
 const ASSISTANT_RESPONSE_MATCHES_ANY: &str = "assistant_response_matches_any";
+const SKILL_LOADED: &str = "skill_loaded";
+const CONTEXT_INSTRUCTIONS: &str = "context_instructions";
+const FIRST_UNLOADED_INSTRUCTION: &str = "first_unloaded_instruction";
+const MISSING_CLAIMED_TASK_EXTRA_SKILLS: &str = "missing_claimed_task_extra_skills";
+const TIME_IN_WINDOWS: &str = "time_in_windows";
+const MCP_CALLED: &str = "mcp_called";
+const MCP_RESULT_IS_NULL: &str = "mcp_result_is_null";
+const MCP_FAILED: &str = "mcp_failed";
+const MCP_RESULT_HAS: &str = "mcp_result_has";
+const HAS_OPEN_TOOL_ERROR: &str = "has_open_tool_error";
+const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
+const TOOL_CALL_FAILED: &str = "tool_call_failed";
 
 impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
@@ -501,13 +524,55 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     fn has_function(&self, name: &str) -> bool {
         matches!(
             name,
-            IS_OPERATOR_TOOL | ASSISTANT_RESPONSE_MATCHES_ANY | CHECKOUT_WRITE_PATHS_MATCH
+            IS_OPERATOR_TOOL
+                | ASSISTANT_RESPONSE_MATCHES_ANY
+                | CHECKOUT_WRITE_PATHS_MATCH
+                | SKILL_LOADED
+                | CONTEXT_INSTRUCTIONS
+                | FIRST_UNLOADED_INSTRUCTION
+                | MISSING_CLAIMED_TASK_EXTRA_SKILLS
+                | TIME_IN_WINDOWS
+                | MCP_CALLED
+                | MCP_RESULT_IS_NULL
+                | MCP_FAILED
+                | MCP_RESULT_HAS
+                | HAS_OPEN_TOOL_ERROR
+                | TOOL_CALL_SUCCEEDED
+                | TOOL_CALL_FAILED
         ) || self.input.host.has_function(name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
         let result = match name {
             IS_OPERATOR_TOOL => self.input.tool_classes.call(&args),
+            SKILL_LOADED => helpers::skill_loaded(self.variables, &args),
+            CONTEXT_INSTRUCTIONS => {
+                helpers::instructions::context_instructions(self.variables, &args)
+            }
+            FIRST_UNLOADED_INSTRUCTION => {
+                helpers::instructions::first_unloaded_instruction(self.variables, &args)
+            }
+            MISSING_CLAIMED_TASK_EXTRA_SKILLS => {
+                helpers::instructions::missing_claimed_task_extra_skills(self.variables, &args)
+            }
+            TIME_IN_WINDOWS => {
+                helpers::time_windows::time_in_windows(&args, || self.input.host.rule_now())
+            }
+            MCP_CALLED => helpers::mcp_conditions::mcp_called(self.variables, &args),
+            MCP_RESULT_IS_NULL => {
+                helpers::mcp_conditions::mcp_result_is_null(self.variables, &args)
+            }
+            MCP_FAILED => helpers::mcp_conditions::mcp_failed(self.variables, &args),
+            MCP_RESULT_HAS => helpers::mcp_conditions::mcp_result_has(self.variables, &args),
+            HAS_OPEN_TOOL_ERROR => {
+                helpers::tool_outcomes::has_open_tool_error(self.variables, &args)
+            }
+            TOOL_CALL_SUCCEEDED | TOOL_CALL_FAILED => helpers::tool_outcomes::tool_call_matches(
+                self.input.data,
+                self.input.metadata,
+                &args,
+                name == TOOL_CALL_SUCCEEDED,
+            ),
             ASSISTANT_RESPONSE_MATCHES_ANY => {
                 let text = assistant_response_text(
                     &Json::Object(self.input.data.clone()),
