@@ -55,6 +55,11 @@ impl RuleRow {
         }
     }
 
+    #[cfg(test)]
+    fn stored_object(&self) -> Result<serde_json::Map<String, Value>, BodyUnreadable> {
+        self.body()
+    }
+
     /// The stored tags as Python's `row.tags`: a list, or `None`.
     pub fn tag_names(&self) -> impl Iterator<Item = &str> {
         self.tags
@@ -338,4 +343,40 @@ pub(crate) async fn insert_custom(
     let row = rule_row!(&row);
     touch_revision_in_pool(txn, "rules").await?;
     Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::validation;
+    use super::RuleRow;
+
+    #[test]
+    fn incomplete_stored_object_is_classified_for_writer_policy() {
+        let row = RuleRow {
+            id: "synthetic-id".into(),
+            name: "synthetic-rule".into(),
+            description: None,
+            enabled: true,
+            priority: 0,
+            source: "installed".into(),
+            tags: None,
+            project_id: None,
+            definition: Some(
+                json!({
+                    "effects": [{"type": "set_variable", "variable": "_agent_type", "value": "synthetic"}]
+                })
+                .to_string(),
+            ),
+        };
+
+        assert!(row.body().is_err());
+        let reserved = row
+            .stored_object()
+            .ok()
+            .as_ref()
+            .and_then(validation::reserved_writer);
+        assert_eq!(reserved.as_deref(), Some("_agent_type"));
+    }
 }
