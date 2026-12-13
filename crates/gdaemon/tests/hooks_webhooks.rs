@@ -4,13 +4,14 @@
 //! `src/gobby/servers/routes/mcp/webhooks.py`, the endpoint defaults in
 //! `src/gobby/config/extensions.py`, and the browser refusal in
 //! `src/gobby/servers/auth_service.py` and `src/gobby/servers/middleware/auth.py`.
-//! Both management claims stay Proxy in the compiled default until the operator's two
-//! decisions return. They form their own route family, `webhooks`, because the hooks family
-//! goes Native at a different cut. These tests route `webhooks` Native over a temporary
-//! home, so they hold the dormant native handlers to Python's answers. The list returns each
-//! configured URL verbatim, to a key caller and to a confined browser alike. The test route
-//! uses the ambient proxy, makes one attempt, follows no redirect and verifies the
-//! endpoint's certificate, as Python's default `httpx.AsyncClient` does. Its fixed public
+//! Both management claims stay Proxy in the compiled default until the family's activation.
+//! They form their own route family, `webhooks`, because the hooks family goes Native at a
+//! different cut. These tests route `webhooks` Native over a temporary home, so they hold the
+//! dormant native handlers to Python's answers. The list differs by the operator's decision:
+//! it shows only each URL's scheme, host and port, to every caller. The test route makes one
+//! attempt, follows no redirect and verifies the endpoint's certificate, as Python's default
+//! `httpx.AsyncClient` does. Unlike that client it ignores the environment's proxy, because
+//! by the operator's decision it sends through webhook delivery's transport. Its fixed public
 //! failure bodies are Python's. The exception text that Python logs is dropped, so a
 //! sentinel carried in that text appears in no log record and no file under the home. The
 //! shared front door refuses a confined browser's POST before any read or write.
@@ -60,15 +61,15 @@ const HUB_MACHINE_ID: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NOW: f64 = 1_700_000_000.0;
 
 const OK_REPLY: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{}";
-const REDIRECT_REPLY: &str = "HTTP/1.1 302 Found\r\nlocation: http://synthetic-redirect.invalid/elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+const REDIRECT_REPLY: &str =
+    "HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 const UNAVAILABLE_REPLY: &str =
     "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 
-/// Not normalized by Python: an upper-case scheme and host, an explicit default port, a dot
-/// segment, a percent-escape, a query token and a fragment (`config/url_validation.py:10-34`
-/// only strips surrounding whitespace).
-const VERBATIM_URL: &str =
-    "HTTPS://Hooks.Example.TEST:443/synthetic/../hook?token=synthetic-token&next=%2Fdone#fragment";
+/// Carries a synthetic secret in each URL part that can hold one: user info, path, query and
+/// fragment.
+const SECRET_URL: &str = "https://synthetic-user:synthetic-password@hooks.example.test:8443\
+    /synthetic-path?token=synthetic-token#synthetic-fragment";
 
 /// Resolves one synthetic key to a local identity.
 struct LocalKey {
@@ -371,19 +372,20 @@ fn temporary_home() -> tempfile::TempDir {
 }
 
 /// `list_webhooks` (webhooks.py:31-69) over a fully set endpoint and one that takes every
-/// default (`WebhookEndpointConfig`, extensions.py:48-99). Headers are never listed. The
-/// configuration is global, so a confined browser session reads the same list
-/// (`browser_route_allowed` admits GET, browser_sessions.py:81-87).
+/// default (`WebhookEndpointConfig`, extensions.py:48-99). Headers are never listed. Python
+/// lists the whole URL; here the user info, path, query and fragment stay out because each can
+/// carry a secret, and a value with no scheme and host lists as null. The configuration is
+/// global, so a confined browser session reads the same list (`browser_route_allowed` admits
+/// GET, browser_sessions.py:81-87).
 #[tokio::test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
-async fn global_list_returns_configured_url_verbatim() {
+async fn global_list_shows_only_url_scheme_host_and_port() {
     let home = temporary_home();
     let config = webhooks(
         false,
         json!([
             {
                 "name": "synthetic-webhook-full",
-                "url": VERBATIM_URL,
+                "url": SECRET_URL,
                 "events": ["pre-tool-use", "stop"],
                 "headers": {"X-Synthetic-Header": "synthetic-header-value"},
                 "timeout": 2.5,
@@ -394,6 +396,7 @@ async fn global_list_returns_configured_url_verbatim() {
                 "enabled": false,
             },
             {"name": "synthetic-webhook-minimal", "url": "http://127.0.0.1:9/minimal"},
+            {"name": "synthetic-webhook-placeholder", "url": "${SYNTHETIC_WEBHOOK_URL}"},
         ]),
     );
     let registry = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(|| NOW)));
@@ -405,7 +408,7 @@ async fn global_list_returns_configured_url_verbatim() {
         "endpoints": [
             {
                 "name": "synthetic-webhook-full",
-                "url": VERBATIM_URL,
+                "url": "https://hooks.example.test:8443",
                 "events": ["pre-tool-use", "stop"],
                 "enabled": false,
                 "can_block": true,
@@ -415,7 +418,17 @@ async fn global_list_returns_configured_url_verbatim() {
             },
             {
                 "name": "synthetic-webhook-minimal",
-                "url": "http://127.0.0.1:9/minimal",
+                "url": "http://127.0.0.1:9",
+                "events": [],
+                "enabled": true,
+                "can_block": false,
+                "fail_closed": false,
+                "timeout": 10.0,
+                "retry_count": 3,
+            },
+            {
+                "name": "synthetic-webhook-placeholder",
+                "url": null,
                 "events": [],
                 "enabled": true,
                 "can_block": false,
@@ -441,21 +454,21 @@ async fn global_list_returns_configured_url_verbatim() {
 const REDIRECT_NAME: &str = "synthetic-webhook-redirect";
 const UNAVAILABLE_NAME: &str = "synthetic-webhook-unavailable";
 
-fn proxy_answer(exchange: &Exchange) -> &'static str {
-    if exchange.request_line.contains("synthetic-redirect.invalid") {
+fn endpoint_answer(exchange: &Exchange) -> &'static str {
+    if exchange.request_line.contains("/redirect") {
         REDIRECT_REPLY
     } else {
         UNAVAILABLE_REPLY
     }
 }
 
-/// `test_webhook` (webhooks.py:71-165) sends through `httpx.AsyncClient()` with its defaults:
-/// the environment's proxy, no redirects, and one attempt. The targets are `.invalid` names,
-/// so only the proxy can answer them. A 302 and a 503 each reach the proxy once and come
-/// back as Python's failure body.
+/// The test route sends through webhook delivery's transport: one attempt, no redirect, a
+/// private address allowed, and no environment proxy. Python's route (webhooks.py:71-165)
+/// uses the environment's proxy. A 302 pointing back at the endpoint and a retryable 503
+/// each reach the endpoint once and come back as Python's failure body, and the proxy named
+/// by the environment takes no connection.
 #[test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
-fn test_route_uses_ambient_proxy_single_attempt_and_no_redirect() {
+fn test_route_uses_delivery_transport_single_attempt_and_no_redirect() {
     let proxy = Listener::bind();
     let proxy_url = format!("http://{}", proxy.local_addr().expect("the proxy address"));
     // SAFETY: nextest runs this test alone in its own process, and no other thread exists
@@ -469,20 +482,21 @@ fn test_route_uses_ambient_proxy_single_attempt_and_no_redirect() {
         }
     }
     current_thread().block_on(async move {
-        let proxy = Listener::serve(proxy, proxy_answer);
+        let proxy = Listener::serve(proxy, |_| OK_REPLY);
+        let target = Listener::serve(Listener::bind(), endpoint_answer);
         let home = temporary_home();
         let config = webhooks(
             true,
             json!([
                 {
                     "name": REDIRECT_NAME,
-                    "url": "http://synthetic-redirect.invalid/hook",
-                    "headers": {"X-Synthetic-Webhook": "proxy-check"},
+                    "url": format!("http://{}/redirect", target.addr),
+                    "headers": {"X-Synthetic-Webhook": "endpoint-header"},
                     "timeout": 5.0,
                 },
                 {
                     "name": UNAVAILABLE_NAME,
-                    "url": "http://synthetic-unavailable.invalid/hook",
+                    "url": format!("http://{}/unavailable", target.addr),
                     "timeout": 5.0,
                 },
             ]),
@@ -515,12 +529,12 @@ fn test_route_uses_ambient_proxy_single_attempt_and_no_redirect() {
                 ),
             );
         }
-        let exchanges = proxy.exchanges();
+        let exchanges = target.exchanges();
         rows.check(
-            "proxy requests, one per test and no redirect",
+            "endpoint requests, one per test and no redirect",
             json!([
-                "POST http://synthetic-redirect.invalid/hook HTTP/1.1",
-                "POST http://synthetic-unavailable.invalid/hook HTTP/1.1",
+                "POST /redirect HTTP/1.1",
+                "POST /unavailable HTTP/1.1",
             ]),
             json!(
                 exchanges
@@ -529,7 +543,8 @@ fn test_route_uses_ambient_proxy_single_attempt_and_no_redirect() {
                     .collect::<Vec<_>>()
             ),
         );
-        rows.check("proxy connections", json!(2), json!(proxy.connections()));
+        rows.check("endpoint connections", json!(2), json!(target.connections()));
+        rows.check("proxy connections", json!(0), json!(proxy.connections()));
         if let Some(first) = exchanges.first() {
             let mut payload: Value = serde_json::from_slice(&first.body).unwrap_or(Value::Null);
             let timestamp = payload
@@ -553,7 +568,7 @@ fn test_route_uses_ambient_proxy_single_attempt_and_no_redirect() {
             );
             rows.check(
                 "configured endpoint header",
-                json!("proxy-check"),
+                json!("endpoint-header"),
                 json!(first.header("x-synthetic-webhook")),
             );
         }
@@ -723,7 +738,6 @@ fn sentinel_case(
 /// raises `LocalProtocolError` after connecting, and h11's message quotes the value
 /// (`h11/_headers.py:166`). Python answers "Request failed" and logs the exception.
 #[test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 fn test_route_diagnostics_omit_request_exception_sentinel() {
     let sentinel = "webhook-request-sentinel-4b1d";
     sentinel_case(
@@ -748,7 +762,6 @@ fn test_route_diagnostics_omit_request_exception_sentinel() {
 /// exception. The sentinel is the host itself, so neither the exception text nor the URL
 /// may reach a log line.
 #[test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 fn test_route_diagnostics_omit_unexpected_exception_sentinel() {
     let sentinel = "999.431.867.255";
     sentinel_case(
@@ -769,7 +782,6 @@ fn test_route_diagnostics_omit_unexpected_exception_sentinel() {
 /// as `ConnectError`, a `RequestError` (webhooks.py:153-160). Python answers "Request failed",
 /// and no request reaches the endpoint's handler.
 #[tokio::test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 async fn test_route_rejects_untrusted_loopback_certificate() {
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
@@ -860,7 +872,6 @@ fn silent(listener: std::net::TcpListener) -> (SocketAddr, Arc<AtomicUsize>) {
 /// that never answers times out after its own timeout (1 s, the minimum, extensions.py:66-71)
 /// with one connection.
 #[tokio::test]
-#[ignore = "owed: HOOK-3 pair 15b, the native webhook routes (docs/port/record.md, found:HOOK-3)"]
 async fn test_route_fixed_failure_bodies_match_python() {
     let home = temporary_home();
     let (silent_addr, silent_connections) = silent(Listener::bind());
