@@ -14,6 +14,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::checkouts_for_machine;
+use gobby_runtime::classifier::ValidationDetectionConfig;
 use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_sessions::{fingerprint, git_blob_sha1};
@@ -22,9 +23,11 @@ use gobby_templates::{DefinitionUnread, enabled_definition};
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::{
     ClaimedTaskCarriers, FactReads, FoundWorkAssistantRow, FoundWorkLinkedTask, OwnershipReadError,
-    PathOwners, UnclaimedFoundWorkRow,
+    PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
+use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend, PathKind};
+use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -522,6 +525,31 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
         &'a self,
         _session_id: &'a str,
     ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn found_work_stop_session<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Read<StopSessionRow>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn found_work_project_metadata<'a>(
+        &'a self,
+        _project_path: &'a str,
+    ) -> BoxFut<'a, Read<Map<String, Value>>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn found_work_transcript<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Read<(TranscriptScope, Box<dyn TranscriptEvidenceReads + Send>)>> {
         Box::pin(async { Read::Unavailable })
     }
 
