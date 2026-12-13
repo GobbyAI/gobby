@@ -841,6 +841,35 @@ fn a_node_delivery_never_binds_a_hub_owned_session() -> Result<()> {
 }
 
 /// Declared pin: the driver-not-called assert passes in red; the outcome assert fails first.
+/// Python's `find_active_by_external_id` (storage/sessions/_discovery.py:74-103) passes over
+/// an ended session, however recent.
+#[test]
+fn a_live_session_names_the_project_over_a_newer_ended_one() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let ended = "22222222-3333-4444-8555-666666666666";
+    hub.session(SESSION, EXTERNAL, HUB, "claude", NODE_PROJECT)?;
+    hub.session(ended, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.batch_execute(&format!(
+        "UPDATE sessions SET status = 'active', updated_at = now() - interval '1 hour'
+             WHERE id = '{SESSION}';
+         UPDATE sessions SET status = 'closed', updated_at = now() WHERE id = '{ended}';"
+    ))?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(
+        pass.seen().map(|seen| seen.project),
+        Some(PassProject::Project(uuid(NODE_PROJECT)?))
+    );
+    Ok(())
+}
+
 #[test]
 fn a_skipped_project_allows_without_the_pass() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
