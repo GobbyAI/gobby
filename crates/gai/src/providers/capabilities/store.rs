@@ -107,15 +107,21 @@ pub(super) async fn publish(
             .map(serde_json::to_string)
             .transpose()
             .ok()?;
-        let reasoning = if model.efforts.is_some() {
+        let modalities = model
+            .input_modalities
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .ok()?;
+        let reasoning = if model.reasoning_known || model.efforts.is_some() {
             "known"
         } else {
             "unsupported"
         };
         tx.execute("INSERT INTO provider_model_capabilities \
-            (provider, canonical_model, display_name, aliases, context_length, reasoning, supported_efforts, default_effort, generation, provenance) \
-            VALUES ($1,$2,$3,$4::text::jsonb,$5,$6,$7::text::jsonb,$8,$9,$10::text::jsonb)",
-            &[&provider,&model.id,&model.display_name,&aliases,&model.context_length,&reasoning,&efforts,&model.default_effort,&generation,&model_facts]).await.ok()?;
+            (provider, canonical_model, display_name, aliases, context_length, reasoning, supported_efforts, default_effort, generation, provenance, max_output_tokens, latency_class, input_modalities) \
+            VALUES ($1,$2,$3,$4::text::jsonb,$5,$6,$7::text::jsonb,$8,$9,$10::text::jsonb,$11,$12,$13::text::jsonb)",
+            &[&provider,&model.id,&model.display_name,&aliases,&model.context_length,&reasoning,&efforts,&model.default_effort,&generation,&model_facts,&model.max_output_tokens,&model.latency_class,&modalities]).await.ok()?;
     }
     let state = if seed { "stale" } else { "ok" };
     let attempts: i32 = if seed { 0 } else { 1 };

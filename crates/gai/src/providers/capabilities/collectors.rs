@@ -7,6 +7,7 @@ use gobby_core::route_family::BoxFut;
 use serde::Serialize;
 
 pub mod agy;
+pub mod claude;
 
 /// A declared source of model facts.
 #[derive(Clone, Debug)]
@@ -23,8 +24,12 @@ pub struct CapabilityModel {
     pub display_name: String,
     pub aliases: Vec<String>,
     pub context_length: Option<i32>,
+    pub max_output_tokens: Option<i32>,
+    pub reasoning_known: bool,
     pub efforts: Option<Vec<String>>,
     pub default_effort: Option<String>,
+    pub latency_class: Option<String>,
+    pub input_modalities: Option<Vec<String>>,
     pub provenance: Option<BTreeMap<String, FactProvenance>>,
 }
 
@@ -43,8 +48,12 @@ impl CapabilityModel {
             display_name,
             aliases: Vec::new(),
             context_length: None,
+            max_output_tokens: None,
+            reasoning_known: false,
             efforts: None,
             default_effort: None,
+            latency_class: None,
+            input_modalities: None,
             provenance: None,
         }
     }

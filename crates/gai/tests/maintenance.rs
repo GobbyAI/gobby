@@ -949,34 +949,16 @@ fn claude_expected_calls(case: &Value) -> Vec<String> {
     urls
 }
 
-// The existing coordinator has no Claude documentation collector. Keep the
-// recorded source declarations but represent that absence without doing I/O.
-struct ClaudeUnavailable;
-
-impl CapabilityCollector for ClaudeUnavailable {
-    fn sources(&self) -> Vec<SourceSpec> {
-        vector("collector_claude_ok")["expect"]["result"]["snapshot"]["sources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|source| SourceSpec {
-                key: source["source_key"].as_str().unwrap().into(),
-                url: source["source_url"].as_str().map(str::to_owned),
-                required: source["required"].as_bool().unwrap(),
-            })
-            .collect()
-    }
-
-    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
-        Box::pin(async { Err(CollectorFailure { source_key: None }) })
-    }
-}
-
 fn claude_fixture_collector(
-    _fetch: ClaudeFixtureFetch,
-    _clock: DateTime<Utc>,
+    fetch: ClaudeFixtureFetch,
+    clock: DateTime<Utc>,
 ) -> Arc<dyn CapabilityCollector> {
-    Arc::new(ClaudeUnavailable)
+    Arc::new(
+        gobby_ai::providers::capabilities::collectors::claude::ClaudeCollector::new(
+            fetch,
+            Arc::new(move || clock),
+        ),
+    )
 }
 
 fn claude_coordinator(
