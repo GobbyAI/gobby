@@ -1,0 +1,678 @@
+//! The step check over the hub's stored state
+//! (`src/gobby/workflows/engine/enforcement_checks.py:529-897`).
+
+#[path = "support/driver_cases.rs"]
+pub mod driver_cases;
+#[path = "support/step_state_fixtures.rs"]
+pub mod step_state_fixtures;
+mod support;
+
+use std::sync::{Arc, Mutex};
+
+use driver_cases::event;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_sessions::variables::StepInstanceMutation;
+use gobby_workflows::condition::rule_queries::QueryFuture;
+use gobby_workflows::condition::value::Value as ConditionValue;
+use gobby_workflows::condition::{Args, HelperError, HelperFuture};
+use gobby_workflows::engine::driver::{DriverError, PassProject};
+use gobby_workflows::engine::hub_enforcement::{HubToolEnforcement, ToolRegistrations};
+use gobby_workflows::engine::lifecycle::{EnforcementInput, StepVerdict};
+use gobby_workflows::engine::pass::{HelperContext, HelperHost};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::{HookEventType, SessionSource};
+use serde_json::{Map, Value, json};
+use step_state_fixtures::seed_step_fixture;
+use support::{fixture_pool, fixture_runtime, migrated_database};
+use uuid::Uuid;
+
+const SESSION: Uuid = Uuid::from_u128(42);
+const OTHER_SESSION: Uuid = Uuid::from_u128(48);
+const PROJECT: Uuid = Uuid::from_u128(45);
+const TASK: Uuid = Uuid::from_u128(50);
+const RUN: Uuid = Uuid::from_u128(101);
+/// The agent name `seed_step_fixture` stores.
+const AGENT: &str = "synthetic-fixture";
+const COUNTS: &str = "_enforcement_denial_counts";
+
+type Answer = Result<StepVerdict, DriverError>;
+
+/// The seeded session on the isolated hub. Its pool has one free connection, so a read outside the
+/// check's own transaction would time out.
+struct Hub {
+    pool: Arc<Pool>,
+    registry: Arc<Registry>,
+    enforcement: HubToolEnforcement,
+    /// The session variables every check is given.
+    session_variables: Map<String, Value>,
+}
+
+fn with_hub(test: impl AsyncFnOnce(Hub)) {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    seed_step_fixture(db.url(), SESSION);
+    fixture_runtime().block_on(async {
+        // A pool has at least two connections; the test holds one throughout.
+        let pool = Arc::new(fixture_pool(db.url()));
+        let _held = pool.get().await.expect("hold one connection");
+        let registry = Arc::new(Registry {
+            observer: fixture_pool(db.url()),
+            answer: Mutex::new(Ok(false)),
+            locks: Mutex::default(),
+        });
+        test(Hub {
+            enforcement: HubToolEnforcement::new(pool.clone(), Arc::new(Helpers), registry.clone()),
+            pool,
+            registry,
+            session_variables: Map::new(),
+        })
+        .await;
+    });
+}
+
+/// The registered tools' one answer, and the locks the database held at each question.
+struct Registry {
+    observer: Pool,
+    answer: Mutex<Result<bool, HelperError>>,
+    locks: Mutex<Vec<Vec<String>>>,
+}
+
+impl ToolRegistrations for Registry {
+    fn is_read_only<'a>(&'a self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            let held: Result<_, TransactionError> = self
+                .observer
+                .transaction(None, async |txn| advisory_locks(txn).await)
+                .await;
+            let held = held.expect("read the held locks");
+            self.locks.lock().expect("locks").push(held);
+            *self.answer.lock().expect("answer")
+        })
+    }
+}
+
+async fn advisory_locks(txn: &Transaction<'_>) -> Result<Vec<String>, TransactionError> {
+    let rows = txn
+        .query(
+            "SELECT classid::text || ':' || objid::text FROM pg_locks
+             WHERE locktype = 'advisory' AND granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+             ORDER BY 1",
+            &[],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// `operator_session(name)` is whether the variables hold `name`.
+struct Helpers;
+
+impl HelperHost for Helpers {
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        name == "operator_session"
+    }
+
+    fn call<'a>(&'a self, context: HelperContext<'a>, _: &'a str, args: Args) -> HelperFuture<'a> {
+        let held = match args.positional.as_slice() {
+            [ConditionValue::Str(name)] => Ok(context.variables.contains_key(&**name)),
+            _ => Err(HelperError::Exception),
+        };
+        Box::pin(async move { held.map(ConditionValue::Bool) })
+    }
+}
+
+impl Hub {
+    async fn change(&self, statement: &str) {
+        self.pool
+            .get()
+            .await
+            .expect("fixture client")
+            .batch_execute(statement)
+            .await
+            .expect("change the stored state");
+    }
+
+    /// Put the session's instance on `step` of a workflow that is not installed.
+    async fn on_step(&self, step: &str, variables: Value, steps: Value) {
+        self.change(&format!(
+            "UPDATE agent_step_instances SET current_step = '{step}', variables = '{variables}'"
+        ))
+        .await;
+        self.rules(steps).await;
+    }
+
+    async fn rules(&self, steps: Value) {
+        self.pool
+            .get()
+            .await
+            .expect("fixture client")
+            .execute(
+                "UPDATE agent_step_instances SET snapshot_json = $1::text::jsonb",
+                &[&json!({"steps": steps}).to_string()],
+            )
+            .await
+            .expect("store the snapshot");
+    }
+
+    async fn add_other_session(&self) {
+        self.change(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+             SELECT '{OTHER_SESSION}', 'other-fixture', machine_id, source, project_id, 2
+             FROM sessions WHERE id = '{SESSION}'"
+        ))
+        .await;
+    }
+
+    async fn add_task(&self) {
+        self.change(&format!(
+            "INSERT INTO tasks (id, project_id, title, seq_num)
+             VALUES ('{TASK}', '{PROJECT}', 'fixture', 40)"
+        ))
+        .await;
+    }
+
+    /// A running, autonomous agent run of the session, bound to `task`.
+    async fn add_run(&self, task: Option<Uuid>) {
+        self.add_other_session().await;
+        let task = task.map_or("NULL".to_owned(), |task| format!("'{task}'"));
+        self.change(&format!(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                     prompt, status, task_id)
+             SELECT '{RUN}', machine_id, '{OTHER_SESSION}', id, 'codex', 'synthetic', 'running',
+                    {task}
+             FROM sessions WHERE id = '{SESSION}'"
+        ))
+        .await;
+    }
+
+    async fn check(&self, (tool, input): (&str, Value)) -> Answer {
+        self.check_as(Some(SESSION), (tool, input)).await
+    }
+
+    async fn check_as(&self, session_id: Option<Uuid>, (tool, input): (&str, Value)) -> Answer {
+        let classes = ToolClassPolicy::new([""; 0]);
+        let mut hook = event(SessionSource::Claude);
+        hook.event_type = HookEventType::BeforeTool;
+        self.enforcement
+            .step(EnforcementInput {
+                event: &hook,
+                session_id,
+                project: PassProject::Project(PROJECT),
+                tool_classes: &classes,
+                data: &object(json!({"tool_name": tool, "tool_input": input})),
+                variables: &self.session_variables,
+            })
+            .await
+    }
+
+    /// The reason a call is refused with, and `None` for an admitted one.
+    async fn refusal(&self, call: (&str, Value)) -> Option<String> {
+        let verdict = self.check(call).await.expect("the check answers");
+        verdict.denial.map(|denial| denial.reason)
+    }
+
+    /// The whole stored instance.
+    async fn instance(&self) -> Value {
+        let text: String = self
+            .pool
+            .get()
+            .await
+            .expect("fixture client")
+            .query_one(
+                "SELECT to_jsonb(i)::text FROM agent_step_instances i WHERE session_id = $1::text::uuid",
+                &[&SESSION.to_string()],
+            )
+            .await
+            .expect("read the instance")
+            .get(0);
+        serde_json::from_str(&text).expect("decode the instance")
+    }
+
+    /// The instance's variables without the denial counts, and the count of each target.
+    async fn variables(&self) -> (Value, Vec<(String, i64)>) {
+        let mut variables = object(self.instance().await["variables"].clone());
+        let state = variables.remove(COUNTS);
+        let counts = state.map_or_else(Map::new, |state| object(state["counts"].clone()));
+        let counts = counts
+            .iter()
+            .map(|(key, count)| {
+                let key: Value = serde_json::from_str(key).expect("decode a count's key");
+                let target = key["target"].as_str().expect("a target").to_owned();
+                (target, count.as_i64().expect("a count"))
+            })
+            .collect();
+        (Value::Object(variables), counts)
+    }
+
+    /// The result, the named tool and the reason of every audit row.
+    async fn audit(&self) -> Vec<(String, Option<String>, String)> {
+        self.pool
+            .get()
+            .await
+            .expect("fixture client")
+            .query(
+                "SELECT result, tool_name, reason FROM workflow_audit_log ORDER BY id",
+                &[],
+            )
+            .await
+            .expect("read the audit rows")
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect()
+    }
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        other => panic!("expected an object: {other}"),
+    }
+}
+
+fn proxied(target: &str, arguments: Value) -> (&'static str, Value) {
+    let (server, tool) = target.split_once(':').expect("server:tool");
+    (
+        "mcp__gobby__call_tool",
+        json!({"server_name": server, "tool_name": tool, "arguments": arguments}),
+    )
+}
+
+fn write_file() -> (&'static str, Value) {
+    ("Write", json!({"file_path": "notes.txt"}))
+}
+
+fn admitted(changes: Value) -> Answer {
+    Ok(StepVerdict {
+        denial: None,
+        changes: object(changes),
+    })
+}
+
+fn counted(target: &str, count: i64) -> (String, i64) {
+    (target.to_owned(), count)
+}
+
+fn audited(result: &str, tool: &str, reason: &str) -> (String, Option<String>, String) {
+    (result.to_owned(), Some(tool.to_owned()), reason.to_owned())
+}
+
+/// The audit row of a handler's write.
+fn written(name: &str) -> (String, Option<String>, String) {
+    let reason = format!("Set workflow variable '{name}'");
+    ("set".to_owned(), None, reason)
+}
+
+/// A first step that binds its task and refuses `Write`, then one that refuses nothing.
+fn binding_steps() -> Value {
+    json!([
+        {
+            "name": "mend",
+            "blocked_tools": ["Write"],
+            "on_mcp_success": [
+                {"server": "gobby-tasks", "tool": "claim_task", "variable": "assigned_task_id"},
+            ],
+        },
+        {"name": "polish"},
+    ])
+}
+
+/// :224-283, :682-696, :748-752: a refusal is stored, not only answered. The audit keeps the
+/// counted reason, and a count is saved with the installed defaults under the stored variables
+/// (step_instances.py:230-233). Without a run nothing is counted.
+#[test]
+fn refusals_are_counted_for_a_run_and_always_audited() {
+    with_hub(async |hub| {
+        let steps = json!([{"name": "polish", "blocked_tools": ["Write"]}]);
+        hub.on_step("polish", json!({"hue": "blue"}), steps.clone())
+            .await;
+        let definition =
+            json!({"prompts": {"agent": "fixture"}, "workflows": {"rule_selectors": {}}});
+        hub.change(&format!(
+            "INSERT INTO agent_definitions (id, name, definition_json)
+             VALUES ('{PROJECT}', '{AGENT}', '{definition}');
+             INSERT INTO agent_step_workflows (id, agent_definition_id, variables_json, steps_json)
+             VALUES ('{PROJECT}', '{PROJECT}', '{{\"hue\": \"red\", \"size\": 1}}', '{steps}')"
+        ))
+        .await;
+
+        let plain = hub.refusal(write_file()).await.expect("a refusal");
+        assert!(
+            plain.starts_with(&format!(
+                "Rule enforced by Gobby: [step-enforcement:{AGENT}/polish]\n\
+                 Tool 'Write' is blocked in the 'polish' step."
+            )),
+            "{plain}"
+        );
+        assert_eq!(hub.variables().await, (json!({"hue": "blue"}), vec![]));
+
+        hub.add_run(None).await;
+        let mut reasons = Vec::new();
+        for _ in 0..3 {
+            reasons.push(hub.refusal(write_file()).await.expect("a refusal"));
+        }
+        let third = format!(
+            "{plain}\nThe third identical denial transitioned agent run {RUN} to a terminal \
+             blocked state. The guarded step was not advanced."
+        );
+        assert_eq!(reasons, [plain.clone(), plain.clone(), third.clone()]);
+        assert_eq!(
+            hub.variables().await,
+            (
+                json!({"hue": "blue", "size": 1}),
+                vec![counted("tool:write", 3)]
+            )
+        );
+        assert_eq!(
+            hub.audit().await,
+            [&plain, &plain, &plain, &third].map(|reason| audited("block", "Write", reason))
+        );
+    });
+}
+
+/// A count that cannot be read keeps the call refused (coordinator ruling 8e9e9987).
+#[test]
+fn unreadable_count_keeps_the_refusal() {
+    with_hub(async |hub| {
+        let steps = json!([{"name": "polish", "blocked_tools": ["Write"]}]);
+        hub.on_step("polish", json!({}), steps).await;
+        hub.add_run(None).await;
+        let plain = hub.refusal(write_file()).await.expect("a refusal");
+
+        let mut variables = hub.instance().await["variables"].clone();
+        for count in variables[COUNTS]["counts"]
+            .as_object_mut()
+            .expect("the counts")
+            .values_mut()
+        {
+            *count = json!("many");
+        }
+        hub.pool
+            .get()
+            .await
+            .expect("fixture client")
+            .execute(
+                "UPDATE agent_step_instances SET variables = $1::text::jsonb",
+                &[&variables.to_string()],
+            )
+            .await
+            .expect("store an unreadable count");
+        let before = hub.instance().await;
+        assert_eq!(hub.refusal(write_file()).await, Some(plain.clone()));
+        assert_eq!(hub.instance().await, before);
+        assert_eq!(
+            hub.audit().await,
+            [&plain, &plain].map(|reason| audited("block", "Write", reason))
+        );
+    });
+}
+
+/// :320-358, :888-896: an admitted call ends the count of its own target, and leaves the instance
+/// alone when there is none.
+#[test]
+fn admitted_call_clears_its_targets_count() {
+    with_hub(async |hub| {
+        let blocking =
+            |tools: &[&str]| json!([{"name": "polish", "blocked_tools": tools, "idle": false}]);
+        hub.on_step(
+            "polish",
+            json!({"hue": "blue"}),
+            blocking(&["Edit", "Write"]),
+        )
+        .await;
+        hub.add_run(None).await;
+        let edit = || ("Edit", json!({"file_path": "notes.txt"}));
+        assert!(hub.refusal(write_file()).await.is_some());
+        assert!(hub.refusal(edit()).await.is_some());
+
+        hub.rules(blocking(&["Edit"])).await;
+        assert_eq!(hub.check(write_file()).await, admitted(json!({})));
+        assert_eq!(
+            hub.variables().await,
+            (json!({"hue": "blue"}), vec![counted("tool:edit", 1)])
+        );
+
+        hub.rules(blocking(&[])).await;
+        assert_eq!(hub.check(edit()).await, admitted(json!({})));
+        let cleared = hub.instance().await;
+        assert_eq!(cleared["variables"], json!({"hue": "blue"}));
+        assert_eq!(hub.check(edit()).await, admitted(json!({})));
+        assert_eq!(hub.instance().await, cleared);
+        assert_eq!(hub.audit().await.len(), 2);
+    });
+}
+
+/// :763-794: the run's claim of its own task is admitted outside the step's list, ends its count
+/// and is the one audited admission.
+#[test]
+fn own_claim_clears_its_count_and_is_audited() {
+    const CLAIM: &str = "gobby-tasks:claim_task";
+    with_hub(async |hub| {
+        let blocked = json!([{"name": "polish", "blocked_mcp_tools": [CLAIM]}]);
+        hub.on_step("polish", json!({}), blocked).await;
+        hub.add_task().await;
+        hub.add_run(Some(TASK)).await;
+        let claim = || proxied(CLAIM, json!({"task_id": "#40"}));
+        let refused = hub.refusal(claim()).await.expect("a refusal");
+        assert_eq!(
+            hub.variables().await,
+            (json!({}), vec![counted("mcp:gobby-tasks:claim_task", 1)])
+        );
+
+        hub.rules(json!([{"name": "polish", "allowed_mcp_tools": ["relay:look"]}]))
+            .await;
+        assert_eq!(hub.check(claim()).await, admitted(json!({})));
+        assert_eq!(hub.variables().await, (json!({}), vec![]));
+        assert_eq!(
+            hub.audit().await,
+            [
+                audited("block", CLAIM, &refused),
+                audited("allow", CLAIM, "claim_task targets this run's own task"),
+            ]
+        );
+    });
+}
+
+/// enforcement_handlers.py:118-198: a handler's writes are stored for the instance and answered
+/// for the session, with or without a run. They stand on the handler's refusal, which is audited
+/// and not counted. An admitted call also ends its target's count.
+#[test]
+fn handler_writes_are_stored_and_answered() {
+    with_hub(async |hub| {
+        let handlers = json!([{"name": "polish", "on_mcp_before": [
+            {"server": "gobby-tasks", "tool": "look", "action": "set_variable",
+             "variable": "seen", "value": "tool_input.get('task_id')"},
+            {"server": "relay", "tool": "keep", "action": "set_variable",
+             "variable": "hue", "value": "red", "when": "operator_session('hue')"},
+            {"server": "relay", "tool": "keep", "action": "block", "reason": "Not now."},
+        ]}]);
+        hub.on_step("polish", json!({"hue": "blue"}), handlers.clone())
+            .await;
+        hub.add_task().await;
+        let keep = || proxied("relay:keep", json!({}));
+        let look = || proxied("gobby-tasks:look", json!({"task_id": "#40"}));
+
+        let verdict = hub.check(keep()).await.expect("the check answers");
+        assert_eq!(verdict.changes, object(json!({"hue": "red"})));
+        let refused = verdict.denial.expect("the handler's refusal").reason;
+        assert_eq!(
+            refused,
+            format!("Rule enforced by Gobby: [step-enforcement:{AGENT}/polish]\nNot now.")
+        );
+        assert_eq!(hub.variables().await, (json!({"hue": "red"}), vec![]));
+
+        hub.add_run(None).await;
+        assert_eq!(hub.refusal(keep()).await.as_ref(), Some(&refused));
+        assert_eq!(hub.variables().await, (json!({"hue": "red"}), vec![]));
+
+        hub.rules(json!([{"name": "polish", "blocked_mcp_tools": ["gobby-tasks:look"]}]))
+            .await;
+        let blocked = hub.refusal(look()).await.expect("a refusal");
+        assert_eq!(
+            hub.variables().await.1,
+            [counted("mcp:gobby-tasks:look", 1)]
+        );
+        hub.rules(handlers).await;
+        assert_eq!(hub.check(look()).await, admitted(json!({"seen": TASK})));
+        assert_eq!(
+            hub.variables().await,
+            (json!({"hue": "red", "seen": TASK}), vec![])
+        );
+        assert_eq!(
+            hub.audit().await,
+            [
+                written("hue"),
+                audited("block", "relay:keep", &refused),
+                written("hue"),
+                audited("block", "relay:keep", &refused),
+                audited("block", "gobby-tasks:look", &blocked),
+                written("seen"),
+            ]
+        );
+    });
+}
+
+/// :596-632: an admitted exit answers the step it left early, or null, for the session alone.
+#[test]
+fn early_exit_is_answered_and_not_stored() {
+    with_hub(async |hub| {
+        let listing = |allowed: &str| json!([{"name": "polish", "allowed_mcp_tools": [allowed]}]);
+        hub.on_step("polish", json!({}), listing("relay:look"))
+            .await;
+        hub.add_run(None).await;
+        let before = hub.instance().await;
+        let exit = |arguments| proxied("gobby-agents:end_agent_run", arguments);
+        let early = hub.check(exit(json!({"blockers": ["stuck"]}))).await;
+        assert_eq!(early, admitted(json!({"_agent_early_exit_step": "polish"})));
+        assert_eq!(hub.instance().await, before);
+
+        hub.rules(listing("gobby-agents:end_agent_run")).await;
+        let before = hub.instance().await;
+        let granted = hub.check(exit(json!({}))).await;
+        assert_eq!(granted, admitted(json!({"_agent_early_exit_step": null})));
+        assert_eq!(hub.instance().await, before);
+        assert_eq!(hub.audit().await, []);
+    });
+}
+
+/// :537-540, step_binding.py:55-123: a lost task binding sends the instance back first, so the call
+/// is judged on the step that binds. The session variables name the binding, and their stale claim
+/// of it is not trusted. A check that cannot answer keeps nothing, the rewind included.
+#[test]
+fn lost_binding_is_rewound_before_the_check() {
+    with_hub(async |mut hub| {
+        hub.on_step("polish", json!({}), binding_steps()).await;
+        hub.session_variables = object(json!({
+            "assigned_task_id": TASK,
+            "claimed_tasks": {(TASK.to_string()): "#40"},
+        }));
+        let before = hub.instance().await;
+        let mut answers = Vec::new();
+        for error in [HelperError::UnavailableReader, HelperError::Deadline] {
+            *hub.registry.answer.lock().expect("answer") = Err(error);
+            answers.push(hub.check(proxied("relay:look", json!({}))).await);
+            assert_eq!(hub.instance().await, before);
+        }
+        assert_eq!(
+            answers,
+            [
+                Err(DriverError::SeamUnavailable),
+                Err(DriverError::DeadlineExceeded)
+            ]
+        );
+
+        let reason = hub.refusal(write_file()).await.expect("a refusal");
+        assert!(reason.contains("in the 'mend' step"), "{reason}");
+        assert_eq!(hub.instance().await["current_step"], "mend");
+    });
+}
+
+/// A refusal that cannot be audited is an error: neither its count nor the rewind before it stays.
+#[test]
+fn failed_audit_write_keeps_nothing() {
+    with_hub(async |hub| {
+        let bound = json!({"assigned_task_id": TASK});
+        hub.on_step("polish", bound, binding_steps()).await;
+        hub.add_run(None).await;
+        // Only the login role owns the table.
+        hub.change(
+            "RESET ROLE;
+             ALTER TABLE workflow_audit_log ADD CHECK (result <> 'block');
+             SET ROLE gobby_daemon_runtime",
+        )
+        .await;
+        let before = hub.instance().await;
+        let answer = hub.check(write_file()).await;
+        assert_eq!(answer, Err(DriverError::SeamUnavailable));
+        assert_eq!(hub.instance().await, before);
+    });
+}
+
+/// :535-539, :802-803, :951-956: the whole check holds the session's step-instance lock. A tool
+/// registered as read-only passes the step's list.
+#[test]
+fn check_holds_the_step_instance_lock() {
+    with_hub(async |hub| {
+        let steps = json!([{"name": "polish", "allowed_mcp_tools": ["relay:keep"]}]);
+        hub.on_step("polish", json!({}), steps).await;
+        let look = || proxied("relay:look", json!({}));
+        assert!(hub.refusal(look()).await.is_some());
+        *hub.registry.answer.lock().expect("answer") = Ok(true);
+        assert_eq!(hub.check(look()).await, admitted(json!({})));
+
+        let lock = StepInstanceMutation::new(SESSION);
+        let held: Result<_, TransactionError> = hub
+            .pool
+            .transaction(Some(&lock), async |txn| advisory_locks(txn).await)
+            .await;
+        let held = held.expect("read the lock");
+        assert_eq!(held.len(), 1);
+        let seen = hub.registry.locks.lock().expect("locks").clone();
+        assert_eq!(seen, [held.clone(), held]);
+    });
+}
+
+/// idle_declaration.py:145-170: an idle step admits the declaration for the caller's own session,
+/// which a reference names within the caller's project.
+#[test]
+fn idle_declaration_names_the_callers_own_session() {
+    with_hub(async |hub| {
+        let steps = json!([{"name": "polish", "idle": true, "allowed_tools": ["Read"]}]);
+        hub.on_step("polish", json!({}), steps).await;
+        hub.add_other_session().await;
+        let mut admitted = Vec::new();
+        for target in ["#1", &SESSION.to_string(), "#2", "#3", "step-fixture#1"] {
+            let input = json!({"name": "seat_idle", "value": true, "session_id": target});
+            let refusal = hub.refusal(("mcp__gobby__set_variable", input)).await;
+            admitted.push(refusal.is_none());
+        }
+        assert_eq!(admitted, [true, true, false, false, true]);
+    });
+}
+
+/// :360-376: a call is free without a session or an active step. A stored snapshot that does not
+/// validate keeps it refused (coordinator ruling 56595353).
+#[test]
+fn only_an_active_step_restricts_a_call() {
+    with_hub(async |hub| {
+        let steps = json!([{"name": "polish", "blocked_tools": ["Write"]}]);
+        hub.on_step("polish", json!({}), steps).await;
+        let mut answers = vec![hub.check_as(None, write_file()).await];
+        answers.push(hub.check_as(Some(OTHER_SESSION), write_file()).await);
+        hub.change("UPDATE agent_step_instances SET enabled = false")
+            .await;
+        answers.push(hub.check(write_file()).await);
+        hub.change("UPDATE agent_step_instances SET enabled = true, snapshot_json = '{}'")
+            .await;
+        answers.push(hub.check(write_file()).await);
+        let free = || admitted(json!({}));
+        assert_eq!(
+            answers,
+            [free(), free(), free(), Err(DriverError::InputUnavailable)]
+        );
+    });
+}
