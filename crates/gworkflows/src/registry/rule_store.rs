@@ -1,6 +1,7 @@
 //! Reads for the native rule registry.
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_templates::sync::rules::touch_revision_in_pool;
 use serde_json::Value;
 
 use crate::condition::value::{Builtin, Value as PyValue, call_builtin};
@@ -148,4 +149,46 @@ pub(crate) async fn list_live(
         out.push(rule_row!(row));
     }
     Ok(out)
+}
+
+/// The matching live project rule wins over a global rule with the same name.
+pub(crate) async fn by_name(
+    txn: &Transaction<'_>,
+    name: &str,
+    project: Option<&str>,
+) -> Result<Option<RuleRow>, ReadError> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM rule_definitions WHERE name = $1 AND deleted_at IS NULL \
+         AND (project_id::text = $2 OR project_id IS NULL) \
+         ORDER BY project_id NULLS LAST LIMIT 1"
+    );
+    match txn.query_opt(&sql, &[&name, &project]).await? {
+        Some(row) => Ok(Some(rule_row!(&row))),
+        None => Ok(None),
+    }
+}
+
+/// Publish one globally scoped HTTP-authored rule and its revision together.
+pub(crate) async fn insert_custom(
+    txn: &Transaction<'_>,
+    name: &str,
+    body: &Value,
+) -> Result<RuleRow, ReadError> {
+    let tags = body
+        .get("tags")
+        .filter(|tags| tags.as_array().is_some_and(|items| !items.is_empty()))
+        .map_or_else(|| r#"["user"]"#.to_owned(), Value::to_string);
+    let sql = format!(
+        "INSERT INTO rule_definitions \
+         (id, name, enabled, enabled_pinned, priority, definition_json, source, tags, \
+          created_at, updated_at) \
+         VALUES (gen_random_uuid(), $1, true, false, 100, $2::text::jsonb, 'custom', \
+                 $3::text::jsonb, clock_timestamp(), clock_timestamp()) RETURNING {COLUMNS}"
+    );
+    let row = txn
+        .query_one(&sql, &[&name, &body.to_string(), &tags])
+        .await?;
+    let row = rule_row!(&row);
+    touch_revision_in_pool(txn, "rules").await?;
+    Ok(row)
 }

@@ -16,6 +16,7 @@ mod rule_store;
 pub(crate) mod rules;
 mod session_tools;
 mod tools;
+mod validation;
 mod views;
 
 /// `_rule_has_drift`: whether a bundled template's body differs from the row's. A custom

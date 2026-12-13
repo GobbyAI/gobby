@@ -2,13 +2,16 @@
 
 use std::collections::BTreeSet;
 
+use axum::RequestPartsExt;
 use axum::body::{Body, to_bytes};
-use axum::extract::Request;
+use axum::extract::{Path, Request};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode as Status};
 use gobby_core::admission::{self, Admission, ListScope, Refusal, json_media_type, query_pairs};
 use gobby_core::family::FamilyContext;
+use gobby_core::postgres_pool::TransactionError;
+use gobby_templates::rule_normalization::prepare_rule_definition_for_persist;
 use serde_json::{Map, Value, json};
 
 use crate::condition::ParseCause;
@@ -16,11 +19,12 @@ use crate::condition::regex_specs::{
     NativeCompiler, RegexAdmissionError, RegexRefusal, admit_definition_regexes,
 };
 use crate::condition::value::{CmpOp, Value as PyValue, compare, py_eq, truthy};
+use crate::definitions::RuleDefinitionBody;
 use crate::normalize::python_source::parse_expression;
 use crate::templates::{Templates, ValidationRenderError};
 
 use super::rule_store::{self, BodyFilter, RuleRow};
-use super::{RuleServices, RuleServicesBag, template_update, views};
+use super::{RuleServices, RuleServicesBag, template_update, validation, views};
 
 /// The routes this slice serves.
 #[derive(Clone, Copy)]
@@ -29,6 +33,7 @@ pub(crate) enum Route {
     Tags,
     List,
     CheckCreate,
+    Get,
 }
 
 impl Route {
@@ -38,6 +43,13 @@ impl Route {
             (&Method::GET, "/api/rules/tags") => Some(Self::Tags),
             (&Method::GET, "/api/rules") => Some(Self::List),
             (&Method::POST, "/api/rules") => Some(Self::CheckCreate),
+            (&Method::GET, path)
+                if path
+                    .strip_prefix("/api/rules/")
+                    .is_some_and(|name| !name.is_empty() && !name.contains('/')) =>
+            {
+                Some(Self::Get)
+            }
             _ => None,
         }
     }
@@ -88,7 +100,7 @@ fn unprocessable(location: &[&str], kind: &str, message: &str) -> Refused {
 
 /// Serve one native rule request after gateway admission.
 pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response<Body> {
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let Some(route) = Route::matches(&parts.method, parts.uri.path()) else {
         return Refusal::not_found().into_response();
     };
@@ -106,12 +118,62 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
         Route::Groups => facets(&services.0, &parts, Facet::Groups).await,
         Route::Tags => facets(&services.0, &parts, Facet::Tags).await,
         Route::List => list(context, &services.0, &parts, &Query::of(&parts)).await,
-        Route::CheckCreate => check_create(&parts.headers, body).await,
+        Route::CheckCreate => create(context, &services.0, &parts.headers, body).await,
+        Route::Get => match parts.extract::<Path<String>>().await {
+            Ok(Path(name)) => {
+                get(
+                    &services.0,
+                    &parts,
+                    &name,
+                    Query::of(&parts).last("project_id"),
+                )
+                .await
+            }
+            Err(_) => Err(detail(Status::BAD_REQUEST, "Invalid rule name")),
+        },
     };
     reply.unwrap_or_else(|response| *response)
 }
 
-async fn check_create(headers: &HeaderMap, body: Body) -> Reply {
+async fn get(services: &RuleServices, parts: &Parts, name: &str, project: Option<&str>) -> Reply {
+    let found = admission::scoped_get(parts, || async {
+        let row = services
+            .pool()
+            .transaction(None, async |txn| {
+                rule_store::by_name(txn, name, project).await
+            })
+            .await?;
+        // A miss has no project to disclose and uses Python's rule-specific error.
+        let scope = row.as_ref().and_then(|row| row.project_id.clone());
+        Ok::<_, rule_store::ReadError>(Some((row, scope)))
+    })
+    .await
+    .map_err(lookup_refusal)?;
+    let row = found
+        .into_inner()
+        .ok_or_else(|| detail(Status::NOT_FOUND, format!("Rule '{name}' not found")))?;
+    let body = row.body().map_err(|_| {
+        detail(
+            Status::NOT_FOUND,
+            format!("Rule '{name}' has an invalid stored definition"),
+        )
+    })?;
+    let warnings = match RuleDefinitionBody::parse(&Value::Object(body.clone())) {
+        Ok(definition) => validation::dry_run(&row.name, &definition).await.warnings,
+        Err(_) => Vec::new(),
+    };
+    success(
+        Status::OK,
+        Map::from_iter([("rule".into(), views::detail(&row, &body, warnings))]),
+    )
+}
+
+async fn create(
+    context: &FamilyContext,
+    services: &RuleServices,
+    headers: &HeaderMap,
+    body: Body,
+) -> Reply {
     const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
     if !headers
@@ -157,10 +219,130 @@ async fn check_create(headers: &HeaderMap, body: Body) -> Reply {
         }
     }
 
-    Err(detail(
-        Status::NOT_IMPLEMENTED,
-        "Native rule creation is not implemented",
-    ))
+    let Some(name) = body.get("name").and_then(Value::as_str) else {
+        return Err(unprocessable(
+            &["body", "name"],
+            "missing",
+            "Field required",
+        ));
+    };
+    let parsed = RuleDefinitionBody::parse(definition)
+        .map_err(|error| detail(Status::BAD_REQUEST, format!("Validation failed: {error}")))?;
+    let definition = prepare_rule_definition_for_persist(
+        name,
+        definition.as_object().cloned().unwrap_or_default(),
+    )
+    .map_err(|message| detail(Status::BAD_REQUEST, message))?;
+    if let Some(variable) = validation::reserved_writer(&definition) {
+        return Err(detail(
+            Status::BAD_REQUEST,
+            format!("Rule effects cannot write reserved workflow variable '{variable}'"),
+        ));
+    }
+    let dry = validation::dry_run(name, &parsed).await;
+    if !dry.errors.is_empty() {
+        return Err(detail(
+            Status::BAD_REQUEST,
+            format!("Rule '{name}': {}", dry.errors.join("; ")),
+        ));
+    }
+    let body = Value::Object(definition);
+    let row = services
+        .pool()
+        .transaction(None, async |txn| {
+            if let Some(existing) = rule_store::by_name(txn, name, None).await? {
+                if existing.tag_names().any(|tag| tag == "gobby") {
+                    return Err(CreateFailure::Bundled);
+                }
+                return Err(CreateFailure::Conflict);
+            }
+            validation::check_cap(txn, name, &body).await?;
+            Ok(rule_store::insert_custom(txn, name, &body).await?)
+        })
+        .await
+        .map_err(|failure: CreateFailure| failure.refusal(name))?;
+    publish_created(context, &row.id);
+    let rule = views::detail(
+        &row,
+        body.as_object().expect("prepared rule body is an object"),
+        dry.warnings,
+    );
+    success(Status::CREATED, Map::from_iter([("rule".into(), rule)]))
+}
+
+enum CreateFailure {
+    Bundled,
+    Conflict,
+    Cap(String),
+    Store,
+}
+
+impl From<TransactionError> for CreateFailure {
+    fn from(error: TransactionError) -> Self {
+        if matches!(error, TransactionError::Server(error) if error.code().map(|code| code.code()) == Some("23505"))
+        {
+            Self::Conflict
+        } else {
+            Self::Store
+        }
+    }
+}
+
+impl From<rule_store::ReadError> for CreateFailure {
+    fn from(error: rule_store::ReadError) -> Self {
+        match error {
+            rule_store::ReadError::Database(error) => error.into(),
+            _ => Self::Store,
+        }
+    }
+}
+
+impl From<validation::CapFailure> for CreateFailure {
+    fn from(error: validation::CapFailure) -> Self {
+        match error {
+            validation::CapFailure::Refused(message) => Self::Cap(message),
+            validation::CapFailure::Store(error) => error.into(),
+        }
+    }
+}
+
+impl CreateFailure {
+    fn refusal(self, name: &str) -> Refused {
+        match self {
+            Self::Bundled => detail(
+                Status::BAD_REQUEST,
+                format!(
+                    "Rule '{name}' conflicts with a bundled gobby template. Choose a different name."
+                ),
+            ),
+            Self::Conflict => detail(Status::CONFLICT, format!("Rule '{name}' already exists")),
+            Self::Cap(message) => detail(Status::BAD_REQUEST, message),
+            Self::Store => internal_error(),
+        }
+    }
+}
+
+fn publish_created(context: &FamilyContext, id: &str) {
+    let now = time::OffsetDateTime::now_utc();
+    let micros = now.microsecond();
+    let fraction = if micros == 0 {
+        String::new()
+    } else {
+        format!(".{micros:06}")
+    };
+    let timestamp = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{fraction}+00:00",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let frame = json!({"type": "workflow_event", "event": "rule_created", "definition_id": id, "timestamp": timestamp});
+    let _ = context
+        .publisher()
+        .publish_frames(&frame, vec![frame.to_string()]);
 }
 
 fn regex_refusal(error: RegexAdmissionError) -> Refused {

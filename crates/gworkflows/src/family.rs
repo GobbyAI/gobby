@@ -25,7 +25,9 @@ impl BrowserScope for RulesScope {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
         match Route::matches(method, path)? {
             Route::CheckCreate => Some(ObjectScope::Refuse),
-            Route::Groups | Route::Tags | Route::List => Some(ObjectScope::Object { kind: "rule" }),
+            Route::Groups | Route::Tags | Route::List | Route::Get => {
+                Some(ObjectScope::Object { kind: "rule" })
+            }
         }
     }
 }
@@ -52,7 +54,8 @@ where
         Router::new()
             .route("/api/rules", handler.clone())
             .route("/api/rules/groups", handler.clone())
-            .route("/api/rules/tags", handler)
+            .route("/api/rules/tags", handler.clone())
+            .route("/api/rules/{name}", handler)
     }
 
     fn claims(&self, parts: &Parts) -> bool {
