@@ -312,7 +312,7 @@ impl NativeLifecycle {
         }
 
         // core.py:697-702.
-        let facts = eval_context::facts(event.event_type, context.base_merge_write);
+        let facts = eval_context::facts(&context);
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;

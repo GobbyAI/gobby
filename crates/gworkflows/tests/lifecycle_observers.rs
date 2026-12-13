@@ -7808,6 +7808,7 @@ mod event_preparation {
                 is_spawned_agent: false,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
                 base_merge_write: false,
+                base_merge_git_step: false,
                 config: Default::default(),
             },
             &mut pass,
@@ -8244,6 +8245,7 @@ mod eval_context {
                 is_spawned_agent: false,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
                 base_merge_write,
+                base_merge_git_step: false,
                 config,
             },
             pass,
@@ -8821,6 +8823,7 @@ mod base_merge_git_step {
     use super::*;
     use gobby_workflows::definitions::StoredRule;
 
+    const HOME: &str = "/synthetic/node";
     const ROOT: &str = "/synthetic/node/task-checkout";
     const OTHER: &str = "/synthetic/node/other-checkout";
     const INTEGRATION_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -8889,8 +8892,11 @@ mod base_merge_git_step {
                     let files = paths
                         .into_iter()
                         .map(|path| {
-                            let resolved =
-                                Path::new(ROOT).join(&path).to_string_lossy().into_owned();
+                            let resolved = match path.strip_prefix("~/") {
+                                Some(rest) => Path::new(HOME).join(rest),
+                                None => Path::new(ROOT).join(&path),
+                            };
+                            let resolved = resolved.to_string_lossy().into_owned();
                             let root = if resolved.starts_with(OTHER) {
                                 OTHER
                             } else {
@@ -8916,7 +8922,7 @@ mod base_merge_git_step {
                     return Ok(NodeReply::Files(CheckoutFacts {
                         root: ROOT.into(),
                         project_id: PROJECT.to_string(),
-                        home: "/synthetic/node".into(),
+                        home: HOME.into(),
                         temp_dir: "/synthetic/tmp".into(),
                         files,
                     }));
@@ -8936,20 +8942,25 @@ mod base_merge_git_step {
                 [verb, ..] if self.failing == Some(*verb) => None,
                 ["rev-parse", "--verify", "-q", revision] => match *revision {
                     "MERGE_HEAD" => self.merge_head,
-                    "refs/heads/fixture-integration^{commit}" | "integration^{commit}" => {
-                        Some(INTEGRATION_TIP)
-                    }
+                    "refs/heads/fixture-integration^{commit}"
+                    | "integration^{commit}"
+                    | "FETCH_HEAD^{commit}" => Some(INTEGRATION_TIP),
                     "refs/heads/fixture-landing^{commit}" | "landing^{commit}" => Some(LANDING_TIP),
                     "feature^{commit}" => Some(UNRELATED_TIP),
                     _ => None,
                 },
                 ["merge-base", "HEAD", INTEGRATION_TIP] => Some(MERGE_BASE),
                 ["status", "--porcelain", "--untracked-files=no"] => Some(self.status),
-                ["diff", "-z", "--name-only", "--cached"] => Some(self.staged),
+                ["diff", "-z", "--name-only", "--no-renames", "--cached"] => Some(self.staged),
                 ["diff", "-z", "--name-only", "--diff-filter=U"] => Some(self.conflicted),
-                ["diff", "-z", "--name-only", MERGE_BASE, INTEGRATION_TIP] => {
-                    Some("shared.txt\0incoming.txt\0")
-                }
+                [
+                    "diff",
+                    "-z",
+                    "--name-only",
+                    "--no-renames",
+                    MERGE_BASE,
+                    INTEGRATION_TIP,
+                ] => Some("shared.txt\0incoming.txt\0"),
                 _ => panic!("unexpected read-only Git request {args:?}"),
             };
             Ok(NodeReply::Git(NodeGitResult {
@@ -9030,7 +9041,6 @@ mod base_merge_git_step {
         json!({"tool_name": "Bash", "tool_input": {"command": command}})
     }
 
-    // RED: every row is false before the green.
     #[tokio::test]
     async fn admitted_merge_steps_reach_the_rules() {
         let (clean, merging, conflicted) = (
@@ -9079,7 +9089,6 @@ mod base_merge_git_step {
         assert!(refused.is_empty(), "{refused:?}");
     }
 
-    // Born passing: today's default is false.
     #[tokio::test]
     async fn other_git_steps_stay_gated() {
         let (clean, merging, conflicted) = (
@@ -9116,6 +9125,7 @@ mod base_merge_git_step {
         for (name, checkout, command) in [
             ("ref off the tips", &clean, "git merge feature"),
             ("unknown ref", &clean, "git merge fixture-unknown"),
+            ("fetched heads", &clean, "git merge FETCH_HEAD"),
             ("tracked changes", &unclean, "git merge integration"),
             ("status fails", &no_status, "git merge integration"),
             ("no merge to commit", &clean, "git commit --no-edit"),
@@ -9197,6 +9207,12 @@ mod base_merge_git_step {
                 }}),
             ),
             (
+                "own directory under a home mark",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "workdir": "~/task-checkout",
+                }}),
+            ),
+            (
                 "own directory elsewhere, relative target",
                 json!({"tool_name": "Bash", "tool_input": {
                     "command": "git -C . merge --abort", "workdir": OTHER,
@@ -9212,6 +9228,12 @@ mod base_merge_git_step {
                 "two command texts",
                 json!({"tool_name": "Bash", "command": "git status",
                     "tool_input": {"command": "git merge --abort"}}),
+            ),
+            (
+                "two command texts in the input",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "cmd": "git status",
+                }}),
             ),
         ] {
             assert!(!admitted(&merging, true, ROOT, data).await, "{name}");
@@ -9245,7 +9267,7 @@ mod base_merge_git_step {
         );
     }
 
-    // Born passing. Text outside the closed grammar is refused before any read.
+    // Text outside the closed grammar is refused before any read.
     #[tokio::test]
     async fn text_outside_the_grammar_reads_nothing() {
         for command in [
@@ -9272,8 +9294,8 @@ mod base_merge_git_step {
         }
     }
 
-    // RED: the first row only. The gate reads the final command, so it blocks in the replay alone,
-    // and only while the replay still holds the step.
+    // The gate reads the final command, so it blocks in the replay alone, and only while the
+    // replay still holds the step.
     #[tokio::test]
     async fn replay_keeps_the_step_only_behind_the_launcher() {
         const COMMIT: &str = "git commit --no-edit";
