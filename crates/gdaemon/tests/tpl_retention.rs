@@ -156,6 +156,8 @@ async fn purge(database_url: &str, epoch: i64) -> NativeOutcome {
         database_url,
         home: std::path::Path::new("/unused"),
         fence: Some(&fence),
+        family: None,
+        clock: None,
     };
     let native =
         (entry().construct)(&context).expect("construct retention against the isolated database");

@@ -1,9 +1,16 @@
 //! The agents crate: the checkouts route family for `/api/source-control/worktrees` and
 //! `/api/source-control/clones`, the one HTTP admission class its rows and the agents rows
-//! declare, and the machine effects seam gdaemon implements.
+//! declare, and the machine effects seam gdaemon implements. The agents family and the
+//! agent run domain are declared dormant.
 
 pub mod admission;
 pub mod effects;
 pub mod family;
+pub mod messaging;
+pub mod run_reads;
+pub mod run_store;
+pub mod runs;
+pub mod termination;
+pub mod turn;
 
-pub use family::{CHECKOUTS, CheckoutsFamily};
+pub use family::{AGENTS, AgentsFamily, CHECKOUTS, CheckoutsFamily};

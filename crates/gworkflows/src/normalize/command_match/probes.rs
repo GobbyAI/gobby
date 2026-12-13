@@ -18,7 +18,9 @@ use super::{
     CommandPatterns, PatternSearch, command_patterns_match_with, mask_quoted_command_boundaries,
     mask_quoted_spans, selector_subjects,
 };
-use crate::matching::patterns::{CompiledPattern, PatternRuntimeError, compile};
+use crate::matching::patterns::{
+    CompiledPattern, IncompatibleReason, PatternIncompatible, PatternRuntimeError, compile,
+};
 use crate::normalize::probe_json;
 
 const MATCHING: &str = "gobby.workflows.engine.command_matching.";
@@ -114,20 +116,35 @@ pub fn match_with_search(request: &Value, search: PatternSearch) -> Result<Value
     let command = request["command"]
         .as_str()
         .ok_or("command needs a string")?;
-    let compiled = |value: &Value| -> Result<CompiledPattern, String> {
+    let mut refused = None;
+    let mut compiled = |value: &Value| -> Result<Option<CompiledPattern>, String> {
         let text = value.as_str().ok_or("pattern needs a string")?;
-        compile(text).map_err(|error| error.to_string())
+        Ok(compile(text)
+            .map_err(|error| {
+                refused.get_or_insert(error);
+            })
+            .ok())
     };
-    let patterns: Vec<CompiledPattern> = request["patterns"]
+    let mut patterns = Vec::new();
+    for value in request["patterns"]
         .as_array()
         .ok_or("patterns need an array")?
-        .iter()
-        .map(compiled)
-        .collect::<Result<_, _>>()?;
+    {
+        patterns.extend(compiled(value)?);
+    }
     let not_pattern = match &request["not_pattern"] {
         Value::Null => None,
-        value => Some(compiled(value)?),
+        value => compiled(value)?,
     };
+    // A refused pattern, in either position, blocks and never exempts.
+    if let Some(error) = refused {
+        return Ok(json!({
+            "result": {"error": incompatible_code(error)},
+            "blocks": true,
+            "allows": false,
+            "exempted": false,
+        }));
+    }
     let negated = request["operation"] == "negated";
     let mut outcome: Result<bool, PatternRuntimeError> = Ok(false);
     let mut exempted = false;
@@ -169,6 +186,13 @@ pub fn match_with_search(request: &Value, search: PatternSearch) -> Result<Value
             "exempted": false,
         }),
     })
+}
+
+fn incompatible_code(error: PatternIncompatible) -> &'static str {
+    match error.reason {
+        IncompatibleReason::CaseInsensitiveBackreference => "case_insensitive_backreference",
+        IncompatibleReason::Engines { .. } => "incompatible",
+    }
 }
 
 fn runtime_error_code(error: PatternRuntimeError) -> &'static str {

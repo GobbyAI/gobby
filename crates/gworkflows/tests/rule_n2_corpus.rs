@@ -2,6 +2,9 @@
 mod cwd;
 #[path = "rule_n2_support/interpreters.rs"]
 mod interpreters;
+#[cfg(unix)]
+#[path = "rule_n2_support/links.rs"]
+mod links;
 #[path = "rule_n2_support/matching.rs"]
 mod matching;
 #[path = "rule_n2_support/navigation.rs"]

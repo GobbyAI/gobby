@@ -138,8 +138,8 @@ fn helper_failure(error: HelperError) -> Failure {
     }
 }
 
-struct Scripted<'s> {
-    seam: Seam<'s>,
+pub(super) struct Scripted<'s> {
+    pub(super) seam: Seam<'s>,
 }
 
 impl Scripted<'_> {
@@ -184,6 +184,7 @@ fn definition(record: &Value) -> DefinitionRecord {
         fallback_agent: text(record, "fallback_agent"),
         send_message_targets: strings(record, "send_message_targets")
             .unwrap_or_else(|| vec!["parent".to_owned()]),
+        rule_selection: Default::default(),
     }
 }
 
@@ -211,6 +212,14 @@ impl SessionQueries for Scripted<'_> {
             "has_pending_messages",
             json!({"session_id": session_id}),
             |reply| reply.as_bool().unwrap_or(false),
+        )
+    }
+
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        self.ask(
+            "has_pending_stop_signal",
+            json!({"session_id": session_id}),
+            |reply| reply.as_bool().expect("scripted boolean"),
         )
     }
 

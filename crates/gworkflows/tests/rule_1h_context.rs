@@ -1,0 +1,608 @@
+//! What the rule pass hands a bound helper: the running variables, the event and the
+//! caller's verified project path.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_workflows::condition::value::Value as ConditionValue;
+use gobby_workflows::condition::{Args, Condition, HelperError, HelperFuture, Scope};
+use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
+use gobby_workflows::engine::compiled::{
+    CompiledRuleSource, CompiledRules, FunctionNames, RevisionVector, rule_functions,
+};
+use gobby_workflows::engine::pass::{
+    HelperContext, HelperHost, Outcome, PassDriver, PassInput, PassOutcome,
+};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::seams::memory::ScriptedCheckout;
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
+use gobby_workflows::templates::Templates;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+const OBSERVE: &str = "observe_context";
+
+struct Rows(Vec<StoredRule>);
+
+impl CompiledRuleSource for Rows {
+    fn revisions(
+        &self,
+    ) -> impl Future<Output = Result<RevisionVector, DefinitionsUnavailable>> + Send {
+        std::future::ready(Ok(RevisionVector {
+            rules: 1,
+            agents: 1,
+            step_workflows: 1,
+        }))
+    }
+
+    fn load(
+        &self,
+        _triggers: &[RuleTriggerEvent],
+        _project_id: Option<Uuid>,
+    ) -> impl Future<Output = Result<Vec<StoredRule>, DefinitionsUnavailable>> + Send {
+        std::future::ready(Ok(self.0.clone()))
+    }
+}
+
+/// Records what each helper call was given.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<Value>>);
+
+impl HelperHost for Recorder {
+    fn rule_now(&self) -> Result<DateTime<Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        name == OBSERVE
+    }
+
+    fn call<'a>(
+        &'a self,
+        context: HelperContext<'a>,
+        _name: &'a str,
+        _args: Args,
+    ) -> HelperFuture<'a> {
+        self.0.lock().unwrap().push(json!({
+            "variables": context.variables,
+            "data": context.data,
+            "metadata": context.metadata,
+            "tool_input": context.tool_input,
+            "project_path": context.project_path,
+        }));
+        Box::pin(async { Ok(ConditionValue::Bool(true)) })
+    }
+}
+
+fn map(value: Value) -> Map<String, Value> {
+    value.as_object().expect("an object").clone()
+}
+
+/// Two rules: each calls the helper, and the first sets a variable between the calls.
+fn rows() -> Rows {
+    let rule = |id: u128, variable: &str| StoredRule {
+        id: Uuid::from_u128(id),
+        project_id: None,
+        name: format!("sample-{id}"),
+        priority: i32::try_from(id).expect("small id"),
+        definition: Some(json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "when": format!("{OBSERVE}()"),
+            "effects": [{"type": "set_variable", "variable": variable, "value": 7}],
+        })),
+        tags: Vec::new(),
+        source: "installed".to_owned(),
+    };
+    Rows(vec![rule(1, "sample_first"), rule(2, "sample_second")])
+}
+
+async fn observed(data: Value, project_path: Option<&str>) -> Vec<Value> {
+    let functions: FunctionNames = Arc::new(|name: &str| rule_functions(name) || name == OBSERVE);
+    let driver = PassDriver::new(CompiledRules::new(functions, Arc::new(Templates::new())));
+    let host = Recorder::default();
+    let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::new(std::iter::empty());
+    let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
+    let input = PassInput {
+        event: RuleTriggerEvent::BeforeTool,
+        project_id: None,
+        project_path,
+        data: &map(data),
+        metadata: &map(json!({"sample_meta": 1})),
+        variables: &map(json!({"sample_start": 1, "project_path": "/synthetic/variable"})),
+        is_spawned_agent: false,
+        agent: None,
+        tool_classes: &tool_classes,
+        host: &host,
+        can_rewrite_input: false,
+    };
+    driver
+        .evaluate(&rows(), &input, &mut reads)
+        .await
+        .expect("the pass completes");
+    host.0.into_inner().unwrap()
+}
+
+#[tokio::test]
+async fn a_later_helper_call_reads_variables_an_earlier_rule_set() {
+    let calls = observed(json!({"tool_name": "Sample"}), None).await;
+
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["variables"]["sample_start"], 1);
+    assert_eq!(calls[0]["variables"].get("sample_first"), None);
+    assert_eq!(calls[1]["variables"]["sample_start"], 1);
+    assert_eq!(calls[1]["variables"]["sample_first"], 7);
+}
+
+#[tokio::test]
+async fn a_helper_reads_the_event_and_its_tool_input() {
+    let calls = observed(
+        json!({"tool_name": "Sample", "tool_input": {"label": "one"}}),
+        None,
+    )
+    .await;
+
+    assert_eq!(calls[0]["data"]["tool_name"], "Sample");
+    assert_eq!(calls[0]["metadata"], json!({"sample_meta": 1}));
+    assert_eq!(calls[0]["tool_input"]["label"], "one");
+}
+
+#[tokio::test]
+async fn an_event_without_a_tool_input_object_gives_none() {
+    let calls = observed(json!({"sample_key": "text"}), None).await;
+
+    assert_eq!(calls[0]["tool_input"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_project_path_is_the_callers_and_never_a_rule_variable() {
+    let data = json!({"tool_name": "Sample"});
+    let given = observed(data.clone(), Some("/synthetic/checkout")).await;
+    let absent = observed(data, None).await;
+
+    assert_eq!(given[0]["project_path"], "/synthetic/checkout");
+    assert_eq!(absent[0]["project_path"], Value::Null);
+}
+
+fn skill_rule(id: u128, condition: Option<&str>, effects: Value) -> StoredRule {
+    let mut definition = json!({
+        "event": "before_tool",
+        "mandatory": true,
+        "effects": effects,
+    });
+    if let Some(condition) = condition {
+        definition["when"] = json!(condition);
+    }
+    StoredRule {
+        id: Uuid::from_u128(id),
+        project_id: None,
+        name: format!("instruction-fixture-{id}"),
+        priority: i32::try_from(id).expect("small id"),
+        definition: Some(definition),
+        tags: Vec::new(),
+        source: "installed".to_owned(),
+    }
+}
+
+async fn skill_pass(rules: Vec<StoredRule>, variables: &Map<String, Value>) -> PassOutcome {
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let host = Recorder::default();
+    let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::new(std::iter::empty());
+    let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
+    let input = PassInput {
+        event: RuleTriggerEvent::BeforeTool,
+        project_id: None,
+        project_path: None,
+        data: &Map::new(),
+        metadata: &Map::new(),
+        variables,
+        is_spawned_agent: false,
+        agent: None,
+        tool_classes: &tool_classes,
+        host: &host,
+        can_rewrite_input: false,
+    };
+    let outcome = driver
+        .evaluate(&Rows(rules), &input, &mut reads)
+        .await
+        .expect("instruction fixture pass completes");
+    assert!(host.0.into_inner().unwrap().is_empty());
+    outcome
+}
+
+#[derive(serde::Deserialize)]
+struct LoadedSkillCase {
+    label: String,
+    name: Value,
+    variables: Map<String, Value>,
+    mode: String,
+    python: Value,
+}
+
+#[tokio::test]
+async fn skill_loaded_matches_python_instruction_ledgers() {
+    let cases: Vec<LoadedSkillCase> =
+        serde_json::from_str(include_str!("fixtures/rule_1h/skill_loaded.json"))
+            .expect("Python skill_loaded oracle");
+    let mut mismatches = Vec::new();
+    for mut case in cases {
+        let expression = match case.mode.as_str() {
+            "positional" => "skill_loaded(variables.requested_instruction)",
+            "keyword" => "skill_loaded(name=variables.requested_instruction)",
+            "missing" => "skill_loaded()",
+            "extra" => "skill_loaded(variables.requested_instruction, None)",
+            other => panic!("Unknown fixture argument mode: {other}"),
+        };
+        case.variables
+            .insert("requested_instruction".to_owned(), case.name);
+        let rules = vec![skill_rule(
+            1,
+            None,
+            json!([
+                { "type": "set_variable", "variable": "instruction_checked", "value": true, "when": expression },
+                { "type": "block", "reason": "Instruction fixture", "when": expression },
+            ]),
+        )];
+        let outcome = skill_pass(rules, &case.variables).await;
+        let expected = match case.python.as_bool() {
+            Some(answer) => (answer, answer),
+            None => {
+                assert_eq!(case.python, "TypeError", "{}", case.label);
+                (true, false)
+            }
+        };
+        let actual = (
+            outcome.outcome == Outcome::Block,
+            outcome.eager_changes.contains_key("instruction_checked"),
+        );
+        if actual != expected {
+            mismatches.push((case.label, expected, actual));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn skill_loaded_reads_a_ledger_written_earlier_in_the_same_pass() {
+    let rules = vec![
+        skill_rule(
+            1,
+            None,
+            json!([
+                { "type": "set_variable", "variable": "loaded_skills", "value": ["fixture-spruce-v7"] },
+            ]),
+        ),
+        skill_rule(
+            2,
+            Some("skill_loaded('fixture-spruce-v7')"),
+            json!([
+                { "type": "set_variable", "variable": "instruction_checked", "value": true },
+            ]),
+        ),
+    ];
+    let outcome = skill_pass(rules, &map(json!({ "loaded_skills": [] }))).await;
+    assert_eq!(
+        outcome.eager_changes.get("instruction_checked"),
+        Some(&Value::Bool(true))
+    );
+}
+
+#[derive(Default)]
+struct StepSkillScope(Vec<(String, Args)>);
+
+impl Scope for StepSkillScope {
+    fn variable(&self, _: &str) -> Option<ConditionValue> {
+        None
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        name == "skill_loaded"
+    }
+
+    fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
+        self.0.push((name.to_owned(), args));
+        Box::pin(async { Ok(ConditionValue::Bool(true)) })
+    }
+}
+
+#[tokio::test]
+async fn skill_loaded_reaches_a_scope_that_claims_it() {
+    let condition = Condition::prepare("skill_loaded('fixture-spruce-v7')", &rule_functions)
+        .expect("registered helper prepares");
+    let mut scope = StepSkillScope::default();
+    let answer = condition.evaluate(&mut scope).await;
+    assert!(
+        matches!(&answer, Ok(ConditionValue::Bool(true))),
+        "{answer:?}"
+    );
+    let [(name, args)] = scope.0.as_slice() else {
+        panic!("expected exactly one call, got {}", scope.0.len());
+    };
+    assert_eq!(name, "skill_loaded");
+    assert!(matches!(
+        args.positional.as_slice(),
+        [ConditionValue::Str(name)] if name.as_ref() == "fixture-spruce-v7"
+    ));
+    assert!(args.keywords.is_empty());
+}
+
+struct FixedRuleClock {
+    now: Result<DateTime<Utc>, HelperError>,
+    reads: AtomicUsize,
+}
+
+impl HelperHost for FixedRuleClock {
+    fn has_function(&self, _: &str) -> bool {
+        false
+    }
+
+    fn rule_now(&self) -> Result<DateTime<Utc>, HelperError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.now
+    }
+
+    fn call<'a>(&'a self, _: HelperContext<'a>, name: &'a str, _: Args) -> HelperFuture<'a> {
+        panic!("time-window helper fell through to the host dispatcher: {name}");
+    }
+}
+
+async fn time_window_expression(
+    expression: &str,
+    windows: Value,
+    now: Result<DateTime<Utc>, HelperError>,
+) -> (Option<bool>, usize) {
+    let definitions = Rows(vec![StoredRule {
+        id: Uuid::from_u128(1),
+        project_id: None,
+        name: "fixture-window".to_owned(),
+        priority: 1,
+        definition: Some(json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "effects": [{
+                "type": "set_variable",
+                "variable": "window_answer",
+                "value": format!("False or {expression}"),
+            }],
+        })),
+        tags: Vec::new(),
+        source: "installed".to_owned(),
+    }]);
+    let driver = PassDriver::new(CompiledRules::new(
+        Arc::new(rule_functions),
+        Arc::new(Templates::new()),
+    ));
+    let clock = FixedRuleClock {
+        now,
+        reads: AtomicUsize::new(0),
+    };
+    let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::new(std::iter::empty());
+    let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
+    let input = PassInput {
+        event: RuleTriggerEvent::BeforeTool,
+        project_id: None,
+        project_path: None,
+        data: &Map::new(),
+        metadata: &Map::new(),
+        variables: &map(json!({ "windows": windows })),
+        is_spawned_agent: false,
+        agent: None,
+        tool_classes: &tool_classes,
+        host: &clock,
+        can_rewrite_input: false,
+    };
+    let pass = driver
+        .evaluate(&definitions, &input, &mut reads)
+        .await
+        .expect("time-window rule pass completes");
+    let answer = pass
+        .eager_changes
+        .get("window_answer")
+        .map(|value| value.as_bool().expect("time-window result is boolean"));
+    (answer, clock.reads.load(Ordering::Relaxed))
+}
+
+#[derive(serde::Deserialize)]
+struct TimeWindowCase {
+    label: String,
+    windows: Value,
+    instant: String,
+    python: Value,
+}
+
+fn fixed_utc(instant: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(instant)
+        .expect("explicit fixture instant")
+        .with_timezone(&Utc)
+}
+
+#[tokio::test]
+async fn time_windows_match_the_python_fixture_and_validate_before_reading_time() {
+    let cases: Vec<TimeWindowCase> =
+        serde_json::from_str(include_str!("fixtures/rule_1h/time_windows.json"))
+            .expect("Python time-window oracle");
+    for case in cases {
+        let expected = case.python.as_bool();
+        if expected.is_none() {
+            assert_eq!(case.python, "ValueError", "{}", case.label);
+        }
+        let actual = time_window_expression(
+            "time_in_windows(variables.windows)",
+            case.windows,
+            Ok(fixed_utc(&case.instant)),
+        )
+        .await;
+        assert_eq!(
+            actual,
+            (expected, usize::from(expected.is_some())),
+            "{}",
+            case.label
+        );
+    }
+}
+
+#[tokio::test]
+async fn time_windows_binds_the_rule_arguments_and_propagates_clock_errors() {
+    let windows = json!([{ "tz": "UTC", "start": "04:00", "end": "05:00" }]);
+    let now = fixed_utc("2026-11-04T04:30:00+00:00");
+    for expression in [
+        "time_in_windows()",
+        "time_in_windows(variables.windows, None)",
+        "time_in_windows(variables.windows, now=123)",
+        "time_in_windows(variables.windows, extra=None)",
+    ] {
+        assert_eq!(
+            time_window_expression(expression, windows.clone(), Ok(now)).await,
+            (None, 0),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        time_window_expression(
+            "time_in_windows(windows=variables.windows, now=None)",
+            windows.clone(),
+            Ok(now)
+        )
+        .await,
+        (Some(true), 1)
+    );
+    assert_eq!(
+        time_window_expression(
+            "time_in_windows(variables.windows)",
+            windows,
+            Err(HelperError::UnavailableReader),
+        )
+        .await,
+        (None, 1)
+    );
+}
+
+#[tokio::test]
+async fn time_windows_accepts_tuples_and_exact_iana_aliases() {
+    let now = fixed_utc("2026-11-04T10:30:00+00:00");
+    let supported = "time_in_windows(({'tz': 'US/Central', 'start': '04:00', 'end': '05:00', 'days': ('wed', 'wed')},))";
+    let case_changed =
+        "time_in_windows([{'tz': 'america/chicago', 'start': '04:00', 'end': '05:00'}])";
+    assert_eq!(
+        time_window_expression(case_changed, Value::Null, Ok(now)).await,
+        (None, 0),
+        "Rust requires the timezone key's IANA spelling"
+    );
+    assert_eq!(
+        time_window_expression(supported, Value::Null, Ok(now)).await,
+        (Some(true), 1),
+        "tuple windows and days work with an IANA alias"
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct InstructionQueueCase {
+    label: String,
+    helper: String,
+    variables: Map<String, Value>,
+    args: Vec<Value>,
+    python: Map<String, Value>,
+}
+
+#[tokio::test]
+async fn instruction_queue_matches_python_helper_results() {
+    let cases: Vec<InstructionQueueCase> =
+        serde_json::from_str(include_str!("fixtures/rule_1h/instruction_helpers.json"))
+            .expect("Python instruction helper oracle");
+    let mut mismatches = Vec::new();
+    for mut case in cases {
+        let expression = match (case.helper.as_str(), case.args.as_slice()) {
+            ("missing_claimed_task_extra_skills", []) => "missing_claimed_task_extra_skills()",
+            ("first_unloaded_instruction", [_]) => {
+                "first_unloaded_instruction(variables.instruction_argument)"
+            }
+            ("context_instructions", []) => "context_instructions()",
+            ("context_instructions", [_]) => "context_instructions(variables.instruction_argument)",
+            _ => panic!("Unknown instruction fixture shape: {}", case.label),
+        };
+        if let Some(argument) = case.args.pop() {
+            case.variables
+                .insert("instruction_argument".to_owned(), argument);
+        }
+        let rule = skill_rule(
+            1,
+            None,
+            json!([
+                { "type": "set_variable", "variable": "instruction_answer", "value": format!("False or {expression}") },
+            ]),
+        );
+        let answer = skill_pass(vec![rule], &case.variables).await;
+        let actual = answer.eager_changes.get("instruction_answer");
+        let expected = case.python.get("value");
+        if expected.is_none() {
+            assert_eq!(
+                case.python.get("error"),
+                Some(&json!("TypeError")),
+                "{}",
+                case.label
+            );
+        }
+        if actual != expected {
+            mismatches.push((case.label, expected.cloned(), actual.cloned()));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn instruction_queue_uses_ledgers_updated_in_the_same_pass() {
+    let rules = vec![
+        skill_rule(
+            1,
+            None,
+            json!([
+                { "type": "set_variable", "variable": "loaded_skills", "value": ["fixture-spruce-v7"] },
+                { "type": "set_variable", "variable": "loaded_skill_references", "value": ["fixture-spruce-v7:references/guide.md"] },
+            ]),
+        ),
+        skill_rule(
+            2,
+            None,
+            json!([
+                { "type": "set_variable", "variable": "missing_answer", "value": "False or missing_claimed_task_extra_skills()" },
+                { "type": "set_variable", "variable": "first_answer", "value": "False or first_unloaded_instruction(variables.claimed_task_extra_skills)" },
+                { "type": "set_variable", "variable": "context_answer", "value": "False or context_instructions()" },
+            ]),
+        ),
+    ];
+    let variables = map(json!({
+        "loaded_skills": [],
+        "loaded_skill_references": [],
+        "claimed_task_extra_skills": ["fixture-spruce-v7", "fixture-spruce-v7:references/guide.md", "fixture-birch-v7"],
+        "_seat_procedure": "fixture-spruce-v7",
+        "_seat_references": ["fixture-spruce-v7:references/guide.md", "fixture-elm-v7:references/guide.md"],
+    }));
+    let answer = skill_pass(rules, &variables).await;
+    assert_eq!(
+        (
+            answer.eager_changes.get("missing_answer"),
+            answer.eager_changes.get("first_answer"),
+            answer.eager_changes.get("context_answer"),
+        ),
+        (
+            Some(&json!(["fixture-birch-v7"])),
+            Some(&json!("fixture-birch-v7")),
+            Some(&json!([
+                "fixture-elm-v7:references/guide.md",
+                "fixture-birch-v7"
+            ])),
+        )
+    );
+}

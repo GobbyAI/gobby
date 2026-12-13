@@ -23,7 +23,7 @@ mod found_work;
 mod handoff_epoch;
 mod interrupt;
 mod mcp;
-mod mcp_skills;
+pub(crate) mod mcp_skills;
 mod plan;
 mod plan_markers;
 mod reads;
@@ -40,6 +40,8 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::event::HookEvent;
+
+use super::native_driver::PassRunner;
 
 pub use reads::{
     ContextConfig, ObserverReads, Read, SessionRow, TaskLink, TaskRow, VariableMutator,
@@ -97,6 +99,17 @@ pub trait Observers: Send + Sync {
         variables: &'a Map<String, Value>,
         session_id: Option<Uuid>,
     ) -> BoxFut<'a, ObserverResult>;
+
+    /// Run the commit observer with access to this delivery's checkout.
+    fn observe_commit<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        variables: &'a Map<String, Value>,
+        session_id: Option<Uuid>,
+        _pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, ObserverResult> {
+        self.observe(ObservationKind::Commit, event, variables, session_id)
+    }
 }
 
 /// The native observers over an injected read seam.
@@ -135,7 +148,7 @@ impl Observers for NativeObservers {
                 ObservationKind::Context => {
                     context::observe(reads, event, variables, session_id).await
                 }
-                ObservationKind::Commit => commit::observe(event, variables),
+                ObservationKind::Commit => commit::observe(event, variables, |_| None),
                 ObservationKind::Mcp => mcp::observe(event, variables),
                 ObservationKind::TurnPrompt => turn_prompt::observe(event),
                 ObservationKind::TaskBindings => {
@@ -148,6 +161,22 @@ impl Observers for NativeObservers {
                 ObservationKind::TaskClaim => {
                     task_claim::observe(reads, event, variables, session_id).await
                 }
+            }
+        })
+    }
+
+    fn observe_commit<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        variables: &'a Map<String, Value>,
+        session_id: Option<Uuid>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, ObserverResult> {
+        Box::pin(async move {
+            if session_id.is_some() {
+                commit::observe(event, variables, |cwd| pass.authored_merge_head(cwd))
+            } else {
+                ObserverResult::Unchanged
             }
         })
     }

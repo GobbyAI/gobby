@@ -180,7 +180,7 @@ pub(super) fn after_tool(
 }
 
 /// `_get_tool_identity` (event_utils.py:29-54).
-pub(super) fn tool_identity(data: &Map<String, Value>) -> String {
+pub(in crate::engine) fn tool_identity(data: &Map<String, Value>) -> String {
     let name = match data.get("tool_name") {
         None => String::new(),
         Some(Value::String(name)) => name.clone(),
@@ -217,16 +217,17 @@ pub(super) fn tool_identity(data: &Map<String, Value>) -> String {
     name
 }
 
+/// The nonempty tool suffix of a provider's spelling of the Gobby proxy.
+pub(in crate::engine) fn gobby_proxy_suffix(name: &str) -> Option<&str> {
+    GOBBY_PROXY_PREFIXES.into_iter().find_map(|prefix| {
+        name.strip_prefix(prefix)
+            .filter(|suffix| !suffix.is_empty())
+    })
+}
+
 /// `is_gobby_call_tool` (blocking.py:139-153), for the one name it asks about.
-fn is_gobby_call_tool(name: &str) -> bool {
-    for prefix in GOBBY_PROXY_PREFIXES {
-        if let Some(rest) = name.strip_prefix(prefix)
-            && !rest.is_empty()
-        {
-            return rest == "call_tool";
-        }
-    }
-    name == "call_tool"
+pub(in crate::engine) fn is_gobby_call_tool(name: &str) -> bool {
+    gobby_proxy_suffix(name).unwrap_or(name) == "call_tool"
 }
 
 fn non_empty(value: Option<&Value>) -> Option<&str> {

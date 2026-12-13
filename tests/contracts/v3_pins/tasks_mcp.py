@@ -3,6 +3,7 @@
 TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_list_tools_gobby_tasks.json",
     "tasks_mcp_list_tools_gobby_tasks_ops.json",
+    "tasks_mcp_list_tools_gobby_hub.json",
     "tasks_mcp_create_task_ok.json",
     "tasks_mcp_claim_task_selection_fence.json",
     "tasks_mcp_claim_fence_allowed.json",
@@ -66,6 +67,7 @@ TASKS_MCP: tuple[str, ...] = (
     "tasks_mcp_schema_find_file_overlaps.json",
     "tasks_mcp_schema_get_affected_files.json",
     "tasks_mcp_schema_get_artifacts.json",
+    "tasks_mcp_schema_list_cross_project_tasks.json",
     "tasks_mcp_schema_land_commit.json",
     "tasks_mcp_schema_reindex_tasks.json",
     "tasks_mcp_schema_set_affected_files.json",

@@ -58,6 +58,8 @@ pub(in crate::app) enum HostRecoveryOutcome {
     /// The pane was closed or replaced.
     /// Nothing is sent to the host.
     Cancelled,
+    /// The direct stream could not attach because the host is at capacity.
+    Capacity,
     /// The host refused, answered a foreign epoch, or never answered inside the budget.
     Failed,
 }
@@ -238,6 +240,9 @@ impl Workspace<LiveDaemon> {
                         // A connect that landed at or past the deadline, or a
                         // handshake the deadline cut off, is not a restore.
                         Ok(Ok(_)) | Err(_) => break HostRecoveryOutcome::Failed,
+                        Ok(Err(FrameError::AttachRefused { code })) if code == "capacity" => {
+                            break HostRecoveryOutcome::Capacity;
+                        }
                         // A definite failure has no recovery: the host moved
                         // to another image, refused, or spoke a protocol the
                         // client cannot continue on. Retrying only delays the
@@ -324,8 +329,13 @@ impl Workspace<LiveDaemon> {
                 self.host_recovery_gave_up(pane_id, &terminal_id, generation, started, "cancelled");
                 None
             }
-            HostRecoveryOutcome::Failed if !live => {
+            HostRecoveryOutcome::Capacity | HostRecoveryOutcome::Failed if !live => {
                 self.host_recovery_gave_up(pane_id, &terminal_id, generation, started, "stale");
+                None
+            }
+            HostRecoveryOutcome::Capacity => {
+                self.host_recovery_gave_up(pane_id, &terminal_id, generation, started, "capacity");
+                self.defer_capacity_attach(pane_id);
                 None
             }
             HostRecoveryOutcome::Failed => {

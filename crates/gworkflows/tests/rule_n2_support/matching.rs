@@ -1,6 +1,6 @@
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use gobby_workflows::matching::command_probes;
-use gobby_workflows::matching::patterns::{CompiledPattern, PatternRuntimeError};
+use gobby_workflows::matching::patterns::{CompiledPattern, PatternRuntimeError, compile};
 use gobby_workflows::matching::selectors::{
     RuleFacts, binds_named_definition, is_mandatory_rule, resolve_rules_for_agent,
     rule_matches_agent,
@@ -29,6 +29,8 @@ type MatchWithSearch = fn(&Value, Search) -> Value;
 const MATCH_WITH_SEARCH: Option<MatchWithSearch> = Some(|request, search| {
     command_probes::match_with_search(request, search).expect("match request")
 });
+type ExactWordForm = fn(&CompiledPattern, &str) -> bool;
+const EXACT_WORD_FORM: Option<ExactWordForm> = Some(CompiledPattern::uses_exact_word_form);
 
 /// The validated, normalized agent body, as `AgentDefinitionBody.model_validate` reads it.
 fn agent_body(raw: &Value) -> Value {
@@ -176,7 +178,7 @@ fn native_or_python(row: &Value) -> &Value {
 
 /// D48 form: the lane's copy of the waiver entries its rows cite. The entries move to
 /// docs/contracts/parity-waivers.json in the activation commit of their surface.
-fn waiver_ids() -> Vec<String> {
+pub(crate) fn waiver_ids() -> Vec<String> {
     let fixture: Value =
         serde_json::from_str(include_str!("../fixtures/rule_n2/waivers.json")).expect("waivers");
     fixture["waivers"]
@@ -303,20 +305,23 @@ fn fixed_regex_python_parity() {
         .as_array()
         .expect("fixed regex probes");
     assert_eq!(patterns.len(), 53, "fixed regex and flag inventory");
+    // Every probe of every pattern runs; a probe the handler rejects (it panics) is a
+    // mismatch of its pattern, never a skip.
+    let mut mismatches = Vec::new();
     for pattern in patterns {
         let id = pattern["id"].as_str().expect("fixed regex ID");
         let probes = pattern["probes"].as_array().expect("fixed regex contrasts");
         assert!(probes.iter().any(|probe| probe["matched"] == true), "{id}");
         assert!(probes.iter().any(|probe| probe["matched"] == false), "{id}");
-        for probe in probes {
-            assert_eq!(
-                run(&json!({"id": id, "subject": probe["subject"]})),
-                probe["matched"],
-                "{id}: {}",
-                probe["subject"]
-            );
+        let agrees = probes.iter().all(|probe| {
+            std::panic::catch_unwind(|| run(&json!({"id": id, "subject": probe["subject"]})))
+                .is_ok_and(|observed| observed == probe["matched"])
+        });
+        if !agrees {
+            mismatches.push(id);
         }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 fn exhaust_fallback(pattern: &CompiledPattern, subject: &str) -> Result<bool, PatternRuntimeError> {
@@ -372,4 +377,300 @@ fn fallback_exhaustion_preserves_block_and_denies_exemption() {
             "{operation} exhausted fallback"
         );
     }
+}
+
+/// A user pattern's `$` reads as Python's: before a final newline, in the block and the
+/// exemption direction, on both engines.
+#[test]
+fn user_pattern_end_anchor_matches_python() {
+    let run = require_handler("command_matching");
+    let fixture = matching_fixture();
+    let rows = fixture["end_anchor"].as_array().expect("end-anchor rows");
+    assert_eq!(rows.len(), 17, "recorded end-anchor rows");
+    // A row whose pattern the handler rejects (it panics) is a mismatch, never a skip.
+    let mismatches: Vec<&str> = rows
+        .iter()
+        .filter(|row| {
+            !std::panic::catch_unwind(|| observe_row(run, row))
+                .is_ok_and(|observed| observed == row["expect"])
+        })
+        .map(|row| row["id"].as_str().expect("row id"))
+        .collect();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Capture spans in UTF-8 bytes: unchanged without a final newline, ending before one.
+#[test]
+fn end_anchor_capture_spans_match_python() {
+    let fixture = matching_fixture();
+    let rows = fixture["end_anchor_spans"]
+        .as_array()
+        .expect("end-anchor span rows");
+    assert_eq!(rows.len(), 9, "recorded end-anchor span rows");
+    let mut mismatches = Vec::new();
+    for row in rows {
+        let id = row["id"].as_str().expect("row id");
+        let Ok(pattern) = compile(row["pattern"].as_str().expect("pattern")) else {
+            mismatches.push(id);
+            continue;
+        };
+        let spans = pattern
+            .captures_at(row["subject"].as_str().expect("subject"), 0)
+            .expect("search completes")
+            .map(|captures| {
+                (0..=pattern.group_count())
+                    .map(|group| {
+                        captures
+                            .span(group)
+                            .map(|span| json!([span.start, span.end]))
+                    })
+                    .collect::<Vec<_>>()
+            });
+        if json!(spans) != row["spans"] {
+            mismatches.push(id);
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A refused pattern fails closed through the matcher, as a runtime error does: it blocks as
+/// the pattern and never exempts as the exemption pattern.
+#[test]
+fn refused_backreference_blocks_and_never_exempts() {
+    let run = MATCH_WITH_SEARCH.expect("missing RULE-N2 command matcher search seam");
+    let refused = r"(?i)^printf (k)\1$";
+    for (operation, patterns, not_pattern) in [
+        ("positive", json!([refused]), Value::Null),
+        ("exemption", json!(["^printf"]), json!(refused)),
+    ] {
+        let request = json!({
+            "command": "printf kK", "operation": operation,
+            "patterns": patterns, "not_pattern": not_pattern,
+        });
+        assert_eq!(
+            run(&request, CompiledPattern::search),
+            json!({
+                "result": {"error": "case_insensitive_backreference"}, "blocks": true,
+                "allows": false, "exempted": false,
+            }),
+            "{operation}"
+        );
+    }
+}
+
+/// A pattern with a word dual form (\b or \B, or \w or \W in a bracket class inside an
+/// IGNORECASE scope) takes the exact form only on a subject holding a code point that re and
+/// the native engine read differently. An all-ASCII subject and a pattern with no dual form
+/// stay on the native form.
+#[test]
+fn exact_word_form_only_for_divergent_subjects() {
+    let uses_exact = EXACT_WORD_FORM.expect("missing RULE-N2 exact word form seam");
+    for (pattern, subject, exact) in [
+        (r"^printf a\b", "printf a\u{b2}", true),
+        (r"^printf a\B", "printf a\u{301}", true),
+        (r"^printf a\b", "printf a\u{203f}", true),
+        (r"^printf a\B", "printf a\u{200d}", true),
+        (r"^printf a\b", "printf a b\u{b2}", true),
+        (r"(?i)^printf [\w]$", "printf \u{345}", true),
+        (r"(?i)^printf [\W]$", "printf \u{345}", true),
+        (r"^printf a\b", "printf ab", false),
+        (r"^printf a\B", "printf a b", false),
+        (r"(?i)^printf [\w]$", "printf k", false),
+        (r"^printf a\b", "printf a\u{e9}", false),
+        (r"^printf \d$", "printf \u{b2}", false),
+        (r"^printf a", "printf a\u{301}", false),
+        (r"^printf X\w$", "printf X\u{b2}", false),
+        (r"^printf [\w]$", "printf \u{345}", false),
+    ] {
+        let compiled = compile(pattern).expect("pattern compiles");
+        assert_eq!(
+            uses_exact(&compiled, subject),
+            exact,
+            "{pattern} on {subject:?}"
+        );
+    }
+}
+
+/// CPython's recorded `\w` set as inclusive code point ranges. The recorder refuses a
+/// recording where `(?i)[\w]` or `(?i)[^\W]` differs from `\w`, or `(?i)[\W]` or
+/// `(?i)[^\w]` from its complement, so the one set covers the folded classes too.
+fn recorded_word_ranges() -> Vec<(u32, u32)> {
+    let fixture = matching_fixture();
+    let word_set = &fixture["word_set"][0];
+    assert_eq!(word_set["unidata_version"], "16.0.0");
+    assert_eq!(word_set["folded_classes_equal_word"], true);
+    let bound = |value: &Value| {
+        u32::try_from(value.as_u64().expect("code point")).expect("code point fits")
+    };
+    let ranges: Vec<(u32, u32)> = word_set["ranges"]
+        .as_array()
+        .expect("word ranges")
+        .iter()
+        .map(|range| (bound(&range[0]), bound(&range[1])))
+        .collect();
+    assert_eq!(ranges.len(), 771, "recorded word ranges");
+    ranges
+}
+
+fn in_ranges(ranges: &[(u32, u32)], code: u32) -> bool {
+    let index = ranges.partition_point(|&(_, end)| end < code);
+    ranges.get(index).is_some_and(|&(start, _)| start <= code)
+}
+
+fn first_mismatches(mismatches: &[String]) -> String {
+    format!(
+        "{} mismatches, first: {}",
+        mismatches.len(),
+        mismatches
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+/// The exact word form is chosen on exactly the code points where CPython's recorded `\w`
+/// and the native engine's `\w` differ, for a boundary and for an IGNORECASE word class.
+#[test]
+fn exact_word_form_covers_the_recorded_divergence() {
+    let uses_exact = EXACT_WORD_FORM.expect("missing RULE-N2 exact word form seam");
+    let ranges = recorded_word_ranges();
+    let python_word = |code: u32| in_ranges(&ranges, code);
+    let native_word = regex::Regex::new(r"\A\w\z").expect("native word class");
+    let boundary = compile(r"^a\b").expect("boundary pattern compiles");
+    let folded_class = compile(r"(?i)^[\w]$").expect("folded class pattern compiles");
+    let mut divergent = 0_usize;
+    let mut mismatches = Vec::new();
+    for point in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        let code = u32::from(point);
+        let single = point.to_string();
+        let differs = python_word(code) != native_word.is_match(&single);
+        divergent += usize::from(differs);
+        if uses_exact(&boundary, &format!("a{point}")) != differs
+            || uses_exact(&folded_class, &single) != differs
+        {
+            mismatches.push(format!("U+{code:04X}"));
+        }
+    }
+    assert_eq!(
+        divergent, 3557,
+        "code points where the two word classes differ"
+    );
+    assert!(mismatches.is_empty(), "{}", first_mismatches(&mismatches));
+}
+
+/// Each folded word class, positive or negated, reads every code point as CPython's
+/// recorded set does, so no fold partner of a divergent code point joins a class natively.
+#[test]
+fn folded_word_classes_match_the_recorded_set() {
+    let ranges = recorded_word_ranges();
+    let mut mismatches = Vec::new();
+    for (pattern, reads_word) in [
+        (r"(?i)^[\w]$", true),
+        (r"(?i)^[^\W]$", true),
+        (r"(?i)^[\W]$", false),
+        (r"(?i)^[^\w]$", false),
+    ] {
+        let compiled = compile(pattern).expect("folded class pattern compiles");
+        for point in (0..=0x10_FFFF).filter_map(char::from_u32) {
+            let code = u32::from(point);
+            let expected = in_ranges(&ranges, code) == reads_word;
+            let observed = compiled
+                .search(&point.to_string())
+                .expect("search completes");
+            if observed != expected {
+                mismatches.push(format!("{pattern}:U+{code:04X}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", first_mismatches(&mismatches));
+}
+
+/// The exact word form fails closed past the backtrack limit, as the fallback engine does:
+/// the block holds and the exemption is denied.
+#[test]
+fn exact_word_form_exhaustion_preserves_block_and_denies_exemption() {
+    let run = MATCH_WITH_SEARCH.expect("missing RULE-N2 command matcher search seam");
+    let exact = r"^printf a\b";
+    let command = "printf a\u{b2}";
+    for (operation, patterns, not_pattern, matches) in [
+        ("positive", json!([exact]), Value::Null, false),
+        ("exemption", json!(["^printf"]), json!(exact), true),
+    ] {
+        let request = json!({
+            "command": command, "operation": operation,
+            "patterns": patterns, "not_pattern": not_pattern,
+        });
+        assert_eq!(
+            run(&request, CompiledPattern::search),
+            json!({
+                "result": {"matched": matches}, "blocks": matches,
+                "allows": matches, "exempted": false,
+            }),
+            "{operation} ordinary control"
+        );
+        assert_eq!(
+            run(&request, exhaust_fallback),
+            json!({
+                "result": {"error": "backtrack_limit"}, "blocks": true,
+                "allows": false, "exempted": false,
+            }),
+            "{operation} exhausted exact form"
+        );
+    }
+}
+
+/// A user pattern reads Unicode classes, case folding and verbose mode as stdlib re does,
+/// one or more rows per audited regex category, in the block and the exemption direction.
+#[test]
+fn user_pattern_regex_categories_match_python() {
+    let run = require_handler("command_matching");
+    let fixture = matching_fixture();
+    let rows = fixture["regex_categories"]
+        .as_array()
+        .expect("regex category rows");
+    assert_eq!(rows.len(), 157, "recorded regex category rows");
+    let refused = rows
+        .iter()
+        .filter(|row| row.get("native").is_some())
+        .count();
+    assert_eq!(refused, 10, "case-insensitive backreference refusals");
+    let waivers = waiver_ids();
+    // A row whose pattern the handler rejects (it panics) is a mismatch, never a skip.
+    let mismatches: Vec<&str> = rows
+        .iter()
+        .filter(|row| match row.get("native") {
+            Some(native) => !refuses_case_insensitive_backreference(row, native, &waivers),
+            None => !std::panic::catch_unwind(|| observe_row(run, row))
+                .is_ok_and(|observed| observed == row["expect"]),
+        })
+        .map(|row| row["id"].as_str().expect("row id"))
+        .collect();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A native refusal row cites its waiver. Compiling the row's backreference pattern (its
+/// exemption pattern when it has one) fails with an error that names the reason, and the
+/// command_patterns_match entry returns that refusal, never a match or non-match value. The
+/// row's native expect is the declared refusal code, checked here as declared.
+fn refuses_case_insensitive_backreference(row: &Value, native: &Value, waivers: &[String]) -> bool {
+    const REASON: &str = "case-insensitive backreference";
+    let kwargs = &row["input"]["kwargs"];
+    let pattern = kwargs
+        .get("not_pattern")
+        .unwrap_or(&kwargs["pattern"])
+        .as_str()
+        .expect("backreference pattern");
+    let entry = command_probes::command_matching(&json!({
+        "entry": row["entry"],
+        "input": row["input"],
+        "construct": row["construct"],
+        "scan_budget": row["scan_budget"],
+    }));
+    native["expect"] == json!({"error": "case_insensitive_backreference"})
+        && native["waiver"] == "rule-engine.command-match.case-insensitive-backreference"
+        && waivers.iter().any(|id| *id == native["waiver"])
+        && compile(pattern).is_err_and(|error| error.to_string().contains(REASON))
+        && entry.is_err_and(|error| error.contains(REASON))
 }

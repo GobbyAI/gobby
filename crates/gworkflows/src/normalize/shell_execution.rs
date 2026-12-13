@@ -69,6 +69,11 @@ pub(crate) fn path_execution<B: NodeCheckoutBackend>(
     {
         return Ok(None);
     }
+    // The read stops at HEADER_LIMIT bytes and cannot tell a full read from the end of the
+    // file, so a first line with no newline inside it may be cut: judge it opaque.
+    if header.len() == HEADER_LIMIT && !header.contains(&b'\n') {
+        return Ok(Some(opaque));
+    }
     let mut interpreter = None;
     if let Some(line) = first_line.strip_prefix(b"#!") {
         let Some(name) = shebang_interpreter(line) else {

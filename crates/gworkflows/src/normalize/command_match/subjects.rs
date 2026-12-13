@@ -192,7 +192,16 @@ fn slice(chars: &[char], start: usize, end: usize) -> String {
 /// The match subjects of `command`: one per executable segment. A command the scanner
 /// cannot parse, or that has no tokens, is matched whole, the fail-closed reading.
 pub fn executable_command_subjects(command: &str, language_bodies: LanguageBodies) -> Vec<String> {
-    subjects(command, 0, None, None, language_bodies).unwrap_or_else(|_| vec![command.to_owned()])
+    try_executable_command_subjects(command, language_bodies)
+        .unwrap_or_else(|_| vec![command.to_owned()])
+}
+
+/// [`executable_command_subjects`] without its fallback for a command that cannot be read.
+pub(super) fn try_executable_command_subjects(
+    command: &str,
+    language_bodies: LanguageBodies,
+) -> Fallible<Vec<String>> {
+    subjects(command, 0, None, None, language_bodies)
 }
 
 fn subjects(

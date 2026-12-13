@@ -131,10 +131,10 @@ fn command_selects(effect: &CompiledEffect, data: &Map<String, Json>) -> bool {
     let pattern = match &effect.command_pattern {
         PatternSlot::Absent => return true,
         PatternSlot::Refused => return true,
-        PatternSlot::Ready(pattern) => pattern,
+        PatternSlot::Ready(pattern) => &**pattern,
     };
     let not_pattern = match &effect.command_not_pattern {
-        PatternSlot::Ready(pattern) => Some(pattern),
+        PatternSlot::Ready(pattern) => Some(&**pattern),
         PatternSlot::Absent | PatternSlot::Refused => None,
     };
     let patterns = CommandPatterns {

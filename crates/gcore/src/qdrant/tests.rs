@@ -790,8 +790,11 @@ fn healthz_strips_every_trailing_slash_before_joining_the_path() {
     );
 }
 
+/// The proxy variables are set only in a child run of this one test: set in this process, they
+/// would send every concurrent test's HTTP client through the recording proxy.
 #[test]
 fn healthz_bypasses_the_environment_proxy_only_for_a_credential_bearing_http_url() {
+    const CHILD: &str = "GOBBY_TEST_QDRANT_PROXY_CHILD_ORIGIN_PORT";
     const PROXY_VARS: [&str; 9] = [
         "HTTP_PROXY",
         "http_proxy",
@@ -803,51 +806,44 @@ fn healthz_bypasses_the_environment_proxy_only_for_a_credential_bearing_http_url
         "no_proxy",
         "REQUEST_METHOD",
     ];
-    let _lock = crate::config::TEST_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let saved: Vec<(&str, Option<std::ffi::OsString>)> = PROXY_VARS
-        .iter()
-        .map(|name| (*name, std::env::var_os(name)))
-        .collect();
+    if let Some(origin_port) = std::env::var_os(CHILD) {
+        let origin_port = origin_port.to_string_lossy();
+        let urls = [
+            format!("http://sentinel-user:sentinel-pass-91ab@127.0.0.1:{origin_port}/"),
+            format!("http://127.0.0.1:{origin_port}/?k=sentinel-query-3d"),
+            format!("http://127.0.0.1:{origin_port}/"),
+        ];
+        let answered = urls
+            .iter()
+            .all(|url| healthz(url, Duration::from_secs(5)).is_ok_and(|s| s.as_u16() == 200));
+        std::process::exit(if answered { 0 } else { 3 });
+    }
     let (origin_port, origin) = recording_listener();
     let (proxy_port, proxy) = recording_listener();
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
-    // SAFETY: env mutation is serialized through TEST_ENV_LOCK and restored before the lock is
-    // released.
-    unsafe {
+    let status = std::env::current_exe().and_then(|exe| {
+        let mut child = std::process::Command::new(exe);
         for name in PROXY_VARS {
-            std::env::remove_var(name);
+            child.env_remove(name);
         }
-        std::env::set_var("HTTP_PROXY", &proxy_url);
-        std::env::set_var("http_proxy", &proxy_url);
-    }
-    let urls = [
-        format!("http://sentinel-user:sentinel-pass-91ab@127.0.0.1:{origin_port}/"),
-        format!("http://127.0.0.1:{origin_port}/?k=sentinel-query-3d"),
-        format!("http://127.0.0.1:{origin_port}/"),
-    ];
-    let statuses: Vec<Option<u16>> = urls
-        .iter()
-        .map(|url| {
-            healthz(url, Duration::from_secs(5))
-                .map(|s| s.as_u16())
-                .ok()
-        })
-        .collect();
-    // SAFETY: still holding TEST_ENV_LOCK; restores the original values.
-    unsafe {
-        for (name, value) in saved {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-    }
+        child
+            .args([
+                "--exact",
+                "qdrant::tests::healthz_bypasses_the_environment_proxy_only_for_a_credential_bearing_http_url",
+                "--nocapture",
+            ])
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env(CHILD, origin_port.to_string())
+            .status()
+    });
     let origin_requests = recorded(&origin);
     let proxy_requests = recorded(&proxy);
 
-    assert_eq!(statuses, [Some(200); 3], "each probe answers 200");
+    assert!(
+        status.is_ok_and(|status| status.success()),
+        "each probe in the child answers 200"
+    );
     assert_eq!(
         origin_requests.len(),
         2,

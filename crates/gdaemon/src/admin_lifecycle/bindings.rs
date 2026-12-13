@@ -1,11 +1,10 @@
-//! The bindings of the admin ports that read the worker, and the native cookie binding.
+//! The bindings of the admin ports that read the worker.
 //!
 //! Each worker binding fails closed: an answer it cannot read, a missed wait and a worker that
 //! is not serving are all [`PortUnavailable`], the typed 503, and never an admission.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::header::COOKIE;
@@ -14,7 +13,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use gobby_core::admission::Admission;
 use gobby_core::break_glass;
 use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper_util::client::legacy::Client;
@@ -25,11 +23,10 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use super::admission::Caller;
 use super::ports::{
-    CookiePort, ManagedActivationPort, ManagedRequest, ManagedVerdict, Notice, NoticePort,
-    PortUnavailable, ProtectedRunsPort, StartProofPort,
+    ManagedActivationPort, ManagedRequest, ManagedVerdict, Notice, NoticePort, PortUnavailable,
+    ProtectedRunsPort, StartProofPort,
 };
 use crate::front_door::admission::SIGNED_HEADERS;
-use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::lifecycle::stop::budget::NOTICE;
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_handshake::WorkerChannel;
@@ -55,31 +52,6 @@ const PROOF_LATE: &str = "start proof did not finish within 60s";
 const PROOF_MISSED: &str =
     "start proof call was written and missed its 1s wait; the worker is retired";
 const PROOF_CLOSED: &str = "start proof is unavailable: the worker channel is closed or stopping";
-
-/// The class A cookie, read by the front door's own verifier.
-pub struct SessionCookies(Option<Arc<SessionCookieVerifier>>);
-
-impl SessionCookies {
-    pub fn new(verifier: Option<Arc<SessionCookieVerifier>>) -> Self {
-        Self(verifier)
-    }
-}
-
-impl CookiePort for SessionCookies {
-    fn session_live(&self, cookie: &str) -> BoxFuture<'_, Result<bool, PortUnavailable>> {
-        let cookie = cookie.to_owned();
-        Box::pin(async move {
-            let verifier = self.0.as_ref().ok_or(PortUnavailable)?;
-            match verifier.verify(&cookie).await {
-                Admission::Admitted(_) => Ok(true),
-                Admission::Rejected(refusal) if refusal.status == StatusCode::UNAUTHORIZED => {
-                    Ok(false)
-                }
-                _ => Err(PortUnavailable),
-            }
-        })
-    }
-}
 
 /// Managed activation, decided by the worker's `admit_managed_activation`.
 pub struct WorkerManagedActivation<C = WorkerLink>(WorkerOps<C>);

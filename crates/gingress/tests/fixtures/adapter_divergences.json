@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "scope": "HOOK-ADAPT-1",
+  "note": "D48 lane-local accounting; D84 reserves live waiver entries, corpus citations and ledger changes for activation. Historical recordings remain unchanged.",
+  "entries": [
+    {
+      "id": "codex-model-request-retirement",
+      "decision": "docs/port/rulings.md#ruling-44",
+      "python_answer": "The recorded model-request hook events and replies are present.",
+      "native_answer": "The two retired hook events are absent from the capability contract; their recordings are retained for activation accounting.",
+      "adapter_cases": [
+        "codex-in-PreModelRequest",
+        "codex-in-PostModelRequest",
+        "codex-out-PreModelRequest",
+        "codex-out-PostModelRequest"
+      ],
+      "pipeline_cases": [
+        "codex-pre-model-request",
+        "codex-post-model-request"
+      ]
+    },
+    {
+      "id": "observer-rendering-policy",
+      "decision": "docs/port/rulings.md#ruling-44",
+      "python_answer": "Provider observer responses use the historical rendering.",
+      "native_answer": "Observer rendering follows the approved observation-only policy and preserves supported context.",
+      "recorded_cases": [],
+      "synthetic_coverage": [
+        "claude_decisions_keep_native_shape"
+      ],
+      "synthetic_case_ids": [
+        "claude-r44-post-tool-use-block",
+        "claude-r44-post-tool-use-failure-block",
+        "claude-r44-post-tool-batch-block",
+        "claude-r44-pre-compact-block",
+        "claude-r44-post-compact-block",
+        "claude-r44-subagent-start-block",
+        "claude-r44-subagent-stop-block",
+        "claude-r44-post-model-switch-block"
+      ],
+      "codex_coverage": "Static renderer review plus ordinary context routing; no recorded outbound vector changed.",
+      "ordinary_context_coverage": [
+        "codex_context_degradation_matches_python"
+      ]
+    },
+    {
+      "id": "admitted-origin",
+      "decision": "HOOK-ADAPT-1 plan.md Q6; gobby_core::hook_ledger::EpochScope",
+      "python_answer": "The historical delivery scope accepts remote machine strings.",
+      "native_answer": "Admission uses the typed machine identity and refuses when the hub identity is unavailable.",
+      "recorded_cases": []
+    },
+    {
+      "id": "claude-spill-notices",
+      "decision": "HOOK-ADAPT-1 Dec 4 ruling 3",
+      "python_answer": "Historical spill-notice path forms are retained in recordings.",
+      "native_answer": "The approved native notice contract uses slash-absolute paths and preserves remote notices without a local read.",
+      "recorded_cases": [],
+      "synthetic_coverage": [
+        "site_row_20_claude_node_skips_spill"
+      ]
+    }
+  ]
+}

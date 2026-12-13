@@ -5,12 +5,11 @@ use serde_json::{Map, Value};
 
 use crate::event::{HookDecision, HookResponse};
 
-use super::super::pass::{BlockGate, Outcome};
+use super::super::pass::{BlockGate, GATE_HEADER, Outcome};
 use super::recovery::Override;
 
 /// `HANDOFF_TURN_END_PENDING_VARIABLE` (reserved_variables.py:17).
 const HANDOFF_TURN_END_PENDING: &str = "_handoff_turn_end_pending";
-const GATE_HEADER: &str = "Rule enforced by Gobby: ";
 
 /// The final decision inputs: the hardcoded override, the gates that survived, and the
 /// lifecycle's own `mcp_call`s, which precede the pass's (core.py:403-405).

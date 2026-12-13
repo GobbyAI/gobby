@@ -22,6 +22,7 @@ const AGENT_CONTEXT_KEYS: [&str; 2] = ["agent_id", "subagent_id"];
 pub(super) struct State {
     pub(super) vars: Map<String, Value>,
     pub(super) eager: Map<String, Value>,
+    pub(super) step_baseline: Map<String, Value>,
     /// The task id the claim observer saw (observers.py:256), for the persistence fence.
     pub(super) observed_claim: Option<String>,
     context: String,
@@ -32,6 +33,7 @@ impl State {
         Self {
             vars,
             eager: Map::new(),
+            step_baseline: Map::new(),
             observed_claim: None,
             context: agent_context_key(data),
         }
@@ -161,7 +163,7 @@ impl State {
 }
 
 /// `agent_context_key` (block_batching.py:38-44).
-fn agent_context_key(data: &Map<String, Value>) -> String {
+pub(in crate::engine) fn agent_context_key(data: &Map<String, Value>) -> String {
     AGENT_CONTEXT_KEYS
         .iter()
         .filter_map(|key| data.get(*key).and_then(Value::as_str))
@@ -171,7 +173,7 @@ fn agent_context_key(data: &Map<String, Value>) -> String {
 }
 
 /// Python truthiness of a JSON value.
-pub(super) fn truthy(value: Option<&Value>) -> bool {
+pub(in crate::engine) fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,

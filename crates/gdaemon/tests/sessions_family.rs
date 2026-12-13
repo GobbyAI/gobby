@@ -619,6 +619,11 @@ fn registered_handoff_tools_default_to_proxy_before_their_cuts() -> anyhow::Resu
 
     with_sessions_hub(async |_, pool, _, _| {
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
@@ -1853,6 +1858,64 @@ fn variables_match_coercion_defaults_and_task_refs() -> anyhow::Result<()> {
     })
 }
 
+#[test]
+fn variables_full_layered_map_preserves_literal_key_and_null() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, pool, _, _| {
+        let client = pool.get().await?;
+        client.batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+             VALUES ('{SESSION}', 'full-variable-map', '{MACHINE}', 'codex', '{PROJECT}', 1);
+             INSERT INTO session_variable_defaults (id, project_id, name, default_value)
+             VALUES (gen_random_uuid(), NULL, 'global_only', 'true'),
+                    (gen_random_uuid(), '{PROJECT}', 'project_only', '42'),
+                    (gen_random_uuid(), NULL, 'project_wins', '\"global\"'),
+                    (gen_random_uuid(), '{PROJECT}', 'project_wins', '\"project\"'),
+                    (gen_random_uuid(), NULL, 'stored_null', '\"default\"'),
+                    (gen_random_uuid(), '{FOREIGN_PROJECT}', 'foreign_only', 'true');
+             INSERT INTO session_variables (session_id, variables)
+             VALUES ('{SESSION}', '{{\"stored_null\":null,\"literal.dot\":\"literal\",\"literal\":{{\"dot\":\"nested\"}}}}');"
+        )).await?;
+        drop(client);
+        let expected = json!({
+            "global_only": true,
+            "project_only": 42,
+            "project_wins": "project",
+            "stored_null": null,
+            "literal.dot": "literal",
+            "literal": {"dot": "nested"},
+        });
+        let actual = elected_request(
+            door,
+            &json!({"request": {
+                "method": "POST",
+                "path": format!("/api/sessions/{SESSION}/variables/get"),
+                "headers": {},
+                "body": {"brief": false},
+            }}),
+            Some(("authorization", API_KEY)),
+        )
+        .await;
+        assert_eq!(
+            actual,
+            (
+                200,
+                json!({
+                    "success": true, "session_id": SESSION, "variables": expected, "scope": "session",
+                })
+            )
+        );
+
+        let id = uuid::Uuid::parse_str(SESSION)?;
+        let full = pool
+            .transaction(None, async |txn| {
+                gobby_sessions::variables::full_layered_variables(txn, id).await
+            })
+            .await?;
+        assert_eq!(Value::Object(full), expected);
+        Ok(())
+    })
+}
+
 async fn wait_for_variable_lock(txn: &deadpool_postgres::Transaction<'_>) -> anyhow::Result<i32> {
     loop {
         let waiter = txn
@@ -2111,6 +2174,11 @@ fn claim_hold_and_release_require_owner() -> anyhow::Result<()> {
              UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{RUN_BOUND}';"
         )).await?;
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
@@ -2365,6 +2433,11 @@ fn feedback_batch_and_epoch_are_atomic() -> anyhow::Result<()> {
             ))
             .await?;
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
@@ -2537,6 +2610,11 @@ fn mcp_registration_preserves_ambient_identity_and_revival() -> anyhow::Result<(
              VALUES ('{SESSION}', 'expired-terminal', '{MACHINE}', 'codex', '{PROJECT}', 1, 'terminal', 'expired', true);"
         )).await?;
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
@@ -2675,6 +2753,11 @@ fn a_caller_revives_only_a_session_its_process_still_owns() -> anyhow::Result<()
     with_sessions_hub(async |_, pool, _, _| {
         let client = pool.get().await?;
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
@@ -2897,6 +2980,11 @@ fn mcp_status_line_catches_up_the_transcript_before_it_writes() -> anyhow::Resul
         // No production owner is bound yet, so the production registry refuses as a failed
         // flush does.
         let unbound = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
@@ -2992,6 +3080,11 @@ fn mcp_registration_refuses_an_explicit_foreign_machine() -> anyhow::Result<()> 
             ))
             .await?;
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
@@ -3239,6 +3332,11 @@ fn defaults_leave_sessions_python_owned() -> anyhow::Result<()> {
         assert_eq!(owners, [RouteBackend::Proxy]);
 
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
@@ -3559,13 +3657,42 @@ fn elected_loop_progress_prune_has_one_immediate_daily_registration() {
 
 #[test]
 fn release_composer_reports_missing_live_terminal() -> anyhow::Result<()> {
-    with_sessions_hub(async |door, _, _, _| {
-        let case = recording("sessions_http_release_composer_no_terminal");
-        let (status, body) = elected_request(door, &case, Some(("authorization", API_KEY))).await;
-        assert_eq!(json!(status), case["response"]["status"], "{body}");
-        assert_eq!(body, case["response"]["body"]);
-        Ok(())
-    })
+    use gobby_core::domain_error::{DomainError, DomainErrorClass};
+    use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
+
+    struct AvailableOwnerWithoutLiveTerminal;
+
+    impl ComposerRelease for AvailableOwnerWithoutLiveTerminal {
+        fn release<'a>(
+            &'a self,
+            session_id: &'a str,
+            _caller_session_id: Option<&'a str>,
+        ) -> BoxFut<'a, Result<String, DomainError>> {
+            Box::pin(std::future::ready(Err(DomainError::new(
+                DomainErrorClass::Missing,
+                format!("Session {session_id} has no live terminal"),
+            ))))
+        }
+    }
+
+    let mut extensions = Extensions::new();
+    extensions.insert(ComposerReleasePort(Arc::new(
+        AvailableOwnerWithoutLiveTerminal,
+    )));
+    with_sessions_hub_options(
+        SessionsHubOptions {
+            extensions,
+            ..Default::default()
+        },
+        async |door, _, _, _, _| {
+            let case = recording("sessions_http_release_composer_no_terminal");
+            let (status, body) =
+                elected_request(door, &case, Some(("authorization", API_KEY))).await;
+            assert_eq!(json!(status), case["response"]["status"], "{body}");
+            assert_eq!(body, case["response"]["body"]);
+            Ok(())
+        },
+    )
 }
 
 #[derive(Default)]
@@ -3763,6 +3890,11 @@ fn mark_loop_complete_writes_the_recorded_stop_reason() -> anyhow::Result<()> {
             ))
             .await?;
         let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;

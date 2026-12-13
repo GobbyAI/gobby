@@ -208,28 +208,34 @@ fn canonical_timestamp(text: &str) -> Option<DateTime<Utc>> {
     let (clock, zone) = time.split_at(zone_start);
     let [hour, minute, second, micros] = iso_clock(clock)?;
     let local = date.and_hms_micro_opt(hour, minute, second, micros)?;
-    let offset = if zone == "Z" {
-        TimeDelta::zero()
-    } else {
-        let sign = match zone.as_bytes().first()? {
-            b'+' => 1,
-            b'-' => -1,
-            _ => return None,
-        };
-        let [hour, minute, second, micros] = iso_clock(zone.get(1..)?)?;
-        let seconds = hour * 3600 + minute * 60 + second;
-        if seconds >= 86400 {
-            return None;
-        }
-        // fromisoformat treats a zero whole-second offset as UTC, even with a fraction.
-        let micros = if seconds == 0 { 0 } else { micros };
-        TimeDelta::microseconds(sign * (i64::from(seconds) * 1_000_000 + i64::from(micros)))
-    };
-    let utc = local.checked_sub_signed(offset)?.and_utc();
+    let utc = local.checked_sub_signed(iso_offset(zone)?)?.and_utc();
     (1..=9999).contains(&utc.year()).then_some(utc)
 }
 
-fn iso_date(text: &str) -> Option<(NaiveDate, &str)> {
+/// The offset `fromisoformat` reads from a `Z` or `±HH[[:]MM[[:]SS[{.,}ffffff]]]` suffix.
+pub(crate) fn iso_offset(zone: &str) -> Option<TimeDelta> {
+    if zone == "Z" {
+        return Some(TimeDelta::zero());
+    }
+    let sign = match zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let [hour, minute, second, micros] = iso_clock(zone.get(1..)?)?;
+    let seconds = hour * 3600 + minute * 60 + second;
+    if seconds >= 86400 {
+        return None;
+    }
+    // fromisoformat treats a zero whole-second offset as UTC, even with a fraction.
+    let micros = if seconds == 0 { 0 } else { micros };
+    Some(TimeDelta::microseconds(
+        sign * (i64::from(seconds) * 1_000_000 + i64::from(micros)),
+    ))
+}
+
+/// The date `fromisoformat` reads from the start of `text`, and the rest of `text`.
+pub(crate) fn iso_date(text: &str) -> Option<(NaiveDate, &str)> {
     let year = i32::try_from(digits(text.get(..4)?)?).ok()?;
     if year == 0 {
         return None;
@@ -286,7 +292,8 @@ fn iso_week_date(year: i32, week: &str, extended: bool) -> Option<(NaiveDate, us
     Some((NaiveDate::from_isoywd_opt(year, number, weekday)?, width))
 }
 
-fn iso_clock(text: &str) -> Option<[u32; 4]> {
+/// The hour, minute, second and microsecond of a `fromisoformat` time.
+pub(crate) fn iso_clock(text: &str) -> Option<[u32; 4]> {
     let (clock, micros) = match text.split_once(['.', ',']) {
         Some((clock, fraction)) => {
             if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {

@@ -1,0 +1,5 @@
+{
+  "password": "native-minted-password",
+  "salt": "gobby-rs-salt-16",
+  "hash": "$argon2id$v=19$m=65536,t=3,p=4$Z29iYnktcnMtc2FsdC0xNg$A6x6ZhvCpgBRasW7PLiOb/Vjog5vPo4D8NM0kd3Y1FA"
+}

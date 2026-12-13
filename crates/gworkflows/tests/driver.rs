@@ -2,14 +2,23 @@
 pub mod driver_cases;
 
 use driver_cases::*;
-use gobby_core::route_family::BoxFut;
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
-    definitions::RuleTriggerEvent,
+    condition::{
+        HelperError,
+        rule_queries::{DefinitionRecord, InvalidDefinition, RuleSelection},
+    },
+    definitions::{RuleTriggerEvent, StoredRule},
     engine::{
-        driver::{DriverError, RuleAuditRecord, RuleDriver},
+        allow_audit,
+        driver::{DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver},
         tool_class::ToolClassPolicy,
     },
-    event::{HookEventType, SessionSource},
+    event::{HookDecision, HookEventType, SessionSource},
+    seams::{
+        CheckoutFacts, NodeReadError, NodeReply, NodeRequest, PathFact, PathKind,
+        memory::{ScriptedCheckout, ScriptedRead},
+    },
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -208,6 +217,87 @@ async fn separate_fact_is_visible_to_condition_without_persistence() {
 }
 
 #[tokio::test]
+async fn native_driver_binds_argument_only_condition_helpers() {
+    let probe = Arc::new(Probe::default());
+    let cases = [
+        (
+            "review_consumed",
+            "shell_command_consumes_code_review('git -C fixture commit')",
+        ),
+        (
+            "index_used",
+            "shell_command_invokes_gcode(command='gcode outline fixture.rs')",
+        ),
+        (
+            "review_run",
+            "shell_command_runs_ocr_review('ocr delegate rule fixture.rs')",
+        ),
+        (
+            "preview_only",
+            "not shell_command_runs_ocr_review('ocr delegate preview')",
+        ),
+    ];
+    let rows = (200u128..)
+        .zip(&cases)
+        .map(|(id, (variable, when))| {
+            marker(id, variable, &[], json!({"mandatory": true, "when": when}))
+        })
+        .collect();
+    let driver = subject(rows, probe.clone(), Arc::new(ObserveNote::standard(probe)));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(121)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("fixture pass");
+    for (variable, _) in cases {
+        assert_eq!(
+            outcome.eager_changes.get(variable),
+            Some(&json!(true)),
+            "{variable}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_driver_renders_argument_only_template_helpers() {
+    let probe = Arc::new(Probe::default());
+    let rule = marker(
+        210,
+        "template-display",
+        &[],
+        json!({"mandatory": true, "effects": [{
+            "type": "set_display_content",
+            "template": "{{ 'indexed' if shell_command_invokes_gcode(command='gcode outline fixture.rs') else 'unindexed' }}"
+        }]}),
+    );
+    let driver = subject(
+        vec![rule],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe)),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    let result = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(121)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("fixture pass");
+    assert_eq!(result.response.display_content.as_deref(), Some("indexed"));
+}
+
+#[tokio::test]
 async fn completed_pass_persists_note_and_counts_once() {
     let probe = Arc::new(Probe::default());
     let driver = subject(
@@ -238,6 +328,396 @@ async fn completed_pass_persists_note_and_counts_once() {
         .map(|c| c.zero_match + c.matched_allow + c.mutating + c.block)
         .sum();
     assert_eq!(total, 2);
+}
+
+#[tokio::test]
+async fn completed_driver_pass_offers_its_allow_audit_line() {
+    let probe = Arc::new(Probe::default());
+    let driver = subject(
+        vec![
+            note_row(),
+            StoredRule {
+                id: Uuid::from_u128(2),
+                name: "fixture-skipped".into(),
+                ..fact_row()
+            },
+        ],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe.clone())),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let session = Uuid::from_u128(108);
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+        .await
+        .expect("fixture pass");
+    let timestamp = "2026-01-02T03:04:05+00:00";
+    let mut lines = Vec::new();
+    let outcome = allow_audit::complete(outcome, timestamp, |line| {
+        lines.push(line);
+        Ok(())
+    });
+
+    assert_eq!(
+        outcome.eager_changes.get("fixture_seen"),
+        Some(&json!(true))
+    );
+    assert_eq!(admission.0, 1);
+    assert_eq!(lines.len(), 1, "one matched rule offers one allow line");
+    let mut line: Value = serde_json::from_str(&lines[0]).expect("audit line is JSON");
+    let latency = line
+        .as_object_mut()
+        .and_then(|row| row.remove("latency_ms"))
+        .and_then(|value| value.as_f64())
+        .expect("audit line has numeric latency");
+    assert!(latency.is_finite() && latency >= 0.0);
+    assert_eq!(
+        line,
+        json!({
+            "event": hook.event_type.as_str(),
+            "result": "allow",
+            "rule_name": "fixture-note",
+            "session_id": session.to_string(),
+            "timestamp": timestamp,
+        })
+    );
+}
+
+const REMOTE_CWD: &str = "/synthetic/node/checkout/subdir";
+const REMOTE_ROOT: &str = "/synthetic/node/checkout";
+
+#[tokio::test]
+async fn native_path_helper_anchors_to_the_admitted_node_project() {
+    let machine = Uuid::from_u128(511);
+    let project = Uuid::from_u128(512);
+    let probe = Arc::new(Probe::default());
+    let driver = subject(
+        vec![marker(
+            210,
+            "fixture_path_matched",
+            &[],
+            json!({
+                "mandatory": true,
+                "when": "write_paths_match(event.data, {'file_path': 'link.md'}, './docs/report[.]md') and not write_paths_match(event.data, {'file_path': 'link.md'}, './subdir/link[.]md')",
+            }),
+        )],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe)),
+    )
+    .with_node_checkout(move || {
+        let facts = CheckoutFacts {
+            root: REMOTE_ROOT.into(),
+            project_id: project.to_string(),
+            home: "/synthetic/node".into(),
+            temp_dir: "/synthetic/tmp".into(),
+            files: Vec::new(),
+        };
+        let request = |paths| NodeRequest::Files {
+            cwd: REMOTE_CWD.into(),
+            paths,
+            read_limit: None,
+        };
+        Box::new(ScriptedCheckout::new([
+            ScriptedRead {
+                machine_id: machine,
+                request: request(vec![]),
+                reply: Ok(NodeReply::Files(facts.clone())),
+            },
+            ScriptedRead {
+                machine_id: machine,
+                request: request(vec!["link.md".into()]),
+                reply: Ok(NodeReply::Files(CheckoutFacts {
+                    files: vec![PathFact {
+                        path: "link.md".into(),
+                        resolved: format!("{REMOTE_ROOT}/docs/report.md"),
+                        kind: PathKind::File,
+                        checkout_root: Some(REMOTE_ROOT.into()),
+                        git_common_dir: None,
+                        project_root: Some(REMOTE_ROOT.into()),
+                        project_id: Some(project.to_string()),
+                        data: None,
+                        truncated: false,
+                    }],
+                    ..facts
+                })),
+            },
+        ]))
+    });
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.cwd = Some(REMOTE_CWD.into());
+    hook.machine_id = Some(Uuid::from_u128(513).to_string());
+    hook.data.insert("cwd".into(), json!(REMOTE_CWD));
+    hook.data
+        .insert("project_path".into(), json!("/synthetic/payload/project"));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(DriverInput {
+            project: PassProject::Project(project),
+            checkout_origin: EpochScope::Remote(machine),
+            ..input(
+                &mut hook,
+                Some(Uuid::from_u128(122)),
+                &classes,
+                &mut admission,
+            )
+        })
+        .await
+        .expect("fixture pass");
+    assert_eq!(
+        outcome.eager_changes.get("fixture_path_matched"),
+        Some(&json!(true))
+    );
+}
+
+async fn evaluate_remote_checkout(
+    node_available: bool,
+) -> Result<gobby_workflows::engine::driver::DriverOutcome, DriverError> {
+    let probe = Arc::new(Probe::default());
+    let machine = Uuid::from_u128(501);
+    let driver = subject(
+        vec![StoredRule {
+            definition: Some(json!({
+                "event": "turn_end", "mandatory": true,
+                "when": "'/synthetic/node/checkout' in event.data.canonical_git_operation_roots",
+                "effects": [{"type": "set_variable", "variable": "fixture_seen", "value": true}],
+            })),
+            ..note_row()
+        }],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe.clone())),
+    )
+    .with_node_checkout(move || {
+        let reply = if node_available {
+            Ok(NodeReply::Files(CheckoutFacts {
+                root: REMOTE_ROOT.into(),
+                project_id: "fixture-project".into(),
+                home: "/synthetic/node".into(),
+                temp_dir: "/synthetic/tmp".into(),
+                files: vec![PathFact {
+                    path: REMOTE_CWD.into(),
+                    resolved: REMOTE_CWD.into(),
+                    kind: PathKind::Dir,
+                    checkout_root: Some(REMOTE_ROOT.into()),
+                    git_common_dir: None,
+                    project_root: Some(REMOTE_ROOT.into()),
+                    project_id: None,
+                    data: None,
+                    truncated: false,
+                }],
+            }))
+        } else {
+            Err(NodeReadError::TransportClosed)
+        };
+        Box::new(ScriptedCheckout::new([ScriptedRead {
+            machine_id: machine,
+            request: NodeRequest::Files {
+                cwd: REMOTE_CWD.into(),
+                paths: vec![REMOTE_CWD.into()],
+                read_limit: None,
+            },
+            reply,
+        }]))
+    });
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.cwd = Some(REMOTE_CWD.into());
+    hook.machine_id = Some(Uuid::from_u128(502).to_string());
+    hook.data = json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": "git -C /synthetic/node/checkout/subdir merge --ff-only fixture"},
+    })
+    .as_object()
+    .expect("fixture object")
+    .clone();
+    let mut admission = Admission(0);
+    let result = driver
+        .evaluate(DriverInput {
+            checkout_origin: EpochScope::Remote(machine),
+            ..input(
+                &mut hook,
+                Some(Uuid::from_u128(109)),
+                &classes,
+                &mut admission,
+            )
+        })
+        .await;
+    assert_eq!(admission.0, 1);
+    result
+}
+
+#[tokio::test]
+async fn normalized_rule_input_uses_the_admitted_node_checkout() {
+    let outcome = evaluate_remote_checkout(true).await.expect("fixture pass");
+    assert_eq!(
+        outcome.eager_changes.get("fixture_seen"),
+        Some(&json!(true))
+    );
+}
+
+#[tokio::test]
+async fn unavailable_node_checkout_returns_no_rule_verdict() {
+    let result = evaluate_remote_checkout(false).await;
+    assert!(matches!(result, Err(DriverError::InputUnavailable)));
+}
+
+#[tokio::test]
+async fn block_only_replay_keeps_the_gate_without_persisting_nonblock_effects() {
+    let probe = Arc::new(Probe::default());
+    let note = StoredRule {
+        definition: Some(json!({
+            "event": "before_tool", "mandatory": true,
+            "effects": [{"type": "set_variable", "variable": "fixture_seen", "value": true}],
+        })),
+        ..note_row()
+    };
+    let block = StoredRule {
+        id: Uuid::from_u128(2),
+        name: "fixture-block".into(),
+        priority: 20,
+        definition: Some(json!({
+            "event": "before_tool", "mandatory": true,
+            "effects": [{"type": "block", "reason": "Synthetic input declined"}],
+        })),
+        ..note_row()
+    };
+    let driver = subject(
+        vec![note, block],
+        probe.clone(),
+        Arc::new(ObserveNote {
+            triggers: vec![RuleTriggerEvent::BeforeTool],
+            mode: PassMode::BlockEffectsOnly,
+            ..ObserveNote::standard(probe.clone())
+        }),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data.insert("tool_name".into(), json!("Read"));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(503)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("completed replay");
+
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    assert_eq!(
+        probe.block_audit.lock().expect("audit rows").as_slice(),
+        [("fixture-block".to_owned(), "-".to_owned())]
+    );
+    assert_eq!(admission.0, 1);
+    assert!(
+        outcome.eager_changes.is_empty(),
+        "replay suppresses variable effects"
+    );
+    assert!(
+        probe.variables().is_empty(),
+        "replay persisted no variables"
+    );
+}
+
+struct ProjectedStepReplay;
+
+impl DriverLifecycle for ProjectedStepReplay {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let triggers = [RuleTriggerEvent::BeforeTool];
+            let facts = Map::new();
+            let mut variables = context.variables.clone();
+            variables.insert("current_step".into(), json!("  fixture-projected  "));
+            let full = pass
+                .evaluate(
+                    &triggers,
+                    &context.event.data,
+                    &variables,
+                    &facts,
+                    PassMode::Full,
+                )
+                .await?;
+            assert!(full.gates.is_empty());
+            let mut replay_data = context.event.data.clone();
+            replay_data.insert("fixture_replay".into(), json!(true));
+            variables.insert("current_step".into(), json!("fixture-replay"));
+            let replay = pass
+                .evaluate(
+                    &triggers,
+                    &replay_data,
+                    &variables,
+                    &facts,
+                    PassMode::BlockEffectsOnly,
+                )
+                .await?;
+            Ok(DriverOutcome {
+                response: replay.response,
+                eager_changes: full.eager_changes,
+                staged_effects: Default::default(),
+                outcome: replay.outcome,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn replay_block_audit_uses_the_projected_full_pass_step_without_persisting_it() {
+    let probe = Arc::new(Probe::default());
+    probe
+        .persisted
+        .lock()
+        .expect("fixture variables")
+        .insert("current_step".into(), json!("fixture-stored"));
+    let driver = subject(
+        vec![StoredRule {
+            name: "fixture-block".into(),
+            definition: Some(json!({
+                "event": "before_tool", "mandatory": true,
+                "when": "event.data.fixture_replay == true",
+                "effects": [{"type": "block", "reason": "Synthetic replay declined"}],
+            })),
+            ..note_row()
+        }],
+        probe.clone(),
+        Arc::new(ProjectedStepReplay),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data.insert("tool_name".into(), json!("Read"));
+    hook.data.insert("fixture_replay".into(), json!(false));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(504)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("completed replay");
+
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    assert_eq!(admission.0, 1);
+    assert!(outcome.eager_changes.is_empty());
+    assert_eq!(
+        probe.variables().get("current_step"),
+        Some(&json!("fixture-stored"))
+    );
+    assert_eq!(
+        probe.block_audit.lock().expect("audit rows").as_slice(),
+        [("fixture-block".to_owned(), "fixture-projected".to_owned())]
+    );
 }
 
 #[tokio::test]
@@ -297,36 +777,285 @@ async fn spawned_agent_fact_comes_from_the_session_snapshot() {
     assert!(probe.trace()[0].is_spawned_agent);
 }
 
-#[tokio::test]
-async fn named_agent_definition_is_refused_before_the_pass() {
-    let probe = Arc::new(Probe::default());
+/// A turn-end rule that records its own selection as `variable`.
+fn marker(id: u128, variable: &str, tags: &[&str], extra: Value) -> StoredRule {
+    let mut body = json!({
+        "event": "turn_end",
+        "effects": [{"type": "set_variable", "variable": variable, "value": true}],
+    });
+    body.as_object_mut()
+        .expect("fixture body")
+        .extend(extra.as_object().expect("fixture fields").clone());
+    StoredRule {
+        id: Uuid::from_u128(id),
+        name: format!("fixture-{variable}"),
+        definition: Some(body),
+        tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
+        ..note_row()
+    }
+}
+
+fn definition(name: &str, rules: &[&str], include: &[&str], exclude: &[&str]) -> DefinitionRecord {
+    let owned = |values: &[&str]| values.iter().map(|&value| value.to_owned()).collect();
+    DefinitionRecord {
+        name: name.to_owned(),
+        enabled: true,
+        rule_selection: RuleSelection {
+            name: name.to_owned(),
+            rules: owned(rules),
+            include: owned(include),
+            exclude: owned(exclude),
+        },
+        ..DefinitionRecord::default()
+    }
+}
+
+fn define(probe: &Probe, name: &str, record: DefinitionRecord) {
+    probe
+        .definitions
+        .lock()
+        .expect("fixture definitions")
+        .insert(name.to_owned(), Ok(Some(Ok(record))));
+}
+
+fn markers(names: &[&str]) -> Result<Vec<String>, DriverError> {
+    Ok(names.iter().map(|&name| name.to_owned()).collect())
+}
+
+struct AgentPass {
+    /// The markers the pass set, sorted.
+    selected: Result<Vec<String>, DriverError>,
+    counted: u64,
+}
+
+/// One pass of a session whose `_agent_type` is `agent_type`, over five marker rules.
+async fn agent_pass(
+    probe: &Arc<Probe>,
+    agent_type: &str,
+    event_type: HookEventType,
+    project: PassProject,
+) -> AgentPass {
     probe
         .persisted
         .lock()
         .expect("fixture variables")
-        .insert("_agent_type".into(), json!("fixture-definition"));
+        .insert("_agent_type".into(), json!(agent_type));
     let driver = subject(
-        vec![note_row()],
+        vec![
+            marker(1, "mandatory", &[], json!({"mandatory": true})),
+            marker(2, "baseline", &["default"], json!({})),
+            marker(3, "picked", &["picked"], json!({})),
+            marker(4, "scoped", &["picked"], json!({"agent_scope": ["quartz"]})),
+            marker(
+                5,
+                "body_scoped",
+                &["picked"],
+                json!({"agent_scope": ["onyx"]}),
+            ),
+        ],
         probe.clone(),
         Arc::new(ObserveNote::standard(probe.clone())),
     );
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut hook = event(SessionSource::Codex);
+    hook.event_type = event_type;
     let mut admission = Admission(0);
-    assert!(matches!(
-        driver
-            .evaluate(input(
+    let outcome = driver
+        .evaluate(DriverInput {
+            project,
+            ..input(
                 &mut hook,
                 Some(Uuid::from_u128(111)),
                 &classes,
-                &mut admission
-            ))
-            .await,
-        Err(DriverError::SeamUnavailable)
-    ));
-    assert!(probe.trace().is_empty());
-    assert_eq!(probe.loads.load(Ordering::SeqCst), 0);
-    assert!(!probe.variables().contains_key("fixture_seen"));
+                &mut admission,
+            )
+        })
+        .await;
+    let counted: u64 = driver
+        .outcome_snapshot()
+        .values()
+        .map(|c| c.zero_match + c.matched_allow + c.mutating + c.block)
+        .sum();
+    AgentPass {
+        selected: outcome.map(|outcome| {
+            let mut keys: Vec<String> = outcome.eager_changes.keys().cloned().collect();
+            keys.sort();
+            keys
+        }),
+        counted,
+    }
+}
+
+/// core.py:539-584: agent and step tool enforcement is not ported, so a before-tool event of a
+/// session with an agent type is refused unread, even when its definition resolves.
+#[tokio::test]
+async fn born_passing_before_tool_refuses_a_named_definition() {
+    for name in ["quartz", "default"] {
+        let probe = Arc::new(Probe::default());
+        define(&probe, name, definition(name, &[], &["*"], &[]));
+        let run = agent_pass(
+            &probe,
+            name,
+            HookEventType::BeforeTool,
+            PassProject::GlobalOnly,
+        )
+        .await;
+        assert_eq!(run.selected, Err(DriverError::SeamUnavailable), "{name}");
+        assert!(probe.trace().is_empty(), "{name}");
+        assert_eq!(probe.loads.load(Ordering::SeqCst), 0, "{name}");
+        assert!(
+            probe.named.lock().expect("fixture reads").is_empty(),
+            "{name}"
+        );
+        assert_eq!(run.counted, 0, "{name}");
+    }
+}
+
+/// rule_selection.py:121-130, selectors.py:88-116: a resolved definition selects by its own
+/// rules and selectors, so the `default` tag alone selects nothing.
+#[tokio::test]
+async fn resolved_definition_selects_its_own_rules() {
+    let mut renamed = definition("quartz", &[], &["tag:picked"], &[]);
+    // rule_selection.py:166-167: the body's own name wins. `agent_scope` must match both it
+    // (selectors.py:94) and the session's `_agent_type` (core.py:510-511).
+    renamed.rule_selection.name = "onyx".into();
+    let cases = [
+        (
+            "include",
+            "quartz",
+            definition("quartz", &[], &["tag:picked"], &[]),
+            vec!["mandatory", "picked", "scoped"],
+        ),
+        (
+            "explicit",
+            "quartz",
+            definition("quartz", &["fixture-picked"], &[], &[]),
+            vec!["mandatory", "picked"],
+        ),
+        (
+            "exclude",
+            "quartz",
+            definition("quartz", &[], &["*"], &["tag:picked"]),
+            vec!["baseline", "mandatory"],
+        ),
+        ("body name", "quartz", renamed, vec!["mandatory", "picked"]),
+        (
+            "default",
+            "default",
+            definition("default", &[], &["tag:picked"], &[]),
+            vec!["mandatory", "picked"],
+        ),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (case, name, record, rules) in cases {
+        let probe = Arc::new(Probe::default());
+        define(&probe, name, record);
+        let run = agent_pass(&probe, name, HookEventType::Stop, PassProject::GlobalOnly).await;
+        actual.push((case, run.selected));
+        expected.push((case, markers(&rules)));
+    }
+    assert_eq!(actual, expected);
+}
+
+/// rule_selection.py:132-139, selectors.py:162: a missing or disabled definition keeps mandatory
+/// rules only; `default` with no row is unbound and gets the baseline.
+#[tokio::test]
+async fn unresolved_definition_keeps_mandatory_rules_only() {
+    let disabled = DefinitionRecord {
+        enabled: false,
+        ..definition("quartz", &[], &["*"], &[])
+    };
+    let cases = [
+        ("missing", "quartz", None, vec!["mandatory"]),
+        ("disabled", "quartz", Some(disabled), vec!["mandatory"]),
+        ("default", "default", None, vec!["baseline", "mandatory"]),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (case, name, record, rules) in cases {
+        let probe = Arc::new(Probe::default());
+        if let Some(record) = record {
+            define(&probe, name, record);
+        }
+        let run = agent_pass(&probe, name, HookEventType::Stop, PassProject::GlobalOnly).await;
+        actual.push((case, run.selected));
+        expected.push((case, markers(&rules)));
+    }
+    assert_eq!(actual, expected);
+}
+
+/// rule_selection.py:160, storage/definitions/agents.py:395-410: the row is looked up by name in
+/// the pass's project, where the reader lets a project row shadow the global one.
+#[tokio::test]
+async fn definition_is_read_by_name_in_the_pass_project() {
+    let project = Uuid::from_u128(77);
+    let mut asked = Vec::new();
+    for scope in [PassProject::GlobalOnly, PassProject::Project(project)] {
+        let probe = Arc::new(Probe::default());
+        define(&probe, "quartz", definition("quartz", &[], &["*"], &[]));
+        agent_pass(&probe, "quartz", HookEventType::Stop, scope).await;
+        asked.push(probe.named.lock().expect("fixture reads").clone());
+    }
+    assert_eq!(
+        asked,
+        [
+            vec![("quartz".to_owned(), None)],
+            vec![("quartz".to_owned(), Some(project.to_string()))],
+        ]
+    );
+}
+
+/// rule_selection.py:169-170, hooks.py:864-868: an invalid body or a failed read ends the
+/// evaluation with nothing merged or counted. Observers may already have run (core.py:504-520).
+#[tokio::test]
+async fn unreadable_definition_is_a_typed_nonverdict() {
+    let cases = [
+        (
+            "invalid body",
+            Ok(Some(Err(InvalidDefinition {
+                terminal_backend: false,
+            }))),
+            DriverError::DefinitionsUnavailable,
+        ),
+        (
+            "read deadline",
+            Err(HelperError::Deadline),
+            DriverError::DeadlineExceeded,
+        ),
+        // hooks.py:889-895: a canceled statement counts as a timeout.
+        (
+            "read canceled",
+            Err(HelperError::Cancelled),
+            DriverError::DeadlineExceeded,
+        ),
+        (
+            "read failure",
+            Err(HelperError::Seam),
+            DriverError::SeamUnavailable,
+        ),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (case, answer, error) in cases {
+        let probe = Arc::new(Probe::default());
+        probe
+            .definitions
+            .lock()
+            .expect("fixture definitions")
+            .insert("quartz".into(), answer);
+        let run = agent_pass(
+            &probe,
+            "quartz",
+            HookEventType::Stop,
+            PassProject::GlobalOnly,
+        )
+        .await;
+        let changed = probe.variables().len() - 1;
+        actual.push((case, run.selected, changed, run.counted));
+        expected.push((case, Err::<Vec<String>, _>(error), 0_usize, 0_u64));
+    }
+    assert_eq!(actual, expected);
 }
 
 /// A store whose every load fails with the given error and counts in its own counter;
@@ -348,7 +1077,13 @@ impl DriverStore for FailedLoad {
         persisted.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
         Box::pin(ready(Ok(())))
     }
-    fn audit<'a>(&'a self, _session_id: Uuid, _records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()> {
+    fn audit<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _step: &'a str,
+        _tool_name: &'a str,
+        _rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
         Box::pin(ready(()))
     }
 }
@@ -452,4 +1187,196 @@ async fn load_deadline_on_stop_is_not_a_stop_refusal() {
     assert!(probe.trace().is_empty());
     assert!(!probe.variables().contains_key("fixture_seen"));
     assert!(driver.outcome_snapshot().is_empty());
+}
+
+/// A store that records the claim inputs of every merge; its loads return `load`.
+struct ClaimRecorder {
+    load: Result<(), DriverError>,
+    merges: Arc<std::sync::Mutex<Vec<ClaimMerge>>>,
+}
+
+impl DriverStore for ClaimRecorder {
+    fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        Box::pin(ready(self.load.map(|()| Map::new())))
+    }
+    fn merge<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _changes: &'a Map<String, Value>,
+        claims: &'a ClaimMerge,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        self.merges
+            .lock()
+            .expect("fixture merges")
+            .push(claims.clone());
+        Box::pin(ready(Ok(())))
+    }
+    fn audit<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _step: &'a str,
+        _tool_name: &'a str,
+        _rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
+        Box::pin(ready(()))
+    }
+}
+
+/// A scripted lifecycle that reports the given changes and observed claim id, with no pass.
+struct ClaimOutcome {
+    changes: Map<String, Value>,
+    observed: Option<String>,
+}
+
+impl DriverLifecycle for ClaimOutcome {
+    fn run<'a>(
+        &'a self,
+        _context: LifecycleContext<'a>,
+        _pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<gobby_workflows::engine::driver::DriverOutcome, DriverError>> {
+        Box::pin(ready(Ok(gobby_workflows::engine::driver::DriverOutcome {
+            response: Default::default(),
+            eager_changes: self.changes.clone(),
+            staged_effects: Default::default(),
+            outcome: gobby_workflows::engine::pass::Outcome::ZeroMatch,
+            audit_records: Vec::new(),
+            observed_claim_task_id: self.observed.clone(),
+        })))
+    }
+}
+
+/// The claim inputs of each merge one event makes, in order.
+async fn claim_merges(
+    kind: HookEventType,
+    load: Result<(), DriverError>,
+    changes: Map<String, Value>,
+    observed: Option<&str>,
+) -> Vec<ClaimMerge> {
+    let merges = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let driver = subject_with_store(
+        Vec::new(),
+        Arc::new(Probe::default()),
+        Arc::new(ClaimOutcome {
+            changes,
+            observed: observed.map(str::to_owned),
+        }),
+        ClaimRecorder {
+            load,
+            merges: merges.clone(),
+        },
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = kind;
+    let mut admission = Admission(0);
+    driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(120)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("fixture claim event evaluates");
+    merges.lock().expect("fixture merges").clone()
+}
+
+fn claim_note() -> Map<String, Value> {
+    Map::from_iter([("fixture_claim_note".to_owned(), json!("set"))])
+}
+
+// hooks.py:849-851: the merge reconciles claims on session start and on a turn end
+// (`_is_turn_end_event`, :75-77: AfterAgent and Stop), and on no other event.
+#[tokio::test]
+async fn merge_reconciles_claims_on_session_start_and_turn_end() {
+    let kinds = [
+        HookEventType::SessionStart,
+        HookEventType::AfterAgent,
+        HookEventType::Stop,
+        HookEventType::SessionEnd,
+        HookEventType::BeforeAgent,
+        HookEventType::BeforeTool,
+        HookEventType::AfterTool,
+        HookEventType::SubagentStop,
+        HookEventType::StopFailure,
+        HookEventType::PreCompact,
+    ];
+    let mut observed = Vec::new();
+    for kind in kinds {
+        observed.push((kind, claim_merges(kind, Ok(()), claim_note(), None).await));
+    }
+    let expected: Vec<_> = kinds
+        .into_iter()
+        .map(|kind| {
+            let reconcile = matches!(
+                kind,
+                HookEventType::SessionStart | HookEventType::AfterAgent | HookEventType::Stop
+            );
+            (
+                kind,
+                vec![ClaimMerge {
+                    reconcile,
+                    observed_claim_task_id: None,
+                }],
+            )
+        })
+        .collect();
+    assert_eq!(observed, expected);
+}
+
+// hooks.py:849: the merge carries the claim id the observer saw (observers.py:256).
+#[tokio::test]
+async fn merge_carries_the_observed_claim_task_id() {
+    let merges = claim_merges(
+        HookEventType::AfterTool,
+        Ok(()),
+        claim_note(),
+        Some("fixture-claim-task"),
+    )
+    .await;
+    assert_eq!(
+        merges,
+        vec![ClaimMerge {
+            reconcile: false,
+            observed_claim_task_id: Some("fixture-claim-task".into()),
+        }]
+    );
+}
+
+// Born passing. hooks.py:844 merges only a non-empty change set, so an observed id or a turn
+// end alone makes no merge call (state_manager.py:560-561); a failed load merges nothing
+// (hooks.py:838).
+#[tokio::test]
+async fn born_passing_no_claim_merge_without_changes_or_after_a_failed_load() {
+    let cases = [
+        (
+            "no changes, observed id",
+            HookEventType::AfterTool,
+            Ok(()),
+            Map::new(),
+        ),
+        (
+            "no changes, turn end",
+            HookEventType::Stop,
+            Ok(()),
+            Map::new(),
+        ),
+        (
+            "failed load",
+            HookEventType::AfterAgent,
+            Err(DriverError::SeamUnavailable),
+            claim_note(),
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (label, kind, load, changes) in cases {
+        let merges = claim_merges(kind, load, changes, Some("fixture-claim-task")).await;
+        observed.push((label, merges));
+    }
+    let expected: Vec<(&str, Vec<ClaimMerge>)> = vec![
+        ("no changes, observed id", vec![]),
+        ("no changes, turn end", vec![]),
+        ("failed load", vec![]),
+    ];
+    assert_eq!(observed, expected);
 }

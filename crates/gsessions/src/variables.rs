@@ -37,7 +37,7 @@ const SKILL_LISTS: [&str; 3] = [
     "additional_skills",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLES`: only trusted runtime code writes these.
-const RESERVED: [&str; 33] = [
+pub const RESERVED: [&str; 39] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
@@ -71,9 +71,15 @@ const RESERVED: [&str; 33] = [
     "tool_block_pending",
     "turn_interrupt_initiated",
     "unlocked_tools",
+    "_agent_blocked_tools",
+    "_agent_blocked_mcp_tools",
+    "is_subagent",
+    "subagent_count",
+    "is_spawned_agent",
+    "_enforcement_denial_counts",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLE_PREFIXES`.
-const RESERVED_PREFIXES: [&str; 4] = [
+pub const RESERVED_PREFIXES: [&str; 4] = [
     "_agent_workspace_",
     "_last_blocked_",
     "edit_write_",
@@ -94,7 +100,13 @@ pub struct VariableWrite<'a> {
 }
 
 /// Python's `AgentStepInstanceMutation` lock target.
-struct StepInstanceMutation(Uuid);
+pub struct StepInstanceMutation(Uuid);
+
+impl StepInstanceMutation {
+    pub fn new(session_id: Uuid) -> Self {
+        Self(session_id)
+    }
+}
 
 impl LockTarget for StepInstanceMutation {
     fn priority(&self) -> i32 {
@@ -126,6 +138,14 @@ pub(crate) async fn layered(
     Ok(variables)
 }
 
+/// Complete session variable map with defaults and stored overrides.
+pub async fn full_layered_variables(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Map<String, Value>, SessionVariableError> {
+    layered(txn, session_id).await
+}
+
 /// One session variable as Python reads it: the stored value, or its default.
 pub async fn stored_or_default(
     txn: &Transaction<'_>,
@@ -137,7 +157,7 @@ pub async fn stored_or_default(
 
 /// The session's step variables over the defaults of its definition's current step workflow,
 /// or none without a step instance. A disabled instance reads its stored variables only.
-pub(crate) async fn step_variables(
+pub async fn step_variables(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<Map<String, Value>>, TransactionError> {

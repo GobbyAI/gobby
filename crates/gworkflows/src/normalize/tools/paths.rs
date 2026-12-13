@@ -175,23 +175,35 @@ pub(crate) fn normalize_file_change_input(tool_input: Value) -> Value {
 /// `_normalization_paths._extract_tool_input_paths` (:139).
 pub(crate) fn extract_tool_input_paths(tool_input: &Value) -> Vec<String> {
     let mut paths = Vec::new();
-    let Value::Object(tool_input) = tool_input else {
-        return paths;
-    };
-    for key in PATH_LIST_FIELDS {
-        if let Some(Value::Array(items)) = tool_input.get(key) {
-            for item in items {
-                append_value(&mut paths, Some(item));
-            }
-        }
-    }
-    for key in PATH_FIELDS {
-        append_value(&mut paths, tool_input.get(key));
-    }
-    if let Some(Value::Array(changes)) = tool_input.get("changes") {
-        changes_paths(changes, &mut paths);
+    for path in original_tool_input_paths(tool_input) {
+        append_unique_path(&mut paths, path);
     }
     paths
+}
+
+/// The supplied path spellings before display normalization trims or deduplicates them.
+pub(crate) fn original_tool_input_paths(tool_input: &Value) -> impl Iterator<Item = &str> {
+    let listed = PATH_LIST_FIELDS
+        .into_iter()
+        .filter_map(move |key| tool_input.get(key).and_then(Value::as_array))
+        .flatten();
+    let direct = PATH_FIELDS
+        .into_iter()
+        .filter_map(move |key| tool_input.get(key));
+    let changes = tool_input
+        .get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|change| {
+            PATH_FIELDS
+                .into_iter()
+                .filter_map(move |key| change.get(key))
+        });
+    listed
+        .chain(direct)
+        .chain(changes)
+        .filter_map(Value::as_str)
 }
 
 /// `_normalization_paths._setdefault_tool_input_paths` (:164).
@@ -226,9 +238,7 @@ pub(crate) fn extract_apply_patch_write_paths(tool_input: &Value) -> Vec<String>
             if current_file_is_authored {
                 append_unique_path(&mut paths, &found["path"]);
             }
-        } else if current_file_is_authored
-            && let Some(found) = APPLY_PATCH_MOVE.captures(line)
-        {
+        } else if current_file_is_authored && let Some(found) = APPLY_PATCH_MOVE.captures(line) {
             append_unique_path(&mut paths, &found[1]);
         }
     }
@@ -256,21 +266,39 @@ pub(crate) fn normalize_apply_patch_input(tool_input: &Value) -> Map<String, Val
     normalized
 }
 
-/// `_normalization_paths._extract_payload_paths` (:253); the top-level call passes depth 0.
-pub(crate) fn extract_payload_paths(value: &Value, paths: &mut Vec<String>, depth: usize) {
-    if depth > 6 {
-        return;
-    }
-    let map = match value {
-        Value::Array(items) => {
-            for item in items {
-                extract_payload_paths(item, paths, depth + 1);
+/// `_normalization_paths._extract_payload_paths` (:253) over the whole payload, in Python's
+/// recursive pre-order. Python stops below depth 6 and drops the deeper paths; this walk has
+/// no depth cap, and its explicit stack keeps a deep payload off the call stack.
+pub(crate) fn extract_payload_paths(value: &Value, paths: &mut Vec<String>) {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        let map = match value {
+            Value::Array(items) => {
+                pending.extend(items.iter().rev());
+                continue;
             }
-            return;
+            Value::Object(map) => map,
+            _ => continue,
+        };
+        append_payload_fields(map, paths);
+        let mut nested: Vec<&Value> = Vec::new();
+        if let Some(Value::Array(changes)) = map.get("changes") {
+            nested.extend(changes);
         }
-        Value::Object(map) => map,
-        _ => return,
-    };
+        if let Some(content @ Value::Array(_)) = map.get("content") {
+            nested.push(content);
+        }
+        for key in NESTED_PAYLOAD_FIELDS {
+            if let Some(child @ (Value::Object(_) | Value::Array(_))) = map.get(key) {
+                nested.push(child);
+            }
+        }
+        pending.extend(nested.into_iter().rev());
+    }
+}
+
+/// The paths one payload object names itself, before its nested payloads are walked.
+fn append_payload_fields(map: &Map<String, Value>, paths: &mut Vec<String>) {
     for key in PATH_LIST_FIELDS {
         if let Some(Value::Array(items)) = map.get(key) {
             for item in items {
@@ -288,19 +316,6 @@ pub(crate) fn extract_payload_paths(value: &Value, paths: &mut Vec<String>, dept
             }
         }
     }
-    if let Some(Value::Array(changes)) = map.get("changes") {
-        for change in changes {
-            extract_payload_paths(change, paths, depth + 1);
-        }
-    }
-    if let Some(content @ Value::Array(_)) = map.get("content") {
-        extract_payload_paths(content, paths, depth + 1);
-    }
-    for key in NESTED_PAYLOAD_FIELDS {
-        if let Some(nested @ (Value::Object(_) | Value::Array(_))) = map.get(key) {
-            extract_payload_paths(nested, paths, depth + 1);
-        }
-    }
 }
 
 /// `_normalization_paths.extract_structured_mutation_paths` (:294).
@@ -308,7 +323,7 @@ pub(crate) fn extract_structured_mutation_paths(data: &Map<String, Value>) -> Ve
     let mut paths = Vec::new();
     for field in STRUCTURED_MUTATION_FIELDS {
         if let Some(value) = data.get(field) {
-            extract_payload_paths(value, &mut paths, 0);
+            extract_payload_paths(value, &mut paths);
         }
     }
     paths

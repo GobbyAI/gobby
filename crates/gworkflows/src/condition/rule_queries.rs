@@ -40,6 +40,18 @@ pub struct DefinitionRecord {
     pub spawner_capabilities: Vec<String>,
     pub fallback_agent: Option<String>,
     pub send_message_targets: Vec<String>,
+    pub rule_selection: RuleSelection,
+}
+
+/// The body's rule selection with defaults applied. The reader supplies `["*"]` when
+/// `include` is absent and empty lists when `rules` or `exclude` is absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleSelection {
+    /// The body's name, falling back to the row's name. Agent scopes match this name.
+    pub name: String,
+    pub rules: Vec<String>,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
 }
 
 /// A stored definition row whose body fails `AgentDefinitionBody` validation.
@@ -76,6 +88,12 @@ pub trait SessionQueries {
 
     /// Whether an undelivered message waits for the session.
     fn has_pending_messages<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool>;
+
+    /// Whether the session has a stop signal that is not yet acknowledged.
+    /// The production host reads `gobby_sessions::stop::get_signal` and checks
+    /// that the row exists with `acknowledged_at` unset. This read never
+    /// acknowledges the signal.
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool>;
 
     /// How many undelivered messages wait for the session.
     fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64>;

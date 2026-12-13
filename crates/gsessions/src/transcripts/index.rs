@@ -14,6 +14,7 @@ use super::message_stats::MessageStats;
 use super::normalize::normalize_transcript_records;
 use super::parser::{CliFormat, TranscriptParser};
 use super::protocol::{ParsedMessage, TokenUsage, TranscriptRecord};
+use super::raw_read::open_regular_io;
 use super::reader::LineSource;
 use super::render::{rendered_id, starts_group};
 use super::render_blocks::{classify_role, role_after_text, skip_render};
@@ -119,7 +120,7 @@ pub(super) fn mtime_ns(metadata: &Metadata) -> io::Result<i64> {
 }
 
 pub(super) fn check_snapshot(path: &Path, before: &Metadata) -> io::Result<()> {
-    let after = path.metadata()?;
+    let after = open_regular_io(path)?.metadata()?;
     if before.len() != after.len()
         || before.modified()? != after.modified()?
         || file_identity(before) != file_identity(&after)
@@ -147,7 +148,10 @@ impl TranscriptIndex {
     fn empty(format: CliFormat, session_id: &str, lines: &LineSource) -> Self {
         let (seek_mode, logical_size) = match lines {
             LineSource::Live { .. } => ("byte", None),
-            LineSource::Archive(index) => ("gzip-block", Some(index.uncompressed_size)),
+            LineSource::Archive(index) => (
+                "gzip-block",
+                index.as_ref().map(|index| index.uncompressed_size),
+            ),
         };
         Self {
             raw_record_count: 0,
@@ -200,7 +204,7 @@ pub(super) fn scan_index(
         .last()
         .map(|boundary| (boundary.role.clone(), boundary.rendered_id.clone()));
     let mut parser_index = index.next_parser_index;
-    lines.visit(path, start_byte, index.next_raw_line_no, |line| {
+    let logical_end = lines.visit(path, start_byte, index.next_raw_line_no, |line| {
         index.next_raw_line_no = line.raw_line_no + 1;
         if !py_strip(&line.text).is_empty() {
             index.raw_record_count += 1;
@@ -312,6 +316,9 @@ pub(super) fn scan_index(
         }
         true
     })?;
+    if matches!(lines, LineSource::Archive(None)) {
+        index.logical_size = Some(logical_end);
+    }
     index.total_groups = index.boundaries.len();
     index.mtime_ns = mtime_ns(metadata)?;
     index.size = metadata.len();

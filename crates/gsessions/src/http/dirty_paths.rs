@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use super::mutations::{
     PREFIX, body_fields, body_value, error, text_error, unavailable, unprocessable,
 };
-use super::{admit, detail, internal_error, json_response};
+use super::{Stopped, admit, detail, internal_error, json_response};
 use crate::family::SessionsHost;
 use crate::operator::{Approval, approve_dirty_paths};
 use crate::refs::{python_uuid, resolve_session_ref};
@@ -62,7 +62,7 @@ async fn answer<S: SessionsHost>(
     reference: &str,
     parts: &Parts,
     body: Body,
-) -> Result<Response<Body>, Box<Response<Body>>> {
+) -> Result<Response<Body>, Stopped> {
     let admission = admission::of(parts);
     admit(admission).map_err(Refusal::into_response)?;
     let bytes = to_bytes(body, usize::MAX)

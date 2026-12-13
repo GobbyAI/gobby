@@ -1,6 +1,6 @@
 //! Pool-free transcript readers and session transcript references.
 
-use std::fs::File;
+use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -268,7 +268,7 @@ impl TranscriptReference {
         }
         let archive_candidate =
             archive_file_name(&row.external_id).map(|name| roots.archive_dir.join(name));
-        let archive_mtime = match archive_candidate.as_deref().map(std::fs::metadata) {
+        let archive_mtime = match archive_candidate.as_deref().map(std::fs::symlink_metadata) {
             Some(Ok(metadata)) if metadata.is_file() => Some(
                 metadata
                     .modified()
@@ -330,31 +330,69 @@ fn resolve_path(path: &Path) -> Result<PathBuf, TranscriptReferenceError> {
 }
 
 /// The archive file name for a session, when its external id names one file.
-fn archive_file_name(external_id: &str) -> Option<String> {
+pub(crate) fn archive_file_name(external_id: &str) -> Option<String> {
     let admitted =
         !matches!(external_id, "" | "." | "..") && !external_id.contains(['/', '\\', '\0']);
     admitted.then(|| format!("{external_id}.jsonl.gz"))
 }
 
+/// Inspect presence without following a final symlink or requiring read access.
+pub(crate) fn regular_file_metadata(path: &Path) -> Option<Metadata> {
+    fs::symlink_metadata(path).ok().filter(Metadata::is_file)
+}
+
 /// Open a file for reading and admit it only when the handle is a regular file.
-fn open_regular(path: &Path) -> Result<File, TranscriptReferenceError> {
+pub(crate) fn open_regular(path: &Path) -> Result<File, TranscriptReferenceError> {
+    open_regular_io(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => TranscriptReferenceError::Missing,
+        _ => TranscriptReferenceError::Unreadable(error),
+    })
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn open_regular_io(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
     // A FIFO opened without O_NONBLOCK waits for a writer; the handle check below
     // refuses it. Regular-file reads ignore the flag.
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => TranscriptReferenceError::Missing,
-        _ => TranscriptReferenceError::Unreadable(error),
-    })?;
-    match file.metadata() {
-        Ok(metadata) if metadata.is_file() => Ok(file),
-        Ok(_) => Err(TranscriptReferenceError::Unreadable(not_regular())),
-        Err(error) => Err(TranscriptReferenceError::Unreadable(error)),
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NONBLOCK | libc::O_NOFOLLOW,
+    );
+    #[cfg(windows)]
+    {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        );
+    }
+    let file = options.open(path);
+    #[cfg(unix)]
+    let file = file.map_err(|error| {
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return not_regular();
+        }
+        error
+    });
+    let file = file?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(not_regular())
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open_regular_io(_path: &Path) -> io::Result<File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "opening transcripts without following a final symlink is unsupported on this platform",
+    ))
+}
+
+#[cfg(any(unix, windows))]
 fn not_regular() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,

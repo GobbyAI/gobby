@@ -142,7 +142,7 @@ pub type CompiledCondition = Result<Condition, ConditionError>;
 #[derive(Debug)]
 pub enum PatternSlot {
     Absent,
-    Ready(CompiledPattern),
+    Ready(Box<CompiledPattern>),
     /// Refused at load: the selector cannot be resolved, so it fails closed and selects.
     Refused,
 }
@@ -241,6 +241,10 @@ impl CompiledRules {
 
     pub fn templates(&self) -> &Templates {
         &self.templates
+    }
+
+    pub(super) fn shared_templates(&self) -> Arc<Templates> {
+        Arc::clone(&self.templates)
     }
 
     /// Compile one condition source with this cache's function names.
@@ -426,12 +430,9 @@ fn compile_pattern(pattern: Option<&str>) -> Result<PatternSlot, String> {
     };
     match patterns::compile(pattern) {
         Ok(compiled) if compiled.uses_verbose_flag() => Err(VERBOSE.into()),
-        Ok(compiled) => Ok(PatternSlot::Ready(compiled)),
+        Ok(compiled) => Ok(PatternSlot::Ready(Box::new(compiled))),
         Err(error) if error.verbose => Err(VERBOSE.into()),
-        Err(error) => Err(format!(
-            "pattern is refused by both pattern engines ({:?}, {:?})",
-            error.linear, error.fallback
-        )),
+        Err(error) => Err(error.to_string()),
     }
 }
 

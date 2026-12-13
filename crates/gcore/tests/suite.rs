@@ -10,6 +10,9 @@ mod bootstrap_mode;
 #[path = "bootstrap_run_modes.rs"]
 mod bootstrap_run_modes;
 
+#[path = "child_layout.rs"]
+mod child_layout;
+
 #[path = "domain_error.rs"]
 mod domain_error;
 
@@ -46,6 +49,9 @@ mod route_claims;
 #[cfg(feature = "postgres-pool")]
 #[path = "session_variables.rs"]
 mod session_variables;
+
+#[path = "terminal_output.rs"]
+mod terminal_output;
 
 #[path = "tool_error_text_vectors.rs"]
 mod tool_error_text_vectors;

@@ -16,7 +16,7 @@ use super::message_delivery::is_session_uuid;
 use super::sessions::{HelperQueries, LaunchError, Reads, spawn_authority_session};
 use crate::condition::HelperError;
 use crate::condition::rule_queries::{DefinitionRecord, InvalidDefinition, SessionRecord};
-use crate::condition::value::{Value, truthy};
+use crate::condition::value::{Value, require_hashable, truthy};
 
 /// Fallback hops walked past the requested agent (`condition_helpers_sessions.py:160`).
 pub const FALLBACK_CHAIN_MAX_HOPS: usize = 5;
@@ -86,7 +86,7 @@ pub async fn operator_session(
 }
 
 /// `session_has_capability_or_operator`.
-async fn capability_or_operator(
+pub(crate) async fn capability_or_operator(
     reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
     session_id: &str,
     capability: &str,
@@ -430,11 +430,14 @@ pub async fn spawn_capabilities_allowed(
         return Ok(false);
     };
     let capabilities = &resolved.capabilities;
-    // `authority_capability in set(capabilities)`: literal membership; unhashable raises.
+    // Python skips membership only for None; every other value must be hashable.
     let launch_authority = match authority_capability {
+        Value::None => false,
         Value::Str(capability) => capabilities.iter().any(|held| **held == **capability),
-        Value::List(_) | Value::Dict(_) | Value::View(_) => return Err(SpawnError::Invalid),
-        _ => false,
+        other => {
+            require_hashable(other).map_err(|_| SpawnError::Invalid)?;
+            false
+        }
     };
     let scope = &resolved.spawnable_agents;
     let compare =

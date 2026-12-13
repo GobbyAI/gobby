@@ -160,7 +160,9 @@ fn bash_shell_metadata<B: NodeCheckoutBackend>(
     command: &str,
     can_rewrite_input: bool,
 ) -> Result<Map<String, Value>, ShellError> {
-    let base_cwd = current_tool_cwd(reads, data);
+    // A cwd whose link loops or cannot be read refuses the command, so no Git write in it
+    // goes without the checkout root Python named.
+    let base_cwd = current_tool_cwd(reads, data)?;
     let words = if can_rewrite_input { simple_apply_words(command) } else { None };
     let scope = if words.is_some() {
         ApplyRewriteScope::Granted

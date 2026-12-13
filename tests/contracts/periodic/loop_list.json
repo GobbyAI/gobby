@@ -374,7 +374,7 @@
       "counters": [{"name": "iteration", "owner": "AG-2", "advances": "when the monitor-pass scope finishes without an exception", "cite": "src/gobby/agents/lifecycle_monitor.py:420"}],
       "segments": [
         {"segment": 0, "kind": "native", "steps": [
-          {"step": "credential-rotation", "owner": "A1-RUNTIME", "cut": "CP-TEMPLATE-READS-CUT", "kind": "native", "cite": "src/gobby/runner_lifecycle_callbacks.py:25", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "reconcile-callback", "note": "Callee runner_lifecycle_reconcile.py:40. First in the iteration (runner_lifecycle_callbacks.py:22-24)."}
+          {"step": "credential-rotation", "owner": "A1-RUNTIME", "cut": "CP-TEMPLATE-CLOSE-CUT", "kind": "native", "cite": "src/gobby/runner_lifecycle_callbacks.py:25", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "reconcile-callback", "note": "Callee runner_lifecycle_reconcile.py:40. First in the iteration (runner_lifecycle_callbacks.py:22-24)."}
         ]},
         {"segment": 1, "kind": "native", "steps": [
           {"step": "reconciliation-pending-reclassify", "owner": "AG-2", "cut": "CP-WAVE2-CUT", "kind": "native", "cite": "src/gobby/runner_lifecycle_callbacks.py:26", "census": "task|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor.start|gobby.agents.lifecycle_monitor:AgentLifecycleMonitor._check_loop", "skip_rest_on_error": true, "error_scope": "reconcile-callback", "note": "The agent monitor's native segment: the recovery reclassify_fenced_runs through ExchangeClient::Lend, gated on its own fresh settled outcome, no wake op. Replaces the Python callee runner_lifecycle_reconcile.py:443-483. It lands in a later stage of this chunk."}
@@ -493,14 +493,14 @@
     {
       "group": "code-index-maintenance",
       "module": "families",
-      "starter": "src/gobby/runner_startup_code_index.py:85-135",
-      "cadence": {"first_run": "immediate", "next": "after_finish", "next_ms": 3600000, "config_key": "code_index.maintenance_interval_seconds", "config_unit": "seconds", "cite": "src/gobby/code_index/maintenance.py:36-97"},
+      "starter": "src/gobby/runner_startup_code_index.py:85-139",
+      "cadence": {"first_run": "delay", "first_run_ms": 3600000, "next": "after_finish", "next_ms": 3600000, "config_key": "code_index.maintenance_interval_seconds", "config_unit": "seconds", "cite": "src/gobby/code_index/maintenance.py:37-100"},
       "iteration_timeout_ms": null,
-      "gates": {"slots": [], "hub_only": true, "config": [{"key": "code_index.enabled", "default": true, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:24"}, {"key": "runner.code_indexer present", "default": null, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:85"}, {"key": "code_index_bm25 verification healthy (the hub-only BM25 startup phase; with no record yet the first attempt runs its verify-and-repair once)", "default": null, "checked": "at_start", "cite": "src/gobby/runner_lifecycle_subsystems.py:837-850"}], "run_changing": false},
-      "seams": {"clocks": ["asyncio.sleep or shutdown_flag wait"], "effects": ["table_delta", "code index graph and vector edges"], "state": ["missing_root_observations carried across iterations (code_index/maintenance.py:59)"]},
+      "gates": {"slots": [], "hub_only": true, "config": [{"key": "code_index.enabled", "default": true, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:24"}, {"key": "runner.code_indexer present", "default": null, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:91"}, {"key": "worker/gate.py in_worker() skips the create-time start", "default": false, "checked": "at_start", "cite": "src/gobby/runner_startup_code_index.py:87-91"},{"key": "code_index_bm25 verification healthy (the hub-only BM25 startup phase; with no record yet the first attempt runs its verify-and-repair once)", "default": null, "checked": "at_start", "cite": "src/gobby/runner_lifecycle_subsystems.py:837-850"}], "run_changing": false},
+      "seams": {"clocks": ["asyncio.sleep or shutdown_flag wait"], "effects": ["table_delta", "code index graph and vector edges"], "state": ["missing_root_observations carried across iterations (code_index/maintenance.py:60)"]},
       "segments": [
         {"segment": 0, "kind": "python", "steps": [
-          {"step": "code-index-maintenance", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/code_index/maintenance.py:75-85", "census": "unobserved|code-index-maintenance", "skip_rest_on_error": false, "error_scope": "pass"}
+          {"step": "code-index-maintenance", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/code_index/maintenance.py:88-98", "census": "unobserved|code-index-maintenance", "skip_rest_on_error": false, "error_scope": "pass"}
         ]}
       ]
     }
