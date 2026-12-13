@@ -128,9 +128,6 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 // No module dispatches these yet. Remove a name only when its dispatcher lands.
 // safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
 const UNWIRED: &[&str] = &[
-    "has_active_agent_wait",
-    "has_active_coordination_wait",
-    "has_durable_stop_wait",
     "is_tool_unlocked",
     "paths_written_this_turn",
     "pending_selection_fence_calls",
@@ -160,6 +157,9 @@ const ANSWERED: &[&str] = &[
     "first_unloaded_instruction",
     "get_touched_file_paths",
     "git_mutating_mcp_call",
+    "has_active_agent_wait",
+    "has_active_coordination_wait",
+    "has_durable_stop_wait",
     "has_open_tool_error",
     "has_pending_messages",
     "has_stop_signal",
