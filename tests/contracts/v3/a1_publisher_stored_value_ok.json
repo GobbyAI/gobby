@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
+    "head:97fb0028c449866bfeba451809a5dd5c75b0f73b"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -285,6 +285,10 @@
             "max_tokens": 100,
             "profile": "feature_low"
           }
+        },
+        "codex_hook_observations": {
+          "pending_bytes": 16777216,
+          "tail_bytes": 1048576
         },
         "communications": {
           "auto_create_sessions": true,
@@ -949,6 +953,7 @@
           "binary_path": null,
           "commit_deadline_ms": 30000,
           "enabled": true,
+          "frame_attach_ack_timeout_seconds": 5.0,
           "health_interval_seconds": 86400.0,
           "max_attachments_per_terminal": 8,
           "max_attachments_total": 128,
@@ -1434,6 +1439,10 @@
             "profile": "feature_low"
           }
         },
+        "codex_hook_observations": {
+          "pending_bytes": 16777216,
+          "tail_bytes": 1048576
+        },
         "communications": {
           "auto_create_sessions": true,
           "enabled": false,
@@ -2097,6 +2106,7 @@
           "binary_path": null,
           "commit_deadline_ms": 30000,
           "enabled": true,
+          "frame_attach_ack_timeout_seconds": 5.0,
           "health_interval_seconds": 86400.0,
           "max_attachments_per_terminal": 8,
           "max_attachments_total": 128,

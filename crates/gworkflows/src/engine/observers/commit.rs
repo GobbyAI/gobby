@@ -2,22 +2,30 @@
 //! `detect_bash_commit` (:145-186), the two after-tool observers observer_dispatch.py:158-159
 //! runs in that order.
 //!
-//! Owed (plan-drift D3): the authored-merge record (`_record_commit_merges` :115-125,
-//! `_record_clean_merge` :128-142) reads the repository's `HEAD` and `HEAD^2` through git
-//! subprocesses. No git read seam exists here, so it is not ported, and nothing is written where
-//! Python would record a merge. Not recording a merge is the fail-closed direction: a base merge
-//! binds only to a recorded authored merge.
+//! Authored merges require positive output from a lone git command and proof from the admitted
+//! checkout that the observed HEAD has a second parent.
+
+use std::collections::HashSet;
+use std::path::Path;
 
 use gobby_core::tool_outcomes::hook_event_tool_outcome;
 use serde_json::{Map, Value};
 
 use super::ObserverResult;
 use super::values::Scratch;
+use crate::engine::git_lone_command::{GitOperation, lone_git_command};
 use crate::event::{HookEvent, HookEventType};
 use crate::normalize::git_commit::has_git_commit_invocation;
 use crate::normalize::segments::truthy;
 
-pub(super) fn observe(event: &HookEvent, variables: &Map<String, Value>) -> ObserverResult {
+const AUTHORED_MERGES: &str = "_authored_merge_commits";
+const AUTHORED_MERGES_LIMIT: usize = 50;
+
+pub(super) fn observe(
+    event: &HookEvent,
+    variables: &Map<String, Value>,
+    read_merge_head: impl FnOnce(&Path) -> Option<String>,
+) -> ObserverResult {
     if event.event_type != HookEventType::AfterTool {
         return ObserverResult::Unchanged;
     }
@@ -33,7 +41,7 @@ pub(super) fn observe(event: &HookEvent, variables: &Map<String, Value>) -> Obse
         Ok(false) => false,
         Err(LinkInputError) => true,
     };
-    detect_bash_commit(event, &mut scratch);
+    detect_bash_commit(event, &mut scratch, read_merge_head);
     match scratch.finish() {
         ObserverResult::Unchanged if link_failed => ObserverResult::Failed,
         result => result,
@@ -174,7 +182,11 @@ fn looks_like_commit_success(output: &str) -> bool {
 }
 
 /// `detect_bash_commit` (observer_commits.py:145-186).
-fn detect_bash_commit(event: &HookEvent, scratch: &mut Scratch<'_>) {
+fn detect_bash_commit(
+    event: &HookEvent,
+    scratch: &mut Scratch<'_>,
+    read_merge_head: impl FnOnce(&Path) -> Option<String>,
+) {
     let data = &event.data;
     if data.is_empty() {
         return;
@@ -189,15 +201,53 @@ fn detect_bash_commit(event: &HookEvent, scratch: &mut Scratch<'_>) {
     if outcome == Some(false) {
         return;
     }
-    // The authored-merge record that Python runs here (:115-142) is owed; see the module note.
-    if !has_git_commit_invocation(command) {
-        return;
-    }
     let output = shell_output_text(data.get("tool_output"));
     if output.is_empty() {
         return;
     }
-    if has_commit_line(output) || (outcome == Some(true) && looks_like_commit_success(output)) {
+    let commit_line = has_commit_line(output);
+    let committed = has_git_commit_invocation(command)
+        && (commit_line || (outcome == Some(true) && looks_like_commit_success(output)));
+    if committed {
         mark_committed(scratch);
     }
+
+    let Some(cwd) = event.cwd.as_deref().filter(|cwd| !cwd.is_empty()) else {
+        return;
+    };
+    let Some(call) = lone_git_command(command) else {
+        return;
+    };
+    let merge_line = output
+        .lines()
+        .any(|line| line.starts_with("Merge made by "));
+    let may_have_authored_merge = match call.operation {
+        GitOperation::Merge => merge_line,
+        GitOperation::MergeContinue => merge_line || commit_line,
+        GitOperation::Commit => committed,
+    };
+    if may_have_authored_merge
+        && let Some(head) = read_merge_head(&Path::new(cwd).join(call.target.unwrap_or(".")))
+    {
+        record_authored_merge(scratch, &head);
+    }
+}
+
+fn record_authored_merge(scratch: &mut Scratch<'_>, head: &str) {
+    let mut seen = HashSet::new();
+    let history: Vec<&str> = scratch
+        .get(AUTHORED_MERGES)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(std::iter::once(head))
+        .filter(|sha| seen.insert(*sha))
+        .collect();
+    let start = history.len().saturating_sub(AUTHORED_MERGES_LIMIT);
+    let bounded = history[start..]
+        .iter()
+        .map(|sha| Value::from(*sha))
+        .collect();
+    scratch.set(AUTHORED_MERGES, Value::Array(bounded));
 }

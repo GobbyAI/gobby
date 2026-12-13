@@ -27,7 +27,8 @@
     "sessions_list_missing_auth.json",
     "sessions_stop_status_missing_auth.json",
     "hooks_execute_missing_auth.json",
-    "templates_definitions_missing_auth.json"
+    "templates_definitions_missing_auth.json",
+    "webhooks_list_missing_auth.json"
   ],
   "families": {
     "cron": {
@@ -132,6 +133,10 @@
     },
     "ui": {
       "parity": "proxy",
+      "origin": "python"
+    },
+    "webhooks": {
+      "parity": "native",
       "origin": "python"
     }
   }
