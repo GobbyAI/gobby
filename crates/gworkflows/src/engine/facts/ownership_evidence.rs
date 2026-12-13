@@ -6,7 +6,7 @@ use std::time::Duration;
 use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use serde_json::{Map, Value};
 
-use super::reads::{OwnershipReadError, PathOwners};
+use super::reads::{CleanLedgerRelease, OwnershipReadError, PathOwners};
 use super::{FactReads, session_dirty_file_set_for_resolved_checkout};
 use crate::engine::lifecycle::truthy;
 use crate::engine::observers::{Read, normalize_task_edited_path};
@@ -468,4 +468,32 @@ fn read_status_paths(stdout: &[u8]) -> Option<Paths> {
         }
     }
     Some(paths)
+}
+
+pub(super) fn clean_ledger_releases(
+    root: &str,
+    scoped: &PathOwners,
+    dirty: &Paths,
+) -> Vec<CleanLedgerRelease> {
+    let mut releases: Vec<CleanLedgerRelease> = Vec::new();
+    for (path, holders) in scoped {
+        if dirty.iter().any(|child| covers(path, child)) {
+            continue;
+        }
+        for owner in holders {
+            if let Some(release) = releases
+                .iter_mut()
+                .find(|entry| entry.owner_session_id == owner.owner_session_id)
+            {
+                release.paths.insert(path.clone());
+            } else {
+                releases.push(CleanLedgerRelease {
+                    owner_session_id: owner.owner_session_id.clone(),
+                    checkout_root: root.into(),
+                    paths: Paths::from([path.clone()]),
+                });
+            }
+        }
+    }
+    releases
 }
