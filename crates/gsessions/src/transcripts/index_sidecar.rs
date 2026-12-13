@@ -1,5 +1,5 @@
 use std::fs::Metadata;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -10,12 +10,12 @@ use uuid::Uuid;
 use super::gzip_seek::{DEFAULT_BLOCK_SIZE, ensure_gzip_block_index};
 use super::index::{TranscriptIndex, check_same_snapshot, check_snapshot, mtime_ns, scan_index};
 use super::index_journal::{load, publish_append, publish_base};
-use super::index_resume::can_resume;
+use super::index_resume::{can_resume, ends_line};
 use super::index_sidecar_codec::{
     Checkpoint, Identity, Payload, append_suffix, sidecar_path, source_prefix,
 };
 use super::parser::CliFormat;
-use super::raw_read::open_regular_io;
+use super::raw_read::TranscriptFile;
 use super::reader::LineSource;
 use super::render::RenderState;
 use super::window::render_resumable_tail;
@@ -26,23 +26,23 @@ pub fn load_index_sidecar(
     format: CliFormat,
     session_id: &str,
 ) -> io::Result<Option<TranscriptIndex>> {
-    load_sidecar(path, cache_dir, format, session_id, false)
+    load_sidecar(path.into(), cache_dir, format, session_id, false)
 }
 
 fn load_sidecar(
-    path: &Path,
+    file: TranscriptFile<'_>,
     cache_dir: &Path,
     format: CliFormat,
     session_id: &str,
     allow_append: bool,
 ) -> io::Result<Option<TranscriptIndex>> {
-    let sidecar = sidecar_path(path, cache_dir)?;
+    let sidecar = sidecar_path(file.path, cache_dir)?;
     if !sidecar.try_exists()? {
         return Ok(None);
     }
     let _guard = exclusive_lock_file(&append_suffix(&sidecar, ".lock"))?;
-    let metadata = open_regular_io(path)?.metadata()?;
-    let loaded = load_matching(&sidecar, path, &metadata, format, session_id, allow_append)?;
+    let metadata = file.open()?.metadata()?;
+    let loaded = load_matching(&sidecar, file, &metadata, format, session_id, allow_append)?;
     Ok(loaded.map(|(payload, _)| payload.index))
 }
 
@@ -59,19 +59,19 @@ pub(crate) struct ResumePoint {
 /// for Droid, whose parser cannot continue from a saved index. An index that ends inside a
 /// line is refused, because continuing from it would lose the rest of that record.
 pub(crate) fn load_resume_point(
-    path: &Path,
+    file: TranscriptFile<'_>,
     cache_dir: &Path,
     format: CliFormat,
     session_id: &str,
 ) -> io::Result<Option<ResumePoint>> {
     let allow_append = format != CliFormat::Droid;
-    let Some(index) = load_sidecar(path, cache_dir, format, session_id, allow_append)? else {
+    let Some(index) = load_sidecar(file, cache_dir, format, session_id, allow_append)? else {
         return Ok(None);
     };
-    if index.seek_mode != "byte" || !ends_line(path, index.size)? {
+    if index.seek_mode != "byte" || !ends_line(file, index.size)? {
         return Ok(None);
     }
-    let mut tail = render_resumable_tail(path, format, session_id, &index, Utc::now)?;
+    let mut tail = render_resumable_tail(file, format, session_id, &index, Utc::now)?;
     if tail.degraded {
         return Ok(None);
     }
@@ -91,29 +91,18 @@ pub(crate) fn load_resume_point(
     }))
 }
 
-fn ends_line(path: &Path, size: u64) -> io::Result<bool> {
-    if size == 0 {
-        return Ok(true);
-    }
-    let mut file = open_regular_io(path)?;
-    file.seek(SeekFrom::Start(size - 1))?;
-    let mut last = [0];
-    file.read_exact(&mut last)?;
-    Ok(last == *b"\n")
-}
-
 /// Saves the index of a transcript that is still the file its caller processed in full:
 /// same identity, size and modification time as `processed`. A file replaced or grown
 /// since then is refused, so this never saves a record the caller has not processed.
 pub(crate) fn persist_index_at(
-    path: &Path,
+    file: TranscriptFile<'_>,
     cache_dir: &Path,
     format: CliFormat,
     session_id: &str,
     processed: &Metadata,
 ) -> io::Result<()> {
     build_or_extend(
-        path,
+        file,
         cache_dir,
         format,
         session_id,
@@ -144,37 +133,41 @@ pub(super) fn get_or_build(
     session_id: &str,
     clock: impl Fn() -> DateTime<Utc> + Send + 'static,
 ) -> io::Result<TranscriptIndex> {
-    build_or_extend(path, cache_dir, format, session_id, None, clock)
+    build_or_extend(path.into(), cache_dir, format, session_id, None, clock)
 }
 
 fn build_or_extend(
-    path: &Path,
+    file: TranscriptFile<'_>,
     cache_dir: &Path,
     format: CliFormat,
     session_id: &str,
     expected: Option<&Metadata>,
     clock: impl Fn() -> DateTime<Utc> + Send + 'static,
 ) -> io::Result<TranscriptIndex> {
-    let sidecar = sidecar_path(path, cache_dir)?;
+    let sidecar = sidecar_path(file.path, cache_dir)?;
     let _guard = exclusive_lock_file(&append_suffix(&sidecar, ".lock"))?;
-    let (mut lines, mut metadata) = LineSource::open(path)?;
+    let (mut lines, mut metadata) = LineSource::open(file)?;
     if matches!(lines, LineSource::Archive(None)) {
-        ensure_gzip_block_index(path, DEFAULT_BLOCK_SIZE)?;
-        (lines, metadata) = LineSource::open(path)?;
+        if file.folder.is_some() {
+            // The block index is built by path, which a held folder must not fall back to.
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        ensure_gzip_block_index(file.path, DEFAULT_BLOCK_SIZE)?;
+        (lines, metadata) = LineSource::open(file)?;
     }
     if let Some(expected) = expected {
         check_same_snapshot(expected, &metadata)?;
     }
     if let Some((prior, checkpoint)) =
-        load_matching(&sidecar, path, &metadata, format, session_id, true)?
+        load_matching(&sidecar, file, &metadata, format, session_id, true)?
     {
         if prior.index.size == metadata.len() && prior.index.mtime_ns == mtime_ns(&metadata)? {
             return Ok(prior.index);
         }
-        if can_resume(path, format, &prior.index)? {
+        if can_resume(file, format, &prior.index)? {
             let cursor = prior.index.next_parser_index;
             let index = scan_index(
-                path,
+                file,
                 &lines,
                 &metadata,
                 format,
@@ -182,8 +175,8 @@ fn build_or_extend(
                 Some(prior.index),
                 clock,
             )?;
-            let identity = Identity::capture(path, index.size, prior.identity.generation)?;
-            check_snapshot(path, &metadata)?;
+            let identity = Identity::capture(file, index.size, prior.identity.generation)?;
+            check_snapshot(file, &metadata)?;
             let payload = Payload {
                 identity,
                 source_prefix_sha256: None,
@@ -193,14 +186,14 @@ fn build_or_extend(
             return Ok(payload.index);
         }
     }
-    let index = scan_index(path, &lines, &metadata, format, session_id, None, clock)?;
+    let index = scan_index(file, &lines, &metadata, format, session_id, None, clock)?;
     let source_prefix_sha256 = if index.seek_mode == "byte" {
-        Some(source_prefix(path, index.size)?)
+        Some(source_prefix(file, index.size)?)
     } else {
         None
     };
-    let identity = Identity::capture(path, index.size, Uuid::new_v4().simple().to_string())?;
-    check_snapshot(path, &metadata)?;
+    let identity = Identity::capture(file, index.size, Uuid::new_v4().simple().to_string())?;
+    check_snapshot(file, &metadata)?;
     let payload = Payload {
         identity,
         source_prefix_sha256,
@@ -212,7 +205,7 @@ fn build_or_extend(
 
 fn load_matching(
     sidecar: &Path,
-    path: &Path,
+    file: TranscriptFile<'_>,
     metadata: &Metadata,
     format: CliFormat,
     session_id: &str,
@@ -230,10 +223,10 @@ fn load_matching(
         }
         Err(error) => return Err(error),
     };
-    if !payload.matches_snapshot(path, metadata, format, session_id, allow_append)? {
+    if !payload.matches_snapshot(file, metadata, format, session_id, allow_append)? {
         return Ok(None);
     }
-    check_snapshot(path, metadata)?;
+    check_snapshot(file, metadata)?;
     if checkpoint.journal_size > base_size && publish_base(sidecar, &payload).is_ok() {
         checkpoint.journal_size = 0;
     }

@@ -293,7 +293,7 @@ impl TranscriptParser {
     }
 
     /// Reads the files beside the transcript through `folder`, the folder held for it.
-    pub(super) fn in_folder(mut self, folder: Option<&Arc<HeldFolder>>) -> Self {
+    pub(crate) fn in_folder(mut self, folder: Option<&Arc<HeldFolder>>) -> Self {
         self.context.folder = folder.cloned();
         self
     }

@@ -12,9 +12,11 @@ use uuid::Uuid;
 
 use crate::model::SessionRow;
 use crate::transcript_service::effective_source;
-use crate::transcripts::index::{TranscriptIndex, build_index};
+use crate::transcripts::index::{TranscriptIndex, build_index_with_clock};
 use crate::transcripts::parser::CliFormat;
-use crate::transcripts::raw_read::{archive_file_name, regular_file_metadata};
+use crate::transcripts::raw_read::{
+    ConfinedPrimary, TranscriptFile, archive_file_name, regular_file_metadata,
+};
 use crate::transcripts::reader::cli_format;
 use crate::transcripts::window::{WindowRequest, WindowResult, render_indexed_window};
 
@@ -33,47 +35,63 @@ pub(crate) fn require_local(row: &SessionRow, local: Option<Uuid>) -> Result<(),
     }
 }
 
+/// The file a snapshot reads. A live transcript opens through its held folder.
+enum Source {
+    Live(ConfinedPrimary),
+    Archive(PathBuf),
+}
+
+impl Source {
+    fn file(&self) -> TranscriptFile<'_> {
+        match self {
+            Self::Live(primary) => primary.file(),
+            Self::Archive(path) => path.into(),
+        }
+    }
+}
+
 /// A resolved transcript and its boundary index, built once.
 pub(crate) struct Snapshot {
-    path: PathBuf,
+    source: Source,
     format: CliFormat,
     session: String,
     index: TranscriptIndex,
 }
 
 impl Snapshot {
-    /// The regular live transcript, else the regular archive, of a locally owned row.
-    /// Returns `None` when neither path selects a regular file. A selected live file's
-    /// read error is returned without consulting the archive. Blocking.
+    /// The regular live transcript, else the regular archive, of a locally owned row. A
+    /// live path outside `live_roots` counts as missing. Returns `None` when neither path
+    /// selects a regular file. A selected live file's read error is returned without
+    /// consulting the archive. Blocking.
     pub(crate) fn open(
         row: &SessionRow,
-        _live_roots: &[PathBuf],
+        live_roots: &[PathBuf],
         archive_root: &Path,
     ) -> io::Result<Option<Self>> {
         let live = row
             .transcript_path
             .as_deref()
             .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .filter(|path| regular_file_metadata(path).is_some());
+            .and_then(|path| ConfinedPrimary::new(path.into(), live_roots).ok())
+            .filter(ConfinedPrimary::is_live);
         let archive = || {
             let name = archive_file_name(&row.external_id)?;
             Some(archive_root.join(name)).filter(|path| regular_file_metadata(path).is_some())
         };
-        let (path, archived) = match live {
-            Some(path) => (path, false),
-            None => match archive() {
-                Some(path) => (path, true),
-                None => return Ok(None),
-            },
+        let Some(source) = live
+            .map(Source::Live)
+            .or_else(|| archive().map(Source::Archive))
+        else {
+            return Ok(None);
         };
-        let format = cli_format(&effective_source(&path, &row.source)?);
+        let format = cli_format(&effective_source(source.file(), &row.source)?);
         let session = row.id.to_string();
         // Python reads an archive it cannot decompress as no transcript.
-        let index = match build_index(&path, format, &session) {
+        let index = match build_index_with_clock(source.file(), format, &session, chrono::Utc::now)
+        {
             Ok(index) => index,
             Err(error)
-                if archived
+                if matches!(source, Source::Archive(_))
                     && matches!(
                         error.kind(),
                         io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
@@ -84,7 +102,7 @@ impl Snapshot {
             Err(error) => return Err(error),
         };
         Ok(Some(Self {
-            path,
+            source,
             format,
             session,
             index,
@@ -94,7 +112,7 @@ impl Snapshot {
     /// One window of this snapshot. Blocking.
     pub(crate) fn window(&self, request: WindowRequest) -> io::Result<WindowResult> {
         render_indexed_window(
-            &self.path,
+            self.source.file(),
             self.format,
             &self.session,
             &self.index,

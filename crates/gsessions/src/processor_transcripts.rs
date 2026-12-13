@@ -23,7 +23,7 @@ use crate::transcripts::index_sidecar::{
 use crate::transcripts::normalize::normalize_transcript_records;
 use crate::transcripts::parser::{CliFormat, TranscriptParser};
 use crate::transcripts::protocol::TranscriptRecord;
-use crate::transcripts::raw_read::{open_regular_io, regular_file_metadata};
+use crate::transcripts::raw_read::{ConfinedPrimary, TranscriptFile, regular_file_metadata};
 use crate::transcripts::reader::cli_format;
 use crate::transcripts::render::RenderState;
 
@@ -83,8 +83,18 @@ impl Progress {
     }
 
     /// The progress of a new registration, resumed from the persisted index when it still
-    /// describes the file. Reads the file, so its caller has checked ownership.
-    pub(crate) fn open(path: &Path, cache_dir: &Path, source: &str, session_id: Uuid) -> Self {
+    /// describes the file. Reads the file, so its caller has checked ownership. A file
+    /// outside `roots` counts as missing.
+    pub(crate) fn open(
+        path: &Path,
+        roots: &[PathBuf],
+        cache_dir: &Path,
+        source: &str,
+        session_id: Uuid,
+    ) -> Self {
+        let Ok(primary) = ConfinedPrimary::new(path.to_path_buf(), roots) else {
+            return Self::default();
+        };
         let Some(metadata) = regular_file_metadata(path) else {
             return Self::default();
         };
@@ -92,7 +102,7 @@ impl Progress {
         progress.file_state = Some(FileState::of(&metadata));
         let format = cli_format(source);
         if let Ok(Some(resume)) =
-            load_resume_point(path, cache_dir, format, &session_id.to_string())
+            load_resume_point(primary.file(), cache_dir, format, &session_id.to_string())
         {
             progress.resume(resume);
         }
@@ -150,8 +160,9 @@ impl PassOutcome {
 }
 
 /// Runs one pass. The caller holds the registration's turn. With `at_eof`, a last line
-/// without a newline counts once it is valid JSON. An unreadable transcript is left for a
-/// later pass.
+/// without a newline counts once it is valid JSON. A transcript that is unreadable or
+/// outside the host's transcript folders is left for a later pass. Each pass resolves the
+/// folder again, since it may be made or replaced later, and opens only through that one.
 pub(crate) async fn run_pass(
     host: &dyn ProcessorHost,
     cache_dir: &Path,
@@ -162,8 +173,13 @@ pub(crate) async fn run_pass(
         let progress = registration.progress();
         (progress.file_state, progress.offset.unwrap_or(0))
     };
-    let path = registration.path.clone();
-    let Ok(batch) = blocking(move || read_batch(&path, file_state, offset, at_eof)).await? else {
+    let (path, roots) = (registration.path.clone(), host.transcript_roots());
+    let opened = blocking(move || {
+        let primary = ConfinedPrimary::new(path, &roots).ok()?;
+        let batch = read_batch(primary.file(), file_state, offset, at_eof).ok()?;
+        Some((primary, batch))
+    });
+    let Some((primary, batch)) = opened.await? else {
         return Ok(PassOutcome::IDLE);
     };
     {
@@ -197,7 +213,11 @@ pub(crate) async fn run_pass(
     let _ = host.observe(ProcessorEvent::Revive(session_id)).await;
     let (end, caught_up, metadata) = (batch.end, batch.caught_up, batch.metadata);
     let parsing = registration.clone();
-    let parsed = blocking(move || parse_batch(&parsing, format, &batch.lines)).await?;
+    let (parsed, primary) = blocking(move || {
+        let parsed = parse_batch(&parsing, primary.file(), format, &batch.lines);
+        (parsed, primary)
+    })
+    .await?;
     let interrupted = parsed.interrupted.unwrap_or(held_interrupt);
     if interrupted && caught_up {
         host.observe(interrupted_turn(end)).await?;
@@ -220,12 +240,11 @@ pub(crate) async fn run_pass(
         completed_turn
     };
     if end == metadata.len() {
-        let (path, cache) = (registration.path.clone(), cache_dir.to_path_buf());
+        let (cache, session) = (cache_dir.to_path_buf(), session_id.to_string());
         // Without a current index a restart reads the transcript again.
-        let _ = blocking(move || {
-            persist_index_at(&path, &cache, format, &session_id.to_string(), &metadata)
-        })
-        .await?;
+        let _ =
+            blocking(move || persist_index_at(primary.file(), &cache, format, &session, &metadata))
+                .await?;
     }
     Ok(PassOutcome {
         caught_up,
@@ -253,12 +272,12 @@ struct Batch {
 }
 
 fn read_batch(
-    path: &Path,
+    file: TranscriptFile<'_>,
     previous: Option<FileState>,
     offset: u64,
     at_eof: bool,
 ) -> io::Result<Batch> {
-    let mut file = open_regular_io(path)?;
+    let mut file = file.open()?;
     let metadata = file.metadata()?;
     let size = metadata.len();
     let reset = size < offset
@@ -303,7 +322,12 @@ struct ParsedBatch {
     interrupted: Option<bool>,
 }
 
-fn parse_batch(registration: &Registration, format: CliFormat, lines: &[String]) -> ParsedBatch {
+fn parse_batch(
+    registration: &Registration,
+    file: TranscriptFile<'_>,
+    format: CliFormat,
+    lines: &[String],
+) -> ParsedBatch {
     let (parser_state, mut render, start_index) = {
         let progress = registration.progress();
         (
@@ -313,12 +337,8 @@ fn parse_batch(registration: &Registration, format: CliFormat, lines: &[String])
         )
     };
     let session_id = registration.session_id.to_string();
-    let mut parser = TranscriptParser::new(
-        format,
-        Some(&session_id),
-        Some(&registration.path),
-        Utc::now,
-    );
+    let mut parser = TranscriptParser::new(format, Some(&session_id), Some(file.path), Utc::now)
+        .in_folder(file.folder);
     if let Some(state) = &parser_state {
         parser.hydrate_state(state);
     }

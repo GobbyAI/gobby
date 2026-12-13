@@ -449,14 +449,16 @@ impl Inner {
         if self.state().keeps_existing(session_id, path, ticket) {
             return Ok(None);
         }
-        let (open_path, cache_dir, open_source) = (
+        let (open_path, roots, cache_dir, open_source) = (
             path.to_path_buf(),
+            self.host.transcript_roots(),
             self.cache_dir.clone(),
             source.to_owned(),
         );
-        let progress =
-            blocking(move || Progress::open(&open_path, &cache_dir, &open_source, session_id))
-                .await?;
+        let progress = blocking(move || {
+            Progress::open(&open_path, &roots, &cache_dir, &open_source, session_id)
+        })
+        .await?;
         let mut state = self.state();
         if state.keeps_existing(session_id, path, ticket) || !state.settle(session_id, ticket) {
             return Ok(None);

@@ -87,7 +87,7 @@ pub(crate) fn render_indexed_window<'a>(
 /// Renders the last group from a byte index whose transcript may have grown since, reading
 /// only the bytes the index covers.
 pub(super) fn render_resumable_tail(
-    path: &Path,
+    file: TranscriptFile<'_>,
     format: CliFormat,
     session_id: &str,
     index: &TranscriptIndex,
@@ -99,7 +99,7 @@ pub(super) fn render_resumable_tail(
         order: WindowOrder::Tail,
         max_span: None,
     };
-    render_covered_window(path, format, session_id, index, request, true, clock)
+    render_covered_window(file, format, session_id, index, request, true, clock)
 }
 
 fn render_covered_window<'a>(
