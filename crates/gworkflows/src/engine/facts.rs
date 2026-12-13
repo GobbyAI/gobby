@@ -244,6 +244,11 @@ mod commit_review;
 mod commit_scope;
 #[cfg(test)]
 mod edit_ledger_tests;
+mod foreign_dirty_edit;
 mod foreign_staged_commit;
 mod ownership_evidence;
+mod stop_analysis;
 mod stop_wait;
+mod unclaimed_found_work;
+mod validation_cover;
+mod validation_failures;

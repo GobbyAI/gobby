@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::route_family::BoxFut;
+use serde_json::Value;
+use time::OffsetDateTime;
 
 use crate::engine::observers::Read;
 use crate::seams::PathKind;
@@ -48,6 +50,43 @@ impl fmt::Display for OwnershipReadError {
 impl std::error::Error for OwnershipReadError {}
 
 pub type PathOwners = BTreeMap<String, Vec<ForeignPathOwner>>;
+
+/// Current claim IDs and paths carried by those claims in the requested checkout.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub struct ClaimedTaskCarriers {
+    pub task_ids: BTreeSet<String>,
+    pub paths: BTreeSet<String>,
+}
+
+/// An unclaimed task candidate returned by the found-work query.
+#[derive(Debug)]
+pub struct UnclaimedFoundWorkRow {
+    pub seq_num: Option<i64>,
+    pub labels: Value,
+}
+
+/// Stored text fallback for a stop event without assistant text.
+#[derive(Debug)]
+pub struct FoundWorkAssistantRow {
+    pub last_assistant_content: Option<String>,
+    pub handoff_markdown: Option<String>,
+}
+
+/// A linked task's close and labeled-deferral evidence.
+#[derive(Debug)]
+pub struct FoundWorkLinkedTask {
+    pub created_in_session_id: Option<String>,
+    pub closed_in_session_id: Option<String>,
+    pub closed_at: Option<OffsetDateTime>,
+    pub labels: Vec<String>,
+    pub action: String,
+    pub link_created_at: Option<OffsetDateTime>,
+    pub created_at: Option<OffsetDateTime>,
+    pub title: String,
+    pub description: Option<String>,
+    pub delegated_to_session_id: Option<String>,
+}
 
 /// External reads used to assemble rule facts.
 pub trait FactReads: Send + Sync {
@@ -106,8 +145,9 @@ pub trait FactReads: Send + Sync {
         task_ids: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>>;
 
-    /// Ok contains one kind per input path in order. Missing proves absence; Outside
-    /// means outside the admitted scope. Err means the host could not finish the read.
+    /// Ok contains one kind per input path in order. Missing proves no entry exists.
+    /// A dangling symlink is Other. Outside means outside the admitted scope.
+    /// Return Err when the admitted origin cannot prove the path kind.
     fn path_kinds<'a>(
         &'a self,
         cwd: Option<&'a str>,
@@ -138,4 +178,75 @@ pub trait FactReads: Send + Sync {
         root: &'a str,
         paths: &'a BTreeSet<String>,
     ) -> BoxFut<'a, BTreeMap<String, Read<Option<String>>>>;
+
+    /// Ok(Some((root, relative_path))) identifies an admitted edit target.
+    /// Ok(None) proves that the path has no admitted checkout. Err means the host could not prove it.
+    fn resolve_edit_target<'a>(
+        &'a self,
+        raw: &'a str,
+        cwd: Option<&'a str>,
+        project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<(String, String)>, OwnershipReadError>>;
+
+    /// A target whose Git backing cannot be ruled out is in the returned set.
+    fn git_backed_targets<'a>(
+        &'a self,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<BTreeSet<String>, OwnershipReadError>>;
+
+    /// Empty sets mean a completed read that found none. Err means the read was not served.
+    fn claimed_task_carriers<'a>(
+        &'a self,
+        session_id: &'a str,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<ClaimedTaskCarriers, OwnershipReadError>>;
+
+    /// Available(false) proves that no other call is in flight. The current execution is excluded.
+    fn has_calls_in_flight<'a>(
+        &'a self,
+        root: &'a str,
+        current_execution_id: Option<&'a str>,
+    ) -> BoxFut<'a, Read<bool>>;
+
+    /// Returns candidate rows in numeric sequence order. Available(empty) proves no matches.
+    /// Unavailable means the query could not be completed.
+    fn unclaimed_found_work_candidates<'a>(
+        &'a self,
+        session_id: &'a str,
+        armed_after: OffsetDateTime,
+    ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>>;
+
+    /// Missing means the session row was absent. Unavailable means the read failed.
+    fn found_work_assistant_row<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFut<'a, Read<FoundWorkAssistantRow>>;
+
+    /// Available(empty) proves that a completed link read found no tasks.
+    fn found_work_linked_tasks<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>>;
+
+    /// Available carries the host confirmation verdict. Missing and Unavailable carry no verdict.
+    fn confirm_found_work_shirk<'a>(
+        &'a self,
+        message: &'a str,
+        user_prompt: &'a str,
+    ) -> BoxFut<'a, Read<bool>>;
+
+    /// Available reports membership in the live session statuses. Missing means no row.
+    /// Unavailable means liveness could not be read.
+    fn found_work_session_live<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>>;
+
+    /// True when every path resolves to temporary agent scratch outside the project checkout.
+    /// Resolve candidate paths, the project and temp roots on the same admitted origin.
+    /// Missing or Unavailable supplies no proof of scratch-only scope.
+    fn found_work_scratchpad_scope<'a>(
+        &'a self,
+        project_path: Option<&'a str>,
+        paths: &'a [&'a str],
+    ) -> BoxFut<'a, Read<bool>>;
 }
