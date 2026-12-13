@@ -1193,30 +1193,13 @@ fn droid_fixture_fetch(case: &Value, calls: Arc<Mutex<Vec<String>>>) -> FixtureD
     })
 }
 
-// Represent the absent documentation collector without any live or fixture I/O.
-struct DroidUnavailable;
-
-impl CapabilityCollector for DroidUnavailable {
-    fn sources(&self) -> Vec<SourceSpec> {
-        let case = vector("collector_droid_ok");
-        let source = &case["expect"]["result"]["snapshot"]["sources"][0];
-        vec![SourceSpec {
-            key: source["source_key"].as_str().unwrap().into(),
-            url: source["source_url"].as_str().map(str::to_owned),
-            required: source["required"].as_bool().unwrap(),
-        }]
-    }
-
-    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
-        Box::pin(async { Err(CollectorFailure { source_key: None }) })
-    }
-}
-
 fn droid_fixture_collector(
-    _fetch: FixtureDocFetch,
-    _clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    fetch: FixtureDocFetch,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 ) -> Arc<dyn CapabilityCollector> {
-    Arc::new(DroidUnavailable)
+    Arc::new(
+        gobby_ai::providers::capabilities::collectors::droid::DroidCollector::new(fetch, clock),
+    )
 }
 
 fn droid_coordinator(

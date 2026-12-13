@@ -8,6 +8,7 @@ use serde::Serialize;
 
 pub mod agy;
 pub mod claude;
+pub mod droid;
 
 /// A declared source of model facts.
 #[derive(Clone, Debug)]
