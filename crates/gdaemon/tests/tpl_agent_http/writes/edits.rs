@@ -509,6 +509,63 @@ async fn a_widened_network_in_a_string_body_refuses_the_locked_writes() {
     common::assert_never_dialed(&writes.dialed, QUIET).await;
 }
 
+/// `serde_json` refuses a body nested past its recursion limit, which Python reads. A write to a
+/// row whose body cannot be read is refused: as in Python for the live rows, whose `network` is
+/// widened, and stricter than Python for the deleted row, whose `network` is not.
+#[tokio::test]
+async fn an_unreadable_stored_body_refuses_the_locked_writes() {
+    let Some(writes) = Writes::open().await else {
+        return;
+    };
+    let deep = (0..200).fold(Value::Null, |inner, _| json!([inner]));
+    let unreadable = |name: &str, network: &str| {
+        let keys = json!({"network": network, "synthetic": deep});
+        with_keys(seeded(name), &keys).to_string()
+    };
+    let (stepped, quoted) = ("synthetic-tpl-ag-widened", "synthetic-tpl-ag-quoted");
+    let (plain, gone) = ("synthetic-tpl-ag-plain", "synthetic-tpl-ag-gone");
+    let in_string = Value::String(unreadable(quoted, "trusted")).to_string();
+    for (id, name, stored, deleted) in [
+        (WIDENED, stepped, unreadable(stepped, "trusted"), false),
+        (PATTERNED, quoted, in_string, false),
+        (STEPPED, plain, unreadable(plain, "trusted"), false),
+        (WIDENED_GONE, gone, unreadable(gone, "none"), true),
+    ] {
+        writes.seed(id, name, &stored, "[]", deleted).await;
+    }
+    let before = writes.everything().await;
+    let program: Value = serde_json::from_str(STEP_REQUEST).expect("the step program");
+    let with_steps = |name| with_keys(seeded(name), &json!({"step_workflow": program}));
+    let refused = |status| detail(status, "network is sync-owned");
+    let rows = vec![
+        (
+            Method::POST,
+            DEFINITIONS.to_owned(),
+            Some(seeded(stepped).to_string()),
+            None,
+            refused(400),
+        ),
+        put(WIDENED, &with_steps(stepped), refused(400)),
+        put(PATTERNED, &with_steps(quoted), refused(400)),
+        put(STEPPED, &seeded(plain), refused(400)),
+        (
+            Method::POST,
+            format!("{DEFINITIONS}/{WIDENED_GONE}/restore"),
+            None,
+            Some(WIDENED_GONE),
+            refused(404),
+        ),
+    ];
+    let (observed, expected) = writes.refusals(rows).await;
+    assert_eq!(observed, expected, "refusals of an unreadable body");
+    assert_eq!(
+        writes.everything().await,
+        before,
+        "a refused write changes nothing"
+    );
+    common::assert_never_dialed(&writes.dialed, QUIET).await;
+}
+
 #[tokio::test]
 async fn agent_definition_update_validates_the_merged_definition() {
     let Some(writes) = Writes::open().await else {
