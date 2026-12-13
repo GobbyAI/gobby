@@ -293,6 +293,9 @@ fn assemble_validation_runs(
         runs: Vec::new(),
     };
     for event in events {
+        for outcome in event.codex_exec_outcomes {
+            state.consume_codex_outcome(outcome);
+        }
         for record in event.records {
             state.consume_record(record);
         }
@@ -348,6 +351,8 @@ pub(super) fn derive_latest_turn_evidence(
         boundary: turn.boundary,
     })
 }
+
+mod codex_outcomes;
 
 #[cfg(test)]
 mod tests;
