@@ -4,9 +4,12 @@
 //! repeat feedback and recovery, and external effects are later pairs; their effect types are
 //! loaded and compiled here but not executed.
 
+pub mod agent_tools;
 pub mod allow_audit;
 pub mod compiled;
+pub mod definition_binding;
 pub mod denial;
+pub mod denial_count;
 pub mod driver;
 mod effects;
 pub mod enforcement;
@@ -19,7 +22,12 @@ pub mod observers;
 pub mod pass;
 pub mod receipt_effects;
 mod selection;
+mod skill_loading;
+pub mod step_audit;
+mod step_handlers;
+pub mod step_reads;
 pub mod step_store;
+pub mod step_tools;
 pub mod tool_class;
 
 use std::fmt;

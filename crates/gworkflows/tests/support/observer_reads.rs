@@ -73,6 +73,8 @@ pub struct ScriptedReads {
     pub terminal_live: Read<bool>,
     pub transcript: Read<String>,
     pub config: Option<ContextConfig>,
+    /// The declared TDD skill name, if any.
+    pub tdd_skill: Option<String>,
     /// The stored session variables `mutate_variables` edits and `variable_subset` reads.
     pub stored: Mutex<Map<String, Value>>,
     /// `Available` lets a mutation through; anything else is answered without touching `stored`.
@@ -106,6 +108,7 @@ impl Default for ScriptedReads {
             terminal_live: Read::Missing,
             transcript: Read::Missing,
             config: None,
+            tdd_skill: None,
             stored: Mutex::new(Map::new()),
             mutate: Read::Available(()),
             subset: Read::Available(()),
@@ -189,6 +192,10 @@ impl ObserverReads for ScriptedReads {
 
     fn context_config(&self) -> Option<ContextConfig> {
         self.config.clone()
+    }
+
+    fn tdd_skill(&self) -> Option<String> {
+        self.tdd_skill.clone()
     }
 
     /// The mutator sees the declared keys `stored` holds and nothing else; a `true` answer

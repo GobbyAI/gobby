@@ -23,6 +23,16 @@ pub struct SessionRecord {
     pub agent_depth: i64,
 }
 
+/// The answer to [`SessionQueries::role`]. The host reads scope membership and role in one
+/// statement.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionRole {
+    /// The reader's scope holds no such session.
+    Unavailable,
+    /// The session is in scope; `None` when it stores no role.
+    Admitted(Option<Json>),
+}
+
 /// An installed agent definition row and its validated body (`agent_models.py`), with the
 /// body's defaults applied: `send_message_targets` defaults to `["parent"]`, every other list
 /// to empty.
@@ -98,8 +108,8 @@ pub trait SessionQueries {
     /// How many undelivered messages wait for the session.
     fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64>;
 
-    /// The session's stored `_agent_type` variable; `None` when unset.
-    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<Json>>;
+    /// The session's stored `_agent_type` variable.
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole>;
 
     /// The id of the session's live terminal, `None` when it has none
     /// (`TerminalManager.resolve_live_for_session_id`).
