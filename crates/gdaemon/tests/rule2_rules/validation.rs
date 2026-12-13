@@ -216,6 +216,7 @@ async fn authored_direct_pattern_over_cap_refuses_without_publication() -> Resul
 #[tokio::test]
 async fn authored_regex_list_over_cap_refuses_without_publication() -> Result<()> {
     let mut body = definition("synthetic-group");
+    body["event"] = json!("before_tool");
     body["effects"] = json!([{
         "type": "set_variable",
         "variable": "synthetic_pattern",
@@ -676,7 +677,7 @@ async fn authored_refusal_witness_matcher_backtrack_limit() -> Result<()> {
 async fn rule_authored_regex_accepts_a_compatible_fallback() -> Result<()> {
     let fixture = Fixture::open().await?;
     let mut body = definition("synthetic-group");
-    body["effects"][0]["reason"] = json!(r"{{ 'aa' | regex_search('(a)\\1') }}");
+    body["effects"][0]["reason"] = json!("{{ 'aa' | regex_search('(?=aa)aa') }}");
     let mut revisions = fixture.watch_revisions().await?;
     let before = stored(&fixture).await?;
     let reply = fixture
