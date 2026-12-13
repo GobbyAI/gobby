@@ -2613,6 +2613,7 @@ dependencies = [
  "chrono",
  "gobby-core",
  "gobby-sessions",
+ "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
  "serde_json",
