@@ -60,6 +60,9 @@ pub struct LifecycleContext<'a> {
     pub deadline: Instant,
     /// Driver-set from the original input; the post-rewrite recheck never carries it.
     pub base_merge_write: bool,
+    /// Driver-set from the original input; the post-rewrite replay keeps it only when the
+    /// rewrite put the command launcher before that command and changed nothing else.
+    pub base_merge_git_step: bool,
     pub config: RuleConfig,
 }
 
@@ -270,11 +273,11 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             &mut node_checkout,
         );
         let prepared = prepare_event(&mut checkout, event, session_id, can_rewrite_input)?;
-        let base_merge_write = if let (Some(session_id), PassProject::Project(project_id)) =
-            (session_id, project)
+        let (mut base_merge_write, mut base_merge_git_step) = (false, false);
+        if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
         {
-            base_merge::conflicted_write(
+            base_merge_write = base_merge::conflicted_write(
                 &self.store,
                 &mut checkout,
                 &prepared,
@@ -283,10 +286,19 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 deadline,
             )
             .await
-            .is_some()
-        } else {
-            false
-        };
+            .is_some();
+            base_merge_git_step = base_merge::git_step(
+                &self.store,
+                &mut checkout,
+                &prepared,
+                &event.data,
+                session_id,
+                project_id,
+                deadline,
+            )
+            .await
+            .is_some();
+        }
         let config = (self.rule_config)();
         let context = LifecycleContext {
             event: &prepared,
@@ -298,6 +310,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             is_spawned_agent,
             deadline,
             base_merge_write,
+            base_merge_git_step,
             config,
         };
         let mut runner = Runner {
