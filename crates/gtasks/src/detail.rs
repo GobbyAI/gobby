@@ -7,13 +7,14 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use gobby_core::admission::py_strip;
 use gobby_core::session_ref::{py_int, py_isdigit};
 use serde_json::{Map, Value, json};
 use tokio_postgres::{Client, Error, Row};
 use uuid::Uuid;
 
 use crate::model::{task_projections, timestamp};
-use crate::query::projected_state;
+use crate::query::{BLOCKER, projected_state};
 
 /// Why a detail read produced no payload.
 #[derive(Debug)]
@@ -245,12 +246,12 @@ pub struct RuleTaskRecord {
     pub labels: Vec<String>,
 }
 
-/// Resolve a globally unique task reference and apply the admitted project scope.
-pub async fn read_rule_task(
+async fn read_rule_task_projection(
     client: &Client,
     reference: &str,
     project: Option<Uuid>,
-) -> Result<Option<RuleTaskRecord>, ReadError> {
+    projection: &str,
+) -> Result<Option<Row>, Error> {
     let (id, sequence) = match reference
         .strip_prefix('#')
         .or_else(|| py_isdigit(reference).then_some(reference))
@@ -269,12 +270,22 @@ pub async fn read_rule_task(
         "WITH matches AS (
              SELECT id FROM tasks WHERE id = $1::uuid OR seq_num = $2::integer LIMIT 2
          )
-         SELECT t.*, {} AS projected_state FROM tasks t JOIN matches m ON m.id = t.id
+         SELECT {projection} FROM tasks t JOIN matches m ON m.id = t.id
          WHERE (SELECT count(*) FROM matches) = 1
-           AND ($3::uuid IS NULL OR t.project_id = $3)",
-        projected_state()
+           AND ($3::uuid IS NULL OR t.project_id = $3)"
     );
-    let Some(row) = client.query_opt(&sql, &[&id, &sequence, &project]).await? else {
+    client.query_opt(&sql, &[&id, &sequence, &project]).await
+}
+
+/// Resolve a globally unique task reference and apply the admitted project scope.
+pub async fn read_rule_task(
+    client: &Client,
+    reference: &str,
+    project: Option<Uuid>,
+) -> Result<Option<RuleTaskRecord>, ReadError> {
+    let projection = format!("t.*, {} AS projected_state", projected_state());
+    let Some(row) = read_rule_task_projection(client, reference, project, &projection).await?
+    else {
         return Ok(None);
     };
     let (task, _) = task_projections(&row)?;
@@ -298,12 +309,30 @@ pub async fn read_rule_task(
 }
 
 /// Read durable stop-wait evidence for a unique task in the admitted project.
+///
+/// A missing, ambiguous, or out-of-project reference gives `None`.
 pub async fn read_task_durable_stop_wait(
-    _client: &Client,
-    _reference: &str,
-    _project: Uuid,
+    client: &Client,
+    reference: &str,
+    project: Uuid,
 ) -> Result<Option<bool>, ReadError> {
-    Ok(None)
+    // condition_helpers.py:663–684 uses active external blockers or a documented escalation.
+    // storage/tasks/_models.py:274–290 treats an open task's escalation timestamp as a flag.
+    let projection = format!(
+        "{BLOCKER}, t.is_escalated OR (t.escalated_at IS NOT NULL AND t.closed_at IS NULL),
+         t.escalation_reason"
+    );
+    let Some(row) =
+        read_rule_task_projection(client, reference, Some(project), &projection).await?
+    else {
+        return Ok(None);
+    };
+    let blocked: bool = row.try_get(0)?;
+    let escalated: bool = row.try_get(1)?;
+    let reason: Option<&str> = row.try_get(2)?;
+    Ok(Some(
+        blocked || (escalated && reason.is_some_and(|reason| !py_strip(reason).is_empty())),
+    ))
 }
 
 fn task_id(task: &Map<String, Value>) -> String {
