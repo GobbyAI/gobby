@@ -3,11 +3,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use gobby_core::route_family::BoxFut;
 use serde::Serialize;
 
 pub mod agy;
 pub mod claude;
+pub mod codex;
 pub mod droid;
 
 /// A declared source of model facts.
@@ -24,14 +26,24 @@ pub struct CapabilityModel {
     pub id: String,
     pub display_name: String,
     pub aliases: Vec<String>,
+    pub hidden: bool,
+    pub is_default: bool,
     pub context_length: Option<i32>,
     pub max_output_tokens: Option<i32>,
     pub reasoning_known: bool,
+    pub reasoning: Option<ReasoningSupport>,
     pub efforts: Option<Vec<String>>,
     pub default_effort: Option<String>,
     pub latency_class: Option<String>,
     pub input_modalities: Option<Vec<String>>,
     pub provenance: Option<BTreeMap<String, FactProvenance>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ReasoningSupport {
+    Unknown,
+    Unsupported,
+    Known,
 }
 
 /// The source of one observed model fact.
@@ -48,9 +60,12 @@ impl CapabilityModel {
             id,
             display_name,
             aliases: Vec::new(),
+            hidden: false,
+            is_default: false,
             context_length: None,
             max_output_tokens: None,
             reasoning_known: false,
+            reasoning: None,
             efforts: None,
             default_effort: None,
             latency_class: None,
@@ -67,9 +82,26 @@ pub struct CollectorFailure {
     pub source_key: Option<String>,
 }
 
+/// Model data and optional source failures from a successful collection.
+pub struct CollectedModels {
+    pub models: Vec<CapabilityModel>,
+    pub failed_optional_sources: Vec<&'static str>,
+    pub observed_at: Option<DateTime<Utc>>,
+}
+
 pub trait CapabilityCollector: Send + Sync {
     fn sources(&self) -> Vec<SourceSpec>;
     fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>>;
+
+    fn collect_with_status(&self) -> BoxFut<'_, Result<CollectedModels, CollectorFailure>> {
+        Box::pin(async {
+            Ok(CollectedModels {
+                models: self.collect().await?,
+                failed_optional_sources: Vec::new(),
+                observed_at: None,
+            })
+        })
+    }
 }
 
 pub type CollectorRegistry = BTreeMap<String, Arc<dyn CapabilityCollector>>;

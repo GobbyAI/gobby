@@ -82,6 +82,7 @@ impl CapabilityCoordinator {
                 seed.provider,
                 &seed.models,
                 &seed.sources,
+                &[],
                 &at,
                 true,
             )
@@ -115,13 +116,21 @@ impl CapabilityCoordinator {
         }
         *last = Some(now);
         let sources = collector.sources();
-        let result = tokio::time::timeout(SOURCE_TIMEOUT, collector.collect()).await;
+        let result = tokio::time::timeout(SOURCE_TIMEOUT, collector.collect_with_status()).await;
         let failure = match result {
-            Ok(Ok(models)) if valid_models(&models) => {
-                let at = Utc::now().to_rfc3339();
-                if store::publish(&self.pool, provider, &models, &sources, &at, false)
-                    .await
-                    .is_some()
+            Ok(Ok(collected)) if valid_models(&collected.models) => {
+                let at = collected.observed_at.unwrap_or_else(Utc::now).to_rfc3339();
+                if store::publish(
+                    &self.pool,
+                    provider,
+                    &collected.models,
+                    &sources,
+                    &collected.failed_optional_sources,
+                    &at,
+                    false,
+                )
+                .await
+                .is_some()
                 {
                     if let Some(auditor) = &self.auditor
                         && auditor.audit().await.is_err()

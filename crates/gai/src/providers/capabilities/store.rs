@@ -3,7 +3,7 @@
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 
-use super::collectors::{CapabilityModel, SourceSpec};
+use super::collectors::{CapabilityModel, ReasoningSupport, SourceSpec};
 
 const LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
 const GENERATION_SQL: &str = "SELECT GREATEST(\
@@ -56,6 +56,7 @@ pub(super) async fn publish(
     provider: &str,
     models: &[CapabilityModel],
     sources: &[SourceSpec],
+    failed_optional_sources: &[&str],
     observed_at: &str,
     seed: bool,
 ) -> Option<()> {
@@ -113,27 +114,38 @@ pub(super) async fn publish(
             .map(serde_json::to_string)
             .transpose()
             .ok()?;
-        let reasoning = if model.reasoning_known || model.efforts.is_some() {
-            "known"
-        } else {
-            "unsupported"
+        let reasoning = match model.reasoning {
+            Some(ReasoningSupport::Known) => "known",
+            Some(ReasoningSupport::Unsupported) => "unsupported",
+            Some(ReasoningSupport::Unknown) => "unknown",
+            None if model.reasoning_known || model.efforts.is_some() => "known",
+            None => "unsupported",
         };
         tx.execute("INSERT INTO provider_model_capabilities \
-            (provider, canonical_model, display_name, aliases, context_length, reasoning, supported_efforts, default_effort, generation, provenance, max_output_tokens, latency_class, input_modalities) \
-            VALUES ($1,$2,$3,$4::text::jsonb,$5,$6,$7::text::jsonb,$8,$9,$10::text::jsonb,$11,$12,$13::text::jsonb)",
-            &[&provider,&model.id,&model.display_name,&aliases,&model.context_length,&reasoning,&efforts,&model.default_effort,&generation,&model_facts,&model.max_output_tokens,&model.latency_class,&modalities]).await.ok()?;
+            (provider, canonical_model, display_name, aliases, context_length, reasoning, supported_efforts, default_effort, generation, provenance, max_output_tokens, latency_class, input_modalities, hidden, is_default) \
+            VALUES ($1,$2,$3,$4::text::jsonb,$5,$6,$7::text::jsonb,$8,$9,$10::text::jsonb,$11,$12,$13::text::jsonb,$14,$15)",
+            &[&provider,&model.id,&model.display_name,&aliases,&model.context_length,&reasoning,&efforts,&model.default_effort,&generation,&model_facts,&model.max_output_tokens,&model.latency_class,&modalities,&model.hidden,&model.is_default]).await.ok()?;
     }
-    let state = if seed { "stale" } else { "ok" };
     let attempts: i32 = if seed { 0 } else { 1 };
     let at = (!seed).then_some(observed_at);
     for source in sources {
+        let failed = !source.required && failed_optional_sources.contains(&source.key.as_str());
+        let state = if seed {
+            "stale"
+        } else if failed {
+            "error"
+        } else {
+            "ok"
+        };
+        let last_success = at.filter(|_| !failed);
+        let error = failed.then_some(FIXED_FAILURE);
         tx.execute("INSERT INTO provider_capability_refresh_state \
-            (provider, source_key, source_url, required, generation, state, attempts, last_attempt_at, last_success_at) \
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::timestamptz,$8::text::timestamptz) \
+            (provider, source_key, source_url, required, generation, state, attempts, last_attempt_at, last_success_at, last_error) \
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::timestamptz,$9::text::timestamptz,$10) \
             ON CONFLICT (provider,source_key) DO UPDATE SET source_url=EXCLUDED.source_url, required=EXCLUDED.required, \
             generation=EXCLUDED.generation,state=EXCLUDED.state,attempts=provider_capability_refresh_state.attempts + EXCLUDED.attempts, \
-            last_attempt_at=EXCLUDED.last_attempt_at,last_success_at=EXCLUDED.last_success_at,last_error=NULL",
-            &[&provider,&source.key,&source.url,&source.required,&generation,&state,&attempts,&at]).await.ok()?;
+            last_attempt_at=EXCLUDED.last_attempt_at,last_success_at=EXCLUDED.last_success_at,last_error=EXCLUDED.last_error",
+            &[&provider,&source.key,&source.url,&source.required,&generation,&state,&attempts,&at,&last_success,&error]).await.ok()?;
     }
     tx.commit().await.ok()
 }

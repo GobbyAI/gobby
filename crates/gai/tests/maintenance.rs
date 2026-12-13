@@ -1451,35 +1451,16 @@ fn codex_fixture_collector(
     codex_fixture_adapter(list, cache, clock)
 }
 
-// The current coordinator has no Codex catalog collector. The test-local
-// adapter represents that absence without opening an app-server or reading a cache.
-struct CodexCatalogUnavailable;
-
-impl CapabilityCollector for CodexCatalogUnavailable {
-    fn sources(&self) -> Vec<SourceSpec> {
-        vector("collector_codex_ok")["expect"]["result"]["snapshot"]["sources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|source| SourceSpec {
-                key: source["source_key"].as_str().unwrap().into(),
-                url: None,
-                required: source["required"].as_bool().unwrap(),
-            })
-            .collect()
-    }
-
-    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
-        Box::pin(async { Err(CollectorFailure { source_key: None }) })
-    }
-}
-
 fn codex_fixture_adapter(
-    _list: FixtureModelList,
-    _cache: FixtureModelCache,
-    _clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    list: FixtureModelList,
+    cache: FixtureModelCache,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 ) -> Arc<dyn CapabilityCollector> {
-    Arc::new(CodexCatalogUnavailable)
+    Arc::new(
+        gobby_ai::providers::capabilities::collectors::codex::CodexCollector::new(
+            list, cache, clock,
+        ),
+    )
 }
 
 fn codex_catalog_coordinator(
@@ -1592,21 +1573,6 @@ async fn codex_capability_collector_required_list_failure() {
     );
 }
 
-fn codex_timestamp_fixture_adapter(
-    case: &Value,
-    _observed: DateTime<Utc>,
-) -> Arc<dyn CapabilityCollector> {
-    // Exercise publication with a successful catalog until the Codex collector exists.
-    let collector = ScriptedCollector::new();
-    *collector.sources.lock().unwrap() = CodexCatalogUnavailable.sources();
-    let model = case["kwargs"]["models"]["result"][0]["model"]
-        .as_str()
-        .unwrap();
-    let outcome = success(model);
-    *collector.next.lock().unwrap() = Some(Box::pin(async move { outcome }));
-    Arc::new(collector)
-}
-
 async fn codex_source_timestamps(key: &str) -> Option<(bool, Option<bool>)> {
     let database = tokio::task::spawn_blocking(isolated_database)
         .await
@@ -1615,7 +1581,7 @@ async fn codex_source_timestamps(key: &str) -> Option<(bool, Option<bool>)> {
     let case = vector("collector_codex_ok");
     let observed_at = case["kwargs"]["observed_at"].as_str().unwrap();
     let observed: DateTime<Utc> = observed_at.parse().unwrap();
-    let collector = codex_timestamp_fixture_adapter(&case, observed);
+    let collector = codex_fixture_collector(&case, Arc::default(), observed);
     let service = codex_catalog_coordinator(pool.clone(), collector, observed);
     assert!(service.refresh_provider("codex").await);
     let row = pool
