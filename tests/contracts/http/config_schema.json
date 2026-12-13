@@ -3047,6 +3047,16 @@
           "description": "Per-provider additionalContext character limits keyed by session source (claude, grok, codex, droid, agy). Unset providers use additional_context_limit.",
           "pattern": "hooks.additional_context_limits.{provider}"
         },
+        "hooks.claude_saved_result_bytes": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
+        },
         "hooks.provider_timeout": {
           "type": "integer",
           "namespace": "hooks",

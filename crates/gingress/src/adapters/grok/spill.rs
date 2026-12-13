@@ -57,30 +57,34 @@ impl GrokSpillReader {
         {
             return None;
         }
-        let file = self.home.open_read(&RelPath::new(&name).ok()?).ok()?;
-        let len = file.len();
-        if len > GROK_SPILL_LIMIT {
-            return None;
-        }
-        let admitted = Snapshot {
-            len,
-            identity: Some(file.identity()),
-            modified: None,
-            changed: None,
-            links: None,
-        };
-        let before = Snapshot::of(file.get())?;
-        let mut bytes = Vec::with_capacity(usize::try_from(len).ok()?);
-        let read = self.home.read_range(&file, 0..len, &mut bytes).ok()?;
-        // An unknown answer counts as excess, so the read fails closed.
-        let excess = excess(file.get(), len).unwrap_or(true);
-        let after = Snapshot::of(file.get())?;
-        if !stable(&admitted, &before, &after, read, excess) {
-            return None;
-        }
+        let bytes = read_stable(&self.home, &RelPath::new(&name).ok()?, GROK_SPILL_LIMIT)?;
         let full = String::from_utf8(bytes).ok()?;
         whole_document(&full).then_some(full)
     }
+}
+
+/// The whole content of the regular file `rel` below `home`, when it holds at most `limit`
+/// bytes and does not change during the read; otherwise `None`.
+pub fn read_stable(home: &ReadOnlyFilesHome, rel: &RelPath, limit: u64) -> Option<Vec<u8>> {
+    let file = home.open_read(rel).ok()?;
+    let len = file.len();
+    if len > limit {
+        return None;
+    }
+    let admitted = Snapshot {
+        len,
+        identity: Some(file.identity()),
+        modified: None,
+        changed: None,
+        links: None,
+    };
+    let before = Snapshot::of(file.get())?;
+    let mut bytes = Vec::with_capacity(usize::try_from(len).ok()?);
+    let read = home.read_range(&file, 0..len, &mut bytes).ok()?;
+    // An unknown answer counts as excess, so the read fails closed.
+    let excess = excess(file.get(), len).unwrap_or(true);
+    let after = Snapshot::of(file.get())?;
+    stable(&admitted, &before, &after, read, excess).then_some(bytes)
 }
 
 /// Descriptor metadata observed around the read. A field a platform cannot observe

@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::ports::DefinitionCapabilities;
@@ -208,6 +208,71 @@ fn set_variable_cannot_change_what_tool_checks_trust() -> Result<()> {
         }
         ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         assert_eq!(variables(&pool, SESSION).await?, original);
+        Ok(())
+    })
+}
+
+/// `src/gobby/workflows/step_instances.py:287-315`: the write validates the snapshot of the row it
+/// changed, enabled or not, and a refused one rolls it back.
+#[test]
+fn step_write_under_a_refused_snapshot_stores_nothing() -> Result<()> {
+    with_session("active", async |pool| {
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                r#"UPDATE session_variables SET variables = variables ||
+                       '{{"_agent_type":"fixture-phase-seat"}}' WHERE session_id = '{SESSION}';
+                   INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
+                                                     snapshot_json)
+                   VALUES (gen_random_uuid(), '{SESSION}', 'fixture-phase-seat', 'wait', '{{}}');"#
+            ))
+            .await?;
+        let valid = json!({"steps": [{"name": "wait"}]});
+        let text = json!(valid.to_string());
+        let refused = json!({"steps": [{"name": "wait", "allowed_tools": 7}]});
+        let rows = [
+            ("valid", true, &valid, true),
+            ("valid as text", true, &text, true),
+            ("disabled, valid", false, &valid, true),
+            ("refused", true, &refused, false),
+            ("disabled, refused", false, &refused, false),
+        ];
+        let stored = "SELECT to_jsonb(i) FROM agent_step_instances i";
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (name, enabled, snapshot, accepted) in rows {
+            client
+                .execute(
+                    r#"UPDATE agent_step_instances
+                       SET enabled = $1, snapshot_json = $2, variables = '{"phase":"wait"}'"#,
+                    &[&enabled, snapshot],
+                )
+                .await?;
+            let before: Value = client.query_one(stored, &[]).await?.get(0);
+            let answer = set_variable(
+                &pool,
+                &OwnStepPhase,
+                Some(SESSION),
+                VariableWrite {
+                    name: "phase",
+                    value: json!("next"),
+                    target: SESSION,
+                    scope: VariableScope::Step,
+                },
+            )
+            .await
+            .map_err(|error| error.class());
+            let after: Value = client.query_one(stored, &[]).await?.get(0);
+            answers.push((name, answer, after["variables"].clone(), after == before));
+            expected.push(if accepted {
+                let written = json!({"success": true, "value": "next", "scope": "step"});
+                (name, Ok(written), json!({"phase": "next"}), false)
+            } else {
+                let error = Err(DomainErrorClass::Internal);
+                (name, error, json!({"phase": "wait"}), true)
+            });
+        }
+        assert_eq!(answers, expected);
         Ok(())
     })
 }

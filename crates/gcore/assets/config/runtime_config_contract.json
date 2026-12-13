@@ -3411,6 +3411,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 16777216,
+      "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice.",
+      "key": "hooks.claude_saved_result_bytes",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 120,
       "description": "Provider hook timeout in seconds emitted by supported installers.",
       "key": "hooks.provider_timeout",
