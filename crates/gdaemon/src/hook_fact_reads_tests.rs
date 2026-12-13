@@ -310,3 +310,178 @@ async fn invalid_enabled_definition_cannot_supply_a_capability() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn stop_wait_counts_only_live_coordination_for_the_admitted_session() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let owner = Uuid::from_u128(302);
+    let terminal_owner = Uuid::from_u128(303);
+    let client = pool.get().await?;
+    // Preserve stale rows to prove the reader filters them independently of the resolver.
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+                 ('{owner}', 'coordination-owner', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active'),
+                 ('{terminal_owner}', 'finished-owner', '{MACHINE}', 'codex', '{PROJECT}', 3, 'completed');
+             INSERT INTO coordination_waits
+                 (id, waiter_session_id, owner_session_id, condition_key, coordination_key, expires_at, outcome)
+             VALUES
+                 ('live', '{SESSION}', '{owner}', 'live', 'live', now() + interval '1 hour', 'waiting'),
+                 ('expired', '{SESSION}', '{owner}', 'expired', 'expired', now() - interval '1 hour', 'waiting'),
+                 ('released', '{SESSION}', '{owner}', 'released', 'released', now() + interval '1 hour', 'released'),
+                 ('finished', '{SESSION}', '{terminal_owner}', 'finished', 'finished', now() + interval '1 hour', 'waiting'),
+                 ('other', '{owner}', '{SESSION}', 'other', 'other', now() + interval '1 hour', 'waiting');"
+        ))
+        .await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let session = SESSION.to_string();
+    let live = reads.active_coordination_wait_count(&session).await;
+    let outside = reads
+        .active_coordination_wait_count(&owner.to_string())
+        .await;
+    client
+        .execute("DELETE FROM coordination_waits WHERE id = 'live'", &[])
+        .await?;
+    let none = reads.active_coordination_wait_count(&session).await;
+    assert_eq!(
+        [live, outside, none],
+        [Read::Available(1), Read::Unavailable, Read::Available(0)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_wait_counts_only_live_agent_subscriptions_for_the_admitted_session() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let parent = Uuid::from_u128(302);
+    let run = Uuid::from_u128(401);
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+                 ('{parent}', 'observer-run-parent', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt)
+             VALUES ('{run}', '{MACHINE}', '{parent}', 'codex', 'running', 'fixture');
+             INSERT INTO completion_subscribers (completion_id, session_id)
+             VALUES ('{run}', '{parent}'), (gen_random_uuid(), '{SESSION}');"
+        ))
+        .await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let session = SESSION.to_string();
+    let unsubscribed = reads.has_active_agent_wait(&session).await;
+    let outside = reads.has_active_agent_wait(&parent.to_string()).await;
+    client
+        .execute(
+            "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+            &[&run, &SESSION],
+        )
+        .await?;
+    let active = reads.has_active_agent_wait(&session).await;
+    client
+        .execute(
+            "UPDATE agent_runs SET status = 'cancelled' WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    let cancelled = reads.has_active_agent_wait(&session).await;
+    client
+        .execute(
+            "UPDATE agent_runs SET terminal_reason = 'daemon_stop' WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    let recoverable = reads.has_active_agent_wait(&session).await;
+    let mut results = vec![unsubscribed, outside, active, cancelled, recoverable];
+    for key in [
+        "daemon_stop_resume_consumed_at",
+        "daemon_stop_orphan_reap_requested_at",
+        "daemon_stop_orphan_reap_started_at",
+        "daemon_stop_orphan_reaped_at",
+    ] {
+        client
+            .execute(
+                "UPDATE agent_runs SET resume_metadata_json = jsonb_build_object($2::text, 'fixture')
+                 WHERE id = $1",
+                &[&run, &key],
+            )
+            .await?;
+        results.push(reads.has_active_agent_wait(&session).await);
+    }
+    assert_eq!(
+        results,
+        [
+            Read::Available(false),
+            Read::Unavailable,
+            Read::Available(true),
+            Read::Available(false),
+            Read::Available(true),
+            Read::Available(false),
+            Read::Available(false),
+            Read::Available(false),
+            Read::Available(false),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_wait_requires_every_resolved_project_task_to_have_a_durable_wait() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let blocked = Uuid::from_u128(401);
+    let escalated = Uuid::from_u128(402);
+    let ordinary = Uuid::from_u128(403);
+    let blank = Uuid::from_u128(404);
+    let foreign = Uuid::from_u128(405);
+    let external = Uuid::from_u128(406);
+    let internal = Uuid::from_u128(407);
+    let closed = Uuid::from_u128(408);
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            "INSERT INTO tasks (id, project_id, seq_num, title, is_escalated, escalation_reason, closed_at, closed_reason)
+             VALUES
+                 ('{blocked}', '{PROJECT}', 13, 'blocked', false, NULL, NULL, NULL),
+                 ('{escalated}', '{PROJECT}', 14, 'escalated', true, ' awaiting review ', NULL, NULL),
+                 ('{ordinary}', '{PROJECT}', 15, 'ordinary', false, 'reason without flag', NULL, NULL),
+                 ('{blank}', '{PROJECT}', 16, 'blank reason', true, E' \\t ', NULL, NULL),
+                 ('{foreign}', '{OTHER_PROJECT}', 14, 'foreign escalation', true, 'awaiting review', NULL, NULL),
+                 ('{external}', '{PROJECT}', 17, 'external dependency', false, NULL, NULL, NULL),
+                 ('{closed}', '{PROJECT}', 18, 'closed dependency', false, NULL, now(), 'fixture closure');
+             INSERT INTO tasks (id, project_id, seq_num, title, parent_task_id)
+             VALUES ('{internal}', '{PROJECT}', 19, 'internal dependency', '{ordinary}');
+             INSERT INTO task_dependencies (task_id, depends_on, dep_type) VALUES
+                 ('{blocked}', '{external}', 'blocks'),
+                 ('{ordinary}', '{internal}', 'blocks'),
+                 ('{ordinary}', '{closed}', 'blocks');"
+        ))
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let escalated = escalated.to_string();
+    let foreign = foreign.to_string();
+    let mut results = Vec::new();
+    for refs in [
+        &["13", escalated.as_str()][..],
+        &["#13"][..],
+        &["#13", "#15"][..],
+        &["#16"][..],
+        &["#14"][..],
+        &[foreign.as_str()][..],
+        &["#999"][..],
+        &[][..],
+    ] {
+        results.push(reads.all_tasks_have_durable_stop_wait(refs).await);
+    }
+    assert_eq!(
+        results,
+        [true, true, false, false, false, false, false, false].map(Read::Available)
+    );
+    Ok(())
+}
