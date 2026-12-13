@@ -56,7 +56,7 @@ impl RuleRow {
     }
 }
 
-struct SkillRow {
+pub(crate) struct SkillRow {
     name: String,
     source_type: String,
     metadata: Value,
@@ -75,7 +75,7 @@ impl SkillRow {
         })
     }
 
-    fn facts(&self) -> SkillFacts<'_> {
+    pub(crate) fn facts(&self) -> SkillFacts<'_> {
         SkillFacts {
             name: &self.name,
             source_type: &self.source_type,
@@ -154,12 +154,7 @@ pub async fn read_activation_rows(
         .into_iter()
         .map(RuleRow::decode)
         .collect::<Result<_, _>>()?;
-    let skills = txn
-        .query(SKILL_ROWS, &[])
-        .await?
-        .into_iter()
-        .map(SkillRow::decode)
-        .collect::<Result<_, _>>()?;
+    let skills = read_activation_skills(txn).await?;
     let variables = txn
         .query(VARIABLE_ROWS, &[&session_id])
         .await?
@@ -178,6 +173,16 @@ pub async fn read_activation_rows(
         variables,
         defaults,
     })
+}
+
+pub(crate) async fn read_activation_skills(
+    txn: &Transaction<'_>,
+) -> Result<Vec<SkillRow>, ActivationReadError> {
+    txn.query(SKILL_ROWS, &[])
+        .await?
+        .into_iter()
+        .map(SkillRow::decode)
+        .collect()
 }
 
 fn decode_definition(text: &str) -> Result<Value, ActivationReadError> {

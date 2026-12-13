@@ -327,14 +327,12 @@ async fn prepare_activation(
     if let ActivationTask::Resolved { reference } = input.task {
         overlays.insert("assigned_task_id".into(), json!(reference));
     }
-    if let Some(error) =
-        colliding_variable_error(input.variables, &changes.changes, &overlays, |key| {
-            RESERVED.contains(&key)
-                || RESERVED_PREFIXES
-                    .iter()
-                    .any(|prefix| key.starts_with(prefix))
-        })
-    {
+    if let Some(error) = colliding_variable_error(
+        input.variables,
+        &changes.changes,
+        &overlays,
+        is_reserved_activation_variable,
+    ) {
         return Ok(refuse("variable_collision", &error));
     }
     if let Some(caller_variables) = input.variables {
@@ -364,6 +362,13 @@ async fn prepare_activation(
             .map(Vec::len)
             .sum(),
     }))
+}
+
+pub(crate) fn is_reserved_activation_variable(key: &str) -> bool {
+    RESERVED.contains(&key)
+        || RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
 }
 
 fn refusal(code: &str, error: &str) -> Value {
