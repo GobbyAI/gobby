@@ -1,6 +1,7 @@
 //! The stored state the step tool check is judged on, read in the caller's transaction.
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
+use gobby_sessions::model::isoformat;
 use gobby_sessions::step_instances::stored_step_policy;
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference_with};
 use serde::Deserialize;
@@ -131,10 +132,31 @@ pub async fn bound_task(
 /// step, and when the instance's stored snapshot does not validate
 /// (`enforcement_checks.py:233-243`, `step_instances.py:164-178`).
 pub async fn counted_run(
-    _txn: &Transaction<'_>,
-    _session_id: Uuid,
+    txn: &Transaction<'_>,
+    session_id: Uuid,
 ) -> Result<Option<CountedRun>, DriverError> {
-    Ok(None)
+    let Some((run_id, interactive)) = newest_run(txn, session_id).await.map_err(read_error)? else {
+        return Ok(None);
+    };
+    let stored = stored_step_policy(txn, session_id)
+        .await
+        .map_err(read_error)?;
+    let Some(stored) = stored.filter(|stored| stored.validated_workflows(session_id).is_some())
+    else {
+        return Ok(None);
+    };
+    let Some(step_name) = stored.current_step.filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(Some(CountedRun {
+        run_id,
+        interactive,
+        instance_id: stored.id.to_string(),
+        agent_name: stored.agent_name,
+        step_name,
+        step_entered_at: stored.step_entered_at.as_ref().map(isoformat),
+        total_action_count: stored.total_action_count.into(),
+    }))
 }
 
 /// The ID of the task a short reference names in a live project, which is given by ID or by name.
@@ -179,6 +201,33 @@ async fn live_project_task(
         ScopedRefResolution::Found(id) => Some(id),
         _ => None,
     })
+}
+
+/// The newest active run's ID, and whether it is interactive. Its metadata is an object or the JSON
+/// text of one (`src/gobby/agents/resume_metadata.py:87-99`).
+async fn newest_run(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<(String, bool)>, TransactionError> {
+    let row = txn
+        .query_opt(
+            "SELECT id::text, resume_metadata_json FROM agent_runs
+             WHERE child_session_id = $1 AND status IN ('queued', 'pending', 'running')
+             ORDER BY created_at DESC LIMIT 1",
+            &[&session_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let metadata = match row.try_get(1).map_err(RowError::from)? {
+        Some(Value::String(text)) => serde_json::from_str(&text).ok(),
+        metadata => metadata,
+    };
+    let interactive = metadata.is_some_and(|metadata: Value| {
+        metadata.get("execution_mode").and_then(Value::as_str) == Some("interactive")
+    });
+    Ok(Some((row.try_get(0).map_err(RowError::from)?, interactive)))
 }
 
 async fn newest_run_task(
