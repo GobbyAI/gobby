@@ -6,6 +6,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use axum::http::Method;
 use gobby_core::mcp::{ToolCaller, ToolContext};
+use gobby_templates::rule_digest::compute_definition_hash;
+use gobby_templates::sync::variables::EmbeddedVariableTemplate;
+use gobby_workflows::registry::variable_test_support::{
+    list_variable_definitions, restore_variable,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -15,6 +20,8 @@ const VARIABLES: &str = "/api/variables";
 const TOOLS: &str = "/api/mcp/gobby-workflows/tools";
 const SERVER: &str = "gobby-workflows";
 const NAME: &str = "synthetic_rule2_variable";
+const TEMPLATE: &str = "synthetic_rule2_template";
+const NULL_TEMPLATE: &str = "synthetic_rule2_null_template";
 const CLAIM: Uuid = Uuid::from_u128(0x2a400000000040008000000000000101);
 const FOREIGN: Uuid = Uuid::from_u128(0x2a400000000040008000000000000102);
 const RESERVED: [&str; 2] = ["_agent_type", "enforce_example"];
@@ -104,6 +111,191 @@ async fn create_in_isolation(fixture: &Fixture, name: &str, value: &Value) -> Re
     )
     .await;
     Ok(Reply { status, body })
+}
+
+fn synthetic_template(name: &str) -> Option<EmbeddedVariableTemplate> {
+    let (default_value, description) = match name {
+        TEMPLATE => (
+            json!({"default": [1, true]}),
+            Some("Synthetic template description.".to_owned()),
+        ),
+        NULL_TEMPLATE => (Value::Null, None),
+        _ => return None,
+    };
+    let mut body = json!({"variable": name, "value": default_value});
+    if let Some(description) = &description {
+        body["description"] = json!(description);
+    }
+    let definition_hash = compute_definition_hash(&body.to_string()).expect("synthetic JSON");
+    Some(EmbeddedVariableTemplate {
+        default_value,
+        description,
+        definition_hash,
+    })
+}
+
+#[tokio::test]
+async fn variable_restore_writes_only_template_value_and_description() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let template = synthetic_template(TEMPLATE).context("synthetic template")?;
+    let id = seed(&fixture, TEMPLATE, None, &json!(47), "custom", false)
+        .await?
+        .to_string();
+    let shadow = seed(&fixture, &id, None, &json!(22), "custom", false)
+        .await?
+        .to_string();
+    let connection = fixture.pool.get().await?;
+    connection
+        .execute(
+            "UPDATE session_variable_defaults SET enabled = false, enabled_pinned = true
+             WHERE id = $1::text::uuid",
+            &[&id],
+        )
+        .await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let before = stored(&fixture).await?;
+    let (status, body) = restore_variable(&fixture.pool, &id, synthetic_template).await;
+    assert_eq!(status, 200, "restore by id: {body}");
+    assert_eq!(body["status"], "success");
+    assert_eq!(body["variable"]["id"], id);
+    assert_eq!(body["variable"]["value"], template.default_value);
+    assert_eq!(body["variable"]["description"], json!(template.description));
+
+    let after = stored(&fixture).await?;
+    let mut expected_rows = before["rows"].clone();
+    let updated = after["rows"]
+        .as_array()
+        .context("stored rows")?
+        .iter()
+        .find(|row| row["id"] == id)
+        .context("restored row")?;
+    let expected = expected_rows
+        .as_array_mut()
+        .context("original rows")?
+        .iter_mut()
+        .find(|row| row["id"] == id)
+        .context("original row")?;
+    expected["default_value"] = template.default_value;
+    expected["description"] = json!(template.description);
+    expected["updated_at"] = updated["updated_at"].clone();
+    assert_eq!(after["rows"], expected_rows);
+    let revision = after["revision"].as_i64().context("variables revision")?;
+    assert_eq!(
+        revision,
+        before["revision"].as_i64().unwrap_or_default() + 1
+    );
+    assert_eq!(
+        revisions.through_fence().await?,
+        [format!("variables:{revision}")]
+    );
+
+    let (status, body) = restore_variable(&fixture.pool, &shadow, synthetic_template).await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        body,
+        json!({"detail": format!("No bundled template found for '{id}'")})
+    );
+    let (status, body) = restore_variable(&fixture.pool, NAME, synthetic_template).await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        body,
+        json!({"detail": format!("Session variable default {NAME} not found")})
+    );
+    assert_eq!(stored(&fixture).await?, after);
+    assert!(revisions.through_fence().await?.is_empty());
+
+    let null_id = seed(&fixture, NULL_TEMPLATE, None, &json!(7), "installed", false).await?;
+    let (status, body) = restore_variable(&fixture.pool, NULL_TEMPLATE, synthetic_template).await;
+    assert_eq!(status, 200, "restore by name: {body}");
+    assert_eq!(body["variable"]["id"], null_id.to_string());
+    assert_eq!(body["variable"]["value"], Value::Null);
+    assert_eq!(body["variable"]["description"], Value::Null);
+    let (value_is_null, description_is_null): (bool, bool) = {
+        let row = connection
+            .query_one(
+                "SELECT default_value IS NULL, description IS NULL
+                 FROM session_variable_defaults WHERE id = $1",
+                &[&null_id],
+            )
+            .await?;
+        (row.get(0), row.get(1))
+    };
+    assert!(value_is_null && description_is_null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn variable_list_annotates_drift_after_visibility_filtering() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let template = synthetic_template(TEMPLATE).context("synthetic template")?;
+    let id = seed(
+        &fixture,
+        TEMPLATE,
+        None,
+        &template.default_value,
+        "custom",
+        false,
+    )
+    .await?;
+    seed(
+        &fixture,
+        TEMPLATE,
+        Some(FOREIGN),
+        &json!("foreign"),
+        "custom",
+        false,
+    )
+    .await?;
+    seed(&fixture, NAME, Some(CLAIM), &Value::Null, "custom", false).await?;
+    seed(
+        &fixture,
+        "synthetic_deleted_annotation",
+        Some(CLAIM),
+        &Value::Null,
+        "custom",
+        true,
+    )
+    .await?;
+    let connection = fixture.pool.get().await?;
+    connection
+        .execute(
+            "UPDATE session_variable_defaults SET description = $2 WHERE id = $1",
+            &[&id, &template.description],
+        )
+        .await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let project = CLAIM.to_string();
+    let list = || {
+        list_variable_definitions(
+            &fixture.pool,
+            Some(&project),
+            None,
+            false,
+            synthetic_template,
+        )
+    };
+    let (status, body) = list().await;
+    assert_eq!(status, 200, "list variable definitions: {body}");
+    assert_eq!(body["status"], "success");
+    assert_eq!(body["count"], 2);
+    assert_eq!(body["variables"][0]["id"], id.to_string());
+    assert_eq!(body["variables"][0]["has_template_update"], false);
+    assert_eq!(body["variables"][1]["name"], NAME);
+    assert_eq!(body["variables"][1]["has_template_update"], false);
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+
+    connection
+        .execute(
+            "UPDATE session_variable_defaults SET description = NULL WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+    let (status, body) = list().await;
+    assert_eq!(status, 200);
+    assert_eq!(body["variables"][0]["has_template_update"], true);
+    Ok(())
 }
 
 #[tokio::test]

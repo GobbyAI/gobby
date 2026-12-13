@@ -65,6 +65,10 @@ pub enum TransactionError {
     /// the hub's. Never a pool outage; retrying under the same authority cannot succeed.
     #[error(transparent)]
     Stale(#[from] StaleAuthority),
+    /// A transaction that requires the write fence was bound to a pool that was never armed.
+    /// The wiring is missing; no authority was revoked.
+    #[error("the transaction requires the write fence, and its pool was never armed")]
+    Unfenced,
 }
 
 /// One open transaction, lent to the `Pool::transaction` closure.
@@ -330,6 +334,21 @@ impl Pool {
         self.transaction_with_local(None, lock, f).await
     }
 
+    /// [`Pool::transaction`] for writes that must hold the write fence: a pool that was
+    /// never armed refuses before its checkout too, with [`TransactionError::Unfenced`].
+    pub async fn fenced_transaction<T, E, F>(
+        &self,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.transaction_inner(None, lock, true, async |txn| f(&*txn).await)
+            .await
+    }
+
     /// Run an observational snapshot against a consistent database view.
     /// The database enforces read-only repeatable-read mode from the outset.
     /// Nested snapshot calls are unsupported. Registering an after-commit
@@ -414,7 +433,7 @@ impl Pool {
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        self.transaction_inner(local, lock, async |txn| f(&*txn).await)
+        self.transaction_inner(local, lock, false, async |txn| f(&*txn).await)
             .await
     }
 
@@ -428,13 +447,16 @@ impl Pool {
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        self.transaction_inner(None, lock, body).await
+        self.transaction_inner(None, lock, false, body).await
     }
 
+    /// The one path every guarded transaction takes. The binding is read once, so the
+    /// fence `fence_required` was checked against is the one the prelude runs with.
     async fn transaction_inner<T, E, F>(
         &self,
         local: Option<&str>,
         lock: Option<&dyn LockTarget>,
+        fence_required: bool,
         f: F,
     ) -> Result<T, E>
     where
@@ -443,6 +465,9 @@ impl Pool {
     {
         // Bound before the checkout wait: work admitted under one binding keeps it.
         let fence = match self.binding() {
+            Binding::Dormant if fence_required => {
+                return Err(TransactionError::Unfenced.into());
+            }
             Binding::Dormant => None,
             Binding::Armed(fence) => Some(fence),
             Binding::Revoked => {
