@@ -16,7 +16,8 @@ use gobby_sessions::variables::effective_agent_role;
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::{
-    ClaimedTaskCarriers, FactReads, OwnershipReadError, PathOwners, UnclaimedFoundWorkRow,
+    ClaimedTaskCarriers, FactReads, FoundWorkAssistantRow, FoundWorkLinkedTask, OwnershipReadError,
+    PathOwners, UnclaimedFoundWorkRow,
 };
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend, PathKind};
 use time::OffsetDateTime;
@@ -369,6 +370,40 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
         _session_id: &'a str,
         _armed_after: OffsetDateTime,
     ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn found_work_assistant_row<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Read<FoundWorkAssistantRow>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn found_work_linked_tasks<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn confirm_found_work_shirk<'a>(
+        &'a self,
+        _message: &'a str,
+        _user_prompt: &'a str,
+    ) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn found_work_session_live<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn found_work_scratchpad_scope<'a>(
+        &'a self,
+        _project_path: Option<&'a str>,
+        _paths: &'a [&'a str],
+    ) -> BoxFut<'a, Read<bool>> {
         Box::pin(async { Read::Unavailable })
     }
 }

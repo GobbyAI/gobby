@@ -10,7 +10,7 @@ use time::UtcOffset;
 use super::FactReads;
 use crate::engine::observers::{Read, arm_time};
 
-static USER_DEFERRAL: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static USER_DEFERRAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:do not|don't|dont|must not|without)\s+(?:fix|change|edit|modify|implement)|",
         r"\b(?:only|just)\s+(?:review|assess|audit|diagnose|explain|report|answer)|",
