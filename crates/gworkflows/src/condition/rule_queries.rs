@@ -100,9 +100,10 @@ pub trait SessionQueries {
     fn has_pending_messages<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool>;
 
     /// Whether the session has a stop signal that is not yet acknowledged.
-    /// The production host reads `gobby_sessions::stop::get_signal` and checks
-    /// that the row exists with `acknowledged_at` unset. This read never
-    /// acknowledges the signal.
+    /// The production host uses `gobby_sessions::stop::get_signal` for an unconfined
+    /// scope and `gobby_sessions::stop::get_signal_scoped` for a confined scope. It
+    /// checks for a row with `acknowledged_at` unset. This read never acknowledges
+    /// the signal.
     fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool>;
 
     /// How many undelivered messages wait for the session.
@@ -145,6 +146,35 @@ pub trait SessionQueries {
         &'a mut self,
         session_id: &'a str,
         folder: &'a str,
+    ) -> QueryFuture<'a, bool>;
+}
+
+/// The fields of a task row read by rule conditions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskRecord {
+    pub has_linked_commits: bool,
+    pub projected_state: String,
+    pub task_type: Option<String>,
+    pub labels: Vec<String>,
+}
+
+/// Read tasks and task-label authority within the caller's admitted project scope.
+pub trait TaskQueries {
+    /// The binding resolves sequence numbers through the global `seq_num` lookup.
+    /// Apply the admitted project scope to that result and to direct references.
+    /// A missing, ambiguous, or out-of-scope reference is `Ok(None)`. A failed
+    /// read is `Err`.
+    fn task<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<TaskRecord>>;
+
+    /// Return whether `session_id` belongs to the admitted scope and is the caller
+    /// holding the grant for this task. Check the scope and grant with the task
+    /// read in one operation, without a check-to-read gap. Return false on refusal.
+    /// The condition converts failed reads to false and propagates deadline and
+    /// cancellation errors.
+    fn label_update_allowed<'a>(
+        &'a mut self,
+        session_id: &'a str,
+        reference: &'a str,
     ) -> QueryFuture<'a, bool>;
 }
 

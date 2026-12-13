@@ -20,8 +20,11 @@ pub mod read_targets;
 pub mod seats;
 pub mod sessions;
 pub mod spawn;
+mod tasks;
 pub(crate) mod time_windows;
 pub(crate) mod tool_outcomes;
+
+pub use tasks::call_task_helper;
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]
