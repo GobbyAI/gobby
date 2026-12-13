@@ -1,16 +1,17 @@
 //! Ends an agent run because its owning session ended, as
 //! `SessionCoordinator.complete_agent_run` does in `src/gobby/hooks/session_coordinator.py`.
 //!
-//! Dormant. This writes the run row under the shared terminal fence and hands off its
-//! completion only. Nothing may bind it until the same transaction also exits the run's
-//! terminal and expires its sessions, the run's credentials are revoked after commit, and a
-//! queued run's eligibility matches Python's.
+//! Dormant. One transaction under the shared terminal fence settles the run, exits its
+//! terminal and expires its sessions; the run's completion is handed off after commit.
+//! Nothing may bind it until the run's credentials are revoked after commit and a queued
+//! run's eligibility matches Python's.
 //! The caller must pass the run id admitted for the hook that ended the session, never one
 //! looked up from the session afterwards.
 
 use gobby_core::postgres_pool::{Pool, Transaction};
-use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::mutate::{RunSessionOutcome, StatusSink, transition_run_sessions_in};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_terminals::repository::{exit_run_terminal_in, get_for_update};
 use uuid::Uuid;
 
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ComposedResult};
@@ -77,11 +78,11 @@ pub enum EndedRunOutcome {
 pub async fn terminate_ended_session_run(
     pool: &Pool,
     delivery: &dyn CompletionDelivery,
-    _sessions: StatusSink,
+    sessions: StatusSink,
     request: &EndedSessionRun<'_>,
 ) -> Result<EndedRunOutcome, RunReadError> {
     let outcome = pool
-        .fenced_transaction(None, async |tx| settle(tx, request).await)
+        .fenced_transaction(None, async |tx| settle(tx, sessions, request).await)
         .await?;
     let status = match outcome {
         EndedRunOutcome::Terminated { status } | EndedRunOutcome::AlreadyTerminal { status } => {
@@ -113,11 +114,13 @@ pub async fn terminate_ended_session_run(
 
 async fn settle(
     tx: &Transaction<'_>,
+    sessions: StatusSink,
     request: &EndedSessionRun<'_>,
 ) -> Result<EndedRunOutcome, RunReadError> {
     let Some(row) = tx
         .query_opt(
-            "SELECT status, pending_terminal_action IS NOT NULL, child_session_id
+            "SELECT status, pending_terminal_action IS NOT NULL, child_session_id,
+                    terminal_id
              FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&request.run_id],
         )
@@ -125,7 +128,11 @@ async fn settle(
     else {
         return Ok(EndedRunOutcome::NotFound);
     };
-    // The run is locked before its session, as Python's terminal transition locks them.
+    // Python's terminal transition locks the run, then its terminal, then its sessions.
+    let terminal_id: Option<Uuid> = row.get(3);
+    if let Some(terminal_id) = terminal_id {
+        get_for_update(tx, terminal_id).await?;
+    }
     let session_id = request.session_id;
     let names_run = session_rows(
         tx,
@@ -226,6 +233,10 @@ async fn settle(
         ],
     )
     .await?;
+    if let Some(terminal_id) = terminal_id {
+        exit_run_terminal_in(tx, terminal_id, request.held_terminals).await?;
+    }
+    transition_run_sessions_in(tx, request.run_id, RunSessionOutcome::Expired, sessions).await?;
     Ok(EndedRunOutcome::Terminated { status })
 }
 
