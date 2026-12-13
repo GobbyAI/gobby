@@ -18,6 +18,7 @@
 mod claimed_tasks;
 mod commit;
 mod context;
+mod extra_skills;
 mod found_work;
 mod handoff_epoch;
 mod interrupt;
@@ -31,6 +32,7 @@ mod task_claim;
 mod terminal;
 mod turn_prompt;
 mod values;
+pub(in crate::engine) use task_claim::{normalize_task_edited_path, task_edited_files};
 
 use std::sync::Arc;
 

@@ -5,10 +5,10 @@
 //! Once a claim, create or update resolves its task, the outcome is `ClaimObserved` with that
 //! id, which Python carries in `event.metadata` (:254-256) to the persistence fence; it is
 //! also the outcome, with nothing assigned, when the by-id re-read raised after the id was
-//! observed. A close observes no claim id.
+//! observed. A close observes no claim id. Each claim change, and an update to another status
+//! while a claim is held, refreshes the claimed tasks' extra skills (:170, :234, :269, :277).
 //!
-//! Not ported: the extra-skill refresh after each claim change (:170, :234, :269, :277; ruling
-//! b37e100c), and `_record_unresolved_close_ref` (:82-99), a process-global counter that only
+//! Not ported: `_record_unresolved_close_ref` (:82-99), a process-global counter that only
 //! throttles a debug log. Python logs here; the native observers log nothing.
 
 use serde_json::{Map, Value};
@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::claimed_tasks::{ARMED_AT, is_arm_time, isoformat_utc};
 use super::commit::{envelope_failed, successful_close_result};
+use super::extra_skills::refresh;
 use super::task_bindings::py_str;
 use super::{ObserverReads, ObserverResult, Read};
 use crate::event::HookEvent;
@@ -100,10 +101,15 @@ pub(super) async fn observe(
                 .filter(|id| truthy(id))
                 .map(py_str)
         }
-        // :228-248. Any other status returns before a read.
+        // :228-248. Any other status only refreshes the held claims, whose criteria, labels or
+        // skills the update may have edited.
         _ => {
             if first.and_then(Value::as_str) != Some("in_progress") {
-                return ObserverResult::Unchanged;
+                let held = variables.get(CLAIMED).filter(|held| truthy(held));
+                return match held {
+                    Some(_) => ObserverResult::Changed(refresh(reads, variables, held).await),
+                    None => ObserverResult::Unchanged,
+                };
             }
             resolve_ref(reads, project_id, arguments.get("task_id")).await
         }
@@ -131,18 +137,20 @@ pub(super) async fn observe(
         task.filter(|task| task.claimed_by_session_id.as_deref() == Some(owner.as_str()))
     else {
         // :267-271: a lost claim result releases the claim.
-        return ObserverResult::ClaimObserved {
-            delta: release_claimed_task(variables, &task_id),
-            task_id,
-        };
+        let mut delta = release_claimed_task(variables, &task_id);
+        let refreshed = refresh(reads, variables, delta.get(CLAIMED)).await;
+        delta.extend(refreshed);
+        return ObserverResult::ClaimObserved { delta, task_id };
     };
-    // :273-276.
+    // :273-277.
     let mut delta = arm_found_work_gate(event, variables);
     let task_ref = match task.seq_num {
         Some(seq_num) if seq_num != 0 => format!("#{seq_num}"),
         _ => task_id.clone(),
     };
     delta.extend(add_claimed_task(variables, &task_id, task_ref));
+    let refreshed = refresh(reads, variables, delta.get(CLAIMED)).await;
+    delta.extend(refreshed);
     // :282-289: a raised link is logged and the claim stands. The ValueError re-raise is for
     // an invalid action, and "worked_on" is valid.
     if tool == "claim_task" {
@@ -186,6 +194,9 @@ async fn close(
             return Err(delta);
         };
         delta.extend(merge);
+        // :170.
+        let refreshed = refresh(reads, variables, delta.get(CLAIMED)).await;
+        delta.extend(refreshed);
     }
     Ok(delta)
 }
@@ -329,7 +340,7 @@ async fn remove_claimed_task(
 
 /// `_task_edited_files` (task_claim_state.py:165-173): each listed task's truthy entries as
 /// sorted unique text.
-fn task_edited_files(variables: &Map<String, Value>) -> Map<String, Value> {
+pub(in crate::engine) fn task_edited_files(variables: &Map<String, Value>) -> Map<String, Value> {
     let Some(Value::Object(raw)) = variables.get(EDITED_FILES) else {
         return Map::new();
     };
@@ -389,7 +400,7 @@ async fn task_edited_file_checkouts(
 
 /// `normalize_task_edited_path` (task_claim_state.py:138-145): a non-empty string, its
 /// backslashes as slashes, `posixpath.normpath`ed, and neither absolute nor leaving the root.
-fn normalize_task_edited_path(value: &Value) -> Option<String> {
+pub(in crate::engine) fn normalize_task_edited_path(value: &Value) -> Option<String> {
     let value = value.as_str().filter(|value| !value.is_empty())?;
     let path = posix_normpath(&value.replace('\\', "/"));
     if path == ".." || path.starts_with("../") || path.starts_with('/') {

@@ -457,6 +457,11 @@ where
             Arc::clone(&pool),
             home.to_owned(),
         ));
+        extensions.insert(
+            crate::front_door::hook_execution::session_codex_observations(
+                std::env::home_dir().as_deref(),
+            ),
+        );
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
