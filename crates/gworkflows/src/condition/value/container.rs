@@ -254,7 +254,10 @@ impl DictView {
     }
 }
 
-fn contains_equal<'a>(values: impl Iterator<Item = &'a Value>, item: &Value) -> Result<bool> {
+pub(crate) fn contains_equal<'a>(
+    values: impl Iterator<Item = &'a Value>,
+    item: &Value,
+) -> Result<bool> {
     for value in values {
         if element_eq(value, item)? {
             return Ok(true);

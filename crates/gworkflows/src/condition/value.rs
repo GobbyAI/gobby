@@ -15,8 +15,9 @@ use std::sync::Arc;
 use num_bigint::BigInt;
 
 pub use builtin::call_builtin;
-pub(crate) use container::require_hashable;
 pub use container::{Dict, DictView, attribute, call_method, contains, subscript};
+pub(crate) use container::{contains_equal, require_hashable};
+pub(crate) use format::{repr, str_value};
 pub use number::{add, floordiv, modulo, neg, pos, sub};
 pub(crate) use unicode::is_space;
 

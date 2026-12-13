@@ -6,6 +6,7 @@ pub(super) mod arguments;
 pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
+pub(crate) mod instruction_requirements;
 pub mod message_delivery;
 pub mod paths;
 pub mod posix_glob;
@@ -167,7 +168,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("all_tasks_have_label", Claims),
         ("approval_command_word_expansion", Unwired),
         ("blocks_direct_provider_launch", Unwired),
-        ("claims_without_edit_target", Claims),
         ("command_sets_environment", Unwired),
         ("context_instructions", Claims),
         ("dev_pod_launch_refusal", Dormant),
@@ -191,8 +191,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
-        ("skill_fetch_batch_directive", Claims),
-        ("skill_fetch_directive", Claims),
         ("skill_loaded", Unwired),
         ("task_has_no_commits", Claims),
         ("task_label_update_allowed", Claims),
