@@ -9,7 +9,7 @@ use super::{
 };
 
 #[path = "../../tests/support/session_row.rs"]
-mod session_row;
+pub(crate) mod session_row;
 
 /// Text comes from the transcript, the model from its settings file, and the input tokens are
 /// its own settings' count less its parent's.

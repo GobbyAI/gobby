@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -245,15 +245,7 @@ fn message_windows_match_corpus() -> Result<()> {
                 user_line(1, TIMESTAMP, "Synthetic archived follow-up."),
             ],
         )?;
-        let directory = home.0.join("session_transcripts");
-        fs::create_dir(&directory)?;
-        let archive = directory.join("synthetic-archived.jsonl.gz");
-        let compressed = Command::new("gzip")
-            .arg("-c")
-            .arg(&live)
-            .stdout(Stdio::from(File::create(archive)?))
-            .status()?;
-        ensure!(compressed.success(), "fixture compression failed");
+        archive(&home, "synthetic-archived", &live)?;
         fs::remove_file(live)?;
         let id = Uuid::parse_str(HTTP_ID)?;
         pool.get().await?.execute("UPDATE sessions SET external_id = 'synthetic-archived', transcript_path = NULL WHERE id = $1", &[&id]).await?;
@@ -551,6 +543,20 @@ fn readable(home: &FixtureHome, name: &str) -> Result<PathBuf> {
         ],
     )?;
     Ok(path)
+}
+
+/// Store `live` as the archived transcript of the session with this external ID.
+fn archive(home: &FixtureHome, external_id: &str, live: &Path) -> Result<()> {
+    let directory = home.0.join("session_transcripts");
+    fs::create_dir(&directory)?;
+    let archive = directory.join(format!("{external_id}.jsonl.gz"));
+    let compressed = Command::new("gzip")
+        .arg("-c")
+        .arg(live)
+        .stdout(Stdio::from(File::create(archive)?))
+        .status()?;
+    ensure!(compressed.success(), "fixture compression failed");
+    Ok(())
 }
 
 async fn seed_owned(
@@ -899,6 +905,62 @@ fn message_reads_take_the_shared_permit() -> Result<()> {
     assert_eq!(
         unreadable, closed,
         "a read opened the file without a permit"
+    );
+    Ok(())
+}
+
+/// A transcript outside the transcript folders, named directly or through a linked folder,
+/// reads as missing on every surface, so the archive answers when there is one.
+#[test]
+fn message_reads_take_live_transcripts_only_from_their_folders() -> Result<()> {
+    let answers = with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let outside = home.0.join("outside");
+        fs::create_dir(&outside)?;
+        let direct = outside.join("live.jsonl");
+        write_lines(&direct, [user_line(0, TIMESTAMP, "Synthetic outside.")])?;
+        symlink(&outside, home.transcript("linked"))?;
+        let inside = readable(&home, "live.jsonl")?;
+        seed_session(&pool, HTTP_ID, 10, &inside, TIMESTAMP).await?;
+        let pool = Arc::new(pool);
+        let host = home.host(&pool);
+        let router = router(services_on(Arc::clone(&pool), &home.0, host.clone()));
+        let registry = tools_on(Arc::clone(&pool), host)?;
+        let read = async |path: &Path| -> Result<_> {
+            let path = path.to_str().expect("fixture path is UTF-8");
+            let client = pool.get().await?;
+            client
+                .execute("UPDATE sessions SET transcript_path = $1", &[&path])
+                .await?;
+            drop(client);
+            let (status, body, messages, search) = every_read(&router, &registry).await?;
+            let answers = [body, messages, search];
+            let counts = answers
+                .each_ref()
+                .map(|read| read["returned_count"].clone());
+            let archived = answers.map(|read| read.to_string().contains("Synthetic archived."));
+            Ok((status, counts, archived))
+        };
+        let linked = home.transcript("linked/live.jsonl");
+        let control = read(&inside).await?;
+        let missing = [read(&direct).await?, read(&linked).await?];
+        let archived = home.0.join("archived.jsonl");
+        write_lines(&archived, [user_line(0, TIMESTAMP, "Synthetic archived.")])?;
+        archive(&home, HTTP_ID, &archived)?;
+        Ok((
+            control,
+            missing,
+            [read(&direct).await?, read(&linked).await?],
+        ))
+    })?;
+    let every = |count: u64, archived| (200, [(); 3].map(|()| json!(count)), [archived; 3]);
+    assert_eq!(
+        answers,
+        (
+            every(2, false),
+            [(); 2].map(|()| every(0, false)),
+            [(); 2].map(|()| every(1, true)),
+        )
     );
     Ok(())
 }

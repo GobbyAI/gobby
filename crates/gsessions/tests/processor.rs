@@ -604,6 +604,119 @@ async fn sidecar_restart_recovers_offset_and_render_state() {
     }
 }
 
+/// A host whose session `path` belongs to, reading transcripts from `root` alone.
+fn host_reading(root: &Path, path: &Path) -> Arc<FakeHost> {
+    let host = Arc::new(FakeHost {
+        roots: Some(vec![root.to_path_buf()]),
+        ..FakeHost::default()
+    });
+    host.own(SESSION, Some(path.to_path_buf()), "claude");
+    host
+}
+
+#[tokio::test]
+async fn processor_reads_only_from_its_transcript_folders() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let path = dir.path().join("claude.jsonl");
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    let golden = Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap());
+    // The first host admits the transcript and leaves a saved index for the second.
+    for (folder, expected) in [(dir.path(), golden), (root.as_path(), None)] {
+        let host = host_reading(folder, &path);
+        let processor = Processor::new(host.clone(), dir.path().join("cache"));
+        observed(
+            processor.register(SESSION, &path, "claude").await,
+            "register",
+        );
+        observed(processor.process(SESSION, false).await, "process");
+        let state = processor.state(SESSION).unwrap();
+        assert_eq!(
+            (state.byte_offset, host.take_events().is_empty()),
+            (expected, expected.is_none()),
+            "transcripts in {}",
+            folder.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn processor_reads_a_folder_created_after_registration() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("later/claude.jsonl");
+    let host = host_reading(dir.path(), &path);
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "register",
+    );
+    observed(processor.process(SESSION, false).await, "no folder yet");
+    assert_eq!(processor.state(SESSION).unwrap().byte_offset, None);
+
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    observed(processor.process(SESSION, false).await, "process");
+    assert_eq!(
+        processor.state(SESSION).unwrap().byte_offset,
+        Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap())
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn processor_checks_the_transcript_folder_on_every_pass() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("root");
+    let folder = root.join("day");
+    let other = dir.path().join("other");
+    let path = folder.join("claude.jsonl");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    fs::write(other.join("claude.jsonl"), CLAUDE_GOLDEN.repeat(2)).unwrap();
+    let golden = Some(u64::try_from(CLAUDE_GOLDEN.len()).unwrap());
+    let host = host_reading(&root, &path);
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "register",
+    );
+    observed(processor.process(SESSION, false).await, "first pass");
+    assert_eq!(processor.state(SESSION).unwrap().byte_offset, golden);
+    assert!(!host.take_events().is_empty(), "control");
+
+    fs::rename(&folder, dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &folder).unwrap();
+    observed(processor.process(SESSION, false).await, "second pass");
+    let state = processor.state(SESSION).unwrap();
+    assert_eq!(
+        (state.byte_offset, host.take_events()),
+        (golden, Vec::new())
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn processor_saves_the_index_of_the_folder_its_pass_opened() {
+    let dir = TempDir::new().unwrap();
+    let folder = dir.path().join("day");
+    let path = folder.join("claude.jsonl");
+    let cache = dir.path().join("cache");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&path, CLAUDE_GOLDEN).unwrap();
+    let host = host_reading(dir.path(), &path);
+    *host.rename_on_touch.lock().unwrap() = Some((folder, dir.path().join("moved")));
+    let processor = Processor::new(host, cache.clone());
+    observed(
+        processor.register(SESSION, &path, "claude").await,
+        "register",
+    );
+    observed(processor.process(SESSION, false).await, "process");
+    assert!(!path.exists(), "the folder moved during the pass");
+    assert_eq!(index_sidecars(&cache).len(), 1);
+}
+
 #[tokio::test]
 async fn sidecar_never_covers_a_replacement_the_pass_did_not_read() {
     let dir = TempDir::new().unwrap();

@@ -115,3 +115,6 @@ pub(crate) fn empty() -> WindowResult {
         degraded_reason: None,
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;

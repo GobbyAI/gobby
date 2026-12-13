@@ -498,4 +498,4 @@ pub(crate) fn effective_source<'a>(
 }
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;
