@@ -44,6 +44,7 @@ struct AssembledRun {
     exit_code: Option<i64>,
     completed_at: OffsetDateTime,
     recovered_token: Option<String>,
+    background: Option<background::BackgroundRun>,
 }
 
 impl AssembledRun {
@@ -245,6 +246,7 @@ impl RunAssembly<'_> {
             exit_code,
             completed_at,
             recovered_token: None,
+            background: None,
         }
     }
 
