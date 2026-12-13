@@ -1413,7 +1413,7 @@ fn before_handler_condition_matches_write_paths_from_the_delivery() {
     }
     // The checkout belongs to another project, or the call has none.
     for project in [
-        PassProject::Project(Uuid::from_u128(77)),
+        PassProject::Project(Uuid::from_u128(78)),
         PassProject::GlobalOnly,
     ] {
         let when = matching("{}", "docs/a.md", "./docs/.*");
