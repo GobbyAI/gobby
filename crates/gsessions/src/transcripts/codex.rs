@@ -177,6 +177,7 @@ impl Parser {
                         let id = text(item, "id").unwrap_or("command-execution");
                         event.codex_exec_outcomes.push(CodexNestedExecOutcome {
                             identity: format!("{id}:0"),
+                            timestamp: String::new(),
                             command: normalized.command,
                             result: Map::from_iter([
                                 ("exit_code".into(), code.into()),
@@ -241,6 +242,7 @@ impl Parser {
                     .or_else(|| one.then_some(pending.literal_command.as_deref()).flatten())?;
                 Some(CodexNestedExecOutcome {
                     identity: format!("{}:{index}", pending.outer_call_id),
+                    timestamp: String::new(),
                     command: command.into(),
                     result,
                 })
