@@ -1,9 +1,53 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::Duration;
 
 use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::route_family::BoxFut;
 
 use crate::engine::observers::Read;
+use crate::seams::PathKind;
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub struct ForeignPathOwner {
+    pub path: String,
+    pub session_ref: String,
+    pub task_ref: String,
+    pub owner_session_id: String,
+    pub owner_task_id: Option<String>,
+    pub ledger_task_id: Option<String>,
+    pub edited_at: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub struct CleanLedgerRelease {
+    pub owner_session_id: String,
+    pub checkout_root: String,
+    pub paths: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+pub enum OwnershipReadError {
+    TimedOut,
+    Database,
+    Unavailable(String),
+}
+
+impl fmt::Display for OwnershipReadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::TimedOut => "workflow evaluation timeout",
+            Self::Database => "database ownership inspection failed",
+            Self::Unavailable(detail) => detail,
+        })
+    }
+}
+
+impl std::error::Error for OwnershipReadError {}
+
+pub type PathOwners = BTreeMap<String, Vec<ForeignPathOwner>>;
 
 /// External reads used to assemble rule facts.
 pub trait FactReads: Send + Sync {
@@ -61,4 +105,37 @@ pub trait FactReads: Send + Sync {
         &'a self,
         task_ids: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>>;
+
+    /// Ok contains one kind per input path in order. Missing proves absence; Outside
+    /// means outside the admitted scope. Err means the host could not finish the read.
+    fn path_kinds<'a>(
+        &'a self,
+        cwd: Option<&'a str>,
+        paths: &'a [&'a str],
+    ) -> BoxFut<'a, Result<Vec<PathKind>, OwnershipReadError>>;
+
+    /// Ok contains the live foreign owners for the checkout and requested paths.
+    /// An empty map proves no matches. Err means ownership could not be inspected.
+    fn live_path_owners<'a>(
+        &'a self,
+        root: &'a str,
+        exclude_session_id: &'a str,
+        paths: Option<&'a BTreeSet<String>>,
+    ) -> BoxFut<'a, Result<PathOwners, OwnershipReadError>>;
+
+    /// Ok(Some(identity)) identifies the observed Git operation; Ok(None) proves
+    /// there is no active operation marker. Err means the host could not verify it.
+    fn operation_identity<'a>(
+        &'a self,
+        root: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, OwnershipReadError>>;
+
+    /// Available(Some(hash)) proves a complete fingerprint; Available(None) proves
+    /// the path is absent. Missing supplies no verified fingerprint.
+    /// Report a truncated or unreadable file as Unavailable. Never hash a prefix.
+    fn file_fingerprints<'a>(
+        &'a self,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, BTreeMap<String, Read<Option<String>>>>;
 }

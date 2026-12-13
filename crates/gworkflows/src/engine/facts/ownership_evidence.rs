@@ -1,0 +1,406 @@
+//! Git and ledger evidence shared by the staged-commit and dirty-edit facts.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
+use serde_json::{Map, Value};
+
+use super::reads::{OwnershipReadError, PathOwners};
+use super::{FactReads, session_dirty_file_set_for_resolved_checkout};
+use crate::engine::lifecycle::truthy;
+use crate::engine::observers::{Read, normalize_task_edited_path};
+use crate::normalize::pyre::py_strip;
+use crate::seams::PathKind;
+
+pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) type Paths = BTreeSet<String>;
+pub(super) type Inspection<T> = Result<T, OwnershipReadError>;
+
+pub(super) fn unavailable(detail: impl Into<String>) -> OwnershipReadError {
+    OwnershipReadError::Unavailable(detail.into())
+}
+
+pub(super) fn git_failure(result: &Result<GitOutput, GitChildError>) -> String {
+    match result {
+        Err(GitChildError::TimedOut) => "timeout".into(),
+        Err(GitChildError::SpawnFailed) => "failed".into(),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = py_strip(&stderr);
+            if detail.is_empty() {
+                "failed".into()
+            } else {
+                detail.into()
+            }
+        }
+    }
+}
+
+pub(super) async fn git_paths(
+    reads: &dyn FactReads,
+    cwd: &str,
+    args: &[&str],
+) -> Inspection<Paths> {
+    let mut argv = vec!["--literal-pathspecs", "-c", "core.fsmonitor=false"];
+    argv.extend_from_slice(args);
+    let output = match reads.git(cwd, &argv, TIMEOUT).await {
+        Ok(output) if output.status == GitExit::Code(0) => output.stdout,
+        result => {
+            let detail = git_failure(&result);
+            return Err(unavailable(format!(
+                "git {} failed: {detail}",
+                args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
+            )));
+        }
+    };
+    let output =
+        std::str::from_utf8(&output).map_err(|_| unavailable("git returned a non-UTF-8 path"))?;
+    Ok(output.split('\0').filter_map(normalize_path).collect())
+}
+
+fn normalize_path(path: &str) -> Option<String> {
+    normalize_task_edited_path(&Value::String(path.into()))
+}
+
+pub(super) fn covers(parent: &str, child: &str) -> bool {
+    parent == "."
+        || parent == child
+        || child
+            .strip_prefix(parent.trim_end_matches('/'))
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(super) fn overlaps(variables: &Map<String, Value>, root: &str) -> Paths {
+    variables
+        .get("worktree_shell_overlaps")
+        .and_then(|value| value.get(root))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn run_operation_git(
+    reads: &dyn FactReads,
+    root: &str,
+    args: &[&str],
+) -> Result<GitOutput, GitChildError> {
+    let mut argv = vec!["-c", "core.fsmonitor=false"];
+    argv.extend_from_slice(args);
+    reads.git(root, &argv, TIMEOUT).await
+}
+
+pub(super) async fn operation_paths(reads: &dyn FactReads, root: &str) -> Inspection<Paths> {
+    let mut paths = Paths::new();
+    let mut in_progress = false;
+    let present = |reference| async move {
+        run_operation_git(reads, root, &["rev-parse", "-q", "--verify", reference])
+            .await
+            .is_ok_and(|output| output.status == GitExit::Code(0))
+    };
+    if present("MERGE_HEAD").await {
+        in_progress = true;
+        let args: &[&str] =
+            match run_operation_git(reads, root, &["merge-base", "HEAD", "MERGE_HEAD"]).await {
+                Ok(output) if output.status == GitExit::Code(0) => &[
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    "HEAD...MERGE_HEAD",
+                ],
+                Ok(output) if output.status == GitExit::Code(1) => {
+                    &["ls-tree", "-r", "--name-only", "-z", "MERGE_HEAD"]
+                }
+                result => {
+                    return Err(unavailable(format!(
+                        "git merge-base failed: {}",
+                        git_failure(&result)
+                    )));
+                }
+            };
+        paths.extend(git_paths(reads, root, args).await?);
+    }
+    let mut refs = vec!["CHERRY_PICK_HEAD", "REVERT_HEAD"];
+    let state = run_operation_git(
+        reads,
+        root,
+        &[
+            "rev-parse",
+            "--git-path",
+            "rebase-merge",
+            "--git-path",
+            "rebase-apply",
+        ],
+    )
+    .await;
+    if let Ok(output) = state
+        && output.status == GitExit::Code(0)
+    {
+        let text = std::str::from_utf8(&output.stdout)
+            .map_err(|_| unavailable("git returned non-UTF-8 operation paths"))?;
+        let candidates: Vec<_> = text.lines().collect();
+        if !candidates.is_empty() {
+            let kinds = reads.path_kinds(Some(root), &candidates).await?;
+            if kinds.len() != candidates.len() || kinds.contains(&PathKind::Outside) {
+                return Err(unavailable("cannot inspect rebase state directories"));
+            }
+            if kinds.iter().any(|kind| *kind != PathKind::Missing) {
+                refs.push("REBASE_HEAD");
+            }
+        }
+    }
+    for reference in refs {
+        if present(reference).await {
+            in_progress = true;
+            paths.extend(
+                git_paths(
+                    reads,
+                    root,
+                    &[
+                        "diff-tree",
+                        "--root",
+                        "--no-commit-id",
+                        "--name-only",
+                        "-r",
+                        "--no-renames",
+                        "-z",
+                        "--diff-merges=first-parent",
+                        reference,
+                    ],
+                )
+                .await?,
+            );
+        }
+    }
+    if in_progress {
+        paths.extend(
+            git_paths(
+                reads,
+                root,
+                &["diff", "--name-only", "-z", "--diff-filter=U"],
+            )
+            .await?,
+        );
+    }
+    Ok(paths)
+}
+
+pub(super) async fn operation_exemptions(
+    reads: &dyn FactReads,
+    variables: &Map<String, Value>,
+    root: &str,
+    paths: &Paths,
+    owners: &PathOwners,
+    overlaps: Paths,
+) -> Inspection<(Paths, Paths)> {
+    let Some(entry) = variables
+        .get("git_operation_ownership")
+        .and_then(|value| value.get(root))
+        .and_then(Value::as_object)
+    else {
+        return Ok((Paths::new(), Paths::new()));
+    };
+    let Some(started_at) = entry
+        .get("started_at")
+        .and_then(Value::as_f64)
+        .filter(|_| !truthy(entry.get("pending")))
+    else {
+        return Ok((Paths::new(), Paths::new()));
+    };
+    let identity = reads.operation_identity(root).await?;
+    let stored = entry.get("identity").and_then(Value::as_str);
+    let Some(hashes) = entry
+        .get("hashes")
+        .and_then(Value::as_object)
+        .filter(|_| identity.is_some() && identity.as_deref() == stored)
+    else {
+        return Ok((Paths::new(), Paths::new()));
+    };
+    let mut protected = overlaps;
+    protected.extend(
+        paths
+            .iter()
+            .filter(|path| {
+                owners.iter().any(|(held, holders)| {
+                    (covers(held, path) || covers(path, held))
+                        && holders.iter().any(|owner| {
+                            owner
+                                .edited_at
+                                .is_none_or(|edited_at| edited_at >= started_at)
+                        })
+                })
+            })
+            .cloned(),
+    );
+    let candidates: Paths = paths
+        .difference(&protected)
+        .filter(|path| hashes.get(path.as_str()).and_then(digest_value).is_some())
+        .cloned()
+        .collect();
+    let digests = fingerprints(reads, root, &candidates).await;
+    let exempt = candidates
+        .into_iter()
+        .filter(|path| digest_matches(digests.get(path), hashes.get(path).and_then(digest_value)))
+        .collect();
+    Ok((exempt, protected))
+}
+
+pub(super) async fn current_owned_paths(
+    reads: &dyn FactReads,
+    variables: &Map<String, Value>,
+    session_id: &str,
+    root: &str,
+) -> Inspection<Paths> {
+    let canonical_root = match reads.checkout_root(root).await {
+        Read::Available(root) => root,
+        Read::Missing => return Ok(Paths::new()),
+        Read::Unavailable => return Err(unavailable("checkout ownership root unavailable")),
+    };
+    let dirty = session_dirty_file_set_for_resolved_checkout(variables, Some(&canonical_root));
+    let records: Vec<_> = variables
+        .get("task_edited_checkout_hashes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|tasks| tasks.values())
+        .filter_map(|task| task.get(&canonical_root).and_then(Value::as_object))
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(path, digest)| Some((normalize_path(path)?, digest_value(digest)?)))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .collect();
+    let recorded: Paths = dirty
+        .iter()
+        .filter(|path| records.iter().any(|entries| entries.contains_key(*path)))
+        .cloned()
+        .collect();
+    let digests = fingerprints(reads, &canonical_root, &recorded).await;
+    let mut owned: Paths = recorded
+        .into_iter()
+        .filter(|path| {
+            records
+                .iter()
+                .any(|record| digest_matches(digests.get(path), record.get(path).copied()))
+        })
+        .collect();
+
+    let active_claim = variables
+        .get("active_task_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| {
+            variables
+                .get("claimed_tasks")
+                .and_then(Value::as_object)
+                .is_some_and(|tasks| tasks.contains_key(id))
+        });
+    let unclaimed = variables
+        .get("session_unclaimed_edits")
+        .and_then(|value| value.get(&canonical_root))
+        .and_then(Value::as_object)
+        .filter(|_| active_claim);
+    if let Some(unclaimed) = unclaimed {
+        let recorded: Paths = dirty
+            .into_iter()
+            .filter(|path| unclaimed.get(path).is_some_and(Value::is_object))
+            .collect();
+        let hashes = fingerprints(reads, &canonical_root, &recorded).await;
+        let matching: Paths = recorded
+            .into_iter()
+            .filter(|path| {
+                let expected = unclaimed.get(path).and_then(|entry| entry.get("digest"));
+                digest_matches(hashes.get(path), expected.map_or(Some(None), digest_value))
+            })
+            .collect();
+        if !matching.is_empty() {
+            let held = reads
+                .live_path_owners(root, session_id, Some(&matching))
+                .await?;
+            owned.extend(
+                matching
+                    .into_iter()
+                    .filter(|path| !held.keys().any(|holder| covers(holder, path))),
+            );
+        }
+    }
+    Ok(owned)
+}
+
+async fn fingerprints(
+    reads: &dyn FactReads,
+    root: &str,
+    paths: &Paths,
+) -> BTreeMap<String, Read<Option<String>>> {
+    if paths.is_empty() {
+        BTreeMap::new()
+    } else {
+        reads.file_fingerprints(root, paths).await
+    }
+}
+
+fn digest_value(value: &Value) -> Option<Option<&str>> {
+    match value {
+        Value::Null => Some(None),
+        Value::String(hash) => Some(Some(hash)),
+        _ => None,
+    }
+}
+
+fn digest_matches(actual: Option<&Read<Option<String>>>, expected: Option<Option<&str>>) -> bool {
+    matches!((actual, expected), (Some(Read::Available(actual)), Some(expected)) if actual.as_deref() == expected)
+}
+
+pub(super) async fn dirty_paths(
+    reads: &dyn FactReads,
+    root: &str,
+    paths: &Paths,
+) -> Inspection<Paths> {
+    if paths.is_empty() {
+        return Ok(Paths::new());
+    }
+    let mut args = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "--literal-pathspecs",
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    let output = reads
+        .git(root, &args, TIMEOUT)
+        .await
+        .ok()
+        .filter(|output| output.status == GitExit::Code(0))
+        .ok_or_else(|| unavailable("git status unavailable for owned paths"))?;
+    read_status_paths(&output.stdout)
+        .ok_or_else(|| unavailable("git status unavailable for owned paths"))
+}
+
+fn read_status_paths(stdout: &[u8]) -> Option<Paths> {
+    if stdout.is_empty() {
+        return Some(Paths::new());
+    }
+    let stdout = std::str::from_utf8(stdout).ok()?.strip_suffix('\0')?;
+    let mut paths = Paths::new();
+    let mut records = stdout.split('\0');
+    while let Some(record) = records.next() {
+        let bytes = record.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            return None;
+        }
+        paths.extend(normalize_path(record.get(3..)?));
+        if bytes[..2].iter().any(|byte| matches!(byte, b'R' | b'C')) {
+            let original = records.next().filter(|record| !record.is_empty())?;
+            paths.extend(normalize_path(original));
+        }
+    }
+    Some(paths)
+}
