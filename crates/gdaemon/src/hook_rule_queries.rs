@@ -8,6 +8,7 @@ use gobby_sessions::stop;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::raw_read::{TranscriptReference, TranscriptRoots};
 use gobby_sessions::variables::effective_agent_role;
+use gobby_tasks::detail::read_rule_task;
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord, SessionRole,
@@ -174,20 +175,39 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
 }
 
 /// Task helper host for one pass.
-pub struct HookRuleTaskQueries;
+pub struct HookRuleTaskQueries<'a> {
+    pool: &'a Pool,
+    scope: ProjectScope,
+}
 
-impl HookRuleTaskQueries {
-    pub fn new(_pool: &Pool, _scope: ProjectScope) -> Self {
-        Self
+impl<'a> HookRuleTaskQueries<'a> {
+    pub fn new(pool: &'a Pool, scope: ProjectScope) -> Self {
+        Self { pool, scope }
     }
 }
 
-impl TaskQueries for HookRuleTaskQueries {
-    fn task<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
-        Box::pin(async { Ok(None) })
+impl TaskQueries for HookRuleTaskQueries<'_> {
+    fn task<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
+        Box::pin(async move {
+            let project = match self.scope {
+                ProjectScope::Unconfined => None,
+                ProjectScope::Confined(project) => Some(project),
+            };
+            let client = self.pool.get().await.map_err(|_| HelperError::Seam)?;
+            let task = read_rule_task(&client, reference, project)
+                .await
+                .map_err(|_| HelperError::Seam)?;
+            Ok(task.map(|task| TaskRecord {
+                has_linked_commits: task.has_linked_commits,
+                projected_state: task.projected_state,
+                task_type: task.task_type,
+                labels: task.labels,
+            }))
+        })
     }
 
     fn label_update_allowed<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
+        // Refuse until the owning managed-team authority read is available.
         Box::pin(async { Ok(false) })
     }
 }
