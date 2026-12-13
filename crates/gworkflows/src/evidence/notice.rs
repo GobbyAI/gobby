@@ -32,6 +32,23 @@ pub struct NoticeFields {
 /// namespaces, have the root tag `task-notification`, and hold exactly one direct child per
 /// field. A field's value is that child's text before its first child element, stripped.
 pub fn notice_fields(content: &str) -> Option<NoticeFields> {
+    let [task_id, tool_use_id, output_file, status, summary] = notice_values(
+        content,
+        ["task-id", "tool-use-id", "output-file", "status", "summary"],
+    )?;
+    Some(NoticeFields {
+        task_id,
+        tool_use_id,
+        output_file,
+        status,
+        summary,
+    })
+}
+
+pub(crate) fn notice_values<const N: usize>(
+    content: &str,
+    fields: [&str; N],
+) -> Option<[String; N]> {
     let text = py_strip(content);
     if !text.starts_with(NOTICE_TAG)
         || text.chars().count() > MAX_NOTICE_CHARS
@@ -43,21 +60,16 @@ pub fn notice_fields(content: &str) -> Option<NoticeFields> {
     if document.root_tag != ROOT_TAG {
         return None;
     }
-    let field = |name: &str| -> Option<String> {
+    let mut result = std::array::from_fn(|_| String::new());
+    for (slot, name) in result.iter_mut().zip(fields) {
         let mut found = document.children.iter().filter(|(tag, _)| tag == name);
         let (_, value) = found.next()?;
         if found.next().is_some() {
             return None;
         }
-        Some(py_strip(value).to_owned())
-    };
-    Some(NoticeFields {
-        task_id: field("task-id")?,
-        tool_use_id: field("tool-use-id")?,
-        output_file: field("output-file")?,
-        status: field("status")?,
-        summary: field("summary")?,
-    })
+        *slot = py_strip(value).to_owned();
+    }
+    Some(result)
 }
 
 /// The parts of the element tree the notice reads: the root's expanded tag and, for each

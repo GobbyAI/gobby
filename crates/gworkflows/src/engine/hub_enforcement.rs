@@ -24,7 +24,7 @@ use super::lifecycle::{
     EnforcementDenial, EnforcementInput, StepVerdict, ToolEnforcement, read_error,
 };
 use super::native_driver::DefinitionReads;
-use super::pass::HelperHost;
+use super::pass::{CheckoutHelpers, HelperHost};
 use super::step_audit::{audit_rows, write};
 use super::step_reads::{active_step, bound_task, counted_run, task_id};
 use super::step_tools::{BoundTask, StepOutcome, StepQueries, check};
@@ -100,6 +100,7 @@ impl ToolEnforcement for HubToolEnforcement {
     fn step<'a>(
         &'a self,
         input: EnforcementInput<'a>,
+        checkout: Option<&'a mut dyn CheckoutHelpers>,
     ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
         Box::pin(async move {
             let Some(session_id) = input.session_id else {
@@ -109,7 +110,7 @@ impl ToolEnforcement for HubToolEnforcement {
             let (verdict, blocked) = self
                 .pool
                 .transaction(Some(&lock), async |txn| {
-                    self.locked_step(txn, session_id, input).await
+                    self.locked_step(txn, session_id, input, checkout).await
                 })
                 .await?;
             self.end_run(blocked).await;
@@ -153,6 +154,7 @@ impl HubToolEnforcement {
         txn: &Transaction<'_>,
         session_id: Uuid,
         input: EnforcementInput<'_>,
+        checkout: Option<&mut dyn CheckoutHelpers>,
     ) -> Result<(StepVerdict, Option<BlockedRun>), DriverError> {
         release_lost_binding(
             txn,
@@ -168,7 +170,7 @@ impl HubToolEnforcement {
             enforcement: self,
             txn: Some(txn),
         };
-        let mut outcome = check(&mut reads, &*self.host, input, &step).await?;
+        let mut outcome = check(&mut reads, &*self.host, checkout, input, &step).await?;
 
         let mut variables = step.variables.clone();
         let mut changes = Map::new();

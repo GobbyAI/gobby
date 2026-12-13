@@ -4,11 +4,11 @@ use serde_json::{Map, Value};
 
 use super::FactReads;
 use super::ownership_evidence::{
-    Inspection, Paths, covered_by_holder, covers, digest_matches, digest_value, dirty_paths,
-    fingerprints, operation_exemptions, operation_paths, overlaps, ownership_checkout_root,
-    recorded_task_paths, recorded_unclaimed_paths, scope_owners,
+    Inspection, Paths, clean_ledger_releases, covered_by_holder, covers, digest_matches,
+    digest_value, dirty_paths, fingerprints, operation_exemptions, operation_paths, overlaps,
+    ownership_checkout_root, recorded_task_paths, recorded_unclaimed_paths, scope_owners,
 };
-use super::reads::{CleanLedgerRelease, ForeignPathOwner, OwnershipReadError, PathOwners};
+use super::reads::{CleanLedgerRelease, ForeignPathOwner, OwnershipReadError};
 use super::session_dirty_file_set_for_resolved_checkout;
 use crate::engine::lifecycle::truthy;
 use crate::engine::observers::Read;
@@ -245,34 +245,6 @@ async fn approved_paths(
             )
         })
         .collect()
-}
-
-fn clean_ledger_releases(
-    root: &str,
-    scoped: &PathOwners,
-    dirty: &Paths,
-) -> Vec<CleanLedgerRelease> {
-    let mut releases: Vec<CleanLedgerRelease> = Vec::new();
-    for (path, holders) in scoped {
-        if dirty.iter().any(|child| covers(path, child)) {
-            continue;
-        }
-        for owner in holders {
-            if let Some(release) = releases
-                .iter_mut()
-                .find(|entry| entry.owner_session_id == owner.owner_session_id)
-            {
-                release.paths.insert(path.clone());
-            } else {
-                releases.push(CleanLedgerRelease {
-                    owner_session_id: owner.owner_session_id.clone(),
-                    checkout_root: root.into(),
-                    paths: Paths::from([path.clone()]),
-                });
-            }
-        }
-    }
-    releases
 }
 
 fn format_dirty_edit_reason(

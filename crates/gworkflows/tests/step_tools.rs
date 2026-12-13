@@ -6,17 +6,20 @@ pub mod driver_cases;
 pub mod stored_seat;
 
 use driver_cases::event;
+use gobby_core::hook_ledger::EpochScope;
 use gobby_sessions::variables::RESERVED_PREFIXES;
 use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::{DriverError, PassProject};
 use gobby_workflows::engine::lifecycle::{DenialRecord, EnforcementDenial, EnforcementInput};
-use gobby_workflows::engine::pass::{HelperContext, HelperHost};
+use gobby_workflows::engine::pass::{CheckoutHelpers, HelperContext, HelperHost};
 use gobby_workflows::engine::step_tools::{
     ActiveStep, BoundTask, StepOutcome, StepRules, ToolList, check,
 };
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEventType, SessionSource};
+use gobby_workflows::seams::memory::ScriptedCheckout;
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Value, json};
 use stored_seat::{CALLER, PROJECT, StoredSeat, TASK};
 use uuid::Uuid;
@@ -48,6 +51,10 @@ struct Call {
     stored: StoredSeat,
     /// The session's variables, then the step instance's.
     variables: [Value; 2],
+    /// The delivery directory of the lent checkout reads, if any are lent. It can be empty.
+    checkout: Option<String>,
+    /// Helpers the host binds besides its own, and answers with true.
+    bound: &'static [&'static str],
 }
 
 /// A call whose stored state cannot be read, so an answer comes from the call and the step alone.
@@ -60,6 +67,8 @@ fn call(tool: &str, input: Value, rules: StepRules) -> Call {
         rules,
         stored: StoredSeat::unreadable(),
         variables: [json!({}), json!({})],
+        checkout: None,
+        bound: &[],
     }
 }
 
@@ -193,7 +202,19 @@ fn runtime_variable(name: &str) -> Answer {
 /// the current `data`.
 fn answer_to(mut call: Call) -> Answer {
     let classes = ToolClassPolicy::new([TERMINAL_TOOL]);
-    let host = HandlerHost(call.stored.failures.get("helper").copied());
+    let host = HandlerHost {
+        failure: call.stored.failures.get("helper").copied(),
+        bound: call.bound,
+    };
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::default();
+    let mut reads = call
+        .checkout
+        .as_deref()
+        .map(|cwd| CheckoutReads::new(EpochScope::Local, cwd, &local, &mut node));
+    let checkout = reads
+        .as_mut()
+        .map(|reads| reads as &mut dyn CheckoutHelpers);
     let mut hook = event(SessionSource::Claude);
     hook.event_type = HookEventType::BeforeTool;
     hook.metadata = call.metadata.as_object().expect("metadata").clone();
@@ -216,13 +237,17 @@ fn answer_to(mut call: Call) -> Answer {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("test runtime")
-        .block_on(check(&mut call.stored, &host, input, &active))
+        .block_on(check(&mut call.stored, &host, checkout, input, &active))
 }
 
 /// A host for the rule helpers of a handler's `when`. `operator_session(name)` is whether the
 /// variables hold `name`, and `spawner_admitted(value)` whether the tool input holds `value`.
-/// `session_has_capability()` is true, or fails as the stored seat's `helper` failure says.
-struct HandlerHost(Option<HelperError>);
+/// `session_has_capability()` is true, or fails as the stored seat's `helper` failure says. Every
+/// call of a `bound` name is true.
+struct HandlerHost {
+    failure: Option<HelperError>,
+    bound: &'static [&'static str],
+}
 
 impl HelperHost for HandlerHost {
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
@@ -233,7 +258,7 @@ impl HelperHost for HandlerHost {
         matches!(
             name,
             "operator_session" | "spawner_admitted" | "session_has_capability"
-        )
+        ) || self.bound.contains(&name)
     }
 
     /// A handler's helpers see no event: any of its parts fails the call.
@@ -253,7 +278,8 @@ impl HelperHost for HandlerHost {
             ("spawner_admitted", [ConditionValue::Str(value)]) if no_event => Ok(context
                 .tool_input
                 .is_some_and(|input| input.values().any(|held| held == &**value))),
-            ("session_has_capability", []) if no_event => self.0.map_or(Ok(true), Err),
+            ("session_has_capability", []) if no_event => self.failure.map_or(Ok(true), Err),
+            (name, _) if self.bound.contains(&name) => Ok(true),
             _ => Err(HelperError::Exception),
         };
         Box::pin(async move { result.map(ConditionValue::Bool) })
@@ -1175,27 +1201,364 @@ fn before_handler_condition_sees_no_wait() {
     assert_answers(rows);
 }
 
-/// A handler's condition cannot call `write_paths_match`: a block handler runs and a write is
-/// skipped. Python answers the calls without event data (condition_helpers_paths.py:74-99).
+/// A block handler, then a write, under the condition `when`, for a delivery from `cwd` when reads
+/// are lent. `holds` is the condition's answer, or `None` when it cannot be evaluated.
+fn conditional(
+    when: &str,
+    cwd: Option<&str>,
+    holds: Option<bool>,
+    adjust: impl Fn(&mut Call),
+) -> [(Call, Answer); 2] {
+    let call = |handlers: Value| {
+        let mut call = erase(handlers);
+        call.checkout = cwd.map(str::to_owned);
+        adjust(&mut call);
+        call
+    };
+    let blocked = match holds {
+        Some(false) => ADMIT,
+        Some(true) | None => stopped_by_default(&[]),
+    };
+    let written = match holds {
+        Some(true) => wrote(&[("sample_note", json!(1))]),
+        Some(false) | None => ADMIT,
+    };
+    [
+        (call(json!([{"when": when, "action": "block"}])), blocked),
+        (
+            call(json!([{"when": when, "variable": "sample_note", "value": 1}])),
+            written,
+        ),
+    ]
+}
+
+/// A directory that holds the fixture project's marker, and its resolved path.
+fn project_checkout() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("temporary checkout");
+    let root = dir.path().canonicalize().expect("absolute checkout path");
+    std::fs::create_dir(root.join(".gobby")).expect("marker directory");
+    let marker = json!({"id": PROJECT.to_string()}).to_string();
+    std::fs::write(root.join(".gobby/project.json"), marker).expect("project marker");
+    (dir, root)
+}
+
+/// condition_helpers_paths.py:74-99: a handler's condition matches write paths. The base of a
+/// relative path and of a `./` pattern is the delivery's. Python takes it from the first argument,
+/// which a handler can fill from text the agent wrote.
 #[test]
-fn before_handler_condition_cannot_match_write_paths() {
+fn before_handler_condition_matches_write_paths_from_the_delivery() {
+    const WORK: &str = "/synthetic/work";
+    let matching = |event: &str, path: &str, pattern: &str| {
+        format!("write_paths_match({event}, {{'file_path': '{path}'}}, '{pattern}')")
+    };
     let mut rows = Vec::new();
-    for (event, path, pattern) in [
-        ("{}", "/synthetic/docs/a.md", "/synthetic/docs/.*"),
-        ("{}", "/synthetic/docs/a.md", "/synthetic/other/.*"),
-        ("{}", "docs/a.md", "/synthetic/docs/.*"),
-        ("{}", "/synthetic/docs/a.md", "./docs/.*"),
-        ("event.data", "/synthetic/docs/a.md", "/synthetic/docs/.*"),
+    for (event, path, pattern, cwd, holds) in [
+        (
+            "{}",
+            "/synthetic/docs/a.md",
+            "/synthetic/docs/.*",
+            WORK,
+            Some(true),
+        ),
+        (
+            "{}",
+            "/synthetic/docs/a.md",
+            "/synthetic/other/.*",
+            WORK,
+            Some(false),
+        ),
+        (
+            "None",
+            "/synthetic/docs/a.md",
+            "/synthetic/docs/.*",
+            WORK,
+            Some(true),
+        ),
+        (
+            "{}",
+            "~/fixture-docs/a.md",
+            "~/fixture-docs/.*",
+            WORK,
+            Some(true),
+        ),
+        (
+            "{}",
+            "docs/a.md",
+            "/synthetic/work/docs/.*",
+            WORK,
+            Some(true),
+        ),
+        // A relative path has no base without a delivery directory.
+        ("{}", "docs/a.md", ".*", "", Some(false)),
+        (
+            "{'cwd': '/synthetic/other'}",
+            "docs/a.md",
+            ".*",
+            "",
+            Some(false),
+        ),
+        (
+            "{'project_path': '/synthetic/other'}",
+            "docs/a.md",
+            ".*",
+            "",
+            Some(false),
+        ),
+        // The first argument does not move the base.
+        (
+            "{'cwd': '/synthetic/other'}",
+            "docs/a.md",
+            "/synthetic/work/docs/.*",
+            WORK,
+            Some(true),
+        ),
+        (
+            "{'cwd': '/synthetic/other'}",
+            "docs/a.md",
+            "/synthetic/other/docs/.*",
+            WORK,
+            Some(false),
+        ),
+        (
+            "{'tool_input': {'workdir': '/synthetic/other'}}",
+            "docs/a.md",
+            "/synthetic/work/docs/.*",
+            WORK,
+            Some(true),
+        ),
+        (
+            "{'tool_input': {'cwd': '/synthetic/other'}}",
+            "docs/a.md",
+            "/synthetic/other/docs/.*",
+            WORK,
+            Some(false),
+        ),
+        // No verified project root.
+        ("{}", "/synthetic/work/docs/a.md", "./docs/.*", WORK, None),
+        (
+            "{'project_path': '/synthetic/other'}",
+            "/synthetic/other/docs/a.md",
+            "./docs/.*",
+            WORK,
+            None,
+        ),
+        ("{}", "/synthetic/work/docs/a.md", "./docs/.*", "", None),
+        // An empty first argument is an empty dict. Nonempty text or a nonempty list is an error.
+        (
+            "[]",
+            "/synthetic/docs/a.md",
+            "/synthetic/docs/.*",
+            WORK,
+            Some(true),
+        ),
+        (
+            "'text'",
+            "/synthetic/docs/a.md",
+            "/synthetic/other/.*",
+            WORK,
+            None,
+        ),
+        (
+            "['text']",
+            "/synthetic/docs/a.md",
+            "/synthetic/other/.*",
+            WORK,
+            None,
+        ),
+        // A handler has no event.
+        (
+            "event.data",
+            "/synthetic/docs/a.md",
+            "/synthetic/docs/.*",
+            WORK,
+            None,
+        ),
     ] {
-        let when = format!("write_paths_match({event}, {{'file_path': '{path}'}}, '{pattern}')");
-        rows.push((
-            erase(json!([{"when": when, "action": "block"}])),
-            stopped_by_default(&[]),
+        let when = matching(event, path, pattern);
+        rows.extend(conditional(&when, Some(cwd), holds, |_| {}));
+    }
+    rows.extend(conditional(
+        "write_paths_match(pattern='/synthetic/work/docs/.*', \
+         tool_input={'file_path': 'docs/a.md'}, \
+         event_data={'cwd': '/synthetic/other', 'tool_input': {'cwd': '/synthetic/other'}})",
+        Some(WORK),
+        Some(true),
+        |_| {},
+    ));
+    // The call's own arguments, which the agent writes.
+    rows.extend(conditional(
+        "write_paths_match(tool_input, tool_input, '/synthetic/work/docs/.*')",
+        Some(WORK),
+        Some(true),
+        |call| {
+            call.data["tool_input"]["arguments"] =
+                json!({"cwd": "/synthetic/other", "file_path": "docs/a.md"});
+        },
+    ));
+
+    let (_dir, root) = project_checkout();
+    let root = root.to_str().expect("text path");
+    for (event, path, holds) in [
+        ("{}", "docs/a.md", true),
+        ("{}", "src/a.md", false),
+        ("{'project_path': '/synthetic/other'}", "docs/a.md", true),
+        (
+            "{'project_path': '/synthetic/other'}",
+            "/synthetic/other/docs/a.md",
+            false,
+        ),
+    ] {
+        let when = matching(event, path, "./docs/.*");
+        rows.extend(conditional(&when, Some(root), Some(holds), |_| {}));
+    }
+    // The checkout belongs to another project, or the call has none.
+    for project in [
+        PassProject::Project(Uuid::from_u128(78)),
+        PassProject::GlobalOnly,
+    ] {
+        let when = matching("{}", "docs/a.md", "./docs/.*");
+        rows.extend(conditional(&when, Some(root), None, |call| {
+            call.project = project;
+        }));
+    }
+    assert_answers(rows);
+}
+
+/// safe_evaluator.py:550: a handler's condition asks whether a navigation needs the code index. It
+/// sees the variables with the writes so far, and its directories are the delivery's.
+#[test]
+fn before_handler_condition_judges_navigation_from_the_delivery() {
+    const CALL: &str = "navigation_requires_index(vars.look)";
+    let (_dir, root) = project_checkout();
+    let status = std::process::Command::new("git")
+        .args(["init", "--quiet", "--template="])
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+        .current_dir(&root)
+        .status()
+        .expect("fixture git init starts");
+    assert!(status.success(), "fixture git init succeeds");
+    std::fs::write(root.join(".gitignore"), "/ignored.rs\n").expect("fixture ignore file");
+    let (source, ignored) = (root.join("source.rs"), root.join("ignored.rs"));
+    for file in [&source, &ignored] {
+        std::fs::write(file, "fn fixture() {}\n").expect("fixture source file");
+    }
+    let delivery = root.to_str().expect("text path");
+    let look = |path: &std::path::Path, more: Value| {
+        let mut look = json!({
+            "canonical_code_navigation_action": "read",
+            "canonical_file_paths": [path],
+        });
+        let fields = look.as_object_mut().expect("fixture look");
+        fields.extend(more.as_object().expect("fixture fields").clone());
+        look
+    };
+    let none = json!([]);
+    let written = json!(["source.rs"]);
+    let mut rows = Vec::new();
+    for (look, written, cwd, holds) in [
+        (look(&source, json!({})), &none, delivery, Some(true)),
+        (json!({}), &none, delivery, Some(false)),
+        (json!(null), &none, delivery, None),
+        // A file written this turn needs no index. Its relative path starts at the delivery's
+        // directory, and the argument does not move it.
+        (look(&source, json!({})), &written, delivery, Some(false)),
+        (
+            look(&source, json!({"cwd": "/synthetic/other"})),
+            &written,
+            delivery,
+            Some(false),
+        ),
+        (
+            look(
+                &source,
+                json!({"tool_input": {"workdir": "/synthetic/other"}}),
+            ),
+            &written,
+            delivery,
+            Some(false),
+        ),
+        (
+            look(&source, json!({"cwd": root})),
+            &written,
+            "/synthetic/work",
+            Some(true),
+        ),
+        (
+            look(&source, json!({"tool_input": {"cwd": root}})),
+            &written,
+            "",
+            Some(true),
+        ),
+        // The delivery's project ignores the file, whatever project the argument names.
+        (
+            look(
+                &ignored,
+                json!({
+                    "canonical_code_navigation_ignore_candidates": [ignored],
+                    "project_path": "/synthetic/other",
+                }),
+            ),
+            &none,
+            delivery,
+            Some(false),
+        ),
+        (
+            look(
+                &ignored,
+                json!({
+                    "canonical_code_navigation_ignore_candidates": [ignored],
+                    "project_path": root,
+                }),
+            ),
+            &none,
+            "",
+            Some(true),
+        ),
+    ] {
+        rows.extend(conditional(CALL, Some(cwd), holds, |call| {
+            call.variables[0]["look"] = look.clone();
+            call.variables[0]["turn_written_paths"] = written.clone();
+        }));
+    }
+    let mut after_write = erase(json!([
+        write("turn_written_paths", written.clone()),
+        {"when": CALL, "action": "block"},
+        {"when": format!("not {CALL}"), "variable": "sample_note", "value": 1},
+    ]));
+    after_write.variables[0]["look"] = look(&source, json!({}));
+    after_write.checkout = Some(delivery.to_owned());
+    rows.push((
+        after_write,
+        wrote(&[("turn_written_paths", written), ("sample_note", json!(1))]),
+    ));
+    assert_answers(rows);
+}
+
+/// Only the lent reads answer the checkout helpers, and only for a condition. A host that binds the
+/// names would see the first argument as the handler wrote it.
+#[test]
+fn before_handler_checkout_helpers_come_from_the_lent_reads_alone() {
+    const MATCH: &str = "write_paths_match({}, {'file_path': '/synthetic/a.md'}, '/other/.*')";
+    const LOOK: &str = "navigation_requires_index({})";
+    let bound = |call: &mut Call| call.bound = &["write_paths_match", "navigation_requires_index"];
+    let mut rows = Vec::new();
+    for when in [MATCH, LOOK] {
+        rows.extend(conditional(
+            when,
+            Some("/synthetic/work"),
+            Some(false),
+            bound,
         ));
-        rows.push((
-            erase(json!([{"when": when, "variable": "sample_note", "value": 1}])),
-            ADMIT,
-        ));
+        rows.extend(conditional(when, None, None, bound));
+        rows.extend(conditional(when, None, None, |_| {}));
+        let mut value = erase(json!([write(
+            "sample_note",
+            json!(format!("bool({when})"))
+        )]));
+        value.checkout = Some("/synthetic/work".to_owned());
+        rows.push((value, ADMIT));
     }
     assert_answers(rows);
 }
