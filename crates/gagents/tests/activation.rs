@@ -22,6 +22,8 @@ mod definition_binding;
 mod reads;
 #[path = "activation/step_instances.rs"]
 mod step_instances;
+#[path = "activation/step_recovery.rs"]
+mod step_recovery;
 
 use db::{
     LIVE_PANE, OTHER, PENDING_PANE, PROJECT, SESSION, batch, labels, owner_ddl, put_variables,
