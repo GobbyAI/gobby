@@ -16,6 +16,7 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use gobby_core::admission::{self as front_door, Caller};
 use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
@@ -155,6 +156,10 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         admitted_header: envelope_header.map(str::to_owned),
         live_decision_id: live.map(str::to_owned),
         platform_session_id: session,
+        verified_agent: match front_door::of(&parts) {
+            front_door::Admission::Admitted(Caller::Agent(claims)) => Some(claims.clone()),
+            _ => None,
+        },
         scope,
         deadline: deadline.into_std(),
         admission: Box::new(AdmissionHandle::of(slot.as_ref())),
