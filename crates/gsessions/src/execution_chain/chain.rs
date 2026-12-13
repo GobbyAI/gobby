@@ -20,6 +20,7 @@ pub(crate) use super::exec_results::explicit_result_command;
 #[derive(Debug, PartialEq, Eq)]
 pub struct CodexNestedExecOutcome {
     pub identity: String,
+    pub timestamp: String,
     pub command: String,
     pub result: Map<String, Value>,
 }
