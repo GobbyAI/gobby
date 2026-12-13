@@ -909,6 +909,11 @@ fn native_variable_write_is_judged_on_the_stored_seat() {
         assert_eq!(hub.agent_refusal(hue()).await, None);
         hub.add_run(None).await;
         refused(hub.agent_refusal(hue()).await, seatless);
+        for status in ["queued", "pending"] {
+            hub.change(&format!("UPDATE agent_runs SET status = '{status}'"))
+                .await;
+            refused(hub.agent_refusal(hue()).await, seatless);
+        }
         hub.change("UPDATE agent_runs SET status = 'success'").await;
         assert_eq!(hub.agent_refusal(hue()).await, None);
 
