@@ -2833,3 +2833,52 @@ fn a_run_does_not_end_while_its_terminal_may_remain() {
         );
     }
 }
+
+/// `src/gobby/storage/agents/_lifecycle.py:346-391`, over every live status in
+/// `src/gobby/storage/sessions/_constants.py:43-52`. Parked sessions resume after the restart.
+#[test]
+fn a_daemon_stop_parks_the_runs_sessions() {
+    let fixture = Fixture::new();
+    let cases = [
+        ("active", "idle"),
+        ("waiting", "idle"),
+        ("idle", "idle"),
+        ("awaiting_input", "idle"),
+        ("awaiting_approval", "idle"),
+        ("awaiting_handoff", "idle"),
+        ("paused", "paused"),
+        ("interrupted", "interrupted"),
+    ];
+    let mut sessions = Vec::new();
+    for (run_id, (before, after)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
+        fixture.seed_run(run_id, "running", None);
+        fixture.change_binding(&format!(
+            "UPDATE sessions SET agent_run_id = '{RUN}', status = '{before}' WHERE id = '{}'",
+            session_for(run_id)
+        ));
+        sessions.push((session_for(run_id), before, after));
+    }
+    let mut request = termination(RUN, TerminalAction::Cancel);
+    request.intent.reason = Some("daemon_stop");
+    let outcome = terminate(&fixture, &FakeTerminal::live(), &request);
+    let run = stored_run(&fixture, RUN);
+    let statuses: Vec<_> = sessions
+        .into_iter()
+        .map(|(session, before, after)| {
+            let stored = fixture.stored(SESSION_ROW, session)["status"].take();
+            (before, after, stored)
+        })
+        .collect();
+    fixture.teardown();
+    assert_done(
+        &outcome,
+        &EndedRun {
+            status: RunStatus::Cancelled,
+            effect: StopEffect::Killed,
+        },
+    );
+    assert_eq!(run["terminal_reason"], json!("daemon_stop"));
+    for (before, after, stored) in statuses {
+        assert_eq!(stored, json!(after), "{before}");
+    }
+}
