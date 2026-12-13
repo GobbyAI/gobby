@@ -4035,6 +4035,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Integers wider than 64 bits in a definition. Python preserves JSON integers exactly. Rust parses integers above `u64::MAX` or below `i64::MIN` as binary64 before validating the body, so the pin differs. Rust rejects numbers outside the finite binary64 range.
 - Activation reads rules from every project and reads only the first 50 global skills, including disabled skills. Both match Python (coordinator decision `887a34fa`).
 - JSON text stored inside a JSON string, when it contains `NaN`, `Infinity` or a number outside the finite binary64 range. Python parses it and Rust cannot. Activation therefore reads such an object in a rule's `definition_json` as an empty object, such a list in rule or variable `tags` as an empty list, and any such value in a skill's `metadata` as null.
+- Step instance recovery reads all of the session's variables to find the agent type; Python reads that one key. A stored number outside the finite binary64 range in any variable therefore fails the Rust recovery. Python's lookup also logs a warning for every corrupt instance. Rust reports one only as the `CorruptInstance` error, so a corrupt instance goes unreported when recovery ends without that error.
 <!-- gport:end debt:AG-1 -->
 
 ### AG-2: Agents 2: runs lifecycle and watchdog
