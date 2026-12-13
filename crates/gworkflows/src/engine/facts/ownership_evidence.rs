@@ -255,18 +255,82 @@ pub(super) async fn current_owned_paths(
     session_id: &str,
     root: &str,
 ) -> Inspection<Paths> {
-    let canonical_root = match reads.checkout_root(root).await {
-        Read::Available(root) => root,
-        Read::Missing => return Ok(Paths::new()),
-        Read::Unavailable => return Err(unavailable("checkout ownership root unavailable")),
+    let Some(canonical_root) = ownership_checkout_root(reads, root).await? else {
+        return Ok(Paths::new());
     };
     let dirty = session_dirty_file_set_for_resolved_checkout(variables, Some(&canonical_root));
+    let mut owned = recorded_task_paths(reads, variables, &canonical_root, &dirty).await;
+    let matching = recorded_unclaimed_paths(reads, variables, &canonical_root, &dirty).await;
+    if !matching.is_empty() {
+        let held = reads
+            .live_path_owners(root, session_id, Some(&matching))
+            .await?;
+        owned.extend(
+            matching
+                .into_iter()
+                .filter(|path| !covered_by_holder(path, &held)),
+        );
+    }
+    Ok(owned)
+}
+
+pub(super) async fn ownership_checkout_root(
+    reads: &dyn FactReads,
+    root: &str,
+) -> Inspection<Option<String>> {
+    match reads.checkout_root(root).await {
+        Read::Available(root) => Ok(Some(root)),
+        Read::Missing => Ok(None),
+        Read::Unavailable => Err(unavailable("checkout ownership root unavailable")),
+    }
+}
+
+pub(super) fn covered_by_holder(path: &str, holders: &PathOwners) -> bool {
+    holders.keys().any(|holder| covers(holder, path))
+}
+
+pub(super) fn scope_owners(owners: &PathOwners, candidates: &Paths, current: &Paths) -> PathOwners {
+    let mut scoped = PathOwners::new();
+    for (owned, holders) in owners {
+        for path in candidates {
+            let scope = if owned != path && covers(owned, path) {
+                if current.iter().any(|own| covers(own, path)) {
+                    continue;
+                }
+                path
+            } else if covers(path, owned) {
+                owned
+            } else {
+                continue;
+            };
+            let entries = scoped.entry(scope.clone()).or_default();
+            for holder in holders {
+                let mut holder = holder.clone();
+                holder.path.clone_from(scope);
+                if !entries.contains(&holder) {
+                    entries.push(holder);
+                }
+            }
+        }
+    }
+    for holders in scoped.values_mut() {
+        holders.sort_by(|a, b| (&a.session_ref, &a.task_ref).cmp(&(&b.session_ref, &b.task_ref)));
+    }
+    scoped
+}
+
+pub(super) async fn recorded_task_paths(
+    reads: &dyn FactReads,
+    variables: &Map<String, Value>,
+    canonical_root: &str,
+    dirty: &Paths,
+) -> Paths {
     let records: Vec<_> = variables
         .get("task_edited_checkout_hashes")
         .and_then(Value::as_object)
         .into_iter()
         .flat_map(|tasks| tasks.values())
-        .filter_map(|task| task.get(&canonical_root).and_then(Value::as_object))
+        .filter_map(|task| task.get(canonical_root).and_then(Value::as_object))
         .map(|entries| {
             entries
                 .iter()
@@ -279,16 +343,23 @@ pub(super) async fn current_owned_paths(
         .filter(|path| records.iter().any(|entries| entries.contains_key(*path)))
         .cloned()
         .collect();
-    let digests = fingerprints(reads, &canonical_root, &recorded).await;
-    let mut owned: Paths = recorded
+    let digests = fingerprints(reads, canonical_root, &recorded).await;
+    recorded
         .into_iter()
         .filter(|path| {
             records
                 .iter()
                 .any(|record| digest_matches(digests.get(path), record.get(path).copied()))
         })
-        .collect();
+        .collect()
+}
 
+pub(super) async fn recorded_unclaimed_paths(
+    reads: &dyn FactReads,
+    variables: &Map<String, Value>,
+    canonical_root: &str,
+    dirty: &Paths,
+) -> Paths {
     let active_claim = variables
         .get("active_task_id")
         .and_then(Value::as_str)
@@ -298,39 +369,30 @@ pub(super) async fn current_owned_paths(
                 .and_then(Value::as_object)
                 .is_some_and(|tasks| tasks.contains_key(id))
         });
-    let unclaimed = variables
+    let Some(unclaimed) = variables
         .get("session_unclaimed_edits")
-        .and_then(|value| value.get(&canonical_root))
+        .and_then(|value| value.get(canonical_root))
         .and_then(Value::as_object)
-        .filter(|_| active_claim);
-    if let Some(unclaimed) = unclaimed {
-        let recorded: Paths = dirty
-            .into_iter()
-            .filter(|path| unclaimed.get(path).is_some_and(Value::is_object))
-            .collect();
-        let hashes = fingerprints(reads, &canonical_root, &recorded).await;
-        let matching: Paths = recorded
-            .into_iter()
-            .filter(|path| {
-                let expected = unclaimed.get(path).and_then(|entry| entry.get("digest"));
-                digest_matches(hashes.get(path), expected.map_or(Some(None), digest_value))
-            })
-            .collect();
-        if !matching.is_empty() {
-            let held = reads
-                .live_path_owners(root, session_id, Some(&matching))
-                .await?;
-            owned.extend(
-                matching
-                    .into_iter()
-                    .filter(|path| !held.keys().any(|holder| covers(holder, path))),
-            );
-        }
-    }
-    Ok(owned)
+        .filter(|_| active_claim)
+    else {
+        return Paths::new();
+    };
+    let recorded: Paths = dirty
+        .iter()
+        .filter(|path| unclaimed.get(*path).is_some_and(Value::is_object))
+        .cloned()
+        .collect();
+    let hashes = fingerprints(reads, canonical_root, &recorded).await;
+    recorded
+        .into_iter()
+        .filter(|path| {
+            let expected = unclaimed.get(path).and_then(|entry| entry.get("digest"));
+            digest_matches(hashes.get(path), expected.map_or(Some(None), digest_value))
+        })
+        .collect()
 }
 
-async fn fingerprints(
+pub(super) async fn fingerprints(
     reads: &dyn FactReads,
     root: &str,
     paths: &Paths,
@@ -342,7 +404,7 @@ async fn fingerprints(
     }
 }
 
-fn digest_value(value: &Value) -> Option<Option<&str>> {
+pub(super) fn digest_value(value: &Value) -> Option<Option<&str>> {
     match value {
         Value::Null => Some(None),
         Value::String(hash) => Some(Some(hash)),
@@ -350,7 +412,10 @@ fn digest_value(value: &Value) -> Option<Option<&str>> {
     }
 }
 
-fn digest_matches(actual: Option<&Read<Option<String>>>, expected: Option<Option<&str>>) -> bool {
+pub(super) fn digest_matches(
+    actual: Option<&Read<Option<String>>>,
+    expected: Option<Option<&str>>,
+) -> bool {
     matches!((actual, expected), (Some(Read::Available(actual)), Some(expected)) if actual.as_deref() == expected)
 }
 

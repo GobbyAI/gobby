@@ -8,7 +8,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{FactReads, is_foreign_landing_merge, session_dirty_file_set_for_checkout};
-use crate::engine::facts::reads::{OwnershipReadError, PathOwners};
+use crate::engine::facts::reads::{
+    ClaimedTaskCarriers, OwnershipReadError, PathOwners, UnclaimedFoundWorkRow,
+};
 use crate::engine::observers::Read;
 use crate::seams::PathKind;
 
@@ -180,6 +182,48 @@ impl FactReads for FakeReads {
         _paths: &'a BTreeSet<String>,
     ) -> BoxFut<'a, BTreeMap<String, Read<Option<String>>>> {
         Box::pin(async { panic!("these facts must not read file fingerprints") })
+    }
+
+    fn resolve_edit_target<'a>(
+        &'a self,
+        _raw: &'a str,
+        _cwd: Option<&'a str>,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<(String, String)>, OwnershipReadError>> {
+        panic!("these facts must not resolve edit targets")
+    }
+
+    fn git_backed_targets<'a>(
+        &'a self,
+        _root: &'a str,
+        _paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<BTreeSet<String>, OwnershipReadError>> {
+        panic!("these facts must not inspect Git backing")
+    }
+
+    fn claimed_task_carriers<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _root: &'a str,
+        _paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<ClaimedTaskCarriers, OwnershipReadError>> {
+        panic!("these facts must not read claim carriers")
+    }
+
+    fn has_calls_in_flight<'a>(
+        &'a self,
+        _root: &'a str,
+        _current_execution_id: Option<&'a str>,
+    ) -> BoxFut<'a, Read<bool>> {
+        panic!("these facts must not inspect calls in flight")
+    }
+
+    fn unclaimed_found_work_candidates<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _armed_after: time::OffsetDateTime,
+    ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>> {
+        panic!("these facts must not read unclaimed found-work candidates")
     }
 }
 

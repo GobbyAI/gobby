@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use super::FactReads;
 use super::ownership_evidence::{
     Inspection, Paths, TIMEOUT, covers, current_owned_paths, dirty_paths, git_failure, git_paths,
-    operation_exemptions, operation_paths, overlaps, unavailable,
+    operation_exemptions, operation_paths, overlaps, scope_owners, unavailable,
 };
 use super::reads::{CleanLedgerRelease, ForeignPathOwner, OwnershipReadError, PathOwners};
 use crate::normalize::git_commit::{
@@ -303,36 +303,6 @@ async fn resolve_checkout(
             "git rev-parse --show-toplevel failed: {detail}"
         )))
     }
-}
-
-fn scope_owners(owners: &PathOwners, candidates: &Paths, current: &Paths) -> PathOwners {
-    let mut scoped = PathOwners::new();
-    for (owned, holders) in owners {
-        for path in candidates {
-            let scope = if owned != path && covers(owned, path) {
-                if current.iter().any(|own| covers(own, path)) {
-                    continue;
-                }
-                path
-            } else if covers(path, owned) {
-                owned
-            } else {
-                continue;
-            };
-            let entries = scoped.entry(scope.clone()).or_default();
-            for holder in holders {
-                let mut holder = holder.clone();
-                holder.path.clone_from(scope);
-                if !entries.contains(&holder) {
-                    entries.push(holder);
-                }
-            }
-        }
-    }
-    for holders in scoped.values_mut() {
-        holders.sort_by(|a, b| (&a.session_ref, &a.task_ref).cmp(&(&b.session_ref, &b.task_ref)));
-    }
-    scoped
 }
 
 fn format_conflicts(mut conflicts: Vec<ForeignPathOwner>) -> String {
