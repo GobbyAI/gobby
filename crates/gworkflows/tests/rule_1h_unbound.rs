@@ -129,7 +129,6 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 // safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
 const UNWIRED: &[&str] = &[
     "is_tool_unlocked",
-    "paths_written_this_turn",
     "pending_selection_fence_calls",
     "projected_definition_pins",
     "remote_fetch_execution",
@@ -183,6 +182,7 @@ const ANSWERED: &[&str] = &[
     "network_override_allowed",
     "normalize_path",
     "operator_session",
+    "paths_written_this_turn",
     "pending_message_count",
     "plan_write_paths_allowed",
     "requires_task_for_any_touched_file",
