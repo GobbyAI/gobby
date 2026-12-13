@@ -172,14 +172,15 @@ pub(super) async fn resolve_project(
     Ok(Some(Value::Object(project)))
 }
 
-/// The facts of one event. `base_merge_write` is the driver's own answer. Every other value is
-/// Python's default (core.py:332-348), supplied only where it is the stricter answer or Python
-/// computes nothing on this event. The rest stay absent until their producers are ported.
-pub(super) fn facts(event: HookEventType, base_merge_write: bool) -> Map<String, Value> {
+/// The facts of one event. The two base-merge values are the driver's own answers. Every other
+/// value is Python's default (core.py:332-348), supplied only where it is the stricter answer or
+/// Python computes nothing on this event. The rest stay absent until their producers are ported.
+pub(super) fn facts(context: &LifecycleContext<'_>) -> Map<String, Value> {
+    let event = context.event.event_type;
     let mut facts = Map::from_iter(
         [
-            ("base_merge_git_step", json!(false)),
-            ("base_merge_write", json!(base_merge_write)),
+            ("base_merge_git_step", json!(context.base_merge_git_step)),
+            ("base_merge_write", json!(context.base_merge_write)),
             ("commit_has_reviewable_paths", json!(true)),
             ("commit_records_only_plan_paths", json!(false)),
             ("foreign_landing_merge", json!(false)),
