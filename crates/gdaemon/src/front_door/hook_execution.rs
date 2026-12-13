@@ -10,6 +10,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gobby_core::admission::AgentClaims;
 use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::machine::read_machine_id_from_home;
@@ -154,6 +155,7 @@ impl HookExecution {
             admitted_header,
             live_decision_id,
             platform_session_id,
+            verified_agent,
             scope,
             deadline,
             mut admission,
@@ -227,7 +229,9 @@ impl HookExecution {
         };
         let saved_result = match kind {
             AdapterKind::ClaudeCode if is_post_tool(&envelope.hook_type) => {
-                self.saved_result(scope, &envelope.input_data).await
+                let agent = verified_agent.as_ref();
+                self.saved_result(&rows, hub, agent, scope, &envelope.input_data)
+                    .await
             }
             _ => Err(refused_read()),
         };
@@ -349,14 +353,28 @@ impl HookExecution {
     }
 
     /// The saved result a local post-tool delivery's notice names, read on the blocking pool
-    /// under a transcript permit. The session is the payload's own: this does not prove that the
-    /// delivery comes from that session.
-    async fn saved_result(&self, scope: EpochScope, input: &Value) -> io::Result<String> {
+    /// under a transcript permit. The session is the payload's own, so the verified agent must
+    /// prove it first: a token minted on the hub, for the hub's row of that Claude session.
+    async fn saved_result(
+        &self,
+        rows: &HookRows<'_>,
+        hub: Uuid,
+        agent: Option<&AgentClaims>,
+        scope: EpochScope,
+        input: &Value,
+    ) -> io::Result<String> {
         let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
-        let path = spill_path(text("tool_response"), text("session_id"))
+        let external_id = text("session_id");
+        let path = spill_path(text("tool_response"), external_id)
             .filter(|_| scope == EpochScope::Local)
             .ok_or_else(refused_read)?
             .to_path_buf();
+        let proven = agent
+            .filter(|agent| Uuid::parse_str(&agent.machine_id).is_ok_and(|id| id == hub))
+            .map(|agent| agent.session_id.as_str());
+        bound_session(rows, proven, hub, external_id, SessionSource::Claude)
+            .await
+            .ok_or_else(refused_read)?;
         let root = self
             .context
             .extension::<ClaudeProjectsRoot>()
@@ -522,16 +540,16 @@ where
     }
 }
 
-/// The pass's session: the header's row, only when it belongs to the admitted machine
-/// and carries this hook's CLI session id and source.
+/// The row of the session `id` names, only when it belongs to `machine` and carries this
+/// hook's CLI session id and source.
 async fn bound_session(
     rows: &HookRows<'_>,
-    header: Option<&str>,
+    id: Option<&str>,
     machine: Uuid,
     external_id: &str,
     source: SessionSource,
 ) -> Option<SessionRow> {
-    let id = Uuid::parse_str(header?).ok()?;
+    let id = Uuid::parse_str(id?).ok()?;
     let row = rows.get(id).await.ok().flatten()?;
     (row.machine_id == machine && row.external_id == external_id && row.source == source.as_str())
         .then_some(row)
