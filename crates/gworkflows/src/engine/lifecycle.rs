@@ -295,7 +295,7 @@ impl NativeLifecycle {
             let denied = match agent {
                 Some(denial) => Some(denial),
                 None => {
-                    let verdict = self.enforcement.step(input, None).await?;
+                    let verdict = self.enforcement.step(input, pass.checkout()).await?;
                     state.absorb(verdict.changes);
                     verdict.denial
                 }

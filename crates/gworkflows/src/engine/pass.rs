@@ -93,15 +93,55 @@ pub trait CheckoutHelpers: Send {
     ) -> Result<Value, HelperError>;
 }
 
+/// Whether a helper needs the delivery's checkout reads.
+pub(super) fn is_checkout_helper(name: &str) -> bool {
+    matches!(name, CHECKOUT_WRITE_PATHS_MATCH | NAVIGATION_REQUIRES_INDEX)
+}
+
 impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
+    /// A handler can fill the first argument from text the agent wrote, so that argument supplies
+    /// no directory: they are the delivery's.
     fn call(
         &mut self,
-        _project_id: Option<Uuid>,
-        _variables: &Map<String, Json>,
-        _name: &str,
-        _args: Args,
+        project_id: Option<Uuid>,
+        variables: &Map<String, Json>,
+        name: &str,
+        mut args: Args,
     ) -> Result<Value, HelperError> {
-        Err(HelperError::UnavailableReader)
+        let matches_paths = name == CHECKOUT_WRITE_PATHS_MATCH;
+        let parameter = if matches_paths { "event_data" } else { "data" };
+        let given = args.positional.first_mut().or_else(|| {
+            args.keywords
+                .iter_mut()
+                .find_map(|(keyword, value)| (**keyword == *parameter).then_some(value))
+        });
+        match given {
+            Some(Value::Dict(data)) => {
+                let cwd = self
+                    .delivery_cwd()
+                    .map_or(Value::None, |cwd| Value::Str(cwd.into()));
+                for (key, value) in [
+                    ("cwd", cwd),
+                    ("project_path", Value::None),
+                    ("tool_input", Value::None),
+                ] {
+                    data.insert(Value::Str(key.into()), value)
+                        .map_err(|_| HelperError::Exception)?;
+                }
+            }
+            // `event_data or {}`: only an empty value stands for an empty dict.
+            Some(data) if matches_paths && truthy(data) => return Err(HelperError::Exception),
+            _ => {}
+        }
+        match name {
+            CHECKOUT_WRITE_PATHS_MATCH => {
+                helpers::call_checkout_write_paths_match(self, project_id, None, &args)
+            }
+            NAVIGATION_REQUIRES_INDEX => {
+                helpers::navigation::navigation_requires_index(self, variables, &args)
+            }
+            _ => Err(HelperError::Exception),
+        }
     }
 }
 
@@ -618,8 +658,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     }
 
     fn has_function(&self, name: &str) -> bool {
-        matches!(name, CHECKOUT_WRITE_PATHS_MATCH | NAVIGATION_REQUIRES_INDEX)
-            || has_helper(self.input.host, name)
+        is_checkout_helper(name) || has_helper(self.input.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {

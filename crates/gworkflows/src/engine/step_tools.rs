@@ -236,7 +236,7 @@ pub enum StepOutcome {
 pub async fn check(
     queries: &mut (impl StepQueries + ?Sized),
     host: &dyn HelperHost,
-    _checkout: Option<&mut dyn CheckoutHelpers>,
+    checkout: Option<&mut dyn CheckoutHelpers>,
     input: EnforcementInput<'_>,
     step: &ActiveStep,
 ) -> Result<StepOutcome, DriverError> {
@@ -303,7 +303,7 @@ pub async fn check(
         ));
     }
     if proxy {
-        return proxy_call(queries, host, input, tool_input, &canonical, step).await;
+        return proxy_call(queries, host, checkout, input, tool_input, &canonical, step).await;
     }
     Ok(StepOutcome::Admit {
         clears: Some(call_target(&canonical, tool_input)?),
@@ -314,6 +314,7 @@ pub async fn check(
 async fn proxy_call(
     queries: &mut (impl StepQueries + ?Sized),
     host: &dyn HelperHost,
+    checkout: Option<&mut dyn CheckoutHelpers>,
     input: EnforcementInput<'_>,
     call: Option<&Map<String, Value>>,
     canonical: &str,
@@ -407,7 +408,8 @@ async fn proxy_call(
             .collect();
         if !handlers.is_empty() {
             let arguments = handler_arguments(queries, input.project, call).await?;
-            let run = step_handlers::run(&handlers, host, input, step, key, arguments).await?;
+            let run =
+                step_handlers::run(&handlers, host, checkout, input, step, key, arguments).await?;
             if let Some(reason) = run.refusal {
                 let record = mcp_record("step-mcp-before-handler", key);
                 return Ok(StepOutcome::Handled {

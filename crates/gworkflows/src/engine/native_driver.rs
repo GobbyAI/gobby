@@ -486,6 +486,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         Some(head)
     }
 
+    fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
+        Some(&mut self.checkout)
+    }
+
     fn project(&mut self) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
         match self.project {
             PassProject::GlobalOnly => Box::pin(async { Ok(None) }),
