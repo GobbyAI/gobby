@@ -1,9 +1,9 @@
-//! Persistence for the Sessions stop signal.
+//! Persistence for the Sessions stop signal and reads for coordination holds.
 
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, TransactionError};
-use tokio_postgres::Row;
+use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
 const SELECT_SIGNAL: &str = "SELECT session_id, source, reason, requested_at, acknowledged_at
@@ -75,6 +75,26 @@ pub async fn get_signal_scoped(
         .await
         .and_then(|row| row.as_ref().map(stop_signal).transpose())
         .map_err(DomainError::internal)
+}
+
+/// Count the unresolved coordination waits that hold an admitted session's stop.
+pub async fn count_active_waits(
+    client: &Client,
+    waiter_session_id: Uuid,
+) -> Result<u64, tokio_postgres::Error> {
+    let row = client
+        .query_one(
+            "SELECT COUNT(*) FROM coordination_waits AS wait
+             JOIN sessions AS owner ON owner.id = wait.owner_session_id
+             WHERE wait.waiter_session_id = $1 AND wait.outcome = 'waiting'
+               AND wait.expires_at > clock_timestamp()
+               AND owner.status NOT IN ('completed', 'cancelled', 'closed', 'expired', 'deleted')",
+            &[&waiter_session_id],
+        )
+        .await?;
+    let count: i64 = row.try_get(0)?;
+    // PostgreSQL COUNT(*) returns a nonnegative bigint.
+    Ok(count as u64)
 }
 
 pub async fn acknowledge(

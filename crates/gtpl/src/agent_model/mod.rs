@@ -171,11 +171,20 @@ impl AgentDefinitionBody {
 
 /// `AgentWorkflows.model_validate(raw).model_dump()` for a stored body's `workflows` alone.
 pub(crate) fn normalized_workflows(raw: Value) -> Result<Value, Vec<ValidationIssue>> {
+    normalized(&schema::WORKFLOWS, raw)
+}
+
+/// The normalized `AgentStepWorkflowBody` alone, for a write of the step program.
+pub(crate) fn normalized_step_workflow(raw: Value) -> Result<Value, Vec<ValidationIssue>> {
+    normalized(&schema::STEP_WORKFLOW, raw)
+}
+
+fn normalized(model: &schema::Model, raw: Value) -> Result<Value, Vec<ValidationIssue>> {
     let engine = engine::Engine {
         forbid_extras: false,
     };
     let mut issues = Vec::new();
-    match engine.model(&schema::WORKFLOWS, raw, &[], &mut issues) {
+    match engine.model(model, raw, &[], &mut issues) {
         Some(normalized) if issues.is_empty() => Ok(normalized),
         _ => Err(issues),
     }

@@ -23,6 +23,7 @@ pub use facts::reads::{
     OwnershipReadError, PathOwners, UnclaimedFoundWorkRow,
 };
 mod git_lone_command;
+pub mod hub_enforcement;
 pub mod lifecycle;
 pub mod native_driver;
 pub mod observers;
