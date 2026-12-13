@@ -9,6 +9,7 @@ pub mod claims;
 pub mod compare;
 pub mod cors;
 pub mod health;
+pub mod hook_execution;
 pub mod internal_call;
 pub(crate) mod peer_identity;
 pub mod pre_proof;

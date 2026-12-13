@@ -21,10 +21,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// and `spawn` accepts a `terminal_theme` field.
 /// `host_upgrade`: the host accepts `host_upgrade` and `ping` reports
 /// `generation` and `upgrade`.
+/// `proxy_attachment_counts`: accepts `AttachProxyTerminal` and reports owner counts.
 #[cfg(all(unix, feature = "vt-engine"))]
-pub const HOST_CAPABILITIES: &[&str] = &["terminal_theme", "host_upgrade"];
+pub const HOST_CAPABILITIES: &[&str] =
+    &["terminal_theme", "host_upgrade", "proxy_attachment_counts"];
 #[cfg(not(all(unix, feature = "vt-engine")))]
-pub const HOST_CAPABILITIES: &[&str] = &["terminal_theme"];
+pub const HOST_CAPABILITIES: &[&str] = &["terminal_theme", "proxy_attachment_counts"];
 const MAX_CONTROL_LINE: usize = 2 * 1024 * 1024;
 const MAX_INFLIGHT_PER_CONNECTION: usize = 64;
 
