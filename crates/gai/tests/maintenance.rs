@@ -1591,3 +1591,67 @@ async fn codex_capability_collector_required_list_failure() {
         ]
     );
 }
+
+fn codex_timestamp_fixture_adapter(
+    case: &Value,
+    _observed: DateTime<Utc>,
+) -> Arc<dyn CapabilityCollector> {
+    // Exercise publication with a successful catalog until the Codex collector exists.
+    let collector = ScriptedCollector::new();
+    *collector.sources.lock().unwrap() = CodexCatalogUnavailable.sources();
+    let model = case["kwargs"]["models"]["result"][0]["model"]
+        .as_str()
+        .unwrap();
+    let outcome = success(model);
+    *collector.next.lock().unwrap() = Some(Box::pin(async move { outcome }));
+    Arc::new(collector)
+}
+
+async fn codex_source_timestamps(key: &str) -> Option<(bool, Option<bool>)> {
+    let database = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()?;
+    let pool = pool(database.url());
+    let case = vector("collector_codex_ok");
+    let observed_at = case["kwargs"]["observed_at"].as_str().unwrap();
+    let observed: DateTime<Utc> = observed_at.parse().unwrap();
+    let collector = codex_timestamp_fixture_adapter(&case, observed);
+    let service = codex_catalog_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("codex").await);
+    let row = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT last_attempt_at = $2::text::timestamptz, last_success_at = $2::text::timestamptz
+             FROM provider_capability_refresh_state WHERE provider = 'codex' AND source_key = $1",
+            &[&key, &observed_at],
+        )
+        .await
+        .unwrap();
+    Some((row.get(0), row.get(1)))
+}
+
+#[tokio::test]
+async fn codex_capability_collector_stamps_required_source_at_observation() {
+    let Some(timestamps) = codex_source_timestamps("app-server-model-list").await else {
+        return;
+    };
+    assert_eq!(
+        timestamps,
+        (true, Some(true)),
+        "list attempt and success must use the collection observation"
+    );
+}
+
+#[tokio::test]
+async fn codex_capability_collector_stamps_cache_error_at_observation() {
+    let Some(timestamps) = codex_source_timestamps("models-cache").await else {
+        return;
+    };
+    assert_eq!(
+        timestamps,
+        (true, None),
+        "failed cache attempt must use the collection observation and have no success timestamp"
+    );
+}
