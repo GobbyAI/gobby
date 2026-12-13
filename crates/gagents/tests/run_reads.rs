@@ -3,7 +3,8 @@ use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use gobby_agents::run_reads::{
-    JoinedRunSummary, RunSummary, count_run_statuses, read_run_summary, select_run_summaries,
+    JoinedRunSummary, RunSummary, count_run_statuses, has_active_agent_wait, read_run_summary,
+    select_run_summaries,
 };
 use gobby_agents::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -896,4 +897,90 @@ fn nonempty_short_batch_ends_the_list_below_limit() {
         [page_selector(None), page_selector(Some((b, t2)))]
     );
     assert_eq!(listed_ids(&rows), [a, b, c]);
+}
+
+#[test]
+fn agent_wait_requires_a_subscribed_active_or_recoverable_run() -> anyhow::Result<()> {
+    let [parent, observer, run, orphan] = [501, 502, 503, 504].map(Uuid::from_u128);
+    let fixture = stored_fixture(&[
+        session_insert(parent, PROJECT_P, 21),
+        session_insert(observer, PROJECT_Q, 22),
+        run_insert(run, parent, None, "running", 10),
+    ]);
+    fixture_runtime().block_on(async {
+        let pool = fixture_pool(fixture.database.url());
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+                &[&orphan, &observer],
+            )
+            .await?;
+        let orphan_only = has_active_agent_wait(&client, observer).await?;
+        client
+            .execute(
+                "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+                &[&run, &observer],
+            )
+            .await?;
+        let parent_without_subscription = has_active_agent_wait(&client, parent).await?;
+        let cases = [
+            ("queued", None, None, true),
+            ("pending", None, None, true),
+            ("running", None, None, true),
+            ("success", Some("daemon_stop"), None, false),
+            ("cancelled", None, None, false),
+            ("cancelled", Some("daemon_stop"), None, true),
+            (
+                "cancelled",
+                Some("daemon_stop"),
+                Some(r#"{"daemon_stop_resume_consumed_at":""}"#),
+                true,
+            ),
+            (
+                "cancelled",
+                Some("daemon_stop"),
+                Some(r#"{"daemon_stop_resume_consumed_at":"fixture"}"#),
+                false,
+            ),
+            (
+                "cancelled",
+                Some("daemon_stop"),
+                Some(r#"{"daemon_stop_orphan_reap_requested_at":"fixture"}"#),
+                false,
+            ),
+            (
+                "cancelled",
+                Some("daemon_stop"),
+                Some(r#"{"daemon_stop_orphan_reap_started_at":"fixture"}"#),
+                false,
+            ),
+            (
+                "cancelled",
+                Some("daemon_stop"),
+                Some(r#"{"daemon_stop_orphan_reaped_at":"fixture"}"#),
+                false,
+            ),
+        ];
+        let mut actual = Vec::with_capacity(cases.len());
+        for (status, reason, metadata, _) in cases {
+            client
+                .execute(
+                    "UPDATE agent_runs SET status = $2, terminal_reason = $3,
+                         resume_metadata_json = $4::text::jsonb WHERE id = $1",
+                    &[&run, &status, &reason, &metadata],
+                )
+                .await?;
+            actual.push(has_active_agent_wait(&client, observer).await?);
+        }
+        assert_eq!(
+            (orphan_only, parent_without_subscription, actual),
+            (
+                false,
+                false,
+                Vec::from(cases.map(|(_, _, _, expected)| expected))
+            )
+        );
+        Ok(())
+    })
 }
