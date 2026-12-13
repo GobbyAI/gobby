@@ -12,6 +12,7 @@ enum Failure {
     Invalid(&'static str),
     EmptyUpdate,
     Reserved(String),
+    MissingTemplate(String),
     Store(StoreError),
 }
 
@@ -46,6 +47,7 @@ impl Failure {
                 404,
                 format!("Session variable default {selector} not found"),
             ),
+            Self::MissingTemplate(name) => (404, format!("No bundled template found for '{name}'")),
             Self::Store(error) => {
                 tracing::debug!(?error, "variable definition transaction failed");
                 (500, "Internal server error".into())
@@ -124,6 +126,7 @@ fn definition(row: &DefinitionRow) -> Value {
 
 pub mod test_support {
     //! Direct access to variable contracts for the isolated replay harness.
+    use gobby_templates::rule_digest::compute_definition_hash;
     use gobby_templates::sync::variables::EmbeddedVariableTemplate;
 
     use super::*;
@@ -148,25 +151,68 @@ pub mod test_support {
 
     /// Exercise template restore before binding the HTTP route.
     pub async fn restore_variable(
-        _pool: &Pool,
-        _selector: &str,
-        _lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
+        pool: &Pool,
+        selector: &str,
+        lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
     ) -> (u16, Value) {
-        (501, json!({"detail": "Variable restore is unavailable"}))
+        let result = pool
+            .transaction(None, async |txn| {
+                let row = variable_store::lock_by_ref(txn, selector).await?;
+                let template = lookup(&row.name).ok_or(Failure::MissingTemplate(row.name))?;
+                let update = VariableUpdate {
+                    value: Some(template.default_value),
+                    description: Some(template.description),
+                    ..VariableUpdate::default()
+                };
+                Ok(variable_store::update_locked(txn, &row.id, &update).await?)
+            })
+            .await;
+        reply(result, selector)
     }
 
     /// Exercise template annotation before binding the HTTP list route.
     pub async fn list_variable_definitions(
-        _pool: &Pool,
-        _project: Option<&str>,
-        _enabled: Option<bool>,
-        _include_deleted: bool,
-        _lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
+        pool: &Pool,
+        project: Option<&str>,
+        enabled: Option<bool>,
+        include_deleted: bool,
+        lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
     ) -> (u16, Value) {
-        (
-            501,
-            json!({"detail": "Variable definitions are unavailable"}),
-        )
+        let rows = pool
+            .transaction(None, async |txn| {
+                variable_store::list_definitions(txn, project, enabled, include_deleted).await
+            })
+            .await;
+        match rows.and_then(|rows| annotate_definitions(&rows, lookup)) {
+            Ok(variables) => (
+                200,
+                json!({"status": "success", "count": variables.len(), "variables": variables}),
+            ),
+            Err(error) => {
+                let (status, detail) = Failure::from(error).detail("");
+                (status, json!({"detail": detail}))
+            }
+        }
+    }
+
+    fn annotate_definitions(
+        rows: &[DefinitionRow],
+        lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
+    ) -> Result<Vec<Value>, StoreError> {
+        rows.iter()
+            .map(|row| {
+                let mut fields = definition(row);
+                let mut has_update = false;
+                if let Some(template) = lookup(&row.variable.name) {
+                    let body = fields["definition_json"]
+                        .as_str()
+                        .ok_or(StoreError::InvalidJson)?;
+                    has_update = compute_definition_hash(body)? != template.definition_hash;
+                }
+                fields["has_template_update"] = json!(has_update);
+                Ok(fields)
+            })
+            .collect()
     }
 
     /// Exercise tombstone cleanup and publication without binding S16.
