@@ -193,7 +193,7 @@ async fn json_body(headers: &HeaderMap, body: Body) -> Result<Value, Refused> {
         .map_err(|_| detail(Status::BAD_REQUEST, "Invalid rule definition JSON"))
 }
 
-fn admit_regexes(definition: &Value) -> Result<(), Refused> {
+fn admit_regexes(definition: &Value) -> Result<(), String> {
     admit_definition_regexes(definition, &parse_expression, &mut NativeCompiler)
         .map_err(regex_refusal)?;
 
@@ -210,10 +210,7 @@ fn admit_regexes(definition: &Value) -> Result<(), Refused> {
             if let Err(ValidationRenderError::Pattern(error)) =
                 templates.render_for_validation(reason, &context)
             {
-                return Err(detail(
-                    Status::BAD_REQUEST,
-                    format!("effects.{index}.reason: {error}"),
-                ));
+                return Err(format!("effects.{index}.reason: {error}"));
             }
         }
     }
@@ -231,7 +228,7 @@ async fn create(
         .get("definition")
         .filter(|definition| definition.is_object())
         .ok_or_else(|| detail(Status::BAD_REQUEST, "Expected a rule definition object"))?;
-    admit_regexes(definition)?;
+    admit_regexes(definition).map_err(|message| detail(Status::BAD_REQUEST, message))?;
 
     let Some(name) = body.get("name").and_then(Value::as_str) else {
         return Err(unprocessable(
@@ -242,6 +239,8 @@ async fn create(
     };
     let parsed = RuleDefinitionBody::parse(definition)
         .map_err(|error| detail(Status::BAD_REQUEST, format!("Validation failed: {error}")))?;
+    validation::check_attestation_applicability(&parsed)
+        .map_err(|message| detail(Status::BAD_REQUEST, message))?;
     let definition = prepare_rule_definition_for_persist(
         name,
         definition.as_object().cloned().unwrap_or_default(),
@@ -359,20 +358,32 @@ fn publish_created(context: &FamilyContext, id: &str) {
         .publish_frames(&frame, vec![frame.to_string()]);
 }
 
-fn regex_refusal(error: RegexAdmissionError) -> Refused {
+fn regex_refusal(error: RegexAdmissionError) -> String {
     let reason = match error.refusal {
+        RegexRefusal::Parse(ParseCause::Syntax) | RegexRefusal::Tokenization
+            if error.field.starts_with("match.") =>
+        {
+            "invalid syntax in source that could not be proven inert"
+        }
         RegexRefusal::Parse(ParseCause::Syntax) => "invalid syntax",
         RegexRefusal::Parse(ParseCause::Unsupported) => "unsupported Python syntax",
         RegexRefusal::Parse(ParseCause::Opaque) => "parser failure",
         RegexRefusal::Parse(ParseCause::Depth) => "expression exceeds parser depth limit",
         RegexRefusal::Parse(ParseCause::Resource) => "parser allocation failed",
-        RegexRefusal::Tokenization => "invalid expression tokens",
+        RegexRefusal::Tokenization => "invalid syntax (tokenization failed)",
         RegexRefusal::Surrogate => "unsupported lone surrogate",
         RegexRefusal::Template(_) => "invalid template",
         RegexRefusal::VerboseFlag => "unsupported regex verbose flag",
         RegexRefusal::Matcher => "pattern is incompatible with both regex engines",
     };
-    detail(Status::BAD_REQUEST, format!("{}: {reason}", error.field))
+    if let Some((index, path)) = error
+        .field
+        .strip_prefix("effects[")
+        .and_then(|rest| rest.split_once("]."))
+    {
+        return format!("effects.{index}.{path}: {reason}");
+    }
+    format!("{}: {reason}", error.field)
 }
 
 /// A request's query parameters; a repeated one reads as its last value.

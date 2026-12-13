@@ -109,7 +109,6 @@ fn update_fields(name: &str, request: &Map<String, Value>) -> Result<RuleUpdate,
     let mut fields = RuleUpdate::default();
     let mut metadata = Map::new();
     if let Some(definition) = request.get("definition").filter(|value| !value.is_null()) {
-        admit_regexes(definition)?;
         let mut body = definition
             .as_object()
             .cloned()
@@ -361,15 +360,17 @@ async fn check_edit(
         };
     }
     let parsed = parsed.map_err(|error| Failure::Invalid(format!("Validation failed: {error}")))?;
+    if fields.definition.is_some() {
+        validation::check_cap(txn, name, &body, Some(&row.id)).await?;
+        admit_regexes(&body).map_err(Failure::Invalid)?;
+        validation::check_attestation_applicability(&parsed).map_err(Failure::Invalid)?;
+    }
     let report = validation::dry_run(name, &parsed).await;
     if !report.errors.is_empty() {
         return Err(Failure::Invalid(format!(
             "Rule '{name}': {}",
             report.errors.join("; ")
         )));
-    }
-    if fields.definition.is_some() {
-        validation::check_cap(txn, name, &body, Some(&row.id)).await?;
     }
     Ok(report.warnings)
 }

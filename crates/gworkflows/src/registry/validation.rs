@@ -1,7 +1,6 @@
 //! Dry condition checks for the HTTP rule registry. Runtime data and effects are never read.
 
 use std::cell::RefCell;
-use std::sync::{Mutex, PoisonError};
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_sessions::variables::{RESERVED, RESERVED_PREFIXES};
@@ -13,7 +12,9 @@ use serde_json::{Value, json};
 use super::views;
 use crate::condition::helpers::is_helper;
 use crate::condition::regex_specs::string_regex_specs;
-use crate::condition::{Args, Cause, Condition, ConditionError, HelperError, HelperFuture, Scope};
+use crate::condition::{
+    Args, Cause, Condition, ConditionError, HelperError, HelperFuture, Scope, Vocabulary,
+};
 use crate::definitions::{RuleDefinitionBody, variable_write_targets};
 use crate::normalize::python_source::parse_expression;
 
@@ -83,6 +84,45 @@ fn reason(error: ConditionError) -> &'static str {
         ConditionError::Deadline => "deadline exceeded",
         ConditionError::Cancelled => "cancelled",
     }
+}
+
+#[derive(Default)]
+struct AttestationFunctions(RefCell<Option<String>>);
+
+impl Vocabulary for AttestationFunctions {
+    fn admits(&self, name: &str) -> bool {
+        if matches!(name, "len" | "any" | "all") {
+            return true;
+        }
+        *self.0.borrow_mut() = Some(name.to_owned());
+        false
+    }
+
+    fn with_builtins(&self) -> bool {
+        false
+    }
+}
+
+pub(super) fn check_attestation_applicability(
+    definition: &RuleDefinitionBody,
+) -> Result<(), String> {
+    let Some(expression) = definition
+        .attestation_shape
+        .as_ref()
+        .and_then(|shape| shape.applies_when.as_deref())
+    else {
+        return Ok(());
+    };
+    let functions = AttestationFunctions::default();
+    Condition::prepare_with_parser(expression, &functions, &parse_expression)
+        .map(drop)
+        .map_err(|error| match functions.0.into_inner() {
+            Some(name) => format!(
+                "attestation_shape.applies_when: {}: '{name}'",
+                reason(error)
+            ),
+            None => format!("attestation_shape.applies_when: {}", reason(error)),
+        })
 }
 
 pub(super) async fn dry_run(name: &str, definition: &RuleDefinitionBody) -> DryRun {
@@ -159,30 +199,20 @@ pub(super) async fn check_cap(
         sync_tag: "",
         override_bundled: false,
     };
-    let first_error = Mutex::new(None);
-    let extract = |value: &str| match string_regex_specs(value, "", &parse_expression) {
-        Ok(specs) => specs.into_iter().map(|spec| spec.pattern).collect(),
-        Err(error) => {
-            first_error
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert(error.refusal);
-            Vec::new()
-        }
+    // Admission reports extraction failures with field paths. The cap pass checks
+    // the literals it can identify, including when another field fails extraction.
+    let extract = |value: &str| {
+        string_regex_specs(value, "", &parse_expression)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|spec| spec.pattern)
+            .collect()
     };
-    let result =
-        validate_regex_cap_in_pool(txn, &rule, &body.to_string(), existing_id, &extract).await;
-    if let Some(error) = first_error
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-    {
-        return Err(CapFailure::Refused(format!(
-            "Rule '{name}': unable to inspect regex literals: {error:?}"
-        )));
-    }
-    result.map_err(|error| match error {
-        PublishError::RegexCap(message) => CapFailure::Refused(message),
-        PublishError::Pool(error) => CapFailure::Store(error),
-        PublishError::Database(error) => CapFailure::Store(TransactionError::Server(error)),
-    })
+    validate_regex_cap_in_pool(txn, &rule, &body.to_string(), existing_id, &extract)
+        .await
+        .map_err(|error| match error {
+            PublishError::RegexCap(message) => CapFailure::Refused(message),
+            PublishError::Pool(error) => CapFailure::Store(error),
+            PublishError::Database(error) => CapFailure::Store(TransactionError::Server(error)),
+        })
 }
