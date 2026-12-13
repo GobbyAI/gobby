@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::regexes::over_cap;
 use super::steps::{EXIT, SEEDED_CHILD, STEP_REQUEST, STEPS_TEXT};
 use super::{
-    ABSENT, DEFINITIONS, LIVE, QUIET, Refusal, SEEDED_AT, Stored, TWIN_LIVE, Writes, definition,
-    detail, internal, seeded_body, settled,
+    ABSENT, DEFINITIONS, LIVE, QUIET, Refusal, SEEDED_AT, Stored, TWIN_LIVE, WIDENED_GONE, Writes,
+    definition, detail, internal, seeded_body, settled, stored_body,
 };
 use crate::common;
 
@@ -459,6 +459,119 @@ async fn agent_definition_update_refusals_answer_as_python() {
         before,
         "a refused update writes nothing"
     );
+    common::assert_never_dialed(&writes.dialed, QUIET).await;
+}
+
+/// `_refuse_locked_network` (`agents.py:83-90`) selects the body uncast, so the pool's loader
+/// (`postgres_pool.py:694-707`) decodes a stored JSON string before `decode_json_object` parses
+/// it: a widened `network` inside the string refuses the write. A hydrated read parses once and
+/// takes the body as empty, so the update sends every field that validation needs.
+#[tokio::test]
+async fn a_widened_network_in_a_string_body_refuses_the_locked_writes() {
+    let Some(writes) = Writes::open().await else {
+        return;
+    };
+    let (live, gone) = ("synthetic-tpl-ag-widened", "synthetic-tpl-ag-gone");
+    for (id, name, deleted) in [(WIDENED, live, false), (WIDENED_GONE, gone, true)] {
+        let widened = with_keys(seeded(name), &json!({"network": "trusted"}));
+        let stored = Value::String(widened.to_string()).to_string();
+        writes.seed(id, name, &stored, "[]", deleted).await;
+    }
+    let before = writes.everything().await;
+    let program: Value = serde_json::from_str(STEP_REQUEST).expect("the step program");
+    let created = seeded(live);
+    let stepped = with_keys(created.clone(), &json!({"step_workflow": program}));
+    let refused = |status| detail(status, "network is sync-owned");
+    let rows = vec![
+        (
+            Method::POST,
+            DEFINITIONS.to_owned(),
+            Some(created.to_string()),
+            None,
+            refused(400),
+        ),
+        put(WIDENED, &stepped, refused(400)),
+        (
+            Method::POST,
+            format!("{DEFINITIONS}/{WIDENED_GONE}/restore"),
+            None,
+            Some(WIDENED_GONE),
+            refused(404),
+        ),
+    ];
+    let (observed, expected) = writes.refusals(rows).await;
+    assert_eq!(observed, expected, "refusals of a widened string body");
+    assert_eq!(
+        writes.everything().await,
+        before,
+        "a refused write changes nothing"
+    );
+    common::assert_never_dialed(&writes.dialed, QUIET).await;
+}
+
+/// `serde_json` refuses a body nested past its recursion limit, which Python reads. A write to a
+/// row whose body cannot be read is refused: as in Python for the live rows, whose `network` is
+/// widened, and stricter than Python for the deleted row, whose `network` is not.
+#[tokio::test]
+async fn an_unreadable_stored_body_refuses_the_locked_writes() {
+    let Some(writes) = Writes::open().await else {
+        return;
+    };
+    let deep = (0..200).fold(Value::Null, |inner, _| json!([inner]));
+    let unreadable = |name: &str, network: &str| {
+        let keys = json!({"network": network, "synthetic": deep});
+        with_keys(seeded(name), &keys).to_string()
+    };
+    let (stepped, quoted) = ("synthetic-tpl-ag-widened", "synthetic-tpl-ag-quoted");
+    let (plain, gone) = ("synthetic-tpl-ag-plain", "synthetic-tpl-ag-gone");
+    let in_string = Value::String(unreadable(quoted, "trusted")).to_string();
+    for (id, name, stored, deleted) in [
+        (WIDENED, stepped, unreadable(stepped, "trusted"), false),
+        (PATTERNED, quoted, in_string, false),
+        (STEPPED, plain, unreadable(plain, "trusted"), false),
+        (WIDENED_GONE, gone, unreadable(gone, "none"), true),
+    ] {
+        writes.seed(id, name, &stored, "[]", deleted).await;
+    }
+    let before = writes.everything().await;
+    let program: Value = serde_json::from_str(STEP_REQUEST).expect("the step program");
+    let with_steps = |name| with_keys(seeded(name), &json!({"step_workflow": program}));
+    let refused = |status| detail(status, "network is sync-owned");
+    let rows = vec![
+        (
+            Method::POST,
+            DEFINITIONS.to_owned(),
+            Some(seeded(stepped).to_string()),
+            None,
+            refused(400),
+        ),
+        put(WIDENED, &with_steps(stepped), refused(400)),
+        put(PATTERNED, &with_steps(quoted), refused(400)),
+        put(STEPPED, &seeded(plain), refused(400)),
+        (
+            Method::POST,
+            format!("{DEFINITIONS}/{WIDENED_GONE}/restore"),
+            None,
+            Some(WIDENED_GONE),
+            refused(404),
+        ),
+    ];
+    let (observed, expected) = writes.refusals(rows).await;
+    assert_eq!(observed, expected, "refusals of an unreadable body");
+    assert_eq!(
+        writes.everything().await,
+        before,
+        "a refused write changes nothing"
+    );
+
+    // Born passing: a plain update reads a string body as empty, as Python's `_write_update`
+    // does, and accepts it whatever the string holds.
+    let sent = seeded(quoted).to_string();
+    let answer = writes
+        .send(&Method::PUT, &edit(PATTERNED), Some(&sent))
+        .await;
+    assert_eq!(answer.status, 200, "a plain update of a string body");
+    assert_eq!(writes.row(PATTERNED).await.body, stored_body(quoted));
     common::assert_never_dialed(&writes.dialed, QUIET).await;
 }
 
