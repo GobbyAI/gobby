@@ -486,6 +486,70 @@ async fn stop_wait_requires_every_resolved_project_task_to_have_a_durable_wait()
     Ok(())
 }
 
+#[tokio::test]
+async fn found_work_candidates_use_the_admitted_creator_and_preserve_raw_rows() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let delegate = Uuid::from_u128(501);
+    let ended = Uuid::from_u128(502);
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            r#"
+            INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+            VALUES ('{delegate}', 'found-work-live', '{MACHINE}', 'codex', '{PROJECT}', 2, 'awaiting_handoff'),
+                   ('{ended}', 'found-work-ended', '{MACHINE}', 'codex', '{PROJECT}', 3, 'expired');
+            INSERT INTO tasks (id, project_id, seq_num, title, task_type, created_in_session_id, created_at, labels)
+            SELECT gen_random_uuid(), '{PROJECT}', seq, title, kind, creator::uuid, created::timestamptz, labels::jsonb
+            FROM (VALUES
+                (12, 'raw labels', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '["needs-planning",9,"custom"]'),
+                (3, 'ended delegation', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (4, 'live delegation', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (5, 'at cutoff', 'task', '{SESSION}', '1970-01-01T00:00:00Z', '[]'),
+                (6, 'closed', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (7, 'claimed', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (8, 'authored epic', 'epic', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (9, 'expanded child', 'task', '{delegate}', '1970-01-01T00:00:01Z', '["expansion-run:fixture"]'),
+                (10, 'authored descendant', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (11, 'other creator', 'task', '{ended}', '1970-01-01T00:00:01Z', '[]')
+            ) AS fixture(seq, title, kind, creator, created, labels);
+            UPDATE tasks SET delegated_to_session_id = '{ended}' WHERE seq_num = 3;
+            UPDATE tasks SET delegated_to_session_id = '{delegate}' WHERE seq_num = 4;
+            UPDATE tasks SET closed_at = now(), closed_reason = 'fixture closed' WHERE seq_num = 6;
+            UPDATE tasks SET claimed_by_session_id = '{SESSION}' WHERE seq_num = 7;
+            UPDATE tasks SET parent_task_id = (SELECT id FROM tasks WHERE seq_num = 8) WHERE seq_num = 9;
+            UPDATE tasks SET parent_task_id = (SELECT id FROM tasks WHERE seq_num = 9) WHERE seq_num = 10;
+            "#
+        ))
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let cutoff = time::OffsetDateTime::UNIX_EPOCH;
+    let candidates = reads
+        .unclaimed_found_work_candidates(&SESSION.to_string(), cutoff)
+        .await;
+    let foreign = reads
+        .unclaimed_found_work_candidates(&ended.to_string(), cutoff)
+        .await;
+    let candidates = match candidates {
+        Read::Available(rows) => Some(
+            rows.into_iter()
+                .map(|row| (row.seq_num, row.labels))
+                .collect::<Vec<_>>(),
+        ),
+        Read::Missing | Read::Unavailable => None,
+    };
+    assert_eq!(
+        (candidates, matches!(foreign, Read::Unavailable)),
+        (
+            Some(vec![
+                (Some(3), serde_json::json!([])),
+                (Some(12), serde_json::json!(["needs-planning", 9, "custom"])),
+            ]),
+            true
+        )
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 mod ownership {
     use std::collections::{BTreeMap, BTreeSet};
