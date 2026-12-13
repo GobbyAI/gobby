@@ -7,7 +7,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::refs::{SessionReference, resolve_session_ref};
 use gobby_sessions::step_instances::{BindingCheck, release_lost_binding, save_step_variables};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
-use gobby_sessions::variables::StepInstanceMutation;
+use gobby_sessions::variables::{StepInstanceMutation, effective_agent_role, holds_seat};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -17,6 +17,8 @@ use crate::condition::rule_queries::{
     QueryFuture, SessionQueries, SessionRecord, SessionRole,
 };
 
+use super::agent_tools::{self, AuthorityQueries};
+use super::definition_binding::unresolved_definition;
 use super::driver::DriverError;
 use super::lifecycle::{
     EnforcementDenial, EnforcementInput, StepVerdict, ToolEnforcement, read_error,
@@ -47,13 +49,32 @@ pub struct HubToolEnforcement {
 }
 
 impl ToolEnforcement for HubToolEnforcement {
+    /// The unresolved-definition check, then the agent check (`enforcement_checks.py:378-527`).
+    /// Both read outside the session's step-instance lock; only the count of a refusal takes it.
     fn agent<'a>(
         &'a self,
-        _: EnforcementInput<'a>,
-        _: bool,
+        input: EnforcementInput<'a>,
+        base_merge_write: bool,
     ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>> {
-        let _ = &self.definitions;
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            let mut denial = unresolved_definition(&self.definitions, input).await?;
+            if denial.is_none() {
+                let mut reads = HubReads {
+                    enforcement: self,
+                    txn: None,
+                };
+                denial = agent_tools::check(&mut reads, input, base_merge_write).await?;
+            }
+            if let (Some(denial), Some(session_id)) = (&mut denial, input.session_id) {
+                let lock = StepInstanceMutation::new(session_id);
+                self.pool
+                    .transaction(Some(&lock), async |txn| {
+                        count_agent_denial(txn, session_id, denial).await
+                    })
+                    .await?;
+            }
+            Ok(denial)
+        })
     }
 
     /// The step check (`enforcement_checks.py:529-897`) in one transaction under the session's
@@ -110,9 +131,9 @@ impl HubToolEnforcement {
         let Some(step) = active_step(txn, session_id).await? else {
             return Ok(StepVerdict::default());
         };
-        let mut reads = TransactionReads {
-            txn,
-            registrations: &*self.registrations,
+        let mut reads = HubReads {
+            enforcement: self,
+            txn: Some(txn),
         };
         let mut outcome = check(&mut reads, &*self.host, input, &step).await?;
 
@@ -171,6 +192,27 @@ impl HubToolEnforcement {
     }
 }
 
+/// Count the agent check's refusal on the session's active step. Without a run or a step, or when
+/// the count cannot be read, the refusal stands uncounted (`enforcement_checks.py:233-243`).
+async fn count_agent_denial(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    denial: &mut EnforcementDenial,
+) -> Result<(), DriverError> {
+    // `counted_run` is first: it answers nothing for a snapshot that `active_step` would refuse.
+    let Some(run) = counted_run(txn, session_id).await? else {
+        return Ok(());
+    };
+    let Some(mut step) = active_step(txn, session_id).await? else {
+        return Ok(());
+    };
+    if let Ok(counted) = run.count(&mut step.variables, denial) {
+        denial.reason = counted.reason;
+        save_step_variables(txn, session_id, &step.variables).await?;
+    }
+    Ok(())
+}
+
 /// Lets an error of the check end its transaction and roll it back.
 impl From<TransactionError> for DriverError {
     fn from(error: TransactionError) -> Self {
@@ -178,11 +220,30 @@ impl From<TransactionError> for DriverError {
     }
 }
 
-/// The step check's reads on the check's own transaction, whose lock they run under. The check
-/// reads no other session state, so every other read is unavailable.
-struct TransactionReads<'q, 't> {
-    txn: &'q Transaction<'t>,
-    registrations: &'q dyn ToolRegistrations,
+/// The reads of one check. A read that the check does not make is unavailable.
+struct HubReads<'q, 't> {
+    enforcement: &'q HubToolEnforcement,
+    /// The step check's own transaction, whose lock its reads run under. The agent check has none:
+    /// each of its reads takes a pool connection and returns it.
+    txn: Option<&'q Transaction<'t>>,
+}
+
+impl<'q, 't> HubReads<'q, 't> {
+    fn step_transaction(&self) -> Result<&'q Transaction<'t>, HelperError> {
+        self.txn.ok_or(HelperError::UnavailableReader)
+    }
+
+    /// The pool, for a read that only the agent check makes.
+    fn agent_pool(&self) -> Result<&'q Pool, HelperError> {
+        match self.txn {
+            None => Ok(&self.enforcement.pool),
+            Some(_) => Err(HelperError::UnavailableReader),
+        }
+    }
+}
+
+fn uuid(id: &str) -> Result<Uuid, HelperError> {
+    Uuid::parse_str(id).map_err(|_| HelperError::Seam)
 }
 
 fn failed(error: impl Into<DriverError>) -> HelperError {
@@ -196,19 +257,33 @@ fn unavailable<'a, T>() -> QueryFuture<'a, T> {
     Box::pin(async { Err(HelperError::UnavailableReader) })
 }
 
-impl StepQueries for TransactionReads<'_, '_> {
+impl AuthorityQueries for HubReads<'_, '_> {
+    fn holds_seat<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            let session_id = uuid(session_id)?;
+            let held: Result<bool, TransactionError> = self
+                .agent_pool()?
+                .transaction(None, async |txn| holds_seat(txn, session_id).await)
+                .await;
+            held.map_err(failed)
+        })
+    }
+}
+
+impl StepQueries for HubReads<'_, '_> {
     fn is_read_only_tool<'a>(
         &'a mut self,
         server: &'a str,
         tool: &'a str,
     ) -> QueryFuture<'a, bool> {
-        self.registrations.is_read_only(server, tool)
+        self.enforcement.registrations.is_read_only(server, tool)
     }
 
     fn bound_task<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<BoundTask>> {
         Box::pin(async move {
-            let session_id = Uuid::parse_str(session_id).map_err(|_| HelperError::Seam)?;
-            bound_task(self.txn, session_id).await.map_err(failed)
+            bound_task(self.step_transaction()?, uuid(session_id)?)
+                .await
+                .map_err(failed)
         })
     }
 
@@ -217,11 +292,34 @@ impl StepQueries for TransactionReads<'_, '_> {
         reference: &'a str,
         project: &'a str,
     ) -> QueryFuture<'a, Option<String>> {
-        Box::pin(async move { task_id(self.txn, reference, project).await.map_err(failed) })
+        Box::pin(async move {
+            task_id(self.step_transaction()?, reference, project)
+                .await
+                .map_err(failed)
+        })
     }
 }
 
-impl SessionQueries for TransactionReads<'_, '_> {
+async fn session_record(
+    txn: &Transaction<'_>,
+    reference: &str,
+    project: Option<Uuid>,
+) -> Result<Option<SessionRecord>, DriverError> {
+    let SessionReference::Found(id) = resolve_session_ref(txn, reference, project).await? else {
+        return Ok(None);
+    };
+    let rows = session_rows(txn, SessionSelector::SessionIds(&[id]), RowLock::None).await?;
+    Ok(rows.into_iter().next().map(|row| SessionRecord {
+        id: row.id.to_string(),
+        project_id: Some(row.project_id.to_string()),
+        parent_id: row.parent_session_id.map(|id| id.to_string()),
+        source: Some(row.source),
+        agent_run_id: row.agent_run_id.map(|id| id.to_string()),
+        agent_depth: i64::from(row.agent_depth.unwrap_or_default()),
+    }))
+}
+
+impl SessionQueries for HubReads<'_, '_> {
     /// `SessionManager.resolve_session_reference`. A reference that names no single session is
     /// `None`; a failed read keeps its kind, because `Exception` would read as another session.
     fn session<'a>(
@@ -230,27 +328,19 @@ impl SessionQueries for TransactionReads<'_, '_> {
         project_id: Option<&'a str>,
     ) -> QueryFuture<'a, Option<SessionRecord>> {
         Box::pin(async move {
-            let project = project_id
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|_| HelperError::Seam)?;
-            let SessionReference::Found(id) = resolve_session_ref(self.txn, reference, project)
-                .await
-                .map_err(failed)?
-            else {
-                return Ok(None);
+            let project = project_id.map(uuid).transpose()?;
+            let found = match self.txn {
+                Some(txn) => session_record(txn, reference, project).await,
+                None => {
+                    self.enforcement
+                        .pool
+                        .transaction(None, async |txn| {
+                            session_record(txn, reference, project).await
+                        })
+                        .await
+                }
             };
-            let rows = session_rows(self.txn, SessionSelector::SessionIds(&[id]), RowLock::None)
-                .await
-                .map_err(failed)?;
-            Ok(rows.into_iter().next().map(|row| SessionRecord {
-                id: row.id.to_string(),
-                project_id: Some(row.project_id.to_string()),
-                parent_id: row.parent_session_id.map(|id| id.to_string()),
-                source: Some(row.source),
-                agent_run_id: row.agent_run_id.map(|id| id.to_string()),
-                agent_depth: i64::from(row.agent_depth.unwrap_or_default()),
-            }))
+            found.map_err(failed)
         })
     }
 
@@ -266,8 +356,13 @@ impl SessionQueries for TransactionReads<'_, '_> {
         unavailable()
     }
 
-    fn role<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, SessionRole> {
-        unavailable()
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
+        Box::pin(async move {
+            effective_agent_role(self.agent_pool()?, uuid(session_id)?, None)
+                .await
+                .map(|found| found.map_or(SessionRole::Unavailable, SessionRole::Admitted))
+                .map_err(|_| HelperError::Seam)
+        })
     }
 
     fn live_terminal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
@@ -306,12 +401,16 @@ impl SessionQueries for TransactionReads<'_, '_> {
     }
 }
 
-impl AgentDefinitions for TransactionReads<'_, '_> {
+impl AgentDefinitions for HubReads<'_, '_> {
     fn session_definition<'a>(
         &'a mut self,
-        _: &'a str,
+        session_id: &'a str,
     ) -> QueryFuture<'a, Option<DefinitionRecord>> {
-        unavailable()
+        Box::pin(async move {
+            self.agent_pool()?;
+            let mut definitions = (self.enforcement.definitions)();
+            definitions.session_definition(session_id).await
+        })
     }
 
     fn named_definition<'a>(
