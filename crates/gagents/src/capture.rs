@@ -5,14 +5,18 @@
 //! The stop runs outside the write fence. The last fenced write before it is the capture, or
 //! the intent when nothing is captured.
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
+use gobby_terminals::repository::get_for_update;
 use uuid::Uuid;
 
 use crate::effects::EffectFailure;
-use crate::runs::{RunReadError, RunStatus};
-use crate::termination::{SandboxViolations, TerminationIntent};
+use crate::runs::{RunReadError, RunStatus, TerminalAction};
+use crate::termination::{
+    IntentOutcome, RunEnding, SandboxViolations, TerminalCapture, TerminationIntent,
+    record_termination_intent, status_from_stored, store_capture, store_ending,
+};
 
 /// A terminal's full text, and how much of it the host dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,20 +93,158 @@ pub struct EndedRun {
 /// Records the intent, stores the terminal's output and stops the terminal. The run stays
 /// active, with its intent, for the caller to end.
 pub async fn capture_then_stop(
-    _pool: &Pool,
-    _terminal: &dyn RunTerminal,
-    _intent: &TerminationIntent<'_>,
+    pool: &Pool,
+    terminal: &dyn RunTerminal,
+    intent: &TerminationIntent<'_>,
 ) -> Result<StoppedTerminal, StopFailure> {
-    Err(StopFailure::NotFound)
+    let state = match record_termination_intent(pool, intent)
+        .await
+        .map_err(StopFailure::Storage)?
+    {
+        IntentOutcome::Recorded(state) => state,
+        IntentOutcome::NotActive { status } => return Err(StopFailure::NotActive { status }),
+        IntentOutcome::NotFound => return Err(StopFailure::NotFound),
+    };
+    let present = terminal.present().await.map_err(StopFailure::Presence)?;
+    let has_result = state
+        .result
+        .as_deref()
+        .is_some_and(|result| !result.trim().is_empty());
+    let wanted = intent.action != TerminalAction::Complete || !has_result;
+    let mut captured = None;
+    if wanted && (present || state.capture_id.is_none()) {
+        let (output, failed) = match terminal.capture().await {
+            Ok(Some(output)) => (output, false),
+            Ok(None) => (failure_note("capture-pane returned no output"), true),
+            Err(failure) => (failure_note(&failure.code), true),
+        };
+        let present = terminal.present().await.map_err(StopFailure::Presence)?;
+        // A capture stored earlier outlives a later failure to read a terminal that is gone.
+        if !failed || present || state.capture_id.is_none() {
+            let capture = TerminalCapture {
+                text: &output.text,
+                truncated: output.truncated,
+                dropped_bytes: output.dropped_bytes,
+                total_bytes: output.total_bytes,
+            };
+            store_capture(pool, intent.run_id, &state, &capture)
+                .await
+                .map_err(StopFailure::Storage)?
+                .ok_or(StopFailure::CaptureConflict)?;
+        }
+        captured = Some(output.text);
+    }
+    let effect = stop_if_present(terminal).await?;
+    Ok(StoppedTerminal { effect, captured })
+}
+
+async fn stop_if_present(terminal: &dyn RunTerminal) -> Result<StopEffect, StopFailure> {
+    if !terminal.present().await.map_err(StopFailure::Presence)? {
+        return Ok(StopEffect::AlreadyAbsent);
+    }
+    let confirmed = terminal
+        .stop()
+        .await
+        .map_err(|failure| StopFailure::Stop(Some(failure)))?;
+    if confirmed {
+        Ok(StopEffect::Killed)
+    } else if terminal.present().await.map_err(StopFailure::Presence)? {
+        Err(StopFailure::Stop(None))
+    } else {
+        Ok(StopEffect::AlreadyAbsent)
+    }
+}
+
+fn failure_note(reason: &str) -> CapturedOutput {
+    CapturedOutput {
+        text: format!("[capture failed: {reason}]"),
+        truncated: false,
+        dropped_bytes: Some(0),
+        total_bytes: None,
+    }
 }
 
 /// [`capture_then_stop`], then ends the run, its terminal row and its sessions in one
 /// transaction. Delivers no completion.
 pub async fn terminate_run(
-    _pool: &Pool,
-    _terminal: &dyn RunTerminal,
-    _sessions: StatusSink,
-    _request: &RunTermination<'_>,
+    pool: &Pool,
+    terminal: &dyn RunTerminal,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
 ) -> Result<EndedRun, StopFailure> {
-    Err(StopFailure::NotFound)
+    let stopped = capture_then_stop(pool, terminal, &request.intent).await?;
+    let error = error_text(request.intent.reason, stopped.captured.as_deref());
+    let status = pool
+        .fenced_transaction(None, async |tx| {
+            end_run(tx, sessions, request, &error).await
+        })
+        .await
+        .map_err(StopFailure::Ending)?
+        .ok_or(StopFailure::NotFound)?;
+    Ok(EndedRun {
+        status,
+        effect: stopped.effect,
+    })
+}
+
+/// The status the run ends with, or `None` when the run is gone. An ending stored first wins.
+async fn end_run(
+    tx: &Transaction<'_>,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
+    error: &str,
+) -> Result<Option<RunStatus>, RunReadError> {
+    let intent = &request.intent;
+    let Some(row) = tx
+        .query_opt(
+            "SELECT status, terminal_id FROM agent_runs WHERE id = $1 FOR UPDATE",
+            &[&intent.run_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let stored = status_from_stored(row.get(0))?;
+    if !matches!(stored, RunStatus::Pending | RunStatus::Running) {
+        return Ok(Some(stored));
+    }
+    let terminal_id: Option<Uuid> = row.get(1);
+    if let Some(terminal_id) = terminal_id {
+        get_for_update(tx, terminal_id).await?;
+    }
+    let cancelled = intent.action == TerminalAction::Cancel;
+    let (status, error) = match intent.action {
+        TerminalAction::Complete => (RunStatus::Success, None),
+        TerminalAction::Fail => (RunStatus::Error, Some(error)),
+        TerminalAction::Timeout => (RunStatus::Timeout, Some(error)),
+        TerminalAction::Cancel => (RunStatus::Cancelled, None),
+    };
+    let ending = RunEnding {
+        run_id: intent.run_id,
+        terminal_id,
+        status,
+        error,
+        result: None,
+        terminal_reason: intent.reason.filter(|_| cancelled),
+        counters: (!cancelled).then_some([0, 0]),
+        sandbox_violations: request.sandbox_violations,
+        held_terminals: request.held_terminals,
+    };
+    store_ending(tx, sessions, &ending).await?;
+    Ok(Some(status))
+}
+
+fn error_text(reason: Option<&str>, captured: Option<&str>) -> String {
+    let message = reason
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("Agent termination requested");
+    let Some(captured) = captured.filter(|captured| !captured.is_empty()) else {
+        return message.to_owned();
+    };
+    let lines: Vec<&str> = captured.lines().collect();
+    let tail = lines[lines.len().saturating_sub(20)..].join("\n");
+    format!(
+        "{message}\n\n--- Last 20 lines of terminal output ---\n{tail}\n\
+         [full capture in agent_runs.result]"
+    )
 }

@@ -166,24 +166,64 @@ async fn settle(
         ),
     };
     let result = request.result.filter(|result| !result.is_empty());
-    let violations = request.sandbox_violations;
+    let ending = RunEnding {
+        run_id: request.run_id,
+        terminal_id,
+        status,
+        error,
+        result,
+        terminal_reason: None,
+        counters: Some([request.tool_calls_count, request.turns_used]),
+        sandbox_violations: request.sandbox_violations,
+        held_terminals: request.held_terminals,
+    };
+    store_ending(tx, sessions, &ending).await?;
+    Ok(EndedRunOutcome::Terminated { status })
+}
+
+/// What a run's last write stores. The caller holds the run's row lock, then its terminal's.
+pub(crate) struct RunEnding<'a> {
+    pub run_id: Uuid,
+    pub terminal_id: Option<Uuid>,
+    pub status: RunStatus,
+    /// Ignored for a cancelled run, which keeps its stored error.
+    pub error: Option<&'a str>,
+    /// `None` keeps the stored result.
+    pub result: Option<&'a str>,
+    pub terminal_reason: Option<&'a str>,
+    /// Tool calls, then turns. `None` keeps the stored counts.
+    pub counters: Option<[i32; 2]>,
+    pub sandbox_violations: Option<SandboxViolations>,
+    pub held_terminals: &'a [Uuid],
+}
+
+/// Ends the run, its terminal and its sessions, as `_execute_terminal_transition` does in
+/// `src/gobby/storage/agents/_lifecycle.py`.
+pub(crate) async fn store_ending(
+    tx: &Transaction<'_>,
+    sessions: StatusSink,
+    ending: &RunEnding<'_>,
+) -> Result<(), RunReadError> {
+    let violations = ending.sandbox_violations;
     let violation_count = violations.map(|violations| i64::from(violations.count));
     let violations_truncated = violations.map(|violations| violations.truncated);
-    // The pending action is already NULL here; its reason and time are cleared with it.
+    let tool_calls_count = ending.counters.map(|[tool_calls, _]| tool_calls);
+    let turns_used = ending.counters.map(|[_, turns]| turns);
     // The violation count outlives the log it came from. Without a log, a stored count stays
     // only if it is a whole number, as `sandbox_record` judges it in
     // `src/gobby/storage/agents/_sandbox_records.py`.
     tx.execute(
         "UPDATE agent_runs
          SET status = $2,
-             error = $3,
+             error = CASE WHEN $2 = 'cancelled' THEN error ELSE $3 END,
              result = COALESCE($4, result),
-             terminal_reason = NULL,
+             terminal_reason = $9,
+             pending_terminal_action = NULL,
              pending_terminal_reason = NULL,
              termination_requested_at = NULL,
              pid = NULL,
-             tool_calls_count = $5,
-             turns_used = $6,
+             tool_calls_count = COALESCE($5, tool_calls_count),
+             turns_used = COALESCE($6, turns_used),
              resume_metadata_json = CASE
                  WHEN jsonb_typeof(resume_metadata_json -> 'sandbox') = 'object' THEN
                      jsonb_set(
@@ -222,22 +262,29 @@ async fn settle(
              updated_at = statement_timestamp()
          WHERE id = $1",
         &[
-            &request.run_id,
-            &stored_text(status),
-            &error,
-            &result,
-            &request.tool_calls_count,
-            &request.turns_used,
+            &ending.run_id,
+            &stored_text(ending.status),
+            &ending.error,
+            &ending.result,
+            &tool_calls_count,
+            &turns_used,
             &violation_count,
             &violations_truncated,
+            &ending.terminal_reason,
         ],
     )
     .await?;
-    if let Some(terminal_id) = terminal_id {
-        exit_run_terminal_in(tx, terminal_id, request.held_terminals).await?;
+    if let Some(terminal_id) = ending.terminal_id {
+        exit_run_terminal_in(tx, terminal_id, ending.held_terminals).await?;
     }
-    transition_run_sessions_in(tx, request.run_id, RunSessionOutcome::Expired, sessions).await?;
-    Ok(EndedRunOutcome::Terminated { status })
+    // A daemon stop parks the sessions, so they resume when the daemon returns.
+    let outcome = if ending.terminal_reason == Some("daemon_stop") {
+        RunSessionOutcome::Idle
+    } else {
+        RunSessionOutcome::Expired
+    };
+    transition_run_sessions_in(tx, ending.run_id, outcome, sessions).await?;
+    Ok(())
 }
 
 /// What a terminator records before it captures or stops anything.
@@ -423,7 +470,7 @@ const fn stored_text(status: RunStatus) -> &'static str {
     }
 }
 
-fn status_from_stored(text: &str) -> Result<RunStatus, RunReadError> {
+pub(crate) fn status_from_stored(text: &str) -> Result<RunStatus, RunReadError> {
     [
         RunStatus::Queued,
         RunStatus::Pending,
