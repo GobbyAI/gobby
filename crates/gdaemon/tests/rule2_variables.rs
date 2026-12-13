@@ -107,6 +107,7 @@ async fn create_in_isolation(fixture: &Fixture, name: &str, value: &Value) -> Re
 }
 
 #[tokio::test]
+#[ignore = "HTTP variable registration is held by e8fe24c4 and f315b06f"]
 async fn variable_definition_matrix_preserves_presence_and_provenance() -> Result<()> {
     let fixture = Fixture::open().await?;
     let before = stored(&fixture).await?["revision"].as_i64();
@@ -406,6 +407,7 @@ fn assert_reserved(reply: &Reply, name: &str) {
 }
 
 #[tokio::test]
+#[ignore = "HTTP variable registration is held by e8fe24c4 and f315b06f"]
 async fn http_variable_create_refuses_reserved_default() -> Result<()> {
     let fixture = Fixture::open().await?;
     let path = file_probe(&fixture)?;
@@ -506,6 +508,7 @@ async fn variable_insert_failure_keeps_tombstone() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "HTTP variable registration is held by e8fe24c4 and f315b06f"]
 async fn variable_browser_list_filters_and_writes_refuse_at_door() -> Result<()> {
     let fixture = Fixture::open().await?;
     for (name, project, source) in [

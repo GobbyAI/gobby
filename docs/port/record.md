@@ -8160,6 +8160,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 <!-- gport:kept found:RULE-2 -->
 - **Variable registry split** (RULE-2 Green 4, coordinator ruling `e8fe24c4`). Green 4 proves the isolated mutation paths. Live variable registration waits on S10, S16, and a separate tests-first pair for template restore and annotation once TPL exports embedded variable lookup. The variable PUT and file-effecting MCP mutations continue to use Proxy.
 - **Read-only MCP variable definitions** (coordinator ruling `05afbd31`). The native tools list live definitions in the requested scope, look up global definitions by name, and return YAML content without writing a file. The export follows `src/gobby/mcp_proxy/tools/workflows/_variables.py:601–630` (excerpt hash `45a07036ff18e4bab9cde307c59e22f427b0d8b3e68ca52f5a6f7cebde180dae`). HTTP variable routes and MCP mutations continue to use Proxy.
+- **Held HTTP variable tests** (rulings `e8fe24c4` and `f315b06f`). D89 step 9 passed 100 of 104 tests. Three failures came from tests that require native HTTP variable registration: `variable_definition_matrix_preserves_presence_and_provenance`, `variable_browser_list_filters_and_writes_refuse_at_door`, and `http_variable_create_refuses_reserved_default`. Order 886 previously recorded the matrix test's HTTP 501, and D86–D88 selected none of these three cases. Remove their ignore markers and rerun the original assertions when the native HTTP variable routes serve them.
 <!-- gport:end found:RULE-2 -->
 
 ### HOOK-ADAPT-1
