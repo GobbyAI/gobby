@@ -1214,7 +1214,7 @@ impl CapabilityCollector for DroidUnavailable {
 
 fn droid_fixture_collector(
     _fetch: FixtureDocFetch,
-    _clock: DateTime<Utc>,
+    _clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 ) -> Arc<dyn CapabilityCollector> {
     Arc::new(DroidUnavailable)
 }
@@ -1249,7 +1249,10 @@ async fn droid_capability_collector_matches_python() {
         .parse()
         .unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let collector = droid_fixture_collector(droid_fixture_fetch(&case, calls.clone()), observed);
+    let collector = droid_fixture_collector(
+        droid_fixture_fetch(&case, calls.clone()),
+        Arc::new(move || observed),
+    );
     let service = droid_coordinator(pool.clone(), collector, observed);
     assert!(service.refresh_provider("droid").await);
     let expected_url = case["expect"]["result"]["calls"][0]["url"]
@@ -1292,7 +1295,10 @@ async fn droid_capability_collector_required_fetch_failure() {
         .parse()
         .unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let collector = droid_fixture_collector(droid_fixture_fetch(&case, calls.clone()), observed);
+    let collector = droid_fixture_collector(
+        droid_fixture_fetch(&case, calls.clone()),
+        Arc::new(move || observed),
+    );
     let expected_call = &case["expect"]["result"]["calls"][0];
     let key = expected_call["fetch"].as_str().unwrap();
     let error = collector.collect().await.unwrap_err();
@@ -1329,7 +1335,10 @@ async fn droid_capability_collector_required_parse_failure() {
         .parse()
         .unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let collector = droid_fixture_collector(droid_fixture_fetch(&case, calls.clone()), observed);
+    let collector = droid_fixture_collector(
+        droid_fixture_fetch(&case, calls.clone()),
+        Arc::new(move || observed),
+    );
     let expected_call = &case["expect"]["result"]["calls"][0];
     let error = collector.collect().await.unwrap_err();
     assert_eq!(
@@ -1341,4 +1350,54 @@ async fn droid_capability_collector_required_parse_failure() {
         *calls.lock().unwrap(),
         [expected_call["url"].as_str().unwrap()]
     );
+}
+
+#[tokio::test]
+async fn droid_capability_collector_timestamps_before_fetch() {
+    let case = vector("collector_droid_ok");
+    let before: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let after = before + chrono::Duration::seconds(1);
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let fixture = droid_fixture_fetch(&case, Arc::new(Mutex::new(Vec::new())));
+    let fetch = {
+        let trace = trace.clone();
+        Arc::new(move |url| {
+            trace.lock().unwrap().push("fetch");
+            fixture(url)
+        })
+    };
+    let clock = {
+        let trace = trace.clone();
+        Arc::new(move || {
+            let mut trace = trace.lock().unwrap();
+            let observed = if trace.contains(&"fetch") {
+                after
+            } else {
+                before
+            };
+            trace.push("clock");
+            observed
+        })
+    };
+    let collector = droid_fixture_collector(fetch, clock);
+    let collection = collector.collect();
+    assert!(trace.lock().unwrap().is_empty(), "capture on first poll");
+    let outcome = collection.await;
+    assert_eq!(
+        *trace.lock().unwrap(),
+        ["clock", "fetch"],
+        "capture before invoking the fetch"
+    );
+    let models = outcome.unwrap();
+    assert!(!models.is_empty());
+    let before = before.to_rfc3339();
+    for model in models {
+        let facts = model.provenance.unwrap();
+        assert!(!facts.is_empty());
+        assert!(facts.values().all(|fact| fact.observed_at == before));
+    }
 }
