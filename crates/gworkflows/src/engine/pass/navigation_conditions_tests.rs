@@ -118,6 +118,12 @@ async fn navigation_conditions_match_python_in_the_rule_pass() {
         ("bare_read", read.clone(), CALL, no_vars.clone()),
         ("no_action", json!({}), CALL, no_vars.clone()),
         (
+            "null_operation_no_action",
+            with(read.clone(), ACTION, Json::Null),
+            CALL,
+            no_vars.clone(),
+        ),
+        (
             "data_bad_even_with_filters",
             json!([]),
             "navigation_requires_index(variables.fixture_data, 'search', True)",

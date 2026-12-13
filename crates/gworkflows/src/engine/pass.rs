@@ -518,6 +518,7 @@ const MCP_RESULT_HAS: &str = "mcp_result_has";
 const HAS_OPEN_TOOL_ERROR: &str = "has_open_tool_error";
 const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
 const TOOL_CALL_FAILED: &str = "tool_call_failed";
+const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
 impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
@@ -543,6 +544,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
                 | HAS_OPEN_TOOL_ERROR
                 | TOOL_CALL_SUCCEEDED
                 | TOOL_CALL_FAILED
+                | NAVIGATION_REQUIRES_INDEX
         ) || self.input.host.has_function(name)
     }
 
@@ -577,6 +579,9 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
                 &args,
                 name == TOOL_CALL_SUCCEEDED,
             ),
+            NAVIGATION_REQUIRES_INDEX => {
+                helpers::navigation::navigation_requires_index(self.reads, self.variables, &args)
+            }
             ASSISTANT_RESPONSE_MATCHES_ANY => {
                 let text = assistant_response_text(
                     &Json::Object(self.input.data.clone()),

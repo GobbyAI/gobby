@@ -11,6 +11,7 @@ pub(crate) mod instruction_requirements;
 pub(crate) mod instructions;
 pub(crate) mod mcp_conditions;
 pub mod message_delivery;
+pub(crate) mod navigation;
 pub mod paths;
 pub mod posix_glob;
 pub(crate) mod proxy_tools;
@@ -179,7 +180,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("has_active_coordination_wait", Unwired),
         ("has_durable_stop_wait", Unwired),
         ("is_tool_unlocked", Unwired),
-        ("navigation_requires_index", Unwired),
         ("outstanding_monolith_paths", Gates),
         ("paths_written_this_turn", Unwired),
         ("pending_selection_fence_calls", Unwired),

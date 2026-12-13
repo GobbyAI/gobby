@@ -12,6 +12,12 @@
     }
   },
   {
+    "label": "null_operation_no_action",
+    "python": {
+      "value": false
+    }
+  },
+  {
     "label": "data_bad_even_with_filters",
     "python": {
       "error": "AttributeError"
