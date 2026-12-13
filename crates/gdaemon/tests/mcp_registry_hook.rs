@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 
 use crate::mcp_runtime::ContextHandles;
 
+#[path = "mcp_apply_agent_definition.rs"]
+mod mcp_apply_agent_definition;
 #[path = "mcp_apply_persona.rs"]
 mod mcp_apply_persona;
 
@@ -182,7 +184,13 @@ fn the_production_hook_contributes_the_task_and_session_reads_on_proxy() {
         .map(str::to_owned)
         .to_vec(),
     ));
-    expected.push(("gobby-agents".to_owned(), vec!["apply_persona".to_owned()]));
+    expected.push((
+        "gobby-agents".to_owned(),
+        vec![
+            "apply_persona".to_owned(),
+            "apply_agent_definition".to_owned(),
+        ],
+    ));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
@@ -226,7 +234,7 @@ fn the_production_registry_serves_the_python_sessions_description() {
 }
 
 #[test]
-fn the_production_registry_lists_the_python_apply_persona_schema_on_proxy() {
+fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
     let mut services = Extensions::new();
     let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
     assert_eq!(
@@ -240,24 +248,30 @@ fn the_production_registry_lists_the_python_apply_persona_schema_on_proxy() {
         registry
             .tools("gobby-agents")
             .map(|tool| tool.name())
-            .eq(["apply_persona"])
+            .eq(["apply_persona", "apply_agent_definition"])
     );
-    let recording: Value = serde_json::from_str(include_str!(
-        "../../../tests/contracts/v3/agents_mcp_schema_apply_persona.json"
-    ))
-    .expect("apply_persona recording");
-    let expected = &recording["response"]["result"]["structuredContent"]["tool"];
-    let tool = registry
-        .tool("gobby-agents", "apply_persona")
-        .expect("apply_persona tool");
-    assert_eq!(Some(tool.name()), expected["name"].as_str());
-    assert_eq!(Some(tool.description()), expected["description"].as_str());
-    assert_eq!(tool.input_schema(), &expected["inputSchema"]);
-    assert!(!tool.read_only());
-    assert_eq!(
-        BackendTable::compiled_default(&registry).backend("gobby-agents", "apply_persona"),
-        Backend::Proxy
-    );
+    let backends = BackendTable::compiled_default(&registry);
+    for (name, recorded) in [
+        (
+            "apply_persona",
+            include_str!("../../../tests/contracts/v3/agents_mcp_schema_apply_persona.json"),
+        ),
+        (
+            "apply_agent_definition",
+            include_str!(
+                "../../../tests/contracts/v3/agents_mcp_schema_apply_agent_definition.json"
+            ),
+        ),
+    ] {
+        let recording: Value = serde_json::from_str(recorded).expect("agent tool recording");
+        let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+        let tool = registry.tool("gobby-agents", name).expect("agent tool");
+        assert_eq!(Some(tool.name()), expected["name"].as_str());
+        assert_eq!(Some(tool.description()), expected["description"].as_str());
+        assert_eq!(tool.input_schema(), &expected["inputSchema"]);
+        assert!(!tool.read_only());
+        assert_eq!(backends.backend("gobby-agents", name), Backend::Proxy);
+    }
 }
 
 #[cfg(unix)]
