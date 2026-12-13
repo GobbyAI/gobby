@@ -61,6 +61,10 @@ pub fn ensure_agy_support_within(
         if identity(&binary).as_ref() != Some(&before) {
             continue;
         }
+        // A probe without an answer says nothing about the binary; the next launch probes again.
+        let Some(output) = output else {
+            return Err(refusal("none"));
+        };
         let record = judge(&output);
         records().insert(before, record.clone());
         return record;
@@ -138,10 +142,11 @@ fn identity(binary: &Path) -> Option<Identity> {
     })
 }
 
-/// Runs `binary --version` and returns its stdout. A timeout or a spawn failure reads as empty.
+/// Runs `binary --version` and returns its stdout. `None` means no answer: the time limit
+/// passed, the wait failed or the output was lost. A spawn failure reads as empty.
 /// Stdout drains on its own thread while the child runs, so a large version output cannot
 /// fill the pipe and stall the child into the timeout.
-fn probe(binary: &Path, cwd: &Path, timeout: Duration) -> String {
+fn probe(binary: &Path, cwd: &Path, timeout: Duration) -> Option<String> {
     let Ok(mut child) = Command::new(binary)
         .arg("--version")
         .current_dir(cwd)
@@ -150,7 +155,7 @@ fn probe(binary: &Path, cwd: &Path, timeout: Duration) -> String {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return String::new();
+        return Some(String::new());
     };
     let (sender, receiver) = mpsc::channel();
     if let Some(mut stdout) = child.stdout.take() {
@@ -168,9 +173,9 @@ fn probe(binary: &Path, cwd: &Path, timeout: Duration) -> String {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return String::new();
+                return None;
             }
         }
     }
-    receiver.recv_timeout(PROBE_DRAIN).unwrap_or_default()
+    receiver.recv_timeout(PROBE_DRAIN).ok()
 }
