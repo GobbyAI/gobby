@@ -30,6 +30,10 @@ use super::tool_class::ToolClassPolicy;
 mod mcp_conditions_tests;
 
 #[cfg(test)]
+#[path = "pass/navigation_conditions_tests.rs"]
+mod navigation_conditions_tests;
+
+#[cfg(test)]
 #[path = "pass/tool_outcomes_tests.rs"]
 mod tool_outcomes_tests;
 

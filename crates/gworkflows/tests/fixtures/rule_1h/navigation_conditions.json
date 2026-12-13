@@ -1,0 +1,290 @@
+[
+  {
+    "label": "bare_read",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "no_action",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "data_bad_even_with_filters",
+    "python": {
+      "error": "AttributeError"
+    }
+  },
+  {
+    "label": "data_null",
+    "python": {
+      "error": "AttributeError"
+    }
+  },
+  {
+    "label": "data_object_with_get",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "empty_segments_use_data",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "broad_positional_accepts_wide",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "broad_keyword_excludes_narrow",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "broad_keyword_uses_truthiness",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "action_mismatch",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "action_nontext_misses",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "nontext_operation_equal_action",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "nontext_operation_unequal_action",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "one_segment_requires_index",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "all_segments_exempt",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "written_path",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "written_path_does_not_cover_sibling",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "recover_exact_read",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "unverified_attempt_opens_read",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "verified_attempt_does_not_open_read",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "line_range_after_index_navigation",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "git_ignored_candidate",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "tracked_by_index_candidate",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "unrelated_deep_field",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "unrelated_deep_segment_field",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "script_execution_exempt",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "repo_outside_exempt",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "repo_zero_is_not_false",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "checkout_outside_exempt",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "revision_scoped_exempt",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "enumerate_without_gcode",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "enumerate_with_gcode",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "ignore_candidates_empty",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "ignore_candidates_absent",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "written_uses_event_cwd",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "written_uses_tool_cwd",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "written_uses_tool_workdir",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "malformed_segment",
+    "python": {
+      "error": "AttributeError"
+    }
+  },
+  {
+    "label": "segments_tuple",
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "exempt_then_malformed_segment",
+    "python": {
+      "error": "AttributeError"
+    }
+  },
+  {
+    "label": "enforced_then_malformed_segment",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "ignore_scan_reaches_malformed_tail",
+    "python": {
+      "error": "AttributeError"
+    }
+  },
+  {
+    "label": "arity_missing",
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "arity_extra",
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "unknown_keyword",
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "duplicate_data",
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "before_earlier_rule_effect",
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "after_earlier_rule_effect",
+    "python": {
+      "value": false
+    }
+  }
+]
