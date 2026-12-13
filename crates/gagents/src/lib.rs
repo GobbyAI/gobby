@@ -17,6 +17,7 @@ pub mod run_reads;
 pub mod run_store;
 pub mod runs;
 pub mod step_instances;
+pub mod step_recovery;
 pub mod termination;
 pub mod turn;
 pub mod workspaces;
