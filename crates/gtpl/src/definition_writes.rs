@@ -11,6 +11,7 @@
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Response, StatusCode};
+use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 
 use crate::agent_model::python::lax_float;
@@ -20,10 +21,11 @@ use crate::definition_request::{self, CREATE, RULE_SELECTORS, RULES, UPDATE, VAR
 use crate::definition_store::{self, Edit, NewRow, StoredRow, WriteFailed};
 // The tag that marks a row bundled sync owns; create drops it (`agents.py:333-338`).
 use crate::sync::BUNDLED_TAG;
+use crate::sync::rule_store::RegexExtractor;
 use crate::yaml;
 
 /// The model a definition body validates as, as pydantic's errors name it.
-const BODY: &str = "AgentDefinitionBody";
+pub(crate) const BODY: &str = "AgentDefinitionBody";
 
 /// The list fields create passes as `value or []`.
 const EMPTY_WHEN_NULL: &[&str] = &[
@@ -112,7 +114,7 @@ pub(crate) async fn update(
             tags
         });
         let edit = Edit {
-            body,
+            body: Some(body),
             name,
             description,
             enabled,
@@ -144,18 +146,28 @@ pub(crate) async fn patch_rules(
         Err(refusal) => return *refusal,
     };
     patched(services, id, "rules", move |body| {
-        let workflows = stored_workflows(body)?;
-        let mut rules = match workflows.get("rules") {
-            None => Vec::new(),
-            Some(Value::Array(rules)) => rules.clone(),
-            Some(other) => return Err(not_iterable(other)),
-        };
-        edit_list(&mut rules, &sent, "remove", "add");
-        let rules = Value::Array(rules);
-        workflows.insert("rules".to_owned(), rules.clone());
-        Ok(rules)
+        edit_rules(body, items(&sent, "add"), items(&sent, "remove"))
     })
     .await
+}
+
+/// Drops `remove` from the body's rules, then appends each of `add` the list lacks. Returns the
+/// new list.
+pub(crate) fn edit_rules(
+    body: &mut Map<String, Value>,
+    add: &[Value],
+    remove: &[Value],
+) -> Result<Value, WriteFailed> {
+    let workflows = stored_workflows(body)?;
+    let mut rules = match workflows.get("rules") {
+        None => Vec::new(),
+        Some(Value::Array(rules)) => rules.clone(),
+        Some(other) => return Err(not_iterable(other)),
+    };
+    edit_list(&mut rules, remove, add);
+    let rules = Value::Array(rules);
+    workflows.insert("rules".to_owned(), rules.clone());
+    Ok(rules)
 }
 
 /// `PATCH /definitions/{definition_id}/rule-selectors`: the stored `workflows` validate first
@@ -179,8 +191,9 @@ pub(crate) async fn patch_rule_selectors(
             stored.cloned().unwrap_or_default()
         };
         let (mut include, mut exclude) = (list("include"), list("exclude"));
-        edit_list(&mut include, &sent, "remove_include", "add_include");
-        edit_list(&mut exclude, &sent, "remove_exclude", "add_exclude");
+        let sent = |field: &str| items(&sent, field);
+        edit_list(&mut include, sent("remove_include"), sent("add_include"));
+        edit_list(&mut exclude, sent("remove_exclude"), sent("add_exclude"));
         let selectors = json!({"include": include, "exclude": exclude});
         workflows["rule_selectors"] = selectors.clone();
         body.insert("workflows".to_owned(), workflows);
@@ -200,24 +213,36 @@ pub(crate) async fn patch_variables(
         Ok(sent) => sent,
         Err(refusal) => return *refusal,
     };
+    let set = match sent.shift_remove("set") {
+        Some(Value::Object(set)) => set,
+        _ => Map::new(),
+    };
     patched(services, id, "variables", move |body| {
-        let workflows = stored_workflows(body)?;
-        let mut variables = match workflows.get("variables") {
-            None => Map::new(),
-            Some(Value::Object(variables)) => variables.clone(),
-            Some(other) => return Err(not_iterable(other)),
-        };
-        for name in items(&sent, "remove").iter().filter_map(Value::as_str) {
-            variables.shift_remove(name);
-        }
-        if let Some(Value::Object(set)) = sent.shift_remove("set") {
-            variables.extend(set);
-        }
-        let variables = Value::Object(variables);
-        workflows.insert("variables".to_owned(), variables.clone());
-        Ok(variables)
+        edit_variables(body, set, items(&sent, "remove"))
     })
     .await
+}
+
+/// Drops the variables `remove` names from the body, then sets those of `set`. Returns the new
+/// map.
+pub(crate) fn edit_variables(
+    body: &mut Map<String, Value>,
+    set: Map<String, Value>,
+    remove: &[Value],
+) -> Result<Value, WriteFailed> {
+    let workflows = stored_workflows(body)?;
+    let mut variables = match workflows.get("variables") {
+        None => Map::new(),
+        Some(Value::Object(variables)) => variables.clone(),
+        Some(other) => return Err(not_iterable(other)),
+    };
+    for name in remove.iter().filter_map(Value::as_str) {
+        variables.shift_remove(name);
+    }
+    variables.extend(set);
+    let variables = Value::Object(variables);
+    workflows.insert("variables".to_owned(), variables.clone());
+    Ok(variables)
 }
 
 /// Runs a PATCH route's `change` on the stored body, unknown keys and the step workflow
@@ -229,24 +254,34 @@ async fn patched(
     key: &str,
     change: impl FnOnce(&mut Map<String, Value>) -> Result<Value, WriteFailed> + Send,
 ) -> Response<Body> {
-    let result = definition_store::edit(&services.pool, id, services.extract, move |row| {
-        let mut body = row.body.clone();
-        let answer = change(&mut body)?;
-        let edit = Edit {
-            body,
-            ..Edit::default()
-        };
-        Ok((edit, answer))
-    })
-    .await;
-    match result {
-        Ok((_, answer)) => json_answer(StatusCode::OK, &json!({"status": "success", key: answer})),
+    match edit_body(&services.pool, id, services.extract, change).await {
+        Ok(answer) => json_answer(StatusCode::OK, &json!({"status": "success", key: answer})),
         Err(WriteFailed::NotFound(text) | WriteFailed::Invalid(text)) => {
             detail(StatusCode::NOT_FOUND, &text)
         }
         Err(WriteFailed::Mistyped(text)) => detail(StatusCode::BAD_REQUEST, &text),
         Err(_) => internal(),
     }
+}
+
+/// Edits a live row's body under the definition's mutation lock. Returns what `change` returned.
+pub(crate) async fn edit_body(
+    pool: &Pool,
+    id: &str,
+    extract: RegexExtractor,
+    change: impl FnOnce(&mut Map<String, Value>) -> Result<Value, WriteFailed> + Send,
+) -> Result<Value, WriteFailed> {
+    let (_, answer) = definition_store::edit(pool, id, extract, move |row| {
+        let mut body = row.body.clone();
+        let answer = change(&mut body)?;
+        let edit = Edit {
+            body: Some(body),
+            ..Edit::default()
+        };
+        Ok((edit, answer))
+    })
+    .await?;
+    Ok(answer)
 }
 
 /// The body's `workflows`, added empty when it has none. Python fails on any other type with
@@ -268,10 +303,9 @@ fn not_iterable(value: &Value) -> WriteFailed {
 }
 
 /// Takes the items `remove` lists out of `list`, then adds each one `add` lists that it lacks.
-fn edit_list(list: &mut Vec<Value>, sent: &Map<String, Value>, remove: &str, add: &str) {
-    let removed = items(sent, remove);
-    list.retain(|item| !removed.contains(item));
-    for item in items(sent, add) {
+fn edit_list(list: &mut Vec<Value>, remove: &[Value], add: &[Value]) {
+    list.retain(|item| !remove.contains(item));
+    for item in add {
         if !list.contains(item) {
             list.push(item.clone());
         }
@@ -355,7 +389,7 @@ pub(crate) async fn import(services: &Services, name: &str, query: Option<&str>)
 }
 
 /// The row a validated body writes, with the columns Python takes from it.
-fn new_row(
+pub(crate) fn new_row(
     body: &AgentDefinitionBody,
     project_id: Option<String>,
     tags: Option<Vec<String>>,
@@ -404,7 +438,7 @@ fn safe_name(name: &str) -> bool {
 }
 
 /// The validation errors of `model` as one text, in pydantic's leading form.
-fn validation_text(model: &str, issues: &[ValidationIssue]) -> String {
+pub(crate) fn validation_text(model: &str, issues: &[ValidationIssue]) -> String {
     let count = issues.len();
     let plural = if count == 1 { "" } else { "s" };
     let mut text = format!("{count} validation error{plural} for {model}");

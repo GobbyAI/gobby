@@ -58,43 +58,43 @@
     },
     {
       "row": "MCP gobby-workflows:create_agent_definition",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: the inert descriptors' brief and full description text is a neutral label that differs from Python's tool text; it is resolved to Python's bytes before any descriptor is served."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d; the green is the commit that carries this row. Open: auto-export, pair 27-28. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'. Descriptor labels: the native tools carry Python's text. The inert descriptors in agent_descriptors.rs keep their neutral labels until activation."
     },
     {
       "row": "MCP gobby-workflows:delete_agent_definition",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d; the green is the commit that carries this row. Open: removal of the exported file, pair 27-28. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     },
     {
       "row": "MCP gobby-workflows:get_agent_definition",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     },
     {
       "row": "MCP gobby-workflows:list_agent_definitions",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     },
     {
       "row": "MCP gobby-workflows:toggle_agent_definition",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     },
     {
       "row": "MCP gobby-workflows:update_agent_rules",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d; the green is the commit that carries this row. Open: auto-export, pair 27-28. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     },
     {
       "row": "MCP gobby-workflows:update_agent_step_workflow",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d; the green is the commit that carries this row. Open: auto-export, pair 27-28. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     },
     {
       "row": "MCP gobby-workflows:update_agent_variables",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d; the green is the commit that carries this row. Open: auto-export, pair 27-28. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     }
   ]
 }

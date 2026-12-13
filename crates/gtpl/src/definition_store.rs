@@ -535,8 +535,8 @@ impl LockTarget for DefinitionMutation<'_> {
 /// What an edit writes over a live row. A field left `None` was not sent and keeps its column.
 #[derive(Default)]
 pub(crate) struct Edit {
-    /// The whole new body, the step workflow included.
-    pub body: Map<String, Value>,
+    /// The whole new body, the step workflow included. Only a sent body meets the regex cap.
+    pub body: Option<Map<String, Value>>,
     pub name: Option<String>,
     pub description: Option<Option<String>>,
     /// A null fails the column's NOT NULL, as in Python.
@@ -572,19 +572,19 @@ pub(crate) async fn edit<T: Send>(
         let current = StoredRow::from_row(&row)?;
         let (edit, answer) = change(&current)?;
         if let Some(step_workflow) = &edit.step_workflow {
-            validate_regex_cap(txn, &current.name, step_workflow, extract).await?;
-            refuse_locked_network(txn, id).await?;
-            let program = Some(step_workflow).filter(|program| !program.is_null());
-            if write_child(txn, id, program).await? {
-                touch_revision_in_pool(txn, AGENTS).await?;
-                touch_revision_in_pool(txn, STEPS).await?;
-            }
+            write_step_workflow(txn, id, &current.name, step_workflow, extract).await?;
         }
         let name = edit.name.as_ref().unwrap_or(&current.name);
-        let whole = Value::Object(edit.body);
-        validate_regex_cap(txn, name, &whole, extract).await?;
-        let Value::Object(whole) = whole else {
-            return Err(WriteFailed::Failed);
+        let whole = match edit.body {
+            Some(body) => {
+                let whole = Value::Object(body);
+                validate_regex_cap(txn, name, &whole, extract).await?;
+                let Value::Object(whole) = whole else {
+                    return Err(WriteFailed::Failed);
+                };
+                whole
+            }
+            None => current.body,
         };
         let mut parent = stored_parent(whole);
         if parent.contains_key("terminal_backend") {
@@ -629,6 +629,50 @@ pub(crate) async fn edit<T: Send>(
         Ok((hydrated(txn, id).await?, answer))
     })
     .await
+}
+
+/// Replaces a live definition's step program, or clears it for null, and leaves the parent row
+/// alone (`set_step_workflow`, `:811-847`).
+pub(crate) async fn set_step_workflow(
+    pool: &Pool,
+    id: &str,
+    extract: RegexExtractor,
+    step_workflow: &Value,
+) -> Result<(), WriteFailed> {
+    pool.transaction(Some(&DefinitionMutation(id)), async |txn| {
+        let live = txn
+            .query_opt(
+                "SELECT name FROM agent_definitions \
+                 WHERE id = $1::text::uuid AND deleted_at IS NULL FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        let Some(live) = live else {
+            return Err(WriteFailed::NotFound(format!("{WHAT} {id} not found")));
+        };
+        let name: String = live.try_get(0)?;
+        write_step_workflow(txn, id, &name, step_workflow, extract).await
+    })
+    .await
+}
+
+/// Writes the step program of the locked row `id`, or removes it for null. Both revisions advance
+/// only when the child row changed.
+async fn write_step_workflow(
+    txn: &Transaction<'_>,
+    id: &str,
+    name: &str,
+    step_workflow: &Value,
+    extract: RegexExtractor,
+) -> Result<(), WriteFailed> {
+    validate_regex_cap(txn, name, step_workflow, extract).await?;
+    refuse_locked_network(txn, id).await?;
+    let program = Some(step_workflow).filter(|program| !program.is_null());
+    if write_child(txn, id, program).await? {
+        touch_revision_in_pool(txn, AGENTS).await?;
+        touch_revision_in_pool(txn, STEPS).await?;
+    }
+    Ok(())
 }
 
 /// `assert_live_name_free` (`_shared.py:162-198`): refuse a name another live row holds in the
