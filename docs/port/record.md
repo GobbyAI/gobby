@@ -4627,6 +4627,10 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:RULE-2 -->
+- Dormant hold (RULE-2 pair 6, #26021). Keep `gobby-workflows:evaluate_agent` on Python gateway discovery until MUX-1 (#25259) supplies the verified project's native read-only MCP inventory and RULE-2 receives an explicit binding grant for `crates/gdaemon/src/mcp/registry_hook.rs`. Four contract tests in `crates/gdaemon/tests/rule2_evaluate_agent.rs` cover project and global visibility, cold and cached external discovery, internal-name collision precedence, and redacted discovery failure, with zero tool dispatch. Order 1181 reached all four expected assertion failures before the tests were marked ignored. Remove the ignore markers when the MUX-1 source is available, then require all four tests to pass before clearing the hold.
+- Owed (RULE-2 pair 8, #26021). Revisit snapshot consistency for the direct variable shortcuts after the AG-2 read-only snapshot entry lands. Session reference resolution and reciprocal-child authorization can span statements, as can the layered read of variable defaults and stored overrides. Both currently use the landed SES-2 Read Committed pattern. The step-variable read uses one statement.
+- Authored refusal coverage (RULE-2 Green 2, rulings `b11ffbb8` and `4efd193d`). `crates/gworkflows/src/condition/parse.rs:286` maps `PythonSourceError::Resource` to the parser allocation refusal. An authored witness would require a recoverable allocation failure in the parser dependency. `crates/gworkflows/src/normalize/python_source.rs:136` produces `OpaqueParserFailure` when the parser returns an AST for the wrong mode. The production expression parser selects expression mode, so exercising that defensive arm requires a substituted parser. Both arms retain exhaustive handling. The authored POST suite covers depth, syntax, unsupported syntax, and the bounded fallback matcher refusal.
+- RULE-2 pair (a) implements the HTTP rule detail and successful create paths under the Native test carrier. Detail reads the selected project before falling back to the global rule and reports dry condition warnings in definition order. Create commits its registry row and revision together, then publishes one `rule_created` frame. It writes no export file. The Proxy default remains active pending broader authored admission and the other CRUD paths.
 <!-- gport:end debt:RULE-2 -->
 
 ### HOOK-ADAPT-1: HOOK-ADAPT-1: Claude Code and Codex hook adapters
@@ -8167,6 +8171,9 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### RULE-2
 
 <!-- gport:kept found:RULE-2 -->
+- **Variable registry split** (RULE-2 Green 4, coordinator ruling `e8fe24c4`). Green 4 proves the isolated mutation paths. Live variable registration waits on S10, S16, and a separate tests-first pair for template restore and annotation once TPL exports embedded variable lookup. The variable PUT and file-effecting MCP mutations continue to use Proxy.
+- **Read-only MCP variable definitions** (coordinator ruling `05afbd31`). The native tools list live definitions in the requested scope, look up global definitions by name, and return YAML content without writing a file. The export follows `src/gobby/mcp_proxy/tools/workflows/_variables.py:601–630` (excerpt hash `45a07036ff18e4bab9cde307c59e22f427b0d8b3e68ca52f5a6f7cebde180dae`). HTTP variable routes and MCP mutations continue to use Proxy.
+- **Held HTTP variable tests** (rulings `e8fe24c4` and `f315b06f`). D89 step 9 passed 100 of 104 tests. Three failures came from tests that require native HTTP variable registration: `variable_definition_matrix_preserves_presence_and_provenance`, `variable_browser_list_filters_and_writes_refuse_at_door`, and `http_variable_create_refuses_reserved_default`. Order 886 previously recorded the matrix test's HTTP 501, and D86–D88 selected none of these three cases. Remove their ignore markers and rerun the original assertions when the native HTTP variable routes serve them.
 <!-- gport:end found:RULE-2 -->
 
 ### HOOK-ADAPT-1

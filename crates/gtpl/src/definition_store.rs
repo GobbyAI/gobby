@@ -8,6 +8,8 @@
 //! query, as Python's does. Every accepted write advances the `agents` definition revision in
 //! its own transaction.
 
+use std::fmt;
+
 use chrono::NaiveDateTime;
 use gobby_core::json::{self as python_json, Json};
 use gobby_core::postgres_pool::{LockTarget, Pool, PoolError, Transaction, TransactionError};
@@ -15,6 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use crate::agent_identity::AgentDefinitionIdentity;
 use crate::agent_model::{AgentDefinitionBody, InputMode, format_deleted_at};
 use crate::agent_store::{StoreError, decode_tags, stored_parent, write_child};
 use crate::sync::python_value::value_repr;
@@ -55,7 +58,15 @@ pub(crate) const SYNC_OWNED: &str = "network is sync-owned";
 /// A read that failed in the pool, the database or a column's decoding. Python answers
 /// every such failure with its catch-all 500.
 #[derive(Debug)]
-pub(crate) struct ReadFailed;
+pub struct ReadFailed;
+
+impl fmt::Display for ReadFailed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("agent definition read failed")
+    }
+}
+
+impl std::error::Error for ReadFailed {}
 
 impl From<PoolError> for ReadFailed {
     fn from(_: PoolError) -> Self {
@@ -237,6 +248,34 @@ pub(crate) async fn get_by_name(
     let client = pool.get().await?;
     let row = client.query_opt(&sql, &[&name, &project_id]).await?;
     row.as_ref().map(StoredRow::from_row).transpose()
+}
+
+/// The stored effective agent and its inline step workflow, if any.
+pub struct EffectiveAgentDefinition {
+    pub identity: AgentDefinitionIdentity,
+    pub enabled: bool,
+    pub body: Map<String, Value>,
+}
+
+/// Read the live agent named by the caller in the verified project or its global fallback.
+/// A disabled project row still wins. The body includes only the selected row's inline steps.
+pub async fn read_effective_agent_definition(
+    pool: &Pool,
+    name: &str,
+    verified_project_id: &str,
+) -> Result<Option<EffectiveAgentDefinition>, ReadFailed> {
+    Ok(get_by_name(pool, name, Some(verified_project_id))
+        .await?
+        .map(|row| EffectiveAgentDefinition {
+            identity: AgentDefinitionIdentity {
+                id: row.id,
+                name: row.name,
+                project_id: row.project_id,
+                step_workflow_id: row.step_workflow_id,
+            },
+            enabled: row.enabled,
+            body: row.body,
+        }))
 }
 
 /// Why the live, enabled row of a name yields no definition.
