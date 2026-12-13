@@ -13,6 +13,8 @@
     60891,
     60892,
     60893,
+    60894,
+    60895,
     60987,
     60988,
     60990,
@@ -28,7 +30,9 @@
   ],
   "test_hub_ports": [
     60892,
-    60893
+    60893,
+    60894,
+    60895
   ],
   "vectors": [
     {
@@ -671,7 +675,7 @@
     {
       "id": "V54",
       "op": "check",
-      "url": "postgresql://gobby_test:gobby_test@127.0.0.1:60894/gobby_test",
+      "url": "postgresql://gobby_test:gobby_test@127.0.0.1:60896/gobby_test",
       "env": {},
       "profile": null,
       "expect": "refuse",

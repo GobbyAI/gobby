@@ -17,6 +17,7 @@ use gobby_workflows::engine::compiled::{CompiledRuleSource, RevisionVector};
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject,
 };
+use gobby_workflows::engine::eval_context::ProjectRecord;
 use gobby_workflows::engine::native_driver::{BaseMergeBranches, NativeRuleDriver};
 pub use gobby_workflows::engine::native_driver::{
     BlockAuditRow, ClaimMerge, DriverLifecycle, DriverStore, LifecycleContext, PassMode, PassRunner,
@@ -52,6 +53,10 @@ pub struct Probe {
     pub definitions: Mutex<HashMap<String, DefinitionAnswer>>,
     /// Names and project IDs requested by the driver, in order.
     pub named: Mutex<Vec<(String, Option<String>)>>,
+    /// The scripted project answer. Unset has no row.
+    pub project: Mutex<Option<Result<Option<ProjectRecord>, DriverError>>>,
+    /// Project IDs requested by the driver, in order.
+    pub project_reads: Mutex<Vec<Uuid>>,
 }
 
 impl Probe {
@@ -244,6 +249,16 @@ impl DriverStore for ProbeStore {
             .expect("fixture merge authority")
             .remove(&(session_id, project_id, checkout_root.to_owned()));
         Box::pin(ready(branches))
+    }
+
+    fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        self.0
+            .project_reads
+            .lock()
+            .expect("fixture project reads")
+            .push(project_id);
+        let answer = self.0.project.lock().expect("fixture project").clone();
+        Box::pin(ready(answer.unwrap_or(Ok(None))))
     }
 
     fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {

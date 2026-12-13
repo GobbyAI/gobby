@@ -182,7 +182,7 @@ impl FixtureRoot {
     }
 }
 
-/// The run URL's port, which must be one of the two isolated test hubs'.
+/// The run URL's port, which must belong to an isolated test hub.
 fn run_hub_port(run_url: &str) -> u16 {
     let parsed: postgres::Config = run_url.parse().expect("the run URL parses");
     match parsed.get_ports() {

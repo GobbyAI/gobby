@@ -17,6 +17,7 @@ use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys}
 use gobby_workflows::definitions::{RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::{
     driver::{DriverError, DriverOutcome, RuleDriver},
+    eval_context::ProjectRecord,
     native_driver::{DriverStore, HubDriverStore},
     pass::Outcome,
     tool_class::ToolClassPolicy,
@@ -1255,4 +1256,72 @@ fn isolated_canceled_merges_are_deadlines() {
             ("claim, variable lock", deadline, stored),
         ]
     );
+}
+
+/// projects.py:393-398 and project_checkouts.py:363-376. A checkout-free project, an unknown
+/// machine and an unknown project all leave Python's project unresolved, so each reads as none.
+#[test]
+fn isolated_project_read_names_this_machines_checkout() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(47);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let (machine, other_machine) = (Uuid::from_u128(44), Uuid::from_u128(48));
+    let project = Uuid::from_u128(45);
+    let checkout_free = Uuid::from_u128(2);
+    let found = |root: Option<&str>| {
+        Ok(Some(ProjectRecord {
+            name: "step-fixture".into(),
+            root: root.map(Into::into),
+        }))
+    };
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        client
+            .execute(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+                 SELECT $1::text::uuid, 'other-fixture', owner_user_id FROM machines
+                 WHERE id = $2::text::uuid",
+                &[&other_machine.to_string(), &machine.to_string()],
+            )
+            .await
+            .expect("seed the other machine");
+        client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1::text::uuid, $2::text::uuid, '/synthetic/root')",
+                &[&machine.to_string(), &project.to_string()],
+            )
+            .await
+            .expect("seed the checkout");
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'fixture-free')
+                 ON CONFLICT DO NOTHING",
+                &[&checkout_free.to_string()],
+            )
+            .await
+            .expect("seed the checkout-free project");
+
+        let here = HubDriverStore::new(&pool).with_machine_id(machine);
+        let elsewhere = HubDriverStore::new(&pool).with_machine_id(other_machine);
+        let unbound = HubDriverStore::new(&pool);
+        assert_eq!(here.project(project).await, found(Some("/synthetic/root")));
+        assert_eq!(elsewhere.project(project).await, found(None));
+        assert_eq!(unbound.project(project).await, Ok(None));
+        assert_eq!(here.project(checkout_free).await, Ok(None));
+        assert_eq!(here.project(Uuid::from_u128(99)).await, Ok(None));
+
+        // The read by ID ignores `deleted_at`.
+        client
+            .execute(
+                "UPDATE projects SET deleted_at = now() WHERE id = $1::text::uuid",
+                &[&project.to_string()],
+            )
+            .await
+            .expect("delete the project");
+        assert_eq!(here.project(project).await, found(Some("/synthetic/root")));
+    });
 }
