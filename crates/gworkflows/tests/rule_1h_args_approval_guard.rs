@@ -1,6 +1,6 @@
 //! `approval_command_word_expansion` over the commands of the Python guard's own tests, each
-//! with the answer Python gave. A `native` answer marks a command Rust's scanner refuses and
-//! Python's does not. Commands are parsed as text and never run.
+//! with the answer Python gave. A `native` answer marks a command Rust refuses and Python does
+//! not. Commands are parsed as text and never run.
 
 use gobby_workflows::condition::helpers::is_helper;
 use gobby_workflows::condition::value::Value;
@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 const HELPER: &str = "approval_command_word_expansion";
 const CASES: &str = include_str!("fixtures/rule_1h_approval_guard.json");
+const STANDING: &str = include_str!("fixtures/rule_1h_approval_guard_exported.json");
 const KNOWN_BAD: &str = include_str!("../../../tests/contracts/rules_known_bad.json");
 
 #[derive(Deserialize)]
@@ -66,9 +67,8 @@ fn condition() -> Condition {
         .expect("registered helper prepares")
 }
 
-#[tokio::test]
-async fn approval_guard_answers_as_python_does() {
-    let cases: Vec<Case> = serde_json::from_str(CASES).expect("guard cases parse");
+async fn assert_answers(fixture: &str) {
+    let cases: Vec<Case> = serde_json::from_str(fixture).expect("guard cases parse");
     assert!(!cases.is_empty());
     let condition = condition();
     let mut failures = Vec::new();
@@ -84,6 +84,33 @@ async fn approval_guard_answers_as_python_does() {
     }
     let (failed, total) = (failures.len(), cases.len());
     assert!(failures.is_empty(), "{failed} of {total}: {failures:#?}");
+}
+
+#[tokio::test]
+async fn approval_guard_answers_as_python_does() {
+    assert_answers(CASES).await;
+}
+
+/// A setting that an earlier command leaves standing gets the answer Python gives the same
+/// setting written before the Git command.
+#[tokio::test]
+async fn approval_guard_reads_standing_git_settings() {
+    assert_answers(STANDING).await;
+}
+
+/// Python reads these word forms and answers false for each. Rust does not read them, so it
+/// refuses the command.
+#[tokio::test]
+async fn approval_guard_refuses_word_forms_it_does_not_read() {
+    let condition = condition();
+    for command in [
+        "unknown-launcher [$NAME]{o,b}bby",
+        "unknown-launcher [a$NAME]{x,y}",
+        "unknown-launcher [$(echo g)]obby",
+        "unknown-launcher {a..c..\u{0661}}obby",
+    ] {
+        assert_eq!(answer(&condition, command).await, Ok(true), "{command}");
+    }
 }
 
 #[tokio::test]
