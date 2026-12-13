@@ -14,6 +14,7 @@ pub mod driver;
 mod effects;
 pub mod enforcement;
 pub mod enforcement_completion;
+pub mod eval_context;
 pub mod external_commands;
 #[allow(dead_code, reason = "the lifecycle assembly consumes these facts")]
 mod facts;
