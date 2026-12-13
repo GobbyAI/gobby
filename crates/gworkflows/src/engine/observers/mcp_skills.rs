@@ -12,7 +12,7 @@ const LOADED_REFERENCES: &str = "loaded_skill_references";
 
 /// `parse_instruction_requirement(value).identity` (skills/instruction_requirements.py:22-41):
 /// the identity, which equals `value` when valid, and whether it names a reference.
-fn instruction_identity(value: &str) -> Option<(String, bool)> {
+pub(super) fn instruction_identity(value: &str) -> Option<(String, bool)> {
     let (skill, path) = match value.split_once(':') {
         Some((skill, path)) => (skill, Some(path)),
         None => (value, None),
