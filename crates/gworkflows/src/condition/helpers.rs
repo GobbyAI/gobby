@@ -151,8 +151,6 @@ pub fn is_helper(name: &str) -> bool {
 pub enum UnboundOwner {
     /// Transcript evidence.
     Evidence,
-    /// Task claims.
-    Claims,
     /// Gates.
     Gates,
     /// Served by Python until its team binding.
@@ -165,7 +163,6 @@ impl UnboundOwner {
     fn reason(self) -> &'static str {
         match self {
             Self::Evidence => "helper owned by the transcript evidence module is not bound",
-            Self::Claims => "helper owned by the task claim module is not bound",
             Self::Gates => "helper owned by the gate module is not bound",
             Self::Dormant => "helper served by Python until its team binding",
             Self::Unwired => "helper has no dispatcher yet",
@@ -175,9 +172,8 @@ impl UnboundOwner {
 
 /// Helpers whose owning module is not bound yet; a call fails closed.
 const UNBOUND: &[(&str, UnboundOwner)] = {
-    use UnboundOwner::{Claims, Dormant, Gates, Unwired};
+    use UnboundOwner::{Dormant, Gates, Unwired};
     &[
-        ("all_tasks_have_label", Claims),
         ("dev_pod_launch_refusal", Dormant),
         ("has_active_agent_wait", Unwired),
         ("has_active_coordination_wait", Unwired),
@@ -189,11 +185,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
-        ("task_has_no_commits", Claims),
-        ("task_label_update_allowed", Claims),
-        ("task_needs_human_review", Claims),
-        ("task_state_in", Claims),
-        ("task_type_in", Claims),
         ("wrapped_validation_command", Gates),
     ]
 };
