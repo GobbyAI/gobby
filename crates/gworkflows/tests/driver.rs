@@ -356,6 +356,90 @@ async fn completed_driver_pass_offers_its_allow_audit_line() {
 const REMOTE_CWD: &str = "/synthetic/node/checkout/subdir";
 const REMOTE_ROOT: &str = "/synthetic/node/checkout";
 
+#[tokio::test]
+async fn native_path_helper_anchors_to_the_admitted_node_project() {
+    let machine = Uuid::from_u128(511);
+    let project = Uuid::from_u128(512);
+    let probe = Arc::new(Probe::default());
+    let driver = subject(
+        vec![marker(
+            210,
+            "fixture_path_matched",
+            &[],
+            json!({
+                "mandatory": true,
+                "when": "write_paths_match(event.data, {'file_path': 'link.md'}, './docs/report[.]md') and not write_paths_match(event.data, {'file_path': 'link.md'}, './subdir/link[.]md')",
+            }),
+        )],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe)),
+    )
+    .with_node_checkout(move || {
+        let facts = CheckoutFacts {
+            root: REMOTE_ROOT.into(),
+            project_id: project.to_string(),
+            home: "/synthetic/node".into(),
+            temp_dir: "/synthetic/tmp".into(),
+            files: Vec::new(),
+        };
+        let request = |paths| NodeRequest::Files {
+            cwd: REMOTE_CWD.into(),
+            paths,
+            read_limit: None,
+        };
+        Box::new(ScriptedCheckout::new([
+            ScriptedRead {
+                machine_id: machine,
+                request: request(vec![]),
+                reply: Ok(NodeReply::Files(facts.clone())),
+            },
+            ScriptedRead {
+                machine_id: machine,
+                request: request(vec!["link.md".into()]),
+                reply: Ok(NodeReply::Files(CheckoutFacts {
+                    files: vec![PathFact {
+                        path: "link.md".into(),
+                        resolved: format!("{REMOTE_ROOT}/docs/report.md"),
+                        kind: PathKind::File,
+                        checkout_root: Some(REMOTE_ROOT.into()),
+                        git_common_dir: None,
+                        project_root: Some(REMOTE_ROOT.into()),
+                        project_id: Some(project.to_string()),
+                        data: None,
+                        truncated: false,
+                    }],
+                    ..facts
+                })),
+            },
+        ]))
+    });
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.cwd = Some(REMOTE_CWD.into());
+    hook.machine_id = Some(Uuid::from_u128(513).to_string());
+    hook.data.insert("cwd".into(), json!(REMOTE_CWD));
+    hook.data
+        .insert("project_path".into(), json!("/synthetic/payload/project"));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(DriverInput {
+            project: PassProject::Project(project),
+            checkout_origin: EpochScope::Remote(machine),
+            ..input(
+                &mut hook,
+                Some(Uuid::from_u128(122)),
+                &classes,
+                &mut admission,
+            )
+        })
+        .await
+        .expect("fixture pass");
+    assert_eq!(
+        outcome.eager_changes.get("fixture_path_matched"),
+        Some(&json!(true))
+    );
+}
+
 async fn evaluate_remote_checkout(
     node_available: bool,
 ) -> Result<gobby_workflows::engine::driver::DriverOutcome, DriverError> {
