@@ -13,11 +13,12 @@ use gobby_core::write_fence::WriteFence;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
-use super::auto_link_authorized;
+use super::{auto_link_authorized, persist_admitted_link, persist_admitted_unlink};
 use crate::commits::authority::{AuthorizedAutoLink, AuthorizedTask, ClaimActor};
 use crate::commits::test_support::{CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
 
 const FENCE: &str = "commit-service-fixture";
+const UNLINK_ACTOR: &str = "40000000-0000-4000-8000-000000000001";
 
 fn with_service(test: impl AsyncFnOnce(Client, Pool) -> Result<()>) -> Result<()> {
     with_database_url(async move |client, url| {
@@ -262,6 +263,158 @@ fn auto_link_resolves_decimal_task_numbers() -> Result<()> {
             })
         );
         assert_eq!(links(&client, ROOT).await?, json!([sha]));
+        Ok(())
+    })
+}
+
+#[test]
+fn link_storage_inserts_and_coalesces_sha_prefixes() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let sha = repo.commit("ordinary link", "2026-01-01T00:00:00Z")?;
+        let git = repo.backend();
+        let result = pool
+            .transaction(None, async |tx| {
+                persist_admitted_link(tx, ROOT, &sha, false, &repo.cwd, &git).await
+            })
+            .await?;
+        assert_eq!(links(&client, ROOT).await?, json!([&sha]));
+        assert_eq!(
+            result,
+            json!({"task_id": ROOT, "commits": [&sha], "declared_candidate": null})
+        );
+
+        let full = repo.git(&["rev-parse", "HEAD"], None)?;
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2, updated_at = '2026-01-01T00:00:00Z'
+                 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([&full])],
+            )
+            .await?;
+        let duplicate = pool
+            .transaction(None, async |tx| {
+                persist_admitted_link(tx, ROOT, &sha, false, &repo.cwd, &git).await
+            })
+            .await?;
+        assert_eq!(
+            duplicate,
+            json!({"task_id": ROOT, "commits": [&full], "declared_candidate": null})
+        );
+        let unchanged: bool = client
+            .query_one(
+                "SELECT updated_at = '2026-01-01T00:00:00Z' FROM tasks WHERE id = $1::text::uuid",
+                &[&ROOT],
+            )
+            .await?
+            .try_get(0)?;
+        assert!(unchanged);
+        Ok(())
+    })
+}
+
+#[test]
+fn link_storage_keeps_the_tip_and_appends_a_descendant_candidate() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let ancestor = repo.commit("ancestor", "2026-01-01T00:00:00Z")?;
+        let tip = repo.commit("tip", "2026-01-02T00:00:00Z")?;
+        let candidate = repo.commit("candidate", "2026-01-03T00:00:00Z")?;
+        let git = repo.backend();
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([&tip])],
+            )
+            .await?;
+        pool.transaction(None, async |tx| {
+            persist_admitted_link(tx, ROOT, &ancestor, false, &repo.cwd, &git).await
+        })
+        .await?;
+        assert_eq!(links(&client, ROOT).await?, json!([&ancestor, &tip]));
+
+        let result = pool
+            .transaction(None, async |tx| {
+                persist_admitted_link(tx, ROOT, &candidate, true, &repo.cwd, &git).await
+            })
+            .await?;
+        assert_eq!(
+            links(&client, ROOT).await?,
+            json!([&ancestor, &tip, &candidate])
+        );
+        assert_eq!(
+            result,
+            json!({
+                "task_id": ROOT, "commits": [&ancestor, &tip, &candidate],
+                "declared_candidate": &candidate,
+            })
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn unlink_storage_preserves_the_order_of_remaining_links() -> Result<()> {
+    with_service(async |client, pool| {
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!(["1111111", "222222222222", "3333333"])],
+            )
+            .await?;
+        let result = pool
+            .transaction(None, async |tx| {
+                persist_admitted_unlink(tx, ROOT, "2222222", "superseded", UNLINK_ACTOR).await
+            })
+            .await?;
+        assert_eq!(links(&client, ROOT).await?, json!(["1111111", "3333333"]));
+        assert_eq!(
+            result,
+            json!({"task_id": ROOT, "commits": ["1111111", "3333333"], "unlinked": "2222222"})
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn unlink_storage_clears_the_last_link_and_records_its_audit() -> Result<()> {
+    with_service(async |client, pool| {
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!(["1111111"])],
+            )
+            .await?;
+        let result = pool
+            .transaction(None, async |tx| {
+                persist_admitted_unlink(tx, ROOT, "1111111", "replaced link", UNLINK_ACTOR).await
+            })
+            .await?;
+        let stored: Option<Value> = client
+            .query_one(
+                "SELECT commits FROM tasks WHERE id = $1::text::uuid",
+                &[&ROOT],
+            )
+            .await?
+            .try_get(0)?;
+        assert_eq!(stored, None);
+        assert_eq!(
+            result,
+            json!({"task_id": ROOT, "commits": [], "unlinked": "1111111"})
+        );
+        let row = client
+            .query_one(
+                "SELECT from_state, reason, by_actor FROM task_lifecycle_events
+                 WHERE task_id = $1::text::uuid AND to_state = 'commit:unlinked'",
+                &[&ROOT],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, &str>(0)?, "commit:linked");
+        assert_eq!(
+            row.try_get::<_, &str>(1)?,
+            "Unlinked 1111111: replaced link"
+        );
+        assert_eq!(row.try_get::<_, &str>(2)?, UNLINK_ACTOR);
         Ok(())
     })
 }

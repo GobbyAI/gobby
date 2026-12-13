@@ -240,3 +240,26 @@ async fn record_link(
 #[cfg(test)]
 #[path = "service/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+async fn persist_admitted_link(
+    _tx: &gobby_core::postgres_pool::Transaction<'_>,
+    _task_id: &str,
+    _sha: &str,
+    _declared_candidate: bool,
+    _checkout: &std::path::Path,
+    _git: &DaemonGit,
+) -> Result<Value, CommitError> {
+    Ok(Value::Null)
+}
+
+#[cfg(test)]
+async fn persist_admitted_unlink(
+    _tx: &gobby_core::postgres_pool::Transaction<'_>,
+    _task_id: &str,
+    _sha: &str,
+    _reason: &str,
+    _actor: &str,
+) -> Result<Value, CommitError> {
+    Ok(Value::Null)
+}
