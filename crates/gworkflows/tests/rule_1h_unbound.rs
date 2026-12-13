@@ -115,8 +115,6 @@ enum Failure {
 
 // Each row records the helper's Python source and its port commit.
 const DEFERRED: &[(&str, u8, Owner)] = &[
-    // Evidence: safe_evaluator.py:734-751; condition_helpers.py:485-487.
-    ("is_validation_command", 7, Owner::Evidence),
     // Task claims: condition_helpers.py:32-66,633-660,730-826;
     // safe_evaluator.py:562-577,753-788; engine/templating.py:86-91.
     ("all_tasks_have_label", 11, Owner::Claims),
@@ -125,9 +123,6 @@ const DEFERRED: &[(&str, u8, Owner)] = &[
     ("task_state_in", 11, Owner::Claims),
     ("task_type_in", 11, Owner::Claims),
     ("task_label_update_allowed", 11, Owner::Claims),
-    ("claims_without_edit_target", 11, Owner::Claims),
-    ("skill_fetch_batch_directive", 11, Owner::Claims),
-    ("skill_fetch_directive", 11, Owner::Claims),
     // Gates: safe_evaluator.py:610-615,700-713,728-732;
     // condition_helpers.py:490-492.
     ("wrapped_validation_command", 13, Owner::Gates),
@@ -143,22 +138,15 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 // safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
 const UNWIRED: &[&str] = &[
     "approval_command_word_expansion",
-    "git_mutating_mcp_call",
     "has_active_agent_wait",
     "has_active_coordination_wait",
     "has_durable_stop_wait",
-    "is_argumentless_proxy_tool",
-    "is_current_plan_artifact",
-    "is_discovery_tool",
     "is_tool_unlocked",
     "navigation_requires_index",
     "paths_written_this_turn",
     "pending_selection_fence_calls",
-    "plan_write_paths_allowed",
     "projected_definition_pins",
     "remote_fetch_execution",
-    "schema_lease_key",
-    "task_mutation_requires_tasks_skill",
 ];
 
 // Names that are answered: the language's builtins, the helper dispatchers, and
@@ -173,19 +161,25 @@ const ANSWERED: &[&str] = &[
     "blocks_direct_provider_launch",
     "bool",
     "claimed_task_source_code_write",
+    "claims_without_edit_target",
     "command_sets_environment",
     "context_instructions",
     "credential_file_access",
     "dict",
     "first_unloaded_instruction",
     "get_touched_file_paths",
+    "git_mutating_mcp_call",
     "has_open_tool_error",
     "has_pending_messages",
     "has_stop_signal",
     "int",
+    "is_argumentless_proxy_tool",
+    "is_current_plan_artifact",
+    "is_discovery_tool",
     "is_message_delivery_tool",
     "is_operator_tool",
     "is_plan_file",
+    "is_validation_command",
     "isinstance",
     "len",
     "list",
@@ -198,7 +192,9 @@ const ANSWERED: &[&str] = &[
     "normalize_path",
     "operator_session",
     "pending_message_count",
+    "plan_write_paths_allowed",
     "requires_task_for_any_touched_file",
+    "schema_lease_key",
     "seat_readiness_completed",
     "send_keys_target_in_scope",
     "send_message_target_allowed",
@@ -210,12 +206,15 @@ const ANSWERED: &[&str] = &[
     "shell_command_consumes_code_review",
     "shell_command_invokes_gcode",
     "shell_command_runs_ocr_review",
+    "skill_fetch_batch_directive",
+    "skill_fetch_directive",
     "skill_loaded",
     "spawn_capabilities_allowed",
     "spawn_target_allowed",
     "spawner_admitted",
     "str",
     "task_commit_project_path_allowlist_violation",
+    "task_mutation_requires_tasks_skill",
     "temp_scratchpad_write",
     "temp_write_admitted_dirs",
     "time_in_windows",

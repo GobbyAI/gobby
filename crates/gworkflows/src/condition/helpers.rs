@@ -6,11 +6,13 @@ pub(super) mod arguments;
 pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
+pub(crate) mod instruction_requirements;
 pub(crate) mod instructions;
 pub(crate) mod mcp_conditions;
 pub mod message_delivery;
 pub mod paths;
 pub mod posix_glob;
+pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
 pub mod seats;
@@ -29,7 +31,7 @@ use num_bigint::BigInt;
 use serde_json::{Map, Value as Json};
 
 use super::regex_specs::PatternCompiler;
-use super::value::Value;
+use super::value::{Value, require_hashable, truthy};
 use super::{Args, Cause, ConditionError, HelperError, deterministic};
 use crate::engine::observers::mcp_skills::instruction_identity;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
@@ -167,35 +169,24 @@ impl UnboundOwner {
 
 /// Helpers whose owning module is not bound yet; a call fails closed.
 const UNBOUND: &[(&str, UnboundOwner)] = {
-    use UnboundOwner::{Claims, Dormant, Evidence, Gates, Unwired};
+    use UnboundOwner::{Claims, Dormant, Gates, Unwired};
     &[
         ("all_tasks_have_label", Claims),
         ("approval_command_word_expansion", Unwired),
-        ("claims_without_edit_target", Claims),
         ("dev_pod_launch_refusal", Dormant),
-        ("git_mutating_mcp_call", Unwired),
         ("has_active_agent_wait", Unwired),
         ("has_active_coordination_wait", Unwired),
         ("has_durable_stop_wait", Unwired),
-        ("is_argumentless_proxy_tool", Unwired),
-        ("is_current_plan_artifact", Unwired),
-        ("is_discovery_tool", Unwired),
         ("is_tool_unlocked", Unwired),
-        ("is_validation_command", Evidence),
         ("navigation_requires_index", Unwired),
         ("outstanding_monolith_paths", Gates),
         ("paths_written_this_turn", Unwired),
         ("pending_selection_fence_calls", Unwired),
-        ("plan_write_paths_allowed", Unwired),
         ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
-        ("schema_lease_key", Unwired),
-        ("skill_fetch_batch_directive", Claims),
-        ("skill_fetch_directive", Claims),
         ("task_has_no_commits", Claims),
         ("task_label_update_allowed", Claims),
-        ("task_mutation_requires_tasks_skill", Unwired),
         ("task_needs_human_review", Claims),
         ("task_state_in", Claims),
         ("task_type_in", Claims),
@@ -451,6 +442,8 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         )
     };
     Some(match name {
+        "is_current_plan_artifact" => paths::plan_write::current_artifact(host, args),
+        "plan_write_paths_allowed" => paths::plan_write::allowed(reads, host, args),
         "credential_file_access" => bind(args, &event_tool).and_then(|[event, tool]| {
             credential_file::credential_file_access(reads, host, &event, &tool).map(Value::Bool)
         }),
@@ -620,13 +613,11 @@ fn uuid_candidate(value: &Value) -> Arc<str> {
 /// `tool_name in MESSAGE_DELIVERY_TOOLS if tool_name else False`: a falsy value is false and an
 /// unhashable one raises.
 fn delivery_tool(tool: &Value) -> Result<bool, HelperError> {
-    match tool {
-        Value::Str(name) => Ok(message_delivery::is_message_delivery_tool(Some(&**name))),
-        Value::List(_) | Value::Dict(_) | Value::View(_)
-            if crate::condition::value::truthy(tool) =>
-        {
-            Err(HelperError::Exception)
-        }
-        _ => Ok(false),
+    if let Value::Str(name) = tool {
+        return Ok(message_delivery::is_message_delivery_tool(Some(name)));
     }
+    if truthy(tool) {
+        require_hashable(tool).map_err(|_| HelperError::Exception)?;
+    }
+    Ok(false)
 }

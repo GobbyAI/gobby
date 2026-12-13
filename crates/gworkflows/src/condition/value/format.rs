@@ -18,7 +18,7 @@ pub(crate) fn str_value(value: &Value) -> Result<String> {
     }
 }
 
-fn repr(value: &Value) -> Result<String> {
+pub(crate) fn repr(value: &Value) -> Result<String> {
     let mut output = String::new();
     write_repr(&mut output, value)?;
     Ok(output)
