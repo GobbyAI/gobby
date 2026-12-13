@@ -4,10 +4,33 @@ use std::ffi::OsString;
 use std::io;
 use std::process::{ExitStatus, Stdio};
 
-const FIXTURE_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const FIXTURE_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn wait_for_fixture_exit(child: &mut Child, _deadline: Duration) -> io::Result<ExitStatus> {
-    child.wait().await
+pub(super) async fn wait_for_fixture_exit(
+    child: &mut Child,
+    deadline: Duration,
+) -> io::Result<ExitStatus> {
+    match timeout(deadline, child.wait()).await {
+        Ok(status) => status,
+        Err(_) => {
+            kill_and_reap_fixture(child).await?;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "fixture child did not exit before the deadline",
+            ))
+        }
+    }
+}
+
+pub(super) async fn kill_and_reap_fixture(child: &mut Child) -> io::Result<()> {
+    timeout(FIXTURE_EXIT_TIMEOUT, child.kill())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "fixture child did not reap after kill",
+            )
+        })?
 }
 
 #[tokio::test]
@@ -26,9 +49,8 @@ async fn fixture_exit_deadline_reaps_the_waited_child() {
     .await;
     let reaped = child.id().is_none();
     if !reaped {
-        timeout(FIXTURE_EXIT_TIMEOUT, child.kill())
+        kill_and_reap_fixture(&mut child)
             .await
-            .expect("fixture cleanup deadline")
             .expect("reap fixture after the watchdog");
     }
 
@@ -59,19 +81,22 @@ async fn host_command_inherits_home_and_path() {
         socket_dir: root.path().join("sockets"),
         ..HostOptions::default()
     };
-    let output = host_command(
+    let stdout_path = root.path().join("stdout");
+    let mut child = host_command(
         &options,
-        tempfile::tempfile().expect("stdout"),
+        std::fs::File::create(&stdout_path).expect("stdout"),
         tempfile::tempfile().expect("stderr"),
     )
-    .stdout(std::process::Stdio::piped())
-    .output()
-    .await
-    .expect("execute host fixture");
+    .kill_on_drop(true)
+    .spawn()
+    .expect("spawn host fixture");
+    let status = wait_for_fixture_exit(&mut child, FIXTURE_EXIT_TIMEOUT)
+        .await
+        .expect("wait for host fixture");
 
-    assert!(output.status.success());
+    assert!(status.success());
     assert_eq!(
-        String::from_utf8(output.stdout).expect("host environment"),
+        std::fs::read_to_string(stdout_path).expect("host environment"),
         format!(
             "{}\n{}\n",
             std::env::var("HOME").expect("test HOME"),
