@@ -98,6 +98,15 @@ pub struct EndedRun {
     pub effect: StopEffect,
 }
 
+/// The ended row's facts that decide the claim release and what the waiters are told.
+#[derive(Debug)]
+pub(crate) struct StoredEnding {
+    pub error: Option<String>,
+    pub terminal_reason: Option<String>,
+    pub task_id: Option<Uuid>,
+    pub child_session_id: Option<Uuid>,
+}
+
 /// Records the intent, stores the terminal's output and stops the terminal. The run stays
 /// active, with its intent, for the caller to end.
 pub async fn capture_then_stop(
@@ -181,67 +190,115 @@ pub async fn terminate_run(
     request: &RunTermination<'_>,
 ) -> Result<EndedRun, StopFailure> {
     let stopped = capture_then_stop(pool, terminal, &request.intent).await?;
+    let (ended, _) = end_stopped_run(pool, sessions, request, &stopped).await?;
+    Ok(ended)
+}
+
+/// Ends a run whose terminal is stopped or absent, in one transaction.
+pub(crate) async fn end_stopped_run(
+    pool: &Pool,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
+    stopped: &StoppedTerminal,
+) -> Result<(EndedRun, StoredEnding), StopFailure> {
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
-    let (status, ended_here) = pool
+    let (status, ended_here, stored) = pool
         .fenced_transaction(None, async |tx| {
             end_run(tx, sessions, request, &error).await
         })
         .await
         .map_err(StopFailure::Ending)?
         .ok_or(StopFailure::NotFound)?;
-    Ok(EndedRun {
+    let ended = EndedRun {
         status,
         ended_here,
         effect: stopped.effect,
-    })
+    };
+    Ok((ended, stored))
 }
 
-/// The status the run ends with and whether this call stored it, or `None` when the run is
-/// gone. An ending stored first wins.
+/// The status the run ends with, whether this call stored it and the ended row's facts, or
+/// `None` when the run is gone. An ending stored first wins.
 async fn end_run(
     tx: &Transaction<'_>,
     sessions: StatusSink,
     request: &RunTermination<'_>,
     error: &str,
-) -> Result<Option<(RunStatus, bool)>, RunReadError> {
+) -> Result<Option<(RunStatus, bool, StoredEnding)>, RunReadError> {
     let intent = &request.intent;
     let Some(row) = tx
         .query_opt(
-            "SELECT status, terminal_id FROM agent_runs WHERE id = $1 FOR UPDATE",
+            "SELECT status, terminal_id, result, error, terminal_reason, task_id, child_session_id
+             FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&intent.run_id],
         )
         .await?
     else {
         return Ok(None);
     };
-    let stored = status_from_stored(row.get(0))?;
-    if !matches!(stored, RunStatus::Pending | RunStatus::Running) {
-        return Ok(Some((stored, false)));
+    let status = status_from_stored(row.get(0))?;
+    let stored = StoredEnding {
+        error: row.get(3),
+        terminal_reason: row.get(4),
+        task_id: row.get(5),
+        child_session_id: row.get(6),
+    };
+    if !matches!(status, RunStatus::Pending | RunStatus::Running) {
+        return Ok(Some((status, false, stored)));
     }
     let terminal_id: Option<Uuid> = row.get(1);
     if let Some(terminal_id) = terminal_id {
         get_for_update(tx, terminal_id).await?;
     }
     let cancelled = intent.action == TerminalAction::Cancel;
-    let (status, error) = match intent.action {
-        TerminalAction::Complete => (RunStatus::Success, None),
-        TerminalAction::Fail => (RunStatus::Error, Some(error)),
-        TerminalAction::Timeout => (RunStatus::Timeout, Some(error)),
-        TerminalAction::Cancel => (RunStatus::Cancelled, None),
+    let (status, error, terminal_reason) = match intent.action {
+        TerminalAction::Complete => (RunStatus::Success, None, request.terminal_reason),
+        TerminalAction::Fail => (RunStatus::Error, Some(error), None),
+        TerminalAction::Timeout => (RunStatus::Timeout, Some(error), None),
+        TerminalAction::Cancel => (RunStatus::Cancelled, None, intent.reason),
     };
+    let result = request
+        .close_details
+        .filter(|_| status == RunStatus::Success)
+        .map(|details| with_close_details(row.get(2), details));
     let ending = RunEnding {
         run_id: intent.run_id,
         terminal_id,
         status,
         error,
-        result: None,
-        terminal_reason: intent.reason.filter(|_| cancelled),
+        result: result.as_deref(),
+        terminal_reason,
         counters: (!cancelled).then_some(request.counters),
         sandbox_violations: request.sandbox_violations,
         held_terminals: request.held_terminals,
     };
     store_ending(tx, sessions, &ending).await?;
-    Ok(Some((status, true)))
+    // A cancelled run keeps its stored error.
+    let stored = StoredEnding {
+        error: if cancelled {
+            stored.error
+        } else {
+            error.map(str::to_owned)
+        },
+        terminal_reason: terminal_reason.map(str::to_owned),
+        ..stored
+    };
+    Ok(Some((status, true, stored)))
+}
+
+/// The stored result with the closed task's details at its end, once.
+fn with_close_details(result: Option<&str>, details: &str) -> String {
+    // Python's `rstrip` also strips the information separators.
+    let result = result
+        .unwrap_or_default()
+        .trim_end_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c));
+    if result.is_empty() {
+        details.to_owned()
+    } else if result.ends_with(details) {
+        result.to_owned()
+    } else {
+        format!("{result}\n\n{details}")
+    }
 }
 
 fn error_text(reason: Option<&str>, captured: Option<&str>) -> String {

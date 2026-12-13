@@ -459,7 +459,7 @@ pub async fn store_capture(
     .await
 }
 
-const fn stored_text(status: RunStatus) -> &'static str {
+pub(crate) const fn stored_text(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Queued => "queued",
         RunStatus::Pending => "pending",
