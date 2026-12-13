@@ -1,5 +1,6 @@
-//! The create route's request, read as FastAPI reads `CreateAgentDefinitionRequest`
-//! (`agent_definition_requests.py:39-86`). A body that is not JSON, a legacy key and a
+//! The write routes' requests, read as FastAPI reads `CreateAgentDefinitionRequest` and
+//! `UpdateAgentDefinitionRequest` (`agent_definition_requests.py:39-129`) and the three PATCH
+//! models (`agents.py:476-494`). A body that is not JSON, a legacy key and a
 //! mistyped, missing or unknown field answer 422 with pydantic's errors, declared fields
 //! first and unknown keys after them. The values the model converts come back converted.
 
@@ -13,13 +14,13 @@ use crate::definition_reads::json_answer;
 use crate::python_json;
 use crate::sync::python_value::value_repr;
 
-/// The largest body create reads, axum's default limit.
+/// The largest body a route reads, axum's default limit.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// What the request model accepts in a field.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    /// `reasoning_effort`, which the model passes through `str()`.
+    /// `reasoning_effort`, which the models pass through `str()`.
     Any,
     Text,
     Texts,
@@ -30,9 +31,84 @@ enum Kind {
     Fallbacks,
 }
 
-/// The fields of `CreateAgentDefinitionRequest` in declaration order, and whether each
-/// accepts null. Only `name` is required.
-const FIELDS: &[(&str, Kind, bool)] = &[
+/// A request model's fields in declaration order, and whether each accepts null.
+type Fields = &'static [(&'static str, Kind, bool)];
+
+/// A route's request model.
+pub(crate) struct Request {
+    fields: Fields,
+    /// The one field a body must carry.
+    required: Option<&'static str>,
+    /// Whether retired and undeclared keys are refused, or else ignored.
+    strict: bool,
+}
+
+/// `CreateAgentDefinitionRequest`.
+pub(crate) const CREATE: Request = Request {
+    fields: CREATE_FIELDS,
+    required: Some("name"),
+    strict: true,
+};
+
+/// `UpdateAgentDefinitionRequest`.
+pub(crate) const UPDATE: Request = Request {
+    fields: UPDATE_FIELDS,
+    required: None,
+    strict: true,
+};
+
+/// `PatchRulesRequest`.
+pub(crate) const RULES: Request =
+    patch(&[("add", Kind::Texts, true), ("remove", Kind::Texts, true)]);
+
+/// `PatchRuleSelectorsRequest`.
+pub(crate) const RULE_SELECTORS: Request = patch(&[
+    ("add_include", Kind::Texts, true),
+    ("remove_include", Kind::Texts, true),
+    ("add_exclude", Kind::Texts, true),
+    ("remove_exclude", Kind::Texts, true),
+]);
+
+/// `PatchVariablesRequest`.
+pub(crate) const VARIABLES: Request =
+    patch(&[("set", Kind::Dict, true), ("remove", Kind::Texts, true)]);
+
+const fn patch(fields: Fields) -> Request {
+    Request {
+        fields,
+        required: None,
+        strict: false,
+    }
+}
+
+const UPDATE_FIELDS: Fields = &[
+    ("name", Kind::Text, true),
+    ("description", Kind::Text, true),
+    ("version", Kind::Text, true),
+    ("sources", Kind::Texts, true),
+    ("surfaces", Kind::Texts, true),
+    ("prompts", Kind::Prompts, true),
+    ("provider", Kind::Text, true),
+    ("model", Kind::Text, true),
+    ("reasoning_effort", Kind::Any, true),
+    ("reasoning_required", Kind::Flag, true),
+    ("fallback_agent", Kind::Text, true),
+    ("fallbacks", Kind::Fallbacks, true),
+    ("checkout_mode", Kind::Text, true),
+    ("base_branch", Kind::Text, true),
+    ("timeout", Kind::Number, true),
+    ("prewarm_pre_commit_store", Kind::Flag, true),
+    ("workflows", Kind::Dict, true),
+    ("step_workflow", Kind::Dict, true),
+    ("enabled", Kind::Flag, true),
+    ("blocked_tools", Kind::Texts, true),
+    ("blocked_mcp_tools", Kind::Texts, true),
+    ("implementation_domains", Kind::Texts, true),
+    ("task_categories", Kind::Texts, true),
+    ("tags", Kind::Texts, true),
+];
+
+const CREATE_FIELDS: Fields = &[
     ("name", Kind::Text, false),
     ("project_id", Kind::Text, true),
     ("description", Kind::Text, true),
@@ -73,8 +149,12 @@ const LEGACY_PROMPTS: [&str; 4] = ["role", "goal", "personality", "instructions"
 /// A route's early answer, boxed so each `Result` stays small.
 pub(crate) type Refusal = Box<Response<Body>>;
 
-/// The create request's fields, checked and converted.
-pub(crate) async fn read(headers: &HeaderMap, body: Body) -> Result<Map<String, Value>, Refusal> {
+/// The request's fields, checked and converted.
+pub(crate) async fn read(
+    request: &Request,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Map<String, Value>, Refusal> {
     let bytes = to_bytes(body, BODY_LIMIT).await.map_err(|_| unreadable())?;
     let raw = if bytes.is_empty() {
         Value::Null
@@ -92,24 +172,26 @@ pub(crate) async fn read(headers: &HeaderMap, body: Body) -> Result<Map<String, 
         }
         other => return Err(unprocessable(vec![not_an_object(json!(["body"]), &other)])),
     };
-    if let Some(message) = legacy(&fields) {
+    if request.strict
+        && let Some(message) = legacy(&fields)
+    {
         let message = format!("Value error, {message}");
         let input = Value::Object(fields);
         let mut error = issue("value_error", json!(["body"]), &message, &input);
         error["ctx"] = json!({"error": {}});
         return Err(unprocessable(vec![error]));
     }
-    let errors = errors(&fields);
+    let errors = errors(request, &fields);
     if !errors.is_empty() {
         return Err(unprocessable(errors));
     }
-    convert(&mut fields);
+    convert(request, &mut fields);
     Ok(fields)
 }
 
 /// The values the body model would refuse, or store unlike the request model.
-fn convert(fields: &mut Map<String, Value>) {
-    for (field, kind, _) in FIELDS {
+fn convert(request: &Request, fields: &mut Map<String, Value>) {
+    for (field, kind, _) in request.fields {
         if *kind == Kind::Flag
             && let Some(value) = fields.get_mut(*field)
             && let Ok(flag) = lax_bool(value)
@@ -118,29 +200,41 @@ fn convert(fields: &mut Map<String, Value>) {
         }
     }
     if let Some(effort) = fields.get_mut("reasoning_effort")
-        && !(effort.is_null() || effort.is_string())
+        && !effort.is_null()
     {
-        *effort = Value::String(value_repr(effort));
+        // `normalize_reasoning_effort(str(value))` (`agents/reasoning.py:45-52`).
+        let text = match &*effort {
+            Value::String(text) => text.clone(),
+            other => value_repr(other),
+        };
+        let normalized = strip(&text).to_lowercase();
+        *effort = if normalized.is_empty() {
+            Value::Null
+        } else {
+            Value::String(normalized)
+        };
     }
 }
 
-fn errors(fields: &Map<String, Value>) -> Vec<Value> {
+fn errors(request: &Request, fields: &Map<String, Value>) -> Vec<Value> {
     let body = [json!("body")];
     let mut errors = Vec::new();
-    for (field, kind, nullable) in FIELDS {
+    for (field, kind, nullable) in request.fields {
         match fields.get(*field) {
-            None if *field == "name" => errors.push(missing(fields, &body, field)),
+            None if request.required == Some(*field) => errors.push(missing(fields, &body, field)),
             None => {}
             Some(Value::Null) if *nullable => {}
             Some(value) => check(*kind, value, &under(&body, *field), &mut errors),
         }
     }
-    unknown(
-        fields,
-        |key| FIELDS.iter().any(|(field, ..)| *field == key),
-        &body,
-        &mut errors,
-    );
+    if request.strict {
+        unknown(
+            fields,
+            |key| request.fields.iter().any(|(field, ..)| *field == key),
+            &body,
+            &mut errors,
+        );
+    }
     errors
 }
 

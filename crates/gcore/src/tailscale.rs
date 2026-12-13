@@ -468,10 +468,11 @@ mod tests {
     fn node_name_read_fails_and_ends_the_child_when_an_output_reader_cannot_start() {
         let (first_fake, first_pid) = sleeper_reporting_its_pid();
         let (second_fake, second_pid) = sleeper_reporting_its_pid();
-        // A refusal waits for the child's pid, so the child has started when the
-        // read ends it.
+        // Measure cleanup from the refusal, after the fixture has reported its PID.
+        let refused_at = Cell::new(None);
         let refuse = |pid: &Path| {
             reported_pid(pid);
+            refused_at.set(Some(Instant::now()));
             Err(std::io::Error::other("fixture reader refused"))
         };
         let refuse_first =
@@ -485,13 +486,11 @@ mod tests {
                 refuse(&second_pid)
             }
         };
-        let started = Instant::now();
-
-        let observed = [
-            read_node_name(&first_fake.command(), FIXTURE_TIMEOUT, &refuse_first),
-            read_node_name(&second_fake.command(), FIXTURE_TIMEOUT, &refuse_second),
-        ];
-        let elapsed = started.elapsed();
+        let first = read_node_name(&first_fake.command(), FIXTURE_TIMEOUT, &refuse_first);
+        let first_elapsed = refused_at.take().map(|started| started.elapsed());
+        let second = read_node_name(&second_fake.command(), FIXTURE_TIMEOUT, &refuse_second);
+        let second_elapsed = refused_at.take().map(|started| started.elapsed());
+        let elapsed = [first_elapsed, second_elapsed];
         let running = [
             still_running(reported_pid(&first_pid)),
             still_running(reported_pid(&second_pid)),
@@ -501,10 +500,12 @@ mod tests {
             "tailscale command failed: cannot start an output reader: fixture reader refused";
         assert_eq!(
             (
-                observed,
+                [first, second],
                 calls.get(),
                 running,
-                elapsed < Duration::from_secs(5)
+                elapsed
+                    .iter()
+                    .all(|elapsed| elapsed.is_some_and(|time| time < Duration::from_secs(5)))
             ),
             (
                 [Err(expected.to_string()), Err(expected.to_string())],

@@ -88,6 +88,30 @@ pub async fn get(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Terminal>, Rep
     read(tx, id, false).await
 }
 
+/// Mark an unheld pending or live terminal exited in the caller's transaction.
+///
+/// The caller supplies the current held terminal IDs and owns the transaction
+/// boundary. Returns `true` if the terminal row changed.
+pub async fn exit_run_terminal_in(
+    tx: &Transaction<'_>,
+    terminal_id: Uuid,
+    held: &[Uuid],
+) -> Result<bool, RepositoryError> {
+    if held.contains(&terminal_id) {
+        return Ok(false);
+    }
+
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET state='exited', updated_at=now(),
+             automatic_write_quarantined_at=NULL, automatic_write_quarantine_action_key=NULL
+             WHERE id=$1::text::uuid AND state IN ('pending', 'live')",
+            &[&terminal_id.to_string()],
+        )
+        .await?
+        == 1)
+}
+
 pub async fn get_for_update(
     tx: &Transaction<'_>,
     id: Uuid,
