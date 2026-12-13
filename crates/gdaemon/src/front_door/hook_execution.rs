@@ -19,7 +19,7 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
-use gobby_ingress::adapters::claude::{ClaudeAdapter, spill_path};
+use gobby_ingress::adapters::claude::{ClaudeAdapter, is_post_tool, spill_path};
 use gobby_ingress::adapters::codex::{CodexAdapter, CodexObservations};
 use gobby_ingress::adapters::{Adapter, AdapterKind, select};
 use gobby_ingress::cwd_marker_checkout::{
@@ -226,7 +226,9 @@ impl HookExecution {
             None
         };
         let saved_result = match kind {
-            AdapterKind::ClaudeCode => self.saved_result(scope, &envelope.input_data).await,
+            AdapterKind::ClaudeCode if is_post_tool(&envelope.hook_type) => {
+                self.saved_result(scope, &envelope.input_data).await
+            }
             _ => Err(refused_read()),
         };
         let adapter = Arc::new(Translator {
@@ -346,8 +348,8 @@ impl HookExecution {
         })
     }
 
-    /// The saved result a local delivery's notice names, read on the blocking pool under a
-    /// transcript permit. The session is the payload's own: this does not prove that the
+    /// The saved result a local post-tool delivery's notice names, read on the blocking pool
+    /// under a transcript permit. The session is the payload's own: this does not prove that the
     /// delivery comes from that session.
     async fn saved_result(&self, scope: EpochScope, input: &Value) -> io::Result<String> {
         let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();

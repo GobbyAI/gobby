@@ -64,6 +64,14 @@ fn hook_contract(hook_type: &str) -> Option<(&'static HookCapability, &'static s
     Some((hook, name))
 }
 
+/// Whether `hook_type` is one of the two hooks whose saved-result notice is read back.
+pub fn is_post_tool(hook_type: &str) -> bool {
+    matches!(
+        hook_contract(hook_type),
+        Some((_, "PostToolUse" | "PostToolUseFailure"))
+    )
+}
+
 impl<'a, 'checkout, B: NodeCheckoutBackend> ClaudeAdapter<'a, 'checkout, B> {
     /// The caller must construct `checkout` from this same admitted `scope`.
     pub fn new(
@@ -205,7 +213,7 @@ impl<B: NodeCheckoutBackend> Adapter for ClaudeAdapter<'_, '_, B> {
                 )
             },
         );
-        let post_tool = matches!(name, "PostToolUse" | "PostToolUseFailure");
+        let post_tool = is_post_tool(delivery.hook_type);
         if self.checkout.borrow().node_origin() != matches!(self.scope, EpochScope::Remote(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
