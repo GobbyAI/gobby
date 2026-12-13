@@ -2,7 +2,7 @@
 use super::*;
 use gobby_daemon::node_commands::{CONTRACT_VERSION, SpawnPayload};
 use gobby_daemon::nodes::agents::{
-    agy_gate::ensure_agy_support,
+    agy_gate::ensure_agy_support_within,
     commands,
     launch::{LaunchContext, launch_with, reconcile, watch_exits},
     provider_command::build_command,
@@ -376,16 +376,21 @@ fn executable(path: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
+/// The gate with a probe limit that only a hang reaches, however loaded the host is.
+fn agy_support(path_env: &str, cwd: &Path) -> Result<(), String> {
+    ensure_agy_support_within(path_env, cwd, Duration::from_secs(60))
+}
+
 #[test]
 fn agy_version_gate() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().display().to_string();
     let binary = root.path().join("agy");
-    let absent = ensure_agy_support(&path, root.path()).expect_err("absent agy must refuse");
+    let absent = agy_support(&path, root.path()).expect_err("absent agy must refuse");
     assert!(absent.contains("1.1.18"), "{absent}");
     for version in ["1.1.17", "unparseable"] {
         executable(&binary, &format!("echo '{version}'"))?;
-        let reason = ensure_agy_support(&path, root.path()).expect_err("unsupported agy");
+        let reason = agy_support(&path, root.path()).expect_err("unsupported agy");
         assert!(reason.contains("1.1.18"), "{reason}");
     }
     let probes = root.path().join("probes");
@@ -396,8 +401,8 @@ fn agy_version_gate() -> Result<()> {
             probes.display()
         ),
     )?;
-    ensure_agy_support(&path, root.path()).map_err(anyhow::Error::msg)?;
-    ensure_agy_support(&path, root.path()).map_err(anyhow::Error::msg)?;
+    agy_support(&path, root.path()).map_err(anyhow::Error::msg)?;
+    agy_support(&path, root.path()).map_err(anyhow::Error::msg)?;
     assert_eq!(
         fs::read_to_string(&probes)?.lines().count(),
         1,
@@ -406,7 +411,7 @@ fn agy_version_gate() -> Result<()> {
     let replacement = root.path().join("replacement");
     executable(&replacement, "echo 'Antigravity v1.0.0'")?;
     fs::rename(replacement, binary)?;
-    let reason = ensure_agy_support(&path, root.path()).expect_err("replacement must be reprobed");
+    let reason = agy_support(&path, root.path()).expect_err("replacement must be reprobed");
     assert!(reason.contains("1.0.0"), "{reason}");
     Ok(())
 }
@@ -942,8 +947,27 @@ fn agy_gate_reprobes_binary_changed_during_probe() -> Result<()> {
         &binary,
         &format!("/bin/mv '{}' \"$0\"; echo 'v1.1.17'", replacement.display()),
     )?;
-    ensure_agy_support(&root.path().display().to_string(), root.path())
-        .map_err(anyhow::Error::msg)?;
+    agy_support(&root.path().display().to_string(), root.path()).map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+#[test]
+fn agy_gate_probes_again_after_a_timeout() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().display().to_string();
+    let ready = root.path().join("ready");
+    executable(
+        &root.path().join("agy"),
+        &format!(
+            "[ -e '{}' ] || exec sleep 30; echo 'Antigravity v1.1.18'",
+            ready.display()
+        ),
+    )?;
+    let reason = ensure_agy_support_within(&path, root.path(), Duration::ZERO)
+        .expect_err("a timed-out probe must refuse");
+    assert!(reason.contains("version none"), "{reason}");
+    fs::write(&ready, "")?;
+    agy_support(&path, root.path()).map_err(anyhow::Error::msg)?;
     Ok(())
 }
 
