@@ -17,7 +17,7 @@
   "hooks_execute_missing_auth.json": "362179399dbdd2a7ed5cd8d62c07a0405bb1f879ee212ccd7b09708a317958c5",
   "hooks_execute_ok.json": "c9e14c7c575e6d8ae9086e091eeaeae11124b46cc487748a1f65f61e3a36389f",
   "hooks_execute_replay.json": "0e20921a5a076a8954d94d9325fdc6eaeca5ec245e71c4a0765985a8ac74039f",
-  "manifest.json": "ec05d6458224f44b5ca7f6655c3eaee87a5a6ede875bf93283abfb5a671fde5e",
+  "manifest.json": "34e0a3b36e38c6adb07ced174b7af536e558a5ef4aaf4148f59ff8ac2151a4f1",
   "mask_vector.json": "c7e89b8a8b83a1f3fe2fd37a3833317bd873bcaa69e14e1f31d2d8bce955afc1",
   "runtime_handshake.json": "3ae82fe82da2789d6b456e1fd2232ce22622ea5b5c8be985f16e5bc5a7336e01",
   "runtime_handshake_challenge.json": "983733d35dcb6a1ee1add9b557bd7951674d678bb05db67e30fddfd2d05d3b8f",
@@ -26,6 +26,7 @@
   "sessions_stop_status_missing_auth.json": "ae6fa81aaaaa3750e6af798bf4b5982a3d8a756b138d85b08fcac54bd34766a6",
   "startup_progress_backend_down.json": "e10730e00ba916f323bbc01cac0b9878a3c883408360319669e81b4ae486f2c4",
   "tasks_list.json": "3f9e21467f13355fcf4ee9b58b4d09294614853d0120b2a9339864ffd24285e9",
+  "templates_definitions_missing_auth.json": "4dfd874d4d562660625d7fe70e3c45d0ed7e2ffec67368be42dd461b255ab0f3",
   "terminal_backend_down.json": "8a1ec0d0326686bedc74560ff6cb6d7e133b8d4ca79ca68d736ff36dc083aed3",
   "webhooks_list_missing_auth.json": "b27bf12986e5910c9a79bbf360f3e32de783083549d1158c1e66f90ed0b97306"
 }

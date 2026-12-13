@@ -10,6 +10,21 @@ from pydantic import BaseModel, Field, field_validator
 HOOK_TRANSPORT_WINDOW_SECONDS = 30.0
 
 
+class CodexHookObservationConfig(BaseModel):
+    """Byte budgets for reading an admitted local Codex rollout."""
+
+    pending_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        gt=0,
+        description="Maximum complete rollout size for pending shell workdir evidence",
+    )
+    tail_bytes: int = Field(
+        default=1024 * 1024,
+        gt=0,
+        description="Maximum rollout tail size for completed commands and reasoning effort",
+    )
+
+
 def _require_context_limit_floor(value: int) -> int:
     """Reject a limit below the minimum derived from the context label bound. Nothing is clamped."""
     # Imported here: the llm package imports this config module, so a top-level import cycles.

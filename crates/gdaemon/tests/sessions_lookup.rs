@@ -13,8 +13,12 @@ use gobby_core::mcp::{ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::cors::CorsPolicy;
+use gobby_daemon::hook_rule_queries::HookRuleSessionQueries;
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_sessions::ports::ProjectScope;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use gobby_workflows::condition::HelperError;
+use gobby_workflows::condition::rule_queries::{SessionQueries, SessionRecord};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower_service::Service;
@@ -95,6 +99,54 @@ fn fixture(duplicate: bool, test: impl AsyncFnOnce(Arc<Pool>)) {
         String::new()
     };
     seeded(&seed, test);
+}
+
+#[test]
+fn hook_rule_session_queries_resolve_within_admitted_project() {
+    fixture(false, async |pool| {
+        let mut queries = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let expected = SessionRecord {
+            id: SESSION.to_owned(),
+            project_id: Some(PROJECT.to_owned()),
+            source: Some("claude".to_owned()),
+            parent_id: None,
+            agent_run_id: None,
+            agent_depth: 0,
+        };
+        assert_eq!(
+            queries.session("#1", None).await,
+            Ok(Some(expected.clone()))
+        );
+        assert_eq!(
+            queries.session("lookup-twin", Some(PROJECT)).await,
+            Ok(Some(expected))
+        );
+        assert_eq!(queries.session(AWAY_SESSION, None).await, Ok(None));
+        assert_eq!(queries.session("lookup-away#1", None).await, Ok(None));
+        assert_eq!(queries.session("#1", Some(AWAY)).await, Ok(None));
+    });
+}
+
+#[test]
+fn hook_rule_session_queries_separate_misses_from_unavailable_reads() {
+    fixture(false, async |pool| {
+        let mut queries = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+        assert_eq!(
+            queries.session("missing-fixture", Some(PROJECT)).await,
+            Ok(None)
+        );
+        assert_eq!(
+            queries.session("#1", Some("invalid-project")).await,
+            Err(HelperError::Exception)
+        );
+        assert_eq!(
+            queries.has_pending_messages(SESSION).await,
+            Err(HelperError::UnavailableReader)
+        );
+    });
 }
 
 fn seeded(seed: &str, test: impl AsyncFnOnce(Arc<Pool>)) {
