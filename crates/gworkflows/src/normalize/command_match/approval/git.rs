@@ -3,7 +3,7 @@
 
 use super::unwrapped;
 use crate::normalize::launch::basename;
-use crate::normalize::words::{EnvironmentChange, UnwrapOptions, shlex_join, unwrap};
+use crate::normalize::words::{EnvironmentChange, UnwrapOptions, assignment, shlex_join, unwrap};
 
 /// Git global options that take the next word.
 pub(crate) const GIT_VALUE_OPTIONS: &[&str] = &[
@@ -137,17 +137,50 @@ fn config_index<'a>(variable: &'a str, stem: &str) -> Option<&'a str> {
         .filter(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// Whether a variable sets Git configuration, which can define an alias.
+fn configures(variable: &str) -> bool {
+    matches!(variable, "GIT_CONFIG_PARAMETERS" | "GIT_CONFIG_COUNT")
+        || config_index(variable, "GIT_CONFIG_KEY_").is_some()
+        || config_index(variable, "GIT_CONFIG_VALUE_").is_some()
+}
+
+pub(super) fn runs_git(words: &[String]) -> bool {
+    git_environment(words).is_some()
+}
+
+/// The Git settings in a stage's words. A setting can outlast its stage (`export`, `declare`,
+/// `set -a`) or reach Git through a child process, so any word that assigns one counts,
+/// whatever command it belongs to.
+pub(super) fn settings(words: &[String]) -> impl Iterator<Item = (String, String)> + '_ {
+    words
+        .iter()
+        .filter_map(|word| assignment(word))
+        .filter(|(name, _)| COMMAND_VARIABLES.contains(name) || configures(name))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+}
+
+/// Whether any of `settings` sets Git configuration.
+pub(super) fn sets_configuration(settings: &[(String, String)]) -> bool {
+    settings.iter().any(|(name, _)| configures(name))
+}
+
+/// Whether a stage sets Git configuration or runs Git.
+pub(super) fn configured_stage(words: &[String]) -> bool {
+    // A subshell's parenthesis scans as part of its first word.
+    let words: Vec<String> = words
+        .iter()
+        .map(|word| word.trim_start_matches('(').to_owned())
+        .skip_while(String::is_empty)
+        .collect();
+    runs_git(&words) || settings(&words).any(|(name, _)| configures(&name))
+}
+
 /// Whether a stage configures a Git alias in its own text (`_git_alias_stage`).
 pub(super) fn alias_stage(words: &[String]) -> bool {
     let Some(environment) = git_environment(words) else {
         return false;
     };
-    let configures = |key: &str| {
-        matches!(key, "GIT_CONFIG_PARAMETERS" | "GIT_CONFIG_COUNT")
-            || config_index(key, "GIT_CONFIG_KEY_").is_some()
-            || config_index(key, "GIT_CONFIG_VALUE_").is_some()
-    };
-    if environment.iter().any(|(key, _)| configures(key)) {
+    if sets_configuration(&environment) {
         return true;
     }
     let names_alias = |text: &str| text.to_lowercase().starts_with("alias.");
@@ -185,19 +218,21 @@ fn config_script(key: &str, value: &str) -> Option<String> {
     })
 }
 
-/// The commands Git runs from its environment.
-fn environment_scripts(environment: &[(String, String)]) -> impl Iterator<Item = String> + '_ {
-    environment.iter().filter_map(move |(name, text)| {
+/// The commands Git runs from its environment. The order in which assignments take effect is
+/// not known, so a key is read with every value its index was given.
+pub(super) fn environment_scripts(environment: &[(String, String)]) -> Vec<String> {
+    let mut scripts = Vec::new();
+    for (name, text) in environment {
         if COMMAND_VARIABLES.contains(&name.as_str()) {
-            return Some(text.clone());
+            scripts.push(text.clone());
+        } else if let Some(index) = config_index(name, "GIT_CONFIG_KEY_") {
+            let values = environment
+                .iter()
+                .filter(|(name, _)| config_index(name, "GIT_CONFIG_VALUE_") == Some(index));
+            scripts.extend(values.filter_map(|(_, value)| config_script(text, value)));
         }
-        let index = config_index(name, "GIT_CONFIG_KEY_")?;
-        // The last assignment of a variable is the one in effect.
-        let (_, value) = environment
-            .iter()
-            .rfind(|(name, _)| config_index(name, "GIT_CONFIG_VALUE_") == Some(index))?;
-        config_script(text, value)
-    })
+    }
+    scripts
 }
 
 /// Collect the scripts of Git's `-c` options and return the subcommand's words.

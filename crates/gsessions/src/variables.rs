@@ -159,11 +159,12 @@ pub async fn stored_or_default(
 }
 
 /// Read the effective agent role and check session ownership in one snapshot.
+/// `None` means that no such session is in scope, `Some(None)` that it has no role.
 pub async fn effective_agent_role(
     pool: &Pool,
     session_id: Uuid,
     project_id: Option<Uuid>,
-) -> Result<Option<Value>, DomainError> {
+) -> Result<Option<Option<Value>>, DomainError> {
     let client = pool.get().await.map_err(DomainError::internal)?;
     let row = client
         .query_opt(
@@ -187,15 +188,16 @@ pub async fn effective_agent_role(
     };
     let from_default: bool = row.try_get("from_default").map_err(DomainError::internal)?;
     let role: Option<Value> = row.try_get("role").map_err(DomainError::internal)?;
-    Ok(role
-        .map(|value| {
+    Ok(Some(
+        role.map(|value| {
             if from_default {
                 decode_default_value(value)
             } else {
                 value
             }
         })
-        .filter(|value| !value.is_null()))
+        .filter(|value| !value.is_null()),
+    ))
 }
 
 /// The session's step variables over the defaults of its definition's current step workflow,

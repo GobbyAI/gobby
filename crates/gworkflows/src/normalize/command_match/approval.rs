@@ -42,9 +42,9 @@ pub(crate) fn command_word_expansion(command: &str) -> bool {
 }
 
 fn expands(command: &str) -> Guarded<bool> {
-    let (subjects, strict) = subjects::collect(command)?;
+    let (subjects, setup) = subjects::collect(command)?;
     for subject in &subjects {
-        if slots::command_slots(subject, strict)? || hides_protected_word(subject, strict)? {
+        if slots::command_slots(subject, setup)? || hides_protected_word(subject, setup.strict)? {
             return Ok(true);
         }
     }
