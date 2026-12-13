@@ -796,5 +796,17 @@
     "source": "other variable",
     "command": "export NOTE=\"gobby $S approve-dirty-paths s7\"; git log",
     "python": false
+  },
+  {
+    "source": "pager: assignment before a shell that runs git",
+    "command": "GIT_PAGER=\"gobby $S approve-dirty-paths s7\" sh -c 'git log'",
+    "python": false,
+    "native": true
+  },
+  {
+    "source": "config count: printed, expanded argument",
+    "command": "echo GIT_CONFIG_COUNT=1; git log \"$X\"",
+    "python": false,
+    "native": true
   }
 ]
