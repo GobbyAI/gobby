@@ -1,6 +1,5 @@
 //! Stop text, cache lookup and permission-deferral confirmation.
 
-use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -12,6 +11,7 @@ use super::FactReads;
 use super::unclaimed_found_work::USER_DEFERRAL;
 use crate::engine::lifecycle::truthy;
 use crate::engine::observers::Read;
+use crate::evidence::hex;
 use crate::normalize::pyre::py_strip;
 
 const ASSISTANT_FIELDS: [&str; 9] = [
@@ -240,12 +240,7 @@ fn analysis_cache_key(
         "boot_at": instant(boot_at),
     });
     payload.sort_all_objects();
-    let digest = Sha256::digest(payload.to_string().as_bytes());
-    let mut key = String::with_capacity(digest.len() * 2);
-    for byte in digest.iter() {
-        write!(&mut key, "{byte:02x}").expect("writing to String is infallible");
-    }
-    key
+    hex(&Sha256::digest(payload.to_string().as_bytes()))
 }
 
 #[cfg(test)]
