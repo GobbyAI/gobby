@@ -143,30 +143,47 @@ fn found_work_links_preserve_order_duplicates_and_nullable_fields() -> Result<()
             .batch_execute(&format!(
                 r#"UPDATE tasks SET labels = '["needs-decision", 1, "custom"]',
                           closed_at = '1970-01-01T00:00:05.123456Z', closed_reason = 'fixture',
-                          closed_in_session_id = '{HOME}' WHERE id = '{ROOT}';
+                          closed_in_session_id = '{HOME}', created_at = '1970-01-01T00:00:01Z',
+                          title = 'Linked root', description = 'Validation fixture',
+                          delegated_to_session_id = '{AWAY}' WHERE id = '{ROOT}';
                    UPDATE tasks SET labels = NULL, created_in_session_id = NULL,
-                          closed_in_session_id = NULL, closed_at = NULL WHERE id = '{CHILD}';"#
+                          closed_in_session_id = NULL, closed_at = NULL,
+                          created_at = '1970-01-01T00:00:02Z', title = 'Linked child',
+                          description = NULL, delegated_to_session_id = NULL WHERE id = '{CHILD}';"#
             ))
             .await?;
-        let root = FoundWorkTaskLink {
+        let link_time = |raw| chrono::DateTime::parse_from_rfc3339(raw).map(|time| time.to_utc());
+        let root = |action: &str, link_created_at| FoundWorkTaskLink {
             created_in_session_id: Some(HOME),
             closed_in_session_id: Some(HOME),
             closed_at: chrono::DateTime::from_timestamp(5, 123_456_000),
             labels: vec!["needs-decision".into(), "custom".into()],
+            action: action.into(),
+            link_created_at,
+            created_at: chrono::DateTime::from_timestamp_secs(1).expect("fixture timestamp"),
+            title: "Linked root".into(),
+            description: Some("Validation fixture".into()),
+            delegated_to_session_id: Some(AWAY),
         };
         let child = FoundWorkTaskLink {
             created_in_session_id: None,
             closed_in_session_id: None,
             closed_at: None,
             labels: Vec::new(),
-        };
-        let root_again = FoundWorkTaskLink {
-            labels: root.labels.clone(),
-            ..root
+            action: "worked_on".into(),
+            link_created_at: link_time("2026-01-02T00:00:00Z")?,
+            created_at: chrono::DateTime::from_timestamp_secs(2).expect("fixture timestamp"),
+            title: "Linked child".into(),
+            description: None,
+            delegated_to_session_id: None,
         };
         assert_eq!(
             found_work_task_links(&client, HOME).await?,
-            vec![root, child, root_again]
+            vec![
+                root("closed", link_time("2026-01-03T00:00:00Z")?),
+                child,
+                root("claimed", link_time("2026-01-01T00:00:00Z")?),
+            ]
         );
         assert!(found_work_task_links(&client, EMPTY).await?.is_empty());
         Ok(())

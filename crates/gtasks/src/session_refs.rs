@@ -19,13 +19,19 @@ pub struct UnclaimedFoundWorkCandidate {
     pub labels: Value,
 }
 
-/// The task fields needed for linked close and labeled-deferral evidence.
+/// The task and session-link fields used for found-work dispositions.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FoundWorkTaskLink {
     pub created_in_session_id: Option<Uuid>,
     pub closed_in_session_id: Option<Uuid>,
     pub closed_at: Option<DateTime<Utc>>,
     pub labels: Vec<String>,
+    pub action: String,
+    pub link_created_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub title: String,
+    pub description: Option<String>,
+    pub delegated_to_session_id: Option<Uuid>,
 }
 
 /// Read linked tasks in the same newest-first order as the session-task store.
@@ -36,7 +42,9 @@ pub async fn found_work_task_links(
 ) -> Result<Vec<FoundWorkTaskLink>, Error> {
     let rows = client
         .query(
-            "SELECT t.created_in_session_id, t.closed_in_session_id, t.closed_at, t.labels
+            "SELECT t.created_in_session_id, t.closed_in_session_id, t.closed_at, t.labels,
+                    st.action, st.created_at, t.created_at, t.title, t.description,
+                    t.delegated_to_session_id
              FROM session_tasks st
              JOIN tasks t ON t.id = st.task_id
              WHERE st.session_id = $1
@@ -59,6 +67,12 @@ pub async fn found_work_task_links(
                     .filter_map(Value::as_str)
                     .map(str::to_owned)
                     .collect(),
+                action: row.try_get(4)?,
+                link_created_at: row.try_get(5)?,
+                created_at: row.try_get(6)?,
+                title: row.try_get(7)?,
+                description: row.try_get(8)?,
+                delegated_to_session_id: row.try_get(9)?,
             })
         })
         .collect()

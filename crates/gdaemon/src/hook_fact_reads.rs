@@ -14,7 +14,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::checkouts_for_machine;
-use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
+use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::variables::effective_agent_role;
@@ -32,6 +32,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 mod edit_targets;
+mod scratchpad_scope;
 
 use edit_targets::{local_edit_target, local_git_targets, node_edit_target, node_git_targets};
 
@@ -83,6 +84,16 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             EpochScope::Local => self.local_machine,
             EpochScope::Remote(machine) => Some(machine),
         }
+    }
+
+    async fn found_work_session(&self, id: Uuid) -> Result<Option<SessionRow>, TransactionError> {
+        self.pool
+            .transaction(None, async |txn| {
+                let rows =
+                    session_rows(txn, SessionSelector::SessionIds(&[id]), RowLock::None).await?;
+                Ok(rows.into_iter().next())
+            })
+            .await
     }
 
     async fn with_checkout<T: Send + 'static>(
@@ -620,25 +631,12 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
             if session_id.parse::<Uuid>() != Ok(self.session) {
                 return Read::Unavailable;
             }
-            let rows = self
-                .pool
-                .transaction(None, async |txn| -> Result<_, TransactionError> {
-                    session_rows(
-                        txn,
-                        SessionSelector::SessionIds(&[self.session]),
-                        RowLock::None,
-                    )
-                    .await
-                })
-                .await;
-            match rows {
-                Ok(rows) => match rows.into_iter().next() {
-                    Some(row) => Read::Available(FoundWorkAssistantRow {
-                        last_assistant_content: row.last_assistant_content,
-                        handoff_markdown: row.handoff_markdown,
-                    }),
-                    None => Read::Missing,
-                },
+            match self.found_work_session(self.session).await {
+                Ok(Some(row)) => Read::Available(FoundWorkAssistantRow {
+                    last_assistant_content: row.last_assistant_content,
+                    handoff_markdown: row.handoff_markdown,
+                }),
+                Ok(None) => Read::Missing,
                 Err(_) => Read::Unavailable,
             }
         })
@@ -661,25 +659,19 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
             let linked = rows
                 .into_iter()
                 .map(|row| {
-                    let closed_at = row
-                        .closed_at
-                        .map(|timestamp| {
-                            OffsetDateTime::from_unix_timestamp(timestamp.timestamp())?
-                                .replace_nanosecond(timestamp.timestamp_subsec_nanos())
-                        })
-                        .transpose()?;
                     Ok(FoundWorkLinkedTask {
                         created_in_session_id: row.created_in_session_id.map(|id| id.to_string()),
                         closed_in_session_id: row.closed_in_session_id.map(|id| id.to_string()),
-                        closed_at,
+                        closed_at: row.closed_at.map(found_work_timestamp).transpose()?,
                         labels: row.labels,
-                        // Foreign-task evidence is absent until the expanded link read is bound.
-                        action: String::new(),
-                        link_created_at: None,
-                        created_at: None,
-                        title: String::new(),
-                        description: None,
-                        delegated_to_session_id: None,
+                        action: row.action,
+                        link_created_at: Some(found_work_timestamp(row.link_created_at)?),
+                        created_at: Some(found_work_timestamp(row.created_at)?),
+                        title: row.title,
+                        description: row.description,
+                        delegated_to_session_id: row
+                            .delegated_to_session_id
+                            .map(|id| id.to_string()),
                     })
                 })
                 .collect::<Result<Vec<_>, time::error::ComponentRange>>();
@@ -698,17 +690,56 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
         Box::pin(async { Read::Unavailable })
     }
 
-    fn found_work_session_live<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Unavailable })
+    fn found_work_session_live<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async move {
+            let Ok(id) = session_id.parse::<Uuid>() else {
+                return Read::Unavailable;
+            };
+            match self.found_work_session(id).await {
+                Ok(Some(row)) => Read::Available(
+                    row.status
+                        .as_deref()
+                        .is_some_and(|status| TERMINAL_OWNER_STATUSES.contains(&status)),
+                ),
+                Ok(None) => Read::Missing,
+                Err(_) => Read::Unavailable,
+            }
+        })
     }
 
     fn found_work_scratchpad_scope<'a>(
         &'a self,
-        _project_path: Option<&'a str>,
-        _paths: &'a [&'a str],
+        project_path: Option<&'a str>,
+        paths: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            if !matches!(self.scope, EpochScope::Local) {
+                return Read::Unavailable;
+            }
+            let Some(first) = paths.first() else {
+                return Read::Available(false);
+            };
+            let origin = project_path.unwrap_or(first).to_owned();
+            let project_path = project_path.map(str::to_owned);
+            let paths: Vec<_> = paths.iter().map(|path| (*path).to_owned()).collect();
+            match self
+                .with_checkout(origin, self.deadline, move |checkout, _| {
+                    scratchpad_scope::read_local(checkout, project_path.as_deref(), &paths)
+                })
+                .await
+            {
+                Ok(Ok(scratchpad)) => Read::Available(scratchpad),
+                Ok(Err(_)) | Err(_) => Read::Unavailable,
+            }
+        })
     }
+}
+
+fn found_work_timestamp(
+    timestamp: chrono::DateTime<chrono::Utc>,
+) -> Result<OffsetDateTime, time::error::ComponentRange> {
+    OffsetDateTime::from_unix_timestamp(timestamp.timestamp())?
+        .replace_nanosecond(timestamp.timestamp_subsec_nanos())
 }
 
 fn ownership_unserved() -> OwnershipReadError {
