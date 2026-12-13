@@ -550,6 +550,124 @@ async fn found_work_candidates_use_the_admitted_creator_and_preserve_raw_rows() 
     Ok(())
 }
 
+#[tokio::test]
+async fn found_work_assistant_reads_the_raw_admitted_row() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let assistant = format!("  {}\n", "é".repeat(5000));
+    let handoff = "  # Handoff\n\n";
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET last_assistant_content = $2, handoff_markdown = $3 WHERE id = $1",
+            &[&SESSION, &assistant, &handoff],
+        )
+        .await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let read = reads.found_work_assistant_row(&SESSION.to_string()).await;
+    let malformed = reads.found_work_assistant_row("invalid-id").await;
+    let foreign = reads
+        .found_work_assistant_row(&Uuid::from_u128(999).to_string())
+        .await;
+    let preserves_text = matches!(read, Read::Available(row)
+        if row.last_assistant_content.as_deref() == Some(assistant.as_str())
+            && row.handoff_markdown.as_deref() == Some(handoff));
+    assert_eq!(
+        (
+            preserves_text,
+            matches!(malformed, Read::Unavailable),
+            matches!(foreign, Read::Unavailable)
+        ),
+        (true, true, true)
+    );
+    pool.get()
+        .await?
+        .execute("DELETE FROM sessions WHERE id = $1", &[&SESSION])
+        .await?;
+    assert!(matches!(
+        reads.found_work_assistant_row(&SESSION.to_string()).await,
+        Read::Missing
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_confirmation_without_a_provider_is_unavailable() -> Result<()> {
+    let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let verdict = reads
+        .confirm_found_work_shirk("The build failed. Should I fix it?", "Check the build.")
+        .await;
+    assert_eq!(verdict, Read::Unavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_linked_tasks_return_admitted_close_and_deferral_fields() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let session = SESSION.to_string();
+    let empty = reads.found_work_linked_tasks(&session).await;
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            r#"
+        INSERT INTO tasks (id, project_id, seq_num, title, created_in_session_id,
+                           closed_in_session_id, closed_at, closed_reason, labels)
+        VALUES (gen_random_uuid(), '{PROJECT}', 1, 'linked', '{SESSION}', '{SESSION}',
+                '1970-01-01T00:00:05Z', 'fixture', '["needs-planning","custom"]'),
+               (gen_random_uuid(), '{PROJECT}', 2, 'unlinked', '{SESSION}', '{SESSION}',
+                '1970-01-01T00:00:06Z', 'fixture', '["needs-decision"]');
+        INSERT INTO session_tasks (session_id, task_id, action)
+        SELECT '{SESSION}', id, link.action
+        FROM tasks CROSS JOIN (VALUES ('created'), ('closed')) AS link(action)
+        WHERE seq_num = 1;
+        "#
+        ))
+        .await?;
+    let linked = reads.found_work_linked_tasks(&session).await;
+    let foreign = reads
+        .found_work_linked_tasks(&Uuid::from_u128(999).to_string())
+        .await;
+    let rows = match linked {
+        Read::Available(rows) => Some(
+            rows.into_iter()
+                .map(|row| {
+                    (
+                        row.created_in_session_id,
+                        row.closed_in_session_id,
+                        row.closed_at,
+                        row.labels,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Read::Missing | Read::Unavailable => None,
+    };
+    let row = (
+        Some(session.clone()),
+        Some(session),
+        Some(time::OffsetDateTime::from_unix_timestamp(5)?),
+        vec!["needs-planning".to_owned(), "custom".to_owned()],
+    );
+    assert_eq!(
+        (
+            rows,
+            matches!(empty, Read::Available(rows) if rows.is_empty()),
+            matches!(foreign, Read::Unavailable)
+        ),
+        (Some(vec![row.clone(), row]), true, true)
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 mod ownership {
     use std::collections::{BTreeMap, BTreeSet};
