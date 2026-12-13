@@ -145,7 +145,7 @@ fn is_project_plan_artifact<B: NodeCheckoutBackend>(
     Ok(is_resolved_plan_artifact(&candidate, &root, true))
 }
 
-pub(super) fn is_resolved_plan_artifact(
+pub(crate) fn is_resolved_plan_artifact(
     candidate: &Path,
     root: &Path,
     include_coverage: bool,

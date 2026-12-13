@@ -3066,6 +3066,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-tasks",
+ "gobby-templates",
  "gobby-test-support",
  "httpdate",
  "libc",
