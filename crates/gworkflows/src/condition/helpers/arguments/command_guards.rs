@@ -4,6 +4,7 @@ use crate::condition::helpers::{bind, paths::field, text};
 use crate::condition::value::Value;
 use crate::condition::{Args, HelperError};
 use crate::matching::command_sets_environment;
+use crate::normalize::command_match::approval::command_word_expansion;
 use crate::normalize::pyre::py_strip;
 use crate::normalize::python_source::parse_module;
 use crate::normalize::{LaunchVerdict, provider_launch_verdict};
@@ -30,4 +31,11 @@ pub(super) fn environment(args: &Args) -> Result<Value, HelperError> {
     };
     let variable = text(&variable).ok_or(HelperError::Exception)?;
     Ok(Value::Bool(command_sets_environment(command, variable)))
+}
+
+pub(super) fn word_expansion(args: &Args) -> Result<Value, HelperError> {
+    let [command] = bind(args, &["command"])?;
+    Ok(Value::Bool(
+        text(&command).is_some_and(command_word_expansion),
+    ))
 }

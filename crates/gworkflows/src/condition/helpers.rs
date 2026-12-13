@@ -172,7 +172,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
     use UnboundOwner::{Claims, Dormant, Gates, Unwired};
     &[
         ("all_tasks_have_label", Claims),
-        ("approval_command_word_expansion", Unwired),
         ("dev_pod_launch_refusal", Dormant),
         ("has_active_agent_wait", Unwired),
         ("has_active_coordination_wait", Unwired),
