@@ -2,6 +2,7 @@
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_sessions::step_instances::stored_step_policy;
+use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference_with};
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -176,11 +177,44 @@ pub async fn bound_task(
 /// `None` when the project or the task is missing
 /// (`src/gobby/workflows/engine/step_tool_input.py:50-63`).
 pub async fn task_id(
-    _txn: &Transaction<'_>,
-    _reference: &str,
-    _project: &str,
+    txn: &Transaction<'_>,
+    reference: &str,
+    project: &str,
 ) -> Result<Option<String>, DriverError> {
-    Ok(None)
+    live_project_task(txn, reference, project)
+        .await
+        .map_err(read_error)
+}
+
+async fn live_project_task(
+    txn: &Transaction<'_>,
+    reference: &str,
+    project: &str,
+) -> Result<Option<String>, TransactionError> {
+    // A project that has the ID comes before one that has it as a name (`projects.py:614-619`).
+    let row = txn
+        .query_opt(
+            "SELECT id::text FROM projects
+             WHERE deleted_at IS NULL AND (id = $1 OR name = $2)
+             ORDER BY id = $1 DESC NULLS LAST LIMIT 1",
+            &[&Uuid::parse_str(project).ok(), &project],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let project: String = row.try_get(0).map_err(RowError::from)?;
+    let found = resolve_task_reference_with(
+        txn,
+        |txn, statement, params| Box::pin(txn.query(statement, params)),
+        reference,
+        &project,
+    )
+    .await?;
+    Ok(match found {
+        ScopedRefResolution::Found(id) => Some(id),
+        _ => None,
+    })
 }
 
 async fn newest_run_task(

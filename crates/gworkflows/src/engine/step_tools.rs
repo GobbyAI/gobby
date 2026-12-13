@@ -456,7 +456,7 @@ async fn handler_arguments(
         .get("task_id")
         .and_then(Value::as_str)
         .filter(|text| {
-            text.starts_with('#')
+            text.contains('#')
                 || text.contains('.')
                 || (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
         });
