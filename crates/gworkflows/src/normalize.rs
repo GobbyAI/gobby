@@ -47,6 +47,7 @@ pub(crate) mod git_commit;
 mod launch;
 #[cfg(feature = "test-support")]
 pub use canonical::cwd_scoped_segments;
+pub(crate) use commands::{shell_command_name, uv::UV_VALUE_OPTIONS};
 #[cfg(feature = "test-support")]
 pub mod scope_probes;
 #[cfg(feature = "test-support")]
@@ -86,6 +87,8 @@ mod syntax;
 )]
 pub(crate) mod words;
 
+pub(crate) use ansi_c::opens_ansi_c_quote;
+pub(crate) use shell::contains_unexpanded_shell_reference;
 pub use shell::{
     HeredocBody, ShellDialect, ShellParseError, ShellScan, ShellToken, extract_heredoc_bodies,
     scan_shell_command, tokenize_shell_command,
@@ -95,6 +98,8 @@ pub use canonical::ShellError;
 pub use launch::{LaunchVerdict, PythonParser, provider_launch_verdict};
 pub use mcp::normalize_mcp_fields;
 pub use notifications::normalize_notification_input;
+pub(crate) use tool_input::tool_input_error;
+pub(crate) use tools::paths::{compact_tool_name, original_tool_input_paths};
 pub use tools::{
     canonicalize_shell_tool_name, is_shell_tool, normalize_tool_display_fields,
     normalize_tool_fields,

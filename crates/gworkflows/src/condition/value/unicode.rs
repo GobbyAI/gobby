@@ -16,7 +16,7 @@ pub(crate) fn is_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
 }
 
-pub(super) fn decimal(character: char) -> Option<u32> {
+pub(crate) fn decimal(character: char) -> Option<u32> {
     let code = u32::from(character);
     let after = data::DECIMAL_ZEROS.partition_point(|&zero| zero <= code);
     let digit = code - *data::DECIMAL_ZEROS.get(after.checked_sub(1)?)?;

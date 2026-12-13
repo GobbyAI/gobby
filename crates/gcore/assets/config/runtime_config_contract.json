@@ -2226,6 +2226,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 16777216,
+      "description": "Maximum complete rollout size for pending shell workdir evidence",
+      "key": "codex_hook_observations.pending_bytes",
+      "machineExport": false,
+      "namespace": "codex_hook_observations",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 1048576,
+      "description": "Maximum rollout tail size for completed commands and reasoning effort",
+      "key": "codex_hook_observations.tail_bytes",
+      "machineExport": false,
+      "namespace": "codex_hook_observations",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": true,
       "key": "communications.auto_create_sessions",
       "machineExport": false,
@@ -3378,6 +3402,18 @@
       "default": 9950,
       "description": "Default additionalContext character limit for hook injection. Claude Code / Agent SDK hard-truncates at 10K; keep the default slightly below that. Raise a provider override when its CLI limit grows.",
       "key": "hooks.additional_context_limit",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 16777216,
+      "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice.",
+      "key": "hooks.claude_saved_result_bytes",
       "machineExport": false,
       "namespace": "hooks",
       "secrecy": "none",
@@ -5496,6 +5532,18 @@
       "namespace": "terminal_host",
       "secrecy": "none",
       "type": "boolean",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 5.0,
+      "description": "Maximum wait for the host to acknowledge a frame attachment.",
+      "key": "terminal_host.frame_attach_ack_timeout_seconds",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "number",
       "visibility": "public"
     },
     {

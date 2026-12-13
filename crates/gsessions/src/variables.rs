@@ -7,12 +7,15 @@ use chrono::Utc;
 use gobby_core::admission::py_strip;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
-use gobby_core::session_variables::{SessionVariableError, load_defaults, mutate_in};
+use gobby_core::session_variables::{
+    SessionVariableError, decode_default_value, load_defaults, mutate_in,
+};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::ports::DefinitionCapabilities;
+use crate::step_instances::{snapshot_workflow, step_policy};
 use crate::store::session_row;
 
 const AGENT_TYPE: &str = "_agent_type";
@@ -37,7 +40,7 @@ const SKILL_LISTS: [&str; 3] = [
     "additional_skills",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLES`: only trusted runtime code writes these.
-pub const RESERVED: [&str; 33] = [
+pub const RESERVED: [&str; 39] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
@@ -71,6 +74,12 @@ pub const RESERVED: [&str; 33] = [
     "tool_block_pending",
     "turn_interrupt_initiated",
     "unlocked_tools",
+    "_agent_blocked_tools",
+    "_agent_blocked_mcp_tools",
+    "is_subagent",
+    "subagent_count",
+    "is_spawned_agent",
+    "_enforcement_denial_counts",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLE_PREFIXES`.
 pub const RESERVED_PREFIXES: [&str; 4] = [
@@ -149,37 +158,81 @@ pub async fn stored_or_default(
     Ok(layered(txn, session_id).await?.remove(name))
 }
 
+/// Read the effective agent role and check session ownership in one snapshot.
+/// `None` means that no such session is in scope, `Some(None)` that it has no role.
+pub async fn effective_agent_role(
+    pool: &Pool,
+    session_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<Option<Option<Value>>, DomainError> {
+    let client = pool.get().await.map_err(DomainError::internal)?;
+    let row = client
+        .query_opt(
+            "SELECT stored.variables -> $3::text IS NULL AS from_default,
+                    COALESCE(stored.variables -> $3::text, role_default.default_value) AS role
+             FROM sessions AS session_row
+             LEFT JOIN session_variables AS stored ON stored.session_id = session_row.id
+             LEFT JOIN LATERAL (
+                 SELECT default_value FROM session_variable_defaults
+                 WHERE name = $3 AND enabled AND deleted_at IS NULL
+                   AND (project_id = session_row.project_id OR project_id IS NULL)
+                 ORDER BY project_id IS NULL LIMIT 1
+             ) AS role_default ON stored.variables -> $3::text IS NULL
+             WHERE session_row.id = $1 AND ($2::uuid IS NULL OR session_row.project_id = $2)",
+            &[&session_id, &project_id, &AGENT_TYPE],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let from_default: bool = row.try_get("from_default").map_err(DomainError::internal)?;
+    let role: Option<Value> = row.try_get("role").map_err(DomainError::internal)?;
+    Ok(Some(
+        role.map(|value| {
+            if from_default {
+                decode_default_value(value)
+            } else {
+                value
+            }
+        })
+        .filter(|value| !value.is_null()),
+    ))
+}
+
 /// The session's step variables over the defaults of its definition's current step workflow,
-/// or none without a step instance. A disabled instance reads its stored variables only.
+/// or none without a step instance or with a refused snapshot. A refused definition gives no
+/// defaults, and a disabled instance reads its stored variables only.
 pub async fn step_variables(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<Map<String, Value>>, TransactionError> {
-    let row = txn
-        .query_opt(
-            "SELECT i.variables, CASE WHEN i.enabled THEN (
-                 SELECT w.variables_json FROM agent_definitions d
-                 LEFT JOIN agent_step_workflows w ON w.agent_definition_id = d.id
-                 WHERE d.name = i.agent_name AND d.deleted_at IS NULL
-                   AND (d.project_id = s.project_id OR d.project_id IS NULL)
-                 ORDER BY d.project_id IS NULL LIMIT 1) END
-             FROM agent_step_instances i JOIN sessions s ON s.id = i.session_id
-             WHERE i.session_id = $1",
-            &[&session_id],
-        )
-        .await?;
-    Ok(row.map(|row| {
-        let mut variables = Map::new();
-        for column in [1, 0] {
-            if let Some(Value::Object(layer)) = row.get(column) {
-                variables.extend(layer);
-            }
-        }
-        variables
-    }))
+    let Some(policy) = step_policy(txn, session_id, true).await? else {
+        return Ok(None);
+    };
+    let Some((_, installed)) = policy.validated_workflows(session_id) else {
+        return Ok(None);
+    };
+    let mut variables = match installed.map(|mut workflow| workflow["variables"].take()) {
+        Some(Value::Object(defaults)) => defaults,
+        _ => Map::new(),
+    };
+    variables.extend(policy.variables);
+    Ok(Some(variables))
+}
+
+/// Why a step variable write was rolled back.
+#[derive(Debug, thiserror::Error)]
+enum StepWriteError {
+    #[error(transparent)]
+    Storage(#[from] TransactionError),
+    #[error("the stored step snapshot does not validate")]
+    RefusedSnapshot,
 }
 
 /// Writes one variable for `caller`. The answer is Python's tool result, refusals included.
+/// A step write under a refused snapshot stores nothing and answers an `Internal` error, where
+/// Python's tool raises.
 pub async fn set_variable(
     pool: &Pool,
     definitions: &dyn DefinitionCapabilities,
@@ -216,20 +269,33 @@ pub async fn set_variable(
             let updated = pool
                 .transaction(
                     Some(&StepInstanceMutation(target)),
-                    async |txn| -> Result<_, TransactionError> {
-                        txn.execute(
-                            "UPDATE agent_step_instances
-                             SET variables = COALESCE(variables, '{}'::jsonb) || $1,
-                                 updated_at = $2
-                             WHERE session_id = $3",
-                            &[&Value::Object(updates), &Utc::now(), &target],
-                        )
-                        .await
+                    async |txn| -> Result<_, StepWriteError> {
+                        let row = txn
+                            .query_opt(
+                                "UPDATE agent_step_instances
+                                 SET variables = COALESCE(variables, '{}'::jsonb) || $1,
+                                     updated_at = $2
+                                 WHERE session_id = $3
+                                 RETURNING snapshot_json",
+                                &[&Value::Object(updates), &Utc::now(), &target],
+                            )
+                            .await?;
+                        let Some(row) = row else {
+                            return Ok(false);
+                        };
+                        if snapshot_workflow(&row.get(0)).is_none() {
+                            tracing::warn!(
+                                session_id = %target,
+                                "Refusing a step variable write under an invalid step instance snapshot"
+                            );
+                            return Err(StepWriteError::RefusedSnapshot);
+                        }
+                        Ok(true)
                     },
                 )
                 .await
                 .map_err(DomainError::internal)?;
-            if updated == 0 {
+            if !updated {
                 return Ok(failure("No agent-step instance found for session"));
             }
             Ok(json!({"success": true, "value": value, "scope": "step"}))

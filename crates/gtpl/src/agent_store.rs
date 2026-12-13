@@ -281,7 +281,8 @@ async fn reconcile(
     Ok(publication)
 }
 
-/// Writes, replaces or removes a definition's step-workflow child; true when it changed.
+/// Writes, replaces or removes a definition's step-workflow child; true when it changed. A
+/// program as a request sent it may lack `variables`, which are stored as `{}`.
 pub(crate) async fn write_child(
     txn: &Transaction<'_>,
     parent_id: &str,
@@ -297,7 +298,10 @@ pub(crate) async fn write_child(
         return Ok(deleted != 0);
     };
     let steps = workflow["steps"].to_string();
-    let variables = workflow["variables"].to_string();
+    let variables = match &workflow["variables"] {
+        Value::Null => "{}".to_owned(),
+        variables => variables.to_string(),
+    };
     let condition = workflow["exit_condition"].as_str();
     if let Some(existing) = txn
         .query_opt(

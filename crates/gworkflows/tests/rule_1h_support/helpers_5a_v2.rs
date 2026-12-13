@@ -11,7 +11,7 @@ use gobby_workflows::condition::helpers::sessions::{NamedDefinition, Reads};
 use gobby_workflows::condition::helpers::spawn::{self, SpawnError};
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, MessageRecord, QueryFuture, SessionQueries,
-    SessionRecord,
+    SessionRecord, SessionRole,
 };
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
@@ -138,8 +138,8 @@ fn helper_failure(error: HelperError) -> Failure {
     }
 }
 
-struct Scripted<'s> {
-    seam: Seam<'s>,
+pub(super) struct Scripted<'s> {
+    pub(super) seam: Seam<'s>,
 }
 
 impl Scripted<'_> {
@@ -215,6 +215,14 @@ impl SessionQueries for Scripted<'_> {
         )
     }
 
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        self.ask(
+            "has_pending_stop_signal",
+            json!({"session_id": session_id}),
+            |reply| reply.as_bool().expect("scripted boolean"),
+        )
+    }
+
     fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64> {
         self.ask(
             "pending_message_count",
@@ -223,9 +231,12 @@ impl SessionQueries for Scripted<'_> {
         )
     }
 
-    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<Value>> {
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
         self.ask("role", json!({"session_id": session_id}), |reply| {
-            (!reply.is_null()).then_some(reply)
+            if reply == json!({"unavailable": true}) {
+                return SessionRole::Unavailable;
+            }
+            SessionRole::Admitted((!reply.is_null()).then_some(reply))
         })
     }
 

@@ -15,7 +15,7 @@ use gobby_workflows::engine::compiled::{
 };
 pub use gobby_workflows::engine::pass::BlockGate;
 use gobby_workflows::engine::pass::{
-    HelperHost, Outcome as EngineOutcome, PassDriver, PassInput as EnginePassInput,
+    HelperContext, HelperHost, Outcome as EngineOutcome, PassDriver, PassInput as EnginePassInput,
 };
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::HookResponse;
@@ -157,6 +157,7 @@ pub fn subject() -> impl RulePass {
 }
 
 const FIXTURE_READ: &str = "fixture_read";
+const FIXTURE_READ_CURRENT: &str = "fixture_read_current";
 
 struct EngineRulePass {
     driver: PassDriver,
@@ -220,11 +221,33 @@ impl CompiledRuleSource for RepositorySource<'_> {
 struct FixtureHost(Option<HelperError>);
 
 impl HelperHost for FixtureHost {
-    fn has_function(&self, name: &str) -> bool {
-        name == FIXTURE_READ
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
     }
 
-    fn call<'a>(&'a self, name: &'a str, _args: Args) -> HelperFuture<'a> {
+    fn has_function(&self, name: &str) -> bool {
+        matches!(name, FIXTURE_READ | FIXTURE_READ_CURRENT)
+    }
+
+    fn call<'a>(
+        &'a self,
+        context: HelperContext<'a>,
+        name: &'a str,
+        args: Args,
+    ) -> HelperFuture<'a> {
+        if name == FIXTURE_READ_CURRENT {
+            return Box::pin(async move {
+                tokio::task::yield_now().await;
+                let [ConditionValue::Str(key)] = args.positional.as_slice() else {
+                    return Err(HelperError::Exception);
+                };
+                let value = context
+                    .variables
+                    .get(key.as_ref())
+                    .ok_or(HelperError::Exception)?;
+                ConditionValue::from_json(value).map_err(|_| HelperError::Exception)
+            });
+        }
         let result = match (name, self.0) {
             (FIXTURE_READ, Some(error)) => Err(error),
             (FIXTURE_READ, None) => Ok(ConditionValue::Bool(true)),
@@ -294,6 +317,7 @@ impl RulePass for EngineRulePass {
         let pass_input = EnginePassInput {
             event: input.event,
             project_id: project_id(input),
+            project_path: None,
             data: &input.data,
             metadata: &input.metadata,
             variables: &input.variables,

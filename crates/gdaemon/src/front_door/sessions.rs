@@ -18,6 +18,7 @@ use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
 use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
+use gobby_templates::{DefinitionUnread, enabled_definition};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -72,15 +73,15 @@ struct InstalledDefinitions {
 }
 
 impl DefinitionCapabilities for InstalledDefinitions {
-    /// A project's definition replaces the global one of its name, even when it is disabled.
-    /// Capabilities that are not a list of texts grant nothing.
+    /// A project's definition replaces the global one of its name, even when it is disabled or
+    /// invalid. Only a definition that is valid as a whole grants anything.
     fn holds<'a>(
         &'a self,
         session_id: Uuid,
         capability: &'a str,
     ) -> BoxFut<'a, Result<bool, DomainError>> {
         Box::pin(async move {
-            let granted = self
+            let seat = self
                 .pool
                 .transaction(None, async |tx| -> Result<_, SessionVariableError> {
                     let role = match stored_or_default(tx, session_id, "_agent_type").await? {
@@ -89,23 +90,27 @@ impl DefinitionCapabilities for InstalledDefinitions {
                     };
                     let row = tx
                         .query_opt(
-                            "SELECT d.enabled, d.definition_json -> 'capabilities'
-                             FROM agent_definitions d JOIN sessions s ON s.id = $1
-                             WHERE d.name = $2 AND d.deleted_at IS NULL
-                               AND (d.project_id = s.project_id OR d.project_id IS NULL)
-                             ORDER BY d.project_id IS NULL LIMIT 1",
-                            &[&session_id, &role],
+                            "SELECT project_id FROM sessions WHERE id = $1",
+                            &[&session_id],
                         )
                         .await?;
-                    Ok(row.filter(|row| row.get(0)).and_then(|row| row.get(1)))
+                    Ok(row.map(|row| (role, row.get::<_, Uuid>(0))))
                 })
                 .await
                 .map_err(DomainError::internal)?;
-            let Some(Value::Array(granted)) = granted else {
+            let Some((role, project_id)) = seat else {
                 return Ok(false);
             };
-            Ok(granted.iter().all(Value::is_string)
-                && granted.iter().any(|name| name == "*" || name == capability))
+            match enabled_definition(&self.pool, &role, project_id).await {
+                Ok(definition) => {
+                    Ok(definition.is_some_and(|definition| definition.holds(capability)))
+                }
+                Err(DefinitionUnread::Invalid) => {
+                    tracing::warn!(%session_id, "invalid active agent definition");
+                    Ok(false)
+                }
+                Err(error) => Err(DomainError::internal(error)),
+            }
         })
     }
 }

@@ -56,6 +56,7 @@ pub(crate) mod mid_spawn;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;
+pub mod pydantic_int;
 pub mod pyyaml;
 pub mod session_credential;
 pub mod startup_step;
@@ -128,6 +129,8 @@ pub mod capability_token;
 #[cfg(feature = "route-family")]
 pub mod family;
 #[cfg(feature = "route-family")]
+pub mod periodic;
+#[cfg(feature = "route-family")]
 pub mod recovery_step;
 #[cfg(feature = "route-family")]
 pub mod route_family;
@@ -136,6 +139,9 @@ pub mod session_ref;
 
 #[cfg(any(test, feature = "vite-process"))]
 pub mod vite_process;
+
+#[cfg(feature = "webhook-transport")]
+pub mod webhook_transport;
 
 #[cfg(test)]
 pub(crate) mod test_http;

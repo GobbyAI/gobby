@@ -212,6 +212,7 @@ pub(super) async fn check_cap(
         .await
         .map_err(|error| match error {
             PublishError::RegexCap(message) => CapFailure::Refused(message),
+            error @ PublishError::CapNotJson => CapFailure::Refused(error.to_string()),
             PublishError::Pool(error) => CapFailure::Store(error),
             PublishError::Database(error) => CapFailure::Store(TransactionError::Server(error)),
         })

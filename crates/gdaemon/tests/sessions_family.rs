@@ -1597,6 +1597,255 @@ fn variable_gate_refuses_each_python_branch() -> anyhow::Result<()> {
     })
 }
 
+const HOLDER: &str = "fixture-definition-holder";
+const HOLDER_DEFINITION: &str = "33000000-0000-4000-8000-000000000001";
+
+/// A spawned session on step `wait` whose role is [`HOLDER`], with no definition installed.
+async fn seed_holder(client: &tokio_postgres::Client) -> anyhow::Result<()> {
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+             VALUES ('{SESSION}', 'definition-holder', '{MACHINE}', 'codex', '{PROJECT}', 1),
+                    ('{RUN}', 'definition-parent', '{MACHINE}', 'codex', '{PROJECT}', 2);
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     agent_name, provider, prompt, status)
+             VALUES ('{RUN}', '{MACHINE}', '{RUN}', '{SESSION}', '{HOLDER}', 'codex', 'fixture', 'running');
+             UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';
+             INSERT INTO session_variables (session_id, variables)
+             VALUES ('{SESSION}', '{{\"_agent_type\":\"{HOLDER}\"}}');
+             INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
+                                               variables, snapshot_json)
+             VALUES (gen_random_uuid(), '{SESSION}', '{HOLDER}', 'wait',
+                     '{{\"phase\":\"wait\"}}', '{{\"steps\":[{{\"name\":\"wait\"}}]}}');"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Installs one project definition for [`HOLDER`] in place of every other one. A null change
+/// removes the key.
+async fn install_holder(
+    client: &tokio_postgres::Client,
+    capability: &str,
+    changes: Value,
+    steps: Option<Value>,
+) -> anyhow::Result<()> {
+    let mut definition = json!({
+        "name": HOLDER,
+        "prompts": {"agent": "Fixture"},
+        "workflows": {"rule_selectors": {"include": []}},
+        "capabilities": [capability],
+    });
+    let fields = definition.as_object_mut().expect("a definition object");
+    for (key, value) in changes.as_object().expect("changed keys") {
+        if value.is_null() {
+            fields.remove(key);
+        } else {
+            fields.insert(key.clone(), value.clone());
+        }
+    }
+    client
+        .batch_execute("DELETE FROM agent_step_workflows; DELETE FROM agent_definitions;")
+        .await?;
+    client
+        .execute(
+            "INSERT INTO agent_definitions (id, project_id, name, definition_json)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4)",
+            &[&HOLDER_DEFINITION, &PROJECT, &HOLDER, &definition],
+        )
+        .await?;
+    if let Some(steps) = steps {
+        client
+            .execute(
+                "INSERT INTO agent_step_workflows (id, agent_definition_id, steps_json)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2)",
+                &[&HOLDER_DEFINITION, &steps],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Python's `session_has_capability` answer for each stored definition
+/// (`agent_resolver.py:22-51`, over the row `AgentDefinitionRow.from_row` reads).
+#[test]
+fn only_a_valid_definition_holds_its_capabilities() -> anyhow::Result<()> {
+    use gobby_sessions::SessionsHost;
+
+    const GRANT: &str = "write_session_variables";
+    with_sessions_hub(async |_, pool, _, _| {
+        let client = pool.get().await?;
+        seed_holder(&client).await?;
+        let home = tempfile::tempdir()?;
+        let auth = AuthState::new(
+            "fixture-backend-proof".into(),
+            Some(Arc::new(FixtureKey)),
+            home.path().join("bootstrap.yaml"),
+        )?;
+        let mut state =
+            FrontDoorState::new("127.0.0.1:9".parse()?, BackendState::Down, Arc::new(auth));
+        state.context = context(home.path(), Arc::clone(pool), Extensions::default());
+        let definitions = state.definitions().expect("the installed definitions");
+
+        let mut held = Vec::new();
+        let mut expected = Vec::new();
+        for (label, changes, steps, holds) in [
+            ("valid", json!({}), None, true),
+            ("wildcard", json!({"capabilities": ["*"]}), None, true),
+            ("no name", json!({"name": null}), None, true),
+            ("other name", json!({"name": "fixture-other"}), None, true),
+            ("number name", json!({"name": 1}), None, true),
+            ("empty provider", json!({"provider": ""}), None, true),
+            ("top-level steps", json!({"steps": []}), None, true),
+            ("empty skills", json!({"skills": {}}), None, true),
+            ("unknown key", json!({"fixture": true}), None, true),
+            (
+                "terminal backend",
+                json!({"terminal_backend": "fixture"}),
+                None,
+                true,
+            ),
+            (
+                "valid step",
+                json!({}),
+                Some(json!([{"name": "wait"}])),
+                true,
+            ),
+            ("no prompts", json!({"prompts": null}), None, false),
+            (
+                "no agent prompt",
+                json!({"prompts": {"persona": "Fixture"}}),
+                None,
+                false,
+            ),
+            ("no workflows", json!({"workflows": null}), None, false),
+            ("number version", json!({"version": 1}), None, false),
+            ("number description", json!({"description": 1}), None, false),
+            ("isolation", json!({"isolation": "none"}), None, false),
+            ("goal", json!({"goal": "Fixture"}), None, false),
+            (
+                "filled skills",
+                json!({"skills": {"fixture": true}}),
+                None,
+                false,
+            ),
+            ("idle limit", json!({"idle_ttl_seconds": 60}), None, false),
+            (
+                "number capability",
+                json!({"capabilities": [GRANT, 1]}),
+                None,
+                false,
+            ),
+            (
+                "wildcard and name",
+                json!({"capabilities": ["*", GRANT]}),
+                None,
+                false,
+            ),
+            (
+                "invalid wildcard",
+                json!({"capabilities": ["*"], "version": 1}),
+                None,
+                false,
+            ),
+            ("unnamed step", json!({}), Some(json!([{}])), false),
+            ("no steps", json!({}), Some(json!([])), false),
+        ] {
+            install_holder(&client, GRANT, changes, steps).await?;
+            if definitions.holds(SESSION.parse()?, GRANT).await? {
+                held.push(label);
+            }
+            if holds {
+                expected.push(label);
+            }
+        }
+
+        // An invalid or disabled project definition still hides a valid global one.
+        install_holder(&client, GRANT, json!({"version": 1}), None).await?;
+        client
+            .execute(
+                "INSERT INTO agent_definitions (id, name, definition_json)
+                 SELECT gen_random_uuid(), name, definition_json - 'version'
+                 FROM agent_definitions",
+                &[],
+            )
+            .await?;
+        if definitions.holds(SESSION.parse()?, GRANT).await? {
+            held.push("global definition behind an invalid one");
+        }
+        client
+            .batch_execute(
+                "UPDATE agent_definitions
+                 SET enabled = false, definition_json = definition_json - 'version'
+                 WHERE project_id IS NOT NULL;",
+            )
+            .await?;
+        if definitions.holds(SESSION.parse()?, GRANT).await? {
+            held.push("global definition behind a disabled one");
+        }
+        client
+            .batch_execute("DELETE FROM agent_definitions WHERE project_id IS NOT NULL;")
+            .await?;
+        if definitions.holds(SESSION.parse()?, GRANT).await? {
+            held.push("global definition");
+        }
+        expected.push("global definition");
+        client
+            .batch_execute("UPDATE agent_definitions SET enabled = false;")
+            .await?;
+        if definitions.holds(SESSION.parse()?, GRANT).await? {
+            held.push("disabled definition");
+        }
+
+        assert_eq!(held, expected);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_invalid_definition_permits_no_variable_write() -> anyhow::Result<()> {
+    const ROWS: &str = "SELECT (SELECT variables FROM session_variables),
+                               (SELECT variables FROM agent_step_instances)";
+    with_sessions_hub(async |door, pool, agent, _| {
+        let client = pool.get().await?;
+        seed_holder(&client).await?;
+        let refusal = json!({
+            "success": false,
+            "error": format!(
+                "Rule enforced by Gobby: [native-variable-authority]\nThe calling definition for \
+                 session {SESSION} does not grant write_session_variables."
+            ),
+        });
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (capability, name, scope) in [
+            ("write_session_variables", "synthetic_flag", "session"),
+            ("write_own_step_phase", "phase", "step"),
+        ] {
+            install_holder(&client, capability, json!({"version": 1}), None).await?;
+            let before = client.query_one(ROWS, &[]).await?;
+            let request = json!({"request": {
+                "method": "POST",
+                "path": format!("/api/sessions/{SESSION}/variables/set"),
+                "headers": {
+                    "x-gobby-caller-project-id": PROJECT,
+                    "x-gobby-session-id": SESSION,
+                    "x-gobby-agent-run-id": RUN,
+                },
+                "body": {"name": name, "value": "next", "scope": scope},
+            }});
+            let answer = elected_request(door, &request, Some(("authorization", agent))).await;
+            let after = client.query_one(ROWS, &[]).await?;
+            let unchanged = (0..2)
+                .all(|column| before.get::<_, Value>(column) == after.get::<_, Value>(column));
+            answers.push((capability, answer, unchanged));
+            expected.push((capability, (200, refusal.clone()), true));
+        }
+        assert_eq!(answers, expected);
+        Ok(())
+    })
+}
+
 #[test]
 fn variables_match_coercion_defaults_and_task_refs() -> anyhow::Result<()> {
     const ROLE: &str = "fixture-variable-defaults";
