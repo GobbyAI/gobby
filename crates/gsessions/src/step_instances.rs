@@ -43,8 +43,11 @@ pub struct ActiveStepInstance {
 /// An enabled instance with its workflows as stored.
 #[derive(PartialEq, Eq)]
 pub struct StoredStepPolicy {
+    pub id: Uuid,
     pub agent_name: String,
     pub current_step: Option<String>,
+    pub step_entered_at: Option<DateTime<Utc>>,
+    pub total_action_count: i32,
     pub variables: Map<String, Value>,
     pub snapshot: Value,
     pub installed: Option<Value>,
@@ -57,8 +60,11 @@ impl fmt::Debug for StoredStepPolicy {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("StoredStepPolicy")
+            .field("id", &self.id)
             .field("agent_name", &self.agent_name)
             .field("current_step", &self.current_step)
+            .field("step_entered_at", &self.step_entered_at)
+            .field("total_action_count", &self.total_action_count)
             .field("variables", &self.variables)
             .field("snapshot", &self.snapshot)
             .field("installed", &self.installed)
@@ -292,6 +298,17 @@ pub async fn stored_step_policy(
     step_policy(txn, session_id, false).await
 }
 
+/// Replace the variables of the session's instance. The caller must hold the session's
+/// `StepInstanceMutation` lock in `txn` from before it read them until this save. Returns whether
+/// the session has an instance.
+pub async fn save_step_variables(
+    _txn: &Transaction<'_>,
+    _session_id: Uuid,
+    _variables: &Map<String, Value>,
+) -> Result<bool, TransactionError> {
+    Ok(false)
+}
+
 /// The stored policy of the session's instance. A disabled one has no installed workflow, because
 /// Python does not resolve its definition (`src/gobby/workflows/step_instances.py:214-216`).
 pub(crate) async fn step_policy(
@@ -307,8 +324,11 @@ pub(crate) async fn step_policy(
 
 fn row_policy(row: &Row, session_id: Uuid) -> Result<StoredStepPolicy, RowError> {
     Ok(StoredStepPolicy {
+        id: Uuid::nil(),
         agent_name: row.try_get("agent_name")?,
         current_step: row.try_get("current_step")?,
+        step_entered_at: None,
+        total_action_count: 0,
         variables: instance_variables(row, session_id)?,
         snapshot: row.try_get("snapshot")?,
         installed: row.try_get("installed")?,

@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::denial_count::CountedRun;
 use super::driver::DriverError;
 use super::lifecycle::read_error;
 use super::step_tools::{ActiveStep, BoundTask, StepRules, ToolList};
@@ -123,6 +124,17 @@ pub async fn bound_task(
     session_id: Uuid,
 ) -> Result<Option<BoundTask>, DriverError> {
     newest_run_task(txn, session_id).await.map_err(read_error)
+}
+
+/// The run whose denials are counted: the newest queued, pending or running agent run that names
+/// the session as its child, with the step its instance is on. `None` without a run or without a
+/// step, and when the instance's stored snapshot does not validate
+/// (`enforcement_checks.py:233-243`, `step_instances.py:164-178`).
+pub async fn counted_run(
+    _txn: &Transaction<'_>,
+    _session_id: Uuid,
+) -> Result<Option<CountedRun>, DriverError> {
+    Ok(None)
 }
 
 /// The ID of the task a short reference names in a live project, which is given by ID or by name.

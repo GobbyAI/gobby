@@ -6,8 +6,9 @@ pub mod step_state_fixtures;
 mod support;
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_workflows::engine::denial_count::CountedRun;
 use gobby_workflows::engine::driver::DriverError;
-use gobby_workflows::engine::step_reads::{active_step, bound_task, task_id};
+use gobby_workflows::engine::step_reads::{active_step, bound_task, counted_run, task_id};
 use gobby_workflows::engine::step_tools::{ActiveStep, BoundTask, StepRules, ToolList};
 use serde_json::{Map, Value, json};
 use step_state_fixtures::seed_step_fixture;
@@ -337,6 +338,20 @@ fn malformed_snapshot_is_a_typed_error() {
     });
 }
 
+async fn add_other_session(pool: &Pool) {
+    pool.get()
+        .await
+        .expect("fixture client")
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+             SELECT $1::text::uuid, 'other-fixture', machine_id, source, project_id, 2
+             FROM sessions WHERE id = $2::text::uuid",
+            &[&OTHER_SESSION.to_string(), &SESSION.to_string()],
+        )
+        .await
+        .expect("seed the other session");
+}
+
 /// The run's parent is the other one of `SESSION` and `OTHER_SESSION`.
 async fn add_run(pool: &Pool, number: u8, status: &str, child: Uuid, task: Option<Uuid>) {
     let parent = if child == SESSION {
@@ -371,16 +386,8 @@ async fn add_run(pool: &Pool, number: u8, status: &str, child: Uuid, task: Optio
 #[test]
 fn bound_task_is_the_newest_active_runs_task() {
     with_seat(async |pool| {
+        add_other_session(&pool).await;
         let client = pool.get().await.expect("fixture client");
-        client
-            .execute(
-                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
-                 SELECT $1::text::uuid, 'other-fixture', machine_id, source, project_id, 2
-                 FROM sessions WHERE id = $2::text::uuid",
-                &[&OTHER_SESSION.to_string(), &SESSION.to_string()],
-            )
-            .await
-            .expect("seed the other session");
         client
             .execute(
                 "INSERT INTO tasks (id, project_id, title, seq_num, path_cache,
@@ -466,6 +473,121 @@ fn bound_task_is_the_newest_active_runs_task() {
                 live(),
                 open(None),
                 Ok(None),
+            ]
+        );
+    });
+}
+
+/// enforcement_checks.py:206-243, _queries.py:529-537, _models.py:87-90, resume_metadata.py:87-99,
+/// step_instances.py:164-178. A time is spelled as Python's `isoformat()` spells it, because both
+/// daemons build the count's key from it.
+#[test]
+fn counted_run_is_the_newest_active_run_on_the_instances_step() {
+    with_seat(async |pool| {
+        add_other_session(&pool).await;
+        let client = pool.get().await.expect("fixture client");
+        let counted = async || {
+            let read: Result<Result<Option<CountedRun>, DriverError>, TransactionError> = pool
+                .transaction(None, async |txn| Ok(counted_run(txn, SESSION).await))
+                .await;
+            read.expect("the read's transaction commits")
+        };
+        let change = async |statement: &str| {
+            client
+                .batch_execute(statement)
+                .await
+                .expect("change the stored state");
+        };
+        let snapshot = json!({"steps": [{"name": "polish"}]});
+        store(&pool, Some("polish"), json!({}), snapshot).await;
+        change("UPDATE agent_step_instances SET total_action_count = 7").await;
+
+        let mut answers = vec![("no run", counted().await)];
+        add_run(&pool, 1, "running", SESSION, None).await;
+        answers.push(("a run", counted().await));
+        for (number, status, child) in [
+            (2, "success", SESSION),
+            (3, "running", OTHER_SESSION),
+            (4, "queued", SESSION),
+        ] {
+            add_run(&pool, number, status, child, None).await;
+        }
+        answers.push(("a newer run", counted().await));
+        for (name, statement) in [
+            (
+                "another mode",
+                r#"UPDATE agent_runs SET resume_metadata_json = '{"execution_mode": "autonomous"}'"#,
+            ),
+            (
+                "interactive as JSON text",
+                r#"UPDATE agent_runs
+                   SET resume_metadata_json = '"{\"execution_mode\": \"interactive\"}"'"#,
+            ),
+            (
+                "interactive",
+                r#"UPDATE agent_runs SET resume_metadata_json = '{"execution_mode": "interactive"}'"#,
+            ),
+            (
+                "whole seconds",
+                "UPDATE agent_step_instances SET step_entered_at = '2026-01-02T05:04:05+02:00'",
+            ),
+            (
+                "microseconds",
+                "UPDATE agent_step_instances SET step_entered_at = '2026-01-02T03:04:05.000120Z'",
+            ),
+            (
+                "an empty step",
+                "UPDATE agent_step_instances SET current_step = ''",
+            ),
+            (
+                "no step",
+                "UPDATE agent_step_instances SET current_step = NULL",
+            ),
+            (
+                "a disabled instance",
+                "UPDATE agent_step_instances SET current_step = 'polish', enabled = false",
+            ),
+            (
+                "a refused snapshot",
+                "UPDATE agent_step_instances SET enabled = true, snapshot_json = '{}'",
+            ),
+        ] {
+            change(statement).await;
+            answers.push((name, counted().await));
+        }
+
+        let run = |number: u128, interactive: bool, entered: Option<&str>| {
+            Ok(Some(CountedRun {
+                run_id: Uuid::from_u128(100 + number).to_string(),
+                interactive,
+                instance_id: Uuid::from_u128(46).to_string(),
+                agent_name: AGENT.to_owned(),
+                step_name: "polish".to_owned(),
+                step_entered_at: entered.map(str::to_owned),
+                total_action_count: 7,
+            }))
+        };
+        assert_eq!(
+            answers,
+            [
+                ("no run", Ok(None)),
+                ("a run", run(1, false, None)),
+                ("a newer run", run(4, false, None)),
+                ("another mode", run(4, false, None)),
+                ("interactive as JSON text", run(4, true, None)),
+                ("interactive", run(4, true, None)),
+                (
+                    "whole seconds",
+                    run(4, true, Some("2026-01-02T03:04:05+00:00"))
+                ),
+                (
+                    "microseconds",
+                    run(4, true, Some("2026-01-02T03:04:05.000120+00:00"))
+                ),
+                ("an empty step", Ok(None)),
+                ("no step", Ok(None)),
+                ("a disabled instance", Ok(None)),
+                ("a refused snapshot", Ok(None)),
             ]
         );
     });
