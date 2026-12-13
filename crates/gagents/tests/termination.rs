@@ -11,8 +11,12 @@ use gobby_agents::retry::{
 };
 use gobby_agents::runs::{
     RunReadError, RunStatus, TerminalAction,
-    completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult},
+    completion::{
+        CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult, ExitFacts,
+        compose_exit,
+    },
 };
+use gobby_agents::structured_end::{ClaimRelease, StructuredEnd, end_structured_run};
 use gobby_agents::termination::{
     CaptureState, EndedRunAction, EndedRunOutcome, EndedSessionRun, IntentOutcome,
     SandboxViolations, TerminalCapture, TerminationIntent, record_termination_intent,
@@ -3310,4 +3314,836 @@ fn candidates_are_this_machines_unfinished_terminations() {
     ];
     assert_eq!(all, expected);
     assert_eq!(first, expected[..2]);
+}
+
+const REMEDIATION: &str =
+    "Commit or revert attributed dirty paths before treating this run as complete.";
+const CLOSE_DETAILS: &str =
+    "Task completion: task=#7; closed_at=2026-01-01T00:00:00+00:00; commit_sha=<none>";
+const TASK: Uuid = Uuid::from_u128(901);
+
+fn composed(run_id: Uuid, status: &str) -> ComposedResult {
+    ComposedResult {
+        status: status.to_owned(),
+        run_id,
+        dirty_paths: None,
+        terminal_reason: None,
+        incomplete_step: None,
+        remediation: None,
+        signoff_message: None,
+        error: None,
+    }
+}
+
+fn paths(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|path| (*path).to_owned()).collect()
+}
+
+/// What a waiter's side sees, in order, each with the run's committed status at that moment.
+#[derive(Debug, PartialEq, Eq)]
+enum TailStep {
+    Release {
+        task_id: Uuid,
+        owner: Uuid,
+        stored_status: Option<String>,
+    },
+    HandOff(Delivery),
+}
+
+/// Records the claim release and the hand-off of one run.
+struct Tail {
+    observer: Pool,
+    run_id: Uuid,
+    steps: Mutex<Vec<TailStep>>,
+    release_fails: bool,
+    admission_closed: bool,
+}
+
+impl Tail {
+    async fn stored_status(&self) -> Option<String> {
+        read_row(&self.observer, self.run_id)
+            .await
+            .and_then(|row| row["status"].as_str().map(str::to_owned))
+    }
+
+    fn push(&self, step: TailStep) {
+        self.steps.lock().expect("tail recorder").push(step);
+    }
+}
+
+impl ClaimRelease for Tail {
+    fn release_claim(&self, task_id: Uuid, owner: Uuid) -> BoxFut<'_, Result<(), EffectFailure>> {
+        Box::pin(async move {
+            let stored_status = self.stored_status().await;
+            self.push(TailStep::Release {
+                task_id,
+                owner,
+                stored_status,
+            });
+            if self.release_fails {
+                Err(host_failure())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+impl CompletionDelivery for Tail {
+    fn deliver_completion(
+        &self,
+        handoff: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        Box::pin(async move {
+            let stored_status = self.stored_status().await;
+            self.push(TailStep::HandOff(Delivery {
+                handoff,
+                stored_status,
+            }));
+            if self.admission_closed {
+                Err(CompletionRefusal::AdmissionClosed)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+impl Fixture {
+    /// Gives the run a task. Each call needs its own task id.
+    fn seed_task(&self, run_id: Uuid, task_id: Uuid) {
+        self.change_binding(&format!(
+            "INSERT INTO tasks (id, project_id, title, seq_num) VALUES
+               ('{task_id}', '10000000-0000-0000-0000-000000000001', 'Synthetic task', {})",
+            task_id.as_u128()
+        ));
+        self.change_binding(&format!(
+            "UPDATE agent_runs SET task_id = '{task_id}' WHERE id = '{run_id}'"
+        ));
+    }
+}
+
+fn structured(run_id: Uuid, exit: ExitFacts<'_>) -> StructuredEnd<'_> {
+    StructuredEnd {
+        run_id,
+        exit,
+        close_details: None,
+        counters: [7, 3],
+        sandbox_violations: None,
+        held_terminals: &[],
+    }
+}
+
+type StructuredOutcome = (Result<EndedRun, StopFailure>, Vec<TailStep>);
+
+/// Ends the run on an armed pool. `refused` is whether the release fails and whether delivery
+/// admission is closed.
+fn end_structured(
+    fixture: &Fixture,
+    terminal: Option<&FakeTerminal>,
+    request: &StructuredEnd<'_>,
+    refused: [bool; 2],
+) -> StructuredOutcome {
+    runtime().block_on(async {
+        let pool = fixture.armed_pool("gobby-gdaemon-structured-end-candidate");
+        let [release_fails, admission_closed] = refused;
+        let tail = Tail {
+            observer: fixture.pool("gobby-gdaemon-structured-end-observer"),
+            run_id: request.run_id,
+            steps: Mutex::new(Vec::new()),
+            release_fails,
+            admission_closed,
+        };
+        let outcome = end_structured_run(
+            &pool,
+            terminal.map(|terminal| terminal as &dyn RunTerminal),
+            &tail,
+            &tail,
+            ignore_transitions(),
+            request,
+        )
+        .await;
+        (outcome, tail.steps.into_inner().expect("tail recorder"))
+    })
+}
+
+fn released(run_id: Uuid, task_id: Uuid) -> TailStep {
+    TailStep::Release {
+        task_id,
+        owner: session_for(run_id),
+        stored_status: Some("success".to_owned()),
+    }
+}
+
+/// The composed completion, handed off while the run holds `stored_status`.
+fn handed_off(result: ComposedResult, message: String, stored_status: &str) -> TailStep {
+    TailStep::HandOff(Delivery {
+        handoff: CompletionHandoff::Composed {
+            run_id: result.run_id,
+            result: Some(result),
+            message,
+        },
+        stored_status: Some(stored_status.to_owned()),
+    })
+}
+
+fn clean_message(run_id: Uuid) -> String {
+    format!("Agent {run_id} completed; dirty_paths=[]")
+}
+
+/// A clean exit's facts and the result its waiters get.
+fn clean_exit(run_id: Uuid) -> (ExitFacts<'static>, ComposedResult) {
+    let facts = ExitFacts {
+        dirty_paths: Some(&[]),
+        ..ExitFacts::default()
+    };
+    let result = ComposedResult {
+        dirty_paths: Some(Vec::new()),
+        ..composed(run_id, "success")
+    };
+    (facts, result)
+}
+
+const ENDED_HERE: EndedRun = EndedRun {
+    status: RunStatus::Success,
+    ended_here: true,
+    effect: StopEffect::Killed,
+};
+
+/// `agent_exit_public_status` and `build_agent_exit_notification` in
+/// `src/gobby/agents/run_completion.py:151-208`.
+#[test]
+fn exit_facts_compose_the_waiters_result() {
+    let dirty = paths(&["src/a b.py", "docs/caf\u{e9}\"\u{1f600}\u{7f}.md"]);
+    let dirty_json = r#"["src/a b.py","docs/caf\u00e9\"\ud83d\ude00\u007f.md"]"#;
+    let exits = [
+        (
+            "a blocker outranks an early exit and dirty paths",
+            ExitFacts {
+                blocker_handed_off: true,
+                early_exit_step: Some("review"),
+                dirty_paths: Some(&dirty),
+                signoff: Some("approved"),
+            },
+            ComposedResult {
+                dirty_paths: Some(dirty.clone()),
+                terminal_reason: Some("task_blocker".to_owned()),
+                signoff_message: Some("approved".to_owned()),
+                ..composed(RUN, "blocked")
+            },
+            format!("Agent {RUN} completed; dirty_paths={dirty_json}"),
+        ),
+        (
+            "an early exit names its step",
+            ExitFacts {
+                early_exit_step: Some("review"),
+                dirty_paths: Some(&dirty),
+                ..ExitFacts::default()
+            },
+            ComposedResult {
+                dirty_paths: Some(dirty.clone()),
+                terminal_reason: Some("early_exit".to_owned()),
+                incomplete_step: Some("review".to_owned()),
+                ..composed(RUN, "incomplete")
+            },
+            format!("Agent {RUN} completed; dirty_paths={dirty_json}"),
+        ),
+        (
+            "dirty paths alone ask for remediation",
+            ExitFacts {
+                early_exit_step: Some(""),
+                dirty_paths: Some(&dirty),
+                ..ExitFacts::default()
+            },
+            ComposedResult {
+                dirty_paths: Some(dirty.clone()),
+                remediation: Some(REMEDIATION.to_owned()),
+                ..composed(RUN, "incomplete")
+            },
+            format!(
+                "Agent {RUN} left attributed dirty paths; {REMEDIATION} dirty_paths={dirty_json}"
+            ),
+        ),
+        (
+            "a clean run",
+            ExitFacts {
+                dirty_paths: Some(&[]),
+                signoff: Some(""),
+                ..ExitFacts::default()
+            },
+            ComposedResult {
+                dirty_paths: Some(Vec::new()),
+                ..composed(RUN, "success")
+            },
+            clean_message(RUN),
+        ),
+        (
+            "unread paths",
+            ExitFacts::default(),
+            composed(RUN, "success"),
+            format!("Agent {RUN} completed; dirty_paths=null"),
+        ),
+    ];
+    for (name, facts, result, message) in exits {
+        assert_eq!(compose_exit(RUN, &facts), (result, message), "{name}");
+    }
+}
+
+/// `_complete_self_terminated_run` in `src/gobby/mcp_proxy/tools/agents_termination.py:84-233`.
+/// The two runs carry every field between them.
+#[test]
+fn structured_end_delivers_full_result() {
+    let fixture = Fixture::new();
+    let dirty = paths(&["src/left.py"]);
+    let second = Uuid::from_u128(402);
+    let signoff = Some("approved with notes");
+    let early = ExitFacts {
+        early_exit_step: Some("review"),
+        dirty_paths: Some(&dirty),
+        signoff,
+        ..ExitFacts::default()
+    };
+    let unfinished = ExitFacts {
+        early_exit_step: None,
+        ..early
+    };
+    let mut actual = Vec::new();
+    for (run_id, facts) in [(RUN, early), (second, unfinished)] {
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
+        let terminal = FakeTerminal::live();
+        let ended = end_structured(
+            &fixture,
+            Some(&terminal),
+            &structured(run_id, facts),
+            [false, false],
+        );
+        let states = [
+            fixture.stored(TERMINAL_ROW, terminal_for(run_id))["state"].take(),
+            fixture.stored(SESSION_ROW, session_for(run_id))["status"].take(),
+        ];
+        actual.push((ended, stored_run(&fixture, run_id), states));
+    }
+    fixture.teardown();
+    let results = [
+        (
+            ComposedResult {
+                dirty_paths: Some(dirty.clone()),
+                terminal_reason: Some("early_exit".to_owned()),
+                incomplete_step: Some("review".to_owned()),
+                signoff_message: signoff.map(str::to_owned),
+                ..composed(RUN, "incomplete")
+            },
+            format!("Agent {RUN} completed; dirty_paths=[\"src/left.py\"]"),
+        ),
+        (
+            ComposedResult {
+                dirty_paths: Some(dirty.clone()),
+                remediation: Some(REMEDIATION.to_owned()),
+                signoff_message: signoff.map(str::to_owned),
+                ..composed(second, "incomplete")
+            },
+            format!(
+                "Agent {second} left attributed dirty paths; {REMEDIATION} \
+                 dirty_paths=[\"src/left.py\"]"
+            ),
+        ),
+    ];
+    for (((outcome, steps), run, states), (result, message)) in actual.into_iter().zip(results) {
+        assert_done(&outcome, &ENDED_HERE);
+        assert_eq!(steps, [handed_off(result, message, "success")]);
+        assert_eq!(run["status"], json!("success"));
+        assert_eq!(run["error"], Value::Null);
+        assert_eq!(run["result"], json!(STORED_RESULT));
+        assert_eq!(
+            [&run["tool_calls_count"], &run["turns_used"]],
+            [&json!(7), &json!(3)]
+        );
+        assert_eq!(states, [json!("exited"), json!("expired")]);
+    }
+}
+
+/// `src/gobby/mcp_proxy/tools/agents_termination.py:123-133` stores the composed reason.
+#[test]
+fn a_structured_end_stores_the_composed_reason() {
+    let fixture = Fixture::new();
+    let dirty = paths(&["src/left.py"]);
+    let exits = [
+        (
+            ExitFacts {
+                blocker_handed_off: true,
+                ..ExitFacts::default()
+            },
+            json!("task_blocker"),
+        ),
+        (
+            ExitFacts {
+                early_exit_step: Some("review"),
+                ..ExitFacts::default()
+            },
+            json!("early_exit"),
+        ),
+        (
+            ExitFacts {
+                dirty_paths: Some(&dirty),
+                ..ExitFacts::default()
+            },
+            Value::Null,
+        ),
+        (clean_exit(RUN).0, Value::Null),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, (facts, reason)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(exits) {
+        fixture.seed_run(run_id, "running", None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET terminal_reason = 'early_exit' WHERE id = '{run_id}'"
+        ));
+        let (outcome, _) = end_structured(
+            &fixture,
+            Some(&FakeTerminal::live()),
+            &structured(run_id, facts),
+            [false, false],
+        );
+        actual.push((reason, outcome, stored_run(&fixture, run_id)));
+    }
+    fixture.teardown();
+    for (reason, outcome, run) in actual {
+        assert_done(&outcome, &ENDED_HERE);
+        assert_eq!(run["terminal_reason"], reason);
+    }
+}
+
+/// `src/gobby/agents/run_completion.py:391-417`: the commit, then the claim release, then the
+/// hand-off. Refusing the hand-off undoes nothing.
+#[test]
+fn completion_follows_commit_even_when_parent_fails() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_task(RUN, TASK);
+    let (facts, result) = clean_exit(RUN);
+    let (outcome, steps) = end_structured(
+        &fixture,
+        Some(&FakeTerminal::live()),
+        &structured(RUN, facts),
+        [false, true],
+    );
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert_done(&outcome, &ENDED_HERE);
+    assert_eq!(
+        steps,
+        [
+            released(RUN, TASK),
+            handed_off(result, clean_message(RUN), "success"),
+        ]
+    );
+    assert_eq!(run["status"], json!("success"));
+}
+
+/// Python delivers nothing when the release raises (`src/gobby/agents/run_completion.py:391-408`).
+/// Here the waiters still hear of the ended run.
+#[test]
+fn a_failed_claim_release_still_hands_off() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_task(RUN, TASK);
+    let (facts, result) = clean_exit(RUN);
+    let (outcome, steps) = end_structured(
+        &fixture,
+        Some(&FakeTerminal::live()),
+        &structured(RUN, facts),
+        [true, false],
+    );
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert_done(&outcome, &ENDED_HERE);
+    assert_eq!(
+        steps,
+        [
+            released(RUN, TASK),
+            handed_off(result, clean_message(RUN), "success"),
+        ]
+    );
+    assert_eq!(run["status"], json!("success"));
+}
+
+/// `src/gobby/agents/run_completion.py:391-398`.
+#[test]
+fn only_a_clean_success_with_a_task_and_a_session_releases_the_claim() {
+    let fixture = Fixture::new();
+    let dirty = paths(&["src/left.py"]);
+    let clean = clean_exit(RUN).0;
+    let unbind = "child_session_id = NULL";
+    let cases = [
+        ("clean", clean, None, true),
+        (
+            "blocked",
+            ExitFacts {
+                blocker_handed_off: true,
+                ..clean
+            },
+            None,
+            false,
+        ),
+        (
+            "early exit",
+            ExitFacts {
+                early_exit_step: Some("review"),
+                ..clean
+            },
+            None,
+            false,
+        ),
+        (
+            "dirty paths",
+            ExitFacts {
+                dirty_paths: Some(&dirty),
+                ..clean
+            },
+            None,
+            false,
+        ),
+        ("no task", clean, Some("task_id = NULL"), false),
+        ("no child session", clean, Some(unbind), false),
+    ];
+    let mut actual = Vec::new();
+    for (offset, (name, facts, change, releases)) in (0_u128..).zip(cases) {
+        let run_id = Uuid::from_u128(RUN.as_u128() + offset);
+        let task_id = Uuid::from_u128(TASK.as_u128() + offset);
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_task(run_id, task_id);
+        if let Some(change) = change {
+            fixture.change_binding(&format!(
+                "UPDATE agent_runs SET {change} WHERE id = '{run_id}'"
+            ));
+        }
+        let (outcome, steps) = end_structured(
+            &fixture,
+            Some(&FakeTerminal::live()),
+            &structured(run_id, facts),
+            [false, false],
+        );
+        let expected = releases.then(|| released(run_id, task_id));
+        actual.push((name, outcome, steps, expected));
+    }
+    fixture.teardown();
+    for (name, outcome, mut steps, release) in actual {
+        assert_done(&outcome, &ENDED_HERE);
+        assert!(matches!(steps.pop(), Some(TailStep::HandOff(_))), "{name}");
+        assert_eq!(steps, Vec::from_iter(release), "{name}");
+    }
+}
+
+/// `src/gobby/agents/run_completion.py:378-398`: the stored ending decides the status, the error
+/// and the claim, and every composed field stays.
+#[test]
+fn an_ending_stored_during_the_stop_is_still_handed_off() {
+    let fixture = Fixture::new();
+    let [second, third] = [402, 403].map(Uuid::from_u128);
+    let rivals = [
+        (RUN, RunStatus::Success, "success", "NULL, error = NULL"),
+        (
+            second,
+            RunStatus::Success,
+            "success",
+            "'task_completed', error = NULL",
+        ),
+        (
+            third,
+            RunStatus::Timeout,
+            "timeout",
+            "NULL, error = 'rival synthetic error'",
+        ),
+    ];
+    let mut actual = Vec::new();
+    for (offset, (run_id, status, text, reason)) in (0_u128..).zip(rivals) {
+        let task_id = Uuid::from_u128(TASK.as_u128() + offset);
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_task(run_id, task_id);
+        let terminal = FakeTerminal::live().meanwhile(
+            &fixture,
+            "stop",
+            format!(
+                "UPDATE agent_runs SET status = '{text}', terminal_reason = {reason},
+                     pending_terminal_action = NULL, completed_at = to_timestamp(42)
+                 WHERE id = '{run_id}'"
+            ),
+        );
+        let facts = ExitFacts {
+            signoff: Some("approved"),
+            ..clean_exit(run_id).0
+        };
+        let ended = end_structured(
+            &fixture,
+            Some(&terminal),
+            &structured(run_id, facts),
+            [false, false],
+        );
+        actual.push((status, ended, stored_run(&fixture, run_id)));
+    }
+    fixture.teardown();
+    let signed = |run_id| ComposedResult {
+        signoff_message: Some("approved".to_owned()),
+        ..clean_exit(run_id).1
+    };
+    let failed = ComposedResult {
+        status: "timeout".to_owned(),
+        error: Some("rival synthetic error".to_owned()),
+        ..signed(third)
+    };
+    let expected = [
+        vec![
+            released(RUN, TASK),
+            handed_off(signed(RUN), clean_message(RUN), "success"),
+        ],
+        vec![handed_off(signed(second), clean_message(second), "success")],
+        vec![handed_off(failed, clean_message(third), "timeout")],
+    ];
+    for ((status, (outcome, steps), run), expected) in actual.into_iter().zip(expected) {
+        assert_done(
+            &outcome,
+            &EndedRun {
+                status,
+                ended_here: false,
+                effect: StopEffect::Killed,
+            },
+        );
+        assert_eq!(steps, expected);
+        assert_eq!(run["completed_at"], json!("1970-01-01T00:00:42+00:00"));
+    }
+}
+
+/// `src/gobby/agents/capture.py:269-282` refuses the intent of a run that has ended.
+#[test]
+fn a_run_that_has_ended_is_not_ended_again_through_its_terminal() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "error", None);
+    fixture.seed_task(RUN, TASK);
+    let before = stored_run(&fixture, RUN);
+    let terminal = FakeTerminal::live();
+    let (outcome, steps) = end_structured(
+        &fixture,
+        Some(&terminal),
+        &structured(RUN, clean_exit(RUN).0),
+        [false, false],
+    );
+    let after = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert!(
+        matches!(
+            outcome,
+            Err(StopFailure::NotActive {
+                status: RunStatus::Error
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(steps, []);
+    assert!(terminal.effects().is_empty());
+    assert_eq!(after, before);
+}
+
+/// `src/gobby/mcp_proxy/tools/agents_termination.py:198-212`: the same ending, release and
+/// hand-off, with no intent and no capture. A run that has ended is handed off as stored.
+#[test]
+fn a_run_without_a_terminal_ends_and_is_handed_off() {
+    let fixture = Fixture::new();
+    let second = Uuid::from_u128(402);
+    let mut actual = Vec::new();
+    for (run_id, task_id, status) in [
+        (RUN, TASK, "running"),
+        (second, Uuid::from_u128(902), "error"),
+    ] {
+        fixture.seed_run(run_id, status, None);
+        fixture.seed_task(run_id, task_id);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET result = NULL WHERE id = '{run_id}'"
+        ));
+        let request = StructuredEnd {
+            close_details: Some(CLOSE_DETAILS),
+            ..structured(run_id, clean_exit(run_id).0)
+        };
+        let ended = end_structured(&fixture, None, &request, [false, false]);
+        actual.push((ended, stored_run(&fixture, run_id)));
+    }
+    fixture.teardown();
+    let [
+        ((outcome, steps), run),
+        ((late_outcome, late_steps), late_run),
+    ] = <[_; 2]>::try_from(actual).expect("two runs");
+    assert_done(
+        &outcome,
+        &EndedRun {
+            effect: StopEffect::AlreadyAbsent,
+            ..ENDED_HERE
+        },
+    );
+    assert_eq!(
+        steps,
+        [
+            released(RUN, TASK),
+            handed_off(clean_exit(RUN).1, clean_message(RUN), "success"),
+        ]
+    );
+    assert_eq!(run["status"], json!("success"));
+    assert_eq!(run["result"], json!(CLOSE_DETAILS));
+    assert_eq!(run["capture_id"], Value::Null);
+    assert_done(
+        &late_outcome,
+        &EndedRun {
+            status: RunStatus::Error,
+            ended_here: false,
+            effect: StopEffect::AlreadyAbsent,
+        },
+    );
+    let stored = ComposedResult {
+        status: "error".to_owned(),
+        error: Some("prior synthetic error".to_owned()),
+        ..clean_exit(second).1
+    };
+    assert_eq!(
+        late_steps,
+        [handed_off(stored, clean_message(second), "error")]
+    );
+    assert_eq!(late_run["result"], Value::Null);
+}
+
+/// A missing run has nothing to hand off, with or without a terminal.
+#[test]
+fn a_missing_run_is_not_handed_off() {
+    let fixture = Fixture::new();
+    let request = structured(RUN, clean_exit(RUN).0);
+    let terminal = FakeTerminal::live();
+    let actual = [Some(&terminal), None]
+        .map(|terminal| end_structured(&fixture, terminal, &request, [false, false]));
+    fixture.teardown();
+    for (outcome, steps) in actual {
+        assert!(matches!(outcome, Err(StopFailure::NotFound)), "{outcome:?}");
+        assert_eq!(steps, []);
+    }
+    assert!(terminal.effects().is_empty());
+}
+
+/// `closed_task_run_completion_result` in `src/gobby/agents/run_completion.py:221-264`.
+#[test]
+fn close_details_end_a_completed_runs_result_once() {
+    let fixture = Fixture::new();
+    let appended = format!("{STORED_RESULT}\n\n{CLOSE_DETAILS}");
+    let cases = [
+        (format!("{STORED_RESULT} \n\t\n"), appended.clone()),
+        (format!("{appended}\n"), appended.clone()),
+        (STORED_RESULT.to_owned(), appended.clone()),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, (stored, expected)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
+        fixture.seed_run(run_id, "running", None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET result = '{stored}' WHERE id = '{run_id}'"
+        ));
+        let request = RunTermination {
+            close_details: Some(CLOSE_DETAILS),
+            ..termination(run_id, TerminalAction::Complete)
+        };
+        let outcome = terminate(&fixture, &FakeTerminal::live(), &request);
+        actual.push((expected, outcome, stored_run(&fixture, run_id)));
+    }
+    fixture.teardown();
+    for (expected, outcome, run) in actual {
+        assert_done(&outcome, &ENDED_HERE);
+        assert_eq!(run["result"], json!(expected));
+    }
+}
+
+/// `src/gobby/agents/runner_queries.py:123-138` reads the result after the capture, so the
+/// details follow the captured output.
+#[test]
+fn close_details_follow_the_output_captured_at_the_stop() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET result = NULL WHERE id = '{RUN}'"
+    ));
+    let request = RunTermination {
+        close_details: Some(CLOSE_DETAILS),
+        ..termination(RUN, TerminalAction::Complete)
+    };
+    let outcome = terminate(&fixture, &FakeTerminal::live(), &request);
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert_done(&outcome, &ENDED_HERE);
+    let captured = slot(
+        "TERMINAL",
+        run["capture_id"].as_str().expect("capture id"),
+        PLAIN_META,
+        "synthetic output",
+    );
+    assert_eq!(
+        run["result"],
+        json!(format!("{captured}\n\n{CLOSE_DETAILS}"))
+    );
+}
+
+/// Python adds the details only where it completes a run (`src/gobby/agents/agent_cleanup.py:279-284`
+/// and `:544-551`).
+#[test]
+fn only_a_completed_run_gets_close_details() {
+    let fixture = Fixture::new();
+    let actions = [
+        (TerminalAction::Fail, RunStatus::Error),
+        (TerminalAction::Timeout, RunStatus::Timeout),
+        (TerminalAction::Cancel, RunStatus::Cancelled),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, (action, status)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(actions) {
+        fixture.seed_run(run_id, "running", None);
+        let request = RunTermination {
+            close_details: Some(CLOSE_DETAILS),
+            ..termination(run_id, action)
+        };
+        let outcome = terminate(&fixture, &FakeTerminal::live(), &request);
+        actual.push((status, outcome, stored_run(&fixture, run_id)));
+    }
+    fixture.teardown();
+    for (status, outcome, run) in actual {
+        assert_done(
+            &outcome,
+            &EndedRun {
+                status,
+                ..ENDED_HERE
+            },
+        );
+        assert_eq!(run["result"], result_with_slot(&run, "synthetic output"));
+    }
+}
+
+/// `src/gobby/agents/lifecycle_reconciliation.py:133-138` completes through
+/// `src/gobby/agents/agent_cleanup.py:279-284`.
+#[test]
+fn a_retried_completion_gets_close_details() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", Some("complete"));
+    let candidate = interrupted(RUN, Some(TerminalAction::Complete), None);
+    let (outcome, deliveries) = runtime().block_on(async {
+        let pool = fixture.armed_pool("gobby-gdaemon-retry-candidate");
+        let recorder = Recorder::new(&fixture, RUN, false);
+        let request = TerminationRetry {
+            candidate: &candidate,
+            counters: [1, 2],
+            close_details: Some(CLOSE_DETAILS),
+            sandbox_violations: None,
+            held_terminals: &[],
+        };
+        let terminal = FakeTerminal::live();
+        let outcome =
+            retry_termination(&pool, &terminal, &recorder, ignore_transitions(), &request).await;
+        (outcome, recorder.finish())
+    });
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert_done(&outcome, &ENDED_HERE);
+    assert_eq!(deliveries, [existing_delivery(RUN, "success", "completed")]);
+    assert_eq!(
+        run["result"],
+        json!(format!("{STORED_RESULT}\n\n{CLOSE_DETAILS}"))
+    );
 }
