@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{engine::driver::PassProject, event::HookEvent};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::DispatchError;
 
@@ -259,13 +260,7 @@ fn apply(
         })
         .transpose()?;
     let project = match project {
-        Some((id, project)) => {
-            event
-                .data
-                .insert("project_id".into(), Value::String(project.clone()));
-            event.project_id = Some(project);
-            PassProject::Project(id)
-        }
+        Some((id, project)) => set_project(event, id, project),
         None => {
             event.project_id = None;
             event.data.remove("project_id");
@@ -273,6 +268,18 @@ fn apply(
         }
     };
     Ok(ProjectResolution { project, source })
+}
+
+pub(super) fn pin_project(event: &mut HookEvent, project: Uuid) -> PassProject {
+    set_project(event, project, project.to_string())
+}
+
+fn set_project(event: &mut HookEvent, project: Uuid, text: String) -> PassProject {
+    event
+        .data
+        .insert("project_id".into(), Value::String(text.clone()));
+    event.project_id = Some(text);
+    PassProject::Project(project)
 }
 
 /// Lexical path normalization only; remote paths never touch the hub filesystem.

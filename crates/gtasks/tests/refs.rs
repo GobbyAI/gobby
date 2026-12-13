@@ -102,3 +102,25 @@ fn scoped_ref_preserves_eligible_candidates_and_failure_distinctions() {
         Resolution::Ambiguous(vec![other, first])
     );
 }
+
+#[test]
+fn qualified_task_reference_resolves_in_scope() -> Result<()> {
+    with_database(async |client| {
+        assert_eq!(
+            resolve_task_reference(&client, "seed-primary#2", PROJECT).await?,
+            Resolution::Found(CHILD.to_owned()),
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn qualified_task_reference_refuses_foreign_scope() -> Result<()> {
+    with_database(async |client| {
+        assert_eq!(
+            resolve_task_reference(&client, "seed-other#2", PROJECT).await?,
+            Resolution::OutsideProject,
+        );
+        Ok(())
+    })
+}

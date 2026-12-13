@@ -225,6 +225,10 @@ fn answer_to(mut call: Call) -> Answer {
 struct HandlerHost(Option<HelperError>);
 
 impl HelperHost for HandlerHost {
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
     fn has_function(&self, name: &str) -> bool {
         matches!(
             name,
@@ -720,7 +724,7 @@ fn claiming_the_runs_own_task_passes_the_allowlist() {
         (json!("12.40"), held(None), named("harbor"), true),
         (json!("#40"), foreign(), named("lantern"), true),
         (json!("#40"), held(None), named("lantern"), false),
-        // `<project>#N` is `#N` when it names the project in scope. Python compares it as raw text.
+        // `<project>#N` is `#N` when it names the project in scope.
         (json!("harbor#40"), held(None), None, true),
         (json!("harbor#040"), held(None), None, true),
         (json!("harbor#40"), held(None), named("harbor"), true),

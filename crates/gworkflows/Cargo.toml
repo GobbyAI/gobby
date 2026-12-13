@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "=0.10.4"
 # Exact pin: attestation value_pattern falls back to it (coordinator ruling, RULE-1A commit 2).
 fancy-regex = "=0.11.0"
 # Python `str.casefold` for case-insensitive path checks.

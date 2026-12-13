@@ -1,0 +1,122 @@
+//! `approval_command_word_expansion` over the commands of the Python guard's own tests, each
+//! with the answer Python gave. A `native` answer marks a command Rust's scanner refuses and
+//! Python's does not. Commands are parsed as text and never run.
+
+use gobby_workflows::condition::helpers::is_helper;
+use gobby_workflows::condition::value::Value;
+use gobby_workflows::condition::{Args, Condition, HelperFuture, Scope};
+use serde::Deserialize;
+
+const HELPER: &str = "approval_command_word_expansion";
+const CASES: &str = include_str!("fixtures/rule_1h_approval_guard.json");
+const KNOWN_BAD: &str = include_str!("../../../tests/contracts/rules_known_bad.json");
+
+#[derive(Deserialize)]
+struct Case {
+    source: String,
+    command: String,
+    python: bool,
+    native: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct KnownBad {
+    entry: String,
+    input: serde_json::Value,
+    correct: serde_json::Value,
+    control: Control,
+}
+
+#[derive(Deserialize)]
+struct Control {
+    input: serde_json::Value,
+    python_observed: serde_json::Value,
+}
+
+struct CommandScope(String);
+
+impl Scope for CommandScope {
+    fn variable(&self, name: &str) -> Option<Value> {
+        (name == "command")
+            .then(|| Value::from_json(&self.0.as_str().into()).expect("command text"))
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        is_helper(name)
+    }
+
+    fn call<'a>(&'a mut self, name: &'a str, _args: Args) -> HelperFuture<'a> {
+        panic!("argument-only helper reached the host: {name}");
+    }
+}
+
+/// The answer, or the error text when the helper does not answer.
+async fn answer(condition: &Condition, command: &str) -> Result<bool, String> {
+    match condition
+        .evaluate(&mut CommandScope(command.to_owned()))
+        .await
+    {
+        Ok(Value::Bool(value)) => Ok(value),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+fn condition() -> Condition {
+    Condition::prepare(&format!("{HELPER}(command)"), &is_helper)
+        .expect("registered helper prepares")
+}
+
+#[tokio::test]
+async fn approval_guard_answers_as_python_does() {
+    let cases: Vec<Case> = serde_json::from_str(CASES).expect("guard cases parse");
+    assert!(!cases.is_empty());
+    let condition = condition();
+    let mut failures = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let expected = case.native.unwrap_or(case.python);
+        let actual = answer(&condition, &case.command).await;
+        if actual != Ok(expected) {
+            let source = &case.source;
+            failures.push(format!(
+                "{index} {source}: expected {expected}, got {actual:?}"
+            ));
+        }
+    }
+    let (failed, total) = (failures.len(), cases.len());
+    assert!(failures.is_empty(), "{failed} of {total}: {failures:#?}");
+}
+
+#[tokio::test]
+async fn approval_guard_gives_the_correct_known_bad_answer() {
+    let registry: serde_json::Value = serde_json::from_str(KNOWN_BAD).expect("registry parses");
+    let rows: Vec<KnownBad> = registry["rows"]
+        .as_array()
+        .expect("registry rows")
+        .iter()
+        .filter(|row| {
+            row["entry"]
+                .as_str()
+                .is_some_and(|entry| entry.ends_with(HELPER))
+        })
+        .map(|row| serde_json::from_value(row.clone()).expect("registry row parses"))
+        .collect();
+    assert!(!rows.is_empty());
+    let condition = condition();
+    let mut failures = Vec::new();
+    for row in &rows {
+        for (label, input, expected) in [
+            ("input", &row.input, &row.correct),
+            ("control", &row.control.input, &row.control.python_observed),
+        ] {
+            let command = input.as_str().expect("command text");
+            let actual = answer(&condition, command).await;
+            if actual.as_ref().ok() != expected.as_bool().as_ref() {
+                let entry = &row.entry;
+                failures.push(format!(
+                    "{entry} {label}: expected {expected}, got {actual:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

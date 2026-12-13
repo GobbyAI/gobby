@@ -480,8 +480,7 @@ async fn handler_arguments(
 
 /// Whether the claim names the run's own task, free or already the caller's
 /// (`enforcement_checks.py:157-204`). A short reference is read in the wrapper's project, or else
-/// the call's, and counts only in that task's project. Unlike Python, `#N` may follow that
-/// project's name.
+/// the call's, and counts only in that task's project. `#N` may follow that project's name.
 async fn claims_own_task(
     queries: &mut (impl StepQueries + ?Sized),
     input: EnforcementInput<'_>,

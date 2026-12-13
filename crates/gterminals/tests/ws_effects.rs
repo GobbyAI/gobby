@@ -458,6 +458,38 @@ fn output(text: &str) -> HostFrame {
 }
 
 #[tokio::test]
+async fn control_refusal_omits_an_unknown_lease_generation() {
+    let (effects, _) = Effects::new([Ok(locator(EPOCH, 1))], 0);
+    let fixture = Fixture::new(effects);
+    let mut client = Client::new(1);
+    let attachment_id = fixture.attach(&mut client, "direct").await["attachment_id"].clone();
+    fixture
+        .send(
+            &client,
+            "terminal_take_control",
+            json!({"attachment_id": attachment_id}),
+        )
+        .await;
+    let granted = client.next("terminal_control_result").await;
+    assert_eq!(granted["granted"], true);
+    assert!(granted["lease_generation"].as_u64().is_some());
+
+    let unknown_id = Uuid::nil().to_string();
+    fixture
+        .send(
+            &client,
+            "terminal_take_control",
+            json!({"attachment_id": unknown_id}),
+        )
+        .await;
+    let refused = client.next("terminal_control_result").await;
+    assert_eq!(refused["attachment_id"], unknown_id);
+    assert_eq!(refused["granted"], false);
+    assert_eq!(refused["reason"], "stale_attachment");
+    assert!(refused.get("lease_generation").is_none(), "{refused}");
+}
+
+#[tokio::test]
 async fn focus_is_recorded_for_the_creating_connection_only() {
     let (effects, _) = Effects::new([Ok(locator(EPOCH, 1))], 0);
     let fixture = Fixture::new(effects);

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::condition::helpers::{self, assistant_response::assistant_response_text};
 use crate::condition::value::{Value, truthy};
-use crate::condition::{Args, ConditionError, HelperFuture, Scope};
+use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
 use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
@@ -24,6 +24,14 @@ use super::compiled::{
 };
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
+
+#[cfg(test)]
+#[path = "pass/mcp_conditions_tests.rs"]
+mod mcp_conditions_tests;
+
+#[cfg(test)]
+#[path = "pass/tool_outcomes_tests.rs"]
+mod tool_outcomes_tests;
 
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
@@ -46,6 +54,9 @@ pub struct HelperContext<'a> {
 /// Helpers the caller binds: everything the pass itself does not answer.
 pub trait HelperHost: Send + Sync {
     fn has_function(&self, name: &str) -> bool;
+    /// Supplies the current UTC instant for rule evaluation.
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError>;
+
     /// A name the host does not bind must fail, never answer a default.
     fn call<'a>(
         &'a self,
@@ -456,6 +467,17 @@ struct PassScope<'s, 'i> {
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
 const ASSISTANT_RESPONSE_MATCHES_ANY: &str = "assistant_response_matches_any";
 pub(super) const SKILL_LOADED: &str = "skill_loaded";
+const CONTEXT_INSTRUCTIONS: &str = "context_instructions";
+const FIRST_UNLOADED_INSTRUCTION: &str = "first_unloaded_instruction";
+const MISSING_CLAIMED_TASK_EXTRA_SKILLS: &str = "missing_claimed_task_extra_skills";
+const TIME_IN_WINDOWS: &str = "time_in_windows";
+const MCP_CALLED: &str = "mcp_called";
+const MCP_RESULT_IS_NULL: &str = "mcp_result_is_null";
+const MCP_FAILED: &str = "mcp_failed";
+const MCP_RESULT_HAS: &str = "mcp_result_has";
+const HAS_OPEN_TOOL_ERROR: &str = "has_open_tool_error";
+const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
+const TOOL_CALL_FAILED: &str = "tool_call_failed";
 
 impl Scope for PassScope<'_, '_> {
     fn variable(&self, name: &str) -> Option<Value> {
@@ -490,6 +512,17 @@ pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
     name == IS_OPERATOR_TOOL
         || name == ASSISTANT_RESPONSE_MATCHES_ANY
         || name == SKILL_LOADED
+        || name == CONTEXT_INSTRUCTIONS
+        || name == FIRST_UNLOADED_INSTRUCTION
+        || name == MISSING_CLAIMED_TASK_EXTRA_SKILLS
+        || name == TIME_IN_WINDOWS
+        || name == MCP_CALLED
+        || name == MCP_RESULT_IS_NULL
+        || name == MCP_FAILED
+        || name == MCP_RESULT_HAS
+        || name == HAS_OPEN_TOOL_ERROR
+        || name == TOOL_CALL_SUCCEEDED
+        || name == TOOL_CALL_FAILED
         || host.has_function(name)
 }
 
@@ -503,6 +536,29 @@ pub(super) fn call_helper<'a>(
     let result = match name {
         IS_OPERATOR_TOOL => tool_classes.call(&args),
         SKILL_LOADED => helpers::skill_loaded(context.variables, &args),
+        CONTEXT_INSTRUCTIONS => {
+            helpers::instructions::context_instructions(context.variables, &args)
+        }
+        FIRST_UNLOADED_INSTRUCTION => {
+            helpers::instructions::first_unloaded_instruction(context.variables, &args)
+        }
+        MISSING_CLAIMED_TASK_EXTRA_SKILLS => {
+            helpers::instructions::missing_claimed_task_extra_skills(context.variables, &args)
+        }
+        TIME_IN_WINDOWS => helpers::time_windows::time_in_windows(&args, || host.rule_now()),
+        MCP_CALLED => helpers::mcp_conditions::mcp_called(context.variables, &args),
+        MCP_RESULT_IS_NULL => helpers::mcp_conditions::mcp_result_is_null(context.variables, &args),
+        MCP_FAILED => helpers::mcp_conditions::mcp_failed(context.variables, &args),
+        MCP_RESULT_HAS => helpers::mcp_conditions::mcp_result_has(context.variables, &args),
+        HAS_OPEN_TOOL_ERROR => {
+            helpers::tool_outcomes::has_open_tool_error(context.variables, &args)
+        }
+        TOOL_CALL_SUCCEEDED | TOOL_CALL_FAILED => helpers::tool_outcomes::tool_call_matches(
+            context.data,
+            context.metadata,
+            &args,
+            name == TOOL_CALL_SUCCEEDED,
+        ),
         ASSISTANT_RESPONSE_MATCHES_ANY => {
             let text = assistant_response_text(
                 &Json::Object(context.data.clone()),

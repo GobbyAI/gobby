@@ -21,6 +21,9 @@ use crate::normalize::paths::{join, normpath, pure_path};
 use crate::normalize::python_source::{DepthLimit, PythonSourceError, parse_module};
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
 
+pub(super) mod plan_write;
+pub(super) mod task_requirement;
+
 /// `_PROVIDER_TEMP_ROOT`: the per-user macOS temp tree.
 const PROVIDER_TEMP_ROOT: &str = "/private/var/folders";
 
@@ -47,6 +50,16 @@ pub struct PathHost {
     /// `credential_file_access` roots: `get_gobby_home()` and `Path.home() / ".gobby"`, each
     /// as `resolve_tool_path` gives it and as `Path.absolute()`. Empty answers protected.
     pub credential_roots: Vec<PathBuf>,
+    /// Project path from the trusted hook context.
+    pub plan_project_path: Option<String>,
+    /// Singular canonical file path from the trusted hook event data.
+    pub plan_canonical_file_path: Option<String>,
+    /// Provider-to-user-directory metadata in registry order. It must cover every
+    /// provider so an inactive provider's linked directory cannot qualify as temp.
+    /// An empty mapping grants no scratch writes.
+    pub plan_provider_dirs: Vec<(String, String)>,
+    /// The hub's configured OS temp root for plan-mode scratch writes.
+    pub plan_temp_root: Option<PathBuf>,
 }
 
 /// Python `str.casefold`: Unicode full case folding.
@@ -131,14 +144,17 @@ pub(super) fn is_plan_file(args: &Args) -> Result<Value, HelperError> {
     let Value::Str(path) = path else {
         return Err(HelperError::Exception);
     };
-    let normalized = normpath(&path);
-    let is_plan = normalized.rsplit_once('/').is_some_and(|(dirs, file)| {
+    Ok(Value::Bool(is_plan_path(&path)))
+}
+
+fn is_plan_path(path: &str) -> bool {
+    let normalized = normpath(path);
+    normalized.rsplit_once('/').is_some_and(|(dirs, file)| {
         file.ends_with(".md")
             && dirs
                 .split('/')
                 .any(|dir| dir == ".gobby" || AGENT_STATE_HOME_DIRS.contains(&dir))
-    });
-    Ok(Value::Bool(is_plan))
+    })
 }
 
 /// `_event_and_tool_paths`: canonical event paths, then the tool's path fields, then the
@@ -483,19 +499,24 @@ const SOURCE_CODE_FILENAMES: &[&str] = &[
 
 pub(super) fn claimed_task_source_code_write(args: &Args) -> Result<Value, HelperError> {
     let [tool_input, event_data] = bind_with(args, &["tool_input", "event_data"], 1)?;
-    let paths = touched_file_paths(&tool_input);
-    if !paths.is_empty() {
-        return Ok(Value::Bool(
-            paths.iter().any(|path| is_source_code_path(path)),
-        ));
+    let canonical = match field(&event_data, "canonical_file_path") {
+        Some(Value::Str(path)) => Some(path.as_ref()),
+        _ => None,
+    };
+    let paths = write_file_paths(&tool_input, canonical);
+    Ok(Value::Bool(
+        paths.is_empty() || paths.iter().any(|path| is_source_code_path(path)),
+    ))
+}
+
+fn write_file_paths(tool_input: &Value, canonical: Option<&str>) -> Vec<String> {
+    let mut paths = touched_file_paths(tool_input);
+    if paths.is_empty()
+        && let Some(path) = canonical.map(py_strip).filter(|path| !path.is_empty())
+    {
+        paths.push(path.to_owned());
     }
-    if let Some(Value::Str(path)) = field(&event_data, "canonical_file_path") {
-        let path = py_strip(path);
-        if !path.is_empty() {
-            return Ok(Value::Bool(is_source_code_path(path)));
-        }
-    }
-    Ok(Value::Bool(true))
+    paths
 }
 
 fn is_source_code_path(path: &str) -> bool {
