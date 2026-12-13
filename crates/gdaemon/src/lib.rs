@@ -22,6 +22,7 @@ pub mod pane_detection;
 pub mod periodic;
 mod retention;
 pub mod serve;
+pub mod sessions_jobs;
 pub mod sessions_ports;
 pub mod startup;
 #[cfg(unix)]
