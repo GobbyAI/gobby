@@ -1,8 +1,12 @@
 //! Dormant processor parity using local, synthetic transcripts and an in-memory owner.
 
+#[path = "support/handoff_python.rs"]
+mod python;
 mod support;
+#[path = "support/usage.rs"]
+mod usage;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Debug;
 use std::fs::{self, OpenOptions};
 use std::future::{Future, poll_fn};
@@ -17,19 +21,23 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
-use chrono::SecondsFormat;
+use chrono::{DateTime, SecondsFormat, SubsecRound, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::handoff_stage::{
     HandoffStageHost, HandoffTerminal, WebChatHandoff, set_handoff,
 };
 use gobby_sessions::processor::{
-    Processor, ProcessorEvent, ProcessorHost, ProcessorSession, SessionFlushResult,
+    LiveLedger, Processor, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal,
+    SessionFlushResult,
 };
 use gobby_sessions::tail_cursor::{
     CursorError, TailCursor, TranscriptTurnInterrupt, TurnObservation, TurnObserver,
     lifecycle_interrupt_from_lines,
 };
+use gobby_sessions::transcript_processing::ModelWindows;
 use gobby_sessions::transcripts::index::get_or_build_index;
 use gobby_sessions::transcripts::parser::CliFormat;
 use gobby_sessions::turn_interrupt::TurnInterruptObserver;
@@ -65,9 +73,34 @@ struct FakeHost {
     local: Option<Uuid>,
     /// The transcript folders when they are not the system's temporary folder.
     roots: Option<Vec<PathBuf>>,
+    ledger: Option<(Arc<Pool>, Windows)>,
+    clock: Option<DateTime<Utc>>,
+    /// Usage and quota in the order they arrive, in the recorded cases' form.
+    effects: Mutex<Vec<Value>>,
+    /// The source key and record offsets of each quota observation.
+    quota: Mutex<Vec<(String, Vec<u64>)>>,
+    /// The quota call to refuse once: `generation` or `observe`.
+    quota_failure: Mutex<Option<&'static str>>,
+}
+
+/// Context windows keyed `provider/model`.
+#[derive(Clone, Default)]
+struct Windows(BTreeMap<String, i32>);
+
+impl ModelWindows for Windows {
+    fn context_window<'a>(&'a self, provider: &'a str, model: &'a str) -> BoxFut<'a, Option<i32>> {
+        Box::pin(async move { self.0.get(&format!("{provider}/{model}")).copied() })
+    }
 }
 
 impl FakeHost {
+    fn refuse_quota(&self, call: &str) -> Result<(), DomainError> {
+        let refused = self.quota_failure.lock().unwrap().take_if(|at| *at == call);
+        refused.map_or(Ok(()), |at| {
+            Err(DomainError::new(DomainErrorClass::Internal, at))
+        })
+    }
+
     fn own(&self, id: Uuid, path: Option<PathBuf>, source: &str) {
         self.rows.lock().unwrap().insert(
             id,
@@ -126,6 +159,19 @@ impl ProcessorHost for FakeHost {
             if self.omit_session_events {
                 return Ok(());
             }
+            if let ProcessorEvent::Usage(frame) = &event
+                && frame["type"] == "token_event"
+            {
+                self.effects
+                    .lock()
+                    .unwrap()
+                    .push(json!({"effect": "usage", "batch": [{
+                        "input_tokens": frame["input_tokens"],
+                        "output_tokens": frame["output_tokens"],
+                        "cache_creation_tokens": frame["cache_creation_tokens"],
+                        "cache_read_tokens": frame["cache_read_tokens"],
+                    }]}));
+            }
             self.events.lock().unwrap().push(event);
             if touch && let Some((from, to)) = self.rename_on_touch.lock().unwrap().take() {
                 fs::rename(from, to).unwrap();
@@ -133,6 +179,47 @@ impl ProcessorHost for FakeHost {
             if touch && let Some(error) = self.touch_failure.lock().unwrap().take() {
                 return Err(DomainError::new(DomainErrorClass::Internal, error));
             }
+            Ok(())
+        })
+    }
+
+    fn ledger(&self) -> Option<LiveLedger<'_>> {
+        let (pool, windows) = self.ledger.as_ref()?;
+        Some(LiveLedger { pool, windows })
+    }
+
+    fn wall_clock(&self) -> DateTime<Utc> {
+        self.clock.unwrap_or_else(Utc::now)
+    }
+
+    fn reads_quota(&self, provider: &str, signal: &QuotaSignal) -> bool {
+        provider == "codex"
+            && signal
+                .record
+                .get("payload")
+                .is_some_and(|payload| payload["rate_limits"].is_object())
+    }
+
+    fn turn_generation(&self, _: Uuid) -> BoxFut<'_, Result<i64, DomainError>> {
+        Box::pin(async { self.refuse_quota("generation").map(|()| 3) })
+    }
+
+    fn observe_quota<'a>(
+        &'a self,
+        provider: &'a str,
+        source_key: String,
+        signals: Vec<QuotaSignal>,
+    ) -> BoxFut<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            self.refuse_quota("observe")?;
+            let newest = signals.last().expect("an observation has a reading");
+            let used = &newest.record["payload"]["rate_limits"]["primary"]["used_percent"];
+            self.effects
+                .lock()
+                .unwrap()
+                .push(json!({"effect": "quota", "provider": provider, "used": [used]}));
+            let cursors = signals.iter().map(|signal| signal.cursor).collect();
+            self.quota.lock().unwrap().push((source_key, cursors));
             Ok(())
         })
     }
@@ -1100,6 +1187,12 @@ fn check_progress(
         expected["pending_turn_completion"],
         "{label}: completion pending"
     );
+    assert_eq!(json!(actual.stats), expected["stats"], "{label}: stats");
+    assert_eq!(
+        json!(actual.caught_up),
+        expected["quota_caught_up"],
+        "{label}: caught up"
+    );
     let group = expected["current_group"]
         .as_str()
         .map(|group| group.replace("synthetic-session", &session_id.to_string()));
@@ -1118,6 +1211,7 @@ fn check_lifecycle_events(host: &FakeHost, expected: &Value, label: &str) {
                 source,
                 cursor,
             } => ("end_turn", *session_id, Some((source.as_str(), *cursor))),
+            ProcessorEvent::Usage(frame) => panic!("{label}: a frame without a ledger: {frame}"),
         })
         .collect();
     let expected: Vec<_> = array(expected)
@@ -1571,4 +1665,893 @@ fn interrupt_observation_refusal_reaches_handoff() -> anyhow::Result<()> {
         assert_eq!(answer["continuation_pending"], false);
         Ok(())
     })
+}
+
+/// Python's processor over the same steps. It leaves one entry per step: the usage frames it
+/// sent and the stored rows.
+const PYTHON_LIVE: &str = r#"
+import asyncio
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+home = tempfile.TemporaryDirectory()
+os.environ["GOBBY_HOME"] = str(Path(home.name).resolve())
+os.environ["GOBBY_LOGGING_DIR"] = os.environ["GOBBY_HOME"]
+
+from gobby.llm import context_windows
+from gobby.providers.capabilities.resolve import ContextResolution, ContextSource
+from gobby.sessions.processor import SessionMessageProcessor
+from gobby.sessions.transcript_index_sidecar import discard_index_sidecar
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.sessions import SessionManager
+
+job = json.loads(sys.argv[1])
+session = os.environ["SES2_FIXTURE_SESSION"]
+path = Path(job["path"])
+
+
+class Windows:
+    def resolve_context(self, provider, model, *, caller_override=None, route_override=None):
+        if route_override:
+            return ContextResolution(route_override, ContextSource.ROUTE_OVERRIDE)
+        window = job["windows"].get(f"{provider}/{model}")
+        source = ContextSource.UNKNOWN if window is None else ContextSource.PROVIDER_MATRIX
+        return ContextResolution(window, source)
+
+
+class Socket:
+    def __init__(self):
+        self.frames = []
+
+    async def broadcast_token_event(self, payload):
+        self.frames.append(json.loads(json.dumps(payload, default=lambda v: v.isoformat())))
+
+    broadcast_session_usage_updated = broadcast_token_event
+
+    async def broadcast(self, *args, **kwargs):
+        pass
+
+
+context_windows._get_capability_resolver = lambda db=None: Windows()
+db = PostgresHubDatabase(os.environ["DATABASE_URL"])
+
+
+def start(socket):
+    return SessionMessageProcessor(
+        db, websocket_server=socket, session_manager=SessionManager(db)
+    )
+
+
+def read(query):
+    with db.transaction() as conn:
+        row = conn.execute(query.replace("$1", f"'{session}'")).fetchone()
+        # The database layer hands a JSON column back as text.
+        return json.loads(next(iter(row.values())))
+
+
+async def main():
+    socket = Socket()
+    processor = start(socket)
+    trace = []
+    for step, *values in job["steps"]:
+        if step == "register":
+            processor.register_session(session, str(path), source=job["source"])
+        elif step == "pass":
+            await processor._process_session(session, str(path))
+        elif step == "restart":
+            processor = start(socket)
+        elif step == "forget":
+            discard_index_sidecar(str(path))
+        elif step == "append":
+            with (path.parent / values[0]).open("a") as transcript:
+                transcript.write(values[1])
+        elif step == "write":
+            (path.parent / values[0]).write_text(values[1])
+        else:
+            with db.transaction() as conn:
+                conn.execute(values[0])
+        stored = {**read(job["state"]), **read(job["extra"])}
+        trace.append({"frames": socket.frames, "stored": stored})
+        socket.frames = []
+    return trace
+
+
+try:
+    db.open()
+    print(json.dumps(asyncio.run(main())))
+finally:
+    db.close()
+"#;
+
+/// The columns only a live pass changes.
+const LIVE_STATE: &str = "SELECT jsonb_build_object('effort', reasoning_effort,
+    'status_line', status_line) FROM sessions WHERE id = $1";
+
+const OPUS: &str = "claude-opus-4-8";
+
+/// One session, its files and the steps both processors take. The first file is the transcript.
+struct Live {
+    source: &'static str,
+    model: Option<&'static str>,
+    context_window: Option<i32>,
+    windows: BTreeMap<String, i32>,
+    files: Vec<(&'static str, String)>,
+    steps: Vec<Value>,
+}
+
+impl Live {
+    fn claude(records: &[Value], steps: Vec<Value>) -> Self {
+        Self {
+            source: "claude",
+            model: Some(OPUS),
+            context_window: Some(200_000),
+            windows: BTreeMap::new(),
+            files: vec![("live.jsonl", usage::lines(records))],
+            steps,
+        }
+    }
+
+    fn write(&self, folder: &Path) -> anyhow::Result<PathBuf> {
+        for (name, content) in &self.files {
+            let path = folder.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, content)?;
+        }
+        Ok(folder.join(self.files[0].0))
+    }
+
+    /// Starts the stored session over, without events, runs or totals.
+    async fn store(&self, pool: &Pool) -> anyhow::Result<()> {
+        let client = pool.get().await?;
+        client
+            .execute("DELETE FROM sessions WHERE id = $1", &[&support::SESSION])
+            .await?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                     status, model, context_window, last_activity)
+                 VALUES ($1, 'fixture-session', $2, $3, $4, 9, 'active', $5, $6, '2020-01-01Z')",
+                &[
+                    &support::SESSION,
+                    &support::MACHINE,
+                    &self.source,
+                    &support::PROJECT,
+                    &self.model,
+                    &self.context_window,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn host(&self, pool: &Arc<Pool>, path: &Path) -> Arc<FakeHost> {
+        let host = Arc::new(FakeHost {
+            roots: Some(vec![path.parent().unwrap().to_path_buf()]),
+            ledger: Some((pool.clone(), Windows(self.windows.clone()))),
+            ..FakeHost::default()
+        });
+        host.own(support::SESSION, Some(path.to_path_buf()), self.source);
+        host
+    }
+
+    async fn run(
+        &self,
+        pool: &Arc<Pool>,
+        url: &str,
+        path: &Path,
+        steps: &[Value],
+    ) -> anyhow::Result<Vec<Value>> {
+        let cache = TempDir::new()?;
+        let host = self.host(pool, path);
+        let mut processor = Processor::new(host.clone(), cache.path().to_path_buf());
+        let mut trace = Vec::new();
+        for step in steps {
+            let file = || path.with_file_name(string(&step[1]));
+            match string(&step[0]) {
+                "register" => {
+                    let registered = processor.register(support::SESSION, path, self.source);
+                    observed(registered.await, "register");
+                }
+                "pass" => {
+                    observed(processor.process(support::SESSION, false).await, "pass");
+                }
+                "restart" => {
+                    processor = Processor::new(host.clone(), cache.path().to_path_buf());
+                }
+                "forget" => {
+                    for sidecar in index_sidecars(cache.path()) {
+                        fs::remove_file(sidecar)?;
+                    }
+                }
+                "append" => {
+                    let mut file = OpenOptions::new().append(true).open(file())?;
+                    file.write_all(string(&step[2]).as_bytes())?;
+                }
+                "write" => fs::write(file(), string(&step[2]))?,
+                _ => as_owner(url, string(&step[1])).await?,
+            }
+            trace.push(json!({"frames": frames(&host), "stored": stored(pool).await?}));
+        }
+        Ok(trace)
+    }
+
+    /// Both traces, Python's first. In between, a first start of our processor reads the
+    /// transcript again over the rows that Python left.
+    fn traces(&self) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
+        support::with_fixture("active", async |pool, url| {
+            let pool = Arc::new(pool);
+            let folder = TempDir::new()?;
+            let path = self.write(&folder.path().canonicalize()?)?;
+            self.store(&pool).await?;
+            let python = python::run(
+                url,
+                PYTHON_LIVE,
+                &json!({"path": path, "source": self.source, "windows": self.windows,
+                    "steps": self.steps, "state": usage::STATE, "extra": LIVE_STATE}),
+            )?;
+            let python = array(&python).iter().cloned().map(undated).collect();
+
+            let ledger = |state: &Value| {
+                let totals = state["session"]["usage"].clone();
+                [totals, state["events"].clone(), state["runs"].clone()]
+            };
+            let left = ledger(&stored(&pool).await?);
+            // Two passes reach the end of every transcript here.
+            let start = [json!(["register"]), json!(["pass"]), json!(["pass"])];
+            let replay = self.run(&pool, url, &path, &start).await?;
+            let announced = replay.iter().flat_map(frame_kinds);
+            assert_eq!(
+                announced.filter(|kind| *kind == "token_event").count(),
+                0,
+                "a first start announces no stored event again"
+            );
+            assert_eq!(
+                ledger(&stored(&pool).await?),
+                left,
+                "a first start over Python's rows"
+            );
+
+            self.write(path.parent().unwrap())?;
+            self.store(&pool).await?;
+            let ours = self.run(&pool, url, &path, &self.steps).await?;
+            Ok((python, ours.into_iter().map(undated).collect()))
+        })
+    }
+}
+
+/// A frame without an event of its own carries the time it was sent, which no two runs share.
+fn undated(mut entry: Value) -> Value {
+    let recent = Utc::now() - TimeDelta::hours(1);
+    for frame in entry["frames"].as_array_mut().into_iter().flatten() {
+        let sent = frame["updated_at"].as_str().map(str::to_owned);
+        if sent.is_some_and(|sent| sent.parse::<DateTime<Utc>>().unwrap() > recent) {
+            frame["updated_at"] = json!("when sent");
+        }
+    }
+    entry
+}
+
+async fn stored(pool: &Pool) -> anyhow::Result<Value> {
+    let mut state = usage::state(pool).await?;
+    let client = pool.get().await?;
+    let extra: Value = client
+        .query_one(LIVE_STATE, &[&support::SESSION])
+        .await?
+        .get(0);
+    for key in ["effort", "status_line"] {
+        state[key] = extra[key].clone();
+    }
+    Ok(state)
+}
+
+fn frames(host: &FakeHost) -> Vec<Value> {
+    host.take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProcessorEvent::Usage(frame) => Some(frame),
+            _ => None,
+        })
+        .collect()
+}
+
+fn frame_kinds(entry: &Value) -> Vec<&str> {
+    let frames = array(&entry["frames"]).iter();
+    frames.map(|frame| string(&frame["type"])).collect()
+}
+
+fn event_ids(stored: &Value) -> Vec<&str> {
+    let events = array(&stored["events"]).iter();
+    events.map(|event| string(&event["message_id"])).collect()
+}
+
+/// The stored occupancy after each step.
+fn occupancies(trace: &[Value]) -> Vec<Option<i64>> {
+    let used = |entry: &Value| entry["stored"]["session"]["context"][0].as_i64();
+    trace.iter().map(used).collect()
+}
+
+fn yesterday() -> DateTime<Utc> {
+    (Utc::now() - TimeDelta::days(1)).trunc_subsecs(0)
+}
+
+fn user(id: &str, text: &str) -> Value {
+    json!({"type": "user", "uuid": id, "timestamp": usage::stamp(yesterday()),
+        "message": {"role": "user", "content": text}})
+}
+
+fn call(id: &str, input: i64, cached: i64) -> Value {
+    let tokens = json!({"input_tokens": input, "output_tokens": 2,
+        "cache_read_input_tokens": cached, "cache_creation_input_tokens": 3});
+    usage::claude_call(id, yesterday(), OPUS, &format!("Text of {id}."), tokens)
+}
+
+fn append(record: &Value) -> Value {
+    json!(["append", "live.jsonl", format!("{record}\n")])
+}
+
+/// The pool's role may change no schema, so a trigger needs the owner's connection.
+async fn as_owner(url: &str, sql: &str) -> anyhow::Result<()> {
+    let (url, sql) = (url.to_owned(), sql.to_owned());
+    tokio::task::spawn_blocking(move || {
+        Ok(connect_readwrite_without_grant(&url)?.batch_execute(&sql)?)
+    })
+    .await?
+}
+
+/// Makes the database refuse a write until [`allow`].
+fn refuse(write: &str, when: &str) -> String {
+    format!(
+        "CREATE OR REPLACE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'synthetic refusal'; END $$;
+         CREATE TRIGGER refuse_write BEFORE {write} FOR EACH ROW WHEN ({when})
+             EXECUTE FUNCTION refuse_write();"
+    )
+}
+
+fn allow(table: &str) -> String {
+    format!("DROP TRIGGER refuse_write ON {table};")
+}
+
+#[test]
+fn live_claude_usage_matches_python() -> anyhow::Result<()> {
+    let mut first = call("msg-1", 10, 5);
+    first["effort"] = json!("high");
+    let compacted = json!({"type": "system", "subtype": "compact_boundary", "uuid": "compact-1",
+        "timestamp": usage::stamp(yesterday()), "content": "Conversation compacted",
+        "compactMetadata": {"trigger": "auto", "postTokens": 50}});
+    // The second record of msg-1 is stored no second time, yet it shows the newer occupancy.
+    let live = Live::claude(
+        &[user("user-1", "hi"), first, call("msg-1", 10, 40)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            append(&call("msg-2", 20, 60)),
+            json!(["pass"]),
+            append(&compacted),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.traces()?;
+    assert_eq!(event_ids(&python[5]["stored"]), ["msg-1", "msg-2"]);
+    assert_eq!(python[1]["stored"]["effort"], "high");
+    assert_eq!(
+        occupancies(&python),
+        [None, Some(53), Some(53), Some(83), Some(83), Some(50)]
+    );
+    assert_eq!(
+        frame_kinds(&python[1]),
+        ["token_event", "session_usage_updated"]
+    );
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn live_codex_usage_matches_python() -> anyhow::Result<()> {
+    let at = usage::stamp(yesterday());
+    let call = |total: i64, input: i64| {
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "token_count", "info": {
+            "model_context_window": 258_400,
+            "total_token_usage": {"input_tokens": total, "output_tokens": 10},
+            "last_token_usage": {"input_tokens": input, "cached_input_tokens": 400,
+                "output_tokens": 10}}}})
+    };
+    let turn = json!({"timestamp": at, "type": "turn_context",
+        "payload": {"model": "gpt-5.5", "effort": "medium"}});
+    let live = Live {
+        source: "codex",
+        model: None,
+        context_window: None,
+        ..Live::claude(
+            &[turn, call(1_000, 1_000)],
+            vec![
+                json!(["register"]),
+                json!(["pass"]),
+                append(&call(2_500, 1_500)),
+                json!(["pass"]),
+            ],
+        )
+    };
+    let (python, ours) = live.traces()?;
+    assert_eq!(python[3]["stored"]["session"]["context_window"], 258_400);
+    assert_eq!(event_ids(&python[3]["stored"]).len(), 2);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn grok_occupancy_keeps_the_peak_of_its_epoch() -> anyhow::Result<()> {
+    let at = yesterday();
+    let update = |id: &str, occupancy: i64, update: Value| {
+        json!({"timestamp": at.timestamp(), "method": "_x.ai/session/update", "params": {
+            "sessionId": "grok-session",
+            "_meta": {"eventId": id, "modelId": "grok-4",
+                "agentTimestampMs": at.timestamp_millis(), "totalTokens": occupancy},
+            "update": update}})
+    };
+    let turn = |id: &str, occupancy| {
+        let turn = json!({"sessionUpdate": "turn_completed", "prompt_id": id,
+            "usage": {"inputTokens": 100, "outputTokens": 20, "modelCalls": 3}});
+        update(id, occupancy, turn)
+    };
+    let compaction = json!({"sessionUpdate": "auto_compact_completed", "tokens_after": 100});
+    let pass = || json!(["pass"]);
+    let live = Live {
+        source: "grok",
+        model: Some("grok-4"),
+        context_window: None,
+        windows: BTreeMap::from([("grok/grok-4".to_owned(), 256_000)]),
+        // The usage of a whole turn says nothing about the current occupancy.
+        ..Live::claude(
+            &[turn("turn-1", 0)],
+            vec![
+                json!(["register"]),
+                pass(),
+                append(&turn("turn-2", 900)),
+                pass(),
+                append(&turn("turn-3", 500)),
+                pass(),
+                append(&update("compact-1", 100, compaction)),
+                pass(),
+                append(&turn("turn-4", 300)),
+                pass(),
+            ],
+        )
+    };
+    let (python, ours) = live.traces()?;
+    let passes: Vec<_> = occupancies(&python)
+        .into_iter()
+        .skip(1)
+        .step_by(2)
+        .collect();
+    assert_eq!(passes, [None, Some(900), Some(900), Some(100), Some(300)]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn droid_occupancy_is_only_what_droid_reports() -> anyhow::Result<()> {
+    let message = |id: &str| {
+        json!({"type": "message", "id": id, "timestamp": usage::stamp(yesterday()),
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}})
+    };
+    let settings = |input: i64, last_call: Value| {
+        json!({"tokenUsage": {"inputTokens": input, "outputTokens": 7},
+            "lastCallTokenUsage": last_call})
+        .to_string()
+    };
+    let last_call = json!({"inputTokens": 30, "cacheReadTokens": 3});
+    let mut live = Live {
+        source: "droid",
+        model: Some("claude-sonnet-5-5"),
+        ..Live::claude(
+            &[
+                json!({"type": "session_start", "id": "droid-session"}),
+                message("droid-1"),
+            ],
+            vec![
+                json!(["register"]),
+                json!(["pass"]),
+                json!(["write", "live.settings.json", settings(95, last_call)]),
+                append(&message("droid-2")),
+                json!(["pass"]),
+                json!(["write", "live.settings.json", settings(95, Value::Null)]),
+                append(&message("droid-3")),
+                json!(["pass"]),
+            ],
+        )
+    };
+    let first = ("live.settings.json", settings(70, Value::Null));
+    live.files.push(first);
+    let (python, ours) = live.traces()?;
+    let used = occupancies(&python);
+    // Nothing was stored before the first pass, so it records the whole total, once.
+    let first = &python[1]["stored"];
+    assert_eq!(event_ids(first), ["droid-1"]);
+    assert_eq!(first["session"]["usage"], json!([70, 7, 0, 0]));
+    // The last record carries no reading, so the known one stands.
+    assert_eq!([used[1], used[4], used[7]], [None, Some(33), Some(33)]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_live_agy_pass_stores_counts_but_no_window() -> anyhow::Result<()> {
+    let reply = json!({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+        "status": "DONE", "created_at": usage::stamp(yesterday()), "content": "Done."});
+    // The window is known, yet an AGY reply names no usage, model or window, so a live pass
+    // leaves it to the read at the session's end.
+    let live = Live {
+        source: "agy",
+        model: Some("claude-opus-4-6 (Thinking)"),
+        context_window: None,
+        windows: BTreeMap::from([("claude/claude-opus-4-6".to_owned(), 200_000)]),
+        ..Live::claude(&[reply], vec![json!(["register"]), json!(["pass"])])
+    };
+    let (python, ours) = live.traces()?;
+    let session = &python[1]["stored"]["session"];
+    assert_eq!(session["context_window"], Value::Null);
+    assert_eq!(session["counts"][0], 1);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_batch_with_only_a_model_stores_only_the_model() -> anyhow::Result<()> {
+    let mut reply = call("msg-1", 0, 0);
+    reply["message"]["usage"] = Value::Null;
+    let live = Live {
+        model: None,
+        ..Live::claude(&[reply], vec![json!(["register"]), json!(["pass"])])
+    };
+    let (python, ours) = live.traces()?;
+    assert_eq!(python[1]["stored"]["session"]["model"], OPUS);
+    assert_eq!(frame_kinds(&python[1]), [""; 0]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_second_read_announces_no_token_event() -> anyhow::Result<()> {
+    let live = Live::claude(
+        &[call("msg-1", 10, 5)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            json!(["forget"]),
+            json!(["restart"]),
+            json!(["register"]),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.traces()?;
+    assert_eq!(event_ids(&python[5]["stored"]), ["msg-1"]);
+    assert_eq!(frame_kinds(&python[5]), ["session_usage_updated"]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_catch_up_shows_the_occupancy_at_the_tail() -> anyhow::Result<()> {
+    let (mut first, mut last) = (call("msg-1", 10, 5), call("msg-2", 20, 60));
+    first["effort"] = json!("low");
+    last["effort"] = json!("high");
+    let mut records = vec![first];
+    records.extend((0..9).map(|n| user(&format!("filler-{n}"), &"x".repeat(1 << 20))));
+    records.push(last);
+    // One line longer than the first tail window, so the window has to widen.
+    records.push(user("filler-9", &"x".repeat(700 << 10)));
+    let live = Live::claude(
+        &records,
+        vec![json!(["register"]), json!(["pass"]), json!(["pass"])],
+    );
+    let (python, ours) = live.traces()?;
+    assert_eq!(event_ids(&python[1]["stored"]), ["msg-1"]);
+    assert_eq!(python[1]["stored"]["effort"], "high");
+    assert_eq!(occupancies(&python), [None, Some(83), Some(83)]);
+    assert_eq!(event_ids(&python[2]["stored"]), ["msg-1", "msg-2"]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn only_live_text_clears_a_status_line() -> anyhow::Result<()> {
+    let status = format!(
+        "UPDATE sessions SET status_line = 'Synthetic status' WHERE id = '{}'",
+        support::SESSION
+    );
+    let live = Live::claude(
+        &[call("msg-1", 10, 5)],
+        vec![
+            json!(["sql", status]),
+            json!(["register"]),
+            json!(["pass"]),
+            append(&call("msg-2", 20, 60)),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.traces()?;
+    assert_eq!(python[2]["stored"]["status_line"], "Synthetic status");
+    assert_eq!(python[4]["stored"]["status_line"], Value::Null);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn a_restart_and_a_replacement_rewrite_the_stored_counts() -> anyhow::Result<()> {
+    let lost = format!(
+        "UPDATE sessions SET message_count = 0, turn_count = 0 WHERE id = '{}'",
+        support::SESSION
+    );
+    let live = Live::claude(
+        &[user("user-1", "hi"), call("msg-1", 10, 5)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            json!(["sql", lost]),
+            json!(["restart"]),
+            json!(["register"]),
+            json!(["write", "live.jsonl", ""]),
+            json!(["pass"]),
+        ],
+    );
+    let (python, ours) = live.traces()?;
+    let counts = |step: usize| &python[step]["stored"]["session"]["counts"];
+    assert_eq!(counts(4), &json!([2, 1, 0]));
+    assert_eq!(counts(6), &json!([0, 0, 0]));
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+#[test]
+fn subagent_usage_waits_for_a_pass_that_can_store_it() -> anyhow::Result<()> {
+    const SUBAGENT: &str = "live/subagents/agent-a1.jsonl";
+    let line = |id: &str| format!("{}\n", call(id, 100, 0));
+    let mut live = Live::claude(
+        &[call("msg-1", 10, 5)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            json!([
+                "sql",
+                refuse(
+                    "INSERT ON token_events",
+                    "NEW.metadata ->> 'agent_id' IS NOT NULL"
+                )
+            ]),
+            json!(["append", SUBAGENT, line("sub-2")]),
+            json!(["pass"]),
+            json!(["sql", allow("token_events")]),
+            json!(["pass"]),
+        ],
+    );
+    live.files.push((SUBAGENT, line("sub-1")));
+    let (python, ours) = live.traces()?;
+    let stored = |step: usize| {
+        let mut ids = event_ids(&python[step]["stored"]);
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(stored(1), ["msg-1", "sub-1"]);
+    // The refused pass leaves sub-2 for the next one, although the parent is idle.
+    assert_eq!(stored(4), ["msg-1", "sub-1"]);
+    assert_eq!(stored(6), ["msg-1", "sub-1", "sub-2"]);
+    assert_eq!(ours, python);
+    Ok(())
+}
+
+/// Runs one pass that fails and one that succeeds over the same lines. The first leaves no
+/// progress, and the second leaves each event once. The database refuses a write between the
+/// two statements, or without them the host refuses the touch.
+fn retried(records: &[Value], refusal: Option<[String; 2]>) -> anyhow::Result<[Value; 2]> {
+    let live = Live::claude(records, Vec::new());
+    support::with_fixture("active", async |pool, url| {
+        let pool = Arc::new(pool);
+        let (folder, cache) = (TempDir::new()?, TempDir::new()?);
+        let path = live.write(&folder.path().canonicalize()?)?;
+        live.store(&pool).await?;
+        let host = live.host(&pool, &path);
+        let processor = Processor::new(host.clone(), cache.path().to_path_buf());
+        let registered = processor.register(support::SESSION, &path, "claude").await;
+        observed(registered, "register");
+        if let Some([refuse, _]) = &refusal {
+            as_owner(url, refuse).await?;
+        } else {
+            *host.touch_failure.lock().unwrap() = Some("synthetic touch failure".to_owned());
+        }
+        let refused = processor.process(support::SESSION, false).await;
+        assert!(refused.is_err(), "the failed write fails the pass");
+        let state = processor.state(support::SESSION).unwrap();
+        assert_eq!(
+            (state.byte_offset, state.stats, state.caught_up),
+            (None, None, false)
+        );
+        let first = stored(&pool).await?;
+        if let Some([_, allow]) = &refusal {
+            as_owner(url, allow).await?;
+        }
+        observed(processor.process(support::SESSION, false).await, "retry");
+        let state = processor.state(support::SESSION).unwrap();
+        assert_eq!(state.byte_offset, Some(fs::metadata(&path)?.len()));
+        Ok([first, stored(&pool).await?])
+    })
+}
+
+#[test]
+fn a_failed_usage_write_is_retried_without_repeats() -> anyhow::Result<()> {
+    // The totals are written after the events, so the events are rolled back.
+    let refusal = refuse("UPDATE ON sessions", "NEW.usage_input_tokens > 0");
+    let [first, second] = retried(
+        &[call("msg-1", 10, 5), call("msg-2", 20, 60)],
+        Some([refusal, allow("sessions")]),
+    )?;
+    assert_eq!(event_ids(&first), [""; 0]);
+    assert_eq!(event_ids(&second), ["msg-1", "msg-2"]);
+    assert_eq!(second["session"]["usage"], json!([30, 4, 6, 65]));
+    Ok(())
+}
+
+#[test]
+fn a_failed_run_write_fails_the_pass() -> anyhow::Result<()> {
+    let cost = json!({"type": "cost-state", "startTime": yesterday().timestamp_millis(),
+        "totalCostUSD": 0.25, "totalDuration": 1_000, "totalAPIDuration": 40,
+        "modelUsage": {OPUS: {"n": 1}}});
+    let refusal = refuse("INSERT ON session_reported_usage", "true");
+    let [first, second] = retried(
+        &[call("msg-1", 10, 5), cost],
+        Some([refusal, allow("session_reported_usage")]),
+    )?;
+    assert_eq!(array(&first["runs"]).len(), 0);
+    assert_eq!(second["runs"][0]["cost"], "0.25");
+    assert_eq!(event_ids(&second), ["msg-1"]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_touch_is_retried_without_repeats() -> anyhow::Result<()> {
+    let [_, second] = retried(&[call("msg-1", 10, 5)], None)?;
+    assert_eq!(event_ids(&second), ["msg-1"]);
+    assert_eq!(second["session"]["counts"], json!([1, 1, 0]));
+    Ok(())
+}
+
+#[test]
+fn processor_usage_and_quota_match_python() -> anyhow::Result<()> {
+    let document = include_str!("../../../tests/contracts/sessions_3b/cases/processor.json");
+    let document: Value = serde_json::from_str(document)?;
+    let case = &document["processor.usage_and_quota_once_caught_up"];
+    let (history, live) = (
+        string(&case["request"]["history"]),
+        string(&case["request"]["append_after_catch_up"]),
+    );
+    let session = Live {
+        source: "codex",
+        model: None,
+        context_window: None,
+        files: vec![("live.jsonl", history.to_owned())],
+        ..Live::claude(&[], Vec::new())
+    };
+    support::with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let (folder, cache) = (TempDir::new()?, TempDir::new()?);
+        let path = session.write(&folder.path().canonicalize()?)?;
+        session.store(&pool).await?;
+        let mut host = session.host(&pool, &path);
+        Arc::get_mut(&mut host).unwrap().clock = Some("2026-08-27T12:00:03Z".parse()?);
+        let processor = Processor::new(host.clone(), cache.path().to_path_buf());
+        let registered = processor.register(support::SESSION, &path, "codex").await;
+        observed(registered, "register");
+        let flush = async || {
+            observed(processor.flush(support::SESSION).await, "flush");
+            processor.state(support::SESSION).unwrap().caught_up
+        };
+        let caught_up = flush().await;
+        let history_pass = json!({"effect": "history_pass", "caught_up": caught_up});
+        host.effects.lock().unwrap().push(history_pass);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(live.as_bytes())?;
+        flush().await;
+        let caught_up = flush().await;
+        assert_eq!(*host.effects.lock().unwrap(), array(&case["effects"]));
+        assert_eq!(json!({"caught_up": caught_up}), case["response"]["body"]);
+        Ok(())
+    })
+}
+
+/// A registered, caught-up Codex transcript that is still empty.
+async fn idle_codex(dir: &Path, now: DateTime<Utc>) -> (Arc<FakeHost>, Processor, PathBuf) {
+    let path = dir.join("rollout.jsonl");
+    fs::write(&path, "").unwrap();
+    let host = Arc::new(FakeHost {
+        clock: Some(now),
+        ..FakeHost::default()
+    });
+    host.own(SESSION, Some(path.clone()), "codex");
+    let processor = Processor::new(host.clone(), dir.join("cache"));
+    observed(
+        processor.register(SESSION, &path, "codex").await,
+        "register",
+    );
+    observed(processor.process(SESSION, false).await, "empty pass");
+    (host, processor, path)
+}
+
+fn quota_line(timestamp: &Value) -> String {
+    let limits = json!({"primary": {"used_percent": 65.0}});
+    let payload = json!({"type": "token_count", "rate_limits": limits});
+    let record = json!({"timestamp": timestamp, "type": "event_msg", "payload": payload});
+    format!("{record}\n")
+}
+
+#[tokio::test]
+async fn quota_is_read_only_from_fresh_dated_records() {
+    let (dir, now) = (TempDir::new().unwrap(), yesterday());
+    let (host, processor, path) = idle_codex(dir.path(), now).await;
+    let at = |seconds| json!(usage::stamp(now + TimeDelta::seconds(seconds)));
+    let records = [
+        quota_line(&at(-901)),
+        quota_line(&at(-900)),
+        quota_line(&json!(now.format("%Y-%m-%dT%H:%M:%S").to_string())),
+        quota_line(&Value::Null),
+        quota_line(&at(900)),
+        quota_line(&at(901)),
+        format!(
+            "{}\n",
+            json!({"timestamp": at(0), "type": "event_msg", "payload": {"type": "task_started"}})
+        ),
+    ];
+    let offset = |index: usize| records[..index].concat().len() as u64;
+    fs::write(&path, records.concat()).unwrap();
+    observed(processor.process(SESSION, false).await, "quota pass");
+    assert_eq!(
+        *host.quota.lock().unwrap(),
+        [(format!("{SESSION}:3"), vec![offset(1), offset(4)])]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_quota_call_changes_nothing_else() {
+    for call in ["generation", "observe"] {
+        let (dir, now) = (TempDir::new().unwrap(), yesterday());
+        let (host, processor, path) = idle_codex(dir.path(), now).await;
+        *host.quota_failure.lock().unwrap() = Some(call);
+        let line = quota_line(&json!(usage::stamp(now)));
+        fs::write(&path, &line).unwrap();
+        observed(processor.process(SESSION, false).await, call);
+        assert_eq!(*host.quota_failure.lock().unwrap(), None, "{call} was made");
+        assert_eq!(*host.quota.lock().unwrap(), [], "{call}");
+        let state = processor.state(SESSION).unwrap();
+        assert_eq!(state.byte_offset, Some(line.len() as u64), "{call}");
+        assert!(
+            host.take_events().contains(&ProcessorEvent::Touch(SESSION)),
+            "{call}: the rest of the pass runs"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_transcript_is_history_until_it_is_read_again() {
+    let (dir, now) = (TempDir::new().unwrap(), yesterday());
+    let (host, processor, path) = idle_codex(dir.path(), now).await;
+    let line = quota_line(&json!(usage::stamp(now)));
+    fs::write(&path, line.repeat(3)).unwrap();
+    observed(processor.process(SESSION, false).await, "live pass");
+    fs::write(&path, &line).unwrap();
+    observed(processor.process(SESSION, false).await, "replacement");
+    fs::write(&path, line.repeat(2)).unwrap();
+    observed(processor.process(SESSION, false).await, "live again");
+    let length = line.len() as u64;
+    let key = format!("{SESSION}:3");
+    assert_eq!(
+        *host.quota.lock().unwrap(),
+        [
+            (key.clone(), vec![0, length, 2 * length]),
+            (key, vec![length])
+        ]
+    );
 }

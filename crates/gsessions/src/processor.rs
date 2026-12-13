@@ -9,9 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde::Serialize;
+use serde_json::{Map, Value};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -19,7 +22,9 @@ use uuid::Uuid;
 use crate::processor_transcripts::{
     Completion, PassOutcome, Progress, Registration, blocking, run_pass,
 };
+use crate::transcript_processing::ModelWindows;
 use crate::transcript_service::MISSING_TRANSCRIPT_PATH;
+use crate::transcripts::message_stats::MessageStats;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const COMPLETE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -75,9 +80,13 @@ pub struct ProcessorState {
     pub current_group: Option<String>,
     pub restored_render: bool,
     pub pending_turn_completion: bool,
+    /// The running counts over every record read so far.
+    pub stats: Option<MessageStats>,
+    /// The last pass that moved the offset ended at the end of the transcript.
+    pub caught_up: bool,
 }
 
-/// Lifecycle observations emitted by a processing pass.
+/// What a processing pass reports to its owner.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProcessorEvent {
     Revive(Uuid),
@@ -87,10 +96,42 @@ pub enum ProcessorEvent {
         source: String,
         cursor: u64,
     },
+    /// A `token_event` or `session_usage_updated` frame whose rows are committed.
+    Usage(Value),
 }
 
-/// Owner lookup, lifecycle effects and monotonic time for the dormant processor.
+/// Where a pass stores the stats and usage it reads.
+pub struct LiveLedger<'a> {
+    pub pool: &'a Pool,
+    pub windows: &'a dyn ModelWindows,
+}
+
+/// One fresh transcript record that may carry a provider's quota reading.
+#[derive(Debug, PartialEq, Eq)]
+pub struct QuotaSignal {
+    pub record: Map<String, Value>,
+    pub observed_at: DateTime<Utc>,
+    /// The record's byte offset in the transcript.
+    pub cursor: u64,
+}
+
+/// The owner's lookups, effects and clocks for the dormant processor.
 pub trait ProcessorHost: Send + Sync {
+    /// Without a ledger a pass stores no stats or usage.
+    fn ledger(&self) -> Option<LiveLedger<'_>>;
+    fn wall_clock(&self) -> DateTime<Utc>;
+    /// Whether the record holds a reading of this provider's quota.
+    fn reads_quota(&self, provider: &str, signal: &QuotaSignal) -> bool;
+    /// The session's current turn generation.
+    fn turn_generation(&self, id: Uuid) -> BoxFut<'_, Result<i64, DomainError>>;
+    /// Takes the quota readings of one pass, in transcript order. The owner keeps the
+    /// newest one per component. `source_key` is `session:generation`.
+    fn observe_quota<'a>(
+        &'a self,
+        provider: &'a str,
+        source_key: String,
+        signals: Vec<QuotaSignal>,
+    ) -> BoxFut<'a, Result<(), DomainError>>;
     fn local_machine(&self) -> Uuid;
     /// The folders a transcript may be read from.
     fn transcript_roots(&self) -> Vec<PathBuf>;
@@ -224,6 +265,8 @@ impl Processor {
             current_group: progress.render.current().map(|message| message.id.clone()),
             restored_render: progress.restored_render,
             pending_turn_completion: progress.completion.is_some(),
+            stats: None,
+            caught_up: false,
         })
     }
 
