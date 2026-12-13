@@ -8,6 +8,7 @@ use gobby_runtime::pystr;
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::condition::helpers::instruction_is_loaded;
 use crate::normalize::pyre::py_isspace;
 
 use super::step_tools::{ActiveStep, StepRules, ToolList};
@@ -111,11 +112,13 @@ struct Variables<'a> {
 }
 
 impl<'a> Variables<'a> {
+    fn get(&self, name: &str) -> Option<&'a Value> {
+        self.instance.get(name).or_else(|| self.session.get(name))
+    }
+
     /// The list held under `name`, or an empty one when it holds anything else.
     fn list(&self, name: &str) -> &'a [Value] {
-        self.instance
-            .get(name)
-            .or_else(|| self.session.get(name))
+        self.get(name)
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default()
@@ -125,16 +128,8 @@ impl<'a> Variables<'a> {
         self.list(name).iter().filter_map(Value::as_str)
     }
 
-    /// `instruction_is_loaded` (skills/instruction_requirements.py:44-52).
     fn loaded(&self, target: &str) -> bool {
-        instruction_identity(target).is_some_and(|(identity, reference)| {
-            let ledger = if reference {
-                "loaded_skill_references"
-            } else {
-                "loaded_skills"
-            };
-            self.texts(ledger).any(|loaded| loaded == identity)
-        })
+        instruction_is_loaded(target, |name| self.get(name))
     }
 }
 
