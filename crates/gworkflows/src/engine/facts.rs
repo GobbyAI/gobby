@@ -227,3 +227,4 @@ mod commit_review;
 mod commit_scope;
 #[cfg(test)]
 mod edit_ledger_tests;
+mod stop_wait;

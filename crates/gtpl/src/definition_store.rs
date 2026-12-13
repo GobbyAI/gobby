@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use crate::agent_model::format_deleted_at;
+use crate::agent_model::{AgentDefinitionBody, InputMode, format_deleted_at};
 use crate::agent_store::{StoreError, decode_tags, stored_parent, write_child};
 use crate::sync::python_value::value_repr;
 use crate::sync::revisions::touch_revision_in_pool;
@@ -237,6 +237,45 @@ pub(crate) async fn get_by_name(
     let client = pool.get().await?;
     let row = client.query_opt(&sql, &[&name, &project_id]).await?;
     row.as_ref().map(StoredRow::from_row).transpose()
+}
+
+/// Why the live, enabled row of a name yields no definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefinitionUnread {
+    /// The pool, the database or a column's decoding failed.
+    Failed,
+    /// The whole stored body, step workflow included, is not a valid definition.
+    Invalid,
+}
+
+impl std::fmt::Display for DefinitionUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Failed => "agent definition read failed",
+            Self::Invalid => "agent definition is invalid",
+        })
+    }
+}
+
+impl std::error::Error for DefinitionUnread {}
+
+/// The definition the live row of `name` holds for a project, under the row's own name
+/// (`agent_resolver.py:33-40`). `None` when no row answers or the row is disabled.
+pub async fn enabled_definition(
+    pool: &Pool,
+    name: &str,
+    project_id: Uuid,
+) -> Result<Option<AgentDefinitionBody>, DefinitionUnread> {
+    let row = get_by_name(pool, name, Some(&project_id.to_string()))
+        .await
+        .map_err(|_| DefinitionUnread::Failed)?;
+    let Some(StoredRow { name, mut body, .. }) = row.filter(|row| row.enabled) else {
+        return Ok(None);
+    };
+    body.insert("name".to_owned(), Value::String(name));
+    AgentDefinitionBody::validate(Value::Object(body), InputMode::IgnoreExtras)
+        .map(Some)
+        .map_err(|_| DefinitionUnread::Invalid)
 }
 
 /// The live row each name resolves to, a project's row ahead of the global one
