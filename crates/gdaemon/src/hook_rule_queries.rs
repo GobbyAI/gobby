@@ -11,6 +11,7 @@ use gobby_sessions::variables::effective_agent_role;
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord, SessionRole,
+    TaskQueries, TaskRecord,
 };
 use gobby_workflows::evidence::{EvidenceReadUnavailable, SessionTranscript, TranscriptScope};
 use serde_json::{Map, Value};
@@ -169,6 +170,25 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         _: &'a str,
     ) -> QueryFuture<'a, bool> {
         unavailable()
+    }
+}
+
+/// Task helper host for one pass.
+pub struct HookRuleTaskQueries;
+
+impl HookRuleTaskQueries {
+    pub fn new(_pool: &Pool, _scope: ProjectScope) -> Self {
+        Self
+    }
+}
+
+impl TaskQueries for HookRuleTaskQueries {
+    fn task<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn label_update_allowed<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
     }
 }
 
