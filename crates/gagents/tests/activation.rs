@@ -18,6 +18,10 @@ use serde_json::{Map, Value, json};
 mod db;
 #[path = "support/definition_binding.rs"]
 mod definition_binding;
+#[path = "activation/reads.rs"]
+mod reads;
+#[path = "activation/step_instances.rs"]
+mod step_instances;
 
 use db::{
     LIVE_PANE, OTHER, PENDING_PANE, PROJECT, SESSION, batch, labels, owner_ddl, put_variables,
