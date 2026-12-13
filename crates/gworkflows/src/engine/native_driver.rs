@@ -22,6 +22,7 @@ use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
     RuleAuditRecord, RuleDriver, RuleResult,
 };
+use super::eval_context::{ProjectRecord, RuleConfig};
 use super::lifecycle::tool_identity;
 pub use super::pass::PassMode;
 use super::pass::{
@@ -58,6 +59,7 @@ pub struct LifecycleContext<'a> {
     pub deadline: Instant,
     /// Driver-set from the original input; the post-rewrite recheck never carries it.
     pub base_merge_write: bool,
+    pub config: RuleConfig,
 }
 
 /// One rule pass for exactly one trigger.
@@ -65,6 +67,11 @@ pub trait PassRunner: Send {
     /// Read a merge HEAD from the admitted checkout for passive commit observation.
     fn authored_merge_head(&mut self, _cwd: &Path) -> Option<String> {
         None
+    }
+
+    /// Read the admitted project.
+    fn project(&mut self) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn evaluate<'a>(
@@ -114,6 +121,11 @@ pub trait DriverStore: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Read a project's name and this machine's checkout root.
+    fn project(&self, _project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
     fn merge<'a>(
         &'a self,
@@ -141,6 +153,7 @@ pub struct BaseMergeBranches {
 }
 
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
+type ReadRuleConfig = Box<dyn Fn() -> RuleConfig + Send + Sync>;
 
 pub struct NativeRuleDriver<S, T> {
     pass: PassDriver,
@@ -149,6 +162,7 @@ pub struct NativeRuleDriver<S, T> {
     definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
+    rule_config: ReadRuleConfig,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     counts: Mutex<OutcomeSnapshot>,
 }
@@ -170,6 +184,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             definitions,
             lifecycle,
             open_node_checkout: None,
+            rule_config: Box::new(RuleConfig::default),
             sessions: Mutex::default(),
             counts: Mutex::default(),
         }
@@ -182,6 +197,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         open: impl Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync + 'static,
     ) -> Self {
         self.open_node_checkout = Some(Box::new(open));
+        self
+    }
+
+    /// Bind the reader of the active rule config. Each event reads it once.
+    pub fn with_rule_config(
+        mut self,
+        read: impl Fn() -> RuleConfig + Send + Sync + 'static,
+    ) -> Self {
+        self.rule_config = Box::new(read);
         self
     }
 
@@ -272,6 +296,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             is_spawned_agent,
             deadline,
             base_merge_write,
+            config: (self.rule_config)(),
         };
         let mut runner = Runner {
             driver: self,
@@ -691,6 +716,11 @@ pub struct HubDriverStore<'p> {
 impl<'p> HubDriverStore<'p> {
     pub fn new(pool: &'p Pool) -> Self {
         Self { pool }
+    }
+
+    /// Name the machine whose checkout roots the project read returns.
+    pub fn with_machine_id(self, _machine_id: Uuid) -> Self {
+        self
     }
 
     /// task_claim_projection.py:29-113: rewrite the claim keys from the task rows the session

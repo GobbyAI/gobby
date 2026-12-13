@@ -7776,6 +7776,7 @@ mod event_preparation {
                 is_spawned_agent: false,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
                 base_merge_write: false,
+                config: Default::default(),
             },
             &mut pass,
         )
