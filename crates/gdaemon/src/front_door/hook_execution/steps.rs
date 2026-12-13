@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapter_execution::AdapterExecutionError;
+use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission, AgyDispatches, render_hook};
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::CodexAdapter;
 use gobby_ingress::adapters::degradation::ContextError;
@@ -86,19 +87,20 @@ impl Translator {
             .await
     }
 
-    /// Renders through a fresh adapter; a Codex render builds its observations again.
-    pub(super) async fn render(
-        self: &Arc<Self>,
-        response: HookResponse,
-    ) -> Result<Map<String, Value>, AdapterExecutionError> {
-        let permit = self.codex_permit().await?;
-        self.step(permit, |native, _| native.to_native(response))
-            .await
+    /// The passes the event dispatches: AGY's own (agy.py:146-204), else the event once.
+    pub(super) fn dispatches(&self, event: HookEvent) -> AgyDispatches {
+        if self.kind != AdapterKind::Agy {
+            return AgyDispatches::One(event);
+        }
+        AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp)
+            .dispatches(&self.delivery(), event)
     }
 
-    /// Renders the pass's answer, and whether its context went with it. A denial whose
-    /// context cannot be carried is rendered again without it, so the tool stays blocked.
-    /// Any other answer keeps the error.
+    /// Renders the pass's answer through a fresh adapter (a Codex render builds its
+    /// observations again), and whether its context went with it. A denial whose
+    /// context cannot be carried is rendered again without it, so the tool stays blocked; so
+    /// is an AGY forced continuation, which is its denied turn end. Any other answer keeps
+    /// the error.
     pub(super) async fn render_decision(
         self: &Arc<Self>,
         response: HookResponse,
@@ -109,6 +111,7 @@ impl Translator {
             permission_decision: response.permission_decision,
             ..HookResponse::default()
         };
+        let agy = self.kind == AdapterKind::Agy;
         let permit = self.codex_permit().await?;
         self.step(permit, move |native, _| {
             let error = match native.to_native(response) {
@@ -116,7 +119,7 @@ impl Translator {
                 rendered => return rendered.map(|rendered| (rendered, true)),
             };
             match native.to_native(bare) {
-                Ok(denial) if encodes_denial(&denial) => {
+                Ok(denial) if encodes_denial(&denial) || agy && forces_continue(&denial) => {
                     // hooks.py:868-872. The error names context parts, never their text.
                     tracing::warn!("hook execution failed: {error}");
                     Ok((denial, false))
@@ -196,6 +199,14 @@ impl Translator {
                 AdapterKind::Droid => step(
                     &DroidStep {
                         hook_type,
+                        scope: self.scope,
+                        reads: RefCell::new(&mut reads),
+                    },
+                    &delivery,
+                ),
+                AdapterKind::Agy => step(
+                    &AgyStep {
+                        hook: render_hook(&delivery),
                         scope: self.scope,
                         reads: RefCell::new(&mut reads),
                     },
@@ -293,6 +304,39 @@ impl Native for DroidStep<'_, '_> {
         Ok(DroidAdapter::new(self.scope, &UnboundHelp)
             .translate_response(self.hook_type, response)?)
     }
+}
+
+/// AGY's steps. No transcript reader is bound, so a first prompt keeps what it was sent with.
+/// Its answer renders as the hook its passes answer.
+struct AgyStep<'a, 'checkout> {
+    hook: &'a str,
+    scope: EpochScope,
+    reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+}
+
+impl Native for AgyStep<'_, '_> {
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
+        let mut reads = self.reads.borrow_mut();
+        Ok(
+            AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp).translate_event(
+                delivery,
+                &mut reads,
+                None::<&mut io::Empty>,
+            )?,
+        )
+    }
+
+    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
+        Ok(
+            AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp)
+                .translate_response(self.hook, response)?,
+        )
+    }
+}
+
+/// Whether a rendered AGY answer forces another turn.
+pub(super) fn forces_continue(rendered: &Map<String, Value>) -> bool {
+    rendered.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
 }
 
 /// Help routing until HOOK-2 supplies the installed policy: every prompt stays as sent.

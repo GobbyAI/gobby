@@ -53,7 +53,7 @@ pub enum AgyError {
     Io(io::Error),
     /// The response could not render without losing context. `response` is the complete
     /// response that failed to render, exactly as the success path would have rendered it:
-    /// for a first PreInvocation, the merged start and original response with the
+    /// for a PreInvocation, the merged start and original response with the
     /// original's decision. Effects already staged stay with the caller.
     Context {
         response: Box<HookResponse>,
@@ -305,9 +305,9 @@ impl<'a> AgyAdapter<'a> {
     }
 
     /// `AgyAdapter.handle_native`. SessionStart starts the session unless the prompt is a
-    /// help route or admission rejected the session hint. A first PreInvocation dispatches
-    /// a synthesized start, then the original, and merges both responses; a help route
-    /// dispatches only the original. Every other hook dispatches its event once.
+    /// help route or admission rejected the session hint. A PreInvocation dispatches a
+    /// synthesized start, then the original, and merges both responses; a first prompt that
+    /// is a help route dispatches only the original. Every other hook dispatches its event once.
     /// `effects` stages the start's cleared deferred help activation.
     pub fn handle_invocation<B: NodeCheckoutBackend, R: Read + Seek>(
         &self,
@@ -317,11 +317,11 @@ impl<'a> AgyAdapter<'a> {
         mut dispatch: impl FnMut(HookEvent) -> Result<AgyDispatch, AgyError>,
         effects: Option<&mut dyn AgyStartEffects>,
     ) -> Result<Value, AgyError> {
-        let hook_type = native_hook_type(delivery);
-        let Some(mut original) = self.translate_event(delivery, checkout, transcript)? else {
+        let Some(original) = self.translate_event(delivery, checkout, transcript)? else {
             return Ok(Value::Object(Map::new()));
         };
-        let render = |hook: &str, response: HookResponse| -> Result<Value, AgyError> {
+        let hook = render_hook(delivery);
+        let render = |response: HookResponse| -> Result<Value, AgyError> {
             match render_unqueued(hook, &response) {
                 Ok(rendered) => Ok(Value::Object(rendered)),
                 Err(cause) => Err(AgyError::Context {
@@ -330,9 +330,37 @@ impl<'a> AgyAdapter<'a> {
                 }),
             }
         };
-        let name = contract::hook(hook_type).map(|hook| hook.hook_name);
+        let (start, original) = match self.dispatches(delivery, original) {
+            AgyDispatches::None => return Ok(Value::Object(Map::new())),
+            AgyDispatches::One(event) => return render(dispatch(event)?.response),
+            AgyDispatches::Pair { start, original } => (start, original),
+        };
+        let started = dispatch(*start)?;
+        if let Some(session_id) = started
+            .platform_session_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            && start_clears_help_deferral(&started.response)
+            && let Some(effects) = effects
+        {
+            effects.stage_clear_help_deferred_activation(session_id);
+        }
+        let original_response = dispatch(original)?.response;
+        render(merge_start(started.response, original_response))
+    }
+
+    /// The passes `original` dispatches (`AgyAdapter.handle_native`). SessionStart starts the
+    /// session unless the prompt is a help route or admission rejected the session hint. A
+    /// PreInvocation dispatches a synthesized start and then itself, except a first one that
+    /// is a help route. Every other hook dispatches itself once.
+    pub fn dispatches(
+        &self,
+        delivery: &AdapterDelivery<'_>,
+        mut original: HookEvent,
+    ) -> AgyDispatches {
+        let name = contract::hook(native_hook_type(delivery)).map(|hook| hook.hook_name);
         if !matches!(name, Some("SessionStart" | "PreInvocation")) {
-            return render(hook_type, dispatch(original)?.response);
+            return AgyDispatches::One(original);
         }
         if let Some(claim) = &self.admission.startup_claim {
             original.metadata.insert(
@@ -355,56 +383,101 @@ impl<'a> AgyAdapter<'a> {
             // A rejected hint starts nothing either: PreInvocation registers the
             // conversation's own row instead.
             if self.admission.hint_rejected || help {
-                return Ok(Value::Object(Map::new()));
+                return AgyDispatches::None;
             }
-            return render("SessionStart", dispatch(original)?.response);
+            return AgyDispatches::One(original);
         }
         if original.event_type == HookEventType::BeforeAgent && help {
-            return render("PreInvocation", dispatch(original)?.response);
+            return AgyDispatches::One(original);
         }
         let mut start = original.clone();
         start.event_type = HookEventType::SessionStart;
         start
             .metadata
             .insert("_synthetic_session_start".into(), Value::Bool(true));
-        let started = dispatch(start)?;
-        if let Some(session_id) = started
-            .platform_session_id
+        AgyDispatches::Pair {
+            start: Box::new(start),
+            original,
+        }
+    }
+}
+
+/// What one AGY delivery dispatches, in order.
+pub enum AgyDispatches {
+    /// A SessionStart that starts nothing: a help first prompt or a rejected session hint.
+    None,
+    One(HookEvent),
+    /// A PreInvocation: the synthesized start, then the original.
+    Pair {
+        start: Box<HookEvent>,
+        original: HookEvent,
+    },
+}
+
+/// The hook a delivery's answer renders as: SessionStart and PreInvocation by their own
+/// names, any other hook as delivered.
+pub fn render_hook<'d>(delivery: &'d AdapterDelivery<'_>) -> &'d str {
+    let hook_type = native_hook_type(delivery);
+    match contract::hook(hook_type).map(|hook| hook.hook_name) {
+        Some(name @ ("SessionStart" | "PreInvocation")) => name,
+        _ => hook_type,
+    }
+}
+
+/// agy.py:178-182: an allowed start that shows context clears the session's deferred help
+/// activation. The caller also needs the start's own session.
+pub fn start_clears_help_deferral(start: &HookResponse) -> bool {
+    start.decision == HookDecision::Allow
+        && start
+            .context
             .as_deref()
-            .filter(|id| !id.is_empty())
-            && started
-                .response
-                .context
-                .as_deref()
-                .is_some_and(|context| !context.is_empty())
-            && started.response.decision == HookDecision::Allow
-            && let Some(effects) = effects
-        {
-            effects.stage_clear_help_deferred_activation(session_id);
+            .is_some_and(|context| !context.is_empty())
+}
+
+/// agy.py:188-204: one answer from both passes, with the original's decision. The start's
+/// session banner goes when its session had already seen a hook.
+pub fn merge_start(start: HookResponse, original: HookResponse) -> HookResponse {
+    let mut start_message = start.system_message.clone();
+    if start.metadata.get("_first_hook_for_session") == Some(&Value::Bool(false))
+        && system_message_has_session_banner(start_message.as_deref())
+    {
+        start_message = None;
+    }
+    let parts: Vec<ContextPart> = start
+        .context_contributors()
+        .into_iter()
+        .chain(original.context_contributors())
+        .collect();
+    let system_message = join_response_text([start_message, original.system_message.clone()]);
+    let mut merged = HookResponse {
+        context: None,
+        context_parts: Vec::new(),
+        system_message,
+        ..original
+    };
+    merged.add_context(parts, false);
+    merged
+}
+
+/// agy_contract.py:55-70: `execution_num`, else `executionNum`; the first key present wins,
+/// null included. An integer is used; a boolean or a float is none; a string counts when,
+/// trimmed and without its leading minus signs, it is all ASCII digits. A value Python would
+/// parse but i64 cannot hold, or would fail to parse at all, is none.
+pub fn execution_num(input: &Value) -> Option<i64> {
+    let input = input.as_object()?;
+    match input
+        .get("execution_num")
+        .or_else(|| input.get("executionNum"))?
+    {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => {
+            let text = text.trim();
+            let digits = text.trim_start_matches('-');
+            (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| text.parse().ok())
+                .flatten()
         }
-        let original_response = dispatch(original)?.response;
-        let start_response = started.response;
-        let mut start_message = start_response.system_message.clone();
-        if start_response.metadata.get("_first_hook_for_session") == Some(&Value::Bool(false))
-            && system_message_has_session_banner(start_message.as_deref())
-        {
-            start_message = None;
-        }
-        let parts: Vec<ContextPart> = start_response
-            .context_contributors()
-            .into_iter()
-            .chain(original_response.context_contributors())
-            .collect();
-        let system_message =
-            join_response_text([start_message, original_response.system_message.clone()]);
-        let mut merged = HookResponse {
-            context: None,
-            context_parts: Vec::new(),
-            system_message,
-            ..original_response
-        };
-        merged.add_context(parts, false);
-        render("PreInvocation", merged)
+        _ => None,
     }
 }
 

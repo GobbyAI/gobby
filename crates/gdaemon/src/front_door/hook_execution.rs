@@ -1,5 +1,5 @@
-//! The adapter execution binding: one admitted Claude, Codex, Grok or Droid delivery through
-//! its adapter, the hook's project and session, and the rule pass (Python's
+//! The adapter execution binding: one admitted Claude, Codex, Grok, Droid or AGY delivery
+//! through its adapter, the hook's project and session, and the rule pass (Python's
 //! `adapter.handle_native(payload, hook_manager)`).
 //!
 //! Every read binds the admitted machine. A missing piece answers `Unavailable`, so the
@@ -8,6 +8,7 @@
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use gobby_core::admission::AgentClaims;
 use gobby_core::family::FamilyContext;
@@ -17,6 +18,10 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
+};
+use gobby_ingress::adapters::agy::{
+    AgyDispatches, execution_num, merge_start, start_clears_help_deferral,
+    strip_unbudgeted_force_continue,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
@@ -39,7 +44,9 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
-use gobby_workflows::engine::driver::{DriverError, DriverInput, PassProject, RuleDriver};
+use gobby_workflows::engine::driver::{
+    AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
+};
 use gobby_workflows::engine::lifecycle::tool_identity;
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
@@ -55,7 +62,7 @@ use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCod
 
 mod steps;
 
-use steps::{CodexReads, GrokOverflow, Translator};
+use steps::{CodexReads, GrokOverflow, Translator, forces_continue};
 
 /// The rule pass a delivery runs through. The driver owns audit records and session
 /// variables, and derives whether it may rewrite tool input from the event's source.
@@ -181,7 +188,8 @@ impl HookExecution {
                 kind @ (AdapterKind::ClaudeCode
                 | AdapterKind::CodexHooks
                 | AdapterKind::Droid
-                | AdapterKind::Grok),
+                | AdapterKind::Grok
+                | AdapterKind::Agy),
             ) => kind,
             _ => return Err(unavailable(format!("no adapter execution for {source}"))),
         };
@@ -276,83 +284,60 @@ impl HookExecution {
             hub,
             row: codex_row,
         });
-        let Some(mut event) = adapter.translate(overflow_permit).await? else {
-            return Ok(AdapterOutcome {
-                response: Map::new(),
-                evaluated: false,
-            });
+        let empty = AdapterOutcome {
+            response: Map::new(),
+            evaluated: false,
         };
-
-        let reads = BindingReads {
+        let Some(event) = adapter.translate(overflow_permit).await? else {
+            return Ok(empty);
+        };
+        let (start, mut event) = match adapter.dispatches(event) {
+            AgyDispatches::None => return Ok(empty),
+            AgyDispatches::One(event) => (None, event),
+            AgyDispatches::Pair { start, original } => (Some(start), original),
+        };
+        let binding = PassBinding {
             rows: &rows,
             pool: &pool,
+            pass: &pass,
+            adapter: &adapter,
+            hub,
+            scope,
+            admitted_machine,
+            header: header.as_deref(),
+            deadline,
         };
-        let hub_machine = hub.to_string();
-        let resolution = resolve_hook_project(&mut event, scope, &hub_machine, &reads)
-            .await
-            .map_err(|error| project_error(&error))?;
-        let project = match resolution {
-            Resolution::Skipped { .. } => {
-                return Ok(AdapterOutcome {
-                    response: adapter.render(HookResponse::default()).await?,
-                    evaluated: false,
-                });
-            }
-            Resolution::Project { id, marker, .. } => {
-                // Only a hub cwd marker carries one: Python registers its checkout inside
-                // resolution (project_context.py:65), on the hub's own machine id.
-                if let Some(marker) = marker {
-                    let writer = self
-                        .context
-                        .extension::<CwdMarkerCheckouts>()
-                        .ok_or_else(|| unavailable("no checkout registration port is bound"))?;
-                    register_marker(writer.0.as_ref(), hub, &marker)
-                        .await
-                        .map_err(|refusal| registration_error(&refusal))?;
-                }
-                Uuid::parse_str(&id)
-                    .map_err(|_| failed(format!("invalid hook project id: {id}")))?
-            }
+        // agy.py:146-204: the start pass leaves the delivery's admission to the original's.
+        let started = match start {
+            Some(mut start) => Some(self.pass(&binding, &mut start, &mut Held).await?),
+            None => None,
         };
-
-        let session_id = if adapter.codex.is_some() {
-            adapter.row.as_ref().map(|row| row.id)
-        } else {
-            bound_session(
-                &rows,
-                header.as_deref(),
-                admitted_machine,
-                &event.session_id,
-                event.source,
-            )
-            .await
-            .map(|row| row.id)
-        };
-        let evaluated = pass
-            .driver
-            .evaluate(DriverInput {
-                event: &mut event,
-                session_id,
-                project: PassProject::Project(project),
-                checkout_origin: scope,
-                tool_classes: &pass.tool_classes,
-                deadline,
-                admission: &mut *admission,
-            })
-            .await;
-        let (decision, mut staged_effects) = match evaluated {
-            Ok(outcome) => (outcome.response, outcome.staged_effects),
-            Err(error) => (
-                failed_pass(&pool, &event, session_id, error).await?,
-                StagedEffects::default(),
-            ),
-        };
+        let (mut decision, mut staged_effects, session_id) =
+            self.pass(&binding, &mut event, &mut *admission).await?;
+        if let Some((start, start_effects, start_session)) = started {
+            // agy.py:178-187, staged with the receipt (recorded difference).
+            let clear = StagedEffects {
+                session_variables: Some(json!({"_help_deferred_activation": false})),
+                ..StagedEffects::default()
+            };
+            let cleared = if start_session.is_some() && start_clears_help_deferral(&start) {
+                start_effects.merge(&clear)
+            } else {
+                start_effects
+            };
+            staged_effects = cleared.merge(&staged_effects);
+            decision = merge_start(start, decision);
+        }
         let tool_decision = is_tool_decision(&source, &adapter.envelope.hook_type);
         let (mut response, context_shown) = adapter.render_decision(decision).await?;
         if !context_shown {
             // A receipt must not mark what the CLI never saw as delivered.
             staged_effects = StagedEffects::default();
         }
+        // hooks.py:282-284: only a forced continuation spends its execution's budget.
+        let execution_num = forces_continue(&response)
+            .then(|| execution_num(&adapter.envelope.input_data))
+            .flatten();
         // The store picks receipts by session id alone, so only a bound session asks it.
         let receipt_session = session_id.map(|id| id.to_string());
         // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
@@ -364,7 +349,7 @@ impl HookExecution {
                 scope,
                 session_id,
                 envelope_id,
-                execution_num: None,
+                execution_num,
                 staged_effects: &staged_effects,
                 skip_empty_receipt: tool_decision,
             },
@@ -374,8 +359,15 @@ impl HookExecution {
             &UnboundReceiptPreparation as &dyn ReceiptPreparation,
             |store| store.0.as_ref(),
         );
+        let receipt = prepare_delivery_receipt(port, request).await;
+        // receipt_redelivery.py:113-148: a forced continuation stands only within a counted
+        // budget. Python keeps an uncounted one; it is stripped here (recorded difference).
+        let count = receipt
+            .as_ref()
+            .and_then(|receipt| receipt.force_continue_count);
+        response = strip_unbudgeted_force_continue(response, count);
         // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
-        if let Some(receipt) = prepare_delivery_receipt(port, request).await {
+        if let Some(receipt) = receipt {
             response.insert(
                 "_gobby_delivery_receipt".to_owned(),
                 json!({
@@ -389,6 +381,80 @@ impl HookExecution {
         Ok(AdapterOutcome {
             response,
             evaluated: tool_decision && session_id.is_some(),
+        })
+    }
+
+    /// One rule pass over `event`: its project, its bound session and the driver's answer,
+    /// as the decision, its staged effects and its session. A hook that names no project
+    /// answers an allow with no session; a failed pass answers as `failed_pass` does.
+    async fn pass(
+        &self,
+        binding: &PassBinding<'_>,
+        event: &mut HookEvent,
+        admission: &mut dyn AdmissionRelease,
+    ) -> Result<(HookResponse, StagedEffects, Option<Uuid>), AdapterExecutionError> {
+        let reads = BindingReads {
+            rows: binding.rows,
+            pool: binding.pool,
+        };
+        let hub_machine = binding.hub.to_string();
+        let resolution = resolve_hook_project(event, binding.scope, &hub_machine, &reads)
+            .await
+            .map_err(|error| project_error(&error))?;
+        let project = match resolution {
+            Resolution::Skipped { .. } => {
+                return Ok((HookResponse::default(), StagedEffects::default(), None));
+            }
+            Resolution::Project { id, marker, .. } => {
+                // Only a hub cwd marker carries one: Python registers its checkout inside
+                // resolution (project_context.py:65), on the hub's own machine id.
+                if let Some(marker) = marker {
+                    let writer = self
+                        .context
+                        .extension::<CwdMarkerCheckouts>()
+                        .ok_or_else(|| unavailable("no checkout registration port is bound"))?;
+                    register_marker(writer.0.as_ref(), binding.hub, &marker)
+                        .await
+                        .map_err(|refusal| registration_error(&refusal))?;
+                }
+                Uuid::parse_str(&id)
+                    .map_err(|_| failed(format!("invalid hook project id: {id}")))?
+            }
+        };
+        let adapter = binding.adapter;
+        let session_id = if adapter.codex.is_some() {
+            adapter.row.as_ref().map(|row| row.id)
+        } else {
+            bound_session(
+                binding.rows,
+                binding.header,
+                binding.admitted_machine,
+                &event.session_id,
+                event.source,
+            )
+            .await
+            .map(|row| row.id)
+        };
+        let evaluated = binding
+            .pass
+            .driver
+            .evaluate(DriverInput {
+                event: &mut *event,
+                session_id,
+                project: PassProject::Project(project),
+                checkout_origin: binding.scope,
+                tool_classes: &binding.pass.tool_classes,
+                deadline: binding.deadline,
+                admission,
+            })
+            .await;
+        Ok(match evaluated {
+            Ok(outcome) => (outcome.response, outcome.staged_effects, session_id),
+            Err(error) => (
+                failed_pass(binding.pool, event, session_id, error).await?,
+                StagedEffects::default(),
+                session_id,
+            ),
         })
     }
 
@@ -460,6 +526,27 @@ impl HookExecution {
         let session = session.to_owned();
         Some((GrokOverflow { root, session }, permit))
     }
+}
+
+/// What every rule pass of one delivery runs with.
+struct PassBinding<'a> {
+    rows: &'a HookRows<'a>,
+    pool: &'a Pool,
+    pass: &'a RulePass,
+    adapter: &'a Translator,
+    hub: Uuid,
+    scope: EpochScope,
+    admitted_machine: Uuid,
+    header: Option<&'a str>,
+    deadline: Instant,
+}
+
+/// An AGY start pass's admission: releasing it leaves the delivery's admission held for
+/// the original pass.
+struct Held;
+
+impl AdmissionRelease for Held {
+    fn release(&mut self) {}
 }
 
 /// The answer that leaves a saved result's notice as it arrived.
