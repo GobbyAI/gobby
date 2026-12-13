@@ -208,11 +208,12 @@ async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<
     }
 }
 
+/// A status can follow a backend launch, so the bound is the hang guard of [`wait_for_file`].
 async fn wait_for_status(
     state: &mut watch::Receiver<BackendStatus>,
     predicate: impl Fn(&BackendStatus) -> bool,
 ) -> Result<BackendStatus> {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let current = state.borrow_and_update().clone();
             if predicate(&current) {
