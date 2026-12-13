@@ -4,7 +4,9 @@ use std::sync::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{ValidationFailureInput, surviving_path_failure, uncovered_failure_commands};
+use super::{
+    ValidationFailureInput, source_tree, surviving_path_failure, uncovered_failure_commands,
+};
 use crate::engine::facts::foreign_dirty_edit::ownership_oracle_tests::{FakeReads, Step};
 use crate::engine::facts::validation_cover::{ValidationOutcome, ValidationRun, ValidationSegment};
 use crate::engine::observers::arm_time;
@@ -116,11 +118,14 @@ async fn uncovered_validation_matches_python() {
         };
         let actual = match input.mode {
             Mode::Uncovered => uncovered_failure_commands(&reads, &runs, &scope).await,
-            Mode::Narrow => surviving_path_failure(&reads, &runs[0], &scope)
-                .await
-                .into_iter()
-                .map(|run| run.command)
-                .collect(),
+            Mode::Narrow => {
+                let tree = source_tree(&runs[0].command, scope.project_path, scope.execution_home);
+                surviving_path_failure(&reads, &runs[0], scope.project_path, tree.as_ref())
+                    .await
+                    .into_iter()
+                    .map(|run| run.command)
+                    .collect()
+            }
         };
         assert_eq!(actual, answer, "{name}");
         let remaining = reads.steps.into_inner().expect("unpoisoned scripted reads");
@@ -129,5 +134,5 @@ async fn uncovered_validation_matches_python() {
         }
         compared += 1;
     }
-    assert_eq!(compared, 60);
+    assert_eq!(compared, 61);
 }
