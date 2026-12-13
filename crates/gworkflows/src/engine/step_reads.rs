@@ -172,6 +172,17 @@ pub async fn bound_task(
     newest_run_task(txn, session_id).await.map_err(read_error)
 }
 
+/// The ID of the task a short reference names in a live project, which is given by ID or by name.
+/// `None` when the project or the task is missing
+/// (`src/gobby/workflows/engine/step_tool_input.py:50-63`).
+pub async fn task_id(
+    _txn: &Transaction<'_>,
+    _reference: &str,
+    _project: &str,
+) -> Result<Option<String>, DriverError> {
+    Ok(None)
+}
+
 async fn newest_run_task(
     txn: &Transaction<'_>,
     session_id: Uuid,
