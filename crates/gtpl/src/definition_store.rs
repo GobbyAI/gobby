@@ -534,9 +534,7 @@ pub(crate) async fn edit<T: Send>(
         let (edit, answer) = change(&current)?;
         if let Some(step_workflow) = &edit.step_workflow {
             validate_regex_cap(txn, &current.name, step_workflow, extract).await?;
-            if widened(&current.body) {
-                return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
-            }
+            refuse_locked_network(txn, id).await?;
             let program = Some(step_workflow).filter(|program| !program.is_null());
             if write_child(txn, id, program).await? {
                 touch_revision_in_pool(txn, AGENTS).await?;
@@ -637,6 +635,9 @@ async fn refuse_locked_network(txn: &Transaction<'_>, id: &str) -> Result<(), Wr
         .await?;
     if let Some(row) = row {
         let raw: Option<String> = row.try_get(0)?;
+        // The pool decodes a stored JSON string before `decode_json_object` parses its text
+        // (`postgres_pool.py:703-707`).
+        let raw = raw.map(|raw| serde_json::from_str::<String>(&raw).unwrap_or(raw));
         if raw
             .as_deref()
             .and_then(object)
