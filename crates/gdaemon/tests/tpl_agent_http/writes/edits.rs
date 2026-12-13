@@ -14,7 +14,7 @@ use super::regexes::over_cap;
 use super::steps::{EXIT, SEEDED_CHILD, STEP_REQUEST, STEPS_TEXT};
 use super::{
     ABSENT, DEFINITIONS, LIVE, QUIET, Refusal, SEEDED_AT, Stored, TWIN_LIVE, WIDENED_GONE, Writes,
-    definition, detail, internal, seeded_body, settled,
+    definition, detail, internal, seeded_body, settled, stored_body,
 };
 use crate::common;
 
@@ -563,6 +563,15 @@ async fn an_unreadable_stored_body_refuses_the_locked_writes() {
         before,
         "a refused write changes nothing"
     );
+
+    // Born passing: a plain update reads a string body as empty, as Python's `_write_update`
+    // does, and accepts it whatever the string holds.
+    let sent = seeded(quoted).to_string();
+    let answer = writes
+        .send(&Method::PUT, &edit(PATTERNED), Some(&sent))
+        .await;
+    assert_eq!(answer.status, 200, "a plain update of a string body");
+    assert_eq!(writes.row(PATTERNED).await.body, stored_body(quoted));
     common::assert_never_dialed(&writes.dialed, QUIET).await;
 }
 
