@@ -6,10 +6,11 @@
 //! door fails closed instead of treating it as an allow that skips the rule pass.
 
 use std::error::Error;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gobby_core::admission::AgentClaims;
 use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::machine::read_machine_id_from_home;
@@ -19,12 +20,14 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
-use gobby_ingress::adapters::claude::ClaudeAdapter;
+use gobby_ingress::adapters::claude::{ClaudeAdapter, is_post_tool, spill_path};
 use gobby_ingress::adapters::codex::{CodexAdapter, CodexObservations};
+use gobby_ingress::adapters::degradation::ContextError;
 use gobby_ingress::adapters::{Adapter, AdapterKind, select};
 use gobby_ingress::cwd_marker_checkout::{
     CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort, register_marker,
 };
+use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::{AdapterDelivery, Envelope};
 use gobby_ingress::pipeline::receipt::{
     ReceiptPreparation, ReceiptRequest, UnboundReceiptPreparation, prepare_delivery_receipt,
@@ -38,9 +41,12 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
-use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
+use gobby_workflows::engine::driver::{DriverError, DriverInput, PassProject, RuleDriver};
+use gobby_workflows::engine::lifecycle::tool_identity;
+use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
+use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use gobby_workflows::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
@@ -48,6 +54,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
 use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
 
 /// The rule pass a delivery runs through. The driver owns audit records and session
@@ -89,6 +96,16 @@ pub fn session_codex_observations(home: Option<&Path>) -> CodexObservationsPort 
             SessionCodexObservations::from_session(scope, hub, row, &roots).with_limits(limits),
         )
     }))
+}
+
+/// The one directory a Claude saved result may be read back under, as a context extension.
+/// While none is bound, every saved result's notice stays as it arrived.
+pub struct ClaudeProjectsRoot(pub Option<PathBuf>);
+
+/// The production root: Claude's projects directory under the OS `home`. A delivery never
+/// names it; without a home no saved result is read.
+pub fn claude_projects_root(home: Option<&Path>) -> ClaudeProjectsRoot {
+    ClaudeProjectsRoot(home.map(|home| home.join(".claude/projects")))
 }
 
 /// The projects domain's cwd-marker checkout writer, as a context extension.
@@ -143,6 +160,7 @@ impl HookExecution {
             admitted_header,
             live_decision_id,
             platform_session_id,
+            verified_agent,
             scope,
             deadline,
             mut admission,
@@ -214,7 +232,16 @@ impl HookExecution {
         } else {
             None
         };
+        let saved_result = match kind {
+            AdapterKind::ClaudeCode if is_post_tool(&envelope.hook_type) => {
+                let agent = verified_agent.as_ref();
+                self.saved_result(&rows, hub, agent, scope, &envelope.input_data)
+                    .await
+            }
+            _ => Err(refused_read()),
+        };
         let adapter = Arc::new(Translator {
+            saved_result,
             envelope,
             admitted_header,
             live_decision_id,
@@ -276,7 +303,7 @@ impl HookExecution {
             .await
             .map(|row| row.id)
         };
-        let outcome = pass
+        let evaluated = pass
             .driver
             .evaluate(DriverInput {
                 event: &mut event,
@@ -287,10 +314,20 @@ impl HookExecution {
                 deadline,
                 admission: &mut *admission,
             })
-            .await
-            .map_err(|error| failed(format!("rule pass failed: {error:?}")))?;
+            .await;
+        let (decision, mut staged_effects) = match evaluated {
+            Ok(outcome) => (outcome.response, outcome.staged_effects),
+            Err(error) => (
+                failed_pass(&pool, &event, session_id, error).await?,
+                StagedEffects::default(),
+            ),
+        };
         let tool_decision = is_tool_decision(&source, &adapter.envelope.hook_type);
-        let mut response = adapter.render(outcome.response).await?;
+        let (mut response, context_shown) = adapter.render_decision(decision).await?;
+        if !context_shown {
+            // A receipt must not mark what the CLI never saw as delivered.
+            staged_effects = StagedEffects::default();
+        }
         // The store picks receipts by session id alone, so only a bound session asks it.
         let receipt_session = session_id.map(|id| id.to_string());
         // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
@@ -303,7 +340,7 @@ impl HookExecution {
                 session_id,
                 envelope_id,
                 execution_num: None,
-                staged_effects: &outcome.staged_effects,
+                staged_effects: &staged_effects,
                 skip_empty_receipt: tool_decision,
             },
         );
@@ -329,6 +366,54 @@ impl HookExecution {
             evaluated: tool_decision && session_id.is_some(),
         })
     }
+
+    /// The saved result a local post-tool delivery's notice names, read on the blocking pool
+    /// under a transcript permit. The session is the payload's own, so the verified agent must
+    /// prove it first: a token minted on the hub, for the hub's row of that Claude session.
+    async fn saved_result(
+        &self,
+        rows: &HookRows<'_>,
+        hub: Uuid,
+        agent: Option<&AgentClaims>,
+        scope: EpochScope,
+        input: &Value,
+    ) -> io::Result<String> {
+        let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
+        let external_id = text("session_id");
+        let path = spill_path(text("tool_response"), external_id)
+            .filter(|_| scope == EpochScope::Local)
+            .ok_or_else(refused_read)?
+            .to_path_buf();
+        let proven = agent
+            .filter(|agent| Uuid::parse_str(&agent.machine_id).is_ok_and(|id| id == hub))
+            .map(|agent| agent.session_id.as_str());
+        bound_session(rows, proven, hub, external_id, SessionSource::Claude)
+            .await
+            .ok_or_else(refused_read)?;
+        let root = self
+            .context
+            .extension::<ClaudeProjectsRoot>()
+            .and_then(|root| root.0.clone())
+            .ok_or_else(refused_read)?;
+        let permits = self
+            .context
+            .extension::<TranscriptHost>()
+            .map(|transcripts| Arc::clone(transcripts.permits()))
+            .ok_or_else(refused_read)?;
+        let limit = saved_result_limit(&self.context.config_epoch().active_values);
+        let permit = permits.acquire_owned().await.map_err(|_| refused_read())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read_saved_result(&root, &path, limit)
+        })
+        .await
+        .map_err(|_| refused_read())?
+    }
+}
+
+/// The answer that leaves a saved result's notice as it arrived.
+fn refused_read() -> io::Error {
+    ErrorKind::PermissionDenied.into()
 }
 
 impl AdapterExecution for HookExecution {
@@ -354,6 +439,8 @@ struct CodexReads {
 /// so no adapter, checkout read or Codex observation is held across an await. It owns the
 /// delivery apart from its admission, so a Codex step can run on the blocking pool.
 struct Translator {
+    /// The text of the saved result a Claude delivery's notice names, or why it was not read.
+    saved_result: io::Result<String>,
     envelope: Envelope,
     admitted_header: Option<String>,
     live_decision_id: Option<String>,
@@ -386,6 +473,36 @@ impl Translator {
         response: HookResponse,
     ) -> Result<Map<String, Value>, AdapterExecutionError> {
         self.step(|native, _| native.to_native(response)).await
+    }
+
+    /// Renders the pass's answer, and whether its context went with it. A denial whose
+    /// context cannot be carried is rendered again without it, so the tool stays blocked.
+    /// Any other answer keeps the error.
+    async fn render_decision(
+        self: &Arc<Self>,
+        response: HookResponse,
+    ) -> Result<(Map<String, Value>, bool), AdapterExecutionError> {
+        let bare = HookResponse {
+            decision: response.decision,
+            reason: response.reason.clone(),
+            permission_decision: response.permission_decision,
+            ..HookResponse::default()
+        };
+        self.step(move |native, _| {
+            let error = match native.to_native(response) {
+                Err(error) if error.is::<ContextError>() => error,
+                rendered => return rendered.map(|rendered| (rendered, true)),
+            };
+            match native.to_native(bare) {
+                Ok(denial) if encodes_denial(&denial) => {
+                    // hooks.py:868-872. The error names context parts, never their text.
+                    tracing::warn!("hook execution failed: {error}");
+                    Ok((denial, false))
+                }
+                _ => Err(error),
+            }
+        })
+        .await
     }
 
     /// Runs a Codex step on the blocking pool, because its observations read files. The
@@ -435,11 +552,13 @@ impl Translator {
                     &delivery,
                 )
             }
-            // The adapter's default reader is unbounded and follows links. Until a contained
-            // one is bound, a saved result's notice stays as it arrived.
             None => step(
-                &ClaudeAdapter::new(hook_type, self.scope, &mut reads)
-                    .with_spill_reader(&|_| Err(ErrorKind::PermissionDenied.into())),
+                &ClaudeAdapter::new(hook_type, self.scope, &mut reads).with_spill_reader(&|_| {
+                    match &self.saved_result {
+                        Ok(text) => Ok(text.clone()),
+                        Err(error) => Err(error.kind().into()),
+                    }
+                }),
                 &delivery,
             ),
         };
@@ -466,16 +585,16 @@ where
     }
 }
 
-/// The pass's session: the header's row, only when it belongs to the admitted machine
-/// and carries this hook's CLI session id and source.
+/// The row of the session `id` names, only when it belongs to `machine` and carries this
+/// hook's CLI session id and source.
 async fn bound_session(
     rows: &HookRows<'_>,
-    header: Option<&str>,
+    id: Option<&str>,
     machine: Uuid,
     external_id: &str,
     source: SessionSource,
 ) -> Option<SessionRow> {
-    let id = Uuid::parse_str(header?).ok()?;
+    let id = Uuid::parse_str(id?).ok()?;
     let row = rows.get(id).await.ok().flatten()?;
     (row.machine_id == machine && row.external_id == external_id && row.source == source.as_str())
         .then_some(row)
@@ -588,6 +707,63 @@ fn project_json_marker(cwd: &Path) -> Option<CwdMarker> {
         id: id.to_owned(),
         root: root.to_string_lossy().into_owned(),
         name: value.get("name").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+/// Python's answer to a failed rule pass (rule_evaluator.py:185-203): a timeout is retried
+/// except on Stop and StopFailure, any other failure blocks a tool decision, and every other
+/// hook continues. Stop blocks when its session variables cannot be read
+/// (workflows/hooks.py:389-405). A block is audited under the bound session.
+async fn failed_pass(
+    pool: &Pool,
+    event: &HookEvent,
+    session_id: Option<Uuid>,
+    error: DriverError,
+) -> Result<HookResponse, AdapterExecutionError> {
+    let kind = event.event_type;
+    let stopping = matches!(kind, HookEventType::Stop | HookEventType::StopFailure);
+    if error == DriverError::DeadlineExceeded && !stopping {
+        return Err(AdapterExecutionError::EvaluationTimedOut {
+            message: format!("{error:?}"),
+        });
+    }
+    tracing::warn!("Workflow evaluation failed: {error:?}");
+    let (rule_name, reason) = if error == DriverError::StopLoadFailure {
+        (
+            "variable-load-failure",
+            "Could not load session state. Try again.".to_owned(),
+        )
+    } else if matches!(
+        kind,
+        HookEventType::BeforeTool | HookEventType::PermissionRequest
+    ) {
+        (
+            "hook-before-tool-safety",
+            format!("Workflow evaluation failed; blocking tool call for safety: {error:?}"),
+        )
+    } else {
+        return Ok(HookResponse::default());
+    };
+    if let Some(session_id) = session_id {
+        let tool = tool_identity(&event.data);
+        let row = BlockAuditRow {
+            rule_name,
+            condition: None,
+            reason: &reason,
+        };
+        HubDriverStore::new(pool)
+            .audit(
+                session_id,
+                "-",
+                if tool.is_empty() { "-" } else { &tool },
+                &[row],
+            )
+            .await;
+    }
+    Ok(HookResponse {
+        decision: HookDecision::Block,
+        reason: Some(reason),
+        ..HookResponse::default()
     })
 }
 

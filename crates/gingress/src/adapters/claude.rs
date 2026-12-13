@@ -28,6 +28,8 @@ use crate::envelope::{AdapterDelivery, truthy};
 
 mod contract;
 
+pub use contract::spill_path;
+
 pub type ClaudeAdapterError = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug)]
@@ -60,6 +62,14 @@ fn hook_contract(hook_type: &str) -> Option<(&'static HookCapability, &'static s
         .iter()
         .find_map(|(alias, canonical)| (*canonical == hook.hook_name).then_some(*alias))?;
     Some((hook, name))
+}
+
+/// Whether `hook_type` is one of the two hooks whose saved-result notice is read back.
+pub fn is_post_tool(hook_type: &str) -> bool {
+    matches!(
+        hook_contract(hook_type),
+        Some((_, "PostToolUse" | "PostToolUseFailure"))
+    )
 }
 
 impl<'a, 'checkout, B: NodeCheckoutBackend> ClaudeAdapter<'a, 'checkout, B> {
@@ -203,7 +213,7 @@ impl<B: NodeCheckoutBackend> Adapter for ClaudeAdapter<'_, '_, B> {
                 )
             },
         );
-        let post_tool = matches!(name, "PostToolUse" | "PostToolUseFailure");
+        let post_tool = is_post_tool(delivery.hook_type);
         if self.checkout.borrow().node_origin() != matches!(self.scope, EpochScope::Remote(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

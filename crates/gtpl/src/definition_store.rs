@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use crate::agent_model::format_deleted_at;
+use crate::agent_model::{AgentDefinitionBody, InputMode, format_deleted_at};
 use crate::agent_store::{StoreError, decode_tags, stored_parent, write_child};
 use crate::sync::python_value::value_repr;
 use crate::sync::revisions::touch_revision_in_pool;
@@ -59,6 +59,12 @@ pub(crate) struct ReadFailed;
 
 impl From<PoolError> for ReadFailed {
     fn from(_: PoolError) -> Self {
+        Self
+    }
+}
+
+impl From<TransactionError> for ReadFailed {
+    fn from(_: TransactionError) -> Self {
         Self
     }
 }
@@ -231,6 +237,70 @@ pub(crate) async fn get_by_name(
     let client = pool.get().await?;
     let row = client.query_opt(&sql, &[&name, &project_id]).await?;
     row.as_ref().map(StoredRow::from_row).transpose()
+}
+
+/// Why the live, enabled row of a name yields no definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefinitionUnread {
+    /// The pool, the database or a column's decoding failed.
+    Failed,
+    /// The whole stored body, step workflow included, is not a valid definition.
+    Invalid,
+}
+
+impl std::fmt::Display for DefinitionUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Failed => "agent definition read failed",
+            Self::Invalid => "agent definition is invalid",
+        })
+    }
+}
+
+impl std::error::Error for DefinitionUnread {}
+
+/// The definition the live row of `name` holds for a project, under the row's own name
+/// (`agent_resolver.py:33-40`). `None` when no row answers or the row is disabled.
+pub async fn enabled_definition(
+    pool: &Pool,
+    name: &str,
+    project_id: Uuid,
+) -> Result<Option<AgentDefinitionBody>, DefinitionUnread> {
+    let row = get_by_name(pool, name, Some(&project_id.to_string()))
+        .await
+        .map_err(|_| DefinitionUnread::Failed)?;
+    let Some(StoredRow { name, mut body, .. }) = row.filter(|row| row.enabled) else {
+        return Ok(None);
+    };
+    body.insert("name".to_owned(), Value::String(name));
+    AgentDefinitionBody::validate(Value::Object(body), InputMode::IgnoreExtras)
+        .map(Some)
+        .map_err(|_| DefinitionUnread::Invalid)
+}
+
+/// The live row each name resolves to, a project's row ahead of the global one
+/// (`get_by_name` and `list_resolved`, `agents.py:395-410,588-596`): every name, or `name`
+/// alone. With no project only global rows match. For one name only the row it resolves to is
+/// read, so a row it shadows cannot fail the read.
+pub(crate) async fn resolved(
+    txn: &Transaction<'_>,
+    name: Option<&str>,
+    project_id: Option<Uuid>,
+) -> Result<Vec<StoredRow>, ReadFailed> {
+    let sql = format!(
+        "{SELECT_HYDRATED} WHERE ($1::text IS NULL OR a.name = $1) \
+         AND (a.project_id = $2::text::uuid OR a.project_id IS NULL) \
+         AND a.deleted_at IS NULL ORDER BY a.name, a.project_id IS NULL \
+         LIMIT CASE WHEN $1::text IS NOT NULL THEN 1 END"
+    );
+    let project_id = project_id.map(|id| id.to_string());
+    let rows = txn.query(&sql, &[&name, &project_id]).await?;
+    let mut rows = rows
+        .iter()
+        .map(StoredRow::from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.dedup_by(|later, first| later.name == first.name);
+    Ok(rows)
 }
 
 /// A write Python refuses or fails, by the exception it raises; each route maps them to its
@@ -503,9 +573,7 @@ pub(crate) async fn edit<T: Send>(
         let (edit, answer) = change(&current)?;
         if let Some(step_workflow) = &edit.step_workflow {
             validate_regex_cap(txn, &current.name, step_workflow, extract).await?;
-            if widened(&current.body) {
-                return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
-            }
+            refuse_locked_network(txn, id).await?;
             let program = Some(step_workflow).filter(|program| !program.is_null());
             if write_child(txn, id, program).await? {
                 touch_revision_in_pool(txn, AGENTS).await?;
@@ -522,7 +590,8 @@ pub(crate) async fn edit<T: Send>(
         if parent.contains_key("terminal_backend") {
             return Err(StoreError::RetiredTerminalBackend.into());
         }
-        if widened(&parent) || widened(&current.body) {
+        let stored: Option<String> = row.try_get("definition_json")?;
+        if widened(&parent) || stored.as_deref().is_some_and(locked) {
             return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
         }
         if edit.name.is_some() {
@@ -595,7 +664,7 @@ fn name_conflict(name: &str, project_id: Option<&str>) -> WriteFailed {
 }
 
 /// `_refuse_locked_network` (`agents.py:83-90`): lock the row, live or deleted, and refuse
-/// the write when its stored `network` is widened.
+/// the write when its stored body is [`locked`].
 async fn refuse_locked_network(txn: &Transaction<'_>, id: &str) -> Result<(), WriteFailed> {
     let row = txn
         .query_opt(
@@ -606,15 +675,25 @@ async fn refuse_locked_network(txn: &Transaction<'_>, id: &str) -> Result<(), Wr
         .await?;
     if let Some(row) = row {
         let raw: Option<String> = row.try_get(0)?;
-        if raw
-            .as_deref()
-            .and_then(object)
-            .is_some_and(|body| widened(&body))
-        {
+        // The pool decodes a stored JSON string before `decode_json_object` parses its text
+        // (`postgres_pool.py:703-707`).
+        let raw = raw.map(|raw| serde_json::from_str::<String>(&raw).unwrap_or(raw));
+        if raw.as_deref().is_some_and(locked) {
             return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
         }
     }
     Ok(())
+}
+
+/// Whether a stored body refuses a request's write: its `network` is widened, or native cannot
+/// read it. Python accepts the write when it reads such a body as not widened, or cannot read
+/// it either.
+fn locked(stored: &str) -> bool {
+    match serde_json::from_str(stored) {
+        Ok(Value::Object(body)) => widened(&body),
+        Ok(_) => false,
+        Err(_) => true,
+    }
 }
 
 /// Python's `body.get("network", "none") != "none"` (`agents.py:70-80`).

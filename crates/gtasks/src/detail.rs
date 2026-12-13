@@ -237,6 +237,66 @@ pub async fn get_task(
     Ok(Value::Object(result))
 }
 
+/// Persisted task fields used by the hook rule helpers.
+pub struct RuleTaskRecord {
+    pub has_linked_commits: bool,
+    pub projected_state: String,
+    pub task_type: Option<String>,
+    pub labels: Vec<String>,
+}
+
+/// Resolve a globally unique task reference and apply the admitted project scope.
+pub async fn read_rule_task(
+    client: &Client,
+    reference: &str,
+    project: Option<Uuid>,
+) -> Result<Option<RuleTaskRecord>, ReadError> {
+    let (id, sequence) = match reference
+        .strip_prefix('#')
+        .or_else(|| py_isdigit(reference).then_some(reference))
+    {
+        Some(text) => match python_int(text).and_then(|number| i32::try_from(number).ok()) {
+            Some(number) => (None, Some(number)),
+            None => return Ok(None),
+        },
+        None => match Uuid::parse_str(reference) {
+            Ok(id) => (Some(id), None),
+            Err(_) => return Ok(None),
+        },
+    };
+    // Count matches before applying scope so confinement cannot hide ambiguity.
+    let sql = format!(
+        "WITH matches AS (
+             SELECT id FROM tasks WHERE id = $1::uuid OR seq_num = $2::integer LIMIT 2
+         )
+         SELECT t.*, {} AS projected_state FROM tasks t JOIN matches m ON m.id = t.id
+         WHERE (SELECT count(*) FROM matches) = 1
+           AND ($3::uuid IS NULL OR t.project_id = $3)",
+        projected_state()
+    );
+    let Some(row) = client.query_opt(&sql, &[&id, &sequence, &project]).await? else {
+        return Ok(None);
+    };
+    let (task, _) = task_projections(&row)?;
+    let projected_state = task["state"]["name"]
+        .as_str()
+        .ok_or_else(|| ReadError::Integrity("task projection has no state name".into()))?;
+    Ok(Some(RuleTaskRecord {
+        has_linked_commits: task["commits"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        projected_state: projected_state.to_owned(),
+        task_type: task["task_type"].as_str().map(str::to_owned),
+        labels: task["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    }))
+}
+
 fn task_id(task: &Map<String, Value>) -> String {
     task["id"].as_str().unwrap_or_default().to_owned()
 }

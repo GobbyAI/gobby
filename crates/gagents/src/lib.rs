@@ -5,6 +5,7 @@
 
 pub mod admission;
 pub mod capture;
+pub mod checkout_reads;
 pub mod effects;
 pub mod family;
 pub mod messaging;

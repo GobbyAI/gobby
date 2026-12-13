@@ -87,6 +87,8 @@ mod syntax;
 )]
 pub(crate) mod words;
 
+pub(crate) use ansi_c::opens_ansi_c_quote;
+pub(crate) use shell::contains_unexpanded_shell_reference;
 pub use shell::{
     HeredocBody, ShellDialect, ShellParseError, ShellScan, ShellToken, extract_heredoc_bodies,
     scan_shell_command, tokenize_shell_command,

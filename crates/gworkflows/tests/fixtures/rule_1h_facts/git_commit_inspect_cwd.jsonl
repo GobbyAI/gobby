@@ -1,0 +1,10 @@
+{"command": "git commit a", "event_cwd": "/main/x/..", "project_path": "/project", "inspect_cwd": "/main"}
+{"command": "git commit a", "event_cwd": null, "project_path": "/project", "inspect_cwd": "/project"}
+{"command": "git commit a", "event_cwd": "", "project_path": "/project", "inspect_cwd": "/project"}
+{"command": "git -C sub commit a", "event_cwd": "/main", "project_path": "/project", "inspect_cwd": "/main/sub"}
+{"command": "git -C /abs commit a", "event_cwd": "/main", "project_path": "/project", "inspect_cwd": "/abs"}
+{"command": "git -C sub --work-tree=../tree commit a", "event_cwd": "/main", "project_path": "/project", "inspect_cwd": "/main/tree"}
+{"command": "git --work-tree=/abs commit a", "event_cwd": "/main", "project_path": "/project", "inspect_cwd": "/abs"}
+{"command": "git -C ../../../up commit a", "event_cwd": "/main", "project_path": "/project", "inspect_cwd": "/up"}
+{"command": "git -C sub commit a", "event_cwd": "rel", "project_path": "/project", "inspect_cwd": "rel/sub"}
+{"command": "git commit a", "event_cwd": "//main", "project_path": "/project", "inspect_cwd": "//main"}
