@@ -83,9 +83,8 @@ pub async fn operator_session(
     let Some(session) = reads.session(caller, None).await? else {
         return Ok(false);
     };
-    let role = match reads.role(caller).await? {
-        SessionRole::Unavailable => None,
-        SessionRole::Admitted(role) => role,
+    let SessionRole::Admitted(role) = reads.role(caller).await? else {
+        return Ok(false);
     };
     Ok(is_operator(&session, role.as_ref()))
 }
@@ -99,9 +98,8 @@ async fn capability_or_operator(
     let Some(session) = reads.session(session_id, None).await? else {
         return Ok(false);
     };
-    let role = match reads.role(session_id).await? {
-        SessionRole::Unavailable => None,
-        SessionRole::Admitted(role) => role,
+    let SessionRole::Admitted(role) = reads.role(session_id).await? else {
+        return Ok(false);
     };
     if is_operator(&session, role.as_ref()) {
         return Ok(true);
