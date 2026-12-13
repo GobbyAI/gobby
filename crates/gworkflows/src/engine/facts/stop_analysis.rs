@@ -8,10 +8,12 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use super::FactReads;
+use super::reads::CleanLedgerRelease;
 use super::unclaimed_found_work::USER_DEFERRAL;
 use crate::engine::lifecycle::truthy;
 use crate::engine::observers::Read;
 use crate::evidence::hex;
+use crate::evidence::latest_turn::TurnBoundary;
 use crate::normalize::pyre::py_strip;
 
 const ASSISTANT_FIELDS: [&str; 9] = [
@@ -63,7 +65,7 @@ static DESTRUCTIVE_CONFIRMATION: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid destructive-confirmation pattern")
 });
 
-pub(super) enum StopAnalysis {
+enum StopDecision {
     Cached {
         shirk: bool,
         shirk_confirmed: bool,
@@ -77,13 +79,13 @@ pub(super) enum StopAnalysis {
     },
 }
 
-pub(super) async fn analyze_stop(
+async fn analyze_stop_decision(
     reads: &dyn FactReads,
     session_id: &str,
     event_data: &Value,
     variables: &Map<String, Value>,
     boot_at: OffsetDateTime,
-) -> StopAnalysis {
+) -> StopDecision {
     let message = assistant_message(reads, session_id, event_data).await;
     let user_prompt = variables
         .get("_current_user_prompt")
@@ -107,7 +109,7 @@ pub(super) async fn analyze_stop(
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        return StopAnalysis::Cached {
+        return StopDecision::Cached {
             shirk: strict_true(variables, SHIRK),
             shirk_confirmed: strict_true(variables, SHIRK_CONFIRMED),
             terminal_validation_failures,
@@ -138,7 +140,7 @@ pub(super) async fn analyze_stop(
     } else {
         (false, false)
     };
-    StopAnalysis::Fresh {
+    StopDecision::Fresh {
         cache_key,
         shirk,
         shirk_confirmed,
@@ -241,6 +243,68 @@ fn analysis_cache_key(
     });
     payload.sort_all_objects();
     hex(&Sha256::digest(payload.to_string().as_bytes()))
+}
+
+pub(super) enum StopAnalysisUnavailable {
+    MetadataReadRefused,
+    InvalidDetectionField(&'static str),
+}
+
+pub(super) enum StopAnalysis {
+    Cached {
+        shirk: bool,
+        shirk_confirmed: bool,
+        terminal_validation_failures: Vec<String>,
+    },
+    Fresh {
+        cache_key: String,
+        shirk: bool,
+        shirk_confirmed: bool,
+        terminal_validation_failures: Vec<String>,
+        boundary: Option<TurnBoundary>,
+        releases: Vec<CleanLedgerRelease>,
+    },
+    Unavailable(StopAnalysisUnavailable),
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the stop producer accepts distinct hook inputs"
+)]
+pub(super) async fn analyze_stop(
+    reads: &dyn FactReads,
+    session_id: &str,
+    event_data: &Value,
+    variables: &Map<String, Value>,
+    _project_path: Option<&str>,
+    _event_project_id: Option<&str>,
+    _execution_home: Option<&str>,
+    boot_at: OffsetDateTime,
+) -> StopAnalysis {
+    match analyze_stop_decision(reads, session_id, event_data, variables, boot_at).await {
+        StopDecision::Cached {
+            shirk,
+            shirk_confirmed,
+            terminal_validation_failures,
+        } => StopAnalysis::Cached {
+            shirk,
+            shirk_confirmed,
+            terminal_validation_failures,
+        },
+        StopDecision::Fresh {
+            cache_key,
+            shirk,
+            shirk_confirmed,
+            ..
+        } => StopAnalysis::Fresh {
+            cache_key,
+            shirk,
+            shirk_confirmed,
+            terminal_validation_failures: Vec::new(),
+            boundary: None,
+            releases: Vec::new(),
+        },
+    }
 }
 
 #[cfg(test)]
