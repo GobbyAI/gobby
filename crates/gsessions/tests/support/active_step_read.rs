@@ -1,4 +1,5 @@
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::step_instances::{
     ActiveStepInstance, StepMetadata, StepWorkflowMetadata, StoredStepPolicy, active_step_instance,
@@ -259,13 +260,17 @@ fn step_variables_take_defaults_only_from_an_accepted_definition() -> Result<()>
 /// The snapshot here does not validate: the caller judges it, so this read still returns it.
 #[test]
 fn stored_step_policy_returns_the_workflows_as_stored() -> Result<()> {
+    const INSTANCE: Uuid = Uuid::from_u128(605);
+    const ENTERED: &str = "2000-01-01T00:00:00.000120Z";
+    let entered: DateTime<Utc> = ENTERED.parse()?;
     with_session("active", async |pool| {
         let client = pool.get().await?;
         client
             .batch_execute(&format!(
                 r#"INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
+                                                     step_entered_at, total_action_count,
                                                      variables, snapshot_json)
-                   VALUES (gen_random_uuid(), '{SESSION}', 'fixture-step-seat', 'wait',
+                   VALUES ('{INSTANCE}', '{SESSION}', 'fixture-step-seat', 'wait', '{ENTERED}', 9,
                        '{{"count":2}}', '{{"steps":[{{"allowed_tools":7}}]}}');
                    INSERT INTO agent_definitions (id, project_id, name, definition_json)
                    VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-step-seat',
@@ -302,8 +307,11 @@ fn stored_step_policy_returns_the_workflows_as_stored() -> Result<()> {
 
         let policy = |definition: Option<Value>, installed: Option<Value>| {
             Some(StoredStepPolicy {
+                id: INSTANCE,
                 agent_name: "fixture-step-seat".into(),
                 current_step: Some("wait".into()),
+                step_entered_at: Some(entered),
+                total_action_count: 9,
                 variables: Map::from_iter([("count".to_owned(), json!(2))]),
                 snapshot: json!({"steps": [{"allowed_tools": 7}]}),
                 installed,

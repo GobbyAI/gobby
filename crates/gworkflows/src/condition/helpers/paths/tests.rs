@@ -80,14 +80,27 @@ fn transcript_roots_compare_casefolded_string_prefixes() {
 }
 
 #[test]
-fn suffix_follows_python_3_13() {
+fn suffix_follows_python_3_14() {
     for (name, suffix) in [
         ("a.jsonl", ".jsonl"),
         ("a.b.md", ".md"),
         (".jsonl", ""),
-        ("a.", ""),
+        (".env", ""),
+        (".", ""),
+        ("..", ""),
+        ("...", ""),
+        ("..py", ""),
+        ("..foo", ""),
+        ("...py", ""),
+        ("..foo.py", ".py"),
+        (".hidden.md", ".md"),
+        (".hidden.", "."),
+        ("a.", "."),
+        ("a..", "."),
         ("plain", ""),
         ("", ""),
+        ("λ.", "."),
+        ("..λ.π", ".π"),
     ] {
         assert_eq!(py_suffix(name), suffix, "{name}");
     }

@@ -430,7 +430,7 @@ fn text_tail(text: &str) -> String {
 
 /// Python's `datetime.isoformat()` of a UTC value: `+00:00`, with microseconds
 /// only when they are nonzero.
-pub(crate) fn isoformat(time: &DateTime<Utc>) -> String {
+pub fn isoformat(time: &DateTime<Utc>) -> String {
     let precision = if time.timestamp_subsec_nanos() == 0 {
         SecondsFormat::Secs
     } else {
