@@ -5831,6 +5831,10 @@ The exception covers the deletions and the rewrites they required, with no other
 - Retired at record time, not written: #24286 (`xargs -n1 head -n 100 < list`) and #25321 x2 (`xargs -0 cat < list`, `xargs -n1 cat < list`). Python now sets `canonical_code_navigation_broad` to true for all three (re-run at 7ceb0e3077). The fix is 96b56b6c13 or 9639d0b183 (#25602, both 2026-11-03); #24286 is attributed to 96b56b6c13 by its body, and the #25321 rows were not bisected.
 <!-- gport:end known-bad -->
 
+## Task reference parity
+
+- #26234 adds `<project>#N` in both task resolvers. The qualifier must exactly match the current project's name, and the suffix follows each resolver's existing `#N` grammar. Python's refusal names the input and scoped project. The Rust resolver reports its typed `OutsideProject` refusal to its callers.
+
 ## Found Work
 
 ### TMUX-PURGE

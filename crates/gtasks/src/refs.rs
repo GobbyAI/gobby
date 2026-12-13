@@ -44,15 +44,29 @@ pub async fn resolve_task_reference(
     const ID: &str = "SELECT id::text, project_id::text FROM tasks WHERE id = $1::text::uuid";
 
     let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_numeric());
-    let rows = if let Some(sequence) = reference
-        .strip_prefix('#')
-        .or_else(|| digits(reference).then_some(reference))
+    let rows = if let Some((qualifier, sequence)) = reference
+        .split_once('#')
+        .or_else(|| digits(reference).then_some(("", reference)))
     {
         let Ok(sequence) = sequence.trim().parse::<i32>() else {
             return Ok(ScopedRefResolution::NotFound);
         };
         if sequence <= 0 {
             return Ok(ScopedRefResolution::NotFound);
+        }
+        if !qualifier.is_empty() {
+            let Some(row) = client
+                .query_opt(
+                    "SELECT name FROM projects WHERE id = $1::text::uuid",
+                    &[&project],
+                )
+                .await?
+            else {
+                return Ok(ScopedRefResolution::NotFound);
+            };
+            if qualifier != row.try_get::<_, &str>(0)? {
+                return Ok(ScopedRefResolution::OutsideProject);
+            }
         }
         client.query(SEQUENCE, &[&project, &sequence]).await?
     } else if reference.contains('.') && reference.split('.').all(digits) {
