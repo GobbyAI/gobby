@@ -36,6 +36,7 @@ use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
@@ -44,6 +45,8 @@ use gobby_workflows::seams::{
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+
+use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
 
 /// The rule pass a delivery runs through. The driver owns audit records and session
 /// variables, and derives whether it may rewrite tool input from the event's source.
@@ -56,13 +59,28 @@ pub struct RulePass {
 pub struct HookStatusSink(pub StatusSink);
 
 /// Builds the Codex observations for one delivery from its admitted scope, this hub's
-/// machine id and its checked session row. Without a row they must observe nothing. No
-/// delivery is passed, because a path in a hook is not a trusted file location.
-pub type CodexObservationsFactory =
-    dyn Fn(EpochScope, Uuid, Option<&SessionRow>) -> Box<dyn CodexObservations> + Send + Sync;
+/// machine id, its checked session row and the active configuration's read limits. Without
+/// a row they must observe nothing. No delivery is passed, because a path in a hook is not
+/// a trusted file location.
+pub type CodexObservationsFactory = dyn Fn(EpochScope, Uuid, Option<&SessionRow>, CodexObservationLimits) -> Box<dyn CodexObservations>
+    + Send
+    + Sync;
 
 /// The Codex observations factory, as a context extension.
 pub struct CodexObservationsPort(pub Arc<CodexObservationsFactory>);
+
+/// The production factory. No rollout root is trusted yet, so it observes nothing.
+pub fn session_codex_observations(_home: Option<&Path>) -> CodexObservationsPort {
+    CodexObservationsPort(Arc::new(|scope, hub, row, limits| {
+        let roots = TranscriptRoots {
+            transcript_roots: &[],
+            archive_dir: Path::new(""),
+        };
+        Box::new(
+            SessionCodexObservations::from_session(scope, hub, row, &roots).with_limits(limits),
+        )
+    }))
+}
 
 /// The projects domain's cwd-marker checkout writer, as a context extension.
 pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
@@ -336,7 +354,8 @@ impl Translator<'_> {
         let mut reads = CheckoutReads::new(delivery.scope, cwd, &local, &mut backend);
         let result = match self.codex {
             Some(port) => {
-                let observations = (port.0)(delivery.scope, self.hub, self.row);
+                let limits = CodexObservationLimits::default();
+                let observations = (port.0)(delivery.scope, self.hub, self.row, limits);
                 step(&CodexAdapter::new(
                     hook_type,
                     delivery.scope,
