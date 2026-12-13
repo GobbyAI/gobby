@@ -9,6 +9,7 @@
 //! The writes do not export the row to YAML yet, so the two export arguments are declared and
 //! read by nothing.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
@@ -32,8 +33,8 @@ use crate::sync::BUNDLED_TAG;
 const STEP_WORKFLOW: &str = "AgentStepWorkflowBody";
 
 /// The tools over `pool`. `extract` reads the regexes a definition's strings carry, for the
-/// writes' length cap.
-pub fn family(pool: Arc<Pool>, extract: RegexExtractor) -> Box<dyn ToolFamily> {
+/// writes' length cap. `_home` is the Gobby home the exports will go to.
+pub fn family(pool: Arc<Pool>, extract: RegexExtractor, _home: PathBuf) -> Box<dyn ToolFamily> {
     Box::new(AgentTools { pool, extract })
 }
 

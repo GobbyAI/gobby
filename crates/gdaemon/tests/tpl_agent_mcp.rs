@@ -106,7 +106,9 @@ fn registry(url: &str) -> ToolRegistry {
         },
     )
     .expect("fixture pool");
-    ToolRegistry::new(vec![family(Arc::new(pool), cap_patterns)]).expect("the family registers")
+    // No test here exports, so the Gobby home is a folder that does not exist.
+    let tools = family(Arc::new(pool), cap_patterns, PathBuf::from("/nonexistent"));
+    ToolRegistry::new(vec![tools]).expect("the family registers")
 }
 
 /// A definition body: the recorded seeds' shape with `extra` keys on top, and the keys of an
