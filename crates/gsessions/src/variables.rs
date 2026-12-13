@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::ports::DefinitionCapabilities;
+use crate::step_instances::step_policy;
 use crate::store::session_row;
 
 const AGENT_TYPE: &str = "_agent_type";
@@ -198,33 +199,24 @@ pub async fn effective_agent_role(
 }
 
 /// The session's step variables over the defaults of its definition's current step workflow,
-/// or none without a step instance. A disabled instance reads its stored variables only.
+/// or none without a step instance or with a refused snapshot. A refused definition gives no
+/// defaults, and a disabled instance reads its stored variables only.
 pub async fn step_variables(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<Map<String, Value>>, TransactionError> {
-    let row = txn
-        .query_opt(
-            "SELECT i.variables, CASE WHEN i.enabled THEN (
-                 SELECT w.variables_json FROM agent_definitions d
-                 LEFT JOIN agent_step_workflows w ON w.agent_definition_id = d.id
-                 WHERE d.name = i.agent_name AND d.deleted_at IS NULL
-                   AND (d.project_id = s.project_id OR d.project_id IS NULL)
-                 ORDER BY d.project_id IS NULL LIMIT 1) END
-             FROM agent_step_instances i JOIN sessions s ON s.id = i.session_id
-             WHERE i.session_id = $1",
-            &[&session_id],
-        )
-        .await?;
-    Ok(row.map(|row| {
-        let mut variables = Map::new();
-        for column in [1, 0] {
-            if let Some(Value::Object(layer)) = row.get(column) {
-                variables.extend(layer);
-            }
-        }
-        variables
-    }))
+    let Some(policy) = step_policy(txn, session_id, true).await? else {
+        return Ok(None);
+    };
+    let Some((_, installed)) = policy.validated_workflows(session_id) else {
+        return Ok(None);
+    };
+    let mut variables = match installed.map(|mut workflow| workflow["variables"].take()) {
+        Some(Value::Object(defaults)) => defaults,
+        _ => Map::new(),
+    };
+    variables.extend(policy.variables);
+    Ok(Some(variables))
 }
 
 /// Writes one variable for `caller`. The answer is Python's tool result, refusals included.

@@ -289,7 +289,17 @@ pub async fn stored_step_policy(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<StoredStepPolicy>, TransactionError> {
-    let Some(row) = step_instance_row(txn, session_id).await? else {
+    step_policy(txn, session_id, false).await
+}
+
+/// The stored policy of the session's instance. A disabled one has no installed workflow, because
+/// Python does not resolve its definition (`src/gobby/workflows/step_instances.py:214-216`).
+pub(crate) async fn step_policy(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    include_disabled: bool,
+) -> Result<Option<StoredStepPolicy>, TransactionError> {
+    let Some(row) = step_instance_row(txn, session_id, include_disabled).await? else {
         return Ok(None);
     };
     Ok(Some(row_policy(&row, session_id)?))
@@ -309,11 +319,12 @@ fn row_policy(row: &Row, session_id: Uuid) -> Result<StoredStepPolicy, RowError>
 async fn step_instance_row(
     txn: &Transaction<'_>,
     session_id: Uuid,
+    include_disabled: bool,
 ) -> Result<Option<Row>, TransactionError> {
     txn.query_opt(
         "SELECT i.id, i.agent_name, i.current_step, i.variables, i.updated_at,
                     i.snapshot_json AS snapshot, definition.definition_json AS definition,
-                    CASE WHEN w.id IS NOT NULL THEN jsonb_build_object(
+                    CASE WHEN i.enabled AND w.id IS NOT NULL THEN jsonb_build_object(
                         'steps', w.steps_json, 'variables', w.variables_json,
                         'exit_condition', w.exit_condition
                     ) END AS installed
@@ -326,8 +337,8 @@ async fn step_instance_row(
                  ORDER BY d.project_id IS NULL LIMIT 1
              ) definition ON true
              LEFT JOIN agent_step_workflows w ON w.agent_definition_id = definition.id
-             WHERE i.session_id = $1 AND i.enabled",
-        &[&session_id],
+             WHERE i.session_id = $1 AND (i.enabled OR $2)",
+        &[&session_id, &include_disabled],
     )
     .await
 }
@@ -336,7 +347,7 @@ async fn load_step_instance(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<StoredStepInstance>, TransactionError> {
-    let Some(row) = step_instance_row(txn, session_id).await? else {
+    let Some(row) = step_instance_row(txn, session_id, false).await? else {
         return Ok(None);
     };
     let policy = row_policy(&row, session_id)?;
