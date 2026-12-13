@@ -222,9 +222,10 @@ fn detect_bash_commit(
         .lines()
         .any(|line| line.starts_with("Merge made by "));
     let may_have_authored_merge = match call.operation {
-        GitOperation::Merge => merge_line,
+        GitOperation::Merge(_) => merge_line,
         GitOperation::MergeContinue => merge_line || commit_line,
         GitOperation::Commit => committed,
+        GitOperation::MergeAbort | GitOperation::Add(_) => false,
     };
     if may_have_authored_merge
         && let Some(head) = read_merge_head(&Path::new(cwd).join(call.target.unwrap_or(".")))

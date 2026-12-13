@@ -18,7 +18,10 @@ pub mod eval_context;
 pub mod external_commands;
 #[allow(dead_code, reason = "the lifecycle assembly consumes these facts")]
 mod facts;
-pub use facts::reads::FactReads;
+pub use facts::reads::{
+    ClaimedTaskCarriers, FactReads, ForeignPathOwner, FoundWorkAssistantRow, FoundWorkLinkedTask,
+    OwnershipReadError, PathOwners, UnclaimedFoundWorkRow,
+};
 mod git_lone_command;
 pub mod lifecycle;
 pub mod native_driver;

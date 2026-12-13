@@ -20,19 +20,21 @@ fn inherited_preflight_stderr_cannot_outlive_the_deadline() -> Result<()> {
             pidfile.display()
         ),
     )?;
+    // The deadline clock starts inside `run_preflight`. The 5s budget leaves a loaded shell
+    // time to reach `echo $!`; stderr that outlives the deadline would run for 30s.
     let started = Instant::now();
     let result = run_preflight(
         &command,
         dir.path(),
         &BTreeMap::new(),
-        Duration::from_secs(1),
+        Duration::from_secs(5),
     );
     let elapsed = started.elapsed();
     let pid: i32 = fs::read_to_string(&pidfile)?.trim().parse()?;
     // SAFETY: this is the isolated sleeper created by our fake runner, never a user process.
     unsafe { libc::kill(pid, libc::SIGKILL) };
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < Duration::from_secs(15),
         "stderr outlived the preflight: {elapsed:?}"
     );
     let error = result.err().context("a failed runner must be refused")?;

@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::engine::driver::AdmissionRelease;
@@ -23,6 +24,9 @@ pub struct AdmittedDelivery {
     /// The validated live decision id; a live decision has no envelope header.
     pub live_decision_id: Option<String>,
     pub platform_session_id: Option<String>,
+    /// The claims of the agent token the front door verified. `None` for every other
+    /// caller, so nothing a header or the payload names stands in for them.
+    pub verified_agent: Option<AgentClaims>,
     /// The origin admission accepted. Every read the binding makes binds this machine,
     /// never a machine the payload names.
     pub scope: EpochScope,
@@ -42,6 +46,7 @@ impl fmt::Debug for AdmittedDelivery {
             .field("admitted_header", &self.admitted_header)
             .field("live_decision_id", &self.live_decision_id)
             .field("platform_session_id", &self.platform_session_id)
+            .field("verified_agent", &self.verified_agent)
             .field("scope", &self.scope)
             .field("deadline", &self.deadline)
             .finish_non_exhaustive()
@@ -70,6 +75,9 @@ pub enum AdapterExecutionError {
     AgentRunIdentityPending { reason: String },
     /// `DaemonNotReadyError`: 503 ingress backpressure, reason `daemon_not_ready`.
     DaemonNotReady { reason: String },
+    /// `WorkflowEvaluationTimeout`: the rule pass ran out of time; 503 retry,
+    /// retry kind `adapter_timeout`.
+    EvaluationTimedOut { message: String },
     /// `ValueError`: the adapter refused the request; the CLI receives its exception response.
     InvalidRequest { message: String },
     /// Any other adapter failure; the CLI receives its exception response.
@@ -86,6 +94,9 @@ impl fmt::Display for AdapterExecutionError {
                 write!(formatter, "agent run identity pending: {reason}")
             }
             Self::DaemonNotReady { reason } => write!(formatter, "daemon not ready: {reason}"),
+            Self::EvaluationTimedOut { message } => {
+                write!(formatter, "rule evaluation timed out: {message}")
+            }
             Self::InvalidRequest { message } => {
                 write!(formatter, "invalid hook request: {message}")
             }

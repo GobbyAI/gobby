@@ -8,7 +8,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{CommitReviewInput, CommitReviewScope, FactReads, inspect_commit_review_scope};
+use crate::engine::facts::reads::{
+    ClaimedTaskCarriers, FoundWorkAssistantRow, FoundWorkLinkedTask, OwnershipReadError,
+    PathOwners, UnclaimedFoundWorkRow,
+};
 use crate::engine::observers::Read;
+use crate::seams::PathKind;
 
 const ROOT: &str = "/checkouts/task";
 const MAIN: &str = "/checkouts/main";
@@ -218,6 +223,129 @@ impl FactReads for FakeReads {
             assert_eq!(capability, "commit_plan_artifacts_without_review");
             self.plan_capability.clone()
         })
+    }
+
+    fn active_coordination_wait_count<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<u64>> {
+        Box::pin(async { panic!("these facts must not read coordination waits") })
+    }
+
+    fn has_active_agent_wait<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { panic!("these facts must not read agent waits") })
+    }
+
+    fn all_tasks_have_durable_stop_wait<'a>(
+        &'a self,
+        _task_ids: &'a [&'a str],
+    ) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { panic!("these facts must not read task waits") })
+    }
+
+    fn path_kinds<'a>(
+        &'a self,
+        _cwd: Option<&'a str>,
+        _paths: &'a [&'a str],
+    ) -> BoxFut<'a, Result<Vec<PathKind>, OwnershipReadError>> {
+        Box::pin(async { panic!("these facts must not read ownership path kinds") })
+    }
+
+    fn live_path_owners<'a>(
+        &'a self,
+        _root: &'a str,
+        _exclude_session_id: &'a str,
+        _paths: Option<&'a BTreeSet<String>>,
+    ) -> BoxFut<'a, Result<PathOwners, OwnershipReadError>> {
+        Box::pin(async { panic!("these facts must not read live path owners") })
+    }
+
+    fn operation_identity<'a>(
+        &'a self,
+        _root: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, OwnershipReadError>> {
+        Box::pin(async { panic!("these facts must not read operation identity") })
+    }
+
+    fn file_fingerprints<'a>(
+        &'a self,
+        _root: &'a str,
+        _paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, BTreeMap<String, Read<Option<String>>>> {
+        Box::pin(async { panic!("these facts must not read file fingerprints") })
+    }
+
+    fn resolve_edit_target<'a>(
+        &'a self,
+        _raw: &'a str,
+        _cwd: Option<&'a str>,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<(String, String)>, OwnershipReadError>> {
+        panic!("these facts must not resolve edit targets")
+    }
+
+    fn git_backed_targets<'a>(
+        &'a self,
+        _root: &'a str,
+        _paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<BTreeSet<String>, OwnershipReadError>> {
+        panic!("these facts must not inspect Git backing")
+    }
+
+    fn claimed_task_carriers<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _root: &'a str,
+        _paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<ClaimedTaskCarriers, OwnershipReadError>> {
+        panic!("these facts must not read claim carriers")
+    }
+
+    fn has_calls_in_flight<'a>(
+        &'a self,
+        _root: &'a str,
+        _current_execution_id: Option<&'a str>,
+    ) -> BoxFut<'a, Read<bool>> {
+        panic!("these facts must not inspect calls in flight")
+    }
+
+    fn unclaimed_found_work_candidates<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _armed_after: time::OffsetDateTime,
+    ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>> {
+        panic!("these facts must not read unclaimed found-work candidates")
+    }
+
+    fn found_work_assistant_row<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Read<FoundWorkAssistantRow>> {
+        panic!("these facts must not read found-work assistant text")
+    }
+
+    fn found_work_linked_tasks<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>> {
+        panic!("these facts must not read found-work task links")
+    }
+
+    fn confirm_found_work_shirk<'a>(
+        &'a self,
+        _message: &'a str,
+        _user_prompt: &'a str,
+    ) -> BoxFut<'a, Read<bool>> {
+        panic!("these facts must not request found-work confirmation")
+    }
+
+    fn found_work_session_live<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        panic!("these facts must not read found-work session liveness")
+    }
+
+    fn found_work_scratchpad_scope<'a>(
+        &'a self,
+        _project_path: Option<&'a str>,
+        _paths: &'a [&'a str],
+    ) -> BoxFut<'a, Read<bool>> {
+        panic!("these facts must not read found-work scratchpad scope")
     }
 }
 
