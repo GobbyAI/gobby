@@ -668,6 +668,142 @@ async fn found_work_linked_tasks_return_admitted_close_and_deferral_fields() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn found_work_discovered_links_keep_foreign_disposition_fields() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let other = Uuid::from_u128(303);
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+         VALUES ('{other}', 'found-work-creator', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
+         INSERT INTO tasks (id, project_id, seq_num, title, description, created_in_session_id,
+                            created_at, delegated_to_session_id)
+         VALUES (gen_random_uuid(), '{PROJECT}', 1, 'Repair fixture.rs', 'Foreign validation',
+                 '{other}', '1970-01-01T00:00:02.123456Z', '{SESSION}');
+         INSERT INTO session_tasks (session_id, task_id, action, created_at)
+         SELECT '{SESSION}', id, 'discovered', '1970-01-01T00:00:03.654321Z'
+         FROM tasks WHERE seq_num = 1;"
+    ))
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let links = reads.found_work_linked_tasks(&SESSION.to_string()).await;
+    let actual = match links {
+        Read::Available(rows) => Some(
+            rows.into_iter()
+                .map(|row| {
+                    (
+                        row.action,
+                        row.link_created_at,
+                        row.created_at,
+                        row.title,
+                        row.description,
+                        row.created_in_session_id,
+                        row.delegated_to_session_id,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Read::Missing | Read::Unavailable => None,
+    };
+    assert_eq!(
+        actual,
+        Some(vec![(
+            "discovered".to_owned(),
+            Some(time::OffsetDateTime::from_unix_timestamp_nanos(
+                3_654_321_000
+            )?),
+            Some(time::OffsetDateTime::from_unix_timestamp_nanos(
+                2_123_456_000
+            )?),
+            "Repair fixture.rs".to_owned(),
+            Some("Foreign validation".to_owned()),
+            Some(other.to_string()),
+            Some(SESSION.to_string()),
+        )])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_liveness_uses_foreign_session_status_and_distinguishes_missing() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let live = Uuid::from_u128(303);
+    let ended = Uuid::from_u128(304);
+    pool.get().await?.batch_execute(&format!(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+         VALUES ('{live}', 'found-work-live', '{MACHINE}', 'codex', '{PROJECT}', 2, 'awaiting_handoff'),
+                ('{ended}', 'found-work-ended', '{MACHINE}', 'codex', '{PROJECT}', 3, 'expired');"
+    )).await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    assert_eq!(
+        [
+            reads.found_work_session_live(&live.to_string()).await,
+            reads.found_work_session_live(&ended.to_string()).await,
+            reads
+                .found_work_session_live(&Uuid::from_u128(999).to_string())
+                .await,
+            reads.found_work_session_live("invalid-id").await,
+        ],
+        [
+            Read::Available(true),
+            Read::Available(false),
+            Read::Missing,
+            Read::Unavailable
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_scratchpad_scope_uses_local_temp_and_checkout_boundaries() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let scratch = root.join("CoDeX-ScRaTcHpAd-proof");
+    let project = scratch.join("checkout");
+    let scratch_test = scratch.join("probe.rs");
+    let project_test = project.join("test.rs");
+    let plain_temp = root.join("plain.rs");
+    std::fs::create_dir_all(&project)?;
+    std::fs::write(&scratch_test, "fixture")?;
+    std::fs::write(&project_test, "fixture")?;
+    std::fs::write(&plain_temp, "fixture")?;
+    let project = project.to_str().expect("UTF-8 fixture");
+    let scratch_test = scratch_test.to_str().expect("UTF-8 fixture");
+    let project_test = project_test.to_str().expect("UTF-8 fixture");
+    let plain_temp = plain_temp.to_str().expect("UTF-8 fixture");
+    let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+    let local = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let remote = host(pool, EpochScope::Remote(REMOTE), Instant::now() + BUDGET);
+    assert_eq!(
+        [
+            local
+                .found_work_scratchpad_scope(Some(project), &[scratch_test])
+                .await,
+            local
+                .found_work_scratchpad_scope(Some(project), &[project_test])
+                .await,
+            local
+                .found_work_scratchpad_scope(Some(project), &[scratch_test, plain_temp])
+                .await,
+            remote
+                .found_work_scratchpad_scope(Some(project), &[scratch_test])
+                .await,
+        ],
+        [
+            Read::Available(true),
+            Read::Available(false),
+            Read::Available(false),
+            Read::Unavailable
+        ]
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 mod ownership {
     use std::collections::{BTreeMap, BTreeSet};
