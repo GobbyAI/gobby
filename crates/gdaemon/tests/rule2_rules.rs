@@ -530,6 +530,81 @@ async fn expect_rule_write(
 }
 
 #[tokio::test]
+async fn mcp_rule_get_reads_seeded_detail() -> Result<()> {
+    let fixture = fixture_with_mcp_rule(&definition("synthetic-group")).await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let detail = fixture
+        .send(Method::GET, DETAIL, &Value::Null, None)
+        .await?;
+    status(&detail, 200, "read native HTTP detail");
+    let answer = fixture
+        .registry
+        .call(SERVER, "get_rule", session_caller(), json!({"name": PROBE}))
+        .await
+        .expect("native get_rule returns rule detail");
+    assert_eq!(answer, json!({"rule": detail.body["rule"]}));
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_rule_toggle_updates_seeded_row() -> Result<()> {
+    let fixture = fixture_with_mcp_rule(&definition("synthetic-group")).await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let detail = fixture
+        .send(Method::GET, DETAIL, &Value::Null, None)
+        .await?;
+    status(&detail, 200, "read native HTTP detail");
+    let mut rule = detail.body["rule"].clone();
+    rule["enabled"] = json!(false);
+    let answer = fixture
+        .registry
+        .call(
+            SERVER,
+            "toggle_rule",
+            session_caller(),
+            json!({"name": PROBE, "enabled": false}),
+        )
+        .await
+        .expect("native toggle_rule returns updated rule detail");
+    assert_eq!(answer, json!({"rule": rule}));
+    expect_rule_write(
+        &fixture,
+        &mut revisions,
+        &before,
+        &[("enabled", json!(false)), ("enabled_pinned", json!(true))],
+    )
+    .await?;
+    assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_rule_toggle_refuses_seeded_reserved_writer() -> Result<()> {
+    let fixture = fixture_with_mcp_rule(&reserved_definition()).await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    expect_reserved_mcp_toggle(&fixture).await;
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+async fn fixture_with_mcp_rule(body: &Value) -> Result<Fixture> {
+    let fixture = Fixture::open().await?;
+    seed(&fixture, PROBE, None, true, "synthetic-group", body).await?;
+    Ok(fixture)
+}
+
+#[tokio::test]
 async fn rule_mcp_mutations_relay_without_local_effects() -> Result<()> {
     let fixture = Fixture::open().await?;
     let mut revisions = fixture.watch_revisions().await?;
