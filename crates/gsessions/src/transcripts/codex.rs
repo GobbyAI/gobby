@@ -136,7 +136,7 @@ impl Parser {
             "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
                 if let Some(id) = text(payload, "call_id") {
                     let output = payload.get("output").unwrap_or(&Value::Null);
-                    event.codex_exec_outcomes = self.resolve(id, output);
+                    event.codex_exec_outcomes = self.resolve(id, output, line.timestamp);
                 }
                 Some(self.tool_output(payload, kind, line))
             }
@@ -177,7 +177,7 @@ impl Parser {
                         let id = text(item, "id").unwrap_or("command-execution");
                         event.codex_exec_outcomes.push(CodexNestedExecOutcome {
                             identity: format!("{id}:0"),
-                            timestamp: String::new(),
+                            timestamp: line.timestamp.into(),
                             command: normalized.command,
                             result: Map::from_iter([
                                 ("exit_code".into(), code.into()),
@@ -219,7 +219,12 @@ impl Parser {
         }
     }
 
-    fn resolve(&mut self, call_id: &str, output: &Value) -> Vec<CodexNestedExecOutcome> {
+    fn resolve(
+        &mut self,
+        call_id: &str,
+        output: &Value,
+        timestamp: &str,
+    ) -> Vec<CodexNestedExecOutcome> {
         let resolution = self.execution.resolve_output(call_id, output);
         let Some(pending) = resolution.execution else {
             return Vec::new();
@@ -242,7 +247,7 @@ impl Parser {
                     .or_else(|| one.then_some(pending.literal_command.as_deref()).flatten())?;
                 Some(CodexNestedExecOutcome {
                     identity: format!("{}:{index}", pending.outer_call_id),
-                    timestamp: String::new(),
+                    timestamp: timestamp.into(),
                     command: command.into(),
                     result,
                 })
