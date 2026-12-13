@@ -25,6 +25,10 @@ use super::compiled::{
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
 
+#[cfg(test)]
+#[path = "pass/tool_outcomes_tests.rs"]
+mod tool_outcomes_tests;
+
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
 pub(super) const GATE_HEADER: &str = "Rule enforced by Gobby: ";
