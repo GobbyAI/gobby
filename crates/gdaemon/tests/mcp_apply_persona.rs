@@ -203,3 +203,45 @@ fn apply_persona_refuses_a_missing_definition_before_a_bad_task() {
         assert_eq!(stored_variables(&pool, SESSION).await, None);
     });
 }
+
+#[tokio::test]
+async fn apply_persona_hides_the_unavailable_hub_endpoint() {
+    use gobby_core::mcp::ToolError;
+
+    let pool = Pool::build(
+        "postgresql://persona-test@127.0.0.1:1/persona_test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-apply-persona-unavailable".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )
+    .expect("unavailable hub fixture pool");
+    let registry = production_registry(&mut ServeDeps {
+        composer_release: None,
+        pool: Arc::new(pool),
+        services: &mut Extensions::new(),
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    })
+    .expect("production MCP registry");
+    let error = registry
+        .call(
+            "gobby-agents",
+            "apply_persona",
+            ToolContext {
+                session_id: Some(SESSION.into()),
+                ..ToolContext::default()
+            },
+            json!({"agent": PERSONA}),
+        )
+        .await
+        .expect_err("unavailable hub must fail the call");
+    let ToolError::Failed { code, message } = error else {
+        panic!("expected ToolError::Failed, got {error:?}");
+    };
+    assert_eq!(code, "EXECUTION_ERROR");
+    assert_eq!(message, "The Gobby PostgreSQL hub is unavailable");
+}
