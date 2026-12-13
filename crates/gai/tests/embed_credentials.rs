@@ -84,16 +84,17 @@ struct Call {
 }
 
 type Reply = Result<(StatusCode, HeaderMap, Bytes), TransportError>;
+type Scripted = Box<dyn Fn() -> Reply + Send>;
 
 /// Answers each request from `script` by call number, the last entry repeating, and
 /// records the method, full URL, Authorization header and body of every request.
 struct Host {
-    script: Mutex<VecDeque<Box<dyn Fn() -> Reply + Send>>>,
+    script: Mutex<VecDeque<Scripted>>,
     calls: Mutex<Vec<Call>>,
 }
 
 impl Host {
-    fn new(script: Vec<Box<dyn Fn() -> Reply + Send>>) -> Arc<Self> {
+    fn new(script: Vec<Scripted>) -> Arc<Self> {
         Arc::new(Self {
             script: Mutex::new(script.into()),
             calls: Mutex::new(Vec::new()),
@@ -146,7 +147,7 @@ impl AiHost for Host {
     }
 }
 
-fn json_reply(status: StatusCode, body: Value) -> Box<dyn Fn() -> Reply + Send> {
+fn json_reply(status: StatusCode, body: Value) -> Scripted {
     Box::new(move || {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -157,15 +158,15 @@ fn json_reply(status: StatusCode, body: Value) -> Box<dyn Fn() -> Reply + Send> 
     })
 }
 
-fn rows(rows: Value) -> Box<dyn Fn() -> Reply + Send> {
+fn rows(rows: Value) -> Scripted {
     json_reply(StatusCode::OK, json!({"object": "list", "data": rows}))
 }
 
-fn ok() -> Box<dyn Fn() -> Reply + Send> {
+fn ok() -> Scripted {
     rows(json!([{"object": "embedding", "index": 0, "embedding": [0.25, 0.5]}]))
 }
 
-fn redirect(status: StatusCode, location: &'static str) -> Box<dyn Fn() -> Reply + Send> {
+fn redirect(status: StatusCode, location: &'static str) -> Scripted {
     Box::new(move || {
         let mut headers = HeaderMap::new();
         headers.insert(header::LOCATION, HeaderValue::from_static(location));
@@ -173,11 +174,11 @@ fn redirect(status: StatusCode, location: &'static str) -> Box<dyn Fn() -> Reply
     })
 }
 
-fn failure(error: fn() -> TransportError) -> Box<dyn Fn() -> Reply + Send> {
+fn failure(error: fn() -> TransportError) -> Scripted {
     Box::new(move || Err(error()))
 }
 
-fn provider_error(status: StatusCode) -> Box<dyn Fn() -> Reply + Send> {
+fn provider_error(status: StatusCode) -> Scripted {
     json_reply(
         status,
         json!({"error": {"message": format!("{PROVIDER_TEXT} {KEY}"), "type": "fixture"}}),
@@ -222,7 +223,7 @@ fn local(api_base: &str) -> (Value, Value) {
 fn router(
     config: (Value, Value),
     secrets: Arc<Secrets>,
-    script: Vec<Box<dyn Fn() -> Reply + Send>>,
+    script: Vec<Scripted>,
 ) -> (Router, Arc<Host>) {
     // A watch receiver keeps the last value after its sender is dropped.
     let (_, rx) = watch::channel(Some(snapshot(config)));
@@ -253,7 +254,7 @@ fn assert_clean(text: &str, context: &str) {
 async fn assert_detail(
     config: (Value, Value),
     secrets: Arc<Secrets>,
-    script: Vec<Box<dyn Fn() -> Reply + Send>>,
+    script: Vec<Scripted>,
     input: Value,
     expected: (StatusCode, &str),
     context: &str,
@@ -279,7 +280,7 @@ async fn assert_detail(
 async fn embed_errors_drop_provider_text_and_url_credentials() {
     let tainted = format!("{BASE}?token={QUERY}#{FRAGMENT}");
     let bad = StatusCode::BAD_REQUEST;
-    let cases: Vec<(&str, Vec<Box<dyn Fn() -> Reply + Send>>, Value, String)> = vec![
+    let cases: Vec<(&str, Vec<Scripted>, Value, String)> = vec![
         (
             "row 1",
             vec![provider_error(StatusCode::UNAUTHORIZED)],
