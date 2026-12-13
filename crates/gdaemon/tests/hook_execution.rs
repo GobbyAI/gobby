@@ -703,7 +703,9 @@ fn a_saved_result_notice_is_not_read_back_from_disk() -> Result<()> {
 mod saved_results {
     use std::os::unix::fs::symlink;
 
+    use futures_util::future::join_all;
     use gobby_daemon::front_door::hook_execution::claude_projects_root;
+    use gobby_ingress::adapters::capabilities::provider_capabilities;
 
     use super::*;
 
@@ -898,6 +900,55 @@ mod saved_results {
             Some(json!(TEXT))
         );
         assert_eq!(permits.available_permits(), free);
+        Ok(())
+    }
+
+    /// With no permit free, a delivery that would read the file waits. Every other Claude
+    /// hook, and an unknown one, finishes although its payload carries the same notice.
+    #[test]
+    fn only_post_tool_hooks_reach_for_a_saved_result() -> Result<()> {
+        let hub = Hub::new(Some(HUB))?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let permits = Arc::clone(hub.transcripts.permits());
+        let free = u32::try_from(permits.available_permits())?;
+        let _held = permits.try_acquire_many_owned(free)?;
+        let deliveries: Vec<Delivery> = provider_capabilities("claude")
+            .context("Claude's capabilities")?
+            .hook_aliases
+            .iter()
+            .flat_map(|(alias, hook)| [*alias, *hook])
+            .chain(["unknown-hook"])
+            .map(|hook_type| Delivery {
+                hook_type,
+                ..post_tool(EpochScope::Local, &hub.project_dir, &saved)
+            })
+            .collect();
+        let binding = binding(&hub, parts(&Recorder::new(allow), &home));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let waited = runtime.block_on(async {
+            join_all(deliveries.iter().map(|delivery| {
+                tokio::time::timeout(Duration::from_secs(5), binding.execute(delivery.admitted()))
+            }))
+            .await
+        });
+        let waiting: Vec<&str> = deliveries
+            .iter()
+            .zip(&waited)
+            .filter(|(_, outcome)| outcome.is_err())
+            .map(|(delivery, _)| delivery.hook_type)
+            .collect();
+        assert_eq!(
+            waiting,
+            [
+                "PostToolUse",
+                "post-tool-use",
+                "PostToolUseFailure",
+                "post-tool-use-failure"
+            ]
+        );
         Ok(())
     }
 
