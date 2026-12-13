@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use driver_cases::event;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::route_family::BoxFut;
 use gobby_sessions::variables::StepInstanceMutation;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture,
@@ -21,7 +22,9 @@ use gobby_workflows::condition::rule_queries::{
 use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::{DriverError, PassProject};
-use gobby_workflows::engine::hub_enforcement::{HubToolEnforcement, ToolRegistrations};
+use gobby_workflows::engine::hub_enforcement::{
+    HubToolEnforcement, RunTermination, ToolRegistrations,
+};
 use gobby_workflows::engine::lifecycle::{
     EnforcementDenial, EnforcementInput, StepVerdict, ToolEnforcement,
 };
@@ -70,6 +73,8 @@ fn with_hub(test: impl AsyncFnOnce(Hub)) {
             observer: fixture_pool(db.url()),
             answer: Mutex::new(Ok(false)),
             locks: Mutex::default(),
+            ending: Mutex::new(Ok(())),
+            endings: Mutex::default(),
         });
         let definitions = Definitions(Arc::new(Mutex::new(Ok(None))));
         let reads = definitions.clone();
@@ -79,6 +84,7 @@ fn with_hub(test: impl AsyncFnOnce(Hub)) {
                 Arc::new(Helpers),
                 registry.clone(),
                 Arc::new(move || Box::new(reads.clone())),
+                registry.clone(),
             ),
             pool,
             registry,
@@ -129,11 +135,63 @@ impl AgentDefinitions for Definitions {
     }
 }
 
-/// The registered tools' one answer, and the locks the database held at each question.
+/// The registered tools' one answer, and the locks the database held at each question. Also the one
+/// answer to ending a run, and each ending asked for.
 struct Registry {
     observer: Pool,
     answer: Mutex<Result<bool, HelperError>>,
     locks: Mutex<Vec<Vec<String>>>,
+    ending: Mutex<Result<(), DriverError>>,
+    endings: Mutex<Vec<Ending>>,
+}
+
+/// A run's ending as it was asked for, with what another connection saw at that moment.
+#[derive(Clone, Debug, PartialEq)]
+struct Ending {
+    run_id: String,
+    error: String,
+    /// The highest stored denial count.
+    count: Option<i64>,
+    locks: Vec<String>,
+}
+
+impl RunTermination for Registry {
+    fn fail<'a>(&'a self, run_id: &'a str, error: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let seen: Result<_, TransactionError> = self
+                .observer
+                .transaction(None, async |txn| {
+                    let highest = format!(
+                        "SELECT max(value::bigint) FROM agent_step_instances,
+                             jsonb_each_text(variables -> '{COUNTS}' -> 'counts')"
+                    );
+                    let count = txn.query_one(&highest, &[]).await?.get(0);
+                    Ok((count, advisory_locks(txn).await?))
+                })
+                .await;
+            let (count, locks) = seen.expect("read the stored count and the held locks");
+            self.endings.lock().expect("endings").push(Ending {
+                run_id: run_id.to_owned(),
+                error: error.to_owned(),
+                count,
+                locks,
+            });
+            *self.ending.lock().expect("ending")
+        })
+    }
+}
+
+/// The ending of the seeded run on the `polish` step, asked for with no lock held.
+fn ending(rule: &str, count: i64) -> Ending {
+    Ending {
+        run_id: RUN.to_string(),
+        error: format!(
+            "Agent run blocked after 3 identical enforcement denials: workflow={AGENT}, \
+             step=polish, rule={rule}, target=tool:write"
+        ),
+        count: Some(count),
+        locks: vec![],
+    }
 }
 
 impl ToolRegistrations for Registry {
@@ -336,6 +394,11 @@ impl Hub {
             })
             .collect();
         (Value::Object(variables), counts)
+    }
+
+    /// Every ending of a run that was asked for.
+    fn endings(&self) -> Vec<Ending> {
+        self.registry.endings.lock().expect("endings").clone()
     }
 
     /// The result, the named tool and the reason of every audit row.
@@ -881,6 +944,98 @@ fn agent_refusal_is_counted_under_the_step_instance_lock() {
         );
         assert!(refusal.await.is_some());
         assert_eq!(hub.variables().await.1, [counted("tool:write", 1)]);
+    });
+}
+
+/// :269-318, core.py:585: the step check's third identical refusal ends the run once its count and
+/// its audit row are stored. One that cannot be stored is an error and ends nothing.
+#[test]
+fn third_step_refusal_ends_the_run_once_stored() {
+    with_hub(async |hub| {
+        let steps = json!([{"name": "polish", "blocked_tools": ["Write"]}]);
+        hub.on_step("polish", json!({}), steps).await;
+        hub.add_run(None).await;
+        for _ in 0..2 {
+            assert!(hub.refusal(write_file()).await.is_some());
+        }
+        // Only the login role owns the table.
+        hub.change(
+            "RESET ROLE;
+             ALTER TABLE workflow_audit_log
+                 ADD CONSTRAINT unaudited CHECK (result <> 'block') NOT VALID;
+             SET ROLE gobby_daemon_runtime",
+        )
+        .await;
+        let answer = hub.check(write_file()).await;
+        assert_eq!(answer, Err(DriverError::SeamUnavailable));
+        assert_eq!(hub.endings(), []);
+
+        hub.change(
+            "RESET ROLE;
+             ALTER TABLE workflow_audit_log DROP CONSTRAINT unaudited;
+             SET ROLE gobby_daemon_runtime",
+        )
+        .await;
+        assert!(hub.refusal(write_file()).await.is_some());
+        assert_eq!(hub.endings(), [ending("step-native-tool-block", 3)]);
+    });
+}
+
+/// :313-318, core.py:559: the agent check's third identical refusal ends the run too. It stands
+/// with its count when the run cannot be ended, and the next one asks again.
+#[test]
+fn failed_run_ending_keeps_the_agent_refusal() {
+    with_hub(async |mut hub| {
+        hub.on_step("polish", json!({}), json!([{"name": "polish"}]))
+            .await;
+        hub.add_run(None).await;
+        hub.session_variables = object(json!({"_agent_blocked_tools": ["Write"]}));
+        *hub.registry.ending.lock().expect("ending") = Err(DriverError::SeamUnavailable);
+        for _ in 0..2 {
+            assert!(hub.agent_refusal(write_file()).await.is_some());
+        }
+        assert_eq!(hub.endings(), []);
+
+        let mut reasons = Vec::new();
+        for _ in 0..2 {
+            reasons.push(hub.agent_refusal(write_file()).await.expect("a refusal"));
+        }
+        assert!(reasons[0].contains("to a terminal blocked state"));
+        assert_eq!(reasons[0], reasons[1]);
+        assert_eq!(hub.variables().await.1, [counted("tool:write", 4)]);
+        assert_eq!(
+            hub.endings(),
+            [3, 4].map(|count| ending("agent-native-tool-block", count))
+        );
+    });
+}
+
+/// :269-272: an interactive run outlives the refusals of both checks, which are still counted.
+#[test]
+fn interactive_run_is_not_ended() {
+    with_hub(async |mut hub| {
+        let steps = json!([{"name": "polish", "blocked_tools": ["Write"]}]);
+        hub.on_step("polish", json!({}), steps).await;
+        hub.add_run(None).await;
+        hub.change(
+            r#"UPDATE agent_runs SET resume_metadata_json = '{"execution_mode": "interactive"}'"#,
+        )
+        .await;
+        hub.session_variables = object(json!({"_agent_blocked_tools": ["Write"]}));
+        for _ in 0..3 {
+            assert!(hub.refusal(write_file()).await.is_some());
+            assert!(hub.agent_refusal(write_file()).await.is_some());
+        }
+        assert_eq!(hub.endings(), []);
+
+        hub.change("UPDATE agent_runs SET resume_metadata_json = '{}'")
+            .await;
+        assert!(hub.refusal(write_file()).await.is_some());
+        assert!(hub.agent_refusal(write_file()).await.is_some());
+        assert_eq!(
+            hub.endings(),
+            ["step-native-tool-block", "agent-native-tool-block"].map(|rule| ending(rule, 4))
+        );
     });
 }
 

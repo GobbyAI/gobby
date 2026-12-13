@@ -40,6 +40,14 @@ pub trait ToolRegistrations: Send + Sync {
     fn is_read_only<'a>(&'a self, server: &'a str, tool: &'a str) -> QueryFuture<'a, bool>;
 }
 
+/// Ends an agent run that its own refusals blocked (`enforcement_checks.py:285-318`).
+pub trait RunTermination: Send + Sync {
+    /// Fail the run with `error`. The refusal is stored by then and stands on an error here. Each
+    /// further identical refusal of a run that is still active asks again. This stops the agent whose
+    /// call is being refused, so the refusal may never reach it.
+    fn fail<'a>(&'a self, run_id: &'a str, error: &'a str) -> BoxFut<'a, Result<(), DriverError>>;
+}
+
 /// Checks tool calls against the session's stored step, and stores what each check leaves.
 pub struct HubToolEnforcement {
     pool: Arc<Pool>,
@@ -106,6 +114,7 @@ impl HubToolEnforcement {
         host: Arc<dyn HelperHost>,
         registrations: Arc<dyn ToolRegistrations>,
         definitions: DefinitionReads,
+        _runs: Arc<dyn RunTermination>,
     ) -> Self {
         Self {
             pool,
