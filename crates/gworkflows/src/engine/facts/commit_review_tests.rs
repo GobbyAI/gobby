@@ -102,9 +102,10 @@ impl GitReply {
             };
         }
         let stdout = if let Some(hex) = self.stdout_hex {
-            let chunks = hex.as_bytes().chunks_exact(2);
-            assert!(chunks.remainder().is_empty(), "whole bytes in Git fixture");
-            chunks
+            let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+            assert!(rest.is_empty(), "whole bytes in Git fixture");
+            pairs
+                .iter()
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
                 .collect()
         } else {
