@@ -301,7 +301,7 @@ impl DriverStore for StepAuditStore {
 }
 
 #[tokio::test]
-async fn block_audit_reads_stored_step_until_rule_driver_captures_the_projection() {
+async fn block_audit_reads_projected_step_without_persisting_it() {
     let probe = Arc::new(Probe::default());
     *probe.persisted.lock().unwrap() = object(json!({
         "is_spawned_agent": true,
@@ -342,6 +342,6 @@ async fn block_audit_reads_stored_step_until_rule_driver_captures_the_projection
         .await
         .unwrap();
     assert_eq!(outcome.response.decision, HookDecision::Block);
-    assert_eq!(*audited.lock().unwrap(), ["stored"]);
+    assert_eq!(*audited.lock().unwrap(), ["working"]);
     assert_eq!(probe.persisted.lock().unwrap()["current_step"], "stored");
 }

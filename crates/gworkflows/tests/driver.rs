@@ -2,7 +2,7 @@
 pub mod driver_cases;
 
 use driver_cases::*;
-use gobby_core::route_family::BoxFut;
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
     condition::{
         HelperError,
@@ -10,10 +10,15 @@ use gobby_workflows::{
     },
     definitions::{RuleTriggerEvent, StoredRule},
     engine::{
-        driver::{DriverError, DriverInput, PassProject, RuleDriver},
+        allow_audit,
+        driver::{DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver},
         tool_class::ToolClassPolicy,
     },
-    event::{HookEventType, SessionSource},
+    event::{HookDecision, HookEventType, SessionSource},
+    seams::{
+        CheckoutFacts, NodeReadError, NodeReply, NodeRequest, PathFact, PathKind,
+        memory::{ScriptedCheckout, ScriptedRead},
+    },
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -212,6 +217,87 @@ async fn separate_fact_is_visible_to_condition_without_persistence() {
 }
 
 #[tokio::test]
+async fn native_driver_binds_argument_only_condition_helpers() {
+    let probe = Arc::new(Probe::default());
+    let cases = [
+        (
+            "review_consumed",
+            "shell_command_consumes_code_review('git -C fixture commit')",
+        ),
+        (
+            "index_used",
+            "shell_command_invokes_gcode(command='gcode outline fixture.rs')",
+        ),
+        (
+            "review_run",
+            "shell_command_runs_ocr_review('ocr delegate rule fixture.rs')",
+        ),
+        (
+            "preview_only",
+            "not shell_command_runs_ocr_review('ocr delegate preview')",
+        ),
+    ];
+    let rows = (200u128..)
+        .zip(&cases)
+        .map(|(id, (variable, when))| {
+            marker(id, variable, &[], json!({"mandatory": true, "when": when}))
+        })
+        .collect();
+    let driver = subject(rows, probe.clone(), Arc::new(ObserveNote::standard(probe)));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(121)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("fixture pass");
+    for (variable, _) in cases {
+        assert_eq!(
+            outcome.eager_changes.get(variable),
+            Some(&json!(true)),
+            "{variable}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_driver_renders_argument_only_template_helpers() {
+    let probe = Arc::new(Probe::default());
+    let rule = marker(
+        210,
+        "template-display",
+        &[],
+        json!({"mandatory": true, "effects": [{
+            "type": "set_display_content",
+            "template": "{{ 'indexed' if shell_command_invokes_gcode(command='gcode outline fixture.rs') else 'unindexed' }}"
+        }]}),
+    );
+    let driver = subject(
+        vec![rule],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe)),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    let result = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(121)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("fixture pass");
+    assert_eq!(result.response.display_content.as_deref(), Some("indexed"));
+}
+
+#[tokio::test]
 async fn completed_pass_persists_note_and_counts_once() {
     let probe = Arc::new(Probe::default());
     let driver = subject(
@@ -242,6 +328,396 @@ async fn completed_pass_persists_note_and_counts_once() {
         .map(|c| c.zero_match + c.matched_allow + c.mutating + c.block)
         .sum();
     assert_eq!(total, 2);
+}
+
+#[tokio::test]
+async fn completed_driver_pass_offers_its_allow_audit_line() {
+    let probe = Arc::new(Probe::default());
+    let driver = subject(
+        vec![
+            note_row(),
+            StoredRule {
+                id: Uuid::from_u128(2),
+                name: "fixture-skipped".into(),
+                ..fact_row()
+            },
+        ],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe.clone())),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let session = Uuid::from_u128(108);
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+        .await
+        .expect("fixture pass");
+    let timestamp = "2026-01-02T03:04:05+00:00";
+    let mut lines = Vec::new();
+    let outcome = allow_audit::complete(outcome, timestamp, |line| {
+        lines.push(line);
+        Ok(())
+    });
+
+    assert_eq!(
+        outcome.eager_changes.get("fixture_seen"),
+        Some(&json!(true))
+    );
+    assert_eq!(admission.0, 1);
+    assert_eq!(lines.len(), 1, "one matched rule offers one allow line");
+    let mut line: Value = serde_json::from_str(&lines[0]).expect("audit line is JSON");
+    let latency = line
+        .as_object_mut()
+        .and_then(|row| row.remove("latency_ms"))
+        .and_then(|value| value.as_f64())
+        .expect("audit line has numeric latency");
+    assert!(latency.is_finite() && latency >= 0.0);
+    assert_eq!(
+        line,
+        json!({
+            "event": hook.event_type.as_str(),
+            "result": "allow",
+            "rule_name": "fixture-note",
+            "session_id": session.to_string(),
+            "timestamp": timestamp,
+        })
+    );
+}
+
+const REMOTE_CWD: &str = "/synthetic/node/checkout/subdir";
+const REMOTE_ROOT: &str = "/synthetic/node/checkout";
+
+#[tokio::test]
+async fn native_path_helper_anchors_to_the_admitted_node_project() {
+    let machine = Uuid::from_u128(511);
+    let project = Uuid::from_u128(512);
+    let probe = Arc::new(Probe::default());
+    let driver = subject(
+        vec![marker(
+            210,
+            "fixture_path_matched",
+            &[],
+            json!({
+                "mandatory": true,
+                "when": "write_paths_match(event.data, {'file_path': 'link.md'}, './docs/report[.]md') and not write_paths_match(event.data, {'file_path': 'link.md'}, './subdir/link[.]md')",
+            }),
+        )],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe)),
+    )
+    .with_node_checkout(move || {
+        let facts = CheckoutFacts {
+            root: REMOTE_ROOT.into(),
+            project_id: project.to_string(),
+            home: "/synthetic/node".into(),
+            temp_dir: "/synthetic/tmp".into(),
+            files: Vec::new(),
+        };
+        let request = |paths| NodeRequest::Files {
+            cwd: REMOTE_CWD.into(),
+            paths,
+            read_limit: None,
+        };
+        Box::new(ScriptedCheckout::new([
+            ScriptedRead {
+                machine_id: machine,
+                request: request(vec![]),
+                reply: Ok(NodeReply::Files(facts.clone())),
+            },
+            ScriptedRead {
+                machine_id: machine,
+                request: request(vec!["link.md".into()]),
+                reply: Ok(NodeReply::Files(CheckoutFacts {
+                    files: vec![PathFact {
+                        path: "link.md".into(),
+                        resolved: format!("{REMOTE_ROOT}/docs/report.md"),
+                        kind: PathKind::File,
+                        checkout_root: Some(REMOTE_ROOT.into()),
+                        git_common_dir: None,
+                        project_root: Some(REMOTE_ROOT.into()),
+                        project_id: Some(project.to_string()),
+                        data: None,
+                        truncated: false,
+                    }],
+                    ..facts
+                })),
+            },
+        ]))
+    });
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.cwd = Some(REMOTE_CWD.into());
+    hook.machine_id = Some(Uuid::from_u128(513).to_string());
+    hook.data.insert("cwd".into(), json!(REMOTE_CWD));
+    hook.data
+        .insert("project_path".into(), json!("/synthetic/payload/project"));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(DriverInput {
+            project: PassProject::Project(project),
+            checkout_origin: EpochScope::Remote(machine),
+            ..input(
+                &mut hook,
+                Some(Uuid::from_u128(122)),
+                &classes,
+                &mut admission,
+            )
+        })
+        .await
+        .expect("fixture pass");
+    assert_eq!(
+        outcome.eager_changes.get("fixture_path_matched"),
+        Some(&json!(true))
+    );
+}
+
+async fn evaluate_remote_checkout(
+    node_available: bool,
+) -> Result<gobby_workflows::engine::driver::DriverOutcome, DriverError> {
+    let probe = Arc::new(Probe::default());
+    let machine = Uuid::from_u128(501);
+    let driver = subject(
+        vec![StoredRule {
+            definition: Some(json!({
+                "event": "turn_end", "mandatory": true,
+                "when": "'/synthetic/node/checkout' in event.data.canonical_git_operation_roots",
+                "effects": [{"type": "set_variable", "variable": "fixture_seen", "value": true}],
+            })),
+            ..note_row()
+        }],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe.clone())),
+    )
+    .with_node_checkout(move || {
+        let reply = if node_available {
+            Ok(NodeReply::Files(CheckoutFacts {
+                root: REMOTE_ROOT.into(),
+                project_id: "fixture-project".into(),
+                home: "/synthetic/node".into(),
+                temp_dir: "/synthetic/tmp".into(),
+                files: vec![PathFact {
+                    path: REMOTE_CWD.into(),
+                    resolved: REMOTE_CWD.into(),
+                    kind: PathKind::Dir,
+                    checkout_root: Some(REMOTE_ROOT.into()),
+                    git_common_dir: None,
+                    project_root: Some(REMOTE_ROOT.into()),
+                    project_id: None,
+                    data: None,
+                    truncated: false,
+                }],
+            }))
+        } else {
+            Err(NodeReadError::TransportClosed)
+        };
+        Box::new(ScriptedCheckout::new([ScriptedRead {
+            machine_id: machine,
+            request: NodeRequest::Files {
+                cwd: REMOTE_CWD.into(),
+                paths: vec![REMOTE_CWD.into()],
+                read_limit: None,
+            },
+            reply,
+        }]))
+    });
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.cwd = Some(REMOTE_CWD.into());
+    hook.machine_id = Some(Uuid::from_u128(502).to_string());
+    hook.data = json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": "git -C /synthetic/node/checkout/subdir merge --ff-only fixture"},
+    })
+    .as_object()
+    .expect("fixture object")
+    .clone();
+    let mut admission = Admission(0);
+    let result = driver
+        .evaluate(DriverInput {
+            checkout_origin: EpochScope::Remote(machine),
+            ..input(
+                &mut hook,
+                Some(Uuid::from_u128(109)),
+                &classes,
+                &mut admission,
+            )
+        })
+        .await;
+    assert_eq!(admission.0, 1);
+    result
+}
+
+#[tokio::test]
+async fn normalized_rule_input_uses_the_admitted_node_checkout() {
+    let outcome = evaluate_remote_checkout(true).await.expect("fixture pass");
+    assert_eq!(
+        outcome.eager_changes.get("fixture_seen"),
+        Some(&json!(true))
+    );
+}
+
+#[tokio::test]
+async fn unavailable_node_checkout_returns_no_rule_verdict() {
+    let result = evaluate_remote_checkout(false).await;
+    assert!(matches!(result, Err(DriverError::InputUnavailable)));
+}
+
+#[tokio::test]
+async fn block_only_replay_keeps_the_gate_without_persisting_nonblock_effects() {
+    let probe = Arc::new(Probe::default());
+    let note = StoredRule {
+        definition: Some(json!({
+            "event": "before_tool", "mandatory": true,
+            "effects": [{"type": "set_variable", "variable": "fixture_seen", "value": true}],
+        })),
+        ..note_row()
+    };
+    let block = StoredRule {
+        id: Uuid::from_u128(2),
+        name: "fixture-block".into(),
+        priority: 20,
+        definition: Some(json!({
+            "event": "before_tool", "mandatory": true,
+            "effects": [{"type": "block", "reason": "Synthetic input declined"}],
+        })),
+        ..note_row()
+    };
+    let driver = subject(
+        vec![note, block],
+        probe.clone(),
+        Arc::new(ObserveNote {
+            triggers: vec![RuleTriggerEvent::BeforeTool],
+            mode: PassMode::BlockEffectsOnly,
+            ..ObserveNote::standard(probe.clone())
+        }),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data.insert("tool_name".into(), json!("Read"));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(503)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("completed replay");
+
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    assert_eq!(
+        probe.block_audit.lock().expect("audit rows").as_slice(),
+        [("fixture-block".to_owned(), "-".to_owned())]
+    );
+    assert_eq!(admission.0, 1);
+    assert!(
+        outcome.eager_changes.is_empty(),
+        "replay suppresses variable effects"
+    );
+    assert!(
+        probe.variables().is_empty(),
+        "replay persisted no variables"
+    );
+}
+
+struct ProjectedStepReplay;
+
+impl DriverLifecycle for ProjectedStepReplay {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let triggers = [RuleTriggerEvent::BeforeTool];
+            let facts = Map::new();
+            let mut variables = context.variables.clone();
+            variables.insert("current_step".into(), json!("  fixture-projected  "));
+            let full = pass
+                .evaluate(
+                    &triggers,
+                    &context.event.data,
+                    &variables,
+                    &facts,
+                    PassMode::Full,
+                )
+                .await?;
+            assert!(full.gates.is_empty());
+            let mut replay_data = context.event.data.clone();
+            replay_data.insert("fixture_replay".into(), json!(true));
+            variables.insert("current_step".into(), json!("fixture-replay"));
+            let replay = pass
+                .evaluate(
+                    &triggers,
+                    &replay_data,
+                    &variables,
+                    &facts,
+                    PassMode::BlockEffectsOnly,
+                )
+                .await?;
+            Ok(DriverOutcome {
+                response: replay.response,
+                eager_changes: full.eager_changes,
+                staged_effects: Default::default(),
+                outcome: replay.outcome,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn replay_block_audit_uses_the_projected_full_pass_step_without_persisting_it() {
+    let probe = Arc::new(Probe::default());
+    probe
+        .persisted
+        .lock()
+        .expect("fixture variables")
+        .insert("current_step".into(), json!("fixture-stored"));
+    let driver = subject(
+        vec![StoredRule {
+            name: "fixture-block".into(),
+            definition: Some(json!({
+                "event": "before_tool", "mandatory": true,
+                "when": "event.data.fixture_replay == true",
+                "effects": [{"type": "block", "reason": "Synthetic replay declined"}],
+            })),
+            ..note_row()
+        }],
+        probe.clone(),
+        Arc::new(ProjectedStepReplay),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data.insert("tool_name".into(), json!("Read"));
+    hook.data.insert("fixture_replay".into(), json!(false));
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(504)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("completed replay");
+
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    assert_eq!(admission.0, 1);
+    assert!(outcome.eager_changes.is_empty());
+    assert_eq!(
+        probe.variables().get("current_step"),
+        Some(&json!("fixture-stored"))
+    );
+    assert_eq!(
+        probe.block_audit.lock().expect("audit rows").as_slice(),
+        [("fixture-block".to_owned(), "fixture-projected".to_owned())]
+    );
 }
 
 #[tokio::test]

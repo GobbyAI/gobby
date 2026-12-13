@@ -13,6 +13,7 @@ use serde_json::{Map, Value as Json};
 
 use super::filters;
 use super::{HelperError, TemplateHelper, TemplateMode};
+use crate::condition::{Args, value::Value as ConditionValue};
 
 type Value = minijinja::Value;
 
@@ -238,15 +239,26 @@ pub(super) fn marker(error: &Error) -> Option<Marker> {
 
 /// The render context: a snapshot of the caller's data with helpers merged over it.
 pub(super) fn context(data: &Map<String, Json>, helpers: &[(&str, TemplateHelper)]) -> Value {
+    context_with_bindings(
+        data,
+        helpers
+            .iter()
+            .map(|(name, helper)| (*name, helper_value(Arc::clone(helper)))),
+    )
+}
+
+pub(super) fn context_with_bindings<'a>(
+    data: &Map<String, Json>,
+    bindings: impl IntoIterator<Item = (&'a str, Value)>,
+) -> Value {
     let mut entries: Vec<(String, Value)> = data
         .iter()
         .map(|(key, value)| (key.clone(), from_json(value)))
         .collect();
-    for (name, helper) in helpers {
-        let callable = helper_value(Arc::clone(helper));
+    for (name, callable) in bindings {
         match entries.iter_mut().find(|(key, _)| key == name) {
             Some(entry) => entry.1 = callable,
-            None => entries.push(((*name).to_owned(), callable)),
+            None => entries.push((name.to_owned(), callable)),
         }
     }
     Value::from_object(Mapping::new(entries))
@@ -257,23 +269,51 @@ fn helper_value(helper: TemplateHelper) -> Value {
         move |args: Rest<Value>, kwargs: Kwargs| -> Result<Value, Error> {
             kwargs.assert_all_used()?;
             let args = args.iter().map(to_json).collect::<Result<Vec<_>, _>>()?;
-            match helper(&args) {
-                Ok(value) => Ok(from_json(&value)),
-                Err(HelperError::DeadlineExceeded) => Err(Error::new(
-                    ErrorKind::InvalidOperation,
-                    "database deadline exceeded",
-                )
-                .with_source(Marker::Deadline)),
-                Err(HelperError::ToolInputUnavailable(detail)) => {
-                    Err(Error::new(ErrorKind::InvalidOperation, detail.clone())
-                        .with_source(Marker::ToolInputUnavailable(detail)))
-                }
-                Err(HelperError::Failed(detail)) => {
-                    Err(Error::new(ErrorKind::InvalidOperation, detail))
-                }
-            }
+            helper_result(helper(&args))
         },
     )
+}
+
+pub(super) fn scoped_helper(
+    helper: impl Fn(Args) -> Result<Json, HelperError> + Send + Sync + 'static,
+) -> Value {
+    Value::from_function(move |args: Rest<Value>, kwargs: Kwargs| {
+        let positional = args.iter().map(condition_value).collect::<Result<_, _>>()?;
+        let keywords = kwargs
+            .args()
+            .map(|name| {
+                Ok((
+                    Arc::from(name),
+                    condition_value(&kwargs.get::<Value>(name)?)?,
+                ))
+            })
+            .collect::<Result<_, Error>>()?;
+        helper_result(helper(Args {
+            positional,
+            keywords,
+        }))
+    })
+}
+
+fn condition_value(value: &Value) -> Result<ConditionValue, Error> {
+    ConditionValue::from_json(&to_json(value)?)
+        .map_err(|_| Error::new(ErrorKind::InvalidOperation, "invalid helper argument"))
+}
+
+fn helper_result(result: Result<Json, HelperError>) -> Result<Value, Error> {
+    match result {
+        Ok(value) => Ok(from_json(&value)),
+        Err(HelperError::DeadlineExceeded) => Err(Error::new(
+            ErrorKind::InvalidOperation,
+            "database deadline exceeded",
+        )
+        .with_source(Marker::Deadline)),
+        Err(HelperError::ToolInputUnavailable(detail)) => {
+            Err(Error::new(ErrorKind::InvalidOperation, detail.clone())
+                .with_source(Marker::ToolInputUnavailable(detail)))
+        }
+        Err(HelperError::Failed(detail)) => Err(Error::new(ErrorKind::InvalidOperation, detail)),
+    }
 }
 
 /// Convert caller data into an immutable template value, keeping key order.

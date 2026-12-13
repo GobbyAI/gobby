@@ -156,7 +156,6 @@ impl PassRunner for ScriptedPass {
                         recovery_when: None,
                     })
                     .collect(),
-                gated: Vec::new(),
             })
         })
     }

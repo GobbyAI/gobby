@@ -243,6 +243,10 @@ impl CompiledRules {
         &self.templates
     }
 
+    pub(super) fn shared_templates(&self) -> Arc<Templates> {
+        Arc::clone(&self.templates)
+    }
+
     /// Compile one condition source with this cache's function names.
     pub fn compile_condition(&self, source: &str) -> CompiledCondition {
         Condition::prepare(source, &*self.functions)

@@ -46,7 +46,7 @@ gobby-sessions = { path = "../gsessions" }
 # The agent definition model validates stored step workflows.
 gobby-templates = { path = "../gtpl" }
 # The native driver's per-session FIFO slot and deadline (coordinator ruling ea7c8e37).
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 uuid = "1"
 tracing = "0.1.44"
 time = "0.3"
