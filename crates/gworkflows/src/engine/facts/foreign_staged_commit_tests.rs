@@ -282,5 +282,5 @@ async fn foreign_staged_commit_matches_python() {
         );
         compared += 1;
     }
-    assert_eq!(compared, 53);
+    assert_eq!(compared, 54);
 }
