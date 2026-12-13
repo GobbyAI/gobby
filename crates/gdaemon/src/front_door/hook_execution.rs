@@ -154,6 +154,7 @@ impl HookExecution {
             admitted_header,
             live_decision_id,
             platform_session_id,
+            verified_agent: _,
             scope,
             deadline,
             mut admission,

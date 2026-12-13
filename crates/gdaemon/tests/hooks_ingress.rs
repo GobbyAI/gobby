@@ -841,6 +841,8 @@ struct ScriptedAdapter {
     seen: Mutex<Vec<(Option<String>, Option<String>)>>,
     /// The `source_event_id` each delivery's adapter view carries, in run order.
     events: Mutex<Vec<Option<String>>>,
+    /// The session and machine of each delivery's verified agent, in run order.
+    agents: Mutex<Vec<Option<(String, String)>>>,
 }
 
 impl ScriptedAdapter {
@@ -850,6 +852,7 @@ impl ScriptedAdapter {
             script: Mutex::new(steps.into_iter().collect()),
             seen: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
+            agents: Mutex::new(Vec::new()),
         })
     }
 
@@ -889,6 +892,10 @@ impl AdapterExecution for ScriptedAdapter {
             .and_then(Value::as_str)
             .map(str::to_owned);
         self.events.lock().expect("the source events").push(event);
+        let agent = delivery
+            .verified_agent
+            .map(|claims| (claims.session_id, claims.machine_id));
+        self.agents.lock().expect("the agents").push(agent);
         self.seen
             .lock()
             .expect("the deliveries")
@@ -1155,6 +1162,50 @@ async fn forced_native_admission_runs_adapter() {
         adapter.seen(),
         vec![(Some(envelope_id.to_owned()), Some(session.to_owned()))],
         "the adapter receives the admitted envelope id and platform session"
+    );
+}
+
+/// Only a verified agent token names the delivery's agent. The payload names another session
+/// in every case, and neither it, break-glass nor an API key supplies one.
+#[tokio::test]
+async fn a_delivery_carries_only_the_agent_its_token_proves() {
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let adapter = ScriptedAdapter::new([]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 5.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let session = "synthetic-agent-session";
+    let body = |machine: &str| {
+        let mut body = envelope(machine, json!("Notification"));
+        body["input_data"]["session_id"] = json!("synthetic-payload-session");
+        body
+    };
+    for request in [
+        session_post(
+            "n-1767225600000-agent-token",
+            &body(HUB_MACHINE_ID),
+            session,
+        ),
+        hook_post("n-1767225600000-agent-none", &body(HUB_MACHINE_ID), None),
+        hook_post(
+            "n-1767225600000-agent-key",
+            &body(REMOTE_MACHINE_ID),
+            Some(&known_key()),
+        ),
+    ] {
+        let response = door.handle(request, peer, false).await;
+        assert_eq!(response.status(), 200);
+    }
+    assert_eq!(
+        *adapter.agents.lock().expect("the agents"),
+        [
+            Some((session.to_owned(), HUB_MACHINE_ID.to_owned())),
+            None,
+            None
+        ]
     );
 }
 

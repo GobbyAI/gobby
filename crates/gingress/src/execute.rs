@@ -155,6 +155,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         admitted_header: envelope_header.map(str::to_owned),
         live_decision_id: live.map(str::to_owned),
         platform_session_id: session,
+        verified_agent: None,
         scope,
         deadline: deadline.into_std(),
         admission: Box::new(AdmissionHandle::of(slot.as_ref())),
