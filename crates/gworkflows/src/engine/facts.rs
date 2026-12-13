@@ -248,6 +248,7 @@ mod foreign_dirty_edit;
 mod foreign_staged_commit;
 mod ownership_evidence;
 mod stop_analysis;
+mod stop_foreign_paths;
 mod stop_validation_config;
 mod stop_wait;
 mod unclaimed_found_work;
