@@ -455,7 +455,7 @@ struct PassScope<'s, 'i> {
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
 const ASSISTANT_RESPONSE_MATCHES_ANY: &str = "assistant_response_matches_any";
-const SKILL_LOADED: &str = "skill_loaded";
+pub(super) const SKILL_LOADED: &str = "skill_loaded";
 
 impl Scope for PassScope<'_, '_> {
     fn variable(&self, name: &str) -> Option<Value> {

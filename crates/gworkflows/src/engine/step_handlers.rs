@@ -11,7 +11,7 @@ use super::agent_tools::{is_reserved, python_text};
 use super::compiled::rule_functions;
 use super::driver::DriverError;
 use super::lifecycle::{EnforcementInput, truthy};
-use super::pass::{HelperContext, HelperHost, call_helper, has_helper};
+use super::pass::{HelperContext, HelperHost, SKILL_LOADED, call_helper, has_helper};
 use super::step_tools::ActiveStep;
 
 /// Text that marks a handler's value as an expression.
@@ -33,7 +33,6 @@ const EXPRESSION_MARKERS: [&str; 14] = [
 ];
 
 /// The functions a handler's value may call (`src/gobby/workflows/safe_evaluator.py:428-448`).
-/// `skill_loaded` is admitted but not bound, so a value that calls it cannot be evaluated.
 fn value_functions(name: &str) -> bool {
     matches!(
         name,
@@ -46,7 +45,7 @@ fn value_functions(name: &str) -> bool {
             | "any"
             | "all"
             | "isinstance"
-            | "skill_loaded"
+            | SKILL_LOADED
     )
 }
 
@@ -133,7 +132,7 @@ struct HandlerScope<'a> {
     variables: Map<String, Json>,
     arguments: Map<String, Json>,
     no_event: Map<String, Json>,
-    /// A `when` calls the rule helpers; a value does not.
+    /// A `when` calls the rule helpers; a value calls `skill_loaded` alone.
     calls_helpers: bool,
 }
 
@@ -199,7 +198,7 @@ impl Scope for HandlerScope<'_> {
     }
 
     fn has_function(&self, name: &str) -> bool {
-        self.calls_helpers && has_helper(self.host, name)
+        name == SKILL_LOADED || self.calls_helpers && has_helper(self.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
