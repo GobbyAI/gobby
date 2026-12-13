@@ -951,6 +951,26 @@ fn agy_gate_reprobes_binary_changed_during_probe() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn agy_gate_probes_again_after_a_timeout() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().display().to_string();
+    let ready = root.path().join("ready");
+    executable(
+        &root.path().join("agy"),
+        &format!(
+            "[ -e '{}' ] || exec sleep 30; echo 'Antigravity v1.1.18'",
+            ready.display()
+        ),
+    )?;
+    let reason = ensure_agy_support_within(&path, root.path(), Duration::ZERO)
+        .expect_err("a timed-out probe must refuse");
+    assert!(reason.contains("version none"), "{reason}");
+    fs::write(&ready, "")?;
+    agy_support(&path, root.path()).map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn agy_refusal_is_prepare_failed() -> Result<()> {
     let mut fixture = LaunchFixture::new().await?;
