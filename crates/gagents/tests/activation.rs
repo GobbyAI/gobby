@@ -16,6 +16,8 @@ use serde_json::{Map, Value, json};
 
 #[path = "activation/apply_definition.rs"]
 mod apply_definition;
+#[path = "activation/apply_persona.rs"]
+mod apply_persona;
 #[path = "support/activation_db.rs"]
 mod db;
 #[path = "support/definition_binding.rs"]
