@@ -54,6 +54,13 @@ pub struct HubToolEnforcement {
     host: Arc<dyn HelperHost>,
     registrations: Arc<dyn ToolRegistrations>,
     definitions: DefinitionReads,
+    runs: Arc<dyn RunTermination>,
+}
+
+/// A run that its third identical refusal ends, and the error it fails with.
+struct BlockedRun {
+    run_id: String,
+    error: String,
 }
 
 impl ToolEnforcement for HubToolEnforcement {
@@ -75,11 +82,13 @@ impl ToolEnforcement for HubToolEnforcement {
             }
             if let (Some(denial), Some(session_id)) = (&mut denial, input.session_id) {
                 let lock = StepInstanceMutation::new(session_id);
-                self.pool
+                let blocked = self
+                    .pool
                     .transaction(Some(&lock), async |txn| {
                         count_agent_denial(txn, session_id, denial).await
                     })
                     .await?;
+                self.end_run(blocked).await;
             }
             Ok(denial)
         })
@@ -97,30 +106,45 @@ impl ToolEnforcement for HubToolEnforcement {
                 return Ok(StepVerdict::default());
             };
             let lock = StepInstanceMutation::new(session_id);
-            self.pool
+            let (verdict, blocked) = self
+                .pool
                 .transaction(Some(&lock), async |txn| {
                     self.locked_step(txn, session_id, input).await
                 })
-                .await
+                .await?;
+            self.end_run(blocked).await;
+            Ok(verdict)
         })
     }
 }
 
 impl HubToolEnforcement {
     /// `host` answers the rule helpers that a before-call handler's `when` names. `definitions`
-    /// reads the agent definitions that give a session its authority.
+    /// reads the agent definitions that give a session its authority. `runs` ends a blocked run.
     pub fn new(
         pool: Arc<Pool>,
         host: Arc<dyn HelperHost>,
         registrations: Arc<dyn ToolRegistrations>,
         definitions: DefinitionReads,
-        _runs: Arc<dyn RunTermination>,
+        runs: Arc<dyn RunTermination>,
     ) -> Self {
         Self {
             pool,
             host,
             registrations,
             definitions,
+            runs,
+        }
+    }
+
+    /// Called once the refusal's transaction has committed. A run that cannot be ended is logged,
+    /// and the refusal stands.
+    async fn end_run(&self, blocked: Option<BlockedRun>) {
+        let Some(BlockedRun { run_id, error }) = blocked else {
+            return;
+        };
+        if let Err(error) = self.runs.fail(&run_id, &error).await {
+            tracing::error!(run_id, ?error, "Could not end the blocked agent run");
         }
     }
 
@@ -129,7 +153,7 @@ impl HubToolEnforcement {
         txn: &Transaction<'_>,
         session_id: Uuid,
         input: EnforcementInput<'_>,
-    ) -> Result<StepVerdict, DriverError> {
+    ) -> Result<(StepVerdict, Option<BlockedRun>), DriverError> {
         release_lost_binding(
             txn,
             session_id,
@@ -138,7 +162,7 @@ impl HubToolEnforcement {
         )
         .await?;
         let Some(step) = active_step(txn, session_id).await? else {
-            return Ok(StepVerdict::default());
+            return Ok((StepVerdict::default(), None));
         };
         let mut reads = HubReads {
             enforcement: self,
@@ -149,6 +173,7 @@ impl HubToolEnforcement {
         let mut variables = step.variables.clone();
         let mut changes = Map::new();
         let mut unsaved = false;
+        let mut blocked = None;
         match &mut outcome {
             StepOutcome::Deny(denial) => {
                 // The refusal stands when its count cannot be read.
@@ -156,6 +181,10 @@ impl HubToolEnforcement {
                     && let Ok(counted) = run.count(&mut variables, denial)
                 {
                     denial.reason = counted.reason;
+                    blocked = counted.terminal_error.map(|error| BlockedRun {
+                        run_id: run.run_id,
+                        error,
+                    });
                     unsaved = true;
                 }
             }
@@ -197,29 +226,34 @@ impl HubToolEnforcement {
             StepOutcome::Handled { end, .. } => end.err(),
             _ => None,
         };
-        Ok(StepVerdict { denial, changes })
+        Ok((StepVerdict { denial, changes }, blocked))
     }
 }
 
-/// Count the agent check's refusal on the session's active step. Without a run or a step, or when
-/// the count cannot be read, the refusal stands uncounted (`enforcement_checks.py:233-243`).
+/// Count the agent check's refusal on the session's active step, and return the run it blocks.
+/// Without a run or a step, or when the count cannot be read, the refusal stands uncounted
+/// (`enforcement_checks.py:233-243`).
 async fn count_agent_denial(
     txn: &Transaction<'_>,
     session_id: Uuid,
     denial: &mut EnforcementDenial,
-) -> Result<(), DriverError> {
+) -> Result<Option<BlockedRun>, DriverError> {
     // `counted_run` is first: it answers nothing for a snapshot that `active_step` would refuse.
     let Some(run) = counted_run(txn, session_id).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(mut step) = active_step(txn, session_id).await? else {
-        return Ok(());
+        return Ok(None);
     };
-    if let Ok(counted) = run.count(&mut step.variables, denial) {
-        denial.reason = counted.reason;
-        save_step_variables(txn, session_id, &step.variables).await?;
-    }
-    Ok(())
+    let Ok(counted) = run.count(&mut step.variables, denial) else {
+        return Ok(None);
+    };
+    denial.reason = counted.reason;
+    save_step_variables(txn, session_id, &step.variables).await?;
+    Ok(counted.terminal_error.map(|error| BlockedRun {
+        run_id: run.run_id,
+        error,
+    }))
 }
 
 /// Lets an error of the check end its transaction and roll it back.
