@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::route_family::BoxFut;
+use serde_json::Value;
+use time::OffsetDateTime;
 
 use crate::engine::observers::Read;
 use crate::seams::PathKind;
@@ -48,6 +50,21 @@ impl fmt::Display for OwnershipReadError {
 impl std::error::Error for OwnershipReadError {}
 
 pub type PathOwners = BTreeMap<String, Vec<ForeignPathOwner>>;
+
+/// Current claim IDs and paths carried by those claims in the requested checkout.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub struct ClaimedTaskCarriers {
+    pub task_ids: BTreeSet<String>,
+    pub paths: BTreeSet<String>,
+}
+
+/// An unclaimed task candidate returned by the found-work query.
+#[derive(Debug)]
+pub struct UnclaimedFoundWorkRow {
+    pub seq_num: Option<i64>,
+    pub labels: Value,
+}
 
 /// External reads used to assemble rule facts.
 pub trait FactReads: Send + Sync {
@@ -138,4 +155,43 @@ pub trait FactReads: Send + Sync {
         root: &'a str,
         paths: &'a BTreeSet<String>,
     ) -> BoxFut<'a, BTreeMap<String, Read<Option<String>>>>;
+
+    /// Ok(Some((root, relative_path))) identifies an admitted edit target.
+    /// Ok(None) proves that the path has no admitted checkout. Err means the host could not prove it.
+    fn resolve_edit_target<'a>(
+        &'a self,
+        raw: &'a str,
+        cwd: Option<&'a str>,
+        project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<(String, String)>, OwnershipReadError>>;
+
+    /// A target whose Git backing cannot be ruled out is in the returned set.
+    fn git_backed_targets<'a>(
+        &'a self,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<BTreeSet<String>, OwnershipReadError>>;
+
+    /// Empty sets mean a completed read that found none. Err means the read was not served.
+    fn claimed_task_carriers<'a>(
+        &'a self,
+        session_id: &'a str,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<ClaimedTaskCarriers, OwnershipReadError>>;
+
+    /// Available(false) proves that no other call is in flight. The current execution is excluded.
+    fn has_calls_in_flight<'a>(
+        &'a self,
+        root: &'a str,
+        current_execution_id: Option<&'a str>,
+    ) -> BoxFut<'a, Read<bool>>;
+
+    /// Returns candidate rows in numeric sequence order. Available(empty) proves no matches.
+    /// Unavailable means the query could not be completed.
+    fn unclaimed_found_work_candidates<'a>(
+        &'a self,
+        session_id: &'a str,
+        armed_after: OffsetDateTime,
+    ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>>;
 }

@@ -15,8 +15,11 @@ use gobby_ingress::project_checkouts::checkouts_for_machine;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use gobby_workflows::engine::observers::Read;
-use gobby_workflows::engine::{FactReads, OwnershipReadError, PathOwners};
+use gobby_workflows::engine::{
+    ClaimedTaskCarriers, FactReads, OwnershipReadError, PathOwners, UnclaimedFoundWorkRow,
+};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend, PathKind};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -325,6 +328,48 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
                 .map(|path| (path.clone(), Read::Unavailable))
                 .collect()
         })
+    }
+
+    fn resolve_edit_target<'a>(
+        &'a self,
+        _raw: &'a str,
+        _cwd: Option<&'a str>,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<(String, String)>, OwnershipReadError>> {
+        Box::pin(async { Err(ownership_unserved()) })
+    }
+
+    fn git_backed_targets<'a>(
+        &'a self,
+        _root: &'a str,
+        _paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<BTreeSet<String>, OwnershipReadError>> {
+        Box::pin(async { Err(ownership_unserved()) })
+    }
+
+    fn claimed_task_carriers<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _root: &'a str,
+        _paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, Result<ClaimedTaskCarriers, OwnershipReadError>> {
+        Box::pin(async { Err(ownership_unserved()) })
+    }
+
+    fn has_calls_in_flight<'a>(
+        &'a self,
+        _root: &'a str,
+        _current_execution_id: Option<&'a str>,
+    ) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { Read::Unavailable })
+    }
+
+    fn unclaimed_found_work_candidates<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _armed_after: OffsetDateTime,
+    ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>> {
+        Box::pin(async { Read::Unavailable })
     }
 }
 
