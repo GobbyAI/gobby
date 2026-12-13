@@ -29,6 +29,7 @@ use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 
 use super::driver::{DriverError, DriverOutcome, PassProject};
+use super::eval_context;
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{DeferredProxyHook, Outcome};
@@ -248,6 +249,16 @@ impl NativeLifecycle {
         if rule_events.is_empty() {
             return Ok(outcome(HookResponse::default(), state, Outcome::ZeroMatch));
         }
+        // core.py:308-330.
+        let stored = state.get("project");
+        if let Some(project) = eval_context::resolve_project(&context, pass, &data, stored).await? {
+            state.set("project", project);
+        }
+        if !context.config.enforcement_enabled {
+            return Ok(outcome(HookResponse::default(), state, Outcome::ZeroMatch));
+        }
+        let survey = context.config.survey.is_active(state.get("project"));
+        state.set(eval_context::SURVEY_ACTIVE, survey.into());
         let before_tool = event.event_type == HookEventType::BeforeTool;
         // core.py:316-319 reads the triggers left after the compact bypass.
         let turn_end = rule_events.contains(&RuleTriggerEvent::TurnEnd);
@@ -300,8 +311,8 @@ impl NativeLifecycle {
             recovery::after_tool(&mut state, &data, &event.metadata);
         }
 
-        // core.py:697-702. Lifecycle facts reach the pass from the owed fact producers.
-        let facts = Map::new();
+        // core.py:697-702.
+        let facts = eval_context::facts(event.event_type, context.base_merge_write);
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
