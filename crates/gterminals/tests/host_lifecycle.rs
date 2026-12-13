@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::common::terminal;
@@ -446,8 +447,7 @@ async fn read_client_message(stream: &mut UnixStream) -> ClientMessage {
     decode_frame(&frame).unwrap()
 }
 
-#[tokio::test]
-async fn attach_opens_an_authenticated_frame_stream() {
+fn frame_attach_fixture() -> (TempDir, HostAttach, Locator) {
     let home = TempDir::new().unwrap();
     std::fs::write(
         home.path().join("bootstrap.yaml"),
@@ -466,7 +466,35 @@ async fn attach_opens_an_authenticated_frame_stream() {
         host_terminal_id: Some("pane".into()),
         capabilities: Vec::new(),
     };
-    let attach = HostAttach::new(options);
+    (home, HostAttach::new(options), locator)
+}
+
+async fn welcome_frame_peer(stream: &mut UnixStream, epoch: &str) {
+    let ClientMessage::Hello {
+        encoding,
+        local_token,
+        cols,
+        rows,
+        ..
+    } = read_client_message(stream).await
+    else {
+        panic!("a frame connection starts with a hello");
+    };
+    assert_eq!(encoding, RenderEncoding::TerminalAnsi);
+    assert_eq!(local_token, "fixture-secret");
+    assert_eq!((cols, rows), (80, 24));
+    let welcome = ServerMessage::Welcome {
+        host_epoch: epoch.into(),
+    };
+    stream
+        .write_all(&encode_frame(&welcome).unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn attach_opens_an_authenticated_frame_stream() {
+    let (_home, attach, locator) = frame_attach_fixture();
     let absent = attach.open(&locator, RenderEncoding::TerminalAnsi).await;
     assert_eq!(absent.err(), Some(AttachFailure::HostUnavailable));
 
@@ -480,43 +508,46 @@ async fn attach_opens_an_authenticated_frame_stream() {
     });
     let sent = encode_frame(&output).unwrap();
     let payload = sent[4..].to_vec();
+    let (request_seen, request_received) = oneshot::channel();
+    let (allow_ack, send_ack) = oneshot::channel();
     let server = tokio::spawn(async move {
-        for epoch in ["epoch-E", "epoch-D"] {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let ClientMessage::Hello {
-                encoding,
-                local_token,
-                cols,
-                rows,
-                ..
-            } = read_client_message(&mut stream).await
-            else {
-                panic!("a frame connection starts with a hello");
-            };
-            assert_eq!(encoding, RenderEncoding::TerminalAnsi);
-            assert_eq!(local_token, "fixture-secret");
-            assert_eq!((cols, rows), (80, 24));
-            let welcome = ServerMessage::Welcome {
-                host_epoch: epoch.into(),
-            };
-            let welcome = encode_frame(&welcome).unwrap();
-            stream.write_all(&welcome).await.unwrap();
-            if epoch == "epoch-E" {
-                assert_eq!(
-                    read_client_message(&mut stream).await,
-                    ClientMessage::AttachTerminal {
-                        host_terminal_id: "pane".into(),
-                        reservation_id: None,
-                    }
-                );
-                stream.write_all(&sent).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        welcome_frame_peer(&mut stream, "epoch-E").await;
+        assert_eq!(
+            read_client_message(&mut stream).await,
+            ClientMessage::AttachTerminal {
+                host_terminal_id: "pane".into(),
+                reservation_id: None,
             }
-        }
-    });
-    let mut stream = attach
-        .open(&locator, RenderEncoding::TerminalAnsi)
-        .await
+        );
+        request_seen.send(()).unwrap();
+        send_ack.await.unwrap();
+        let mut reply = encode_frame(&ServerMessage::Attached {
+            created: false,
+            host_terminal_id: "pane".into(),
+            host_attachment_id: 1,
+        })
         .unwrap();
+        reply.extend_from_slice(&sent);
+        stream.write_all(&reply).await.unwrap();
+        drop(stream);
+
+        let (mut replaced, _) = listener.accept().await.unwrap();
+        welcome_frame_peer(&mut replaced, "epoch-D").await;
+    });
+    let opening = attach.open(&locator, RenderEncoding::TerminalAnsi);
+    tokio::pin!(opening);
+    let opened_before_ack = tokio::select! {
+        biased;
+        _ = &mut opening => true,
+        seen = request_received => { seen.unwrap(); false }
+    };
+    assert!(
+        !opened_before_ack,
+        "frame stream opened before the host acknowledgement"
+    );
+    allow_ack.send(()).unwrap();
+    let mut stream = opening.await.unwrap();
     let frame = stream.recv().await.unwrap();
     assert_eq!(frame.message, output);
     assert_eq!(frame.raw, payload);
@@ -524,6 +555,39 @@ async fn attach_opens_an_authenticated_frame_stream() {
 
     let replaced = attach.open(&locator, RenderEncoding::TerminalAnsi).await;
     assert_eq!(replaced.err(), Some(AttachFailure::ProxyStartFailed));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn attach_returns_host_capacity_refusal_and_closes_the_stream() {
+    let (_home, attach, locator) = frame_attach_fixture();
+    let listener = UnixListener::bind(&locator.frame_socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        welcome_frame_peer(&mut stream, "epoch-E").await;
+        assert!(matches!(
+            read_client_message(&mut stream).await,
+            ClientMessage::AttachTerminal { .. }
+        ));
+        let reply = encode_frame(&ServerMessage::Error {
+            code: "capacity".into(),
+            message: None,
+        })
+        .unwrap();
+        stream.write_all(&reply).await.unwrap();
+        let mut leftover = [0_u8; 1];
+        let bytes = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut leftover))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, 0, "refused frame stream must close");
+    });
+    let refusal = attach
+        .open(&locator, RenderEncoding::TerminalAnsi)
+        .await
+        .err()
+        .map(AttachFailure::code);
+    assert_eq!(refusal, Some("capacity"));
     server.await.unwrap();
 }
 

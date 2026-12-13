@@ -173,11 +173,15 @@ async def test_frame_client_epoch_attach_and_queue() -> None:
     locator = AttachLocator(backend="native", frame_host_epoch="epoch-1", host_terminal_id="ht-1")
     incoming.feed_data(_golden("welcome.bin"))
     await client.handshake(locator)
+    incoming.feed_data(_golden("attach_terminal_created.bin"))
     await client.attach_terminal(locator, reservation_id="rsv-1")
     await client.set_viewport(24, 80)
     await client.set_scroll_offset(12)
     await client.detach()
     assert client.attached is False
+    incoming.feed_data(_golden("frame.bin") + _golden("attach_terminal_created.bin"))
+    await client.attach_terminal(locator)
+    assert client.attached
 
     client = FrameClient(asyncio.StreamReader(), _CrossWriter(asyncio.StreamReader()))
     for _ in range(64):
@@ -318,6 +322,53 @@ class _RecordingWriter:
 
     async def wait_closed(self) -> None:
         return None
+
+
+@pytest.mark.asyncio
+async def test_attach_waits_for_host_and_preserves_first_frame() -> None:
+    sent = asyncio.Event()
+
+    class AttachWriter(_RecordingWriter):
+        async def drain(self) -> None:
+            sent.set()
+
+    reader = asyncio.StreamReader()
+    writer = AttachWriter()
+    client = FrameClient(reader, writer)
+    locator = AttachLocator(backend="native", frame_host_epoch="epoch-1", host_terminal_id="ht-1")
+    attached = asyncio.create_task(client.attach_terminal(locator))
+    try:
+        async with asyncio.timeout(2):
+            await sent.wait()
+            assert writer.writes == [_golden("attach_terminal.bin")]
+            assert not attached.done()
+            assert not client.attached
+
+            first_frame = _golden("frame.bin")
+            reader.feed_data(_golden("attach_terminal_created.bin") + first_frame)
+            await attached
+            assert client.attached
+            assert await client.read_message() == decode_frame(first_frame)
+    finally:
+        attached.cancel()
+        await asyncio.gather(attached, return_exceptions=True)
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_attach_reports_host_capacity_refusal() -> None:
+    reader = asyncio.StreamReader()
+    client = FrameClient(reader, _RecordingWriter())
+    locator = AttachLocator(backend="native", frame_host_epoch="epoch-1", host_terminal_id="ht-1")
+    reader.feed_data(_golden("error_capacity.bin"))
+    reader.feed_eof()
+    try:
+        with pytest.raises(FrameProtocolError, match="capacity") as refusal:
+            await client.attach_terminal(locator)
+        assert getattr(refusal.value, "code", None) == "capacity"
+        assert not client.attached
+    finally:
+        await client.close()
 
 
 async def test_handshake_without_adopted_epoch_reports_not_adopted() -> None:
