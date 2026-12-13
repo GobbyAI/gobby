@@ -731,4 +731,95 @@ mod ownership {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn ownership_edit_target_uses_the_admitted_project_and_innermost_checkout() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let root = parent.join("checkout");
+        ownership_checkout(&root)?;
+        let nested = root.join("nested");
+        checkout_command(&nested, &["init", "-b", "main"])?;
+        let foreign = parent.join("foreign");
+        std::fs::create_dir_all(foreign.join(".gobby"))?;
+        std::fs::write(
+            foreign.join(".gobby/project.json"),
+            serde_json::json!({"id": OTHER_PROJECT}).to_string(),
+        )?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let offline = host(Arc::clone(&pool), EpochScope::Remote(REMOTE), deadline);
+        let node = ownership_node_host(pool, deadline);
+        let root = root.to_string_lossy();
+        let foreign_path = foreign.join("fixture.txt");
+        let foreign_path = foreign_path.to_string_lossy();
+        let project = PROJECT.to_string();
+        let target = local
+            .resolve_edit_target("nested/new.txt", Some(&root), &project)
+            .await;
+        let outside = local
+            .resolve_edit_target(
+                &parent.join("outside").to_string_lossy(),
+                Some(&root),
+                &project,
+            )
+            .await;
+        let foreign = local
+            .resolve_edit_target(&foreign_path, Some(&root), &project)
+            .await;
+        let node = node
+            .resolve_edit_target("fixture.txt", Some(REMOTE_CHECKOUT), &project)
+            .await;
+        let offline = offline
+            .resolve_edit_target("fixture.txt", Some(&root), &project)
+            .await;
+        let expected_local = (nested.to_string_lossy().into_owned(), "new.txt".to_owned());
+        let expected_node = (REMOTE_CHECKOUT.to_owned(), "fixture.txt".to_owned());
+        assert!(
+            matches!(&target, Ok(Some(pair)) if pair == &expected_local)
+                && matches!(&outside, Ok(None))
+                && matches!(&foreign, Err(OwnershipReadError::Unavailable(_)))
+                && matches!(&node, Ok(Some(pair)) if pair == &expected_node)
+                && matches!(&offline, Err(OwnershipReadError::Unavailable(_))),
+            "expected {expected_local:?} and {expected_node:?}; local {target:?}, outside {outside:?}, foreign {foreign:?}, node {node:?}, offline {offline:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_git_backed_targets_keep_nested_and_unverifiable_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let nested = root.join("container/deep/nested");
+        std::fs::create_dir_all(&nested)?;
+        checkout_command(&nested, &["init", "-b", "main"])?;
+        std::fs::create_dir(root.join("plain"))?;
+        std::fs::write(root.join("plain/file.txt"), b"fixture")?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = host(pool, EpochScope::Remote(REMOTE), deadline);
+        let root = root.to_string_lossy();
+        let paths = [
+            "container",
+            "container/deep/nested/new.txt",
+            "plain",
+            "plain/file.txt",
+            "absent",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let local = local.git_backed_targets(&root, &paths).await;
+        let remote = remote.git_backed_targets(&root, &paths).await;
+        let expected = BTreeSet::from(["container".into(), "container/deep/nested/new.txt".into()]);
+        assert!(
+            matches!(&local, Ok(kept) if kept == &expected)
+                && matches!(&remote, Ok(kept) if kept == &paths),
+            "expected local {expected:?} and all remote paths; local {local:?}, remote {remote:?}"
+        );
+        Ok(())
+    }
 }
