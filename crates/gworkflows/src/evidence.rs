@@ -6,6 +6,7 @@
 use std::io::{Read, Seek};
 
 pub mod command_equivalence;
+pub mod latest_turn;
 pub mod launchers;
 pub mod notice;
 pub mod outcomes;
