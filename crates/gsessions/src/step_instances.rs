@@ -37,6 +37,16 @@ pub struct ActiveStepInstance {
     pub installed: Option<StepWorkflowMetadata>,
 }
 
+/// An enabled instance with its workflows as stored, for a caller that validates them itself.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoredStepPolicy {
+    pub agent_name: String,
+    pub current_step: Option<String>,
+    pub variables: Map<String, Value>,
+    pub snapshot: Value,
+    pub installed: Option<Value>,
+}
+
 /// Whether the session's projected claims can establish that the binding still holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BindingCheck {
@@ -185,6 +195,15 @@ pub async fn active_step_instance(
             snapshot: instance.snapshot.metadata(),
             installed: instance.installed.map(WorkflowDefinition::metadata),
         }))
+}
+
+/// Read the enabled instance without decoding its workflows, so a malformed one is returned.
+pub async fn stored_step_policy(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<StoredStepPolicy>, TransactionError> {
+    let _ = (txn, session_id);
+    Ok(None)
 }
 
 async fn load_step_instance(

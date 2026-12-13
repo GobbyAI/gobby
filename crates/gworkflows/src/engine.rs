@@ -24,6 +24,7 @@ mod selection;
 mod skill_loading;
 pub mod step_audit;
 mod step_handlers;
+pub mod step_reads;
 pub mod step_store;
 pub mod step_tools;
 pub mod tool_class;
