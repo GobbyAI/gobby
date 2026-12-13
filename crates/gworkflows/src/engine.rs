@@ -17,6 +17,7 @@ pub mod enforcement_completion;
 pub mod external_commands;
 #[allow(dead_code, reason = "the lifecycle assembly consumes these facts")]
 mod facts;
+pub use facts::reads::FactReads;
 mod git_lone_command;
 pub mod lifecycle;
 pub mod native_driver;
