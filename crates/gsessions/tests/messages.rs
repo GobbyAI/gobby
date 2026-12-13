@@ -48,7 +48,18 @@ impl FixtureHome {
         fs::create_dir(&root)?;
         let home = Self(root);
         fs::write(home.0.join("machine_id"), MACHINE.to_string())?;
+        fs::create_dir_all(home.transcript(""))?;
         Ok(home)
+    }
+
+    /// `name` in the folder Claude Code keeps its transcripts in.
+    fn transcript(&self, name: &str) -> PathBuf {
+        self.0.join(".claude/projects").join(name)
+    }
+
+    /// A host that takes this folder for both the daemon's home and the user's.
+    fn host(&self, pool: &Arc<Pool>) -> TranscriptHost {
+        TranscriptHost::new(Arc::clone(pool), self.0.clone()).with_user_home(self.0.clone())
     }
 }
 
@@ -83,9 +94,9 @@ impl FramePublisher for SilentPublisher {
     }
 }
 
-fn services(pool: Arc<Pool>, home: &Path) -> Host {
-    let transcripts = TranscriptHost::new(Arc::clone(&pool), home.to_owned());
-    services_on(pool, home, transcripts)
+fn services(pool: Arc<Pool>, home: &FixtureHome) -> Host {
+    let transcripts = home.host(&pool);
+    services_on(pool, &home.0, transcripts)
 }
 
 fn services_on(
@@ -206,7 +217,7 @@ fn message_windows_match_corpus() -> Result<()> {
     ];
     let actual = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let live = home.0.join("live.jsonl");
+        let live = home.transcript("live.jsonl");
         write_lines(
             &live,
             [
@@ -216,7 +227,7 @@ fn message_windows_match_corpus() -> Result<()> {
         )?;
         seed_session(&pool, HTTP_ID, 10, &live, TIMESTAMP).await?;
         let pool = Arc::new(pool);
-        let router = router(services(Arc::clone(&pool), &home.0));
+        let router = router(services(Arc::clone(&pool), &home));
         let mut actual = Vec::new();
         for query in [
             "",
@@ -350,7 +361,7 @@ fn message_search_matches_python() -> Result<()> {
     let first = &continuation["first_page"];
     let (actual, multi, next) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let path = home.0.join("search.jsonl");
+        let path = home.transcript("search.jsonl");
         let lines = tied["fixture"]
             .as_array()
             .expect("recorded tied fixture")
@@ -361,7 +372,7 @@ fn message_search_matches_python() -> Result<()> {
         seed_session(&pool, SEARCH_ID, 10, &path, TIMESTAMP).await?;
         seed_session(&pool, OLDER_ID, 11, &path, "2025-12-31T00:00:00Z").await?;
         let pool = Arc::new(pool);
-        let host = TranscriptHost::new(Arc::clone(&pool), home.0.clone());
+        let host = home.host(&pool);
         let registry = tools_on(pool, host)?;
         let full = search(&registry, tied["request"]["body"].clone()).await;
         let page = search(&registry, first["request"]["body"].clone()).await;
@@ -425,7 +436,7 @@ fn rendered_http_keeps_python_large_page() -> Result<()> {
         .expect("recorded padding bytes") as usize;
     let mut actual = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let path = home.0.join("large.jsonl");
+        let path = home.transcript("large.jsonl");
         let open = json!({"type": "assistant", "uuid": "synthetic-open", "timestamp": TIMESTAMP,
             "message": {"id": "synthetic-message", "role": "assistant", "content": [{"type": "tool_use", "id": "synthetic-tool", "name": "Bash", "input": {}}]}});
         let close = json!({"type": "user", "uuid": "synthetic-close", "timestamp": "2026-01-01T00:00:01Z",
@@ -449,7 +460,7 @@ fn rendered_http_keeps_python_large_page() -> Result<()> {
                 .chain(std::iter::once(close)),
         )?;
         seed_session(&pool, HTTP_ID, 10, &path, TIMESTAMP).await?;
-        let router = router(services(Arc::new(pool), &home.0));
+        let router = router(services(Arc::new(pool), &home));
         rendered(&router, HTTP_ID, "?limit=10000").await
     })?;
     let expected = answer(&corpus, "messages.large_page_degraded", &mut actual);
@@ -523,15 +534,15 @@ fn declared(corpus: &Value, divergence: &DeclaredDivergence) -> Result<(u16, Val
 
 /// Reader-I/O probe: a transcript the daemon user cannot open. A route that opens it
 /// fails; one that refuses first never meets it. Stat stays possible and is not observed.
-fn unreadable(home: &Path, name: &str) -> Result<PathBuf> {
-    let path = home.join(name);
+fn unreadable(home: &FixtureHome, name: &str) -> Result<PathBuf> {
+    let path = home.transcript(name);
     write_lines(&path, [user_line(0, TIMESTAMP, "Synthetic unreadable.")])?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
     Ok(path)
 }
 
-fn readable(home: &Path, name: &str) -> Result<PathBuf> {
-    let path = home.join(name);
+fn readable(home: &FixtureHome, name: &str) -> Result<PathBuf> {
+    let path = home.transcript(name);
     write_lines(
         &path,
         [
@@ -605,7 +616,7 @@ fn messages_remote_owner_returns_explicit_403() -> Result<()> {
     let unavailable = declared(&corpus, &UNAVAILABLE_LOCAL)?;
     let (owned, missing_local, control) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let probe = unreadable(&home.0, "remote.jsonl")?;
+        let probe = unreadable(&home, "remote.jsonl")?;
         seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
         seed_owned(
             &pool,
@@ -617,14 +628,14 @@ fn messages_remote_owner_returns_explicit_403() -> Result<()> {
         )
         .await?;
         let pool = Arc::new(pool);
-        let served = router(services(Arc::clone(&pool), &home.0));
+        let served = router(services(Arc::clone(&pool), &home));
         let owned = rendered_as(&served, OWNER_ID, api_key()).await?;
         // Control: the local owner's read meets the probe, so the 403 above came first.
         let control = rendered_as(&served, HTTP_ID, api_key()).await?;
         // A second daemon home with no machine identity file.
         let bare = FixtureHome::new()?;
         fs::remove_file(bare.0.join("machine_id"))?;
-        let bare_router = router(services(Arc::clone(&pool), &bare.0));
+        let bare_router = router(services(Arc::clone(&pool), &bare));
         let missing_local = rendered_as(&bare_router, OWNER_ID, api_key()).await?;
         Ok((owned, missing_local, control))
     })?;
@@ -661,9 +672,9 @@ fn messages_confined_foreign_project_returns_not_found() -> Result<()> {
     });
     let (foreign, foreign_remote, control, unknown, open) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let live = readable(&home.0, "foreign.jsonl")?;
-        let probe = unreadable(&home.0, "foreign-remote.jsonl")?;
-        let own = readable(&home.0, "same.jsonl")?;
+        let live = readable(&home, "foreign.jsonl")?;
+        let probe = unreadable(&home, "foreign-remote.jsonl")?;
+        let own = readable(&home, "same.jsonl")?;
         // Python serves this readable hub-local transcript to the confined caller.
         seed_owned(
             &pool,
@@ -693,7 +704,7 @@ fn messages_confined_foreign_project_returns_not_found() -> Result<()> {
             &own,
         )
         .await?;
-        let router = router(services(Arc::new(pool), &home.0));
+        let router = router(services(Arc::new(pool), &home));
         let foreign = rendered_as(&router, HTTP_ID, confined.clone()).await?;
         let foreign_remote = rendered_as(&router, FOREIGN_REMOTE_ID, confined.clone()).await?;
         let control = rendered_as(&router, SAME_ID, confined.clone()).await?;
@@ -744,8 +755,8 @@ fn message_read_checks_scope_before_reader_io() -> Result<()> {
     let malformed = corpus["mcp_search_messages.malformed_cursor"]["request"]["arguments"].clone();
     let (actual, control) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let probe = unreadable(&home.0, "probe.jsonl")?;
-        let live = readable(&home.0, "live.jsonl")?;
+        let probe = unreadable(&home, "probe.jsonl")?;
+        let live = readable(&home, "live.jsonl")?;
         let local = MACHINE.to_string();
         let project = PROJECT.to_string();
         seed_owned(&pool, TOOL_OWNER_ID, 10, REMOTE, &project, &probe).await?;
@@ -753,7 +764,7 @@ fn message_read_checks_scope_before_reader_io() -> Result<()> {
         seed_owned(&pool, OLDER_ID, 12, &local, &project, &probe).await?;
         seed_owned(&pool, TOOL_ID, 13, &local, &project, &live).await?;
         let pool = Arc::new(pool);
-        let host = TranscriptHost::new(Arc::clone(&pool), home.0.clone());
+        let host = home.host(&pool);
         let registry = tools_on(pool, host)?;
         let mut foreign = foreign_cursor.clone();
         // The recorded cursor names another session; this session's transcript is the probe.
@@ -820,14 +831,14 @@ async fn every_read(
 fn message_reads_refuse_without_a_transcript_host() -> Result<()> {
     let (bound, unbound) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let live = readable(&home.0, "live.jsonl")?;
+        let live = readable(&home, "live.jsonl")?;
         seed_session(&pool, HTTP_ID, 10, &live, TIMESTAMP).await?;
         let pool = Arc::new(pool);
         let read = async |host: Option<TranscriptHost>| -> Result<_> {
             let router = router(services_on(Arc::clone(&pool), &home.0, host.clone()));
             every_read(&router, &tools_on(Arc::clone(&pool), host)?).await
         };
-        let host = TranscriptHost::new(Arc::clone(&pool), home.0.clone());
+        let host = home.host(&pool);
         Ok((read(Some(host)).await?, read(None).await?))
     })?;
     let (status, _, messages, search) = &bound;
@@ -860,10 +871,10 @@ fn message_reads_refuse_without_a_transcript_host() -> Result<()> {
 fn message_reads_take_the_shared_permit() -> Result<()> {
     let (open, closed, unreadable) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let live = readable(&home.0, "live.jsonl")?;
+        let live = readable(&home, "live.jsonl")?;
         seed_session(&pool, HTTP_ID, 10, &live, TIMESTAMP).await?;
         let pool = Arc::new(pool);
-        let host = TranscriptHost::new(Arc::clone(&pool), home.0.clone());
+        let host = home.host(&pool);
         let router = router(services_on(Arc::clone(&pool), &home.0, host.clone()));
         let registry = tools_on(pool, host.clone())?;
         let read = async || -> Result<(u16, Value, Value)> {

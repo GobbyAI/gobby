@@ -92,6 +92,8 @@ pub enum ProcessorEvent {
 /// Owner lookup, lifecycle effects and monotonic time for the dormant processor.
 pub trait ProcessorHost: Send + Sync {
     fn local_machine(&self) -> Uuid;
+    /// The folders a transcript may be read from.
+    fn transcript_roots(&self) -> Vec<PathBuf>;
     fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>>;
     fn observe(&self, event: ProcessorEvent) -> BoxFut<'_, Result<(), DomainError>>;
     fn now(&self) -> Duration;

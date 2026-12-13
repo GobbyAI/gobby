@@ -48,12 +48,14 @@ const SOURCE_SAMPLE_LINES: usize = 64;
 const RECOVERY_MAX_AGE_DAYS: u32 = 90;
 
 /// The one transcript service the HTTP routes and the MCP tools share: the serve pool, the
-/// daemon home, whose `machine_id` file is the verified local identity, and the permits
-/// every blocking step takes.
+/// daemon home, whose `machine_id` file is the verified local identity, the user's home,
+/// which holds the transcript folders no setting names, and the permits every blocking step
+/// takes.
 #[derive(Clone)]
 pub struct TranscriptHost {
     pool: Arc<Pool>,
     home: PathBuf,
+    user_home: Option<PathBuf>,
     permits: Arc<Semaphore>,
 }
 
@@ -62,8 +64,15 @@ impl TranscriptHost {
         Self {
             pool,
             home,
+            user_home: std::env::home_dir(),
             permits: Arc::new(Semaphore::new(BLOCKING_PERMITS)),
         }
+    }
+
+    /// This host with `user_home` in place of the process's own.
+    pub fn with_user_home(mut self, user_home: PathBuf) -> Self {
+        self.user_home = Some(user_home);
+        self
     }
 
     pub(crate) fn pool(&self) -> &Pool {
@@ -76,6 +85,18 @@ impl TranscriptHost {
 
     pub(crate) fn archive_root(&self, config: Option<&ConfigEpoch>) -> PathBuf {
         archive_root(&self.home, config)
+    }
+
+    fn folders(&self, config: Option<&ConfigEpoch>) -> Option<TranscriptFolders> {
+        self.user_home
+            .as_deref()
+            .map(|home| TranscriptFolders::new(home, config))
+    }
+
+    /// The folders a live transcript may be read from.
+    pub(crate) fn transcript_roots(&self, config: Option<&ConfigEpoch>) -> Vec<PathBuf> {
+        self.folders(config)
+            .map_or_else(Vec::new, |folders| folders.roots())
     }
 
     /// Run one blocking step under a permit.
@@ -98,7 +119,7 @@ impl TranscriptHost {
         match local {
             Some(machine) if !machine.is_nil() && machine == row.machine_id => Ok(Owned {
                 archive_root: archive_root(&self.home, config),
-                folders: std::env::home_dir().map(|home| TranscriptFolders::new(&home, config)),
+                folders: self.folders(config),
                 row,
             }),
             _ => Err(NotOwned),

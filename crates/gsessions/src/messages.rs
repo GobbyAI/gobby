@@ -5,13 +5,13 @@
 //! before any transcript path is opened.
 
 use std::io;
-use std::path::PathBuf;
 use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Path as RoutePath, Request, State};
 use axum::http::{Response, StatusCode};
 use gobby_core::admission::{self, Admission, Caller, query_pairs};
+use gobby_core::family::ConfigEpoch;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError};
 use gobby_core::postgres_pool::{Pool, TransactionError};
@@ -122,11 +122,12 @@ pub(crate) async fn tool_row(
 /// Open `row`'s snapshot and render one window under a shared blocking permit.
 async fn read_window(
     host: &TranscriptHost,
+    config: Option<&ConfigEpoch>,
     row: SessionRow,
-    archive: PathBuf,
     request: WindowRequest,
 ) -> io::Result<WindowResult> {
-    host.blocking(move || match Snapshot::open(&row, &archive)? {
+    let (live, archive) = (host.transcript_roots(config), host.archive_root(config));
+    host.blocking(move || match Snapshot::open(&row, &live, &archive)? {
         Some(snapshot) => snapshot.window(request),
         None => Ok(empty()),
     })
@@ -166,9 +167,8 @@ pub(crate) async fn get_session_messages(
                 return Ok(refused(error));
             }
             let (host, config) = transcripts.host().ok_or_else(|| failed(NO_READER))?;
-            let archive = host.archive_root(config.as_ref());
             let request = request(WindowOrder::Head, limit, args.offset);
-            match read_window(&host, row, archive, request).await {
+            match read_window(&host, config.as_ref(), row, request).await {
                 Ok(window) => window,
                 Err(error) => return Ok(refused(error.to_string())),
             }
@@ -285,8 +285,9 @@ pub(crate) async fn rendered<S: SessionsHost>(
             let Some(host) = services.transcripts() else {
                 return detail(StatusCode::SERVICE_UNAVAILABLE, NO_READER);
             };
-            let archive = host.archive_root(Some(&services.config_epoch()));
-            match read_window(&host, row, archive, request(order, limit, query.offset)).await {
+            let config = services.config_epoch();
+            let request = request(order, limit, query.offset);
+            match read_window(&host, Some(&config), row, request).await {
                 Ok(window) => window,
                 Err(_) => return internal_error(),
             }

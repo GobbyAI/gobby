@@ -63,6 +63,8 @@ struct FakeHost {
     ticks: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
     /// The serving machine when it is not `LOCAL`.
     local: Option<Uuid>,
+    /// The transcript folders when they are not the system's temporary folder.
+    roots: Option<Vec<PathBuf>>,
 }
 
 impl FakeHost {
@@ -91,6 +93,12 @@ impl FakeHost {
 impl ProcessorHost for FakeHost {
     fn local_machine(&self) -> Uuid {
         self.local.unwrap_or(LOCAL)
+    }
+
+    fn transcript_roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .clone()
+            .unwrap_or_else(|| vec![std::env::temp_dir()])
     }
 
     fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>> {

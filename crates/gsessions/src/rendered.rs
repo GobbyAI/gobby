@@ -45,7 +45,11 @@ impl Snapshot {
     /// The regular live transcript, else the regular archive, of a locally owned row.
     /// Returns `None` when neither path selects a regular file. A selected live file's
     /// read error is returned without consulting the archive. Blocking.
-    pub(crate) fn open(row: &SessionRow, archive_root: &Path) -> io::Result<Option<Self>> {
+    pub(crate) fn open(
+        row: &SessionRow,
+        _live_roots: &[PathBuf],
+        archive_root: &Path,
+    ) -> io::Result<Option<Self>> {
         let live = row
             .transcript_path
             .as_deref()

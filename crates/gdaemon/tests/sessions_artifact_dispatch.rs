@@ -253,7 +253,12 @@ fn with_native_door<T>(
                         Arc::new(FixtureCapability),
                     );
             let publisher = Arc::new(RecordingPublisher::default());
-            let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+            let mut config = ConfigEpoch::unpublished();
+            Arc::make_mut(&mut config.active_values).insert(
+                "session_lifecycle.claude_transcript_dir".into(),
+                json!(std::env::temp_dir()),
+            );
+            let (config_publisher, config) = config_channel(config);
             let mut extensions = Extensions::new();
             extensions.insert(TranscriptHost::new(
                 Arc::clone(&pool),
