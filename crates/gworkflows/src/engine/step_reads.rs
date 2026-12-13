@@ -3,9 +3,8 @@
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_sessions::step_instances::stored_step_policy;
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference_with};
-use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::driver::DriverError;
@@ -75,53 +74,6 @@ impl From<Step> for StepRules {
     }
 }
 
-/// The step workflow of a definition that is valid as a whole.
-fn validated(definition: Value) -> Option<Workflow> {
-    let body = AgentDefinitionBody::validate(definition, InputMode::IgnoreExtras).ok()?;
-    Workflow::deserialize(&body.normalized()["step_workflow"]).ok()
-}
-
-/// A snapshot is stored without its definition, so a minimal one holds it. Like the
-/// gobby-sessions reads, this also takes a snapshot stored as JSON text.
-fn snapshot_workflow(stored: Value) -> Option<Workflow> {
-    let stored = match stored {
-        Value::String(text) => serde_json::from_str(&text).ok()?,
-        stored => stored,
-    };
-    validated(json!({
-        "name": "stored",
-        "prompts": {"agent": "stored"},
-        "workflows": {"rule_selectors": {}},
-        "step_workflow": stored,
-    }))
-}
-
-/// The installed workflow under the definition that holds it (`agent_resolver.py:89-150`). The
-/// body's own step fields and an empty `skills` map are dropped first, as Python does when it
-/// reads the row (`src/gobby/storage/definitions/agents.py:124-138`, `:258-268`).
-fn installed_workflow(
-    agent_name: &str,
-    definition: Option<Value>,
-    workflow: Value,
-) -> Option<Workflow> {
-    let Some(Value::Object(mut body)) = definition else {
-        return None;
-    };
-    // The model ignores this key, so it is refused here.
-    if body.contains_key("terminal_backend") {
-        return None;
-    }
-    for field in ["steps", "step_variables", "exit_condition"] {
-        body.remove(field);
-    }
-    if body.get("skills") == Some(&json!({})) {
-        body.remove("skills");
-    }
-    body.entry("name").or_insert_with(|| agent_name.into());
-    body.insert("step_workflow".to_owned(), workflow);
-    validated(Value::Object(body))
-}
-
 /// The step the session's enabled instance is on (`enforcement_checks.py:360-376`). `None` when
 /// the session has no enabled instance, or its instance is on no step. A stored snapshot that
 /// does not validate is `InputUnavailable`, so the caller keeps the seat restricted.
@@ -135,22 +87,22 @@ pub async fn active_step(
     else {
         return Ok(None);
     };
-    let snapshot = snapshot_workflow(stored.snapshot).ok_or(DriverError::InputUnavailable)?;
+    let (snapshot, installed) = stored
+        .validated_workflows(session_id)
+        .ok_or(DriverError::InputUnavailable)?;
     let Some(name) = stored.current_step.filter(|name| !name.is_empty()) else {
         return Ok(None);
     };
-    let installed = stored.installed.and_then(|workflow| {
-        let workflow = installed_workflow(&stored.agent_name, stored.definition, workflow);
-        if workflow.is_none() {
-            tracing::warn!(%session_id, "Ignoring invalid installed agent definition");
-        }
-        workflow
-    });
+    let decode =
+        |workflow| Workflow::deserialize(workflow).map_err(|_| DriverError::InputUnavailable);
     // Only an installed workflow's variables are defaults: the instance took the snapshot's when
     // it was created.
     let (steps, mut variables) = match installed {
-        Some(workflow) => (workflow.steps, workflow.variables),
-        None => (snapshot.steps, Map::new()),
+        Some(workflow) => {
+            let workflow = decode(workflow)?;
+            (workflow.steps, workflow.variables)
+        }
+        None => (decode(snapshot)?.steps, Map::new()),
     };
     variables.extend(stored.variables);
     let rules = steps

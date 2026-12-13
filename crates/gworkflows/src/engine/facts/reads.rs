@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::route_family::BoxFut;
 
 use crate::engine::observers::Read;
@@ -20,4 +23,26 @@ pub trait FactReads: Send + Sync {
         project_id: &'a str,
         branch: &'a str,
     ) -> BoxFut<'a, Read<Option<String>>>;
+
+    /// Ok contains every completed Git run, whatever its exit status.
+    /// Map an unreachable node or a cwd that is not a directory to SpawnFailed.
+    fn git<'a>(
+        &'a self,
+        cwd: &'a str,
+        args: &'a [&'a str],
+        timeout: Duration,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>>;
+
+    /// Missing means no registered target. Unavailable means its lookup failed.
+    fn main_checkout_target<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> BoxFut<'a, Read<(String, String)>>;
+
+    /// Missing means no usable session definition. Unavailable means its lookup failed.
+    fn session_has_capability<'a>(
+        &'a self,
+        session_id: &'a str,
+        capability: &'a str,
+    ) -> BoxFut<'a, Read<bool>>;
 }

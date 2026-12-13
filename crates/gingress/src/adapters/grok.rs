@@ -26,7 +26,7 @@ use crate::envelope::AdapterDelivery;
 
 mod spill;
 
-pub use spill::{GROK_SPILL_LIMIT, GrokSpillReader};
+pub use spill::{GROK_SPILL_LIMIT, GrokSpillReader, read_stable};
 
 const POLICY_BLOCK_REASON: &str = "Blocked by Gobby hook";
 

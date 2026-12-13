@@ -23,6 +23,7 @@ use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
 
 pub(super) mod plan_write;
 pub(super) mod task_requirement;
+pub(crate) use task_requirement::is_resolved_plan_artifact;
 
 /// `_PROVIDER_TEMP_ROOT`: the per-user macOS temp tree.
 const PROVIDER_TEMP_ROOT: &str = "/private/var/folders";
