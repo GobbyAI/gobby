@@ -724,3 +724,68 @@ async fn paths_written_this_turn_reads_an_earlier_write_in_the_pass() {
         (Some(&Value::Bool(true)), Some(&Value::Bool(true))),
     );
 }
+
+#[derive(serde::Deserialize)]
+struct ToolLeaseCase {
+    label: String,
+    variables: Map<String, Value>,
+    expression: String,
+    native: Value,
+}
+
+#[tokio::test]
+async fn is_tool_unlocked_matches_the_rule_lease_table() {
+    let cases: Vec<ToolLeaseCase> =
+        serde_json::from_str(include_str!("fixtures/rule_1h/is_tool_unlocked.json"))
+            .expect("tool lease oracle");
+    let mut mismatches = Vec::new();
+    for case in cases {
+        let rule = skill_rule(
+            1,
+            None,
+            json!([
+                {"when": case.expression, "type": "set_variable", "variable": "lease_checked", "value": true},
+                {"when": case.expression, "type": "block", "reason": "Tool lease fixture"},
+            ]),
+        );
+        let outcome = skill_pass(vec![rule], &case.variables).await;
+        let expected = match case.native.as_bool() {
+            Some(answer) => (answer, answer),
+            None => {
+                assert_eq!(case.native, "TypeError", "{}", case.label);
+                (true, false)
+            }
+        };
+        let actual = (
+            outcome.outcome == Outcome::Block,
+            outcome.eager_changes.get("lease_checked") == Some(&Value::Bool(true)),
+        );
+        if actual != expected {
+            mismatches.push((case.label, expected, actual));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn is_tool_unlocked_admits_a_leased_tool_through_a_negated_gate() {
+    let rule = skill_rule(
+        1,
+        Some("not is_tool_unlocked(variables.requested_tool)"),
+        json!([{"type": "block", "reason": "Tool lease required"}]),
+    );
+    let mut variables = Map::from_iter([(
+        "requested_tool".into(),
+        json!({"server_name": "fixture", "tool_name": "read"}),
+    )]);
+
+    let unleased = skill_pass(vec![rule.clone()], &variables).await;
+    let unleased_outcome = unleased.outcome;
+
+    variables.insert("unlocked_tools".into(), json!(["fixture:read"]));
+    let leased = skill_pass(vec![rule], &variables).await;
+    assert_eq!(
+        (unleased_outcome, leased.outcome),
+        (Outcome::Block, Outcome::ZeroMatch)
+    );
+}

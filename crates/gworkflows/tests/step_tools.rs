@@ -2577,3 +2577,22 @@ fn unreadable_step_state_is_a_typed_error() {
     }
     assert_answers(rows);
 }
+
+#[test]
+fn before_handler_condition_reads_the_merged_tool_lease_ledger() {
+    const CALL: &str = "is_tool_unlocked(variables.requested_tool)";
+    let request = json!({"server_name": "fixture", "tool_name": "read"});
+    let ledger = json!(["fixture:read"]);
+    let with_lease = |call: &mut Call| {
+        call.variables[0]["requested_tool"] = request.clone();
+        call.variables[0]["unlocked_tools"] = ledger.clone();
+    };
+    let mut rows = Vec::new();
+    rows.extend(conditional(CALL, None, Some(true), with_lease));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        with_lease(call);
+        call.variables[1]["unlocked_tools"] = json!(["fixture:write"]);
+    }));
+    rows.extend(conditional("is_tool_unlocked()", None, None, with_lease));
+    assert_answers(rows);
+}
