@@ -22,10 +22,12 @@ use gobby_ingress::adapter_execution::{
 use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{ClaudeAdapter, is_post_tool, spill_path};
 use gobby_ingress::adapters::codex::{CodexAdapter, CodexObservations};
+use gobby_ingress::adapters::degradation::ContextError;
 use gobby_ingress::adapters::{Adapter, AdapterKind, select};
 use gobby_ingress::cwd_marker_checkout::{
     CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort, register_marker,
 };
+use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::{AdapterDelivery, Envelope};
 use gobby_ingress::pipeline::receipt::{
     ReceiptPreparation, ReceiptRequest, UnboundReceiptPreparation, prepare_delivery_receipt,
@@ -313,7 +315,7 @@ impl HookExecution {
                 admission: &mut *admission,
             })
             .await;
-        let (decision, staged_effects) = match evaluated {
+        let (decision, mut staged_effects) = match evaluated {
             Ok(outcome) => (outcome.response, outcome.staged_effects),
             Err(error) => (
                 failed_pass(&pool, &event, session_id, error).await?,
@@ -321,7 +323,11 @@ impl HookExecution {
             ),
         };
         let tool_decision = is_tool_decision(&source, &adapter.envelope.hook_type);
-        let mut response = adapter.render(decision).await?;
+        let (mut response, context_shown) = adapter.render_decision(decision).await?;
+        if !context_shown {
+            // A receipt must not mark what the CLI never saw as delivered.
+            staged_effects = StagedEffects::default();
+        }
         // The store picks receipts by session id alone, so only a bound session asks it.
         let receipt_session = session_id.map(|id| id.to_string());
         // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
@@ -467,6 +473,36 @@ impl Translator {
         response: HookResponse,
     ) -> Result<Map<String, Value>, AdapterExecutionError> {
         self.step(|native, _| native.to_native(response)).await
+    }
+
+    /// Renders the pass's answer, and whether its context went with it. A denial whose
+    /// context cannot be carried is rendered again without it, so the tool stays blocked.
+    /// Any other answer keeps the error.
+    async fn render_decision(
+        self: &Arc<Self>,
+        response: HookResponse,
+    ) -> Result<(Map<String, Value>, bool), AdapterExecutionError> {
+        let bare = HookResponse {
+            decision: response.decision,
+            reason: response.reason.clone(),
+            permission_decision: response.permission_decision,
+            ..HookResponse::default()
+        };
+        self.step(move |native, _| {
+            let error = match native.to_native(response) {
+                Err(error) if error.is::<ContextError>() => error,
+                rendered => return rendered.map(|rendered| (rendered, true)),
+            };
+            match native.to_native(bare) {
+                Ok(denial) if encodes_denial(&denial) => {
+                    // hooks.py:868-872. The error names context parts, never their text.
+                    tracing::warn!("hook execution failed: {error}");
+                    Ok((denial, false))
+                }
+                _ => Err(error),
+            }
+        })
+        .await
     }
 
     /// Runs a Codex step on the blocking pool, because its observations read files. The
