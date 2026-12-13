@@ -277,12 +277,63 @@ fn hook_rule_session_role_reads_stored_json_within_scope() {
         );
         assert_eq!(
             confined.role(AWAY_SESSION).await,
-            Ok(SessionRole::Admitted(None))
+            Ok(SessionRole::Unavailable)
         );
         assert_eq!(
             unconfined.role(AWAY_SESSION).await,
             Ok(SessionRole::Admitted(Some(json!(7))))
         );
+    });
+}
+
+#[test]
+fn hook_rule_session_role_is_unavailable_for_an_unknown_session() {
+    fixture(false, async |pool| {
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+
+        assert_eq!(
+            unconfined
+                .role("52000000-0000-4000-8000-0000000000ff")
+                .await,
+            Ok(SessionRole::Unavailable)
+        );
+    });
+}
+
+#[test]
+fn hook_rule_session_role_uses_project_at_read_time() {
+    let seed = format!(
+        "UPDATE sessions SET external_id = 'lookup-away-only' WHERE id = '{AWAY_SESSION}';
+         INSERT INTO session_variables (session_id, variables) VALUES
+         ('{SESSION}', jsonb_build_object('_agent_type', 'fixture-role'::text));"
+    );
+    seeded(&seed, async |pool| {
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+        let before_move = confined.session(SESSION, None).await.unwrap().unwrap();
+        assert_eq!(before_move.project_id.as_deref(), Some(PROJECT));
+
+        let moved = pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET project_id = $1::text::uuid, seq_num = 2
+                 WHERE id = $2::text::uuid",
+                &[&AWAY, &SESSION],
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+
+        assert_eq!(
+            unconfined.role(SESSION).await,
+            Ok(SessionRole::Admitted(Some(json!("fixture-role"))))
+        );
+        assert_eq!(confined.role(SESSION).await, Ok(SessionRole::Unavailable));
     });
 }
 
