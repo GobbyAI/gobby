@@ -1,10 +1,18 @@
-//! Pure transcript sections and source hashing for summaries.
+//! The source of a session summary: transcript sections, stored records and Git state.
+
+use std::io::{self, BufRead};
+use std::path::Path;
 
 use gobby_core::admission::py_strip;
+use gobby_core::daemon_git::DaemonGit;
+use gobby_core::domain_error::DomainError;
 use gobby_core::json::{PYTHON, Style};
+use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
+use crate::analyzer::HandoffContext;
 use crate::analyzer_turns::analyzer_turns;
 use crate::injected_context::{strip_injected_context, strip_injected_value};
 use crate::model::text_tail;
@@ -21,6 +29,43 @@ const LAST_PAIRS: usize = 2;
 pub struct TranscriptSections {
     pub transcript_summary: String,
     pub last_messages: String,
+}
+
+/// What a summary is built from.
+pub struct SummaryInput<'a> {
+    pub session_id: Uuid,
+    pub source: &'a str,
+    pub records: &'a [Value],
+    /// The transcript's first user text, when `records` does not reach back to the start.
+    pub initial_goal: Option<&'a str>,
+    pub workspace: &'a Path,
+}
+
+/// The handoff the records show, and the values the summary prompt is filled from.
+pub struct SummarySource {
+    pub handoff: HandoffContext,
+    pub context: Value,
+}
+
+/// Build the summary's source from the session's records, the hub and the workspace.
+pub async fn build_summary_context(
+    _pool: &Pool,
+    _git: &DaemonGit,
+    _input: SummaryInput<'_>,
+) -> Result<SummarySource, DomainError> {
+    Ok(SummarySource {
+        handoff: HandoffContext::default(),
+        context: Value::Null,
+    })
+}
+
+/// The first user text in the first `max_records` lines of a transcript.
+pub fn first_user_goal(
+    _format: CliFormat,
+    _transcript: impl BufRead,
+    _max_records: usize,
+) -> io::Result<Option<String>> {
+    Ok(None)
 }
 
 /// The recent turns and last messages of a transcript, with each turn's role and text.

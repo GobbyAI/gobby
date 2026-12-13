@@ -51,6 +51,7 @@ mod stop_ws;
 pub mod store;
 pub mod summary_context;
 pub mod summary_format;
+pub mod summary_git;
 pub mod tail_cursor;
 pub mod terminal_kill;
 pub mod token_events;
