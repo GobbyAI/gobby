@@ -1,6 +1,44 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io;
+use std::process::{ExitStatus, Stdio};
+
+const FIXTURE_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn wait_for_fixture_exit(child: &mut Child, _deadline: Duration) -> io::Result<ExitStatus> {
+    child.wait().await
+}
+
+#[tokio::test]
+async fn fixture_exit_deadline_reaps_the_waited_child() {
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn blocked fixture");
+    // Keep the write end open independently of Child::wait, which closes stdin.
+    let _stdin = child.stdin.take().expect("fixture stdin");
+    let result = timeout(
+        FIXTURE_EXIT_TIMEOUT,
+        wait_for_fixture_exit(&mut child, Duration::ZERO),
+    )
+    .await;
+    let reaped = child.id().is_none();
+    if !reaped {
+        timeout(FIXTURE_EXIT_TIMEOUT, child.kill())
+            .await
+            .expect("fixture cleanup deadline")
+            .expect("reap fixture after the watchdog");
+    }
+
+    let error_kind = result.ok().and_then(Result::err).map(|error| error.kind());
+    assert_eq!(error_kind, Some(io::ErrorKind::TimedOut));
+    assert!(
+        reaped,
+        "the deadline wait reaps its fixture before returning"
+    );
+}
 
 #[cfg(unix)]
 #[tokio::test]
