@@ -91,6 +91,16 @@ pub fn session_codex_observations(home: Option<&Path>) -> CodexObservationsPort 
     }))
 }
 
+/// The one directory a Claude saved result may be read back under, as a context extension.
+/// Nothing reads it yet, so every saved result's notice stays as it arrived.
+pub struct ClaudeProjectsRoot(pub Option<PathBuf>);
+
+/// The production root: Claude's projects directory under the OS `home`. A delivery never
+/// names it; without a home no saved result is read.
+pub fn claude_projects_root(home: Option<&Path>) -> ClaudeProjectsRoot {
+    ClaudeProjectsRoot(home.map(|home| home.join(".claude/projects")))
+}
+
 /// The projects domain's cwd-marker checkout writer, as a context extension.
 pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
 
