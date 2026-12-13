@@ -13,20 +13,93 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use gobby_core::daemon_git::DaemonGit;
-use gobby_tasks::detail::{get_session_tasks, get_task, get_task_sessions, task_comments};
+use gobby_tasks::detail::{
+    get_session_tasks, get_task, get_task_sessions, read_task_durable_stop_wait, task_comments,
+};
 use gobby_tasks::diff::{DiffRequest, get_task_diff, task_diff_page};
 use gobby_tasks::files::{find_file_overlaps, get_affected_files, get_artifacts};
 use gobby_tasks::git::{CheckoutScope, RepoPathRefusal, resolve_task_repo_path};
 use gobby_tasks::suggest::{SuggestOptions, suggest_next_task};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
+use uuid::Uuid;
 
 mod support;
-use support::{BLOCKED, BLOCKER, CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database};
+use support::{
+    BLOCKED, BLOCKER, CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, add_edge, with_database,
+};
 
 const MACHINE: &str = "30000000-0000-0000-0000-000000000001";
 const OTHER_MACHINE: &str = "30000000-0000-0000-0000-000000000002";
 const SESSION: &str = "40000000-0000-0000-0000-000000000001";
+
+#[test]
+fn durable_stop_wait_reads_only_objective_evidence_for_a_unique_project_task() -> Result<()> {
+    with_database(async |client| {
+        let project = Uuid::parse_str(PROJECT)?;
+        let mut outcomes = Vec::new();
+        for reference in [BLOCKED, "#3", "3", ROOT, "#1", FOREIGN, "#999", "malformed"] {
+            outcomes.push(read_task_durable_stop_wait(&client, reference, project).await?);
+        }
+
+        add_edge(&client, ROOT, CHILD).await?;
+        client
+            .execute(
+                "UPDATE tasks SET blocked_by_merge = TRUE WHERE id = $1::text::uuid",
+                &[&ROOT],
+            )
+            .await?;
+        outcomes.push(read_task_durable_stop_wait(&client, ROOT, project).await?);
+
+        client
+            .execute(
+                "UPDATE tasks SET closed_at = now(), closed_reason = 'fixture closure'
+                 WHERE id = $1::text::uuid",
+                &[&BLOCKER],
+            )
+            .await?;
+        outcomes.push(read_task_durable_stop_wait(&client, BLOCKED, project).await?);
+
+        for (flag, timestamp, reason) in [
+            (false, false, "reason alone"),
+            (true, false, "\t\u{a0}\u{1c} "),
+            (false, true, " awaiting review "),
+            (true, false, " awaiting review "),
+        ] {
+            client
+                .execute(
+                    "UPDATE tasks
+                     SET is_escalated = $2, escalated_at = CASE WHEN $3 THEN now() END,
+                         escalation_reason = $4
+                     WHERE id = $1::text::uuid",
+                    &[&CHILD, &flag, &timestamp, &reason],
+                )
+                .await?;
+            outcomes.push(read_task_durable_stop_wait(&client, CHILD, project).await?);
+        }
+
+        assert_eq!(
+            outcomes,
+            [
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true),
+            ]
+        );
+        Ok(())
+    })
+}
 
 macro_rules! case {
     ($name:literal) => {

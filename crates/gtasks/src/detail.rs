@@ -297,6 +297,15 @@ pub async fn read_rule_task(
     }))
 }
 
+/// Read durable stop-wait evidence for a unique task in the admitted project.
+pub async fn read_task_durable_stop_wait(
+    _client: &Client,
+    _reference: &str,
+    _project: Uuid,
+) -> Result<Option<bool>, ReadError> {
+    Ok(None)
+}
+
 fn task_id(task: &Map<String, Value>) -> String {
     task["id"].as_str().unwrap_or_default().to_owned()
 }
