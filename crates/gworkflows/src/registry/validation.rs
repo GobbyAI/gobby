@@ -109,6 +109,16 @@ pub(super) async fn dry_run(name: &str, definition: &RuleDefinitionBody) -> DryR
     report
 }
 
+pub(super) async fn stored_warnings(
+    name: &str,
+    body: &serde_json::Map<String, Value>,
+) -> Vec<Value> {
+    match RuleDefinitionBody::parse(&Value::Object(body.clone())) {
+        Ok(definition) => dry_run(name, &definition).await.warnings,
+        Err(_) => Vec::new(),
+    }
+}
+
 pub(super) fn reserved_writer(body: &serde_json::Map<String, Value>) -> Option<String> {
     views::effects(body)
         .as_array()?

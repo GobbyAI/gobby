@@ -66,6 +66,18 @@ impl RuleServices {
         &self.pool
     }
 
+    async fn rule_by_name(
+        &self,
+        name: &str,
+        project: Option<&str>,
+    ) -> Result<Option<rule_store::RuleRow>, rule_store::ReadError> {
+        self.pool()
+            .transaction(None, async |txn| {
+                rule_store::by_name(txn, name, project).await
+            })
+            .await
+    }
+
     pub fn agent_mcp_inventory(&self) -> Option<&dyn AgentMcpInventoryReader> {
         self.agent_mcp_inventory.as_deref()
     }

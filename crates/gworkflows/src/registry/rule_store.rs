@@ -48,16 +48,21 @@ macro_rules! rule_row {
 impl RuleRow {
     /// `_rule_body`: the stored body when it is a JSON object with an `event` key.
     pub fn body(&self) -> Result<serde_json::Map<String, Value>, BodyUnreadable> {
-        let text = self.definition.as_deref().ok_or(BodyUnreadable)?;
-        match serde_json::from_str(text) {
-            Ok(Value::Object(body)) if body.contains_key("event") => Ok(body),
-            _ => Err(BodyUnreadable),
+        let body = self.stored_object()?;
+        if body.contains_key("event") {
+            Ok(body)
+        } else {
+            Err(BodyUnreadable)
         }
     }
 
-    #[cfg(test)]
-    fn stored_object(&self) -> Result<serde_json::Map<String, Value>, BodyUnreadable> {
-        self.body()
+    /// Decode a stored object before applying detail requirements.
+    pub(super) fn stored_object(&self) -> Result<serde_json::Map<String, Value>, BodyUnreadable> {
+        let text = self.definition.as_deref().ok_or(BodyUnreadable)?;
+        match serde_json::from_str(text) {
+            Ok(Value::Object(body)) => Ok(body),
+            _ => Err(BodyUnreadable),
+        }
     }
 
     /// The stored tags as Python's `row.tags`: a list, or `None`.

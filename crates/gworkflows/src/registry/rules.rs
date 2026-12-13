@@ -26,7 +26,7 @@ use crate::templates::{Templates, ValidationRenderError};
 use super::rule_store::{self, BodyFilter, RuleRow};
 use super::{RuleServices, RuleServicesBag, template_update, validation, views};
 
-mod mutations;
+pub(super) mod mutations;
 
 /// The routes this slice serves.
 #[derive(Clone, Copy)]
@@ -151,12 +151,7 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
 
 async fn get(services: &RuleServices, parts: &Parts, name: &str, project: Option<&str>) -> Reply {
     let found = admission::scoped_get(parts, || async {
-        let row = services
-            .pool()
-            .transaction(None, async |txn| {
-                rule_store::by_name(txn, name, project).await
-            })
-            .await?;
+        let row = services.rule_by_name(name, project).await?;
         // A miss has no project to disclose and uses Python's rule-specific error.
         let scope = row.as_ref().and_then(|row| row.project_id.clone());
         Ok::<_, rule_store::ReadError>(Some((row, scope)))
@@ -172,10 +167,7 @@ async fn get(services: &RuleServices, parts: &Parts, name: &str, project: Option
             format!("Rule '{name}' has an invalid stored definition"),
         )
     })?;
-    let warnings = match RuleDefinitionBody::parse(&Value::Object(body.clone())) {
-        Ok(definition) => validation::dry_run(&row.name, &definition).await.warnings,
-        Err(_) => Vec::new(),
-    };
+    let warnings = validation::stored_warnings(&row.name, &body).await;
     success(
         Status::OK,
         Map::from_iter([("rule".into(), views::detail(&row, &body, warnings))]),

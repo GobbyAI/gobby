@@ -60,7 +60,7 @@ pub(super) async fn serve(
     } else {
         update_fields(&name, request)?
     };
-    let (row, warnings) = write(services, target, fields)
+    let (row, warnings) = write(services, target, fields, WriteAuthority::HttpOperator)
         .await
         .map_err(|failure| failure.http())?;
     let body = row.body().unwrap_or_default();
@@ -183,11 +183,12 @@ impl Target<'_> {
     }
 }
 
-enum Failure {
+pub(in crate::registry) enum Failure {
     Missing(String),
     Conflict(String),
     Invalid(String),
     Bundled(String),
+    Reserved(String),
     Store,
 }
 
@@ -220,16 +221,16 @@ impl Failure {
                 detail(Status::CONFLICT, format!("Rule '{name}' already exists"))
             }
             Self::Invalid(message) => detail(Status::BAD_REQUEST, message),
-            Self::Bundled(message) => detail(Status::FORBIDDEN, message),
+            Self::Bundled(message) | Self::Reserved(message) => detail(Status::FORBIDDEN, message),
             Self::Store => internal_error(),
         }
     }
 
-    fn bulk_message(self) -> String {
+    pub(in crate::registry) fn message(self) -> String {
         match self {
             Self::Missing(name) => format!("Rule '{name}' not found"),
             Self::Conflict(name) => format!("Rule '{name}' already exists"),
-            Self::Invalid(message) | Self::Bundled(message) => message,
+            Self::Invalid(message) | Self::Bundled(message) | Self::Reserved(message) => message,
             Self::Store => "operation failed".into(),
         }
     }
@@ -259,10 +260,34 @@ async fn delete(
         .await
 }
 
+enum WriteAuthority {
+    HttpOperator,
+    Mcp,
+}
+
+pub(in crate::registry) async fn toggle_from_tool(
+    services: &RuleServices,
+    name: &str,
+    project: Option<&str>,
+    enabled: bool,
+) -> Result<(RuleRow, Vec<Value>), Failure> {
+    write(
+        services,
+        Target::Name(name, project),
+        RuleUpdate {
+            enabled: Some(enabled),
+            ..RuleUpdate::default()
+        },
+        WriteAuthority::Mcp,
+    )
+    .await
+}
+
 async fn write(
     services: &RuleServices,
     target: Target<'_>,
     mut fields: RuleUpdate,
+    authority: WriteAuthority,
 ) -> Result<(RuleRow, Vec<Value>), Failure> {
     services
         .pool()
@@ -274,6 +299,14 @@ async fn write(
                 }
             }
             .ok_or_else(|| Failure::Missing(target.name().to_owned()))?;
+            if matches!(authority, WriteAuthority::Mcp)
+                && let Ok(body) = row.stored_object()
+                && let Some(variable) = validation::reserved_writer(&body)
+            {
+                return Err(Failure::Reserved(format!(
+                    "Rule effects cannot write reserved workflow variable '{variable}'"
+                )));
+            }
             let bundled = row.tag_names().any(|tag| tag == "gobby");
             let name = fields.name.as_deref().unwrap_or(&row.name);
             if name != row.name {
@@ -366,13 +399,20 @@ async fn bulk_toggle(services: &RuleServices, request: &Map<String, Value>) -> R
             enabled: fields.enabled,
             ..RuleUpdate::default()
         };
-        match write(services, Target::SourceRow(row), fields).await {
+        match write(
+            services,
+            Target::SourceRow(row),
+            fields,
+            WriteAuthority::HttpOperator,
+        )
+        .await
+        {
             Ok(_) => count += 1,
             Err(failure) => failures.push(json!({
                 "rule_id": row.id,
                 "rule_name": row.name,
                 "source": row.source,
-                "error": failure.bulk_message(),
+                "error": failure.message(),
             })),
         }
     }
