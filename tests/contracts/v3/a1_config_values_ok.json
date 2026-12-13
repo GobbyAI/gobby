@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:97fb0028c449866bfeba451809a5dd5c75b0f73b"
+    "head:7484bc7c21d135f3adb799b0b1df21241eed3356"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -638,6 +638,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },
         "import_mcp_server": {
@@ -1791,6 +1792,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },
         "import_mcp_server": {
