@@ -649,9 +649,12 @@ fn pid_json_written() {
 /// `src/gobby/cli/utils_ui.py:328-336` looks once, after 1.0 s.
 #[test]
 fn early_exit_is_logged_and_leaves_no_pid_file() {
-    let fixture = Fixture::new();
-    fixture.body("run", "sleep 0.3; exit 3");
-    let started = fixture.start();
+    let fixture = Arc::new(Fixture::new());
+    fixture.body("run", "exit 3");
+    let started = start_once(
+        &fixture,
+        |fixture| matches!(fixture.npm.pids().as_slice(), [pid] if !table::is_alive(*pid)),
+    );
 
     assert_eq!(fixture.calls(&started), ["run"]);
     assert!(started.server.is_none());

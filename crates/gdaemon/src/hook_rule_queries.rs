@@ -10,7 +10,7 @@ use gobby_sessions::transcripts::raw_read::{TranscriptReference, TranscriptRoots
 use gobby_sessions::variables::effective_agent_role;
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
-    AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord,
+    AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord, SessionRole,
 };
 use gobby_workflows::evidence::{EvidenceReadUnavailable, SessionTranscript, TranscriptScope};
 use serde_json::{Map, Value};
@@ -122,7 +122,7 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         unavailable()
     }
 
-    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<Value>> {
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
         Box::pin(async move {
             let session_id = Uuid::parse_str(session_id).map_err(|_| HelperError::Seam)?;
             let project_id = match self.scope {
@@ -131,6 +131,7 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
             };
             effective_agent_role(self.pool, session_id, project_id)
                 .await
+                .map(|answer| answer.map_or(SessionRole::Unavailable, SessionRole::Admitted))
                 .map_err(|_| HelperError::Seam)
         })
     }

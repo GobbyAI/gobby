@@ -33,6 +33,10 @@ use super::tool_class::ToolClassPolicy;
 mod mcp_conditions_tests;
 
 #[cfg(test)]
+#[path = "pass/navigation_conditions_tests.rs"]
+mod navigation_conditions_tests;
+
+#[cfg(test)]
 #[path = "pass/tool_outcomes_tests.rs"]
 mod tool_outcomes_tests;
 
@@ -514,6 +518,7 @@ const MCP_RESULT_HAS: &str = "mcp_result_has";
 const HAS_OPEN_TOOL_ERROR: &str = "has_open_tool_error";
 const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
 const TOOL_CALL_FAILED: &str = "tool_call_failed";
+const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
 impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
@@ -522,7 +527,8 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     }
 
     fn has_function(&self, name: &str) -> bool {
-        name == CHECKOUT_WRITE_PATHS_MATCH || has_helper(self.input.host, name)
+        matches!(name, CHECKOUT_WRITE_PATHS_MATCH | NAVIGATION_REQUIRES_INDEX)
+            || has_helper(self.input.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
@@ -533,6 +539,11 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
                 self.input.project_path,
                 &args,
             );
+            return Box::pin(async move { result });
+        }
+        if name == NAVIGATION_REQUIRES_INDEX {
+            let result =
+                helpers::navigation::navigation_requires_index(self.reads, self.variables, &args);
             return Box::pin(async move { result });
         }
         let context = HelperContext {
