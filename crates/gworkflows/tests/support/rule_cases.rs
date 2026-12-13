@@ -157,6 +157,7 @@ pub fn subject() -> impl RulePass {
 }
 
 const FIXTURE_READ: &str = "fixture_read";
+const FIXTURE_READ_CURRENT: &str = "fixture_read_current";
 
 struct EngineRulePass {
     driver: PassDriver,
@@ -225,15 +226,28 @@ impl HelperHost for FixtureHost {
     }
 
     fn has_function(&self, name: &str) -> bool {
-        name == FIXTURE_READ
+        matches!(name, FIXTURE_READ | FIXTURE_READ_CURRENT)
     }
 
     fn call<'a>(
         &'a self,
-        _context: HelperContext<'a>,
+        context: HelperContext<'a>,
         name: &'a str,
-        _args: Args,
+        args: Args,
     ) -> HelperFuture<'a> {
+        if name == FIXTURE_READ_CURRENT {
+            return Box::pin(async move {
+                tokio::task::yield_now().await;
+                let [ConditionValue::Str(key)] = args.positional.as_slice() else {
+                    return Err(HelperError::Exception);
+                };
+                let value = context
+                    .variables
+                    .get(key.as_ref())
+                    .ok_or(HelperError::Exception)?;
+                ConditionValue::from_json(value).map_err(|_| HelperError::Exception)
+            });
+        }
         let result = match (name, self.0) {
             (FIXTURE_READ, Some(error)) => Err(error),
             (FIXTURE_READ, None) => Ok(ConditionValue::Bool(true)),
