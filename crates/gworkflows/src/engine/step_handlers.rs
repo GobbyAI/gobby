@@ -4,14 +4,17 @@ use serde_json::{Map, Value as Json};
 
 use crate::condition::value::{Value, truthy as holds};
 use crate::condition::{
-    Args, Condition, ConditionError, FunctionSet, HelperFuture, Scope, Vocabulary,
+    Args, Condition, ConditionError, FunctionSet, HelperError, HelperFuture, Scope, Vocabulary,
 };
 
 use super::agent_tools::{is_reserved, python_text};
 use super::compiled::rule_functions;
-use super::driver::DriverError;
+use super::driver::{DriverError, PassProject};
 use super::lifecycle::{EnforcementInput, truthy};
-use super::pass::{HelperContext, HelperHost, SKILL_LOADED, call_helper, has_helper};
+use super::pass::{
+    CheckoutHelpers, HelperContext, HelperHost, SKILL_LOADED, call_helper, has_helper,
+    is_checkout_helper,
+};
 use super::step_tools::ActiveStep;
 
 /// Text that marks a handler's value as an expression.
@@ -61,6 +64,7 @@ pub(super) struct HandlerRun {
 pub(super) async fn run(
     handlers: &[&Map<String, Json>],
     host: &dyn HelperHost,
+    checkout: Option<&mut dyn CheckoutHelpers>,
     input: EnforcementInput<'_>,
     step: &ActiveStep,
     mcp_key: &str,
@@ -70,6 +74,7 @@ pub(super) async fn run(
     variables.extend(step.variables.clone());
     let mut scope = HandlerScope {
         host,
+        checkout,
         input,
         variables,
         arguments,
@@ -125,8 +130,10 @@ pub(super) async fn run(
 }
 
 /// What a handler's expressions read: no event and no variable by its bare name.
-struct HandlerScope<'a> {
+struct HandlerScope<'a, 'c> {
     host: &'a dyn HelperHost,
+    /// The only answer to a checkout helper. The host would read the first argument's directories.
+    checkout: Option<&'c mut (dyn CheckoutHelpers + 'c)>,
     input: EnforcementInput<'a>,
     /// The session's variables under the step instance's, with the writes so far.
     variables: Map<String, Json>,
@@ -136,7 +143,7 @@ struct HandlerScope<'a> {
     calls_helpers: bool,
 }
 
-impl HandlerScope<'_> {
+impl HandlerScope<'_, '_> {
     /// Whether a `when` holds. One that cannot be evaluated holds for a block only
     /// (`templating.py:359-395`).
     async fn condition(&mut self, when: &Json, block: bool) -> Result<bool, DriverError> {
@@ -183,7 +190,7 @@ impl HandlerScope<'_> {
     }
 }
 
-impl Scope for HandlerScope<'_> {
+impl Scope for HandlerScope<'_, '_> {
     fn variable(&self, name: &str) -> Option<Value> {
         let json = match name {
             "session_id" => self
@@ -198,10 +205,24 @@ impl Scope for HandlerScope<'_> {
     }
 
     fn has_function(&self, name: &str) -> bool {
+        if is_checkout_helper(name) {
+            return self.calls_helpers && self.checkout.is_some();
+        }
         name == SKILL_LOADED || self.calls_helpers && has_helper(self.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
+        if is_checkout_helper(name) {
+            let project = match self.input.project {
+                PassProject::Project(id) => Some(id),
+                PassProject::GlobalOnly => None,
+            };
+            let result = match &mut self.checkout {
+                Some(checkout) => checkout.call(project, &self.variables, name, args),
+                None => Err(HelperError::UnavailableReader),
+            };
+            return Box::pin(async move { result });
+        }
         let context = HelperContext {
             variables: &self.variables,
             data: &self.no_event,

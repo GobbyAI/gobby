@@ -26,8 +26,8 @@ use super::eval_context::{ProjectRecord, RuleConfig};
 use super::lifecycle::tool_identity;
 pub use super::pass::PassMode;
 use super::pass::{
-    AllowEvaluation, BlockGate, GATE_HEADER, HelperContext, HelperHost, LoopScope, Outcome,
-    PassDriver, PassInput, PassOutcome,
+    AllowEvaluation, BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope,
+    Outcome, PassDriver, PassInput, PassOutcome,
 };
 use super::tool_class::ToolClassPolicy;
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
@@ -70,6 +70,11 @@ pub struct LifecycleContext<'a> {
 pub trait PassRunner: Send {
     /// Read a merge HEAD from the admitted checkout for passive commit observation.
     fn authored_merge_head(&mut self, _cwd: &Path) -> Option<String> {
+        None
+    }
+
+    /// Lend the delivery's checkout helpers to the step check.
+    fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
         None
     }
 
@@ -479,6 +484,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         // Prove the second parent of the commit actually read, even if HEAD moves.
         checkout_revision(&mut self.checkout, cwd, &format!("{head}^2"), self.deadline)?;
         Some(head)
+    }
+
+    fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
+        Some(&mut self.checkout)
     }
 
     fn project(&mut self) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {

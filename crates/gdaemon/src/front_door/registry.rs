@@ -12,7 +12,7 @@ use gobby_agents::CHECKOUTS;
 use gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS};
 use gobby_codeindex::CodeIndexFamily;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::family::lifecycle::ActivationEntry;
+use gobby_core::family::{FamilyContext, lifecycle::ActivationEntry};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
@@ -42,6 +42,12 @@ use crate::ui_serving::UI;
 #[cfg(all(test, unix))]
 #[path = "registry/tests.rs"]
 mod tests;
+
+impl axum::extract::FromRef<FrontDoorState> for Arc<FamilyContext> {
+    fn from_ref(state: &FrontDoorState) -> Self {
+        Arc::clone(&state.context)
+    }
+}
 
 /// The one templates family the daemon registers, capping regexes as the rule engine reads them.
 static TEMPLATES: TemplatesFamily = TemplatesFamily::new(cap_patterns);

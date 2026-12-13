@@ -1,10 +1,11 @@
-//! The adapter execution binding: one admitted Claude or Codex delivery through its
-//! adapter, the hook's project and session, and the rule pass (Python's
+//! The adapter execution binding: one admitted Claude, Codex, Grok or Droid delivery through
+//! its adapter, the hook's project and session, and the rule pass (Python's
 //! `adapter.handle_native(payload, hook_manager)`).
 //!
 //! Every read binds the admitted machine. A missing piece answers `Unavailable`, so the
 //! door fails closed instead of treating it as an allow that skips the rule pass.
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,9 @@ use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{ClaudeAdapter, is_post_tool, spill_path};
 use gobby_ingress::adapters::codex::{CodexAdapter, CodexObservations};
 use gobby_ingress::adapters::degradation::ContextError;
+use gobby_ingress::adapters::droid::DroidAdapter;
+use gobby_ingress::adapters::grok::GrokAdapter;
+use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::adapters::{Adapter, AdapterKind, select};
 use gobby_ingress::cwd_marker_checkout::{
     CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort, register_marker,
@@ -167,7 +171,12 @@ impl HookExecution {
         } = delivery;
         let source = envelope.source.clone();
         let kind = match select(&source) {
-            Some(kind @ (AdapterKind::ClaudeCode | AdapterKind::CodexHooks)) => kind,
+            Some(
+                kind @ (AdapterKind::ClaudeCode
+                | AdapterKind::CodexHooks
+                | AdapterKind::Droid
+                | AdapterKind::Grok),
+            ) => kind,
             _ => return Err(unavailable(format!("no adapter execution for {source}"))),
         };
         let pass = self
@@ -241,6 +250,7 @@ impl HookExecution {
             _ => Err(refused_read()),
         };
         let adapter = Arc::new(Translator {
+            kind,
             saved_result,
             envelope,
             admitted_header,
@@ -439,6 +449,7 @@ struct CodexReads {
 /// so no adapter, checkout read or Codex observation is held across an await. It owns the
 /// delivery apart from its admission, so a Codex step can run on the blocking pool.
 struct Translator {
+    kind: AdapterKind,
     /// The text of the saved result a Claude delivery's notice names, or why it was not read.
     saved_result: io::Result<String>,
     envelope: Envelope,
@@ -446,7 +457,7 @@ struct Translator {
     live_decision_id: Option<String>,
     platform_session_id: Option<String>,
     scope: EpochScope,
-    /// Present for a Codex delivery, absent for a Claude one.
+    /// Present only for a Codex delivery.
     codex: Option<CodexReads>,
     hub: Uuid,
     /// The delivery's checked session row, when it has one.
@@ -552,21 +563,39 @@ impl Translator {
                     &delivery,
                 )
             }
-            None => step(
-                &ClaudeAdapter::new(hook_type, self.scope, &mut reads).with_spill_reader(&|_| {
-                    match &self.saved_result {
-                        Ok(text) => Ok(text.clone()),
-                        Err(error) => Err(error.kind().into()),
-                    }
-                }),
-                &delivery,
-            ),
+            None => match self.kind {
+                AdapterKind::Grok => step(
+                    &GrokStep {
+                        hook_type,
+                        scope: self.scope,
+                        reads: RefCell::new(&mut reads),
+                    },
+                    &delivery,
+                ),
+                AdapterKind::Droid => step(
+                    &DroidStep {
+                        hook_type,
+                        scope: self.scope,
+                        reads: RefCell::new(&mut reads),
+                    },
+                    &delivery,
+                ),
+                _ => step(
+                    &ClaudeAdapter::new(hook_type, self.scope, &mut reads).with_spill_reader(
+                        &|_| match &self.saved_result {
+                            Ok(text) => Ok(text.clone()),
+                            Err(error) => Err(error.kind().into()),
+                        },
+                    ),
+                    &delivery,
+                ),
+            },
         };
         result.map_err(|error| failed(error.to_string()))
     }
 }
 
-/// The two adapter steps the binding runs, over either adapter.
+/// The two adapter steps the binding runs, over any adapter.
 trait Native {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError>;
     fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError>;
@@ -582,6 +611,75 @@ where
 
     fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
         self.translate_from_hook_response(response)
+    }
+}
+
+/// Grok's steps. No overflow reader is bound, so a truncated result keeps its text.
+struct GrokStep<'a, 'checkout> {
+    hook_type: &'a str,
+    scope: EpochScope,
+    reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+}
+
+impl Native for GrokStep<'_, '_> {
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
+        let mut reads = self.reads.borrow_mut();
+        Ok(GrokAdapter::new(self.scope).translate_event(delivery, &mut reads, None)?)
+    }
+
+    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
+        Ok(GrokAdapter::new(self.scope).translate_response(self.hook_type, response)?)
+    }
+}
+
+/// Droid's steps. No transcript reader is bound, so it takes the no-transcript outcome.
+struct DroidStep<'a, 'checkout> {
+    hook_type: &'a str,
+    scope: EpochScope,
+    reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+}
+
+impl Native for DroidStep<'_, '_> {
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
+        let mut reads = self.reads.borrow_mut();
+        let event = DroidAdapter::new(self.scope, &UnboundHelp).translate_event(
+            delivery,
+            &mut reads,
+            None::<&mut io::Empty>,
+        )?;
+        // droid.py:131-138, key names only.
+        if let Some(event) = &event
+            && event.event_type == HookEventType::SessionStart
+            && event.session_id.is_empty()
+        {
+            let mut keys: Vec<_> = delivery
+                .input_data
+                .as_object()
+                .into_iter()
+                .flat_map(Map::keys)
+                .collect();
+            keys.sort();
+            tracing::warn!(input_data_keys = ?keys, "Droid SessionStart missing session id");
+        }
+        Ok(event)
+    }
+
+    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
+        Ok(DroidAdapter::new(self.scope, &UnboundHelp)
+            .translate_response(self.hook_type, response)?)
+    }
+}
+
+/// Help routing until HOOK-2 supplies the installed policy: every prompt stays as sent.
+struct UnboundHelp;
+
+impl HelpRouting for UnboundHelp {
+    fn help_prefix(&self, _prompt: &str) -> Option<String> {
+        None
+    }
+
+    fn rewrite_skill_expansion(&self, _expansion: &SkillExpansion<'_>) -> Option<String> {
+        None
     }
 }
 

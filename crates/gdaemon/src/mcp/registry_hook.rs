@@ -96,6 +96,14 @@ pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>>
         Arc::clone(&deps.pool),
         deps.worker_ops.clone(),
     ));
+    families.push(gobby_workflows::registry::contribute(
+        Arc::clone(&deps.pool),
+        deps.services,
+    ));
+    families.push(gobby_workflows::registry::contribute_session_tools(
+        Arc::clone(&deps.pool),
+        sessions::definition_capabilities(Arc::clone(&deps.pool)),
+    ));
     families
 }
 

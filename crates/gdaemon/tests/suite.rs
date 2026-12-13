@@ -320,6 +320,15 @@ mod recovery_order;
 #[path = "recovery_serve.rs"]
 mod recovery_serve;
 
+mod rule2_evaluate_agent;
+mod rule2_rules;
+mod rule2_session_variables;
+
+#[path = "rule2/support.rs"]
+mod rule2_support;
+
+mod rule2_variables;
+
 #[path = "release_workflow.rs"]
 mod release_workflow;
 

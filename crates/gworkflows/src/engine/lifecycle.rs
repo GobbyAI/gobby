@@ -32,7 +32,7 @@ use super::driver::{DriverError, DriverOutcome, PassProject};
 use super::eval_context;
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
-use super::pass::{DeferredProxyHook, Outcome};
+use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
 use super::tool_class::ToolClassPolicy;
 pub use current_step::HubActiveStepRead;
 pub(super) use current_step::read_error;
@@ -123,9 +123,11 @@ pub trait ToolEnforcement: Send + Sync {
         input: EnforcementInput<'a>,
         base_merge_write: bool,
     ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>>;
+    /// `checkout` answers the checkout helpers that a before-call handler's `when` names.
     fn step<'a>(
         &'a self,
         input: EnforcementInput<'a>,
+        checkout: Option<&'a mut dyn CheckoutHelpers>,
     ) -> BoxFut<'a, Result<StepVerdict, DriverError>>;
 }
 
@@ -293,7 +295,7 @@ impl NativeLifecycle {
             let denied = match agent {
                 Some(denial) => Some(denial),
                 None => {
-                    let verdict = self.enforcement.step(input).await?;
+                    let verdict = self.enforcement.step(input, pass.checkout()).await?;
                     state.absorb(verdict.changes);
                     verdict.denial
                 }

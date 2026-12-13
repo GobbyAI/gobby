@@ -8,6 +8,7 @@ pub mod evidence;
 pub mod family;
 pub mod matching;
 pub mod normalize;
+pub mod registry;
 pub mod seams;
 pub mod templates;
 
