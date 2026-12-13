@@ -257,8 +257,8 @@ mod database {
         assert!(matches!(missing, Ok(Definition::Missing)), "{missing:?}");
     }
 
-    /// A stored body that is not an object reads as an empty one, and a JSON string that holds an
-    /// object reads as that object (`decode_json_object`, `_shared.py:126-138`).
+    /// A stored body that is not an object reads as an empty one. The column is selected as text
+    /// and parsed once (`agents.py:44-57`), so a JSON string that holds an object is no object.
     #[test]
     fn a_stored_body_that_is_not_an_object_is_decoded_as_python_decodes_it() {
         let Some(db) = isolated_database() else {
@@ -270,6 +270,10 @@ mod database {
             ("fixture-array", json!([1])),
             ("fixture-number", json!(5)),
             ("fixture-text", json!("not JSON")),
+            (
+                "fixture-string-body",
+                Value::String(body(json!({})).to_string()),
+            ),
         ];
         for (name, stored) in empty {
             fixture.add(None, name, true, stored);
@@ -279,13 +283,33 @@ mod database {
                 "{name}: {answer:?}"
             );
         }
-        let stored = Value::String(body(json!({})).to_string());
-        fixture.add(None, "fixture-string-body", true, stored);
-        let answer = found(fixture.resolve("fixture-string-body", None));
-        assert_eq!(answer.body.normalized()["name"], "fixture-string-body");
+        assert_eq!(fixture.choices(None), Ok(Vec::new()));
+    }
+
+    /// Only the row a name resolves to is read, so a global row that cannot be read does not fail
+    /// the project row ahead of it. Tags nested past the JSON parser's depth limit fail a read.
+    #[test]
+    fn a_shadowed_row_that_cannot_be_read_does_not_fail_the_read() {
+        let Some(db) = isolated_database() else {
+            return;
+        };
+        let mut fixture = Fixture::new(&db);
+        let global = fixture.add(None, "fixture-both", true, body(json!({})));
+        let project = fixture.add(Some(PROJECT), "fixture-both", true, body(json!({})));
+        let tags = "[".repeat(200) + &"]".repeat(200);
+        fixture
+            .client
+            .execute(
+                "UPDATE agent_definitions SET tags = $1::text::jsonb WHERE id = $2::text::uuid",
+                &[&tags, &global],
+            )
+            .unwrap();
+
+        let answer = found(fixture.resolve("fixture-both", Some(PROJECT)));
+        assert_eq!(answer.identity.id, project);
         assert_eq!(
-            fixture.choices(None),
-            Ok(vec!["fixture-string-body".to_owned()])
+            fixture.resolve("fixture-both", None).err(),
+            Some(DefinitionReadError::Failed)
         );
     }
 
