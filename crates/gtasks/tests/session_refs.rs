@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use gobby_tasks::session_refs::{TaskRefsByRole, claimed_tasks, fetch_task_refs_by_session};
+use gobby_tasks::session_refs::{
+    TaskRefsByRole, UnclaimedFoundWorkCandidate, claimed_tasks, fetch_task_refs_by_session,
+    unclaimed_found_work_candidates,
+};
+use serde_json::{Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
@@ -83,6 +87,50 @@ fn claimed_task_ids_match_summary_context_links() -> Result<()> {
         assert_eq!(claimed_tasks(&client, HOME).await?, vec![root, child, root]);
         assert!(claimed_tasks(&client, EMPTY).await?.is_empty());
         assert!(claimed_tasks(&client, ABSENT).await?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn unclaimed_found_work_keeps_nullable_rows_and_observes_delegate_liveness() -> Result<()> {
+    with_database(async |client| {
+        seed_session_refs(&client).await?;
+        client
+            .batch_execute(&format!(
+                r#"UPDATE sessions SET status = 'awaiting_approval' WHERE id = '{HOME}';
+                   UPDATE sessions SET status = 'expired' WHERE id = '{AWAY}';
+                   INSERT INTO tasks
+                       (id, project_id, seq_num, title, created_in_session_id,
+                        created_at, labels, delegated_to_session_id)
+                   VALUES
+                       (gen_random_uuid(), '{PROJECT}', 101, 'live delegate', '{EMPTY}',
+                        '1970-01-01T00:00:01Z', '[]', '{HOME}'),
+                       (gen_random_uuid(), '{PROJECT}', 102, 'ended delegate', '{EMPTY}',
+                        '1970-01-01T00:00:01Z', '["custom",15]', '{AWAY}'),
+                       (gen_random_uuid(), '{PROJECT}', NULL, 'nullable fields', '{EMPTY}',
+                        '1970-01-01T00:00:01Z', NULL, NULL);"#
+            ))
+            .await?;
+        let results = unclaimed_found_work_candidates(
+            &client,
+            EMPTY,
+            chrono::DateTime::UNIX_EPOCH,
+            &["awaiting_approval"],
+        )
+        .await?;
+        assert_eq!(
+            results,
+            vec![
+                UnclaimedFoundWorkCandidate {
+                    seq_num: Some(102),
+                    labels: json!(["custom", 15]),
+                },
+                UnclaimedFoundWorkCandidate {
+                    seq_num: None,
+                    labels: Value::Null,
+                },
+            ]
+        );
         Ok(())
     })
 }

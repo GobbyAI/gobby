@@ -14,10 +14,12 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::checkouts_for_machine;
+use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_sessions::{fingerprint, git_blob_sha1};
 use gobby_tasks::detail::read_task_durable_stop_wait;
+use gobby_tasks::session_refs::unclaimed_found_work_candidates;
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::{
@@ -572,10 +574,41 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn unclaimed_found_work_candidates<'a>(
         &'a self,
-        _session_id: &'a str,
-        _armed_after: OffsetDateTime,
+        session_id: &'a str,
+        armed_after: OffsetDateTime,
     ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            if session_id.parse::<Uuid>() != Ok(self.session) {
+                return Read::Unavailable;
+            }
+            let Some(cutoff) = chrono::DateTime::from_timestamp(
+                armed_after.unix_timestamp(),
+                armed_after.nanosecond(),
+            ) else {
+                return Read::Unavailable;
+            };
+            let Ok(client) = self.pool.get().await else {
+                return Read::Unavailable;
+            };
+            match unclaimed_found_work_candidates(
+                &**client,
+                self.session,
+                cutoff,
+                &TERMINAL_OWNER_STATUSES,
+            )
+            .await
+            {
+                Ok(rows) => Read::Available(
+                    rows.into_iter()
+                        .map(|row| UnclaimedFoundWorkRow {
+                            seq_num: row.seq_num,
+                            labels: row.labels,
+                        })
+                        .collect(),
+                ),
+                Err(_) => Read::Unavailable,
+            }
+        })
     }
 
     fn found_work_assistant_row<'a>(

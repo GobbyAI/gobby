@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
+use serde_json::Value;
 use tokio_postgres::{Error, GenericClient, Row};
 use uuid::Uuid;
 
@@ -8,6 +10,82 @@ pub struct TaskRefsByRole {
     pub claimed: Vec<i32>,
     pub created: Vec<i32>,
     pub closed: Vec<i32>,
+}
+
+/// The stored sequence and labels used by the found-work policy.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnclaimedFoundWorkCandidate {
+    pub seq_num: Option<i64>,
+    pub labels: Value,
+}
+
+/// Read open, unclaimed tasks created by the given session after its duty began.
+/// Authored task trees and live delegate assignments are excluded in the same snapshot.
+pub async fn unclaimed_found_work_candidates(
+    client: &impl GenericClient,
+    creator: Uuid,
+    armed_after: DateTime<Utc>,
+    live_statuses: &[&str],
+) -> Result<Vec<UnclaimedFoundWorkCandidate>, Error> {
+    let rows = client
+        .query(
+            "WITH RECURSIVE candidates AS (
+                SELECT id, seq_num, labels, delegated_to_session_id
+                FROM tasks
+                WHERE created_in_session_id = $1
+                  AND created_at > $2
+                  AND closed_at IS NULL
+                  AND claimed_by_session_id IS NULL
+            ), chain AS (
+                SELECT c.id AS candidate_id, t.id AS node_id, t.task_type,
+                       t.created_in_session_id, t.parent_task_id, 0 AS depth
+                FROM candidates c
+                JOIN tasks t ON t.id = c.id
+                UNION ALL
+                SELECT ch.candidate_id, p.id, p.task_type,
+                       p.created_in_session_id, p.parent_task_id, ch.depth + 1
+                FROM chain ch
+                JOIN tasks p ON p.id = ch.parent_task_id
+                WHERE ch.depth < 32
+            )
+            SELECT c.seq_num::bigint, c.labels
+            FROM candidates c
+            WHERE NOT EXISTS (
+                SELECT 1 FROM chain ch
+                WHERE ch.candidate_id = c.id
+                  AND ch.task_type = 'epic'
+                  AND ch.created_in_session_id = $1
+                  AND EXISTS (
+                      SELECT 1 FROM tasks child
+                      WHERE child.parent_task_id = ch.node_id
+                        AND (
+                            child.created_in_session_id = $1
+                            OR EXISTS (
+                                SELECT 1 FROM jsonb_array_elements_text(
+                                    CASE WHEN jsonb_typeof(child.labels) = 'array'
+                                         THEN child.labels ELSE '[]'::jsonb END
+                                ) AS label
+                                WHERE label LIKE 'expansion-run:%'
+                            )
+                        )
+                  )
+            ) AND NOT EXISTS (
+                SELECT 1 FROM sessions delegate
+                WHERE delegate.id = c.delegated_to_session_id
+                  AND delegate.status = ANY($3)
+            )
+            ORDER BY c.seq_num",
+            &[&creator, &armed_after, &live_statuses],
+        )
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(UnclaimedFoundWorkCandidate {
+                seq_num: row.try_get(0)?,
+                labels: row.try_get::<_, Option<Value>>(1)?.unwrap_or(Value::Null),
+            })
+        })
+        .collect()
 }
 
 /// One row per (session, role) for the session IDs in `$1`. Tasks without a sequence
