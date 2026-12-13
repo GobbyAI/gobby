@@ -8,6 +8,8 @@ pub mod lifecycle_fixtures;
 pub mod lifecycle_rewrite;
 #[path = "support/observer_reads.rs"]
 pub mod observer_reads;
+#[path = "support/refusal_audit.rs"]
+mod refusal_audit;
 #[path = "support/step_verdict.rs"]
 mod step_verdict;
 
@@ -3495,6 +3497,15 @@ async fn driver_observes_merge_history_on_the_admitted_node() {
 struct WithProxyHook<'a>(&'a mut dyn PassRunner);
 
 impl PassRunner for WithProxyHook<'_> {
+    fn refused(
+        &mut self,
+        rule_name: &'static str,
+        data: &Map<String, serde_json::Value>,
+        variables: &Map<String, serde_json::Value>,
+    ) {
+        self.0.refused(rule_name, data, variables);
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         triggers: &'a [RuleTriggerEvent],
