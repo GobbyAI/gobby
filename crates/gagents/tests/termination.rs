@@ -4033,6 +4033,8 @@ fn close_details_end_a_completed_runs_result_once() {
         (format!("{STORED_RESULT} \n\t\n"), appended.clone()),
         (format!("{appended}\n"), appended.clone()),
         (STORED_RESULT.to_owned(), appended.clone()),
+        // Python's `rstrip` strips the information separators too.
+        (format!("{STORED_RESULT}\x1c\x1d\x1e\x1f"), appended.clone()),
     ];
     let mut actual = Vec::new();
     for (run_id, (stored, expected)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
