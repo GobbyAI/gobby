@@ -106,13 +106,15 @@ HTTP 403:
 {"code":"hook_machine_mismatch"}
 ```
 
-The native door adds two refusals with the same HTTP 403, where Python ran the
+The native door adds three refusals with the same HTTP 403, where Python ran the
 delivery (D18 corrections):
 
 - When the hub's machine id is missing, every hook gets the 403, a hook with
   verified front-door identity included.
 - A machine other than the hub's must be a UUID. A verified key whose machine
   is not a UUID gets the 403 even when the envelope names that machine.
+- An agent token must be minted on the hub's machine. One minted on another
+  machine gets the 403 even when the envelope names the hub.
 
 Replaying the same envelope cannot change its machine, so the hub's inbox drain
 quarantines a spooled envelope that gets this response and does not replay it.

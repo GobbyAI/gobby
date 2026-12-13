@@ -32,6 +32,7 @@ mod task_claim;
 mod terminal;
 mod turn_prompt;
 mod values;
+pub(super) use claimed_tasks::arm_time;
 pub(in crate::engine) use task_claim::{normalize_task_edited_path, task_edited_files};
 
 use std::sync::Arc;

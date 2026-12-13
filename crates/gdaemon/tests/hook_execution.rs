@@ -281,10 +281,6 @@ fn deny() -> Result<DriverOutcome, DriverError> {
     }))
 }
 
-fn past_deadline() -> Result<DriverOutcome, DriverError> {
-    Err(DriverError::DeadlineExceeded)
-}
-
 fn staged() -> StagedEffects {
     StagedEffects {
         pending_message_ids: Some(json!(["m-1"])),
@@ -607,10 +603,15 @@ fn run(
 
 /// Claude's own rendering of `response` for a before-tool hook.
 fn claude_render(response: HookResponse) -> Map<String, Value> {
+    claude_render_for("pre-tool-use", response)
+}
+
+/// Claude's own rendering of `response` for `hook_type`.
+fn claude_render_for(hook_type: &str, response: HookResponse) -> Map<String, Value> {
     let local = LocalCheckout::default();
     let mut backend = UnboundCheckoutBackend;
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut backend);
-    let adapter = ClaudeAdapter::new("pre-tool-use", EpochScope::Local, &mut reads);
+    let adapter = ClaudeAdapter::new(hook_type, EpochScope::Local, &mut reads);
     adapter
         .translate_from_hook_response(response)
         .unwrap_or_default()
@@ -1459,22 +1460,211 @@ fn an_unparseable_project_id_fails() -> Result<()> {
     Ok(())
 }
 
+/// How one failed rule pass is answered.
+enum Failing {
+    Retries,
+    Continues,
+    /// Blocks for this reason, with one audit row under this rule id and tool name.
+    Blocks(&'static str, &'static str, &'static str),
+}
+
+/// Every audit row written since the last call: session, step, kind, rule, result, tool,
+/// condition and reason.
+fn taken_audit_rows(hub: &Hub) -> Result<Vec<[Option<String>; 8]>> {
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let rows = admin.query(
+        "DELETE FROM workflow_audit_log RETURNING session_id::text, step, event_type, rule_id,
+             result, tool_name, condition, reason",
+        &[],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|row| std::array::from_fn(|column| row.get(column)))
+        .collect())
+}
+
+/// Python's answer to each rule pass failure (rule_evaluator.py:185-203, workflows/hooks.py:385-405):
+/// a timeout is retried except on Stop and StopFailure, any other failure blocks a tool
+/// decision, unread session variables block Stop, and every other hook continues. A block
+/// is audited under the bound session.
 #[test]
-fn a_rule_pass_error_fails() -> Result<()> {
+fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
+    const SAFETY: &str = "hook-before-tool-safety";
+    const DEFINITIONS: &str =
+        "Workflow evaluation failed; blocking tool call for safety: DefinitionsUnavailable";
+    const INPUT: &str =
+        "Workflow evaluation failed; blocking tool call for safety: InputUnavailable";
+    const SEAM: &str = "Workflow evaluation failed; blocking tool call for safety: SeamUnavailable";
+    let deadline: Reply = || Err(DriverError::DeadlineExceeded);
+    let definitions: Reply = || Err(DriverError::DefinitionsUnavailable);
+    let input: Reply = || Err(DriverError::InputUnavailable);
+    let seam: Reply = || Err(DriverError::SeamUnavailable);
+    let stop_load: Reply = || Err(DriverError::StopLoadFailure);
+    let read = json!({"tool_name": "Read", "tool_input": {"file_path": "README.md"}});
+    let proxied = json!({
+        "tool_name": "mcp__gobby__call_tool",
+        "tool_input": {"server_name": "synthetic", "tool_name": "probe", "arguments": {}},
+    });
+    let prompt = json!({"prompt": "hello"});
+    let none = json!({});
+    let tool = ("pre-tool-use", "PreToolUse", &read);
+    let proxy = ("pre-tool-use", "PreToolUse", &proxied);
+    let permission = ("permission-request", "PermissionRequest", &read);
+    let submit = ("user-prompt-submit", "UserPromptSubmit", &prompt);
+    let stop = ("stop", "Stop", &none);
+    let stop_failure = ("stop-failure", "StopFailure", &none);
+
     let hub = Hub::new(Some(HUB))?;
-    let pass = Recorder::new(past_deadline);
-    let delivery = Delivery::claude(
-        "pre-tool-use",
-        EpochScope::Local,
-        hub_tool_call(&hub.project_dir),
-    );
-    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
-    assert_eq!(
-        outcome,
-        Err(AdapterExecutionError::Failed {
-            message: "rule pass failed: DeadlineExceeded".to_owned(),
-        })
-    );
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut expected = Vec::new();
+    let mut observed = Vec::new();
+    for (name, (hook_type, event_name, fields), reply, bound, failing) in [
+        ("tool deadline", tool, deadline, true, Failing::Retries),
+        (
+            "tool definitions",
+            tool,
+            definitions,
+            true,
+            Failing::Blocks(DEFINITIONS, SAFETY, "Read"),
+        ),
+        (
+            "tool input",
+            tool,
+            input,
+            true,
+            Failing::Blocks(INPUT, SAFETY, "Read"),
+        ),
+        (
+            "tool seam",
+            tool,
+            seam,
+            true,
+            Failing::Blocks(SEAM, SAFETY, "Read"),
+        ),
+        (
+            "proxied tool seam",
+            proxy,
+            seam,
+            true,
+            Failing::Blocks(SEAM, SAFETY, "synthetic:probe"),
+        ),
+        (
+            "unbound tool seam",
+            tool,
+            seam,
+            false,
+            Failing::Blocks(SEAM, SAFETY, "Read"),
+        ),
+        (
+            "permission deadline",
+            permission,
+            deadline,
+            true,
+            Failing::Retries,
+        ),
+        (
+            "permission seam",
+            permission,
+            seam,
+            true,
+            Failing::Blocks(SEAM, SAFETY, "Read"),
+        ),
+        ("prompt deadline", submit, deadline, true, Failing::Retries),
+        ("prompt seam", submit, seam, true, Failing::Continues),
+        ("stop deadline", stop, deadline, true, Failing::Continues),
+        ("stop seam", stop, seam, true, Failing::Continues),
+        (
+            "stop load",
+            stop,
+            stop_load,
+            true,
+            Failing::Blocks(
+                "Could not load session state. Try again.",
+                "variable-load-failure",
+                "-",
+            ),
+        ),
+        (
+            "stop failure deadline",
+            stop_failure,
+            deadline,
+            true,
+            Failing::Continues,
+        ),
+        (
+            "stop failure seam",
+            stop_failure,
+            seam,
+            true,
+            Failing::Continues,
+        ),
+    ] {
+        let mut body = json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": event_name,
+        });
+        if let (Some(body), Some(fields)) = (body.as_object_mut(), fields.as_object()) {
+            body.extend(fields.clone());
+        }
+        let mut delivery = Delivery::claude(hook_type, EpochScope::Local, body);
+        if bound {
+            delivery = delivery.header(SESSION);
+        }
+        let outcome = run(
+            &binding(&hub, Parts::with(&Recorder::new(reply))),
+            &delivery,
+        )?;
+        observed.push((name, outcome, taken_audit_rows(&hub)?));
+
+        let answered = |response| {
+            Ok(AdapterOutcome {
+                response: claude_render_for(hook_type, response),
+                evaluated: bound && matches!(hook_type, "pre-tool-use" | "permission-request"),
+            })
+        };
+        expected.push(match failing {
+            Failing::Retries => (
+                name,
+                Err(AdapterExecutionError::EvaluationTimedOut {
+                    message: "DeadlineExceeded".to_owned(),
+                }),
+                Vec::new(),
+            ),
+            Failing::Continues => (name, answered(HookResponse::default()), Vec::new()),
+            Failing::Blocks(reason, rule, tool_name) => (
+                name,
+                answered(HookResponse {
+                    decision: HookDecision::Block,
+                    reason: Some(reason.to_owned()),
+                    ..HookResponse::default()
+                }),
+                bound
+                    .then(|| {
+                        [
+                            SESSION,
+                            "-",
+                            "rule_eval",
+                            rule,
+                            "block",
+                            tool_name,
+                            "-",
+                            reason,
+                        ]
+                        .map(|column| Some(column.to_owned()))
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
+        });
+    }
+    let wrong: Vec<_> = observed
+        .iter()
+        .zip(&expected)
+        .filter(|(observed, expected)| observed != expected)
+        .collect();
+    assert!(wrong.is_empty(), "(observed, expected): {wrong:#?}");
     Ok(())
 }
 

@@ -208,6 +208,7 @@ impl Scope for HandlerScope<'_> {
             metadata: &self.no_event,
             tool_input: Some(&self.arguments),
             project_path: None,
+            facts: None,
         };
         call_helper(self.host, self.input.tool_classes, context, name, args)
     }

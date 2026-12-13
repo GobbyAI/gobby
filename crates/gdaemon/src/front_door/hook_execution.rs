@@ -39,9 +39,12 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
-use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
+use gobby_workflows::engine::driver::{DriverError, DriverInput, PassProject, RuleDriver};
+use gobby_workflows::engine::lifecycle::tool_identity;
+use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
+use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use gobby_workflows::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
@@ -298,7 +301,7 @@ impl HookExecution {
             .await
             .map(|row| row.id)
         };
-        let outcome = pass
+        let evaluated = pass
             .driver
             .evaluate(DriverInput {
                 event: &mut event,
@@ -309,10 +312,16 @@ impl HookExecution {
                 deadline,
                 admission: &mut *admission,
             })
-            .await
-            .map_err(|error| failed(format!("rule pass failed: {error:?}")))?;
+            .await;
+        let (decision, staged_effects) = match evaluated {
+            Ok(outcome) => (outcome.response, outcome.staged_effects),
+            Err(error) => (
+                failed_pass(&pool, &event, session_id, error).await?,
+                StagedEffects::default(),
+            ),
+        };
         let tool_decision = is_tool_decision(&source, &adapter.envelope.hook_type);
-        let mut response = adapter.render(outcome.response).await?;
+        let mut response = adapter.render(decision).await?;
         // The store picks receipts by session id alone, so only a bound session asks it.
         let receipt_session = session_id.map(|id| id.to_string());
         // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
@@ -325,7 +334,7 @@ impl HookExecution {
                 session_id,
                 envelope_id,
                 execution_num: None,
-                staged_effects: &outcome.staged_effects,
+                staged_effects: &staged_effects,
                 skip_empty_receipt: tool_decision,
             },
         );
@@ -662,6 +671,63 @@ fn project_json_marker(cwd: &Path) -> Option<CwdMarker> {
         id: id.to_owned(),
         root: root.to_string_lossy().into_owned(),
         name: value.get("name").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+/// Python's answer to a failed rule pass (rule_evaluator.py:185-203): a timeout is retried
+/// except on Stop and StopFailure, any other failure blocks a tool decision, and every other
+/// hook continues. Stop blocks when its session variables cannot be read
+/// (workflows/hooks.py:389-405). A block is audited under the bound session.
+async fn failed_pass(
+    pool: &Pool,
+    event: &HookEvent,
+    session_id: Option<Uuid>,
+    error: DriverError,
+) -> Result<HookResponse, AdapterExecutionError> {
+    let kind = event.event_type;
+    let stopping = matches!(kind, HookEventType::Stop | HookEventType::StopFailure);
+    if error == DriverError::DeadlineExceeded && !stopping {
+        return Err(AdapterExecutionError::EvaluationTimedOut {
+            message: format!("{error:?}"),
+        });
+    }
+    tracing::warn!("Workflow evaluation failed: {error:?}");
+    let (rule_name, reason) = if error == DriverError::StopLoadFailure {
+        (
+            "variable-load-failure",
+            "Could not load session state. Try again.".to_owned(),
+        )
+    } else if matches!(
+        kind,
+        HookEventType::BeforeTool | HookEventType::PermissionRequest
+    ) {
+        (
+            "hook-before-tool-safety",
+            format!("Workflow evaluation failed; blocking tool call for safety: {error:?}"),
+        )
+    } else {
+        return Ok(HookResponse::default());
+    };
+    if let Some(session_id) = session_id {
+        let tool = tool_identity(&event.data);
+        let row = BlockAuditRow {
+            rule_name,
+            condition: None,
+            reason: &reason,
+        };
+        HubDriverStore::new(pool)
+            .audit(
+                session_id,
+                "-",
+                if tool.is_empty() { "-" } else { &tool },
+                &[row],
+            )
+            .await;
+    }
+    Ok(HookResponse {
+        decision: HookDecision::Block,
+        reason: Some(reason),
+        ..HookResponse::default()
     })
 }
 

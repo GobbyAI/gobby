@@ -52,18 +52,35 @@ pub(super) async fn session_dirty_file_set_for_checkout(
     variables: &Map<String, Value>,
     project_path: &str,
 ) -> Option<BTreeSet<String>> {
+    if variables
+        .get("session_dirty_file_checkouts")
+        .and_then(Value::as_object)
+        .is_none_or(Map::is_empty)
+    {
+        return Some(session_dirty_file_set(variables));
+    }
+    let root = match reads.checkout_root(project_path).await {
+        Read::Available(root) => Some(root),
+        Read::Missing => None,
+        Read::Unavailable => return None,
+    };
+    Some(session_dirty_file_set_for_resolved_checkout(
+        variables,
+        root.as_deref(),
+    ))
+}
+
+fn session_dirty_file_set_for_resolved_checkout(
+    variables: &Map<String, Value>,
+    root: Option<&str>,
+) -> BTreeSet<String> {
     let mut dirty = session_dirty_file_set(variables);
     let Some(checkouts) = variables
         .get("session_dirty_file_checkouts")
         .and_then(Value::as_object)
         .filter(|checkouts| !checkouts.is_empty())
     else {
-        return Some(dirty);
-    };
-    let root = match reads.checkout_root(project_path).await {
-        Read::Available(root) => Some(root),
-        Read::Missing => None,
-        Read::Unavailable => return None,
+        return dirty;
     };
     let mut visible = BTreeSet::new();
     let mut recorded_elsewhere = BTreeSet::new();
@@ -72,14 +89,14 @@ pub(super) async fn session_dirty_file_set_for_checkout(
             continue;
         };
         let normalized = paths.iter().filter_map(normalize_task_edited_path);
-        if root.as_deref() == Some(checkout.as_str()) {
+        if root == Some(checkout.as_str()) {
             visible.extend(normalized);
         } else {
             recorded_elsewhere.extend(normalized);
         }
     }
     dirty.retain(|path| visible.contains(path) || !recorded_elsewhere.contains(path));
-    Some(dirty)
+    dirty
 }
 
 pub(super) async fn is_foreign_landing_merge(
@@ -227,4 +244,8 @@ mod commit_review;
 mod commit_scope;
 #[cfg(test)]
 mod edit_ledger_tests;
+mod foreign_dirty_edit;
+mod foreign_staged_commit;
+mod ownership_evidence;
 mod stop_wait;
+mod unclaimed_found_work;

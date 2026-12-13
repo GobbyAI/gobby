@@ -1159,6 +1159,22 @@ fn before_handler_condition_calls_the_rule_pass_helpers() {
     ]);
 }
 
+/// A handler's context holds no fact, so its condition sees no wait (templating.py:95-99).
+#[test]
+fn before_handler_condition_sees_no_wait() {
+    let block = |when: String| erase(json!([{"when": when, "action": "block"}]));
+    let mut rows = Vec::new();
+    for helper in [
+        "has_active_agent_wait",
+        "has_active_coordination_wait",
+        "has_durable_stop_wait",
+    ] {
+        rows.push((block(format!("{helper}()")), ADMIT));
+        rows.push((block(format!("not {helper}()")), stopped_by_default(&[])));
+    }
+    assert_answers(rows);
+}
+
 /// A handler's condition cannot call `write_paths_match`: a block handler runs and a write is
 /// skipped. Python answers the calls without event data (condition_helpers_paths.py:74-99).
 #[test]

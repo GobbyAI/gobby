@@ -175,9 +175,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
     use UnboundOwner::{Dormant, Gates, Unwired};
     &[
         ("dev_pod_launch_refusal", Dormant),
-        ("has_active_agent_wait", Unwired),
-        ("has_active_coordination_wait", Unwired),
-        ("has_durable_stop_wait", Unwired),
         ("is_tool_unlocked", Unwired),
         ("outstanding_monolith_paths", Gates),
         ("paths_written_this_turn", Unwired),
@@ -217,6 +214,24 @@ pub fn skill_loaded(variables: &Map<String, Json>, args: &Args) -> Result<Value,
     Ok(Value::Bool(text(&name).is_some_and(|name| {
         instruction_is_loaded(name, |key| variables.get(key))
     })))
+}
+
+/// Whether the wait named by `fact` holds. Python answers false for an absent fact; only a step
+/// handler, which has no facts, does so here. A rule pass without the fact refuses.
+pub(crate) fn wait_holds(
+    facts: Option<&Map<String, Json>>,
+    fact: &str,
+    args: &Args,
+) -> Result<Value, HelperError> {
+    let [] = bind(args, &[])?;
+    let holds = match facts {
+        None => false,
+        Some(facts) => {
+            let fact = facts.get(fact).ok_or(HelperError::Exception)?;
+            truthy(&Value::from_json(fact).map_err(|_| HelperError::Exception)?)
+        }
+    };
+    Ok(Value::Bool(holds))
 }
 
 /// The owner of a helper not bound yet, or `None` when `name` is bound or no helper.

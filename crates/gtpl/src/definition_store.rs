@@ -573,9 +573,7 @@ pub(crate) async fn edit<T: Send>(
         let (edit, answer) = change(&current)?;
         if let Some(step_workflow) = &edit.step_workflow {
             validate_regex_cap(txn, &current.name, step_workflow, extract).await?;
-            if widened(&current.body) {
-                return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
-            }
+            refuse_locked_network(txn, id).await?;
             let program = Some(step_workflow).filter(|program| !program.is_null());
             if write_child(txn, id, program).await? {
                 touch_revision_in_pool(txn, AGENTS).await?;
@@ -592,7 +590,8 @@ pub(crate) async fn edit<T: Send>(
         if parent.contains_key("terminal_backend") {
             return Err(StoreError::RetiredTerminalBackend.into());
         }
-        if widened(&parent) || widened(&current.body) {
+        let stored: Option<String> = row.try_get("definition_json")?;
+        if widened(&parent) || stored.as_deref().is_some_and(locked) {
             return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
         }
         if edit.name.is_some() {
@@ -665,7 +664,7 @@ fn name_conflict(name: &str, project_id: Option<&str>) -> WriteFailed {
 }
 
 /// `_refuse_locked_network` (`agents.py:83-90`): lock the row, live or deleted, and refuse
-/// the write when its stored `network` is widened.
+/// the write when its stored body is [`locked`].
 async fn refuse_locked_network(txn: &Transaction<'_>, id: &str) -> Result<(), WriteFailed> {
     let row = txn
         .query_opt(
@@ -676,15 +675,25 @@ async fn refuse_locked_network(txn: &Transaction<'_>, id: &str) -> Result<(), Wr
         .await?;
     if let Some(row) = row {
         let raw: Option<String> = row.try_get(0)?;
-        if raw
-            .as_deref()
-            .and_then(object)
-            .is_some_and(|body| widened(&body))
-        {
+        // The pool decodes a stored JSON string before `decode_json_object` parses its text
+        // (`postgres_pool.py:703-707`).
+        let raw = raw.map(|raw| serde_json::from_str::<String>(&raw).unwrap_or(raw));
+        if raw.as_deref().is_some_and(locked) {
             return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
         }
     }
     Ok(())
+}
+
+/// Whether a stored body refuses a request's write: its `network` is widened, or native cannot
+/// read it. Python accepts the write when it reads such a body as not widened, or cannot read
+/// it either.
+fn locked(stored: &str) -> bool {
+    match serde_json::from_str(stored) {
+        Ok(Value::Object(body)) => widened(&body),
+        Ok(_) => false,
+        Err(_) => true,
+    }
 }
 
 /// Python's `body.get("network", "none") != "none"` (`agents.py:70-80`).
