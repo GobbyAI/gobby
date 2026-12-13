@@ -43,6 +43,7 @@ gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger",
 # Transcript evidence reuses SES-3A/3B readers and the validation classifier (RULE-1H pair 6-7).
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
+gobby-tasks = { path = "../gtasks" }
 # The agent definition model validates stored step workflows.
 gobby-templates = { path = "../gtpl" }
 # The native driver's per-session FIFO slot and deadline (coordinator ruling ea7c8e37).

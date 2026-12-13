@@ -7,7 +7,7 @@ mod support;
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_workflows::engine::driver::DriverError;
-use gobby_workflows::engine::step_reads::{active_step, bound_task};
+use gobby_workflows::engine::step_reads::{active_step, bound_task, task_id};
 use gobby_workflows::engine::step_tools::{ActiveStep, BoundTask, StepRules, ToolList};
 use serde_json::{Map, Value, json};
 use step_state_fixtures::seed_step_fixture;
@@ -468,5 +468,81 @@ fn bound_task_is_the_newest_active_runs_task() {
                 Ok(None),
             ]
         );
+    });
+}
+
+/// step_tool_input.py:50-63, projects.py:614-619, tasks/_id.py:36-115.
+#[test]
+fn task_id_resolves_a_short_reference_in_a_live_project() {
+    const OTHER_PROJECT: Uuid = Uuid::from_u128(46);
+    const OTHER_TASK: Uuid = Uuid::from_u128(52);
+    with_seat(async |pool| {
+        let client = pool.get().await.expect("fixture client");
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'other-fixture')",
+                &[&OTHER_PROJECT.to_string()],
+            )
+            .await
+            .expect("seed the other project");
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, path_cache)
+                 VALUES ($1::text::uuid, $2::text::uuid, 'fixture', 40, '7.40'),
+                        ($3::text::uuid, $4::text::uuid, 'other fixture', 40, '7.40')",
+                &[
+                    &OPEN_TASK.to_string(),
+                    &PROJECT.to_string(),
+                    &OTHER_TASK.to_string(),
+                    &OTHER_PROJECT.to_string(),
+                ],
+            )
+            .await
+            .expect("seed the tasks");
+        let resolve = async |reference: &str, project: &str| {
+            let read: Result<Result<Option<String>, DriverError>, TransactionError> = pool
+                .transaction(None, async |txn| Ok(task_id(txn, reference, project).await))
+                .await;
+            read.expect("the read's transaction commits")
+        };
+        let (here, unknown) = (PROJECT.to_string(), Uuid::from_u128(99).to_string());
+        let upper = here.to_uppercase();
+        let (own, other) = (Some(OPEN_TASK), Some(OTHER_TASK));
+        let mut wrong = Vec::new();
+        for (reference, project, expected) in [
+            ("#40", here.as_str(), own),
+            ("40", &here, own),
+            ("7.40", &here, own),
+            ("step-fixture#40", &here, own),
+            ("#40", "step-fixture", own),
+            ("#40", &upper, own),
+            ("#40", "other-fixture", other),
+            ("other-fixture#40", &here, None),
+            ("#41", &here, None),
+            ("7.41", &here, None),
+            ("#0", &here, None),
+            ("#x", &here, None),
+            ("#40", "absent-fixture", None),
+            ("#40", &unknown, None),
+        ] {
+            let answer = resolve(reference, project).await;
+            if answer != Ok(expected.map(|id| id.to_string())) {
+                wrong.push(format!("{reference} in {project}: {answer:?}"));
+            }
+        }
+        client
+            .execute(
+                "UPDATE projects SET deleted_at = now() WHERE id = $1::text::uuid",
+                &[&here],
+            )
+            .await
+            .expect("delete the project");
+        for project in [here.as_str(), "step-fixture"] {
+            let answer = resolve("#40", project).await;
+            if answer != Ok(None) {
+                wrong.push(format!("#40 in the deleted {project}: {answer:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     });
 }

@@ -1148,6 +1148,42 @@ fn before_handler_condition_decides() {
     assert_answers(rows);
 }
 
+/// safe_evaluator.py:685-698: a handler's condition calls the helpers the rule pass answers itself.
+/// A handler has no event, so no tool outcome is known and none failed.
+#[test]
+fn before_handler_condition_calls_the_rule_pass_helpers() {
+    let block = |when: &str| erase(json!([{"when": when, "action": "block"}]));
+    assert_answers(vec![
+        (block("not tool_call_failed()"), stopped_by_default(&[])),
+        (block("tool_call_failed()"), ADMIT),
+    ]);
+}
+
+/// A handler's condition cannot call `write_paths_match`: a block handler runs and a write is
+/// skipped. Python answers the calls without event data (condition_helpers_paths.py:74-99).
+#[test]
+fn before_handler_condition_cannot_match_write_paths() {
+    let mut rows = Vec::new();
+    for (event, path, pattern) in [
+        ("{}", "/synthetic/docs/a.md", "/synthetic/docs/.*"),
+        ("{}", "/synthetic/docs/a.md", "/synthetic/other/.*"),
+        ("{}", "docs/a.md", "/synthetic/docs/.*"),
+        ("{}", "/synthetic/docs/a.md", "./docs/.*"),
+        ("event.data", "/synthetic/docs/a.md", "/synthetic/docs/.*"),
+    ] {
+        let when = format!("write_paths_match({event}, {{'file_path': '{path}'}}, '{pattern}')");
+        rows.push((
+            erase(json!([{"when": when, "action": "block"}])),
+            stopped_by_default(&[]),
+        ));
+        rows.push((
+            erase(json!([{"when": when, "variable": "sample_note", "value": 1}])),
+            ADMIT,
+        ));
+    }
+    assert_answers(rows);
+}
+
 /// A `notes:erase` call in a session that loaded the `sewing` skill and its `hems` reference.
 fn sewing(handlers: Value) -> Call {
     let mut call = erase(handlers);
@@ -1416,7 +1452,7 @@ fn before_handler_reads_a_short_task_reference_as_its_task() {
     let unread = || no_task_read(HelperError::Deadline);
     let (task, sent) = (json!(TASK.to_string()), json!("#7"));
     let mut rows = Vec::new();
-    for reference in ["#7", "7", "3.7"] {
+    for reference in ["#7", "7", "3.7", "harbor#7"] {
         rows.push((
             task_call(&json!(reference), plain()),
             saw(TASK_TOOL, task.clone()),
@@ -1441,7 +1477,7 @@ fn before_handler_reads_a_short_task_reference_as_its_task() {
         task_call(&json!("#8"), plain()),
         saw(TASK_TOOL, json!("#8")),
     ));
-    for reference in [json!(TASK.to_string()), json!("harbor#7"), json!(7)] {
+    for reference in [json!(TASK.to_string()), json!(7)] {
         rows.push((task_call(&reference, unread()), saw(TASK_TOOL, reference)));
     }
     let elsewhere = proxied(
