@@ -129,9 +129,13 @@ impl Tools {
             }),
             ..ToolContext::default()
         };
-        self.runtime
+        let answer = self
+            .runtime
             .block_on(self.registry.call(SERVER, tool, context, arguments))
-            .unwrap_or_else(|error| panic!("{tool}: {error}"))
+            .unwrap_or_else(|error| panic!("{tool}: {error}"));
+        // A refused call exports nothing either, which the tests would read as a pass.
+        assert_ne!(answer["success"], false, "{tool}: {answer}");
+        answer
     }
 
     /// A live row.
@@ -163,9 +167,12 @@ impl Tools {
     }
 }
 
-/// A definition with `extra` keys on top.
+/// A definition with `extra` keys on top. The model requires the prompt and the selectors.
 fn definition(extra: Value) -> Value {
-    let mut definition = json!({"workflows": {"rule_selectors": {"include": [], "exclude": []}}});
+    let mut definition = json!({
+        "prompts": {"agent": "Synthetic agent prompt."},
+        "workflows": {"rule_selectors": {"include": [], "exclude": []}},
+    });
     if let Value::Object(extra) = extra {
         for (key, value) in extra {
             definition[key] = value;
@@ -332,10 +339,10 @@ fn definition_writes_export_the_stored_row_to_the_project_or_the_home() {
     assert_eq!(text(&in_project), yaml("variables"));
 
     // Nothing below writes a file: a toggle, a step call that only reads, an empty
-    // destination, and a project inside the Gobby source tree (`utils/dev.py:43-85`).
+    // destination, and a project inside the Gobby source tree (`utils/dev.py:43-85`). The
+    // marker folder alone makes a source tree; Python also asks for the project file.
     let source = tools.project("source");
     fs::create_dir_all(source.join("src/gobby/install/shared")).expect("the source marker");
-    fs::write(source.join("pyproject.toml"), "name = \"gobby\"\n").expect("the project file");
     let inside = source.join("src");
     fs::remove_file(&in_project).expect("remove the project's export");
     fs::remove_file(&in_home).expect("remove the home's export");
@@ -362,6 +369,7 @@ fn definition_writes_export_the_stored_row_to_the_project_or_the_home() {
 
     // The project file alone does not make a source tree.
     fs::remove_dir(source.join("src/gobby/install/shared")).expect("drop the marker");
+    fs::write(source.join("pyproject.toml"), "name = \"gobby\"\n").expect("the project file");
     tools.call(
         "update_agent_rules",
         json!({"name": name, "project_path": inside}),
