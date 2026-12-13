@@ -11,8 +11,12 @@ fn embedded_variable_lookup_uses_last_sorted_yaml_and_hashes_only_projection() {
             b"variables: {fixture-order: {value: 1}}",
         ),
         (
+            "workflows/variables/nested.yaml",
+            b"variables: {fixture-path-order: {value: 1}}",
+        ),
+        (
             "workflows/variables/nested/b.yaml",
-            "tags: [fixture-tag]\nvariables:\n  fixture-order:\n    value: {z: 2, a: [café, true]}\n    description: é\n    enabled: false\n"
+            "tags: [fixture-tag]\nvariables:\n  fixture-order:\n    value: {z: 2, a: [café, true]}\n    description: é\n    enabled: false\n  fixture-path-order: {value: 2}\n"
                 .as_bytes(),
         ),
         (
@@ -34,6 +38,10 @@ fn embedded_variable_lookup_uses_last_sorted_yaml_and_hashes_only_projection() {
     );
     assert!(variable_template_from(&ASSETS, "Fixture-order").is_none());
     assert!(variable_template_from(&ASSETS, "fixture-order-extra").is_none());
+
+    // Python orders "nested/b.yaml" before its sibling "nested.yaml".
+    let found = variable_template_from(&ASSETS, "fixture-path-order").expect("embedded variable");
+    assert_eq!(found.default_value, json!(1));
 }
 
 #[test]
