@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::ports::DefinitionCapabilities;
-use crate::step_instances::step_policy;
+use crate::step_instances::{snapshot_workflow, step_policy};
 use crate::store::session_row;
 
 const AGENT_TYPE: &str = "_agent_type";
@@ -219,7 +219,18 @@ pub async fn step_variables(
     Ok(Some(variables))
 }
 
+/// Why a step variable write was rolled back.
+#[derive(Debug, thiserror::Error)]
+enum StepWriteError {
+    #[error(transparent)]
+    Storage(#[from] TransactionError),
+    #[error("the stored step snapshot does not validate")]
+    RefusedSnapshot,
+}
+
 /// Writes one variable for `caller`. The answer is Python's tool result, refusals included.
+/// A step write under a refused snapshot stores nothing and answers an `Internal` error, where
+/// Python's tool raises.
 pub async fn set_variable(
     pool: &Pool,
     definitions: &dyn DefinitionCapabilities,
@@ -256,20 +267,33 @@ pub async fn set_variable(
             let updated = pool
                 .transaction(
                     Some(&StepInstanceMutation(target)),
-                    async |txn| -> Result<_, TransactionError> {
-                        txn.execute(
-                            "UPDATE agent_step_instances
-                             SET variables = COALESCE(variables, '{}'::jsonb) || $1,
-                                 updated_at = $2
-                             WHERE session_id = $3",
-                            &[&Value::Object(updates), &Utc::now(), &target],
-                        )
-                        .await
+                    async |txn| -> Result<_, StepWriteError> {
+                        let row = txn
+                            .query_opt(
+                                "UPDATE agent_step_instances
+                                 SET variables = COALESCE(variables, '{}'::jsonb) || $1,
+                                     updated_at = $2
+                                 WHERE session_id = $3
+                                 RETURNING snapshot_json",
+                                &[&Value::Object(updates), &Utc::now(), &target],
+                            )
+                            .await?;
+                        let Some(row) = row else {
+                            return Ok(false);
+                        };
+                        if snapshot_workflow(&row.get(0)).is_none() {
+                            tracing::warn!(
+                                session_id = %target,
+                                "Refusing a step variable write under an invalid step instance snapshot"
+                            );
+                            return Err(StepWriteError::RefusedSnapshot);
+                        }
+                        Ok(true)
                     },
                 )
                 .await
                 .map_err(DomainError::internal)?;
-            if updated == 0 {
+            if !updated {
                 return Ok(failure("No agent-step instance found for session"));
             }
             Ok(json!({"success": true, "value": value, "scope": "step"}))

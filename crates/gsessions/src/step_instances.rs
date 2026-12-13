@@ -97,7 +97,7 @@ fn validated(definition: Value) -> Option<Value> {
 
 /// A snapshot is stored without its definition, so a minimal one holds it. A snapshot stored as
 /// JSON text is read too.
-fn snapshot_workflow(stored: &Value) -> Option<Value> {
+pub(crate) fn snapshot_workflow(stored: &Value) -> Option<Value> {
     let stored = match stored {
         Value::String(text) => serde_json::from_str(text).ok()?,
         stored => stored.clone(),
