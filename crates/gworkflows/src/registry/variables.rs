@@ -123,7 +123,9 @@ fn definition(row: &DefinitionRow) -> Value {
 }
 
 pub mod test_support {
-    //! Direct access to mutation contracts for the isolated replay harness.
+    //! Direct access to variable contracts for the isolated replay harness.
+    use gobby_templates::sync::variables::EmbeddedVariableTemplate;
+
     use super::*;
 
     fn reply(result: Result<DefinitionRow, Failure>, selector: &str) -> (u16, Value) {
@@ -142,6 +144,29 @@ pub mod test_support {
     /// Exercise field presence and reserved-name admission without binding S10.
     pub async fn update_variable(pool: &Pool, selector: &str, body: Value) -> (u16, Value) {
         reply(update(pool, selector, body).await, selector)
+    }
+
+    /// Exercise template restore before binding the HTTP route.
+    pub async fn restore_variable(
+        _pool: &Pool,
+        _selector: &str,
+        _lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
+    ) -> (u16, Value) {
+        (501, json!({"detail": "Variable restore is unavailable"}))
+    }
+
+    /// Exercise template annotation before binding the HTTP list route.
+    pub async fn list_variable_definitions(
+        _pool: &Pool,
+        _project: Option<&str>,
+        _enabled: Option<bool>,
+        _include_deleted: bool,
+        _lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
+    ) -> (u16, Value) {
+        (
+            501,
+            json!({"detail": "Variable definitions are unavailable"}),
+        )
     }
 
     /// Exercise tombstone cleanup and publication without binding S16.
