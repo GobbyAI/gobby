@@ -5,6 +5,7 @@ use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::refs::{SessionReference, resolve_session_ref};
 use gobby_sessions::stop;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_sessions::variables::effective_agent_role;
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord,
@@ -93,8 +94,17 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         unavailable()
     }
 
-    fn role<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<Value>> {
-        unavailable()
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<Value>> {
+        Box::pin(async move {
+            let session_id = Uuid::parse_str(session_id).map_err(|_| HelperError::Seam)?;
+            let project_id = match self.scope {
+                ProjectScope::Unconfined => None,
+                ProjectScope::Confined(project) => Some(project),
+            };
+            effective_agent_role(self.pool, session_id, project_id)
+                .await
+                .map_err(|_| HelperError::Seam)
+        })
     }
 
     fn live_terminal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
