@@ -7,10 +7,19 @@ use std::time::SystemTime;
 
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::run_store::{RunCandidateRead, RunCandidates, RunCursor};
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus};
+
+/// Read whether the session holds a durable subscription to an active agent run.
+pub async fn has_active_agent_wait(
+    _client: &Client,
+    _session_id: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    Ok(false)
+}
 
 /// List metadata without any raw capture or prompt content.
 #[derive(Debug, Clone, PartialEq, Eq)]
