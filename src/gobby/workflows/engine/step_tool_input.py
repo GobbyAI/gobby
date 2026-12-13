@@ -45,7 +45,7 @@ def step_tool_input(
         or not isinstance(task_ref, str)
     ):
         return arguments
-    if not (task_ref.startswith("#") or task_ref.isdigit() or "." in task_ref):
+    if not ("#" in task_ref or task_ref.isdigit() or "." in task_ref):
         return arguments
     context = get_project_context()
     project_ref = tool_input.get("project_id") or (context or {}).get("id") or project_id

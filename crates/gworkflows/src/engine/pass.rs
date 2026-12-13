@@ -1,13 +1,16 @@
 //! The rule pass driver (`_run_rule_loop_pass` and `_assemble_response`): selection, rule and
 //! effect conditions, block gates, effect application and the assembled response.
 //!
-//! The caller supplies the verified project, the tool classes and the helper host (RULE-1H's
-//! path, session and workspace helpers); the pass constructs none of them.
+//! The caller supplies the verified project, tool classes, checkout reads and helper host.
+
+use std::time::Instant;
 
 use serde_json::{Map, Value as Json, json};
 use uuid::Uuid;
 
-use crate::condition::helpers::{self, assistant_response::assistant_response_text};
+use crate::condition::helpers::{
+    self, CHECKOUT_WRITE_PATHS_MATCH, assistant_response::assistant_response_text,
+};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
@@ -15,7 +18,7 @@ use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
-use crate::templates::{RenderError, TemplateMode};
+use crate::templates::RenderError;
 
 use super::PassError;
 use super::compiled::{
@@ -136,8 +139,18 @@ pub struct PassOutcome {
     pub proxy_hooks: Vec<DeferredProxyHook>,
     /// The rendered denials with their delivery metadata, in gate order.
     pub gates: Vec<BlockGate>,
-    /// Rules whose block gate this pass set, in evaluation order.
-    pub gated: Vec<Uuid>,
+}
+
+pub(super) struct AllowEvaluation {
+    pub(super) rule_name: String,
+    pub(super) latency_ms: f64,
+}
+
+/// Which effects one rule loop runs. The post-rewrite replay runs block effects only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassMode {
+    Full,
+    BlockEffectsOnly,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -162,7 +175,7 @@ impl PassDriver {
     /// Run the pass. The event data is first normalized with the caller's checkout reads, so
     /// provider field names (`function_name`, `toolArgs`, ...) reach rules as their canonical
     /// fields; a normalization failure fails the pass closed.
-    pub async fn evaluate<S: CompiledRuleSource, B: NodeCheckoutBackend>(
+    pub async fn evaluate<S: CompiledRuleSource, B: NodeCheckoutBackend + Send>(
         &self,
         source: &S,
         input: &PassInput<'_>,
@@ -175,28 +188,39 @@ impl PassDriver {
             data: &data,
             ..*input
         };
-        self.evaluate_normalized(source, input).await
+        self.evaluate_normalized(source, input, reads, PassMode::Full, None)
+            .await
     }
 
-    pub(super) async fn evaluate_normalized<S: CompiledRuleSource>(
+    pub(super) async fn evaluate_normalized<
+        S: CompiledRuleSource,
+        B: NodeCheckoutBackend + Send,
+    >(
         &self,
         source: &S,
         input: &PassInput<'_>,
+        reads: &mut CheckoutReads<'_, B>,
+        mode: PassMode,
+        mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
         let load = self.load(source, input.event, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
             input,
+            reads,
+            mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
-            gated: Vec::new(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
         for rule in load.rules.iter() {
-            if run.rule_applies(rule, &mut gates).await? {
+            if run
+                .rule_applies(rule, &mut gates, allow_evaluations.as_deref_mut())
+                .await?
+            {
                 matched.push(rule.id);
             }
         }
@@ -204,22 +228,24 @@ impl PassDriver {
     }
 }
 
-pub(super) struct Run<'p, 'i> {
+pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
     rules: &'p CompiledRules,
     input: &'p PassInput<'i>,
+    reads: &'p mut CheckoutReads<'c, B>,
+    mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
-    gated: Vec<Uuid>,
 }
 
-impl Run<'_, '_> {
+impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
     /// One rule through the loop; true when it applied an effect or blocked.
     async fn rule_applies(
         &mut self,
         rule: &CompiledRule,
         gates: &mut Vec<BlockGate>,
+        allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<bool, PassError> {
         let data = self.input.data;
         if !selected(
@@ -239,20 +265,21 @@ impl Run<'_, '_> {
         if !self.condition(rule.when.as_ref(), fail_closed).await? {
             return Ok(false);
         }
-        if !gates.is_empty() {
-            // A gate is already set: only this rule's block effects can still contribute.
+        let replay = self.mode == PassMode::BlockEffectsOnly;
+        if replay || !gates.is_empty() {
             for effect in rule.effects.iter().filter(|effect| is_block(effect)) {
                 if effect_matches_event(effect, data)
                     && self.condition(effect.when.as_ref(), true).await?
                 {
-                    // evaluation.py:778-783: a later inline gate carries no delivery metadata.
-                    gates.push(self.gate(rule, effect, false)?);
-                    self.gated.push(rule.id);
+                    // The replay keeps effect metadata. A later inline gate in a full pass
+                    // carries no delivery metadata (evaluation.py:778-783).
+                    gates.push(self.gate(rule, effect, replay).await?);
                     return Ok(true);
                 }
             }
             return Ok(false);
         }
+        let started = allow_evaluations.as_ref().map(|_| Instant::now());
         let mut applied = false;
         let mut deferred = None;
         for effect in &rule.effects {
@@ -272,9 +299,14 @@ impl Run<'_, '_> {
             }
         }
         if let Some(effect) = deferred {
-            gates.push(self.gate(rule, effect, true)?);
-            self.gated.push(rule.id);
+            gates.push(self.gate(rule, effect, true).await?);
             applied = true;
+        } else if let Some((evaluations, started)) = allow_evaluations.zip(started) {
+            // Telemetry records evaluated rules even when all effect conditions miss.
+            evaluations.push(AllowEvaluation {
+                rule_name: rule.name.clone(),
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
         }
         Ok(applied)
     }
@@ -308,20 +340,19 @@ impl Run<'_, '_> {
             eager_changes: self.eager_changes,
             proxy_hooks: Vec::new(),
             gates,
-            gated: self.gated,
         }
     }
 
     /// One rendered denial (evaluation.py:676-684, 778-783, 799-807). `delivery` carries the
     /// effect's acknowledgement, delivery and recovery metadata; a later inline gate has none.
-    fn gate(
-        &self,
+    async fn gate(
+        &mut self,
         rule: &CompiledRule,
         effect: &CompiledEffect,
         delivery: bool,
     ) -> Result<BlockGate, PassError> {
         let mut reason = match &effect.effect.reason {
-            Some(reason) => self.render(reason)?,
+            Some(reason) => self.render(reason).await?,
             None => OMITTED_REASON.to_owned(),
         };
         if let Some(refusal) = &rule.refused {
@@ -349,7 +380,7 @@ impl Run<'_, '_> {
     /// A rule or effect condition. An absent condition holds; a failed one holds only when
     /// `fail_closed`; a deadline or cancellation ends the pass.
     pub(super) async fn condition(
-        &self,
+        &mut self,
         condition: Option<&CompiledCondition>,
         fail_closed: bool,
     ) -> Result<bool, PassError> {
@@ -369,7 +400,7 @@ impl Run<'_, '_> {
     }
 
     /// Evaluate an expression the pass compiles at run time (`set_variable` values).
-    pub(super) async fn expression(&self, source: &str) -> Result<Option<Json>, PassError> {
+    pub(super) async fn expression(&mut self, source: &str) -> Result<Option<Json>, PassError> {
         let Ok(condition) = self.rules.compile_condition(source) else {
             return Ok(None);
         };
@@ -383,27 +414,31 @@ impl Run<'_, '_> {
     }
 
     async fn evaluate(
-        &self,
+        &mut self,
         condition: &crate::condition::Condition,
     ) -> Result<Value, ConditionError> {
-        let mut scope = PassScope {
+        condition.evaluate(&mut self.scope()).await
+    }
+
+    fn scope(&mut self) -> PassScope<'_, 'i, 'c, B> {
+        PassScope {
             input: self.input,
             variables: &self.variables,
-        };
-        condition.evaluate(&mut scope).await
+            reads: self.reads,
+        }
     }
 
     /// Render a rule template; text without template syntax is returned as is. A render
     /// failure other than a deadline yields the source text, as the rule environment does.
-    pub(super) fn render(&self, source: &str) -> Result<String, PassError> {
+    pub(super) async fn render(&mut self, source: &str) -> Result<String, PassError> {
         if !source.contains("{{") && !source.contains("{%") {
             return Ok(source.to_owned());
         }
         let context = context_map(self.input, &self.variables);
-        match self
-            .rules
-            .templates()
-            .render(TemplateMode::Rule, source, &context)
+        let templates = self.rules.shared_templates();
+        match templates
+            .render_rule_with_scope(source, context, &mut self.scope())
+            .await
         {
             Ok(text) => Ok(text),
             Err(RenderError::DeadlineExceeded) => Err(PassError::DeadlineExceeded),
@@ -463,9 +498,10 @@ fn named(input: &PassInput<'_>, variables: &Map<String, Json>, name: &str) -> Op
     })
 }
 
-struct PassScope<'s, 'i> {
+struct PassScope<'s, 'i, 'c, B: NodeCheckoutBackend> {
     input: &'s PassInput<'i>,
     variables: &'s Map<String, Json>,
+    reads: &'s mut CheckoutReads<'c, B>,
 }
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
@@ -483,28 +519,31 @@ const HAS_OPEN_TOOL_ERROR: &str = "has_open_tool_error";
 const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
 const TOOL_CALL_FAILED: &str = "tool_call_failed";
 
-impl Scope for PassScope<'_, '_> {
+impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
         let json = named(self.input, self.variables, name)?;
         Value::from_json(&json).ok()
     }
 
     fn has_function(&self, name: &str) -> bool {
-        name == IS_OPERATOR_TOOL
-            || name == ASSISTANT_RESPONSE_MATCHES_ANY
-            || name == SKILL_LOADED
-            || name == CONTEXT_INSTRUCTIONS
-            || name == FIRST_UNLOADED_INSTRUCTION
-            || name == MISSING_CLAIMED_TASK_EXTRA_SKILLS
-            || name == TIME_IN_WINDOWS
-            || name == MCP_CALLED
-            || name == MCP_RESULT_IS_NULL
-            || name == MCP_FAILED
-            || name == MCP_RESULT_HAS
-            || name == HAS_OPEN_TOOL_ERROR
-            || name == TOOL_CALL_SUCCEEDED
-            || name == TOOL_CALL_FAILED
-            || self.input.host.has_function(name)
+        matches!(
+            name,
+            IS_OPERATOR_TOOL
+                | ASSISTANT_RESPONSE_MATCHES_ANY
+                | CHECKOUT_WRITE_PATHS_MATCH
+                | SKILL_LOADED
+                | CONTEXT_INSTRUCTIONS
+                | FIRST_UNLOADED_INSTRUCTION
+                | MISSING_CLAIMED_TASK_EXTRA_SKILLS
+                | TIME_IN_WINDOWS
+                | MCP_CALLED
+                | MCP_RESULT_IS_NULL
+                | MCP_FAILED
+                | MCP_RESULT_HAS
+                | HAS_OPEN_TOOL_ERROR
+                | TOOL_CALL_SUCCEEDED
+                | TOOL_CALL_FAILED
+        ) || self.input.host.has_function(name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
@@ -544,6 +583,14 @@ impl Scope for PassScope<'_, '_> {
                     &Json::Object(self.variables.clone()),
                 );
                 helpers::assistant_response_matches_any(&text, &args)
+            }
+            CHECKOUT_WRITE_PATHS_MATCH if !self.input.host.has_function(name) => {
+                helpers::call_checkout_write_paths_match(
+                    self.reads,
+                    self.input.project_id,
+                    self.input.project_path,
+                    &args,
+                )
             }
             _ => {
                 let context = HelperContext {

@@ -246,7 +246,6 @@ pub fn pass(
         eager_changes: Map::new(),
         proxy_hooks,
         gates,
-        gated: Vec::new(),
     }
 }
 
@@ -260,7 +259,6 @@ pub fn replay(gates: Vec<BlockGate>) -> PassOutcome {
         eager_changes: Map::new(),
         proxy_hooks: Vec::new(),
         gates,
-        gated: Vec::new(),
     }
 }
 
