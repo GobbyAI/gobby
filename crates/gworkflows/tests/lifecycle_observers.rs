@@ -7172,3 +7172,424 @@ async fn lifecycle_observed_claim_id_born_passing_controls() {
     ];
     assert_eq!(observed, expected);
 }
+
+// Red 12a. The driver prepares one copy of the event before its observers, enforcement and
+// pass read it (workflows/hooks.py:316-325, engine/core.py:259-278).
+mod event_preparation {
+    use super::*;
+    use std::sync::Mutex;
+
+    use driver_cases::{Admission, PassMode, PassRunner, Probe, input, note_row};
+    use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+    use gobby_workflows::definitions::StoredRule;
+    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, RuleDriver};
+    use gobby_workflows::engine::pass::PassOutcome;
+    use gobby_workflows::engine::tool_class::ToolClassPolicy;
+    use gobby_workflows::event::{HookEvent, SessionSource};
+    use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
+    use lifecycle_fixtures::Observers;
+    use lifecycle_rewrite::{EnforcementCall, RecordingEnforcement, Seams};
+    use observer_reads::event;
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    const SESSION: Uuid = Uuid::from_u128(520);
+    const MACHINE: Uuid = Uuid::from_u128(521);
+    const SESSION_KEY: &str = "_platform_session_id";
+    const BYPASS: &str = "_compact_turn_end_bypass_pending";
+
+    /// Keeps each event an observer receives. It changes nothing.
+    #[derive(Default)]
+    struct SeenEvents(Mutex<Vec<HookEvent>>);
+
+    impl SeenEvents {
+        fn events(&self) -> Vec<HookEvent> {
+            self.0.lock().expect("fixture events").clone()
+        }
+    }
+
+    impl Observers for SeenEvents {
+        fn observe<'a>(
+            &'a self,
+            _kind: Kind,
+            event: &'a HookEvent,
+            _variables: &'a Map<String, Value>,
+            _session_id: Option<Uuid>,
+        ) -> BoxFut<'a, ObserverResult> {
+            self.0.lock().expect("fixture events").push(event.clone());
+            Box::pin(async { ObserverResult::Unchanged })
+        }
+    }
+
+    /// Every node read fails, so the event cannot be normalized.
+    struct ClosedNode;
+
+    impl NodeCheckoutBackend for ClosedNode {
+        fn read(&mut self, _: Uuid, _: NodeRequest) -> Result<NodeReply, NodeReadError> {
+            Err(NodeReadError::TransportClosed)
+        }
+    }
+
+    async fn drive(
+        rows: Vec<StoredRule>,
+        seams: Seams,
+        hook: &mut HookEvent,
+        session_id: Option<Uuid>,
+        checkout_origin: EpochScope,
+    ) -> Result<DriverOutcome, DriverError> {
+        let driver = driver_cases::subject(
+            rows,
+            Arc::new(Probe::default()),
+            Arc::new(lifecycle_rewrite::subject(seams)),
+        )
+        .with_node_checkout(|| Box::new(ClosedNode));
+        let classes = ToolClassPolicy::default();
+        let mut admission = Admission(0);
+        driver
+            .evaluate(DriverInput {
+                checkout_origin,
+                ..input(hook, session_id, &classes, &mut admission)
+            })
+            .await
+    }
+
+    /// The event the first observer receives for one before-tool hook.
+    async fn observed(mut hook: HookEvent, session_id: Option<Uuid>) -> HookEvent {
+        let seen = Arc::new(SeenEvents::default());
+        let seams = Seams {
+            observers: seen.clone(),
+            ..Seams::default()
+        };
+        drive(Vec::new(), seams, &mut hook, session_id, EpochScope::Local)
+            .await
+            .expect("completed fixture event");
+        seen.events().remove(0)
+    }
+
+    fn tool(data: Value) -> HookEvent {
+        event(HookEventType::BeforeTool, SessionSource::Claude, data)
+    }
+
+    #[tokio::test]
+    async fn driver_fills_cwd_and_project_path_before_observers() {
+        // hooks.py:320 is a setdefault: the key is always there afterwards, and a value the
+        // payload sent stays, a null included.
+        for (cwd, data, expected) in [
+            (Some("/synthetic/a"), json!({}), json!("/synthetic/a")),
+            (Some(""), json!({}), json!("")),
+            (None, json!({}), Value::Null),
+            (
+                Some("/synthetic/a"),
+                json!({"cwd": "/synthetic/b"}),
+                json!("/synthetic/b"),
+            ),
+            (Some("/synthetic/a"), json!({"cwd": null}), Value::Null),
+        ] {
+            let mut hook = tool(data.clone());
+            hook.cwd = cwd.map(Into::into);
+            let seen = observed(hook, Some(SESSION)).await;
+            assert_eq!(seen.data.get("cwd"), Some(&expected), "{cwd:?} {data}");
+        }
+
+        // core.py:266-272: only a non-empty metadata string fills an absent key.
+        for (path, data, expected) in [
+            (
+                json!("/synthetic/p"),
+                json!({}),
+                Some(json!("/synthetic/p")),
+            ),
+            (json!(""), json!({}), None),
+            (json!(7), json!({}), None),
+            (
+                json!("/synthetic/p"),
+                json!({"project_path": null}),
+                Some(Value::Null),
+            ),
+        ] {
+            let mut hook = tool(data.clone());
+            hook.metadata.insert("project_path".into(), path.clone());
+            let seen = observed(hook, Some(SESSION)).await;
+            assert_eq!(
+                seen.data.get("project_path"),
+                expected.as_ref(),
+                "{path} {data}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn driver_writes_the_verified_session_id_into_metadata() {
+        // Python reads its session id from this key (hooks.py:302), so the two never differ
+        // there. The verified id replaces any value; with no verified id none is left.
+        let verified = json!(SESSION.to_string());
+        for (stored, session_id, expected) in [
+            (None, Some(SESSION), Some(&verified)),
+            (Some(json!("")), Some(SESSION), Some(&verified)),
+            (Some(Value::Null), Some(SESSION), Some(&verified)),
+            (Some(json!("fixture-other")), Some(SESSION), Some(&verified)),
+            (Some(json!("fixture-other")), None, None),
+        ] {
+            let mut hook = tool(json!({}));
+            hook.metadata
+                .insert("_mcp_proxy_duplicate_before_tool".into(), json!(true));
+            if let Some(stored) = &stored {
+                hook.metadata.insert(SESSION_KEY.into(), stored.clone());
+            }
+            let seen = observed(hook, session_id).await;
+            assert_eq!(seen.metadata.get(SESSION_KEY), expected, "{stored:?}");
+            assert_eq!(
+                seen.metadata.get("_mcp_proxy_duplicate_before_tool"),
+                Some(&json!(true))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_conditions_read_the_prepared_event() {
+        let row = |id, variable: &str, when: String| StoredRule {
+            id: Uuid::from_u128(id),
+            name: variable.into(),
+            definition: Some(json!({
+                "event": "before_tool",
+                "mandatory": true,
+                "when": when,
+                "effects": [{"type": "set_variable", "variable": variable, "value": true}],
+            })),
+            ..note_row()
+        };
+        let rows = vec![
+            row(
+                1,
+                "fixture_session",
+                format!("event.metadata.get('{SESSION_KEY}') == '{SESSION}'"),
+            ),
+            row(
+                2,
+                "fixture_cwd",
+                "event.data.get('cwd') == '/synthetic/a'".into(),
+            ),
+        ];
+        let mut hook = tool(json!({}));
+        hook.cwd = Some("/synthetic/a".into());
+        let outcome = drive(
+            rows,
+            Seams::default(),
+            &mut hook,
+            Some(SESSION),
+            EpochScope::Local,
+        )
+        .await
+        .expect("completed fixture pass");
+        let seen = json!(true);
+        assert_eq!(
+            ["fixture_session", "fixture_cwd"].map(|name| outcome.eager_changes.get(name)),
+            [Some(&seen), Some(&seen)]
+        );
+    }
+
+    #[tokio::test]
+    async fn enforcement_receives_the_prepared_data() {
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let seams = Seams {
+            enforcement: enforcement.clone(),
+            ..Seams::default()
+        };
+        let mut hook = tool(json!({"tool_name": "fixture_tool", "toolArgs": {"note": "sample"}}));
+        drive(
+            Vec::new(),
+            seams,
+            &mut hook,
+            Some(SESSION),
+            EpochScope::Local,
+        )
+        .await
+        .expect("completed fixture event");
+        let tool_input = json!({"note": "sample"});
+        assert_eq!(
+            enforcement.calls(),
+            [
+                EnforcementCall::Agent {
+                    tool_input: tool_input.clone(),
+                    base_merge_write: false,
+                },
+                EnforcementCall::Step { tool_input },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unprepared_event_reaches_no_reader() {
+        let seen = Arc::new(SeenEvents::default());
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let seams = Seams {
+            observers: seen.clone(),
+            enforcement: enforcement.clone(),
+            ..Seams::default()
+        };
+        let mut hook = tool(json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "git -C /synthetic/node/checkout merge --ff-only fixture"},
+        }));
+        hook.cwd = Some("/synthetic/node/checkout".into());
+        let result = drive(
+            Vec::new(),
+            seams,
+            &mut hook,
+            Some(SESSION),
+            EpochScope::Remote(MACHINE),
+        )
+        .await;
+        assert_eq!(result.err(), Some(DriverError::InputUnavailable));
+        // Enforcement runs before the pass, so no call here means no pass either.
+        assert_eq!((seen.events(), enforcement.calls()), (vec![], vec![]));
+    }
+
+    /// Records the `source` each pass reads. A Grok post-compact event has two triggers, which
+    /// the driver's own pass does not take yet.
+    #[derive(Default)]
+    struct SourcePass {
+        inner: ScriptedPass,
+        sources: Vec<Option<Value>>,
+    }
+
+    impl PassRunner for SourcePass {
+        fn evaluate<'a>(
+            &'a mut self,
+            triggers: &'a [RuleTriggerEvent],
+            data: &'a Map<String, Value>,
+            variables: &'a Map<String, Value>,
+            facts: &'a Map<String, Value>,
+            mode: PassMode,
+        ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+            self.sources.push(data.get("source").cloned());
+            self.inner.evaluate(triggers, data, variables, facts, mode)
+        }
+    }
+
+    async fn source_read(hook: &HookEvent) -> Result<Vec<Option<Value>>, DriverError> {
+        let variables = Map::new();
+        let mut pass = SourcePass::default();
+        driver_cases::DriverLifecycle::run(
+            &lifecycle_rewrite::subject(Seams::default()),
+            driver_cases::LifecycleContext {
+                event: hook,
+                session_id: Some(SESSION),
+                project: gobby_workflows::engine::driver::PassProject::GlobalOnly,
+                tool_classes: &ToolClassPolicy::default(),
+                variables: &variables,
+                can_rewrite_input: false,
+                is_spawned_agent: false,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                base_merge_write: false,
+            },
+            &mut pass,
+        )
+        .await?;
+        Ok(pass.sources)
+    }
+
+    // core.py:282-288.
+    #[tokio::test]
+    async fn grok_post_compact_source_reads_as_compact() {
+        use HookEventType::{PostCompact, SessionStart};
+        use SessionSource::{Claude, Grok};
+
+        let compact = json!({"source": "compact"});
+        for (kind, provider, data, expected) in [
+            (PostCompact, Grok, json!({}), &compact),
+            (PostCompact, Grok, json!({"source": "auto"}), &compact),
+            (PostCompact, Grok, json!({"source": null}), &compact),
+            (PostCompact, Grok, json!({"source": 7}), &compact),
+            (
+                PostCompact,
+                Grok,
+                json!({"source": "startup"}),
+                &json!({"source": "startup"}),
+            ),
+            (
+                PostCompact,
+                Grok,
+                json!({"source": "resume"}),
+                &json!({"source": "resume"}),
+            ),
+            (
+                PostCompact,
+                Grok,
+                json!({"source": "clear"}),
+                &json!({"source": "clear"}),
+            ),
+            (PostCompact, Grok, compact.clone(), &compact),
+            (
+                PostCompact,
+                Claude,
+                json!({"source": "auto"}),
+                &json!({"source": "auto"}),
+            ),
+            (
+                SessionStart,
+                Grok,
+                json!({"source": "auto"}),
+                &json!({"source": "auto"}),
+            ),
+        ] {
+            let sources = source_read(&event(kind, provider, data.clone()))
+                .await
+                .expect("completed fixture event");
+            assert_eq!(
+                sources,
+                [expected.get("source").cloned()],
+                "{kind:?} {provider:?} {data}"
+            );
+        }
+
+        // Python's set membership raises on an unhashable source, which fails the evaluation.
+        for source in [json!([]), json!({})] {
+            let hook = event(PostCompact, Grok, json!({"source": source}));
+            assert_eq!(
+                source_read(&hook).await,
+                Err(DriverError::InputUnavailable),
+                "{source}"
+            );
+        }
+    }
+
+    // event_utils.py:104-114 and core.py:302-303.
+    #[tokio::test]
+    async fn manual_compact_arms_the_turn_end_bypass() {
+        use HookEventType::{PostCompact, PreCompact};
+
+        for (kind, data, armed) in [
+            (PreCompact, json!({"trigger": "manual"}), true),
+            (PreCompact, json!({"trigger": "USER"}), true),
+            (PreCompact, json!({"trigger": "clear"}), true),
+            (PreCompact, json!({"trigger": "Compact"}), true),
+            (PreCompact, json!({"trigger": "compress"}), true),
+            (
+                PreCompact,
+                json!({"trigger": "auto", "custom_instructions": ""}),
+                true,
+            ),
+            (PreCompact, json!({"custom_instructions": false}), true),
+            (PreCompact, json!({"trigger": "auto"}), false),
+            (PreCompact, json!({"trigger": " manual"}), false),
+            (PreCompact, json!({"trigger": ["manual"]}), false),
+            (PreCompact, json!({"custom_instructions": null}), false),
+            (PreCompact, json!({}), false),
+            (PostCompact, json!({"trigger": "manual"}), false),
+        ] {
+            let outcome = run_case(
+                &lifecycle_rewrite::subject(Seams::default()),
+                &event(kind, SessionSource::Claude, data.clone()),
+                &Map::new(),
+                &mut ScriptedPass::default(),
+            )
+            .await
+            .expect("completed fixture compact");
+            assert_eq!(
+                outcome.eager_changes.get(BYPASS),
+                armed.then_some(&json!(true)),
+                "{kind:?} {data}"
+            );
+        }
+    }
+}
