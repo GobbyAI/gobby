@@ -4,6 +4,7 @@ use gobby_sessions::step_instances::{
     ActiveStepInstance, StepMetadata, StepWorkflowMetadata, StoredStepPolicy, active_step_instance,
     stored_step_policy,
 };
+use gobby_sessions::variables::step_variables;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -179,6 +180,78 @@ fn active_step_read_validates_the_whole_definition_and_the_snapshot() -> Result<
             answers.push((name, instance.map(|instance| instance.installed.is_some())));
         }
         assert_eq!(answers, rows.map(|(name, .., answer)| (name, answer)));
+        Ok(())
+    })
+}
+
+/// `src/gobby/workflows/step_instances.py:113-125`, `:160-176`, `:209-234`: only an accepted
+/// installed workflow gives defaults, and only to an enabled instance. A refused snapshot is no
+/// instance, enabled or not.
+#[test]
+fn step_variables_take_defaults_only_from_an_accepted_definition() -> Result<()> {
+    with_session("active", async |pool| {
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                r#"INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
+                                                     snapshot_json)
+                   VALUES (gen_random_uuid(), '{SESSION}', 'fixture-step-seat', 'wait', '{{}}');
+                   INSERT INTO agent_definitions (id, project_id, name, definition_json)
+                   VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-step-seat', '{{}}');
+                   INSERT INTO agent_step_workflows (id, agent_definition_id, variables_json,
+                                                     steps_json)
+                   SELECT gen_random_uuid(), id, '{{"shared":"installed","only":"installed"}}',
+                          '[{{"name":"wait"}}]'
+                   FROM agent_definitions WHERE name = 'fixture-step-seat';"#
+            ))
+            .await?;
+        let definition: Value = serde_json::from_str(VALID_DEFINITION)?;
+        let no_definition = json!({});
+        let steps = json!([{"name": "wait"}]);
+        let refused = json!([{"name": "wait", "allowed_tools": 7}]);
+        let snapshot = json!({"steps": steps, "variables": {"stale": "snapshot"}});
+        let refused_snapshot = json!({"steps": refused});
+        let stored = json!({"shared": "instance"});
+        let text = json!(stored.to_string());
+        let merged = json!({"shared": "instance", "only": "installed"});
+        let (merged, alone) = (Some(&merged), Some(&stored));
+        #[rustfmt::skip]
+        let rows = [
+            ("all valid", true, &definition, &steps, &snapshot, &stored, merged),
+            ("variables as text", true, &definition, &steps, &snapshot, &text, merged),
+            ("refused step", true, &definition, &refused, &snapshot, &stored, alone),
+            ("refused body", true, &no_definition, &steps, &snapshot, &stored, alone),
+            ("refused snapshot", true, &definition, &steps, &refused_snapshot, &stored, None),
+            ("disabled", false, &definition, &steps, &snapshot, &stored, alone),
+            ("disabled, refused snapshot", false, &definition, &steps, &refused_snapshot, &stored, None),
+        ];
+        let mut answers = Vec::new();
+        for (name, enabled, definition, steps, snapshot, variables, _) in rows {
+            client
+                .execute(
+                    "UPDATE agent_definitions SET definition_json = $1",
+                    &[definition],
+                )
+                .await?;
+            client
+                .execute("UPDATE agent_step_workflows SET steps_json = $1", &[steps])
+                .await?;
+            client
+                .execute(
+                    "UPDATE agent_step_instances
+                     SET enabled = $1, snapshot_json = $2, variables = $3",
+                    &[&enabled, snapshot, variables],
+                )
+                .await?;
+            let answer = pool
+                .transaction(None, async |txn| step_variables(txn, SESSION).await)
+                .await?;
+            answers.push((name, answer.map(Value::Object)));
+        }
+        assert_eq!(
+            answers,
+            rows.map(|(name, .., answer)| (name, answer.cloned()))
+        );
         Ok(())
     })
 }
