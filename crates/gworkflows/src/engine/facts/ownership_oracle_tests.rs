@@ -10,9 +10,10 @@ use time::{OffsetDateTime, UtcOffset};
 
 use super::super::FactReads;
 use super::super::reads::{
-    ClaimedTaskCarriers, OwnershipReadError, PathOwners, UnclaimedFoundWorkRow,
+    ClaimedTaskCarriers, FoundWorkAssistantRow, FoundWorkLinkedTask, OwnershipReadError,
+    PathOwners, UnclaimedFoundWorkRow,
 };
-use crate::engine::observers::Read;
+use crate::engine::observers::{Read, arm_time};
 use crate::seams::PathKind;
 
 #[derive(Deserialize)]
@@ -327,5 +328,78 @@ impl FactReads for FakeReads<'_> {
                 reply => panic!("invalid candidate read {reply}"),
             }
         })
+    }
+
+    fn found_work_assistant_row<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFut<'a, Read<FoundWorkAssistantRow>> {
+        Box::pin(async move {
+            scripted_found_work_read(self.next(json!(["assistant_row", session_id])), |row| {
+                let row =
+                    serde_json::from_value::<AssistantRow>(row).expect("scripted assistant row");
+                FoundWorkAssistantRow {
+                    last_assistant_content: row.last_assistant_content,
+                    handoff_markdown: row.handoff_markdown,
+                }
+            })
+        })
+    }
+
+    fn found_work_linked_tasks<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>> {
+        Box::pin(async move {
+            scripted_found_work_read(self.next(json!(["linked_tasks", session_id])), |rows| {
+                serde_json::from_value::<Vec<LinkedTaskRow>>(rows)
+                    .expect("scripted task links")
+                    .into_iter()
+                    .map(|row| FoundWorkLinkedTask {
+                        created_in_session_id: row.created_in_session_id,
+                        closed_in_session_id: row.closed_in_session_id,
+                        closed_at: row
+                            .closed_at
+                            .map(|at| arm_time(&at).expect("scripted close time")),
+                        labels: row.labels,
+                    })
+                    .collect()
+            })
+        })
+    }
+
+    fn confirm_found_work_shirk<'a>(
+        &'a self,
+        message: &'a str,
+        user_prompt: &'a str,
+    ) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async move {
+            scripted_found_work_read(
+                self.next(json!(["confirm", message, user_prompt])),
+                |reply| reply.as_bool().expect("scripted confirmation verdict"),
+            )
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct AssistantRow {
+    last_assistant_content: Option<String>,
+    handoff_markdown: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LinkedTaskRow {
+    created_in_session_id: Option<String>,
+    closed_in_session_id: Option<String>,
+    closed_at: Option<Value>,
+    labels: Vec<String>,
+}
+
+fn scripted_found_work_read<T>(reply: Value, decode: impl FnOnce(Value) -> T) -> Read<T> {
+    match reply.as_str() {
+        Some("missing") => Read::Missing,
+        Some("unavailable") => Read::Unavailable,
+        _ => Read::Available(decode(reply)),
     }
 }
