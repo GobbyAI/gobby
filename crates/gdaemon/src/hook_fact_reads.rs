@@ -7,12 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gobby_agents::checkout_reads::{clone_branch_owner, worktree_branch_owner};
+use gobby_agents::run_reads::has_active_agent_wait;
 use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::checkouts_for_machine;
+use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::variables::effective_agent_role;
+use gobby_tasks::detail::read_task_durable_stop_wait;
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::{FactReads, OwnershipReadError, PathOwners};
@@ -275,19 +278,54 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
         })
     }
 
-    fn active_coordination_wait_count<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<u64>> {
-        Box::pin(async { Read::Unavailable })
+    fn active_coordination_wait_count<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<u64>> {
+        Box::pin(async move {
+            if session_id.parse::<Uuid>().ok() != Some(self.session) {
+                return Read::Unavailable;
+            }
+            let Ok(client) = self.pool.get().await else {
+                return Read::Unavailable;
+            };
+            count_active_waits(&client, self.session)
+                .await
+                .map_or(Read::Unavailable, Read::Available)
+        })
     }
 
-    fn has_active_agent_wait<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Unavailable })
+    fn has_active_agent_wait<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async move {
+            if session_id.parse::<Uuid>().ok() != Some(self.session) {
+                return Read::Unavailable;
+            }
+            let Ok(client) = self.pool.get().await else {
+                return Read::Unavailable;
+            };
+            has_active_agent_wait(&client, self.session)
+                .await
+                .map_or(Read::Unavailable, Read::Available)
+        })
     }
 
     fn all_tasks_have_durable_stop_wait<'a>(
         &'a self,
-        _task_ids: &'a [&'a str],
+        task_ids: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            if task_ids.is_empty() {
+                return Read::Available(false);
+            }
+            let Ok(client) = self.pool.get().await else {
+                return Read::Unavailable;
+            };
+            for reference in task_ids {
+                match read_task_durable_stop_wait(&client, reference, self.project).await {
+                    Ok(Some(true)) => {}
+                    Ok(_) => return Read::Available(false),
+                    Err(_) => return Read::Unavailable,
+                }
+            }
+            Read::Available(true)
+        })
     }
 
     fn path_kinds<'a>(
