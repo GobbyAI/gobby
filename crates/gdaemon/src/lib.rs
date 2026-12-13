@@ -4,6 +4,7 @@
 
 pub mod admin_lifecycle;
 mod agent_tools;
+pub mod agent_workspaces;
 pub mod auth_family;
 mod casefold;
 pub mod cron_runtime;
