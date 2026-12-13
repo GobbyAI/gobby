@@ -124,10 +124,7 @@ async fn rule_authored_pattern_accepts_the_configured_cap() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn authored_admission_reports_diagnostics_without_publishing() -> Result<()> {
-    let fixture = Fixture::open().await?;
-    let mut revisions = fixture.watch_revisions().await?;
+fn rule_with_invalid_regex_and_over_cap_template() -> Value {
     let mut malformed = definition("synthetic-group");
     malformed["event"] = json!("before_tool");
     malformed["when"] = json!("assistant_response_matches_any(['('], regex=True)");
@@ -135,6 +132,14 @@ async fn authored_admission_reports_diagnostics_without_publishing() -> Result<(
         "{{{{ 'a' | regex_search('{}') }}}}",
         "a".repeat(2049)
     ));
+    malformed
+}
+
+#[tokio::test]
+async fn authored_admission_reports_diagnostics_without_publishing() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let malformed = rule_with_invalid_regex_and_over_cap_template();
     let before = stored(&fixture).await?;
     let create = fixture
         .send(
@@ -159,6 +164,14 @@ async fn authored_admission_reports_diagnostics_without_publishing() -> Result<(
     assert!(revisions.through_fence().await?.is_empty());
     assert!(fixture.frames().is_empty());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn authored_update_checks_incoming_body_cap_before_dry_run() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let malformed = rule_with_invalid_regex_and_over_cap_template();
     seed(
         &fixture,
         PROBE,
@@ -312,9 +325,6 @@ async fn expect_over_cap_without_publication(body: Value, field: &str) -> Result
 
 #[tokio::test]
 async fn regex_extraction_parser_failures_follow_field_use() -> Result<()> {
-    let fixture = Fixture::open().await?;
-    let mut revisions = fixture.watch_revisions().await?;
-    let before = stored(&fixture).await?;
     let waivers: Value = serde_json::from_str(include_str!(
         "../../../../tests/contracts/rule2/waivers_fixture.json"
     ))?;
@@ -329,60 +339,57 @@ async fn regex_extraction_parser_failures_follow_field_use() -> Result<()> {
         .as_str()
         .context("native syntax diagnostic")?;
     assert_eq!(syntax, "syntax");
-    for (label, field, source, path, reason) in [
-        (
-            "expression syntax",
-            "/when",
-            "assistant_response_matches_any(, regex=True)",
-            "when",
-            syntax,
-        ),
-        (
-            "expression tokenization",
-            "/when",
-            "assistant_response_matches_any(",
-            "when",
-            syntax,
-        ),
-        (
-            "template syntax",
-            "/effects/0/reason",
-            "{{ 'x' | regex_search( }}",
-            "effects.0.reason",
-            "template",
-        ),
-        (
-            "verbose regex",
-            "/effects/0/reason",
-            "{{ 'x' | regex_search('(?x) x') }}",
-            "effects.0.reason",
-            "verbose",
-        ),
-    ] {
-        let mut candidate = definition("synthetic-group");
-        *candidate
-            .pointer_mut(field)
-            .context("fixture target field")? = json!(source);
-        let reply = fixture
-            .send(
-                Method::POST,
-                RULES,
-                &json!({"name": PROBE, "definition": candidate}),
-                None,
-            )
-            .await?;
-        status(&reply, 400, label);
-        let diagnostic = reply.body["detail"].as_str().context("parser diagnostic")?;
-        assert!(diagnostic.contains(path), "{label}: {diagnostic}");
-        assert!(
-            diagnostic.to_ascii_lowercase().contains(reason),
-            "{label}: {diagnostic}"
-        );
-        assert_eq!(stored(&fixture).await?, before);
-        assert!(revisions.through_fence().await?.is_empty());
-        assert!(fixture.frames().is_empty());
-    }
+    expect_authored_refusal_without_publication(
+        "expression syntax",
+        "/when",
+        "when",
+        "assistant_response_matches_any(, regex=True)",
+        syntax,
+    )
+    .await
+}
 
+#[tokio::test]
+async fn regex_extraction_reports_tokenization_as_syntax() -> Result<()> {
+    expect_authored_refusal_without_publication(
+        "expression tokenization",
+        "/when",
+        "when",
+        "assistant_response_matches_any(",
+        "syntax",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn regex_extraction_reports_template_syntax() -> Result<()> {
+    expect_authored_refusal_without_publication(
+        "template syntax",
+        "/effects/0/reason",
+        "effects.0.reason",
+        "{{ 'x' | regex_search( }}",
+        "template",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn regex_extraction_refuses_verbose_patterns() -> Result<()> {
+    expect_authored_refusal_without_publication(
+        "verbose regex",
+        "/effects/0/reason",
+        "effects.0.reason",
+        "{{ 'x' | regex_search('(?x) x') }}",
+        "verbose",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn regex_extraction_refuses_unproved_executable_source() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let before = stored(&fixture).await?;
     let mut opaque = definition("synthetic-group");
     opaque["event"] = json!("before_tool");
     opaque["match"] = json!({"synthetic_extension": "assistant_response_matches_any("});
@@ -410,6 +417,14 @@ async fn regex_extraction_parser_failures_follow_field_use() -> Result<()> {
     assert!(revisions.through_fence().await?.is_empty());
     assert!(fixture.frames().is_empty());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn authored_admission_refuses_invalid_closure_applicability() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let before = stored(&fixture).await?;
     let mut closure = definition("synthetic-group");
     closure["attestation_shape"] = json!({
         "kinds": ["synthetic-evidence"],
@@ -441,6 +456,14 @@ async fn regex_extraction_parser_failures_follow_field_use() -> Result<()> {
     assert!(revisions.through_fence().await?.is_empty());
     assert!(fixture.frames().is_empty());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn authored_admission_refuses_nested_description() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let before = stored(&fixture).await?;
     // Python HTTP witness: test_python_rule_inert_metadata_shape in
     // tests/servers/routes/test_rules_routes.py.
     let description = "{{ 'x' | regex_search( }}";
@@ -460,6 +483,14 @@ async fn regex_extraction_parser_failures_follow_field_use() -> Result<()> {
     assert!(revisions.through_fence().await?.is_empty());
     assert!(fixture.frames().is_empty());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn authored_update_preserves_inert_metadata() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let description = "{{ 'x' | regex_search( }}";
+    let body = definition("synthetic-group");
     let reply = fixture
         .send(
             Method::POST,
