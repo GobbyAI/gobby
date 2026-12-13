@@ -31,10 +31,18 @@ use super::{DETAIL, HOST, PROJECT, UNWIRED, agent, peer, refused};
 use crate::admission_local::{BREAK_GLASS, CredentialHome};
 use crate::{common, fixture_database};
 
+#[path = "writes/edits.rs"]
+mod edits;
+#[path = "writes/patches.rs"]
+mod patches;
+#[path = "writes/regexes.rs"]
+mod regexes;
 #[path = "writes/requests.rs"]
 mod requests;
 #[path = "writes/steps.rs"]
 mod steps;
+#[path = "writes/strings.rs"]
+mod strings;
 
 const DEFINITIONS: &str = "/api/agents/definitions";
 
@@ -834,6 +842,22 @@ async fn definition_writes_refuse_non_operators_before_bodies_and_stay_unwired_w
             "{\"synthetic_field\": true}",
         ),
         (Method::POST, DEFINITIONS.to_owned(), "not json"),
+        (Method::PUT, format!("{DEFINITIONS}/{LIVE}"), "not json"),
+        (
+            Method::PATCH,
+            format!("{DEFINITIONS}/{LIVE}/rules"),
+            "not json",
+        ),
+        (
+            Method::PATCH,
+            format!("{DEFINITIONS}/{LIVE}/rule-selectors"),
+            "not json",
+        ),
+        (
+            Method::PATCH,
+            format!("{DEFINITIONS}/{LIVE}/variables"),
+            "not json",
+        ),
         (Method::DELETE, format!("{DEFINITIONS}/{LIVE}"), ""),
         (Method::POST, format!("{DEFINITIONS}/{LIVE}/restore"), ""),
         (

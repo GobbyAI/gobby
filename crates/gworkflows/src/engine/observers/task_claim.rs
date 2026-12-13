@@ -340,7 +340,7 @@ async fn remove_claimed_task(
 
 /// `_task_edited_files` (task_claim_state.py:165-173): each listed task's truthy entries as
 /// sorted unique text.
-fn task_edited_files(variables: &Map<String, Value>) -> Map<String, Value> {
+pub(in crate::engine) fn task_edited_files(variables: &Map<String, Value>) -> Map<String, Value> {
     let Some(Value::Object(raw)) = variables.get(EDITED_FILES) else {
         return Map::new();
     };
@@ -400,7 +400,7 @@ async fn task_edited_file_checkouts(
 
 /// `normalize_task_edited_path` (task_claim_state.py:138-145): a non-empty string, its
 /// backslashes as slashes, `posixpath.normpath`ed, and neither absolute nor leaving the root.
-fn normalize_task_edited_path(value: &Value) -> Option<String> {
+pub(in crate::engine) fn normalize_task_edited_path(value: &Value) -> Option<String> {
     let value = value.as_str().filter(|value| !value.is_empty())?;
     let path = posix_normpath(&value.replace('\\', "/"));
     if path == ".." || path.starts_with("../") || path.starts_with('/') {

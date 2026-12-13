@@ -4,26 +4,22 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
+use gobby_core::config::regex_cap::{self, KEY as REGEX_CAP_KEY};
 use gobby_core::postgres_pool::{Pool, Transaction as PoolTransaction, TransactionError};
 use serde_json::Value;
-use serde_json::value::RawValue;
 use tokio_postgres::{Error, Row};
 
 use super::BUNDLED_TAG;
 use super::revisions::{database_error, pool_database_error, touch_revision_in_pool};
-use crate::agent_model::python::{integer_text, lax_int, repr};
+use crate::agent_model::python::repr;
 
 const PROJECT_IMPORT_TAG: &str = "project-workflow-import";
-const REGEX_CAP_KEY: &str = "workflow.definition_regex_max_length";
-const DEFAULT_REGEX_CAP: usize = 2048;
 // An unchanged locked JSONB body need not be revalidated against a lowered cap.
 const SELECT_REGEX_CAP: &str = "SELECT (SELECT value FROM config_store WHERE key = $1)
     WHERE NOT EXISTS (
         SELECT 1 FROM rule_definitions
         WHERE id = $2::text::uuid AND definition_json IS NOT DISTINCT FROM $3::text::jsonb
     )";
-// The Python config reader uses json.loads and Pydantic's integer conversion.
-const PYTHON_MAX_INTEGER_DIGITS: usize = 4300;
 
 /// A rule publication and its ownership metadata.
 pub struct RuleWrite<'a> {
@@ -50,12 +46,14 @@ pub(super) enum Publication {
     Skipped,
 }
 
-/// A database failure or a rejected regex cap during rule publication.
+/// A database failure or a rejected regex cap during publication.
 #[derive(Debug)]
 pub enum PublishError {
     Database(Error),
     Pool(TransactionError),
     RegexCap(String),
+    /// The stored cap is not JSON.
+    CapNotJson,
 }
 
 impl From<Error> for PublishError {
@@ -77,6 +75,9 @@ impl fmt::Display for PublishError {
             Self::Pool(TransactionError::Server(error)) => f.write_str(&database_error(error)),
             Self::Pool(error) => error.fmt(f),
             Self::RegexCap(message) => f.write_str(message),
+            Self::CapNotJson => {
+                write!(f, "Invalid value for {REGEX_CAP_KEY}: invalid JSON value")
+            }
         }
     }
 }
@@ -95,7 +96,7 @@ impl std::error::Error for PublishError {
         match self {
             Self::Database(error) => Some(error),
             Self::Pool(error) => Some(error),
-            Self::RegexCap(_) => None,
+            Self::RegexCap(_) | Self::CapNotJson => None,
         }
     }
 }
@@ -288,7 +289,7 @@ pub async fn validate_regex_cap_in_pool(
     existing_id: Option<&str>,
     extract: &(dyn Fn(&str) -> Vec<String> + Sync),
 ) -> Result<(), PublishError> {
-    validate_regex_cap_with(rule, extract, async || {
+    validate_regex_cap_with(rule.name, &rule.definition.body, extract, async || {
         Ok(txn
             .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &existing_id, &body])
             .await?)
@@ -296,13 +297,35 @@ pub async fn validate_regex_cap_in_pool(
     .await
 }
 
+/// Reads the literal regexes a definition's string carries, in order. The daemon supplies it:
+/// the condition and template parsers are above this crate.
+pub type RegexExtractor = fn(&str) -> Vec<String>;
+
+/// Enforce the regex cap on a definition's body ahead of its write
+/// (`storage/definition_validation.py:12-28`), in the write's own transaction: its regex
+/// fields, and the regexes `extract` reads from its other strings.
+pub(crate) async fn validate_regex_cap(
+    txn: &PoolTransaction<'_>,
+    name: &str,
+    body: &Value,
+    extract: RegexExtractor,
+) -> Result<(), PublishError> {
+    validate_regex_cap_with(name, body, &extract, async || {
+        Ok(txn
+            .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &None::<&str>, &"null"])
+            .await?)
+    })
+    .await
+}
+
 async fn validate_regex_cap_with(
-    rule: &RuleWrite<'_>,
+    name: &str,
+    body: &Value,
     extract: &(dyn Fn(&str) -> Vec<String> + Sync),
     load_cap: impl AsyncFnOnce() -> Result<Option<Row>, PublishError>,
 ) -> Result<(), PublishError> {
     let mut patterns = Vec::new();
-    collect_regex_fields(&rule.definition.body, "", &mut patterns, extract);
+    collect_regex_fields(body, "", &mut patterns, extract);
     if patterns.is_empty() {
         return Ok(());
     }
@@ -312,65 +335,25 @@ async fn validate_regex_cap_with(
     };
     let raw: Option<String> = row.get(0);
     let cap = match raw {
-        None => DEFAULT_REGEX_CAP,
-        Some(raw) => parse_regex_cap(&raw).map_err(|reason| {
-            PublishError::RegexCap(format!("Invalid value for {REGEX_CAP_KEY}: {reason}"))
-        })?,
+        None => regex_cap::DEFAULT,
+        Some(raw) => {
+            let raw = serde_json::from_str(&raw).map_err(|_| PublishError::CapNotJson)?;
+            regex_cap::parse(raw).map_err(|reason| {
+                PublishError::RegexCap(format!("Invalid value for {REGEX_CAP_KEY}: {reason}"))
+            })?
+        }
     };
     for (field, pattern) in patterns {
         let length = pattern.chars().count();
         if length > cap {
             return Err(PublishError::RegexCap(format!(
                 "Definition {} field {}: regex length {length} exceeds configured cap {cap}",
-                repr(rule.name),
+                repr(name),
                 repr(&field)
             )));
         }
     }
     Ok(())
-}
-
-fn parse_regex_cap(raw: &str) -> Result<usize, &'static str> {
-    const INVALID_INTEGER: &str = "expected a positive integer";
-    let raw: &RawValue = serde_json::from_str(raw).map_err(|_| "invalid JSON value")?;
-    let text = raw.get();
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    if digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        if digits.len() > PYTHON_MAX_INTEGER_DIGITS {
-            return Err("invalid JSON value");
-        }
-        return positive_decimal_cap(text).ok_or(INVALID_INTEGER);
-    }
-
-    let value = serde_json::from_str(text).map_err(|_| INVALID_INTEGER)?;
-    let cap = match &value {
-        Value::String(text) => integer_text(text).and_then(|text| positive_decimal_cap(&text)),
-        // 2^63 is the first positive float outside Pydantic's integer range.
-        Value::Number(number)
-            if number
-                .as_f64()
-                .is_some_and(|n| n >= 9_223_372_036_854_775_808.0) =>
-        {
-            None
-        }
-        _ => lax_int(&value)
-            .ok()
-            .filter(|cap| *cap > 0)
-            .map(|cap| usize::try_from(cap).unwrap_or(usize::MAX)),
-    };
-    cap.ok_or(INVALID_INTEGER)
-}
-
-fn positive_decimal_cap(text: &str) -> Option<usize> {
-    let digits = text
-        .strip_prefix('+')
-        .unwrap_or(text)
-        .trim_start_matches('0');
-    if digits.is_empty() || digits.starts_with('-') || digits.len() > PYTHON_MAX_INTEGER_DIGITS {
-        return None;
-    }
-    // Any positive cap larger than usize already exceeds every Rust string length.
-    Some(digits.parse().unwrap_or(usize::MAX))
 }
 
 /// Collect plain regex fields and caller-extracted literal patterns in document order.

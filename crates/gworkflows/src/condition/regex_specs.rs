@@ -14,10 +14,12 @@ use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
 use serde_json::Value as Json;
 
-use super::parse::parse_tokenized;
+use super::parse::{parse, parse_tokenized};
 use super::{ConditionError, ParseCause, Parser};
 use crate::matching::patterns;
 use crate::normalize::python_source::ast::Expr;
+use crate::normalize::python_source::parse_expression;
+use crate::templates::Templates;
 use jinja::TemplateRefusal;
 
 #[cfg(test)]
@@ -228,6 +230,30 @@ pub fn string_regex_specs(
     Ok(specs)
 }
 
+/// The regexes one definition string carries, for the length cap: the literal patterns of its
+/// condition helpers, then those of its template's regex filters.
+///
+/// The string is read as each on its own, and a reading that does not parse yields no pattern,
+/// as in Python (`regex_validation.py:36-103`). The condition is read as the evaluator reads it:
+/// after a tokenizer error, with its whitespace joined. Python's cap skips such a condition, and
+/// [`string_regex_specs`] refuses it.
+pub fn cap_patterns(text: &str) -> Vec<String> {
+    let mut specs = Vec::new();
+    // The parser normalizes names, so only ASCII text is sure to spell a helper's name plainly.
+    if (!text.is_ascii() || names_regex_helper(text))
+        && let Ok((tree, false)) = parse(text, &parse_expression)
+    {
+        helper_regexes(tree.expression(), "", &mut specs);
+    }
+    let mut patterns: Vec<String> = specs.into_iter().map(|spec| spec.pattern).collect();
+    if (text.contains("regex_search") || text.contains("regex_replace"))
+        && let Ok(literals) = Templates::literal_patterns(text)
+    {
+        patterns.extend(literals.into_iter().map(|literal| literal.pattern));
+    }
+    patterns
+}
+
 /// A value still to walk, and its path; a pattern key's value is terminal.
 enum Frame<'j> {
     Value(&'j Json, String),
@@ -249,17 +275,19 @@ fn raw(field: String, pattern: &str) -> RegexSpec {
     }
 }
 
-/// `_condition_regexes`: the literal patterns of `write_paths_match` and of regex-mode
-/// `assistant_response_matches_any`, in `ast.walk` order.
+fn names_regex_helper(expression: &str) -> bool {
+    expression.contains("write_paths_match")
+        || expression.contains("assistant_response_matches_any")
+}
+
+/// `_condition_regexes`, refusing an expression Python skips.
 fn condition_regexes(
     expression: &str,
     field: &str,
     parser: Parser<'_>,
     specs: &mut Vec<RegexSpec>,
 ) -> Result<(), RegexAdmissionError> {
-    if !expression.contains("write_paths_match")
-        && !expression.contains("assistant_response_matches_any")
-    {
+    if !names_regex_helper(expression) {
         return Ok(());
     }
     let refuse = |refused| refusal(field, refused);
@@ -275,7 +303,14 @@ fn condition_regexes(
     if surrogate {
         return Err(refuse(RegexRefusal::Surrogate));
     }
-    let mut queue = VecDeque::from([AnyNodeRef::from(tree.expression())]);
+    helper_regexes(tree.expression(), field, specs);
+    Ok(())
+}
+
+/// The literal patterns of `write_paths_match` and of regex-mode
+/// `assistant_response_matches_any`, in `ast.walk` order.
+fn helper_regexes(root: &Expr, field: &str, specs: &mut Vec<RegexSpec>) {
+    let mut queue = VecDeque::from([AnyNodeRef::from(root)]);
     while let Some(node) = queue.pop_front() {
         let mut children = Children(Vec::new());
         node.visit_source_order(&mut children);
@@ -333,7 +368,6 @@ fn condition_regexes(
             _ => {}
         }
     }
-    Ok(())
 }
 
 /// The direct children of a node, as `ast.iter_child_nodes` lists them. A call's argument list
