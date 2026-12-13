@@ -20,15 +20,16 @@ pub mod spawn;
 #[path = "helpers/tests.rs"]
 mod tests;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use num_bigint::BigInt;
+use uuid::Uuid;
 
-use super::regex_specs::PatternCompiler;
-use super::value::Value;
+use super::regex_specs::{NativeCompiler, PatternCompiler};
+use super::value::{Dict, Value};
 use super::{Args, Cause, ConditionError, HelperError, deterministic};
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
-use paths::{FileIdentities, PathHost};
+use paths::{Fault, FileIdentities, PathHost};
 use sessions::{HelperQueries, Reads};
 
 /// Every helper name a condition may call, sorted.
@@ -439,12 +440,11 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
                 paths::write_paths_within(reads, &event, &tool, &dirs).map(Value::Bool)
             })
         }
-        "write_paths_match" => bind(args, &["event_data", "tool_input", "pattern"]).and_then(
-            |[event, tool, pattern]| {
+        CHECKOUT_WRITE_PATHS_MATCH => bind(args, &["event_data", "tool_input", "pattern"])
+            .and_then(|[event, tool, pattern]| {
                 paths::write_paths_match(reads, host, compiler, &event, &tool, &pattern)
                     .map(Value::Bool)
-            },
-        ),
+            }),
         "agent_workspace_write_dirs" => bind(args, &["variables"])
             .and_then(|[variables]| paths::agent_workspace_write_dirs(&variables))
             .map(directories),
@@ -459,6 +459,71 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         }),
         _ => return None,
     })
+}
+
+pub(crate) const CHECKOUT_WRITE_PATHS_MATCH: &str = "write_paths_match";
+
+/// Bind the path matcher to the delivery's checkout and verified project, ignoring
+/// cwd and project-path assertions in the rule-visible event data.
+pub(crate) fn call_checkout_write_paths_match<B: NodeCheckoutBackend>(
+    reads: &mut CheckoutReads<'_, B>,
+    project_id: Option<Uuid>,
+    project_path: Option<&str>,
+    args: &Args,
+) -> Result<Value, HelperError> {
+    let [event, tool, pattern] = bind(args, &["event_data", "tool_input", "pattern"])?;
+    let Value::Str(pattern_text) = &pattern else {
+        return Err(HelperError::Exception);
+    };
+    let mut data = match event {
+        Value::Dict(data) => data,
+        _ => Dict::new(),
+    };
+    let project_path = match project_path
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+    {
+        Some(root) => Some(root),
+        None if pattern_text.starts_with("./") => {
+            let project = project_id.ok_or(HelperError::Exception)?;
+            Some(
+                reads
+                    .admitted_project_root(project)
+                    .map_err(Fault::from)?
+                    .ok_or(HelperError::Exception)?,
+            )
+        }
+        None => None,
+    };
+    for (key, value) in [
+        ("cwd", reads.delivery_cwd()),
+        (
+            "project_path",
+            project_path.as_deref().and_then(std::path::Path::to_str),
+        ),
+    ] {
+        data.insert(
+            Value::Str(Arc::from(key)),
+            value.map_or(Value::None, |value| Value::Str(Arc::from(value))),
+        )
+        .map_err(|_| HelperError::Exception)?;
+    }
+    let mut host = PathHost::default();
+    if pattern_text.starts_with("~/") {
+        host.resolved_home = reads
+            .hub_home()
+            .map_err(Fault::from)?
+            .ok_or(HelperError::Exception)?;
+    }
+    paths::write_paths_match(
+        reads,
+        &host,
+        &mut NativeCompiler,
+        &Value::Dict(data),
+        &tool,
+        &pattern,
+    )
+    .map(Value::Bool)
 }
 
 /// The session-bound workspace helpers (`condition_helpers_sessions.py:608-619`); the write

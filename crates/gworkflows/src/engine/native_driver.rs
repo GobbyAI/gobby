@@ -508,6 +508,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 .evaluate_normalized(
                     &driver.source,
                     &input,
+                    &mut self.checkout,
                     mode,
                     Some(&mut self.allow_evaluations),
                 )

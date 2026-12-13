@@ -4,6 +4,7 @@
 use serde_json::{Map, Value as Json};
 
 use crate::definitions::{EffectType, RuleEffect};
+use crate::seams::NodeCheckoutBackend;
 
 use super::PassError;
 use super::compiled::{CompiledEffect, CompiledRule};
@@ -35,7 +36,7 @@ const EXPRESSION_MARKERS: [&str; 11] = [
     "len(",
 ];
 
-impl Run<'_, '_> {
+impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
     /// Apply one selected non-block effect; true when it took effect.
     pub(super) async fn apply(
         &mut self,

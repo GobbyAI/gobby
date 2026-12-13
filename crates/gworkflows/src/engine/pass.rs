@@ -1,15 +1,16 @@
 //! The rule pass driver (`_run_rule_loop_pass` and `_assemble_response`): selection, rule and
 //! effect conditions, block gates, effect application and the assembled response.
 //!
-//! The caller supplies the verified project, the tool classes and the helper host (RULE-1H's
-//! path, session and workspace helpers); the pass constructs none of them.
+//! The caller supplies the verified project, tool classes, checkout reads and helper host.
 
 use std::time::Instant;
 
 use serde_json::{Map, Value as Json, json};
 use uuid::Uuid;
 
-use crate::condition::helpers::{self, assistant_response::assistant_response_text};
+use crate::condition::helpers::{
+    self, CHECKOUT_WRITE_PATHS_MATCH, assistant_response::assistant_response_text,
+};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
@@ -159,7 +160,7 @@ impl PassDriver {
     /// Run the pass. The event data is first normalized with the caller's checkout reads, so
     /// provider field names (`function_name`, `toolArgs`, ...) reach rules as their canonical
     /// fields; a normalization failure fails the pass closed.
-    pub async fn evaluate<S: CompiledRuleSource, B: NodeCheckoutBackend>(
+    pub async fn evaluate<S: CompiledRuleSource, B: NodeCheckoutBackend + Send>(
         &self,
         source: &S,
         input: &PassInput<'_>,
@@ -172,14 +173,18 @@ impl PassDriver {
             data: &data,
             ..*input
         };
-        self.evaluate_normalized(source, input, PassMode::Full, None)
+        self.evaluate_normalized(source, input, reads, PassMode::Full, None)
             .await
     }
 
-    pub(super) async fn evaluate_normalized<S: CompiledRuleSource>(
+    pub(super) async fn evaluate_normalized<
+        S: CompiledRuleSource,
+        B: NodeCheckoutBackend + Send,
+    >(
         &self,
         source: &S,
         input: &PassInput<'_>,
+        reads: &mut CheckoutReads<'_, B>,
         mode: PassMode,
         mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
@@ -187,6 +192,7 @@ impl PassDriver {
         let mut run = Run {
             rules: &self.rules,
             input,
+            reads,
             mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
@@ -207,9 +213,10 @@ impl PassDriver {
     }
 }
 
-pub(super) struct Run<'p, 'i> {
+pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
     rules: &'p CompiledRules,
     input: &'p PassInput<'i>,
+    reads: &'p mut CheckoutReads<'c, B>,
     mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
@@ -217,7 +224,7 @@ pub(super) struct Run<'p, 'i> {
     pub(super) context: Vec<ContextPart>,
 }
 
-impl Run<'_, '_> {
+impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
     /// One rule through the loop; true when it applied an effect or blocked.
     async fn rule_applies(
         &mut self,
@@ -358,7 +365,7 @@ impl Run<'_, '_> {
     /// A rule or effect condition. An absent condition holds; a failed one holds only when
     /// `fail_closed`; a deadline or cancellation ends the pass.
     pub(super) async fn condition(
-        &self,
+        &mut self,
         condition: Option<&CompiledCondition>,
         fail_closed: bool,
     ) -> Result<bool, PassError> {
@@ -378,7 +385,7 @@ impl Run<'_, '_> {
     }
 
     /// Evaluate an expression the pass compiles at run time (`set_variable` values).
-    pub(super) async fn expression(&self, source: &str) -> Result<Option<Json>, PassError> {
+    pub(super) async fn expression(&mut self, source: &str) -> Result<Option<Json>, PassError> {
         let Ok(condition) = self.rules.compile_condition(source) else {
             return Ok(None);
         };
@@ -392,12 +399,13 @@ impl Run<'_, '_> {
     }
 
     async fn evaluate(
-        &self,
+        &mut self,
         condition: &crate::condition::Condition,
     ) -> Result<Value, ConditionError> {
         let mut scope = PassScope {
             input: self.input,
             variables: &self.variables,
+            reads: self.reads,
         };
         condition.evaluate(&mut scope).await
     }
@@ -472,24 +480,26 @@ fn named(input: &PassInput<'_>, variables: &Map<String, Json>, name: &str) -> Op
     })
 }
 
-struct PassScope<'s, 'i> {
+struct PassScope<'s, 'i, 'c, B: NodeCheckoutBackend> {
     input: &'s PassInput<'i>,
     variables: &'s Map<String, Json>,
+    reads: &'s mut CheckoutReads<'c, B>,
 }
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
 const ASSISTANT_RESPONSE_MATCHES_ANY: &str = "assistant_response_matches_any";
 
-impl Scope for PassScope<'_, '_> {
+impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
         let json = named(self.input, self.variables, name)?;
         Value::from_json(&json).ok()
     }
 
     fn has_function(&self, name: &str) -> bool {
-        name == IS_OPERATOR_TOOL
-            || name == ASSISTANT_RESPONSE_MATCHES_ANY
-            || self.input.host.has_function(name)
+        matches!(
+            name,
+            IS_OPERATOR_TOOL | ASSISTANT_RESPONSE_MATCHES_ANY | CHECKOUT_WRITE_PATHS_MATCH
+        ) || self.input.host.has_function(name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
@@ -501,6 +511,14 @@ impl Scope for PassScope<'_, '_> {
                     &Json::Object(self.variables.clone()),
                 );
                 helpers::assistant_response_matches_any(&text, &args)
+            }
+            CHECKOUT_WRITE_PATHS_MATCH if !self.input.host.has_function(name) => {
+                helpers::call_checkout_write_paths_match(
+                    self.reads,
+                    self.input.project_id,
+                    self.input.project_path,
+                    &args,
+                )
             }
             _ => {
                 let context = HelperContext {
