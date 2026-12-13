@@ -56,6 +56,27 @@ pub async fn get_signal(pool: &Pool, session_id: &str) -> Result<Option<StopSign
         .map_err(DomainError::internal)
 }
 
+/// Read a signal only if the session belongs to the project in the same snapshot.
+pub async fn get_signal_scoped(
+    pool: &Pool,
+    session_id: &str,
+    project_id: Uuid,
+) -> Result<Option<StopSignal>, DomainError> {
+    let client = pool.get().await.map_err(DomainError::internal)?;
+    client
+        .query_opt(
+            "SELECT signal.session_id, signal.source, signal.reason,
+                    signal.requested_at, signal.acknowledged_at
+             FROM session_stop_signals AS signal
+             JOIN sessions AS session_row ON session_row.id = signal.session_id
+             WHERE signal.session_id = $1::text::uuid AND session_row.project_id = $2",
+            &[&session_id, &project_id],
+        )
+        .await
+        .and_then(|row| row.as_ref().map(stop_signal).transpose())
+        .map_err(DomainError::internal)
+}
+
 pub async fn acknowledge(
     pool: &Pool,
     session_id: &str,

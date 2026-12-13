@@ -3,6 +3,7 @@
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::refs::{SessionReference, resolve_session_ref};
+use gobby_sessions::stop;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
@@ -75,8 +76,17 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         unavailable()
     }
 
-    fn has_pending_stop_signal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
-        unavailable()
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            let signal = match self.scope {
+                ProjectScope::Unconfined => stop::get_signal(self.pool, session_id).await,
+                ProjectScope::Confined(project) => {
+                    stop::get_signal_scoped(self.pool, session_id, project).await
+                }
+            }
+            .map_err(|_| HelperError::Seam)?;
+            Ok(signal.is_some_and(|signal| signal.acknowledged_at.is_none()))
+        })
     }
 
     fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
