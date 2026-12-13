@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use super::support::{PROJECT, SESSION, with_session};
 
+/// A body that is valid under the name its row gives it.
+const VALID_DEFINITION: &str =
+    r#"{"prompts": {"agent": "synthetic"}, "workflows": {"rule_selectors": {}}}"#;
+
 async fn read(pool: &Pool, session_id: Uuid) -> Result<Option<ActiveStepInstance>> {
     Ok(pool
         .transaction(None, async |txn| {
@@ -34,8 +38,9 @@ fn active_step_read_resolves_installed_metadata_and_preserves_snapshot() -> Resu
                    VALUES (gen_random_uuid(), '{SESSION}', 'fixture-step-seat', 'wait',
                        '{{"steps":[{{"name":"wait","description":"snapshot"}}]}}');
                    INSERT INTO agent_definitions (id, project_id, name, definition_json)
-                   VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-step-seat', '{{}}'),
-                          (gen_random_uuid(), NULL, 'fixture-step-seat', '{{}}');
+                   VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-step-seat',
+                           '{VALID_DEFINITION}'),
+                          (gen_random_uuid(), NULL, 'fixture-step-seat', '{VALID_DEFINITION}');
                    INSERT INTO agent_step_workflows
                        (id, agent_definition_id, steps_json, exit_condition)
                    SELECT gen_random_uuid(), id,
@@ -107,6 +112,73 @@ fn active_step_read_resolves_installed_metadata_and_preserves_snapshot() -> Resu
                 None,
             ]
         );
+        Ok(())
+    })
+}
+
+/// `src/gobby/workflows/step_instances.py:149-163`, `:209-234`: the installed workflow counts only
+/// under a definition that is valid as a whole, and a refused snapshot is no instance.
+#[test]
+fn active_step_read_validates_the_whole_definition_and_the_snapshot() -> Result<()> {
+    with_session("active", async |pool| {
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                r#"INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
+                                                     snapshot_json)
+                   VALUES (gen_random_uuid(), '{SESSION}', 'fixture-step-seat', 'wait', '{{}}');
+                   INSERT INTO agent_definitions (id, project_id, name, definition_json)
+                   VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-step-seat', '{{}}');
+                   INSERT INTO agent_step_workflows (id, agent_definition_id, steps_json)
+                   SELECT gen_random_uuid(), id, '[{{"name":"wait"}}]' FROM agent_definitions
+                   WHERE name = 'fixture-step-seat';"#
+            ))
+            .await?;
+        let definition: Value = serde_json::from_str(VALID_DEFINITION)?;
+        let steps = json!([{"name": "wait"}]);
+        let refused = json!([{"name": "wait", "allowed_tools": 7}]);
+        let snapshot = json!({"steps": steps});
+        let text = json!(snapshot.to_string());
+        let refused_snapshot = json!({"steps": refused});
+        // The last value: whether the installed workflow is read, or `None` for no instance.
+        let rows = [
+            ("all valid", &definition, &steps, &snapshot, Some(true)),
+            ("snapshot as text", &definition, &steps, &text, Some(true)),
+            (
+                "refused step",
+                &definition,
+                &refused,
+                &snapshot,
+                Some(false),
+            ),
+            ("refused body", &json!({}), &steps, &snapshot, Some(false)),
+            (
+                "refused snapshot",
+                &definition,
+                &steps,
+                &refused_snapshot,
+                None,
+            ),
+        ];
+        let mut answers = Vec::new();
+        for (name, definition, steps, snapshot, _) in rows {
+            for (statement, value) in [
+                (
+                    "UPDATE agent_definitions SET definition_json = $1",
+                    definition,
+                ),
+                ("UPDATE agent_step_workflows SET steps_json = $1", steps),
+                (
+                    "UPDATE agent_step_instances SET snapshot_json = $1",
+                    snapshot,
+                ),
+            ] {
+                client.execute(statement, &[value]).await?;
+            }
+            let instance = read(&pool, SESSION).await?;
+            answers.push((name, instance.map(|instance| instance.installed.is_some())));
+        }
+        assert_eq!(answers, rows.map(|(name, .., answer)| (name, answer)));
         Ok(())
     })
 }
