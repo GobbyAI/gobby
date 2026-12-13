@@ -14,6 +14,7 @@ pub mod read_targets;
 pub mod seats;
 pub mod sessions;
 pub mod spawn;
+pub(crate) mod time_windows;
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]
@@ -203,7 +204,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("task_needs_human_review", Claims),
         ("task_state_in", Claims),
         ("task_type_in", Claims),
-        ("time_in_windows", Unwired),
         ("tool_call_failed", Unwired),
         ("tool_call_succeeded", Unwired),
         ("wrapped_validation_command", Gates),

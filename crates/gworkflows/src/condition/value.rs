@@ -17,7 +17,7 @@ use num_bigint::BigInt;
 pub use builtin::call_builtin;
 pub use container::{Dict, DictView, attribute, call_method, contains, subscript};
 pub use number::{add, floordiv, modulo, neg, pos, sub};
-pub(crate) use unicode::is_space;
+pub(crate) use unicode::{decimal, is_space};
 
 #[derive(Clone)]
 pub enum Value {

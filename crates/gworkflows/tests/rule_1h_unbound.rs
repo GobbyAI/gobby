@@ -167,7 +167,6 @@ const UNWIRED: &[&str] = &[
     "remote_fetch_execution",
     "schema_lease_key",
     "task_mutation_requires_tasks_skill",
-    "time_in_windows",
     "tool_call_failed",
     "tool_call_succeeded",
 ];
@@ -221,6 +220,7 @@ const ANSWERED: &[&str] = &[
     "task_commit_project_path_allowlist_violation",
     "temp_scratchpad_write",
     "temp_write_admitted_dirs",
+    "time_in_windows",
     "touches_claude_memory_path",
     "touches_docker_policy_path",
     "touches_ui_design_path",
