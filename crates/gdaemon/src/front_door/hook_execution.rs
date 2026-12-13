@@ -112,6 +112,16 @@ pub fn claude_projects_root(home: Option<&Path>) -> ClaudeProjectsRoot {
     ClaudeProjectsRoot(home.map(|home| home.join(".claude/projects")))
 }
 
+/// The one directory a Grok overflow file may be read back under, as a context extension.
+/// While none is bound, every truncated Grok result stays as it arrived.
+pub struct GrokSessionsRoot(pub Option<PathBuf>);
+
+/// The production root: Grok's sessions directory under the OS `home`. A delivery never
+/// names it; without a home no overflow file is read.
+pub fn grok_sessions_root(home: Option<&Path>) -> GrokSessionsRoot {
+    GrokSessionsRoot(home.map(|home| home.join(".grok/sessions")))
+}
+
 /// The projects domain's cwd-marker checkout writer, as a context extension.
 pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
 
