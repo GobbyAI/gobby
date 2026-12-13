@@ -244,6 +244,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             &local_checkout,
             &mut node_checkout,
         );
+        let prepared = prepare_event(&mut checkout, event, session_id, can_rewrite_input)?;
         let base_merge_write = if let (Some(session_id), PassProject::Project(project_id)) =
             (session_id, project)
             && loaded
@@ -251,7 +252,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             base_merge::conflicted_write(
                 &self.store,
                 &mut checkout,
-                event,
+                &prepared,
                 session_id,
                 project_id,
                 deadline,
@@ -261,7 +262,6 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         } else {
             false
         };
-        let prepared = prepare_event(&mut checkout, event, session_id, can_rewrite_input)?;
         let context = LifecycleContext {
             event: &prepared,
             session_id,

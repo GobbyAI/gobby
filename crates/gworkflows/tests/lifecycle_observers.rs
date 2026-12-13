@@ -3484,6 +3484,7 @@ async fn driver_admits_only_the_original_conflicted_write() {
     use uuid::Uuid;
 
     const ROOT: &str = "/synthetic/node/task-checkout";
+    const METADATA_NAME: &str = "original_tool_name";
     const INTEGRATION_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const LANDING_TIP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const MACHINE: Uuid = Uuid::from_u128(508);
@@ -3544,8 +3545,12 @@ async fn driver_admits_only_the_original_conflicted_write() {
                     let files = paths
                         .into_iter()
                         .map(|path| {
-                            let resolved =
-                                Path::new(ROOT).join(&path).to_string_lossy().into_owned();
+                            // The node expands a leading `~`.
+                            let expanded = path.replacen("~/", "/synthetic/node/", 1);
+                            let resolved = Path::new(ROOT)
+                                .join(&expanded)
+                                .to_string_lossy()
+                                .into_owned();
                             assert!(resolved == ROOT || resolved.starts_with(&format!("{ROOT}/")));
                             PathFact {
                                 kind: if resolved == ROOT {
@@ -3717,6 +3722,27 @@ async fn driver_admits_only_the_original_conflicted_write() {
     let honest = update("conflict.txt");
     let patch = |tool_input: Value| json!({"tool_name": "apply_patch", "tool_input": tool_input});
     let edit = json!({"file_path": "conflict.txt", "old_string": "old", "new_string": "new"});
+    // The forms an adapter delivers after its own normalization.
+    let normalized = |key: &str, text: Value| {
+        json!({
+            "tool_name": "Write", "_original_tool_name": "apply_patch",
+            "tool_input": {"file_path": "conflict.txt", key: text},
+        })
+    };
+    let in_metadata = |mut data: Value| {
+        let fields = data.as_object_mut().expect("event data");
+        let name = fields.remove("_original_tool_name").expect("tool name");
+        fields.insert(METADATA_NAME.into(), name);
+        data
+    };
+    let changes = |changes: Value| {
+        json!({
+            "tool_name": "Write",
+            "tool_input": {"file_path": "conflict.txt", "changes": changes},
+        })
+    };
+    let change =
+        |kind: Value| changes(json!([{"path": "conflict.txt", "kind": kind, "diff": "+new\n"}]));
     let rows = [
         ("patch", patch(json!({"patch": honest})), true),
         ("content", patch(json!({"content": honest})), true),
@@ -3802,6 +3828,122 @@ async fn driver_admits_only_the_original_conflicted_write() {
             false,
         ),
         ("command text", patch(json!({"command": honest})), false),
+        (
+            "extra text",
+            patch(json!({"patch": honest, "input": update("unrelated.txt")})),
+            false,
+        ),
+        (
+            "home path",
+            patch(json!({"patch": update("~/task-checkout/conflict.txt")})),
+            false,
+        ),
+        ("normalized", normalized("patch", json!(honest)), true),
+        (
+            "normalized, mixed",
+            normalized("patch", json!(with_line("*** Update File: unrelated.txt"))),
+            false,
+        ),
+        (
+            "normalized, other path sent",
+            normalized("patch", json!(update("unrelated.txt"))),
+            false,
+        ),
+        (
+            "name in metadata",
+            in_metadata(normalized("content", json!(honest))),
+            true,
+        ),
+        (
+            "name in metadata, other path sent",
+            in_metadata(normalized("content", json!(update("unrelated.txt")))),
+            false,
+        ),
+        (
+            "edit with a patch",
+            json!({"tool_name": "Edit", "tool_input": {
+                "file_path": "conflict.txt", "patch": update("unrelated.txt"),
+            }}),
+            false,
+        ),
+        (
+            "edit with a diff",
+            json!({"tool_name": "Edit", "tool_input": {
+                "file_path": "conflict.txt", "diff": update("unrelated.txt"),
+            }}),
+            false,
+        ),
+        (
+            "patch is a list",
+            normalized("patch", json!([update("unrelated.txt")])),
+            false,
+        ),
+        ("change add", change(json!({"type": "add"})), true),
+        ("change delete", change(json!({"type": "delete"})), true),
+        (
+            "change update",
+            change(json!({"type": "update", "move_path": null})),
+            true,
+        ),
+        (
+            "change update, no move key",
+            change(json!({"type": "update"})),
+            true,
+        ),
+        (
+            "change move to a conflicted file",
+            change(json!({"type": "update", "move_path": "conflict.txt"})),
+            true,
+        ),
+        (
+            "change move away",
+            change(json!({"type": "update", "move_path": "unrelated.txt"})),
+            false,
+        ),
+        (
+            "change add with a move",
+            change(json!({"type": "add", "move_path": null})),
+            false,
+        ),
+        (
+            "change of unknown kind",
+            change(json!({"type": "fixture"})),
+            false,
+        ),
+        (
+            "change kind with an unknown key",
+            change(json!({"type": "update", "fixture": "unrelated.txt"})),
+            false,
+        ),
+        ("change kind is text", change(json!("update")), false),
+        (
+            "change with an unknown key",
+            changes(json!([{"path": "conflict.txt", "fixture": "unrelated.txt"}])),
+            false,
+        ),
+        (
+            "change diff is a list",
+            changes(json!([{"path": "conflict.txt", "diff": ["+new"]}])),
+            false,
+        ),
+        (
+            "change is text",
+            changes(json!([{"path": "conflict.txt"}, "unrelated.txt"])),
+            false,
+        ),
+        ("no changes", changes(json!([])), false),
+        (
+            "changes by path",
+            changes(json!({"unrelated.txt": {"type": "update"}})),
+            false,
+        ),
+        (
+            "changes with their own directory",
+            json!({"tool_name": "Write", "tool_input": {
+                "changes": [{"path": "conflict.txt"}], "workdir": "/elsewhere",
+            }}),
+            false,
+        ),
     ];
     let mut answers = Vec::new();
     for (name, data, _) in &rows {
@@ -3829,6 +3971,9 @@ async fn driver_admits_only_the_original_conflicted_write() {
             SessionSource::Claude,
             data.clone(),
         );
+        if let Some(name) = hook.data.remove(METADATA_NAME) {
+            hook.metadata.insert(METADATA_NAME.into(), name);
+        }
         hook.cwd = Some(ROOT.into());
         let classes = ToolClassPolicy::default();
         let mut admission = Admission(0);
