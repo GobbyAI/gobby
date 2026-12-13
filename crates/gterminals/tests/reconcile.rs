@@ -24,6 +24,95 @@ async fn terminal_row_round_trips_all_runtime_fields() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn exit_run_terminal_in_transitions_pending_and_live_rows_once() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    for row in [terminal(), live(terminal(), "epoch-E")] {
+        hub.insert(&row).await?;
+        let exited = hub
+            .pool
+            .transaction(None, async |tx| {
+                assert_eq!(
+                    repository::get_for_update(tx, row.id).await?,
+                    Some(row.clone())
+                );
+                assert!(repository::exit_run_terminal_in(tx, row.id, &[Uuid::new_v4()]).await?);
+                let exited = repository::get(tx, row.id).await?.expect("exited row");
+                assert!(!repository::exit_run_terminal_in(tx, row.id, &[]).await?);
+                anyhow::Ok(exited)
+            })
+            .await?;
+        assert!(exited.updated_at > row.updated_at);
+        assert_eq!(
+            exited,
+            Terminal {
+                state: State::Exited,
+                updated_at: exited.updated_at,
+                automatic_write_quarantined_at: None,
+                automatic_write_quarantine_action_key: None,
+                ..row
+            }
+        );
+        assert_eq!(hub.get(exited.id).await?, exited);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn exit_run_terminal_in_leaves_held_or_final_rows_untouched() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let pending = terminal();
+    let running = live(terminal(), "epoch-E");
+    let held = [pending.id, running.id];
+    let mut orphaned = live(terminal(), "epoch-E");
+    orphaned.state = State::Orphaned;
+    let mut exited = live(terminal(), "epoch-E");
+    exited.state = State::Exited;
+    let rows = [pending, running, orphaned, exited];
+    for row in &rows {
+        hub.insert(row).await?;
+    }
+    let missing = Uuid::new_v4();
+    hub.pool
+        .transaction(None, async |tx| {
+            for row in &rows {
+                assert!(!repository::exit_run_terminal_in(tx, row.id, &held).await?);
+                assert_eq!(repository::get(tx, row.id).await?.as_ref(), Some(row));
+            }
+            assert!(!repository::exit_run_terminal_in(tx, missing, &held).await?);
+            assert_eq!(repository::get(tx, missing).await?, None);
+            anyhow::Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn exit_run_terminal_in_rolls_back_with_the_caller() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let row = live(terminal(), "epoch-E");
+    hub.insert(&row).await?;
+    let result: anyhow::Result<()> = hub
+        .pool
+        .transaction(None, async |tx| {
+            assert!(repository::exit_run_terminal_in(tx, row.id, &[]).await?);
+            assert_eq!(
+                repository::get(tx, row.id)
+                    .await?
+                    .expect("updated row")
+                    .state,
+                State::Exited
+            );
+            anyhow::bail!("abort the outer terminal transaction");
+        })
+        .await;
+    assert_eq!(
+        result.expect_err("caller requested rollback").to_string(),
+        "abort the outer terminal transaction"
+    );
+    assert_eq!(hub.get(row.id).await?, row);
+    Ok(())
+}
+
 struct Runtime {
     killed: std::sync::Mutex<Vec<String>>,
     epochs: std::sync::Mutex<Vec<String>>,
