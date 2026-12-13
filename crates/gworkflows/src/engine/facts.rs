@@ -223,5 +223,8 @@ fn merge_head(args: &[String]) -> Option<&str> {
 
 #[cfg(test)]
 mod checkout_landing_tests;
+mod commit_review;
+mod commit_scope;
 #[cfg(test)]
 mod edit_ledger_tests;
+mod stop_wait;

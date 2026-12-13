@@ -6,7 +6,7 @@ use std::future::ready;
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, InvalidDefinition, MessageRecord,
-    QueryFuture, SessionQueries, SessionRecord,
+    QueryFuture, SessionQueries, SessionRecord, SessionRole,
 };
 use gobby_workflows::engine::agent_tools::AuthorityQueries;
 use gobby_workflows::engine::step_tools::{BoundTask, StepQueries};
@@ -154,9 +154,9 @@ impl SessionQueries for StoredSeat {
         }
     }
 
-    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<Value>> {
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
         assert_eq!(session_id, CALLER.to_string(), "only the caller's role");
-        self.answer("role", self.role.clone())
+        self.answer("role", SessionRole::Admitted(self.role.clone()))
     }
 
     fn has_pending_messages<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
