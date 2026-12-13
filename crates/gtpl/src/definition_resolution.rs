@@ -4,11 +4,13 @@
 use std::fmt;
 
 use gobby_core::postgres_pool::Transaction;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::agent_identity::AgentDefinitionIdentity;
-use crate::agent_model::AgentDefinitionBody;
+use crate::agent_model::{AgentDefinitionBody, InputMode};
 use crate::agent_store::StoreError;
+use crate::definition_store::{ReadFailed, StoredRow, resolved};
 
 /// What a name resolves to.
 #[derive(Debug)]
@@ -47,21 +49,65 @@ impl fmt::Display for DefinitionReadError {
 
 impl std::error::Error for DefinitionReadError {}
 
+impl From<ReadFailed> for DefinitionReadError {
+    fn from(_: ReadFailed) -> Self {
+        Self::Failed
+    }
+}
+
 /// Resolve `name`: a project's row ahead of the global one, whether or not it is enabled. With no
 /// project only global rows match.
 pub async fn resolve_definition(
-    _txn: &Transaction<'_>,
-    _name: &str,
-    _project_id: Option<Uuid>,
+    txn: &Transaction<'_>,
+    name: &str,
+    project_id: Option<Uuid>,
 ) -> Result<Definition, DefinitionReadError> {
-    Ok(Definition::Missing)
+    match resolved(txn, Some(name), project_id).await?.pop() {
+        Some(row) => definition(row),
+        None => Ok(Definition::Missing),
+    }
 }
 
 /// The names a session may activate, in code-point order. Each name settles on its row as
 /// [`resolve_definition`] does before it is filtered, and an unusable row is left out.
 pub async fn current_session_definition_choices(
-    _txn: &Transaction<'_>,
-    _project_id: Option<Uuid>,
+    txn: &Transaction<'_>,
+    project_id: Option<Uuid>,
 ) -> Result<Vec<String>, DefinitionReadError> {
-    Ok(Vec::new())
+    let mut names = Vec::new();
+    for row in resolved(txn, None, project_id).await? {
+        if let Ok(Definition::Found(found)) = definition(row)
+            && found.enabled
+            && found.body.supports_current_session_activation()
+        {
+            names.push(found.identity.name);
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// The retired key is refused before the body is validated, and a body without a name takes the
+/// row's.
+fn definition(row: StoredRow) -> Result<Definition, DefinitionReadError> {
+    let mut body = row.body;
+    if body.contains_key("terminal_backend") {
+        return Err(DefinitionReadError::RetiredTerminalBackend);
+    }
+    body.entry("name")
+        .or_insert_with(|| Value::String(row.name.clone()));
+    let Ok(body) = AgentDefinitionBody::validate(Value::Object(body), InputMode::IgnoreExtras)
+    else {
+        return Ok(Definition::Invalid);
+    };
+    Ok(Definition::Found(ResolvedDefinition {
+        identity: AgentDefinitionIdentity {
+            id: row.id,
+            name: row.name,
+            project_id: row.project_id,
+            step_workflow_id: row.step_workflow_id,
+        },
+        enabled: row.enabled,
+        body,
+    }))
 }
