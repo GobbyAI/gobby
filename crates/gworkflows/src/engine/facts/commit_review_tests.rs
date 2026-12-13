@@ -4,15 +4,17 @@ use std::time::Duration;
 
 use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::route_family::BoxFut;
+use gobby_runtime::classifier::ValidationDetectionConfig;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{CommitReviewInput, CommitReviewScope, FactReads, inspect_commit_review_scope};
 use crate::engine::facts::reads::{
     ClaimedTaskCarriers, FoundWorkAssistantRow, FoundWorkLinkedTask, OwnershipReadError,
-    PathOwners, UnclaimedFoundWorkRow,
+    PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
 use crate::engine::observers::Read;
+use crate::evidence::{TranscriptEvidenceReads, TranscriptScope};
 use crate::seams::PathKind;
 
 const ROOT: &str = "/checkouts/task";
@@ -326,6 +328,31 @@ impl FactReads for FakeReads {
         _session_id: &'a str,
     ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>> {
         panic!("these facts must not read found-work task links")
+    }
+
+    fn found_work_stop_session<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Read<StopSessionRow>> {
+        panic!("unexpected stop session read")
+    }
+
+    fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>> {
+        panic!("unexpected stop validation settings read")
+    }
+
+    fn found_work_project_metadata<'a>(
+        &'a self,
+        _project_path: &'a str,
+    ) -> BoxFut<'a, Read<Map<String, Value>>> {
+        panic!("unexpected stop project metadata read")
+    }
+
+    fn found_work_transcript<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Read<(TranscriptScope, Box<dyn TranscriptEvidenceReads + Send>)>> {
+        panic!("unexpected stop transcript read")
     }
 
     fn confirm_found_work_shirk<'a>(

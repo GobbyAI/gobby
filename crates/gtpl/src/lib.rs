@@ -28,7 +28,10 @@ pub use definition_resolution::{
     Definition, DefinitionReadError, ResolvedDefinition, current_session_definition_choices,
     resolve_definition,
 };
-pub use definition_store::{DefinitionUnread, enabled_definition};
+pub use definition_store::{
+    DefinitionUnread, EffectiveAgentDefinition, ReadFailed as AgentDefinitionReadError,
+    enabled_definition, read_effective_agent_definition,
+};
 
 /// Family key shared by routing and native work admission.
 pub const ROUTE_FAMILY: &str = "templates";

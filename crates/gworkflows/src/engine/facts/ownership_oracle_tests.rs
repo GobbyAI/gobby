@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Cursor;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::route_family::BoxFut;
+use gobby_runtime::classifier::ValidationDetectionConfig;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, UtcOffset};
@@ -11,9 +13,13 @@ use time::{OffsetDateTime, UtcOffset};
 use super::super::FactReads;
 use super::super::reads::{
     ClaimedTaskCarriers, FoundWorkAssistantRow, FoundWorkLinkedTask, OwnershipReadError,
-    PathOwners, UnclaimedFoundWorkRow,
+    PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
 use crate::engine::observers::{Read, arm_time};
+use crate::evidence::{
+    EvidenceReadUnavailable, ReverseRequest, SuffixRequest, TranscriptEvidenceReads,
+    TranscriptHandle, TranscriptScope,
+};
 use crate::seams::PathKind;
 
 #[derive(Deserialize)]
@@ -378,6 +384,70 @@ impl FactReads for FakeReads<'_> {
         })
     }
 
+    fn found_work_stop_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFut<'a, Read<StopSessionRow>> {
+        Box::pin(async move {
+            let reply = self.next(json!(["stop_session", session_id]));
+            scripted_found_work_read(reply, |value| {
+                let row: ScriptedStopSession = serde_json::from_value(value).unwrap();
+                StopSessionRow {
+                    project_id: row.project_id,
+                    created_at: arm_time(&row.created_at).expect("valid session creation time"),
+                }
+            })
+        })
+    }
+
+    fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>> {
+        Box::pin(async move {
+            let reply = self.next(json!(["stop_settings"]));
+            scripted_found_work_read(reply, |value| serde_json::from_value(value).unwrap())
+        })
+    }
+
+    fn found_work_project_metadata<'a>(
+        &'a self,
+        project_path: &'a str,
+    ) -> BoxFut<'a, Read<Map<String, Value>>> {
+        Box::pin(async move {
+            let reply = self.next(json!(["stop_metadata", project_path]));
+            scripted_found_work_read(reply, |value| serde_json::from_value(value).unwrap())
+        })
+    }
+
+    fn found_work_transcript<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFut<'a, Read<(TranscriptScope, Box<dyn TranscriptEvidenceReads + Send>)>> {
+        Box::pin(async move {
+            let reply = self.next(json!(["stop_transcript", session_id]));
+            scripted_found_work_read(reply, |value| {
+                let source: ScriptedStopTranscript = serde_json::from_value(value).unwrap();
+                let scope = TranscriptScope {
+                    session: source.scope.session,
+                    transcript: source.scope.transcript,
+                    provider: source.scope.provider,
+                };
+                assert_eq!(
+                    scope.session, session_id,
+                    "{}: transcript session",
+                    self.name
+                );
+                let transcript = StopTranscript {
+                    scope: scope.clone(),
+                    data: source.data,
+                    open_refused: source.open_refused,
+                };
+                (
+                    scope,
+                    Box::new(transcript) as Box<dyn TranscriptEvidenceReads + Send>,
+                )
+            })
+        })
+    }
+
     fn confirm_found_work_shirk<'a>(
         &'a self,
         message: &'a str,
@@ -440,5 +510,51 @@ fn scripted_found_work_read<T>(reply: Value, decode: impl FnOnce(Value) -> T) ->
         Some("missing") => Read::Missing,
         Some("unavailable") => Read::Unavailable,
         _ => Read::Available(decode(reply)),
+    }
+}
+
+#[derive(Deserialize)]
+struct ScriptedStopSession {
+    project_id: Option<String>,
+    created_at: Value,
+}
+
+#[derive(Deserialize)]
+struct ScriptedStopTranscript {
+    scope: ScriptedTranscriptScope,
+    data: String,
+    open_refused: bool,
+}
+
+#[derive(Deserialize)]
+struct ScriptedTranscriptScope {
+    session: String,
+    transcript: String,
+    provider: String,
+}
+
+struct StopTranscript {
+    scope: TranscriptScope,
+    data: String,
+    open_refused: bool,
+}
+
+impl TranscriptEvidenceReads for StopTranscript {
+    fn open_reverse(
+        &mut self,
+        _request: &ReverseRequest<'_>,
+    ) -> Result<Box<dyn TranscriptHandle + '_>, EvidenceReadUnavailable> {
+        panic!("unexpected reverse stop transcript open")
+    }
+
+    fn open_suffix(
+        &mut self,
+        request: &SuffixRequest<'_>,
+    ) -> Result<Box<dyn TranscriptHandle + '_>, EvidenceReadUnavailable> {
+        assert_eq!(request.scope, &self.scope, "admitted stop transcript scope");
+        if self.open_refused {
+            return Err(EvidenceReadUnavailable);
+        }
+        Ok(Box::new(Cursor::new(self.data.as_bytes())))
     }
 }
