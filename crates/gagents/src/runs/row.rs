@@ -73,8 +73,4 @@ pub struct AgentRunRow {
     pub pending_terminal_action: Option<TerminalAction>,
     pub pending_terminal_reason: Option<String>,
     pub termination_requested_at: Option<SystemTime>,
-    pub child_status: Option<String>,
-    pub wait_kind: Option<String>,
-    pub blocked_on_parent: Option<bool>,
-    pub last_progress_at: Option<SystemTime>,
 }

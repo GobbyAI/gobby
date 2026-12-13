@@ -6,6 +6,7 @@
 
 pub mod completion;
 pub mod row;
+pub mod store;
 
 use std::fmt;
 
