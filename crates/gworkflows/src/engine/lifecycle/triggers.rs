@@ -1,10 +1,11 @@
 //! Observer dispatch order and rule trigger resolution for one hook event.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookEventType, SessionSource};
 
+use super::super::driver::DriverError;
 use super::super::observers::ObservationKind;
 use super::state::{State, truthy};
 
@@ -112,6 +113,45 @@ pub(super) fn apply_compact_bypass(state: &mut State, triggers: &mut Vec<RuleTri
         state.set(COMPACT_BYPASS, Value::Bool(false));
         triggers.retain(|trigger| *trigger != RuleTriggerEvent::TurnEnd);
     }
+}
+
+/// The `source` a Grok post-compact event gives its session-start rules (core.py:282-288).
+/// Python's set membership raises on a list or an object.
+pub(super) fn default_compact_source(data: &mut Map<String, Value>) -> Result<(), DriverError> {
+    match data.get("source") {
+        Some(Value::Array(_) | Value::Object(_)) => Err(DriverError::InputUnavailable),
+        Some(Value::String(source))
+            if matches!(source.as_str(), "startup" | "resume" | "clear" | "compact") =>
+        {
+            Ok(())
+        }
+        _ => {
+            data.insert("source".into(), "compact".into());
+            Ok(())
+        }
+    }
+}
+
+/// Whether a pre-compact event was asked for by hand (event_utils.py:104-114).
+pub(super) fn is_manual_compact(data: &Map<String, Value>) -> bool {
+    let manual = data
+        .get("trigger")
+        .and_then(Value::as_str)
+        .is_some_and(|trigger| {
+            matches!(
+                trigger.to_lowercase().as_str(),
+                "manual" | "user" | "clear" | "compact" | "compress"
+            )
+        });
+    manual
+        || data
+            .get("custom_instructions")
+            .is_some_and(|value| !value.is_null())
+}
+
+/// A manual compact lets the next turn end pass (core.py:302-303).
+pub(super) fn arm_compact_bypass(state: &mut State) {
+    state.set(COMPACT_BYPASS, Value::Bool(true));
 }
 
 /// event_utils.py:12-16.
