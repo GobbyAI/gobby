@@ -269,7 +269,8 @@ async fn settle(
             answer::backpressure("daemon_not_ready")
         }
         Err(
-            AdapterExecutionError::InvalidRequest { message }
+            AdapterExecutionError::EvaluationTimedOut { message }
+            | AdapterExecutionError::InvalidRequest { message }
             | AdapterExecutionError::Failed { message },
         ) => {
             tracing::warn!(target: LOG, "hook execution failed: {message}");
