@@ -11,7 +11,7 @@ use gobby_workflows::condition::helpers::sessions::{NamedDefinition, Reads};
 use gobby_workflows::condition::helpers::spawn::{self, SpawnError};
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, MessageRecord, QueryFuture, SessionQueries,
-    SessionRecord,
+    SessionRecord, SessionRole,
 };
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
@@ -231,9 +231,9 @@ impl SessionQueries for Scripted<'_> {
         )
     }
 
-    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<Value>> {
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
         self.ask("role", json!({"session_id": session_id}), |reply| {
-            (!reply.is_null()).then_some(reply)
+            SessionRole::Admitted((!reply.is_null()).then_some(reply))
         })
     }
 
