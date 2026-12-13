@@ -20,6 +20,7 @@ pub mod external_commands;
 mod facts;
 pub use facts::reads::FactReads;
 mod git_lone_command;
+pub mod hub_enforcement;
 pub mod lifecycle;
 pub mod native_driver;
 pub mod observers;
