@@ -26,6 +26,10 @@ use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
 
 #[cfg(test)]
+#[path = "pass/mcp_conditions_tests.rs"]
+mod mcp_conditions_tests;
+
+#[cfg(test)]
 #[path = "pass/tool_outcomes_tests.rs"]
 mod tool_outcomes_tests;
 

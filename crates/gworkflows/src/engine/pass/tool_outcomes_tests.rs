@@ -60,7 +60,7 @@ impl HelperHost for NoHostHelpers {
     }
 }
 
-async fn evaluate(
+pub(super) async fn evaluate(
     expression: &str,
     data: &Map<String, Json>,
     metadata: &Map<String, Json>,
@@ -86,7 +86,7 @@ async fn evaluate(
         variables,
     };
     Condition::prepare(expression, &rule_functions)
-        .expect("tool helper condition prepares")
+        .expect("test condition prepares")
         .evaluate(&mut scope)
         .await
 }
