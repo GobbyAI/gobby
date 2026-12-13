@@ -15,6 +15,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::{StaleAuthority, WriteFence};
+use gobby_sessions::events::StatusEffects;
 use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{HubGuard, check_test_hub, database_url_for_tests};
@@ -1647,4 +1648,364 @@ fn a_run_the_entry_does_not_end_keeps_its_sandbox_record() {
         assert_eq!(before["resume_metadata_json"], metadata, "{expected:?}");
         assert_eq!(after, before, "{expected:?}");
     }
+}
+
+const TERMINAL_ROW: &str = "SELECT to_jsonb(t)::text FROM terminals AS t WHERE id = $1";
+const SESSION_ROW: &str = "SELECT to_jsonb(s)::text FROM sessions AS s WHERE id = $1";
+
+fn terminal_for(run_id: Uuid) -> Uuid {
+    Uuid::from_u128(run_id.as_u128() + 2000)
+}
+
+impl Fixture {
+    /// Seeds a native terminal in `state` and makes it the run's terminal. A live or orphaned
+    /// one also has an automatic write in quarantine.
+    fn seed_terminal(&self, run_id: Uuid, state: &str) {
+        let terminal = terminal_for(run_id);
+        let (identity, quarantine) = match state {
+            "pending" => ("NULL, NULL, NULL", "NULL, NULL"),
+            _ => (
+                "'{\"synthetic\": true}', 'synthetic-' || $1::text, 'synthetic-epoch'",
+                "to_timestamp(42), 'synthetic-action'",
+            ),
+        };
+        let mut client =
+            connect_readwrite_without_grant(self.database.url()).expect("seed terminal connection");
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO terminals
+                       (id, backend, ownership, state, spawn_key, machine_id, project_id,
+                        agent_run_id, updated_at, locator, locator_key, host_epoch,
+                        automatic_write_quarantined_at, automatic_write_quarantine_action_key)
+                     VALUES ($1::text::uuid, 'native', 'gobby', $2, 'spawn-' || $1::text,
+                        '60000000-0000-0000-0000-000000000001',
+                        '10000000-0000-0000-0000-000000000001', $3, to_timestamp(42),
+                        {identity}, {quarantine})"
+                ),
+                &[&terminal.to_string(), &state, &run_id],
+            )
+            .expect("seed the run's terminal");
+        self.change_binding(&format!(
+            "UPDATE agent_runs SET terminal_id = '{terminal}' WHERE id = '{run_id}'"
+        ));
+    }
+
+    fn stored(&self, statement: &str, id: Uuid) -> Value {
+        let mut client =
+            connect_readwrite_without_grant(self.database.url()).expect("observer connection");
+        let row: String = client
+            .query_one(statement, &[&id])
+            .expect("stored row")
+            .get(0);
+        serde_json::from_str(&row).expect("decode stored row")
+    }
+}
+
+type Ended = (
+    Result<EndedRunOutcome, RunReadError>,
+    Vec<Delivery>,
+    Vec<StatusEffects>,
+);
+
+/// Ends the run on its own pool and returns the outcome, deliveries and session transitions.
+fn end_run(fixture: &Fixture, request: &EndedSessionRun<'_>) -> Ended {
+    let transitions = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&transitions);
+    let sink: StatusSink = Arc::new(move |effects| {
+        recorded.lock().expect("transition recorder").push(effects);
+    });
+    let (outcome, deliveries) = runtime().block_on(async {
+        let pool = fixture.armed_pool("gobby-gdaemon-ended-run-candidate");
+        let recorder = Recorder::new(fixture, request.run_id, false);
+        let outcome = terminate_ended_session_run(&pool, &recorder, sink, request).await;
+        (outcome, recorder.finish())
+    });
+    let transitions = std::mem::take(&mut *transitions.lock().expect("transition recorder"));
+    (outcome, deliveries, transitions)
+}
+
+/// `src/gobby/storage/agents/_lifecycle.py:62-74`. Only the run's own terminal exits.
+#[test]
+fn ending_a_run_exits_its_terminal() {
+    let fixture = Fixture::new();
+    let bystander = Uuid::from_u128(809);
+    fixture.seed_run(bystander, "running", None);
+    fixture.seed_terminal(bystander, "live");
+    let bystander_before = fixture.stored(TERMINAL_ROW, terminal_for(bystander));
+    let mut actual = Vec::new();
+    for (id, state) in [(801, "pending"), (802, "live")] {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, state);
+        let before = fixture.stored(TERMINAL_ROW, terminal_for(run_id));
+        let (outcome, _, _) = end_run(&fixture, &complete_request(run_id));
+        let after = fixture.stored(TERMINAL_ROW, terminal_for(run_id));
+        actual.push((state, outcome, before, after));
+    }
+    let bystander_after = fixture.stored(TERMINAL_ROW, terminal_for(bystander));
+    fixture.teardown();
+    for (state, outcome, before, after) in actual {
+        assert_eq!(
+            outcome.expect("end run"),
+            EndedRunOutcome::Terminated {
+                status: RunStatus::Success
+            },
+            "{state}"
+        );
+        assert_ne!(after["updated_at"], before["updated_at"], "{state}");
+        let mut expected = before;
+        expected["state"] = json!("exited");
+        expected["automatic_write_quarantined_at"] = Value::Null;
+        expected["automatic_write_quarantine_action_key"] = Value::Null;
+        expected["updated_at"] = after["updated_at"].clone();
+        assert_eq!(after, expected, "{state}");
+    }
+    assert_eq!(bystander_after, bystander_before);
+}
+
+/// A held terminal belongs to an in-doubt spawn, and an orphaned one to reconciliation. The run
+/// still ends (`src/gobby/storage/agents/_lifecycle.py:59-74`).
+#[test]
+fn ending_a_run_leaves_a_held_or_settled_terminal() {
+    let fixture = Fixture::new();
+    let cases = [
+        (811, "pending", true),
+        (812, "live", true),
+        (813, "orphaned", false),
+        (814, "exited", false),
+    ];
+    let mut actual = Vec::new();
+    for (id, state, held) in cases {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, state);
+        let before = fixture.stored(TERMINAL_ROW, terminal_for(run_id));
+        let held_terminals = if held {
+            vec![terminal_for(run_id)]
+        } else {
+            Vec::new()
+        };
+        let request = EndedSessionRun {
+            held_terminals: &held_terminals,
+            ..complete_request(run_id)
+        };
+        let (outcome, _, _) = end_run(&fixture, &request);
+        let after = fixture.stored(TERMINAL_ROW, terminal_for(run_id));
+        actual.push((state, outcome, before, after));
+    }
+    fixture.teardown();
+    for (state, outcome, before, after) in actual {
+        assert!(
+            matches!(outcome, Ok(EndedRunOutcome::Terminated { .. })),
+            "{state}: {outcome:?}"
+        );
+        assert_eq!(after, before, "{state}");
+    }
+}
+
+/// `src/gobby/storage/agents/_lifecycle.py:346-380`: every live session that names the run
+/// expires. A session end is never a daemon stop, so none becomes idle.
+#[test]
+fn ending_a_run_expires_its_live_sessions() {
+    let fixture = Fixture::new();
+    let [second, closed, other] = [822, 823, 824].map(Uuid::from_u128);
+    for run_id in [RUN, second, closed, other] {
+        fixture.seed_run(run_id, "running", None);
+    }
+    for (run_id, status) in [(second, "paused"), (closed, "closed")] {
+        fixture.change_binding(&format!(
+            "UPDATE sessions SET agent_run_id = '{RUN}', status = '{status}' WHERE id = '{}'",
+            session_for(run_id)
+        ));
+    }
+    let untouched = [session_for(closed), session_for(other), PARENT];
+    let before = untouched.map(|id| fixture.stored(SESSION_ROW, id));
+    let (outcome, _, transitions) = end_run(&fixture, &complete_request(RUN));
+    let after = untouched.map(|id| fixture.stored(SESSION_ROW, id));
+    let expired = [RUN, second]
+        .map(|run_id| fixture.stored(SESSION_ROW, session_for(run_id))["status"].take());
+    fixture.teardown();
+    assert!(
+        matches!(outcome, Ok(EndedRunOutcome::Terminated { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(expired, [json!("expired"), json!("expired")]);
+    assert_eq!(after, before);
+    let mut reported: Vec<_> = transitions
+        .into_iter()
+        .map(|effects| {
+            let transition = effects.transition.expect("reported transition");
+            (effects.session_id, transition.status)
+        })
+        .collect();
+    reported.sort();
+    let expected = [RUN, second].map(|run_id| (session_for(run_id), "expired".to_owned()));
+    assert_eq!(reported, expected);
+}
+
+/// The run, its terminal and its sessions change together or not at all.
+#[test]
+fn a_failed_session_expiry_rolls_back_the_whole_ending() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    connect_readwrite_without_grant(fixture.database.url())
+        .expect("fault connection")
+        .batch_execute(
+            "CREATE FUNCTION refuse_expiry() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RAISE EXCEPTION 'synthetic expiry failure'; END $$;
+             CREATE TRIGGER refuse_expiry BEFORE UPDATE ON sessions
+               FOR EACH ROW WHEN (NEW.status = 'expired') EXECUTE FUNCTION refuse_expiry();",
+        )
+        .expect("make session expiry fail");
+    let rows = [
+        (
+            "SELECT to_jsonb(run)::text FROM agent_runs AS run WHERE id = $1",
+            RUN,
+        ),
+        (TERMINAL_ROW, terminal_for(RUN)),
+        (SESSION_ROW, session_for(RUN)),
+    ];
+    let before = rows.map(|(statement, id)| fixture.stored(statement, id));
+    let (outcome, deliveries, transitions) = end_run(&fixture, &complete_request(RUN));
+    let after = rows.map(|(statement, id)| fixture.stored(statement, id));
+    fixture.teardown();
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(after, before);
+    assert!(deliveries.is_empty());
+    assert!(transitions.is_empty());
+}
+
+#[test]
+fn a_run_the_entry_does_not_end_keeps_its_terminal_and_session() {
+    let fixture = Fixture::new();
+    let cases = [
+        (841, "success", None, None),
+        (842, "running", Some("fail"), None),
+        (843, "running", None, Some(PARENT)),
+    ];
+    let mut actual = Vec::new();
+    for (id, status, pending_action, session_id) in cases {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, status, pending_action);
+        fixture.seed_terminal(run_id, "live");
+        let rows = [
+            (TERMINAL_ROW, terminal_for(run_id)),
+            (SESSION_ROW, session_for(run_id)),
+        ];
+        let before = rows.map(|(statement, id)| fixture.stored(statement, id));
+        let request = EndedSessionRun {
+            session_id: session_id.unwrap_or_else(|| session_for(run_id)),
+            ..complete_request(run_id)
+        };
+        let (outcome, _, transitions) = end_run(&fixture, &request);
+        let after = rows.map(|(statement, id)| fixture.stored(statement, id));
+        actual.push((id, outcome, before, after, transitions));
+    }
+    fixture.teardown();
+    for (id, outcome, before, after, transitions) in actual {
+        assert!(
+            !matches!(outcome, Err(_) | Ok(EndedRunOutcome::Terminated { .. })),
+            "{id}: {outcome:?}"
+        );
+        assert_eq!(after, before, "{id}");
+        assert!(transitions.is_empty(), "{id}");
+    }
+}
+
+/// Python's order is run, terminal, session (`src/gobby/storage/agents/_lifecycle.py:45-101`).
+/// While another transaction holds the terminal, the entry holds the run and not the session.
+#[test]
+fn the_terminal_is_locked_between_the_run_and_its_session() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    let terminal = terminal_for(RUN);
+    let mut holder =
+        connect_readwrite_without_grant(fixture.database.url()).expect("holder connection");
+    let mut held = holder.transaction().expect("begin holding the terminal");
+    let holder_pid: i32 = held
+        .query_one(
+            "SELECT pg_backend_pid() FROM terminals WHERE id = $1 FOR UPDATE",
+            &[&terminal],
+        )
+        .expect("hold the terminal")
+        .get(0);
+    let runtime = runtime();
+    let candidate = fixture.armed_pool("gobby-gdaemon-ended-run-order-candidate");
+    let observer = fixture.pool("gobby-gdaemon-ended-run-order-observer");
+    let recorder = Recorder::new(&fixture, RUN, false);
+    let (entry, blocked) = runtime.block_on(async {
+        let entry = tokio::spawn(async move {
+            terminate_ended_session_run(
+                &candidate,
+                &recorder,
+                ignore_transitions(),
+                &complete_request(RUN),
+            )
+            .await
+        });
+        let blocked = tokio::time::timeout(Duration::from_secs(5), async {
+            while !entry.is_finished() {
+                let blocked: bool = observer
+                    .read_snapshot(async |tx| -> Result<_, TransactionError> {
+                        Ok(tx
+                            .query_one(
+                                "SELECT EXISTS (
+                                     SELECT 1 FROM pg_stat_activity
+                                     WHERE datname = current_database()
+                                       AND $1 = ANY(pg_blocking_pids(pid))
+                                 )",
+                                &[&holder_pid],
+                            )
+                            .await?
+                            .get(0))
+                    })
+                    .await
+                    .expect("observe whether the entry waits for the terminal");
+                if blocked {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        (entry, blocked)
+    });
+    let mut prober =
+        connect_readwrite_without_grant(fixture.database.url()).expect("prober connection");
+    // A skipped row is one that another transaction has locked.
+    let [run_free, session_free] =
+        [("agent_runs", RUN), ("sessions", session_for(RUN))].map(|(table, id)| {
+            !prober
+                .query(
+                    &format!("SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE SKIP LOCKED"),
+                    &[&id],
+                )
+                .expect("probe a row lock")
+                .is_empty()
+        });
+    held.commit().expect("release the terminal");
+    drop((holder, prober));
+    let outcome = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), entry)
+            .await
+            .expect("entry finishes after release")
+            .expect("entry task")
+    });
+    drop(observer);
+    drop(runtime);
+    let state = fixture.stored(TERMINAL_ROW, terminal)["state"].take();
+    fixture.teardown();
+    assert_eq!((blocked, run_free, session_free), (true, false, true));
+    assert_eq!(
+        outcome.expect("end run"),
+        EndedRunOutcome::Terminated {
+            status: RunStatus::Success
+        }
+    );
+    assert_eq!(state, json!("exited"));
 }
