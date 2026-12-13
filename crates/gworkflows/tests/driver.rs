@@ -272,7 +272,7 @@ async fn native_driver_renders_argument_only_template_helpers() {
         210,
         "template-display",
         &[],
-        json!({"effects": [{
+        json!({"mandatory": true, "effects": [{
             "type": "set_display_content",
             "template": "{{ 'indexed' if shell_command_invokes_gcode(command='gcode outline fixture.rs') else 'unindexed' }}"
         }]}),
