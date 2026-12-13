@@ -3703,6 +3703,156 @@ async fn driver_admits_only_the_original_conflicted_write() {
         assert_eq!(outcome.response.decision, HookDecision::Block);
         assert_eq!(admission.0, 1);
     }
+
+    // The admission reads the prepared input. A patch call is admitted only when every file its
+    // text names is conflicted and agrees with the path sent beside it.
+    let update = |path: &str| {
+        format!("*** Begin Patch\n*** Update File: {path}\n@@\n-old\n+new\n*** End Patch\n")
+    };
+    let with_line = |line: &str| {
+        format!(
+            "*** Begin Patch\n*** Update File: conflict.txt\n@@\n-old\n+new\n{line}\n*** End Patch\n"
+        )
+    };
+    let honest = update("conflict.txt");
+    let patch = |tool_input: Value| json!({"tool_name": "apply_patch", "tool_input": tool_input});
+    let edit = json!({"file_path": "conflict.txt", "old_string": "old", "new_string": "new"});
+    let rows = [
+        ("patch", patch(json!({"patch": honest})), true),
+        ("content", patch(json!({"content": honest})), true),
+        ("text", patch(json!({"text": honest})), true),
+        ("diff", patch(json!({"diff": honest})), true),
+        ("bare text", patch(json!(honest)), true),
+        (
+            "same file, absolute",
+            patch(json!({"patch": honest, "file_path": format!("{ROOT}/conflict.txt")})),
+            true,
+        ),
+        (
+            "tool aliases",
+            json!({"toolName": "Edit", "toolArgs": edit}),
+            true,
+        ),
+        (
+            "JSON text",
+            json!({"tool_name": "Edit", "tool_input": edit.to_string()}),
+            true,
+        ),
+        (
+            "change list",
+            json!({"tool_name": "Write", "tool_input": {"changes": [{"path": "conflict.txt", "content": "new"}]}}),
+            true,
+        ),
+        (
+            "mixed change list",
+            json!({"tool_name": "Write", "tool_input": {"changes": [
+                {"path": "conflict.txt", "content": "new"},
+                {"path": "unrelated.txt", "content": "new"},
+            ]}}),
+            false,
+        ),
+        (
+            "mixed update",
+            patch(json!({"patch": with_line("*** Update File: unrelated.txt")})),
+            false,
+        ),
+        (
+            "mixed delete",
+            patch(json!({"patch": with_line("*** Delete File: unrelated.txt")})),
+            false,
+        ),
+        (
+            "mixed move",
+            patch(json!({"patch": with_line("*** Move to: unrelated.txt")})),
+            false,
+        ),
+        (
+            "two texts",
+            patch(json!({"patch": honest, "diff": update("unrelated.txt")})),
+            false,
+        ),
+        (
+            "other path sent",
+            patch(json!({"patch": honest, "file_path": "unrelated.txt"})),
+            false,
+        ),
+        (
+            "no header",
+            patch(json!({"patch": "-old\n+new\n", "file_path": "conflict.txt"})),
+            false,
+        ),
+        (
+            "unknown header",
+            patch(json!({"patch": with_line("*** Fixture File: unrelated.txt")})),
+            false,
+        ),
+        (
+            "trailing space",
+            patch(json!({"patch": update("conflict.txt ")})),
+            false,
+        ),
+        (
+            "line separator",
+            patch(json!({"patch": update("conflict.txt\u{2028}")})),
+            false,
+        ),
+        (
+            "own directory",
+            patch(json!({"patch": honest, "workdir": ROOT})),
+            false,
+        ),
+        ("command text", patch(json!({"command": honest})), false),
+    ];
+    let mut answers = Vec::new();
+    for (name, data, _) in &rows {
+        let probe = Arc::new(Probe::default());
+        probe
+            .base_merge_branches
+            .lock()
+            .expect("fixture merge authority")
+            .insert(
+                (SESSION, PROJECT, PathBuf::from(ROOT)),
+                BaseMergeBranches {
+                    integration: "fixture-integration".into(),
+                    landing: "fixture-landing".into(),
+                },
+            );
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let lifecycle = lifecycle_rewrite::subject(Seams {
+            enforcement: enforcement.clone(),
+            ..Seams::default()
+        });
+        let driver = driver_cases::subject(Vec::new(), probe, Arc::new(lifecycle))
+            .with_node_checkout(|| Box::new(WriteCheckout(Arc::default())));
+        let mut hook = event(
+            HookEventType::BeforeTool,
+            SessionSource::Claude,
+            data.clone(),
+        );
+        hook.cwd = Some(ROOT.into());
+        let classes = ToolClassPolicy::default();
+        let mut admission = Admission(0);
+        driver
+            .evaluate(DriverInput {
+                project: PassProject::Project(PROJECT),
+                checkout_origin: EpochScope::Remote(MACHINE),
+                ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+            })
+            .await
+            .expect(name);
+        let Some(EnforcementCall::Agent {
+            base_merge_write, ..
+        }) = enforcement.calls().into_iter().next()
+        else {
+            panic!("{name}: enforcement is called first for the agent");
+        };
+        answers.push((*name, base_merge_write));
+    }
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|(name, _, admitted)| (*name, *admitted))
+        .collect();
+    assert_eq!(answers, expected);
 }
 
 // Red 9e. link_commit and auto_link_commits credit a commit on any envelope that is not a
