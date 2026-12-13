@@ -1384,3 +1384,210 @@ async fn droid_capability_collector_timestamps_before_fetch() {
         assert!(facts.values().all(|fact| fact.observed_at == before));
     }
 }
+
+type FixtureModelList = Arc<
+    dyn Fn(usize, bool) -> BoxFut<'static, Result<Vec<Value>, gobby_ai::host::TransportError>>
+        + Send
+        + Sync,
+>;
+type FixtureModelCache = Arc<
+    dyn Fn() -> BoxFut<'static, Result<BTreeMap<String, i32>, gobby_ai::host::TransportError>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum CodexCatalogCall {
+    Clock,
+    List { limit: usize, include_hidden: bool },
+    Cache,
+}
+
+const CODEX_LIST_CALL: CodexCatalogCall = CodexCatalogCall::List {
+    limit: 100,
+    include_hidden: true,
+};
+
+fn codex_fixture_collector(
+    case: &Value,
+    calls: Arc<Mutex<Vec<CodexCatalogCall>>>,
+    observed: DateTime<Utc>,
+) -> Arc<dyn CapabilityCollector> {
+    let models = case["kwargs"]["models"]["result"].as_array().cloned();
+    let list: FixtureModelList = {
+        let calls = calls.clone();
+        Arc::new(move |limit, include_hidden| {
+            calls.lock().unwrap().push(CodexCatalogCall::List {
+                limit,
+                include_hidden,
+            });
+            let models = models.clone();
+            Box::pin(async move {
+                models.ok_or_else(|| {
+                    gobby_ai::host::TransportError::Other("fixture source unavailable".into())
+                })
+            })
+        })
+    };
+    let cache_contexts: Option<BTreeMap<String, i32>> = case["kwargs"]["models_cache"]["result"]
+        .as_object()
+        .map(|cache| serde_json::from_value(json!(cache)).unwrap());
+    let cache: FixtureModelCache = {
+        let calls = calls.clone();
+        Arc::new(move || {
+            calls.lock().unwrap().push(CodexCatalogCall::Cache);
+            let contexts = cache_contexts.clone();
+            Box::pin(async move {
+                contexts.ok_or_else(|| {
+                    gobby_ai::host::TransportError::Other("fixture cache is not readable".into())
+                })
+            })
+        })
+    };
+    let clock = Arc::new(move || {
+        calls.lock().unwrap().push(CodexCatalogCall::Clock);
+        observed
+    });
+    codex_fixture_adapter(list, cache, clock)
+}
+
+// The current coordinator has no Codex catalog collector. The test-local
+// adapter represents that absence without opening an app-server or reading a cache.
+struct CodexCatalogUnavailable;
+
+impl CapabilityCollector for CodexCatalogUnavailable {
+    fn sources(&self) -> Vec<SourceSpec> {
+        vector("collector_codex_ok")["expect"]["result"]["snapshot"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| SourceSpec {
+                key: source["source_key"].as_str().unwrap().into(),
+                url: None,
+                required: source["required"].as_bool().unwrap(),
+            })
+            .collect()
+    }
+
+    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
+        Box::pin(async { Err(CollectorFailure { source_key: None }) })
+    }
+}
+
+fn codex_fixture_adapter(
+    _list: FixtureModelList,
+    _cache: FixtureModelCache,
+    _clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+) -> Arc<dyn CapabilityCollector> {
+    Arc::new(CodexCatalogUnavailable)
+}
+
+fn codex_catalog_coordinator(
+    pool: Arc<Pool>,
+    collector: Arc<dyn CapabilityCollector>,
+    observed: DateTime<Utc>,
+) -> CapabilityCoordinator {
+    CapabilityCoordinator::new(
+        pool,
+        BTreeMap::from([("codex".into(), collector)]),
+        Arc::new(move || observed),
+        Arc::new(|| Duration::from_secs(100)),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn codex_capability_collector_matches_python() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let case = vector("collector_codex_ok");
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = codex_fixture_collector(&case, calls.clone(), observed);
+    let service = codex_catalog_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("codex").await);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            CodexCatalogCall::Clock,
+            CODEX_LIST_CALL,
+            CodexCatalogCall::Cache
+        ],
+        "capture the clock, request the complete catalog, then load the optional cache"
+    );
+    let snapshot = &case["expect"]["result"]["snapshot"];
+    let mut expected = snapshot["models"].as_array().unwrap().clone();
+    expected.sort_by_key(|model| model["canonical_model"].as_str().unwrap().to_owned());
+    assert_eq!(published_doc_models(&pool, "codex").await, expected);
+    for recorded in snapshot["sources"].as_array().unwrap() {
+        let key = recorded["source_key"].as_str().unwrap();
+        let error = recorded["last_error"]
+            .as_str()
+            .map(|_| "Provider capability refresh failed");
+        assert_eq!(
+            source(&pool, "codex", key).await,
+            Some(json!({
+                "state": recorded["state"], "attempts": recorded["attempts"], "last_error": error
+            })),
+            "optional cache failure keeps live models and records a fixed diagnostic"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_capability_collector_required_list_failure() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    insert_model(&pool, "codex", "synthetic-last-good").await;
+    let previous = published_doc_models(&pool, "codex").await;
+    let case = vector("collector_codex_source_failure");
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = codex_fixture_collector(&case, calls.clone(), observed);
+    let source_key = case["expect"]["result"]["raised"]["source_key"]
+        .as_str()
+        .unwrap();
+    let failure = collector.collect().await.unwrap_err();
+    assert_eq!(
+        failure.source_key.as_deref(),
+        Some(source_key),
+        "required model/list failure names its source"
+    );
+    let service = codex_catalog_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("codex").await);
+    assert_eq!(
+        source(&pool, "codex", source_key).await,
+        Some(json!({
+            "state": "stale", "attempts": 1, "last_error": "Provider capability refresh failed"
+        }))
+    );
+    assert_eq!(source(&pool, "codex", "models-cache").await, None);
+    assert_eq!(published_doc_models(&pool, "codex").await, previous);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            CodexCatalogCall::Clock,
+            CODEX_LIST_CALL,
+            CodexCatalogCall::Clock,
+            CODEX_LIST_CALL
+        ]
+    );
+}
