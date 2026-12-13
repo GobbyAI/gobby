@@ -16,7 +16,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -24,7 +25,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, SubsecRound, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::handoff_stage::{
     HandoffStageHost, HandoffTerminal, WebChatHandoff, set_handoff,
@@ -74,6 +75,8 @@ struct FakeHost {
     /// The transcript folders when they are not the system's temporary folder.
     roots: Option<Vec<PathBuf>>,
     ledger: Option<(Arc<Pool>, Windows)>,
+    /// A separate pool for the first ledger request and a count of all requests.
+    first_ledger: Option<(Pool, AtomicUsize)>,
     clock: Option<DateTime<Utc>>,
     /// Usage and quota in the order they arrive, in the recorded cases' form.
     effects: Mutex<Vec<Value>>,
@@ -185,6 +188,10 @@ impl ProcessorHost for FakeHost {
 
     fn ledger(&self) -> Option<LiveLedger<'_>> {
         let (pool, windows) = self.ledger.as_ref()?;
+        let pool: &Pool = match &self.first_ledger {
+            Some((first, requests)) if requests.fetch_add(1, Ordering::Relaxed) == 0 => first,
+            _ => pool,
+        };
         Some(LiveLedger { pool, windows })
     }
 
@@ -2303,6 +2310,110 @@ fn a_restart_and_a_replacement_rewrite_the_stored_counts() -> anyhow::Result<()>
     assert_eq!(counts(4), &json!([2, 1, 0]));
     assert_eq!(counts(6), &json!([0, 0, 0]));
     assert_eq!(ours, python);
+    Ok(())
+}
+
+async fn poll_until_ledger<F: Future>(
+    mut registration: Pin<&mut F>,
+    requests: &AtomicUsize,
+) -> Poll<F::Output> {
+    let before = requests.load(Ordering::Relaxed);
+    poll_fn(|cx| {
+        let result = registration.as_mut().poll(cx);
+        if result.is_ready() || requests.load(Ordering::Relaxed) != before {
+            Poll::Ready(result)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+#[test]
+fn replaced_registration_never_overwrites_newer_counts() -> anyhow::Result<()> {
+    let counts = support::with_fixture("active", async |pool, url| {
+        let dir = TempDir::new()?;
+        let cache = dir.path().join("cache");
+        let first_path = dir.path().join("first.jsonl");
+        let second_path = dir.path().join("second.jsonl");
+        let mut tool_call = call("second-tool", 10, 0);
+        tool_call["message"]["content"] = json!([
+            {"type": "tool_use", "id": "read-example", "name": "Read",
+                "input": {"file_path": "example.txt"}}
+        ]);
+        fs::write(
+            &first_path,
+            usage::lines(&[user("first-user", "First transcript")]),
+        )?;
+        fs::write(
+            &second_path,
+            usage::lines(&[
+                user("second-user", "Second transcript"),
+                tool_call,
+                call("second-answer", 10, 0),
+            ]),
+        )?;
+
+        let index_host = Arc::new(FakeHost {
+            roots: Some(vec![dir.path().to_path_buf()]),
+            ..FakeHost::default()
+        });
+        for path in [&first_path, &second_path] {
+            index_host.own(support::SESSION, Some(path.clone()), "claude");
+            let indexer = Processor::new(index_host.clone(), cache.clone());
+            indexer.register(support::SESSION, path, "claude").await?;
+            indexer.process(support::SESSION, false).await?;
+        }
+
+        let timeout = Duration::from_secs(10);
+        let first_pool = Pool::build(
+            url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-sessions-replaced-registration-fixture".into(),
+                acquire_timeout: timeout,
+            },
+        )?;
+        let host = Arc::new(FakeHost {
+            roots: Some(vec![dir.path().to_path_buf()]),
+            ledger: Some((Arc::new(pool), Windows::default())),
+            first_ledger: Some((first_pool, AtomicUsize::new(0))),
+            ..FakeHost::default()
+        });
+        let (first_pool, requests) = host.first_ledger.as_ref().expect("first ledger");
+        let held = [first_pool.get().await?, first_pool.get().await?];
+        host.own(support::SESSION, Some(first_path.clone()), "claude");
+        let processor = Processor::new(host.clone(), cache);
+        let mut first = std::pin::pin!(processor.register(support::SESSION, &first_path, "claude"));
+        let first_result =
+            tokio::time::timeout(timeout, poll_until_ledger(first.as_mut(), requests)).await?;
+
+        host.own(support::SESSION, Some(second_path.clone()), "claude");
+        let mut second =
+            std::pin::pin!(processor.register(support::SESSION, &second_path, "claude"));
+        let second_result =
+            tokio::time::timeout(timeout, poll_until_ledger(second.as_mut(), requests)).await?;
+        // Allow an independent second writer to finish once it has reached the ledger.
+        let second_result = match second_result {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => tokio::time::timeout(Duration::from_secs(1), second.as_mut())
+                .await
+                .map_or(Poll::Pending, Poll::Ready),
+        };
+        drop(held);
+
+        match first_result {
+            Poll::Ready(result) => result?,
+            Poll::Pending => tokio::time::timeout(timeout, first.as_mut()).await??,
+        }
+        match second_result {
+            Poll::Ready(result) => result?,
+            Poll::Pending => tokio::time::timeout(timeout, second.as_mut()).await??,
+        }
+        let (pool, _) = host.ledger.as_ref().expect("normal ledger");
+        Ok(usage::state(pool).await?["session"]["counts"].clone())
+    })?;
+    assert_eq!(counts, json!([3, 1, 1]));
     Ok(())
 }
 
