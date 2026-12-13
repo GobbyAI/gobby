@@ -28,6 +28,10 @@ use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend, 
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+mod edit_targets;
+
+use edit_targets::{local_edit_target, local_git_targets, node_edit_target, node_git_targets};
+
 #[cfg(test)]
 #[path = "hook_fact_reads_tests.rs"]
 mod tests;
@@ -471,19 +475,82 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn resolve_edit_target<'a>(
         &'a self,
-        _raw: &'a str,
-        _cwd: Option<&'a str>,
-        _project_id: &'a str,
+        raw: &'a str,
+        cwd: Option<&'a str>,
+        project_id: &'a str,
     ) -> BoxFut<'a, Result<Option<(String, String)>, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(async move {
+            let project = self.project;
+            if project_id.parse::<Uuid>() != Ok(project) {
+                return Err(ownership_unavailable(
+                    "edit project is not the admitted project",
+                ));
+            }
+            let Some(origin) = cwd.or_else(|| Path::new(raw).is_absolute().then_some(raw)) else {
+                return Err(ownership_unavailable("edit target has no absolute origin"));
+            };
+            if !Path::new(origin).is_absolute() {
+                return Err(ownership_unavailable(
+                    "edit inspection needs an absolute origin",
+                ));
+            }
+            let scope = self.scope;
+            let has_cwd = cwd.is_some();
+            let operand = raw.to_owned();
+            self.with_checkout(
+                origin.to_owned(),
+                self.deadline,
+                move |checkout, origin| match scope {
+                    EpochScope::Local => local_edit_target(
+                        checkout,
+                        &operand,
+                        has_cwd.then(|| Path::new(origin)),
+                        project,
+                    ),
+                    EpochScope::Remote(_) => node_edit_target(checkout, origin, operand, project),
+                },
+            )
+            .await
+            .map_err(|error| ownership_unavailable(error.to_string()))?
+        })
     }
 
     fn git_backed_targets<'a>(
         &'a self,
-        _root: &'a str,
-        _paths: &'a BTreeSet<String>,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
     ) -> BoxFut<'a, Result<BTreeSet<String>, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(async move {
+            if paths.is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            if !Path::new(root).is_absolute()
+                || paths
+                    .iter()
+                    .any(|path| path != "." && !is_checkout_relative(path))
+            {
+                return Err(ownership_unavailable(
+                    "invalid checkout-relative Git targets",
+                ));
+            }
+            let scope = self.scope;
+            let project = self.project;
+            let deadline = self.deadline;
+            let operands = paths.clone();
+            Ok(self
+                .with_checkout(
+                    root.to_owned(),
+                    deadline,
+                    move |checkout, root| match scope {
+                        EpochScope::Local => local_git_targets(checkout, root, operands, deadline),
+                        EpochScope::Remote(_) => {
+                            node_git_targets(checkout, root, operands, project)
+                        }
+                    },
+                )
+                .await
+                .unwrap_or_else(|_| paths.clone()))
+        })
     }
 
     fn claimed_task_carriers<'a>(
