@@ -41,6 +41,10 @@ mod navigation_conditions_tests;
 #[path = "pass/tool_outcomes_tests.rs"]
 mod tool_outcomes_tests;
 
+#[cfg(test)]
+#[path = "pass/wait_facts_tests.rs"]
+mod wait_facts_tests;
+
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
 pub(super) const GATE_HEADER: &str = "Rule enforced by Gobby: ";
@@ -57,6 +61,8 @@ pub struct HelperContext<'a> {
     pub tool_input: Option<&'a Map<String, Json>>,
     /// The caller's verified checkout path ([`PassInput::project_path`]).
     pub project_path: Option<&'a str>,
+    /// The facts computed before the pass; `None` in a step handler's condition.
+    pub facts: Option<&'a Map<String, Json>>,
 }
 
 /// Helpers the caller binds: everything the pass itself does not answer.
@@ -612,6 +618,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
             metadata: self.input.metadata,
             tool_input: super::selection::tool_input(self.input.data),
             project_path: self.input.project_path,
+            facts: Some(self.facts),
         };
         call_helper(
             self.input.host,
@@ -620,6 +627,16 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
             name,
             args,
         )
+    }
+}
+
+/// The fact a wait helper answers from (`src/gobby/workflows/engine/templating.py:95-99`).
+fn wait_fact(helper: &str) -> Option<&'static str> {
+    match helper {
+        "has_active_agent_wait" => Some("_has_active_agent_wait"),
+        "has_active_coordination_wait" => Some("_has_active_coordination_wait"),
+        "has_durable_stop_wait" => Some("_has_durable_stop_wait"),
+        _ => None,
     }
 }
 
@@ -639,6 +656,7 @@ pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
         || name == HAS_OPEN_TOOL_ERROR
         || name == TOOL_CALL_SUCCEEDED
         || name == TOOL_CALL_FAILED
+        || wait_fact(name).is_some()
         || host.has_function(name)
 }
 
@@ -649,6 +667,10 @@ pub(super) fn call_helper<'a>(
     name: &'a str,
     args: Args,
 ) -> HelperFuture<'a> {
+    if let Some(fact) = wait_fact(name) {
+        let result = helpers::wait_holds(context.facts, fact, &args);
+        return Box::pin(async move { result });
+    }
     let result = match name {
         IS_OPERATOR_TOOL => tool_classes.call(&args),
         SKILL_LOADED => helpers::skill_loaded(context.variables, &args),

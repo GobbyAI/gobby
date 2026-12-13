@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -7,7 +8,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{FactReads, StopWaitFacts, stop_wait_facts};
+use crate::engine::facts::reads::{OwnershipReadError, PathOwners};
 use crate::engine::observers::Read;
+use crate::seams::PathKind;
 
 #[derive(Deserialize)]
 struct Case {
@@ -106,6 +109,38 @@ impl FactReads for FakeReads<'_> {
                 .task_wait
                 .map_or(Read::Unavailable, Read::Available)
         })
+    }
+
+    fn path_kinds<'a>(
+        &'a self,
+        _cwd: Option<&'a str>,
+        _paths: &'a [&'a str],
+    ) -> BoxFut<'a, Result<Vec<PathKind>, OwnershipReadError>> {
+        Box::pin(async { panic!("these facts must not read ownership path kinds") })
+    }
+
+    fn live_path_owners<'a>(
+        &'a self,
+        _root: &'a str,
+        _exclude_session_id: &'a str,
+        _paths: Option<&'a BTreeSet<String>>,
+    ) -> BoxFut<'a, Result<PathOwners, OwnershipReadError>> {
+        Box::pin(async { panic!("these facts must not read live path owners") })
+    }
+
+    fn operation_identity<'a>(
+        &'a self,
+        _root: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, OwnershipReadError>> {
+        Box::pin(async { panic!("these facts must not read operation identity") })
+    }
+
+    fn file_fingerprints<'a>(
+        &'a self,
+        _root: &'a str,
+        _paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, BTreeMap<String, Read<Option<String>>>> {
+        Box::pin(async { panic!("these facts must not read file fingerprints") })
     }
 }
 
