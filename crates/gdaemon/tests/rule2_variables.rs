@@ -85,22 +85,25 @@ fn operator() -> ToolContext {
 // Only the entry switches to the isolated native update in green 4. The S10
 // front-door control below continues to relay.
 async fn update_in_isolation(fixture: &Fixture, selector: &str, body: &Value) -> Result<Reply> {
-    fixture
-        .send(Method::PUT, &format!("{VARIABLES}/{selector}"), body, None)
-        .await
+    let (status, body) = gobby_workflows::registry::variable_test_support::update_variable(
+        &fixture.pool,
+        selector,
+        body.clone(),
+    )
+    .await;
+    Ok(Reply { status, body })
 }
 
 // Only the entry switches to the isolated store in green 4. The S16 tool route
 // continues to relay, including when their file exports are requested.
 async fn create_in_isolation(fixture: &Fixture, name: &str, value: &Value) -> Result<Reply> {
-    fixture
-        .send(
-            Method::POST,
-            &format!("{TOOLS}/create_variable"),
-            &json!({"name": name, "value": value}),
-            None,
-        )
-        .await
+    let (status, body) = gobby_workflows::registry::variable_test_support::replace_variable(
+        &fixture.pool,
+        name,
+        value,
+    )
+    .await;
+    Ok(Reply { status, body })
 }
 
 #[tokio::test]

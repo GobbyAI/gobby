@@ -8035,6 +8035,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### RULE-2
 
 <!-- gport:kept found:RULE-2 -->
+- **Variable registry split** (RULE-2 Green 4, coordinator ruling `e8fe24c4`). Green 4 proves the isolated mutation paths. Live variable registration waits on S10, S16, and a separate tests-first pair for template restore and annotation once TPL exports embedded variable lookup. The variable PUT and file-effecting MCP mutations continue to use Proxy.
 <!-- gport:end found:RULE-2 -->
 
 ### HOOK-ADAPT-1

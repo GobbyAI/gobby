@@ -17,7 +17,14 @@ pub(crate) mod rules;
 mod session_tools;
 mod tools;
 mod validation;
+#[cfg(feature = "test-support")]
+mod variable_store;
+#[cfg(feature = "test-support")]
+mod variables;
 mod views;
+
+#[cfg(feature = "test-support")]
+pub use variables::test_support as variable_test_support;
 
 /// `_rule_has_drift`: whether a bundled template's body differs from the row's. A custom
 /// row has no template.
