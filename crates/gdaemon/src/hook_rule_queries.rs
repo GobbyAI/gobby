@@ -1,17 +1,30 @@
 //! Owner reads for the dormant native hook rule pass.
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::refs::{SessionReference, resolve_session_ref};
 use gobby_sessions::stop;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord,
 };
+use gobby_workflows::evidence::{EvidenceReadUnavailable, SessionTranscript, TranscriptScope};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+
+/// Bind transcript evidence to the admitted session row.
+pub fn bind_hook_transcript_evidence(
+    _scope: ProjectScope,
+    _row: &SessionRow,
+    _local_machine_id: Uuid,
+    _roots: &TranscriptRoots<'_>,
+) -> Result<(TranscriptScope, SessionTranscript), EvidenceReadUnavailable> {
+    Err(EvidenceReadUnavailable)
+}
 
 /// Session helper host for one pass, limited to the admitted caller's scope.
 pub struct HookRuleSessionQueries<'a> {
