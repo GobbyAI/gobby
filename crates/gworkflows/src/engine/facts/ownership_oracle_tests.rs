@@ -362,6 +362,16 @@ impl FactReads for FakeReads<'_> {
                             .closed_at
                             .map(|at| arm_time(&at).expect("scripted close time")),
                         labels: row.labels,
+                        action: row.action,
+                        link_created_at: row
+                            .link_created_at
+                            .map(|at| arm_time(&at).expect("scripted task link time")),
+                        created_at: row
+                            .created_at
+                            .map(|at| arm_time(&at).expect("scripted task creation time")),
+                        title: row.title,
+                        description: row.description,
+                        delegated_to_session_id: row.delegated_to_session_id,
                     })
                     .collect()
             })
@@ -380,6 +390,27 @@ impl FactReads for FakeReads<'_> {
             )
         })
     }
+
+    fn found_work_session_live<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async move {
+            scripted_found_work_read(self.next(json!(["session_live", session_id])), |reply| {
+                reply.as_bool().expect("scripted liveness")
+            })
+        })
+    }
+
+    fn found_work_scratchpad_scope<'a>(
+        &'a self,
+        project_path: Option<&'a str>,
+        paths: &'a [&'a str],
+    ) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async move {
+            scripted_found_work_read(
+                self.next(json!(["scratchpad_scope", project_path, paths])),
+                |reply| reply.as_bool().expect("scripted scratchpad scope"),
+            )
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -394,6 +425,14 @@ struct LinkedTaskRow {
     closed_in_session_id: Option<String>,
     closed_at: Option<Value>,
     labels: Vec<String>,
+    #[serde(default)]
+    action: String,
+    link_created_at: Option<Value>,
+    created_at: Option<Value>,
+    #[serde(default)]
+    title: String,
+    description: Option<String>,
+    delegated_to_session_id: Option<String>,
 }
 
 fn scripted_found_work_read<T>(reply: Value, decode: impl FnOnce(Value) -> T) -> Read<T> {

@@ -80,6 +80,12 @@ pub struct FoundWorkLinkedTask {
     pub closed_in_session_id: Option<String>,
     pub closed_at: Option<OffsetDateTime>,
     pub labels: Vec<String>,
+    pub action: String,
+    pub link_created_at: Option<OffsetDateTime>,
+    pub created_at: Option<OffsetDateTime>,
+    pub title: String,
+    pub description: Option<String>,
+    pub delegated_to_session_id: Option<String>,
 }
 
 /// External reads used to assemble rule facts.
@@ -139,8 +145,9 @@ pub trait FactReads: Send + Sync {
         task_ids: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>>;
 
-    /// Ok contains one kind per input path in order. Missing proves absence; Outside
-    /// means outside the admitted scope. Err means the host could not finish the read.
+    /// Ok contains one kind per input path in order. Missing proves no entry exists.
+    /// A dangling symlink is Other. Outside means outside the admitted scope.
+    /// Return Err when the admitted origin cannot prove the path kind.
     fn path_kinds<'a>(
         &'a self,
         cwd: Option<&'a str>,
@@ -228,5 +235,18 @@ pub trait FactReads: Send + Sync {
         &'a self,
         message: &'a str,
         user_prompt: &'a str,
+    ) -> BoxFut<'a, Read<bool>>;
+
+    /// Available reports membership in the live session statuses. Missing means no row.
+    /// Unavailable means liveness could not be read.
+    fn found_work_session_live<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>>;
+
+    /// True when every path resolves to temporary agent scratch outside the project checkout.
+    /// Resolve candidate paths, the project and temp roots on the same admitted origin.
+    /// Missing or Unavailable supplies no proof of scratch-only scope.
+    fn found_work_scratchpad_scope<'a>(
+        &'a self,
+        project_path: Option<&'a str>,
+        paths: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>>;
 }

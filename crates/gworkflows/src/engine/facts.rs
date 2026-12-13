@@ -250,3 +250,5 @@ mod ownership_evidence;
 mod stop_analysis;
 mod stop_wait;
 mod unclaimed_found_work;
+mod validation_cover;
+mod validation_failures;

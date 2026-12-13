@@ -248,6 +248,18 @@ impl FactReads for FakeReads {
     ) -> BoxFut<'a, Read<bool>> {
         panic!("these facts must not request found-work confirmation")
     }
+
+    fn found_work_session_live<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        panic!("these facts must not read found-work session liveness")
+    }
+
+    fn found_work_scratchpad_scope<'a>(
+        &'a self,
+        _project_path: Option<&'a str>,
+        _paths: &'a [&'a str],
+    ) -> BoxFut<'a, Read<bool>> {
+        panic!("these facts must not read found-work scratchpad scope")
+    }
 }
 
 fn cases() -> impl Iterator<Item = Case> {
