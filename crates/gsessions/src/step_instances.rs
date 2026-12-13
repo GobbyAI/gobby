@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 const BOUND_TASK: &str = "assigned_task_id";
@@ -219,18 +220,26 @@ pub async fn stored_step_policy(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<StoredStepPolicy>, TransactionError> {
-    let _ = (txn, session_id);
-    Ok(None)
+    let Some(row) = step_instance_row(txn, session_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(StoredStepPolicy {
+        agent_name: row.try_get("agent_name").map_err(RowError::from)?,
+        current_step: row.try_get("current_step").map_err(RowError::from)?,
+        variables: instance_variables(&row, session_id)?,
+        snapshot: row.try_get("snapshot").map_err(RowError::from)?,
+        installed: row.try_get("installed").map_err(RowError::from)?,
+        definition: row.try_get("definition").map_err(RowError::from)?,
+    }))
 }
 
-async fn load_step_instance(
+async fn step_instance_row(
     txn: &Transaction<'_>,
     session_id: Uuid,
-) -> Result<Option<StoredStepInstance>, TransactionError> {
-    let row = txn
-        .query_opt(
-            "SELECT i.id, i.agent_name, i.current_step, i.variables, i.updated_at,
-                    i.snapshot_json AS snapshot,
+) -> Result<Option<Row>, TransactionError> {
+    txn.query_opt(
+        "SELECT i.id, i.agent_name, i.current_step, i.variables, i.updated_at,
+                    i.snapshot_json AS snapshot, definition.definition_json AS definition,
                     CASE WHEN w.id IS NOT NULL THEN jsonb_build_object(
                         'steps', w.steps_json, 'variables', w.variables_json,
                         'exit_condition', w.exit_condition
@@ -238,17 +247,23 @@ async fn load_step_instance(
              FROM agent_step_instances i
              JOIN sessions s ON s.id = i.session_id
              LEFT JOIN LATERAL (
-                 SELECT d.id FROM agent_definitions d
+                 SELECT d.id, d.definition_json FROM agent_definitions d
                  WHERE d.name = i.agent_name AND d.deleted_at IS NULL
                    AND (d.project_id = s.project_id OR d.project_id IS NULL)
                  ORDER BY d.project_id IS NULL LIMIT 1
              ) definition ON true
              LEFT JOIN agent_step_workflows w ON w.agent_definition_id = definition.id
              WHERE i.session_id = $1 AND i.enabled",
-            &[&session_id],
-        )
-        .await?;
-    let Some(row) = row else {
+        &[&session_id],
+    )
+    .await
+}
+
+async fn load_step_instance(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<StoredStepInstance>, TransactionError> {
+    let Some(row) = step_instance_row(txn, session_id).await? else {
         return Ok(None);
     };
     let Some(snapshot) = decode_workflow(row.try_get("snapshot").map_err(RowError::from)?) else {
@@ -265,15 +280,7 @@ async fn load_step_instance(
             }
             workflow
         });
-    let variables = match row.try_get("variables").map_err(RowError::from)? {
-        Value::Object(variables) => Some(variables),
-        Value::String(variables) => serde_json::from_str(&variables).ok(),
-        _ => None,
-    }
-    .unwrap_or_else(|| {
-        tracing::warn!(%session_id, "Ignoring malformed step instance variables");
-        Map::new()
-    });
+    let variables = instance_variables(&row, session_id)?;
     Ok(Some(StoredStepInstance {
         id: row.try_get("id").map_err(RowError::from)?,
         updated_at: row.try_get("updated_at").map_err(RowError::from)?,
@@ -282,6 +289,18 @@ async fn load_step_instance(
         variables,
         snapshot,
         installed,
+    }))
+}
+
+fn instance_variables(row: &Row, session_id: Uuid) -> Result<Map<String, Value>, RowError> {
+    let variables = match row.try_get("variables")? {
+        Value::Object(variables) => Some(variables),
+        Value::String(variables) => serde_json::from_str(&variables).ok(),
+        _ => None,
+    };
+    Ok(variables.unwrap_or_else(|| {
+        tracing::warn!(%session_id, "Ignoring malformed step instance variables");
+        Map::new()
     }))
 }
 

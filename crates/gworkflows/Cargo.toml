@@ -41,6 +41,8 @@ gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger",
 # Transcript evidence reuses SES-3A/3B readers and the validation classifier (RULE-1H pair 6-7).
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
+# The agent definition model validates stored step workflows.
+gobby-templates = { path = "../gtpl" }
 # The native driver's per-session FIFO slot and deadline (coordinator ruling ea7c8e37).
 tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 uuid = "1"
@@ -63,7 +65,6 @@ test-support = []
 gobby-workflows = { path = ".", features = ["test-support"] }
 regex-syntax = "0.8"
 gobby-assets = { path = "../gassets" }
-gobby-templates = { path = "../gtpl" }
 gobby-test-support = { path = "../gtest-support" }
 tokio = { version = "1", features = ["macros", "rt"] }
 tempfile = "3.27.0"

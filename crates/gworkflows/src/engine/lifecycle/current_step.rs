@@ -44,7 +44,7 @@ impl ActiveStepRead for HubActiveStepRead {
     }
 }
 
-fn read_error(error: TransactionError) -> DriverError {
+pub(in crate::engine) fn read_error(error: TransactionError) -> DriverError {
     match error {
         TransactionError::Pool(PoolError::AcquireTimeout) => DriverError::DeadlineExceeded,
         TransactionError::Server(error)
