@@ -26,20 +26,83 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::definitions::RuleTriggerEvent;
-use crate::event::{HookEventType, HookResponse};
+use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 
-use super::driver::{DriverError, DriverOutcome};
+use super::driver::{DriverError, DriverOutcome, PassProject};
+use super::eval_context;
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
 use super::pass::{DeferredProxyHook, Outcome};
+use super::tool_class::ToolClassPolicy;
 pub use current_step::HubActiveStepRead;
-pub(super) use recovery::tool_identity;
+pub(super) use current_step::read_error;
+pub(super) use recovery::{gobby_proxy_suffix, is_gobby_call_tool, tool_identity};
 use response::Assembly;
 use rewrite::{Recheck, Rewrite};
 use state::State;
+pub(super) use state::{agent_context_key, truthy};
 
 /// The variable the terminal observer refreshes (observer_terminal_hosting.py:10, :18).
 const TERMINAL_HOSTED: &str = "native_terminal_hosted";
+
+/// One tool call as enforcement sees it. `data` and `variables` are the lifecycle's current
+/// values; `event.data` is the driver's prepared input, which a rewrite leaves stale.
+#[derive(Clone, Copy)]
+pub struct EnforcementInput<'a> {
+    pub event: &'a HookEvent,
+    pub session_id: Option<Uuid>,
+    pub project: PassProject,
+    pub tool_classes: &'a ToolClassPolicy,
+    pub data: &'a Map<String, Value>,
+    pub variables: &'a Map<String, Value>,
+}
+
+impl<'a> EnforcementInput<'a> {
+    fn new(
+        context: &LifecycleContext<'a>,
+        data: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
+    ) -> Self {
+        Self {
+            event: context.event,
+            session_id: context.session_id,
+            project: context.project,
+            tool_classes: context.tool_classes,
+            data,
+            variables,
+        }
+    }
+}
+
+/// An enforcement block: the rule name Python finalizes it under (core.py:543-600) and the
+/// reason the caller reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforcementDenial {
+    pub rule_name: &'static str,
+    pub reason: String,
+    pub record: DenialRecord,
+}
+
+/// What the denial count and the step audit keep of a refusal (enforcement_checks.py:224-267,
+/// enforcement_audit.py:40-58).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DenialRecord {
+    /// The counted rule. Several share one `rule_name`.
+    pub rule: &'static str,
+    pub target: String,
+    /// The `server:tool` a step refusal is audited under. Agent refusals are not audited.
+    pub mcp_key: Option<String>,
+}
+
+impl EnforcementDenial {
+    fn into_response(self) -> HookResponse {
+        HookResponse {
+            decision: HookDecision::Block,
+            reason: Some(self.reason),
+            ..Default::default()
+        }
+    }
+}
 
 /// Load the active step. When supplied, session variables enable a projected binding check.
 pub trait ActiveStepRead: Send + Sync {
@@ -56,15 +119,21 @@ pub trait ToolEnforcement: Send + Sync {
     /// admits a base-merge write; the post-rewrite recheck never passes it (ruling 16).
     fn agent<'a>(
         &'a self,
-        data: &'a Map<String, Value>,
-        variables: &'a Map<String, Value>,
+        input: EnforcementInput<'a>,
         base_merge_write: bool,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>>;
+    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>>;
     fn step<'a>(
         &'a self,
-        data: &'a Map<String, Value>,
-        variables: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>>;
+        input: EnforcementInput<'a>,
+    ) -> BoxFut<'a, Result<StepVerdict, DriverError>>;
+}
+
+/// The step check's answer. Its session variable writes stand on a refusal too
+/// (enforcement_handlers.py:118-198).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StepVerdict {
+    pub denial: Option<EnforcementDenial>,
+    pub changes: Map<String, Value>,
 }
 
 /// The deferred proxy-hook outcome: unchanged, the changed tool input, or a denial.
@@ -143,11 +212,16 @@ impl NativeLifecycle {
             if kind == ObservationKind::Terminal {
                 state.pop(TERMINAL_HOSTED);
             }
-            match self
-                .observers
-                .observe(kind, event, &state.vars, context.session_id)
-                .await
-            {
+            let observed = if kind == ObservationKind::Commit {
+                self.observers
+                    .observe_commit(event, &state.vars, context.session_id, pass)
+                    .await
+            } else {
+                self.observers
+                    .observe(kind, event, &state.vars, context.session_id)
+                    .await
+            };
+            match observed {
                 ObserverResult::Changed(delta) => state.absorb(delta),
                 // The observed claim id rides to the persistence fence on every response path
                 // (observers.py:256 sets it in the event metadata; hooks.py:849 reads it).
@@ -165,10 +239,26 @@ impl NativeLifecycle {
 
         // core.py:280-306.
         let mut rule_events = triggers::resolve_rule_events(event.event_type, event.source);
+        if event.event_type == HookEventType::PostCompact && event.source == SessionSource::Grok {
+            triggers::default_compact_source(&mut data)?;
+        }
         triggers::apply_compact_bypass(&mut state, &mut rule_events);
+        if event.event_type == HookEventType::PreCompact && triggers::is_manual_compact(&data) {
+            triggers::arm_compact_bypass(&mut state);
+        }
         if rule_events.is_empty() {
             return Ok(outcome(HookResponse::default(), state, Outcome::ZeroMatch));
         }
+        // core.py:308-330.
+        let stored = state.get("project");
+        if let Some(project) = eval_context::resolve_project(&context, pass, &data, stored).await? {
+            state.set("project", project);
+        }
+        if !context.config.enforcement_enabled {
+            return Ok(outcome(HookResponse::default(), state, Outcome::ZeroMatch));
+        }
+        let survey = context.config.survey.is_active(state.get("project"));
+        state.set(eval_context::SURVEY_ACTIVE, survey.into());
         let before_tool = event.event_type == HookEventType::BeforeTool;
         // core.py:316-319 reads the triggers left after the compact bypass.
         let turn_end = rule_events.contains(&RuleTriggerEvent::TurnEnd);
@@ -194,19 +284,24 @@ impl NativeLifecycle {
 
         // core.py:539-602: agent enforcement carries the base-merge admission; step follows.
         if before_tool {
+            let input = EnforcementInput::new(&context, &data, &state.vars);
             let agent = self
                 .enforcement
-                .agent(&data, &state.vars, context.base_merge_write)
+                .agent(input, context.base_merge_write)
                 .await?;
             let denied = match agent {
-                Some(response) => Some(response),
-                None => self.enforcement.step(&data, &state.vars).await?,
+                Some(denial) => Some(denial),
+                None => {
+                    let verdict = self.enforcement.step(input).await?;
+                    state.absorb(verdict.changes);
+                    verdict.denial
+                }
             };
-            if let Some(response) = denied {
+            if let Some(denial) = denied {
                 if armed {
                     recovery::clear_edit_write(&mut state);
                 }
-                return Ok(outcome(response, state, Outcome::Block));
+                return Ok(outcome(denial.into_response(), state, Outcome::Block));
             }
         }
 
@@ -216,8 +311,8 @@ impl NativeLifecycle {
             recovery::after_tool(&mut state, &data, &event.metadata);
         }
 
-        // core.py:697-702. Lifecycle facts reach the pass from the owed fact producers.
-        let facts = Map::new();
+        // core.py:697-702.
+        let facts = eval_context::facts(event.event_type, context.base_merge_write);
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
@@ -232,6 +327,7 @@ impl NativeLifecycle {
 
         if before_tool && gates.is_empty() && !first.proxy_hooks.is_empty() {
             let rewrite = Rewrite {
+                context: &context,
                 enforcement: self.enforcement.as_ref(),
                 proxies: self.proxies.as_ref(),
                 triggers: &rule_events,

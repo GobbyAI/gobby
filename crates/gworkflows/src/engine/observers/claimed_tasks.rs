@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use time::{Date, Month, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
+use super::extra_skills::refresh;
 use super::{ObserverReads, ObserverResult, Read, SessionRow, TaskRow};
 use crate::normalize::segments::truthy;
 
@@ -91,13 +92,17 @@ pub(super) async fn observe(
         .filter(|task_id| claimed.contains_key(*task_id))
         .map_or(Value::Null, |task_id| Value::String(task_id.into()));
     let task_claimed = Value::Bool(!claimed.is_empty());
-    for (key, value) in [
-        (CLAIMED, Value::Object(claimed)),
-        (TASK_CLAIMED, task_claimed),
-        (ACTIVE, active),
-    ] {
-        if variables.get(key) != Some(&value) {
-            assigned.insert(key.into(), value);
+    let claimed = Value::Object(claimed);
+    // The extra-skill refresh over the reconciled claims (:388).
+    let refreshed = refresh(reads, variables, Some(&claimed)).await;
+    let values = [
+        (CLAIMED.to_owned(), claimed),
+        (TASK_CLAIMED.to_owned(), task_claimed),
+        (ACTIVE.to_owned(), active),
+    ];
+    for (key, value) in values.into_iter().chain(refreshed) {
+        if variables.get(&key) != Some(&value) {
+            assigned.insert(key, value);
         }
     }
     if assigned.is_empty() {

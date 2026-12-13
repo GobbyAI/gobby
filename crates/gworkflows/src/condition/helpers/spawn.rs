@@ -15,7 +15,9 @@ use serde_json::{Map, Value as Json};
 use super::message_delivery::is_session_uuid;
 use super::sessions::{HelperQueries, LaunchError, Reads, spawn_authority_session};
 use crate::condition::HelperError;
-use crate::condition::rule_queries::{DefinitionRecord, InvalidDefinition, SessionRecord};
+use crate::condition::rule_queries::{
+    DefinitionRecord, InvalidDefinition, SessionRecord, SessionRole,
+};
 use crate::condition::value::{Value, require_hashable, truthy};
 
 /// Fallback hops walked past the requested agent (`condition_helpers_sessions.py:160`).
@@ -81,12 +83,14 @@ pub async fn operator_session(
     let Some(session) = reads.session(caller, None).await? else {
         return Ok(false);
     };
-    let role = reads.role(caller).await?;
+    let SessionRole::Admitted(role) = reads.role(caller).await? else {
+        return Ok(false);
+    };
     Ok(is_operator(&session, role.as_ref()))
 }
 
 /// `session_has_capability_or_operator`.
-async fn capability_or_operator(
+pub(crate) async fn capability_or_operator(
     reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
     session_id: &str,
     capability: &str,
@@ -94,7 +98,9 @@ async fn capability_or_operator(
     let Some(session) = reads.session(session_id, None).await? else {
         return Ok(false);
     };
-    let role = reads.role(session_id).await?;
+    let SessionRole::Admitted(role) = reads.role(session_id).await? else {
+        return Ok(false);
+    };
     if is_operator(&session, role.as_ref()) {
         return Ok(true);
     }

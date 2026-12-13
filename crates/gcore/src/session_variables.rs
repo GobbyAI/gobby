@@ -328,7 +328,7 @@ pub async fn load_defaults(
 
 /// `_decode_default_value`: a stored string that opens with `[` or `{` and
 /// parses as JSON is that JSON.
-fn decode_default_value(value: Value) -> Value {
+pub fn decode_default_value(value: Value) -> Value {
     if let Value::String(text) = &value
         && (text.starts_with('[') || text.starts_with('{'))
         && let Ok(parsed) = serde_json::from_str(text)

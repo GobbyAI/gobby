@@ -173,7 +173,7 @@ pub(super) fn render_decision(
 }
 
 /// Match the provider's saved-result notice and validate its session-relative shape.
-pub(super) fn spill_path<'a>(notice: &'a str, session: &str) -> Option<&'a std::path::Path> {
+pub fn spill_path<'a>(notice: &'a str, session: &str) -> Option<&'a std::path::Path> {
     let rest = notice.strip_prefix("Error: result (")?;
     let (count, rest) =
         rest.split_once(" characters) exceeds maximum allowed tokens. Output has been saved to ")?;

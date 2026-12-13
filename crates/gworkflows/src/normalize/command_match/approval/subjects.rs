@@ -42,9 +42,17 @@ pub(super) struct Subject {
     pub(super) scan: ShellScan,
 }
 
-/// The subjects of `command`, and whether shell setup in it invalidates what the guard
-/// assumes about ordinary command names.
-pub(super) fn collect(command: &str) -> Guarded<(Vec<Subject>, bool)> {
+/// What the whole command sets up for each of its stages.
+#[derive(Clone, Copy)]
+pub(super) struct Setup {
+    /// The setup invalidates what the guard assumes about ordinary command names.
+    pub(super) strict: bool,
+    /// The command sets Git configuration and runs Git.
+    pub(super) git_configured: bool,
+}
+
+/// The subjects of `command` and its setup.
+pub(super) fn collect(command: &str) -> Guarded<(Vec<Subject>, Setup)> {
     let bodies = if literal_language_heredoc(command, &scanned(command)?)? {
         LanguageBodies::Data
     } else {
@@ -52,15 +60,35 @@ pub(super) fn collect(command: &str) -> Guarded<(Vec<Subject>, bool)> {
     };
     let mut subjects = Vec::new();
     let mut strict = false;
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut settings = Vec::new();
+    let mut runs_git = false;
+    let mut deepest = 0;
     let mut pending = vec![(command.to_owned(), 0)];
-    while let Some((text, depth)) = pending.pop() {
+    loop {
+        let Some((text, depth)) = pending.pop() else {
+            // One subject can hold a setting and another run Git, so what the settings run is
+            // known only once every subject is read. Those scripts can hold more of both.
+            if runs_git {
+                pending.extend(
+                    git::environment_scripts(&settings)
+                        .into_iter()
+                        .filter(|script| !seen.contains(script))
+                        .map(|script| (script, deepest + 1)),
+                );
+            }
+            if pending.is_empty() {
+                break;
+            }
+            continue;
+        };
         if !seen.insert(text.clone()) {
             continue;
         }
         if depth > MAX_DEPTH {
             return Err(Unreadable);
         }
+        deepest = deepest.max(depth);
         strict |= shell_setup(&text, &scanned(&text)?, &stages(&text))?;
         // A producer and the shell it feeds can land in different subjects.
         let mut scripts = fed::native_scripts(&text);
@@ -70,6 +98,8 @@ pub(super) fn collect(command: &str) -> Guarded<(Vec<Subject>, bool)> {
             strict |= shell_setup(&subject, &scan, &stages)?;
             scripts.extend(wrapper_scripts(&stages, true));
             scripts.extend(git::shell_scripts(&stages));
+            settings.extend(stages.iter().flat_map(|words| git::settings(words)));
+            runs_git |= stages.iter().any(|words| git::runs_git(words));
             scripts.extend(shell_input_scripts(&subject, Reading::Native)?);
             let mut text = subject;
             // A substitution's body is a subject of its own, so its owner is read as one word.
@@ -84,7 +114,12 @@ pub(super) fn collect(command: &str) -> Guarded<(Vec<Subject>, bool)> {
         }
         pending.extend(scripts.into_iter().map(|script| (script, depth + 1)));
     }
-    Ok((subjects, strict))
+    let git_configured = runs_git && git::sets_configuration(&settings);
+    let setup = Setup {
+        strict: strict || git_configured,
+        git_configured,
+    };
+    Ok((subjects, setup))
 }
 
 fn stages(text: &str) -> Vec<Vec<String>> {

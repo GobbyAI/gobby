@@ -329,6 +329,46 @@ fn operator_identity_depends_on_root_and_stored_role() {
     );
 }
 
+// The host reads the role in scope. A session that left the scope after its own read has no
+// role row, which must not pass for a terminal without a role.
+fn role_out_of_scope() -> Read {
+    role(json!({"unavailable": true}))
+}
+
+#[test]
+fn operator_identity_is_refused_when_the_role_read_finds_no_session() {
+    check(
+        "operator_session",
+        json!({"caller": CALLER}),
+        [session(CALLER, None, root(CALLER)), role_out_of_scope()],
+        Ok(json!(false)),
+    );
+}
+
+#[test]
+fn network_override_is_refused_when_the_role_read_finds_no_session() {
+    check(
+        "network_override_allowed",
+        json!({"caller": CALLER}),
+        [session(CALLER, None, root(CALLER)), role_out_of_scope()],
+        Ok(json!(false)),
+    );
+}
+
+#[test]
+fn spawn_target_is_refused_when_the_role_read_finds_no_session() {
+    check(
+        "spawn_target_allowed",
+        json!({"caller": CALLER, "tool_name": "spawn_agent", "agent": "quartz"}),
+        [
+            session(CALLER, None, root(CALLER)),
+            role_out_of_scope(),
+            session_definition(Value::Null),
+        ],
+        Ok(json!(false)),
+    );
+}
+
 #[test]
 fn spawn_target_uses_finite_named_scope() {
     // condition_helpers_sessions.py:360-407; agent_models.py:420-422.

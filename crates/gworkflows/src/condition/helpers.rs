@@ -3,6 +3,7 @@
 //! name outside it is no helper.
 
 pub(super) mod arguments;
+pub(crate) use arguments::{call_argument_helper, has_argument_helper};
 pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
@@ -10,6 +11,7 @@ pub(crate) mod instruction_requirements;
 pub(crate) mod instructions;
 pub(crate) mod mcp_conditions;
 pub mod message_delivery;
+pub(crate) mod navigation;
 pub mod paths;
 pub mod posix_glob;
 pub(crate) mod proxy_tools;
@@ -18,24 +20,28 @@ pub mod read_targets;
 pub mod seats;
 pub mod sessions;
 pub mod spawn;
+mod tasks;
 pub(crate) mod time_windows;
 pub(crate) mod tool_outcomes;
+
+pub use tasks::call_task_helper;
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]
 mod tests;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use num_bigint::BigInt;
 use serde_json::{Map, Value as Json};
+use uuid::Uuid;
 
-use super::regex_specs::PatternCompiler;
-use super::value::{Value, require_hashable, truthy};
+use super::regex_specs::{NativeCompiler, PatternCompiler};
+use super::value::{Dict, Value, require_hashable, truthy};
 use super::{Args, Cause, ConditionError, HelperError, deterministic};
 use crate::engine::observers::mcp_skills::instruction_identity;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
-use paths::{FileIdentities, PathHost};
+use paths::{Fault, FileIdentities, PathHost};
 use sessions::{HelperQueries, Reads};
 
 /// Every helper name a condition may call, sorted.
@@ -145,8 +151,6 @@ pub fn is_helper(name: &str) -> bool {
 pub enum UnboundOwner {
     /// Transcript evidence.
     Evidence,
-    /// Task claims.
-    Claims,
     /// Gates.
     Gates,
     /// Served by Python until its team binding.
@@ -159,7 +163,6 @@ impl UnboundOwner {
     fn reason(self) -> &'static str {
         match self {
             Self::Evidence => "helper owned by the transcript evidence module is not bound",
-            Self::Claims => "helper owned by the task claim module is not bound",
             Self::Gates => "helper owned by the gate module is not bound",
             Self::Dormant => "helper served by Python until its team binding",
             Self::Unwired => "helper has no dispatcher yet",
@@ -169,26 +172,19 @@ impl UnboundOwner {
 
 /// Helpers whose owning module is not bound yet; a call fails closed.
 const UNBOUND: &[(&str, UnboundOwner)] = {
-    use UnboundOwner::{Claims, Dormant, Gates, Unwired};
+    use UnboundOwner::{Dormant, Gates, Unwired};
     &[
-        ("all_tasks_have_label", Claims),
         ("dev_pod_launch_refusal", Dormant),
         ("has_active_agent_wait", Unwired),
         ("has_active_coordination_wait", Unwired),
         ("has_durable_stop_wait", Unwired),
         ("is_tool_unlocked", Unwired),
-        ("navigation_requires_index", Unwired),
         ("outstanding_monolith_paths", Gates),
         ("paths_written_this_turn", Unwired),
         ("pending_selection_fence_calls", Unwired),
         ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
-        ("task_has_no_commits", Claims),
-        ("task_label_update_allowed", Claims),
-        ("task_needs_human_review", Claims),
-        ("task_state_in", Claims),
-        ("task_type_in", Claims),
         ("wrapped_validation_command", Gates),
     ]
 };
@@ -453,12 +449,11 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
                 paths::write_paths_within(reads, &event, &tool, &dirs).map(Value::Bool)
             })
         }
-        "write_paths_match" => bind(args, &["event_data", "tool_input", "pattern"]).and_then(
-            |[event, tool, pattern]| {
+        CHECKOUT_WRITE_PATHS_MATCH => bind(args, &["event_data", "tool_input", "pattern"])
+            .and_then(|[event, tool, pattern]| {
                 paths::write_paths_match(reads, host, compiler, &event, &tool, &pattern)
                     .map(Value::Bool)
-            },
-        ),
+            }),
         "requires_task_for_any_touched_file" => {
             paths::task_requirement::requires_task_for_any_touched_file(reads, host, compiler, args)
         }
@@ -476,6 +471,71 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         }),
         _ => return None,
     })
+}
+
+pub(crate) const CHECKOUT_WRITE_PATHS_MATCH: &str = "write_paths_match";
+
+/// Bind the path matcher to the delivery's checkout and verified project, ignoring
+/// cwd and project-path assertions in the rule-visible event data.
+pub(crate) fn call_checkout_write_paths_match<B: NodeCheckoutBackend>(
+    reads: &mut CheckoutReads<'_, B>,
+    project_id: Option<Uuid>,
+    project_path: Option<&str>,
+    args: &Args,
+) -> Result<Value, HelperError> {
+    let [event, tool, pattern] = bind(args, &["event_data", "tool_input", "pattern"])?;
+    let Value::Str(pattern_text) = &pattern else {
+        return Err(HelperError::Exception);
+    };
+    let mut data = match event {
+        Value::Dict(data) => data,
+        _ => Dict::new(),
+    };
+    let project_path = match project_path
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+    {
+        Some(root) => Some(root),
+        None if pattern_text.starts_with("./") => {
+            let project = project_id.ok_or(HelperError::Exception)?;
+            Some(
+                reads
+                    .admitted_project_root(project)
+                    .map_err(Fault::from)?
+                    .ok_or(HelperError::Exception)?,
+            )
+        }
+        None => None,
+    };
+    for (key, value) in [
+        ("cwd", reads.delivery_cwd()),
+        (
+            "project_path",
+            project_path.as_deref().and_then(std::path::Path::to_str),
+        ),
+    ] {
+        data.insert(
+            Value::Str(Arc::from(key)),
+            value.map_or(Value::None, |value| Value::Str(Arc::from(value))),
+        )
+        .map_err(|_| HelperError::Exception)?;
+    }
+    let mut host = PathHost::default();
+    if pattern_text.starts_with("~/") {
+        host.resolved_home = reads
+            .hub_home()
+            .map_err(Fault::from)?
+            .ok_or(HelperError::Exception)?;
+    }
+    paths::write_paths_match(
+        reads,
+        &host,
+        &mut NativeCompiler,
+        &Value::Dict(data),
+        &tool,
+        &pattern,
+    )
+    .map(Value::Bool)
 }
 
 /// The session-bound workspace helpers (`condition_helpers_sessions.py:608-619`); the write

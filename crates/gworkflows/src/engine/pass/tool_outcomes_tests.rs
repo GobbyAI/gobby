@@ -1,3 +1,4 @@
+use gobby_core::hook_ledger::EpochScope;
 use serde_json::{Map, Value as Json, json};
 
 use super::{HelperContext, HelperHost, PassInput, PassScope, RuleTriggerEvent, ToolClassPolicy};
@@ -6,6 +7,7 @@ use crate::condition::{
     Args, Cause, Condition, ConditionError, Deterministic, HelperError, HelperFuture,
 };
 use crate::engine::compiled::rule_functions;
+use crate::seams::{CheckoutReads, LocalCheckout, memory::ScriptedCheckout};
 
 #[derive(serde::Deserialize)]
 struct PythonAnswer {
@@ -81,9 +83,14 @@ pub(super) async fn evaluate(
         host: &NoHostHelpers,
         can_rewrite_input: false,
     };
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let mut scope = PassScope {
         input: &input,
+        facts: &empty,
         variables,
+        reads: &mut reads,
     };
     Condition::prepare(expression, &rule_functions)
         .expect("test condition prepares")

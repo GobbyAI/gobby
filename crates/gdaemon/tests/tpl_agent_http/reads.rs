@@ -9,8 +9,8 @@
 //! only on request. A row whose stored body fails validation is left out of a list, reads as
 //! a `null` definition by name and fails an export with Python's 500. A project row shadows
 //! the global row of its name, and with no project only global rows are found by name. A
-//! stored step workflow is read back into the body. The edit routes keep the typed
-//! unavailable, and the family's gate still refuses an agent before any read.
+//! stored step workflow is read back into the body. The family's gate refuses an agent before
+//! any read.
 //!
 //! Each expected definition is the validated stored body's `exclude_none` projection, which
 //! the agent model pins against Python's oracle; the recorded catalog cases replay the
@@ -37,6 +37,7 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use gobby_templates::http::{AssetTree, TemplatesFamily};
+use gobby_workflows::condition::regex_specs::cap_patterns;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -69,7 +70,8 @@ pub(super) const QUIET: Duration = Duration::from_millis(200);
 /// - a file under another stem declares the elsewhere row's name and differs from it;
 /// - gone's template fails validation, so the gone row has none;
 /// - a nested file and a `.yml` file name beta, which therefore has no template;
-/// - the widened, scalar and stepped files name no stored row; the write routes import them.
+/// - the widened, scalar, stepped, patterned, conditioned, filtered and prose files name no
+///   stored row; the write routes import them.
 static TEMPLATES: AssetTree = AssetTree::new(&[
     (
         "workflows/agents/synthetic-alpha.yaml",
@@ -107,6 +109,36 @@ static TEMPLATES: AssetTree = AssetTree::new(&[
           prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n\
           step_workflow: {exit_condition: \"current_step == 'finish'\", steps: [{name: begin, \
           transitions: [{to: finish, when: \"variables.get('ready')\"}]}, {name: finish}]}\n",
+    ),
+    (
+        "workflows/agents/synthetic-patterned.yaml",
+        b"name: synthetic-patterned\nprompts:\n  agent: Synthetic agent prompt.\n\
+          workflows: {rule_selectors: {}, variables: {pattern: xxxxxxxxx}}\n",
+    ),
+    (
+        "workflows/agents/synthetic-patterned-steps.yaml",
+        b"name: synthetic-patterned-steps\nprompts:\n  agent: Synthetic agent prompt.\n\
+          workflows: {rule_selectors: {}}\n\
+          step_workflow: {variables: {pattern: xxxxxxxxx}, steps: [{name: begin}]}\n",
+    ),
+    (
+        "workflows/agents/synthetic-conditioned.yaml",
+        b"name: synthetic-conditioned\nprompts:\n  agent: Synthetic agent prompt.\n\
+          workflows: {rule_selectors: {}}\n\
+          step_workflow: {exit_condition: \"write_paths_match(event, variables, 'xxxxxxxxx')\", \
+          steps: [{name: begin}]}\n",
+    ),
+    (
+        "workflows/agents/synthetic-filtered.yaml",
+        b"name: synthetic-filtered\n\
+          prompts: {agent: \"{{ note | regex_search('xxxxxxxxx') }}\"}\n\
+          workflows: {rule_selectors: {}}\n",
+    ),
+    (
+        "workflows/agents/synthetic-prose.yaml",
+        b"name: synthetic-prose\n\
+          prompts: {agent: \"Call write_paths_match(event, variables, 'xxxxxxxxx') first.\"}\n\
+          workflows: {rule_selectors: {}}\n",
     ),
 ]);
 
@@ -428,8 +460,10 @@ pub(super) async fn started(
         startup: None,
         extensions: ContextExtensions::new(),
     });
-    let family: &'static TemplatesFamily =
-        Box::leak(Box::new(TemplatesFamily::with_assets(&TEMPLATES)));
+    let family: &'static TemplatesFamily = Box::leak(Box::new(TemplatesFamily::with_assets(
+        &TEMPLATES,
+        cap_patterns,
+    )));
     <TemplatesFamily as RouteFamily<FrontDoorState>>::start(family, &context)
         .await
         .expect("the templates family starts");
@@ -811,36 +845,10 @@ async fn agent_definition_export_answers_yaml_with_python_headers() {
 }
 
 #[tokio::test]
-async fn started_definition_family_keeps_unserved_routes_unwired_and_refuses_agents() {
+async fn started_definition_family_refuses_agents_before_any_read() {
     let Some(reads) = Reads::open().await else {
         return;
     };
-    // The edit routes; the write routes are served (`writes.rs`).
-    let unserved = [
-        (Method::PUT, format!("/api/agents/definitions/{BETA}")),
-        (
-            Method::PATCH,
-            format!("/api/agents/definitions/{BETA}/rules"),
-        ),
-        (
-            Method::PATCH,
-            format!("/api/agents/definitions/{BETA}/rule-selectors"),
-        ),
-        (
-            Method::PATCH,
-            format!("/api/agents/definitions/{BETA}/variables"),
-        ),
-    ];
-    for (method, uri) in &unserved {
-        let answer = ask(&reads.door, method, uri).await;
-        let label = format!("{method} {uri}");
-        assert_eq!(
-            answer.json(),
-            refused(503, REQUEST_REJECTED, UNWIRED),
-            "{label}"
-        );
-    }
-
     // The gate answers ahead of query validation (approved ruling 2, coordinator message
     // `127311b5`): a malformed query reaches validation only for the operator.
     let reads_paths = [

@@ -317,7 +317,11 @@ async fn resolver_error_is_503_and_missing_authority_refuses_start() {
     while ports.len() < 2 {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe");
         let port = probe.local_addr().expect("probe addr").port();
-        if port <= 65435 && port != 60891 && !ports.contains(&port) {
+        if port <= 65435
+            && !gobby_test_support::ports::is_excluded(port)
+            && !gobby_test_support::ports::is_excluded(port + 100)
+            && !ports.contains(&port)
+        {
             ports.push(port);
         }
     }
@@ -2374,7 +2378,7 @@ struct ForwardingCase {
 const FORWARDING_CASES: [ForwardingCase; 5] = [
     ForwardingCase {
         compare_door: false,
-        path: "/api/tasks",
+        path: "/api/forwarding-unrouted-probe",
         upgrade: false,
         dials: 1,
     },
