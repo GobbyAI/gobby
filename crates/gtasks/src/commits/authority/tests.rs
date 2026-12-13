@@ -12,7 +12,9 @@ use gobby_core::write_fence::WriteFence;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 
-use super::super::test_support::{CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
+use super::super::test_support::{
+    CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url,
+};
 use super::super::{AutoLinkRequest, CommitError};
 use super::*;
 

@@ -2378,7 +2378,7 @@ struct ForwardingCase {
 const FORWARDING_CASES: [ForwardingCase; 5] = [
     ForwardingCase {
         compare_door: false,
-        path: "/api/forwarding-unrouted-probe",
+        path: "/api/tasks",
         upgrade: false,
         dials: 1,
     },

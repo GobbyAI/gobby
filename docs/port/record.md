@@ -3168,6 +3168,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:B0-CLOSE -->
+- #25972, Tasks HTTP registration. The implemented family stays out of the front-door registry until CP-TEMPLATE-CUT first needs the HTTP Compare leg. That checkpoint reviews registration together with the corpus, admission, and registry changes. The Tasks HTTP corpus stays on Python parity for this landing.
 - #25972, `link_commit` replay. When a proven ancestor is already linked and the prior tip's equivalent SHAs are already at the tail, Rust preserves `updated_at`. Python refreshes `updated_at` through `move_commit_to_tip` even when that replay leaves the order unchanged. Coordinator rulings `97a281d7` and `64240a34` retain the Rust behavior. Order 1498 validates the legacy short/full tip ordering and timestamp-preserving replay.
 <!-- gport:end debt:B0-CLOSE -->
 

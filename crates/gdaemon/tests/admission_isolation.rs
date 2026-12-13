@@ -774,7 +774,7 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// (`src/gobby/servers/_app_ui.py:274-285,313-316`). Every other registered route a
 /// confined caller reaches is one Python does not serve it. Python's webhook list is global,
 /// and its GET serves a confined caller too (`src/gobby/servers/routes/mcp/webhooks.py:31`).
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 18] = [
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 15] = [
     ("auth", "GET", "/api/auth/status"),
     ("auth", "POST", "/api/auth/logout"),
     ("health", "GET", "/api/health"),
@@ -784,9 +784,6 @@ const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 18] = [
     ("source_control", "GET", "/api/source-control/branches"),
     ("source_control", "GET", "/api/source-control/branches/"),
     ("source_control", "GET", "/api/source-control/diff"),
-    ("tasks", "GET", "/api/tasks"),
-    ("tasks", "HEAD", "/api/tasks"),
-    ("tasks", "OPTIONS", "/api/tasks"),
     ("ui", "GET", "/"),
     ("ui", "HEAD", "/"),
     ("ui", "GET", "/assets/"),
