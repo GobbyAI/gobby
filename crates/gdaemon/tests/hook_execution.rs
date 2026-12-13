@@ -47,6 +47,7 @@ use gobby_ingress::seams::HandlerError;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use gobby_workflows::definitions::PermissionDecision;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
     RuleDriver,
@@ -60,7 +61,9 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::fixture_database::migrated_database;
-use crate::hooks_ingress::{Home, PEER, delivery, live_post, observe, scripted_door};
+use crate::hooks_ingress::{
+    Home, PEER, delivery, hook_post, live_post, observe, scripted_door, session_post,
+};
 
 const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
@@ -1665,6 +1668,185 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
         .filter(|(observed, expected)| observed != expected)
         .collect();
     assert!(wrong.is_empty(), "(observed, expected): {wrong:#?}");
+    Ok(())
+}
+
+/// Context that needs two pages.
+fn two_pages() -> String {
+    "synthetic context line\n".repeat(600)
+}
+
+/// `outcome` with `context` in its response.
+fn carrying(
+    outcome: Result<DriverOutcome, DriverError>,
+    context: String,
+) -> Result<DriverOutcome, DriverError> {
+    let mut outcome = outcome?;
+    outcome.response.context = Some(context);
+    Ok(outcome)
+}
+
+/// A denial whose context fits no single page still reaches the CLI with its reason. The
+/// binding has no carried queue, so that context is not shown, and the pass's staged effects
+/// go with it: a receipt must not mark unseen messages delivered. Python keeps such a denial
+/// only for a session whose queue it can read (degradation.py:168-221) and otherwise lets the
+/// tool run (degradation.py:197-200, hooks.py:863-882). An allow keeps that answer.
+#[test]
+fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
+    const CODEX_SESSION: &str = "22222222-3333-4444-8555-666666666666";
+    let denial: Reply = || carrying(staging_deny(), two_pages());
+    let unbroken: Reply = || carrying(staging_deny(), "x".repeat(10_000));
+    let refused_permission: Reply = || {
+        let mut outcome = carrying(staging(), two_pages())?;
+        outcome.response.permission_decision = Some(PermissionDecision::Deny);
+        Ok(outcome)
+    };
+    let allowed: Reply = || carrying(staging(), two_pages());
+
+    let claude_prompt = claude_render_for(
+        "user-prompt-submit",
+        HookResponse {
+            decision: HookDecision::Deny,
+            reason: Some(DENY_REASON.to_owned()),
+            ..HookResponse::default()
+        },
+    );
+    let claude_permission = claude_render(HookResponse {
+        permission_decision: Some(PermissionDecision::Deny),
+        ..HookResponse::default()
+    });
+    let codex_tool = json!({
+        "decision": "block",
+        "reason": DENY_REASON,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": DENY_REASON,
+        },
+    });
+    let codex_permission = json!({
+        "continue": true,
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "deny", "message": DENY_REASON},
+        },
+    });
+    let proceeds = json!({
+        "continue": true,
+        "systemMessage": "Gobby hook error (non-fatal): cannot carry context without a readable \
+                          queue: response.context (page 1/2), response.context (page 2/2). Tool \
+                          execution will proceed normally.",
+    });
+
+    let claude_tool = ("claude", "pre-tool-use", "PreToolUse");
+    let claude_submit = ("claude", "user-prompt-submit", "UserPromptSubmit");
+    let codex_pre = ("codex", "PreToolUse", "PreToolUse");
+    let codex_ask = ("codex", "PermissionRequest", "PermissionRequest");
+    let claude = Some(SESSION);
+    let codex = Some(CODEX_SESSION);
+
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(CODEX_SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    let home = Home::new(Some(HUB));
+    let peer: SocketAddr = PEER.parse()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut wrong = Vec::new();
+    for (name, (source, hook_type, event_name), session, reply, want) in [
+        (
+            "claude tool",
+            claude_tool,
+            claude,
+            denial,
+            json!(rendered_deny()),
+        ),
+        (
+            "claude tool unbound",
+            claude_tool,
+            None,
+            denial,
+            json!(rendered_deny()),
+        ),
+        (
+            "claude tool unbroken context",
+            claude_tool,
+            claude,
+            unbroken,
+            json!(rendered_deny()),
+        ),
+        (
+            "claude tool permission decision",
+            claude_tool,
+            claude,
+            refused_permission,
+            json!(claude_permission),
+        ),
+        (
+            "claude prompt",
+            claude_submit,
+            claude,
+            denial,
+            json!(claude_prompt),
+        ),
+        ("codex tool", codex_pre, codex, denial, codex_tool.clone()),
+        ("codex tool unbound", codex_pre, None, denial, codex_tool),
+        (
+            "codex permission",
+            codex_ask,
+            codex,
+            denial,
+            codex_permission,
+        ),
+        (
+            "claude tool allow",
+            claude_tool,
+            claude,
+            allowed,
+            proceeds.clone(),
+        ),
+    ] {
+        let receipts = Receipts::new(no_receipt);
+        let execution = binding(
+            &hub,
+            Parts {
+                codex: Some(codex_port(&Built::default())),
+                ..with_receipts(&Recorder::new(reply), &receipts)
+            },
+        );
+        let door = scripted_door(&home.path, Arc::new(execution), json!({}));
+        let mut input = hub_tool_call(&hub.project_dir);
+        input["hook_event_name"] = json!(event_name);
+        input["prompt"] = json!("hello");
+        let body = delivery(source, hook_type, input);
+        let envelope_id = format!("n-1767225600000-{}", name.replace(' ', "-"));
+        let request = match session {
+            Some(session) => session_post(&envelope_id, &body, session),
+            None => hook_post(&envelope_id, &body, None),
+        };
+        let answer =
+            runtime.block_on(async { observe(door.handle(request, peer, false).await).await });
+
+        let asks = session
+            .filter(|_| want != proceeds)
+            .map(|session| {
+                asked(
+                    session,
+                    &envelope_id,
+                    json!(StagedEffects::default()),
+                    hook_type != "user-prompt-submit",
+                )
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        let observed = (answer, receipts.seen());
+        let expected = (json!({"status": 200, "body": want}), asks);
+        if observed != expected {
+            wrong.push((name, observed, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
     Ok(())
 }
 

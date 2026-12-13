@@ -228,7 +228,7 @@ fn envelope(machine_id: &str, hook_type: Value) -> Value {
     })
 }
 
-fn hook_post(envelope_id: &str, body: &Value, bearer: Option<&str>) -> Request<Body> {
+pub(crate) fn hook_post(envelope_id: &str, body: &Value, bearer: Option<&str>) -> Request<Body> {
     let mut request = Request::post(HOOK_PATH)
         .body(Body::from(
             serde_json::to_vec(body).expect("envelope bytes"),
@@ -1111,7 +1111,7 @@ const SESSION_HEADER: &str = "x-gobby-session-id";
 /// A hook post that names its platform session, so the door admits it per session. It carries
 /// what ghook sends for a bound caller: the session's own token as the bearer, the session it
 /// names and its project.
-fn session_post(envelope_id: &str, body: &Value, session: &str) -> Request<Body> {
+pub(crate) fn session_post(envelope_id: &str, body: &Value, session: &str) -> Request<Body> {
     minted_post(envelope_id, body, session, HUB_MACHINE_ID)
 }
 
