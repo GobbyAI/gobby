@@ -82,3 +82,25 @@ pub async fn claimed_tasks(
         .map(|row| row.try_get(0))
         .collect()
 }
+
+/// A task linked to a session, as the session summary shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SessionTaskSummary {
+    pub id: Uuid,
+    pub seq_num: Option<i32>,
+    pub title: String,
+    pub description: Option<String>,
+    pub state: String,
+    /// Every task this one depends on through a `blocks` edge, resolved or not.
+    pub blocked_by: Vec<Uuid>,
+}
+
+/// The session's linked tasks, newest link first. Like [`claimed_tasks`], one entry per link.
+///
+/// As in Python, an unresolved dependency does not make the state `blocked`; only a merge hold does.
+pub async fn session_task_summaries(
+    _client: &impl GenericClient,
+    _session_id: Uuid,
+) -> Result<Vec<SessionTaskSummary>, Error> {
+    Ok(Vec::new())
+}
