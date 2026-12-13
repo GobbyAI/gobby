@@ -2,8 +2,10 @@
 //! adapter, its project and session bind the admitted machine, and the rule pass decides.
 //! Every case runs on a migrated run database on the isolated test hub.
 
+#[cfg(unix)]
 use std::fs::Permissions;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -160,11 +162,12 @@ impl Hub {
 }
 
 /// A private OS home whose `relative` rollout records high reasoning effort, and that
-/// rollout's path.
+/// rollout's path. Its directories are owner-only on Unix; other platforms keep the default.
 fn codex_home(relative: &str) -> Result<(tempfile::TempDir, PathBuf)> {
     let home = tempfile::tempdir()?;
     let rollout = home.path().join(relative);
     let mut directory = home.path().to_path_buf();
+    #[cfg(unix)]
     std::fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
     for part in Path::new(relative)
         .parent()
@@ -173,6 +176,7 @@ fn codex_home(relative: &str) -> Result<(tempfile::TempDir, PathBuf)> {
     {
         directory.push(part);
         std::fs::create_dir(&directory)?;
+        #[cfg(unix)]
         std::fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
     }
     std::fs::write(
@@ -1829,7 +1833,8 @@ fn a_gcode_json_marker_alone_is_an_invalid_request() -> Result<()> {
 }
 
 /// Python resolves the cwd before it walks up: a link to a project's subdirectory finds
-/// the project the link's target belongs to.
+/// the project the link's target belongs to. Unix only: the test makes a Unix symlink.
+#[cfg(unix)]
 #[test]
 fn a_symlinked_cwd_resolves_through_its_target() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
