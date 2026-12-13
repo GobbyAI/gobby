@@ -354,6 +354,57 @@ fn link_storage_keeps_the_tip_and_appends_a_descendant_candidate() -> Result<()>
 }
 
 #[test]
+fn link_storage_stably_moves_legacy_tip_forms_after_an_existing_ancestor() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let ancestor = repo.commit("ancestor", "2026-01-01T00:00:00Z")?;
+        let tip = repo.commit("tip", "2026-01-02T00:00:00Z")?;
+        let full_tip = repo.git(&["rev-parse", "HEAD"], None)?;
+        let git = repo.backend();
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([&tip, &ancestor, &full_tip])],
+            )
+            .await?;
+
+        let expected = json!([&ancestor, &tip, &full_tip]);
+        let result = pool
+            .transaction(None, async |tx| {
+                persist_admitted_link(tx, ROOT, &ancestor, false, &repo.cwd, &git).await
+            })
+            .await?;
+        assert_eq!(links(&client, ROOT).await?, expected);
+        assert_eq!(
+            result,
+            json!({"task_id": ROOT, "commits": expected, "declared_candidate": null})
+        );
+
+        client
+            .execute(
+                "UPDATE tasks SET updated_at = '2026-01-01T00:00:00Z' WHERE id = $1::text::uuid",
+                &[&ROOT],
+            )
+            .await?;
+        let rerun = pool
+            .transaction(None, async |tx| {
+                persist_admitted_link(tx, ROOT, &ancestor, false, &repo.cwd, &git).await
+            })
+            .await?;
+        assert_eq!(rerun, result);
+        let unchanged: bool = client
+            .query_one(
+                "SELECT updated_at = '2026-01-01T00:00:00Z' FROM tasks WHERE id = $1::text::uuid",
+                &[&ROOT],
+            )
+            .await?
+            .try_get(0)?;
+        assert!(unchanged);
+        Ok(())
+    })
+}
+
+#[test]
 fn unlink_storage_preserves_the_order_of_remaining_links() -> Result<()> {
     with_service(async |client, pool| {
         client
