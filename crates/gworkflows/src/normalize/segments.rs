@@ -1,6 +1,11 @@
 //! Shell segment records and pipeline read escapes (`_normalization_segments.py`).
 
 use super::ShellToken;
+use super::commands::shell_command_name;
+use super::navigation::Navigation;
+use super::operands::shell_positional_args_after;
+use super::shell::shell_positional_args;
+use crate::matching::navigation::MAX_NARROW_SOURCE_LINES;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -404,6 +409,150 @@ pub(crate) fn mark_pipeline_read_escape(
             let scopes = scopes
                 .iter()
                 .map(|scope| exposed_value(scope, channels))
+                .collect();
+            extra.insert(
+                "canonical_code_navigation_segments".into(),
+                Value::Array(scopes),
+            );
+        }
+        item.extra = Some(extra);
+    }
+}
+
+/// `_pipeline_filter_output_line_bound`: the verified output bound, in lines, of a
+/// read-only pipeline filter stage.
+pub(crate) fn pipeline_filter_output_line_bound(
+    parts: &[String],
+    navigation: &mut dyn Navigation,
+) -> Option<u64> {
+    let command = shell_command_name(parts.first()?);
+    match command {
+        "head" | "tail" => {
+            let bound = navigation.head_tail_counts(parts).0;
+            // Each stdin operand reads the stream again, so the bound applies per operand.
+            let options: BTreeSet<String> =
+                navigation.head_tail_value_options().into_iter().collect();
+            let stdin = navigation.stdin_operands();
+            let repeats = shell_positional_args_after(parts, 1, "", Some(&options), None)
+                .iter()
+                .filter(|operand| stdin.contains(operand))
+                .count();
+            // Python's product is unbounded; one past u64 is already far from narrow.
+            bound?.checked_mul(u64::try_from(repeats.max(1)).ok()?)
+        }
+        "sed" => {
+            let positional: Vec<String> = shell_positional_args(parts)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            navigation.sed_line_count(parts, &positional)
+        }
+        _ => None,
+    }
+}
+
+/// Python's `scope.get(_canonical_source_read_output_channels, ["stdout"]) == ["stdout"]`.
+fn stdout_only(scope: &Value) -> bool {
+    scope
+        .get(OUTPUT_CHANNELS)
+        .is_none_or(|channels| *channels == Value::Array(vec![Value::from("stdout")]))
+}
+
+fn reads_value(scope: &Value) -> bool {
+    scope.as_object().is_some_and(navigation_reads)
+}
+
+fn narrowed(scope: &Value, narrow: &Map<String, Value>) -> Value {
+    let mut scope = scope.as_object().cloned().unwrap_or_default();
+    scope.extend(narrow.clone());
+    Value::Object(scope)
+}
+
+/// `_bound_pipeline_reads`: narrow the reads whose pipeline ends in a filter with a
+/// verified output bound. The content a bounded final stage releases is all the model
+/// sees, so an upstream broad window no longer describes the read.
+pub(crate) fn bound_pipeline_reads(
+    metadata: &mut [ShellSegmentMetadata],
+    segments: &[ShellSegment],
+    segment_metadata_positions: &[usize],
+    filter_index: usize,
+    bound: Option<u64>,
+) {
+    let Some(bound) = bound.filter(|bound| *bound <= MAX_NARROW_SOURCE_LINES) else {
+        return;
+    };
+    let narrow: Map<String, Value> = [
+        ("canonical_code_navigation_broad", Value::Bool(false)),
+        ("canonical_narrow_source_context", Value::Bool(true)),
+        ("canonical_source_line_count", Value::from(bound)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
+    for prior in pipeline_read_indices(segments, filter_index) {
+        let Some(item) = segment_metadata_positions
+            .get(prior)
+            .and_then(|&position| metadata.get_mut(position))
+        else {
+            continue;
+        };
+        let Some(original) = item.extra.as_ref().filter(|extra| !extra.is_empty()) else {
+            continue;
+        };
+        let deferred = original
+            .get("_canonical_deferred_source_read")
+            .filter(|deferred| truthy(deferred));
+        let whole = Value::Object(original.clone());
+        let navigation = deferred.unwrap_or(&whole);
+        let pending = original
+            .get("_canonical_pending_source_reads")
+            .filter(|pending| truthy(pending));
+        let segment_reads = original
+            .get("canonical_code_navigation_segments")
+            .and_then(Value::as_array)
+            .is_some_and(|scopes| scopes.iter().any(reads_value));
+        let broad = navigation
+            .get("canonical_code_navigation_broad")
+            .is_some_and(truthy);
+        if !((reads_value(navigation) && broad) || pending.is_some() || segment_reads) {
+            continue;
+        }
+        let mut extra = original.clone();
+        if let Some(deferred) = deferred.filter(|deferred| stdout_only(deferred)) {
+            extra.insert(
+                "_canonical_deferred_source_read".into(),
+                narrowed(deferred, &narrow),
+            );
+        } else if reads_value(navigation) && stdout_only(navigation) {
+            extra.extend(narrow.clone());
+        }
+        if let Some(Value::Array(records)) = pending {
+            let records = records
+                .iter()
+                .map(|record| match record.get("scope") {
+                    Some(scope) if stdout_only(scope) => {
+                        let mut record = record.as_object().cloned().unwrap_or_default();
+                        record.insert("scope".into(), narrowed(scope, &narrow));
+                        Value::Object(record)
+                    }
+                    _ => record.clone(),
+                })
+                .collect();
+            extra.insert(
+                "_canonical_pending_source_reads".into(),
+                Value::Array(records),
+            );
+        }
+        if let Some(Value::Array(scopes)) = extra.get("canonical_code_navigation_segments") {
+            let scopes = scopes
+                .iter()
+                .map(|scope| {
+                    if reads_value(scope) && stdout_only(scope) {
+                        narrowed(scope, &narrow)
+                    } else {
+                        scope.clone()
+                    }
+                })
                 .collect();
             extra.insert(
                 "canonical_code_navigation_segments".into(),

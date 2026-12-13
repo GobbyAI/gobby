@@ -355,3 +355,63 @@ async def test_operator_clear_handoff_resets_definition(
     assert after["_agent_workspace_dir"] != seat_folder
     assert not after.get("_agent_workspace_injected")
     assert after["is_spawned_agent"] is False
+
+
+@pytest.mark.asyncio
+async def test_daemon_writers_still_manage_what_tool_checks_trust(
+    temp_db: HubDatabase,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_dependencies: dict[str, Any],
+) -> None:
+    """Activation, subagent start and stop, and clear write the values set_variable may not."""
+    pane = _pane(temp_db, tmp_path, monkeypatch, "trusted-writers")
+    monkeypatch.setenv("GOBBY_HOME", str(tmp_path / "home"))
+    AgentDefinitionManager(temp_db).create(
+        name="seat",
+        definition_json={
+            "name": "seat",
+            "surfaces": ["persona"],
+            "prompts": {"persona": "Seat."},
+            "workflows": {"rule_selectors": {"include": [], "exclude": []}},
+            "blocked_tools": ["Edit"],
+            "blocked_mcp_tools": ["notes:*"],
+        },
+    )
+    variables = SessionVariableManager(temp_db)
+
+    def current() -> list[Any]:
+        stored = variables.get_variables(pane.predecessor_id)
+        return [
+            stored.get("_agent_blocked_tools"),
+            stored.get("_agent_blocked_mcp_tools"),
+            stored.get("is_subagent"),
+            stored.get("subagent_count"),
+            stored.get("is_spawned_agent"),
+        ]
+
+    assert (await apply_agent_definition_impl("seat", temp_db, pane.predecessor_id))["success"]
+    assert current() == [["Edit"], ["notes:*"], None, None, False]
+
+    handlers = EventHandlers(
+        **{**mock_dependencies, "session_storage": pane.sessions, "session_manager": pane.sessions}
+    )
+    for event_type, handle, active, count in [
+        (HookEventType.SUBAGENT_START, handlers.handle_subagent_start, True, 1),
+        (HookEventType.SUBAGENT_STOP, handlers.handle_subagent_stop, False, 0),
+    ]:
+        handle(
+            HookEvent(
+                event_type=event_type,
+                session_id="pred-ext",
+                source=SessionSource.CODEX,
+                timestamp=datetime.now(UTC),
+                data={"agent_id": "child"},
+                machine_id=pane.machine_id,
+                metadata={"_platform_session_id": pane.predecessor_id},
+            )
+        )
+        assert current() == [["Edit"], ["notes:*"], active, count, False]
+
+    reset_operator_identity(temp_db, pane.predecessor_id)
+    assert current() == [[], [], False, 0, False]

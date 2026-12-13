@@ -1,0 +1,122 @@
+{"kind": "commit_scope", "name": "staged_default", "command": "git commit", "answer": {"pathspecs": [], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "literal_pathspecs", "command": "git commit 'docs/two words.md' src/main.rs src/main.rs", "answer": {"pathspecs": ["docs/two words.md", "src/main.rs", "src/main.rs"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "directory_and_global_flags", "command": "git --no-pager --paginate -p --no-optional-locks -C checkout commit docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": "checkout", "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "absolute_git", "command": "/usr/bin/git commit docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "all_tracked_short_cluster", "command": "git commit -asm 'message'", "answer": {"pathspecs": [], "chdir": null, "all_tracked": true, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "all_tracked_long_flag", "command": "git commit --all --quiet", "answer": {"pathspecs": [], "chdir": null, "all_tracked": true, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "include_with_paths", "command": "git commit -i src/main.rs", "answer": {"pathspecs": ["src/main.rs"], "chdir": null, "all_tracked": false, "include_staged": true, "added_paths": []}}
+{"kind": "commit_scope", "name": "include_without_paths", "command": "git commit --include", "answer": {"pathspecs": [], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "end_of_options_and_dash_path", "command": "git commit -- -name.rs -", "answer": {"pathspecs": ["-name.rs", "-"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "repeated_end_of_options_is_path", "command": "git commit -- docs.md -- src/main.rs", "answer": {"pathspecs": ["docs.md", "--", "src/main.rs"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "long_values_separate", "command": "git commit --message message --file history.txt --author author --date today --cleanup strip docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "long_values_attached", "command": "git commit --message=message --reuse-message=HEAD --reedit-message=HEAD --template=msg --fixup=HEAD --squash=HEAD --trailer=CI:yes docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "dangling_long_value", "command": "git commit docs.md --message", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "short_values_separate", "command": "git commit -F history.txt -C HEAD -c HEAD -t msg -m message docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "short_value_attached_to_cluster", "command": "git commit -immessage docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": true, "added_paths": []}}
+{"kind": "commit_scope", "name": "short_value_follows_cluster", "command": "git commit -im message docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": true, "added_paths": []}}
+{"kind": "commit_scope", "name": "dangling_short_value", "command": "git commit docs.md -m", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "short_optional_values_attached", "command": "git commit -iSKEY -uno src/main.rs", "answer": {"pathspecs": ["src/main.rs"], "chdir": null, "all_tracked": false, "include_staged": true, "added_paths": []}}
+{"kind": "commit_scope", "name": "short_optional_values_bare", "command": "git commit -S -u docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "long_flag_with_value_rejected", "command": "git commit --gpg-sign=key docs.md", "answer": null}
+{"kind": "commit_scope", "name": "unknown_long_option", "command": "git commit --unknown docs.md", "answer": null}
+{"kind": "commit_scope", "name": "unknown_short_option", "command": "git commit -h", "answer": null}
+{"kind": "commit_scope", "name": "unknown_short_cluster_member", "command": "git commit -inJ docs.md", "answer": null}
+{"kind": "commit_scope", "name": "patch_short", "command": "git commit -ip docs.md", "answer": null}
+{"kind": "commit_scope", "name": "patch_long", "command": "git commit --patch docs.md", "answer": null}
+{"kind": "commit_scope", "name": "interactive", "command": "git commit --interactive docs.md", "answer": null}
+{"kind": "commit_scope", "name": "amend", "command": "git commit --amend docs.md", "answer": null}
+{"kind": "commit_scope", "name": "pathspec_from_file", "command": "git commit --pathspec-from-file=paths.txt", "answer": null}
+{"kind": "commit_scope", "name": "pathspec_file_nul", "command": "git commit --pathspec-file-nul", "answer": null}
+{"kind": "commit_scope", "name": "all_with_include", "command": "git commit -ai", "answer": null}
+{"kind": "commit_scope", "name": "all_with_path", "command": "git commit --all docs.md", "answer": null}
+{"kind": "commit_scope", "name": "literal_add_chain", "command": "git add -- 'docs/one file.md' && git add src/main.rs && git commit --only 'docs/one file.md' src/main.rs", "answer": {"pathspecs": ["docs/one file.md", "src/main.rs"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": ["docs/one file.md", "src/main.rs"]}}
+{"kind": "commit_scope", "name": "absolute_git_add_in_chain", "command": "/usr/bin/git add a.md && git commit a.md", "answer": null}
+{"kind": "commit_scope", "name": "absolute_git_commit_in_chain", "command": "git add a.md && /usr/bin/git commit a.md", "answer": {"pathspecs": ["a.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": ["a.md"]}}
+{"kind": "commit_scope", "name": "empty_add_in_chain", "command": "git add && git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "add_option_in_chain", "command": "git add -u && git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "dash_operand_in_add", "command": "git add -- -name.rs && git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "magic_pathspec_in_add", "command": "git add :name && git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "glob_operand_in_add", "command": "git add '*.rs' && git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "unresolved_operand_in_add", "command": "git add 'src/{main,test}.rs' && git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "chained_add_without_only_paths", "command": "git add docs.md && git commit", "answer": null}
+{"kind": "commit_scope", "name": "chained_add_include_commit", "command": "git add docs.md && git commit -i docs.md", "answer": null}
+{"kind": "commit_scope", "name": "chained_add_commit_chdir", "command": "git add docs.md && git -C checkout commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "chained_other_command", "command": "git status && git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "semicolon_chain", "command": "git add docs.md; git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "trailing_and", "command": "git add docs.md && git commit docs.md &&", "answer": null}
+{"kind": "commit_scope", "name": "trailing_semicolon", "command": "git commit docs.md;", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "trailing_background", "command": "git commit docs.md &", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "pipe_to_cat", "command": "git commit docs.md | cat", "answer": null}
+{"kind": "commit_scope", "name": "redirect_to_file", "command": "git commit docs.md > out.txt", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "redirect_stderr_to_stdout", "command": "git commit docs.md 2>&1", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "shlex_comment_is_operand", "command": "git commit docs.md # note", "answer": {"pathspecs": ["docs.md", "#", "note"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "narrow_cd_tail_wrapper", "command": "cd 'checkout path' && git commit docs.md 2>&1 | tail -20", "answer": {"pathspecs": ["docs.md"], "chdir": "checkout path", "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "wrapper_leading_spaces", "command": "   cd checkout && git commit docs.md 2>&1 | tail -20", "answer": {"pathspecs": ["docs.md"], "chdir": "checkout", "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "wrapper_tail_extra_space", "command": "cd checkout && git commit docs.md 2>&1 | tail  -20", "answer": {"pathspecs": ["docs.md"], "chdir": "checkout", "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "wrapper_final_newline", "command": "cd checkout && git commit docs.md 2>&1 | tail -20\n", "answer": null}
+{"kind": "commit_scope", "name": "wrapper_all_tracked", "command": "cd checkout && git commit -a 2>&1 | tail -20", "answer": {"pathspecs": [], "chdir": "checkout", "all_tracked": true, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "wrapper_tail_shape", "command": "cd checkout && git commit docs.md 2>&1 | tail -n 20", "answer": null}
+{"kind": "commit_scope", "name": "wrapper_redirection_shape", "command": "cd checkout && git commit docs.md | tail -20", "answer": null}
+{"kind": "commit_scope", "name": "wrapper_has_metacharacter", "command": "cd checkout && git commit 'docs[1].md' 2>&1 | tail -20", "answer": null}
+{"kind": "commit_scope", "name": "wrapper_cd_dash", "command": "cd - && git commit docs.md 2>&1 | tail -20", "answer": null}
+{"kind": "commit_scope", "name": "wrapper_cd_tilde", "command": "cd ~/checkout && git commit docs.md 2>&1 | tail -20", "answer": null}
+{"kind": "commit_scope", "name": "wrapper_cd_and_git_chdir", "command": "cd checkout && git -C nested commit docs.md 2>&1 | tail -20", "answer": null}
+{"kind": "commit_scope", "name": "wrapper_wrong_first_command", "command": "pwd checkout && git commit docs.md 2>&1 | tail -20", "answer": null}
+{"kind": "commit_scope", "name": "wrapper_cd_wrong_arity", "command": "cd one two && git commit docs.md 2>&1 | tail -20", "answer": null}
+{"kind": "commit_scope", "name": "unsupported_git_global_value", "command": "git -c user.name=temp commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "unsupported_git_global_git_dir", "command": "git --git-dir=checkout/.git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "unsupported_git_global_flag", "command": "git --bare commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "duplicate_git_chdir", "command": "git -C one -C two commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "missing_git_chdir_value", "command": "git -C", "answer": null}
+{"kind": "commit_scope", "name": "unresolved_git_chdir", "command": "git -C '$CHECKOUT' commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "other_git_subcommand", "command": "git merge topic", "answer": null}
+{"kind": "commit_scope", "name": "missing_git_subcommand", "command": "git --no-pager", "answer": null}
+{"kind": "commit_scope", "name": "different_program", "command": "printf git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "assignment_before_git", "command": "MODE=1 git commit docs.md", "answer": null}
+{"kind": "commit_scope", "name": "unparsable_quote", "command": "git commit 'docs.md", "answer": null}
+{"kind": "commit_scope", "name": "trailing_lone_escape", "command": "git commit docs.md \\", "answer": null}
+{"kind": "commit_scope", "name": "null_commit", "command": null, "answer": null}
+{"kind": "commit_scope", "name": "blank_commit", "command": " \t ", "answer": null}
+{"kind": "commit_scope", "name": "wrong_type_commit", "command": 9, "answer": null}
+{"kind": "commit_scope", "name": "command_substitution", "command": "git commit -m \"$(printf title)\" docs.md", "answer": null}
+{"kind": "commit_scope", "name": "backtick_substitution", "command": "git commit -m \"`printf title`\" docs.md", "answer": null}
+{"kind": "commit_scope", "name": "escaped_command_substitution", "command": "git commit -m \"\\$(printf title)\" docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "escaped_backtick_substitution", "command": "git commit -m \"\\`printf title\\`\" docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "double_quoted_apostrophe_and_live_substitution", "command": "git commit -m \"it's $(printf title)\" docs.md", "answer": null}
+{"kind": "commit_scope", "name": "process_substitution_input", "command": "git commit -F <(printf title) docs.md", "answer": null}
+{"kind": "commit_scope", "name": "process_substitution_output", "command": "git commit docs.md > >(cat)", "answer": null}
+{"kind": "commit_scope", "name": "line_continued_substitution", "command": "git commit -m \"$\\\n(printf title)\" docs.md", "answer": null}
+{"kind": "commit_scope", "name": "single_quoted_inert_substitution", "command": "git commit -m '$(printf title)' docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "ansi_c_quoted_inert_substitution", "command": "git commit -m $'$(printf title)' docs.md", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "ansi_c_quoted_apostrophe_and_inert_substitution", "command": "git commit -m $'it\\'s $(printf title)' docs.md", "answer": null}
+{"kind": "commit_scope", "name": "unquoted_heredoc", "command": "git commit -F - docs.md <<END\nmessage\nEND", "answer": null}
+{"kind": "commit_scope", "name": "quoted_heredoc", "command": "git commit -F - docs.md <<'END'\n$(printf title)\nEND", "answer": {"pathspecs": ["docs.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "commit_scope", "name": "unterminated_quoted_heredoc", "command": "git commit -F - docs.md <<'END'\nmessage", "answer": null}
+{"kind": "commit_scope", "name": "heredoc_scanner_error", "command": "git commit -F - docs.md <<'END\ntext", "answer": null}
+{"kind": "commit_scope", "name": "unresolved_variable_path", "command": "git commit -- '$DOC'", "answer": null}
+{"kind": "commit_scope", "name": "unresolved_tilde_path", "command": "git commit ~/docs.md", "answer": null}
+{"kind": "commit_scope", "name": "unresolved_brace_path", "command": "git commit 'src/{main,test}.rs'", "answer": null}
+{"kind": "commit_scope", "name": "literal_dollar_without_reference", "command": "git commit 'total$.md'", "answer": {"pathspecs": ["total$.md"], "chdir": null, "all_tracked": false, "include_staged": false, "added_paths": []}}
+{"kind": "fast_forward", "name": "explicit_ff_only", "command": "git merge --ff-only topic", "answer": ["topic", null]}
+{"kind": "fast_forward", "name": "ff_only_after_target", "command": "git merge topic --ff-only", "answer": ["topic", null]}
+{"kind": "fast_forward", "name": "ff_redirect_to_file", "command": "git merge --ff-only topic > out.txt", "answer": null}
+{"kind": "fast_forward", "name": "ff_final_newline", "command": "git merge --ff-only topic\n", "answer": null}
+{"kind": "fast_forward", "name": "ff_flags_and_directory", "command": "git --no-pager -C checkout merge --ff-only --quiet -q --no-edit -- topic", "answer": ["topic", "checkout"]}
+{"kind": "fast_forward", "name": "ff_absolute_git_quoted_target", "command": "/usr/bin/git merge --ff-only 'topic'", "answer": ["topic", null]}
+{"kind": "fast_forward", "name": "ff_null", "command": null, "answer": null}
+{"kind": "fast_forward", "name": "ff_blank", "command": " \t ", "answer": null}
+{"kind": "fast_forward", "name": "ff_raw_metacharacter", "command": "git merge --ff-only 'topic[1]'", "answer": null}
+{"kind": "fast_forward", "name": "ff_raw_expansion", "command": "git merge --ff-only '$TARGET'", "answer": null}
+{"kind": "fast_forward", "name": "ff_chained", "command": "git fetch && git merge --ff-only topic", "answer": null}
+{"kind": "fast_forward", "name": "ff_unparsable_quote", "command": "git merge --ff-only 'topic", "answer": null}
+{"kind": "fast_forward", "name": "ff_not_git", "command": "printf git merge --ff-only topic", "answer": null}
+{"kind": "fast_forward", "name": "ff_unsupported_global", "command": "git --bare merge --ff-only topic", "answer": null}
+{"kind": "fast_forward", "name": "ff_missing_chdir_value", "command": "git -C", "answer": null}
+{"kind": "fast_forward", "name": "ff_unresolved_chdir", "command": "git -C '~/checkout' merge --ff-only topic", "answer": null}
+{"kind": "fast_forward", "name": "ff_other_subcommand", "command": "git commit --ff-only topic", "answer": null}
+{"kind": "fast_forward", "name": "ff_flag_missing", "command": "git merge --ff topic", "answer": null}
+{"kind": "fast_forward", "name": "ff_unknown_flag", "command": "git merge --ff-only --verbose topic", "answer": null}
+{"kind": "fast_forward", "name": "ff_no_target", "command": "git merge --ff-only --quiet", "answer": null}
+{"kind": "fast_forward", "name": "ff_two_targets", "command": "git merge --ff-only topic other", "answer": null}
+{"kind": "fast_forward", "name": "ff_dash_target", "command": "git merge --ff-only -- -topic", "answer": null}
+{"kind": "fast_forward", "name": "ff_tilde_target", "command": "git merge --ff-only ~/topic", "answer": null}

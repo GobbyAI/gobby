@@ -25,7 +25,7 @@ import pytest
 from tests.contracts import http_corpus, pilot_replay, pilot_scan, pilot_writer
 from tests.contracts.pilot_replay import Collected, MarkerWindowError, ReplayMismatchError
 from tests.contracts.recorder_v3_redact import SecretRegistry, placeholder
-from tests.fixtures.hub_guard import TEST_HUB_DBNAME, TEST_HUB_PORT, TEST_HUB_USER
+from tests.fixtures.hub_guard import TEST_HUB_DBNAME, TEST_HUB_USER
 
 pytestmark = pytest.mark.unit
 
@@ -57,7 +57,7 @@ def _proof_value() -> str:
 
 
 def _run_database_url() -> str:
-    return f"postgresql://{TEST_HUB_USER}:{HUB_PASSWORD}@127.0.0.1:{TEST_HUB_PORT}/{RUN_DATABASE}"
+    return f"postgresql://{TEST_HUB_USER}:{HUB_PASSWORD}@127.0.0.1:60892/{RUN_DATABASE}"
 
 
 def _base64_forms(text: str) -> set[str]:
@@ -342,9 +342,7 @@ def test_replay_fails_only_on_hit_remaining_after_redaction_and_writes_nothing(
 
 
 def _hub_base_url() -> str:
-    return (
-        f"postgresql://{TEST_HUB_USER}:{HUB_PASSWORD}@127.0.0.1:{TEST_HUB_PORT}/{TEST_HUB_DBNAME}"
-    )
+    return f"postgresql://{TEST_HUB_USER}:{HUB_PASSWORD}@127.0.0.1:60892/{TEST_HUB_DBNAME}"
 
 
 def test_run_database_url_registered_whole_and_bare_password_url_refused() -> None:
@@ -353,7 +351,7 @@ def test_run_database_url_registered_whole_and_bare_password_url_refused() -> No
     registry.register(run_url, "database_url")
     whole = [entry.value for entry in registry.entries()] == [run_url]
     assert whole, "the run database URL is not registered whole"
-    other = f"postgresql://{TEST_HUB_USER}:{HUB_PASSWORD}@127.0.0.1:{TEST_HUB_PORT}/elsewhere"
+    other = f"postgresql://{TEST_HUB_USER}:{HUB_PASSWORD}@127.0.0.1:60892/elsewhere"
     plain = (other, f"host=127.0.0.1 password={HUB_PASSWORD}", f"the {HUB_PASSWORD} role")
     base = _hub_base_url()
     percent = (f"%3A{HUB_PASSWORD}%40", f"%3a{HUB_PASSWORD}%40", f"%253A{HUB_PASSWORD}%2540")

@@ -17,7 +17,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
 use gobby_core::admission::{self, Admission, AgentClaims, Caller, Confinement, Refusal};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::{PathMatch, RouteFamily};
+use gobby_core::route_family::{
+    Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
+};
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::admission::grant_route::{GRANT_ROUTES, match_grant_route};
 use gobby_daemon::front_door::admission::local::{
@@ -390,7 +392,10 @@ fn admissions() -> Vec<Admission> {
 
 /// Every claim on a grant route, as the claimant, the route's method and path, and what
 /// claims it: the admission a family of the routing table claims it for, or a claim row of
-/// a family or surface.
+/// a family or surface. As the routing table selects a claim, the rows of a family or
+/// surface whose claims yield to the route table are skipped where the path has a route
+/// table entry, that is where a prefix of some family in `families` covers it, and counted
+/// everywhere else.
 fn grant_claims(
     families: &[&'static dyn RouteFamily<FrontDoorState>],
     surfaces: &[&'static dyn RouteFamily<FrontDoorState>],
@@ -399,6 +404,12 @@ fn grant_claims(
     for route in GRANT_ROUTES {
         let method = Method::from_bytes(route.method.as_bytes()).expect("a grant method");
         let path = route.route.replace('*', "segment");
+        let has_entry = families.iter().any(|family| {
+            family
+                .prefixes()
+                .iter()
+                .any(|prefix| prefix_covers(prefix, &path))
+        });
         for family in families {
             // The routing table asks a family only about requests under its prefixes.
             if !family
@@ -418,10 +429,13 @@ fn grant_claims(
             }
         }
         for family in families.iter().chain(surfaces) {
+            if has_entry && family.claims_yield_to_route_table() {
+                continue;
+            }
             for claim in family.route_claims() {
                 // An upgrade row that names no path takes every WebSocket upgrade; a grant
                 // route is never one, so only a row naming a path is read for upgrades.
-                let names_path = !matches!(claim.path, PathMatch::Any);
+                let names_path = claim.path.names_path();
                 if claim.matches(&method, &path, false)
                     || (names_path && claim.matches(&method, &path, true))
                 {
@@ -470,6 +484,113 @@ fn a_grant_route_claimed_for_any_one_admission_is_reported() {
         .collect();
         assert_eq!(grant_claims(&[family], &[]), expected);
     }
+}
+
+/// One catch-all claim row of every method and path, in the last claim phase.
+static CATCH_ALL_ROW: [RouteClaim; 1] = [RouteClaim {
+    method: None,
+    path: PathMatch::Any,
+    gate: Gate::AfterRefusal,
+    credential: Credential::AfterAuthenticate,
+    peer: PeerRule::Any,
+    kind: Kind::Any,
+}];
+
+/// A family with no prefixes and one catch-all claim row, whose claims yield to the route
+/// table when `yields` is set.
+struct CatchAll {
+    name: &'static str,
+    yields: bool,
+}
+
+impl RouteFamily<FrontDoorState> for CatchAll {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn route_claims(&self) -> &'static [RouteClaim] {
+        &CATCH_ALL_ROW
+    }
+
+    fn claims_yield_to_route_table(&self) -> bool {
+        self.yields
+    }
+}
+
+/// The prefix of the route table entry [`Covering`] gives the paths under it.
+const COVERED: &str = "/api/code-index";
+
+/// A route table family over [`COVERED`] that claims nothing and has no claim rows, so it
+/// only gives the paths under its prefix a route table entry.
+struct Covering;
+
+impl RouteFamily<FrontDoorState> for Covering {
+    fn name(&self) -> &'static str {
+        "covering"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[COVERED]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn claims(&self, _parts: &Parts) -> bool {
+        false
+    }
+}
+
+static RIVAL: CatchAll = CatchAll {
+    name: "rival",
+    yields: false,
+};
+static FALLBACK: CatchAll = CatchAll {
+    name: "fallback",
+    yields: true,
+};
+
+/// A catch-all claim row that does not yield is reported on every grant route whatever the
+/// entries; one that yields is reported only where no family of the routing table has a
+/// prefix covering the path.
+#[test]
+fn a_yielding_claim_row_is_reported_only_where_no_route_entry_covers_it() {
+    let covering: &'static dyn RouteFamily<FrontDoorState> = &Covering;
+    let rows = |name: &'static str, skip_covered: bool| -> Vec<_> {
+        GRANT_ROUTES
+            .iter()
+            .filter(|route| {
+                !(skip_covered && prefix_covers(COVERED, &route.route.replace('*', "segment")))
+            })
+            .map(|route| (name, route.method, route.route, "claim row".to_owned()))
+            .collect()
+    };
+    let everywhere = rows("fallback", false);
+    let uncovered = rows("fallback", true);
+    assert_eq!(everywhere.len(), GRANT_ROUTES.len());
+    assert!(
+        !uncovered.is_empty() && uncovered.len() < everywhere.len(),
+        "the covered prefix takes some grant routes and leaves others"
+    );
+
+    assert_eq!(grant_claims(&[], &[&RIVAL]), rows("rival", false));
+    assert_eq!(grant_claims(&[covering], &[&RIVAL]), rows("rival", false));
+    assert_eq!(grant_claims(&[&RIVAL], &[]), rows("rival", false));
+    assert_eq!(grant_claims(&[covering, &RIVAL], &[]), rows("rival", false));
+
+    assert_eq!(grant_claims(&[], &[&FALLBACK]), everywhere);
+    assert_eq!(grant_claims(&[covering], &[&FALLBACK]), uncovered);
+    assert_eq!(grant_claims(&[&FALLBACK], &[]), everywhere);
+    assert_eq!(grant_claims(&[covering, &FALLBACK], &[]), uncovered);
 }
 
 /// The front door answers a refusal only on a claimed request, so the family claims its routes

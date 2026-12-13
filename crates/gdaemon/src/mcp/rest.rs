@@ -228,7 +228,7 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
                     let response = Response::from_parts(head, resend(bytes, trailers));
                     (response, Some(answer))
                 }
-                Err(response) => (response, None),
+                Err(response) => (*response, None),
             };
             compare.detach(move |compare| {
                 compare.record(&compare::REST_SCHEMA, Some(&native), answer.as_ref());
@@ -292,7 +292,7 @@ async fn list(
     let response = proxy::forward(state, Request::from_parts(parts, body)).await;
     let (head, bytes, trailers, answer) = match read_answer(state, response).await {
         Ok(read) => read,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let status = head.status.as_u16();
     let answer = Arc::new(answer);
@@ -339,7 +339,7 @@ async fn list(
         let session =
             match resolve_context(state, ready.client, &parts, empty.clone(), &empty).await {
                 Ok(reply) => reply.session_id,
-                Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => return answer,
+                Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => return *answer,
             };
         if let (Some(session), Some(leases)) = (session, ready.tools.leases()) {
             leases.observe_server(&session, server).await;
@@ -382,14 +382,14 @@ fn listed_server(parts: &Parts, path: &str) -> Option<Option<String>> {
 async fn read_answer(
     state: &FrontDoorState,
     response: Response<Body>,
-) -> Result<(response::Parts, Bytes, Option<HeaderMap>, Value), Response<Body>> {
+) -> Result<(response::Parts, Bytes, Option<HeaderMap>, Value), Box<Response<Body>>> {
     let length = response
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
     if !length.is_some_and(|length| length <= REQUEST_MAX_BYTES) {
-        return Err(response);
+        return Err(Box::new(response));
     }
     let (head, body) = response.into_parts();
     match read_capped_to(body, REQUEST_MAX_BYTES).await {
@@ -397,11 +397,14 @@ async fn read_answer(
             Ok(answer) if !writes_an_integer_held_as_float(&bytes) => {
                 Ok((head, bytes, trailers, answer))
             }
-            _ => Err(Response::from_parts(head, resend(bytes, trailers))),
+            _ => Err(Box::new(Response::from_parts(
+                head,
+                resend(bytes, trailers),
+            ))),
         },
-        Read::Broken(body) => Err(Response::from_parts(head, body)),
+        Read::Broken(body) => Err(Box::new(Response::from_parts(head, body))),
         // The framing holds the body to its declared length, within the bound.
-        Read::TooLarge => Err(state.backend_unavailable()),
+        Read::TooLarge => Err(Box::new(state.backend_unavailable())),
     }
 }
 
@@ -519,9 +522,9 @@ fn read_call(body: &Map<String, Value>) -> Result<Option<RestCall>, &'static str
 /// Why a REST request got no caller context.
 enum NoContext {
     /// Python refused the caller, answered verbatim.
-    Refused(Response<Body>),
+    Refused(Box<Response<Body>>),
     /// The endpoint gave no usable answer in time: the front door's typed unavailable.
-    Unavailable(Response<Body>),
+    Unavailable(Box<Response<Body>>),
 }
 
 /// A hold inside context resolution, for tests: awaited after the endpoint's context reply
@@ -559,9 +562,13 @@ async fn resolve_context(
         Ok(reply) => Ok(reply),
         Err(CompatError::Status(status, refusal)) if status < 500 => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            Err(NoContext::Refused(rest_shapes::answer(status, &refusal)))
+            Err(NoContext::Refused(Box::new(rest_shapes::answer(
+                status, &refusal,
+            ))))
         }
-        Err(_) => Err(NoContext::Unavailable(state.backend_unavailable())),
+        Err(_) => Err(NoContext::Unavailable(Box::new(
+            state.backend_unavailable(),
+        ))),
     }
 }
 
@@ -693,9 +700,9 @@ async fn call(
             Err(_) if !contextual => None,
             Err(NoContext::Refused(refusal)) => {
                 rest_shapes::count(&state.context, Counter::Total);
-                return Outcome::Answer(refusal);
+                return Outcome::Answer(*refusal);
             }
-            Err(NoContext::Unavailable(unavailable)) => return Outcome::Answer(unavailable),
+            Err(NoContext::Unavailable(unavailable)) => return Outcome::Answer(*unavailable),
         }
     } else {
         None
@@ -855,7 +862,7 @@ async fn schema(
     let reply = match resolve_context(state, ready.client, parts, whole.clone(), &whole).await {
         Ok(reply) => reply,
         Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => {
-            return Outcome::Answer(answer);
+            return Outcome::Answer(*answer);
         }
     };
     let enforced = preflight::pass_runs(Served::RestCall, wrapper.is_some(), caller);

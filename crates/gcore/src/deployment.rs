@@ -61,6 +61,40 @@ fn expand_user(path: &Path) -> PathBuf {
 /// case-insensitive volume, where Python keeps the spelling it was given.
 #[cfg(unix)]
 pub(crate) fn resolve_lenient(path: &Path) -> PathBuf {
+    walk_links(path).0
+}
+
+/// Why [`resolve_links`] left a path unresolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkUnresolved {
+    /// A link was met again before its target was resolved.
+    Loop,
+    /// A component could not be inspected (its directory denies search, so it may be a link),
+    /// or a link's target could not be read.
+    Unreadable,
+}
+
+/// [`resolve_lenient`]'s walk, refusing where Python keeps a link unresolved: a loop, a
+/// component whose `lstat` is denied, or a link whose `readlink` fails. A missing component
+/// is kept as spelled, as Python keeps it, and a chain of any length is followed to its end.
+#[cfg(unix)]
+pub fn resolve_links(path: &Path) -> Result<PathBuf, LinkUnresolved> {
+    match walk_links(path) {
+        (resolved, None) => Ok(resolved),
+        (_, Some(unresolved)) => Err(unresolved),
+    }
+}
+
+/// The non-unix walk canonicalizes each existing prefix and cannot tell a loop from a missing
+/// name, so it never refuses. Compile-checked only (ruling 31).
+#[cfg(not(unix))]
+pub fn resolve_links(path: &Path) -> Result<PathBuf, LinkUnresolved> {
+    Ok(resolve_lenient(path))
+}
+
+/// The resolved path and the first link the walk left unresolved, if any.
+#[cfg(unix)]
+fn walk_links(path: &Path) -> (PathBuf, Option<LinkUnresolved>) {
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStrExt as _;
@@ -84,6 +118,7 @@ pub(crate) fn resolve_lenient(path: &Path) -> PathBuf {
     };
     // A link's resolved target, or `None` while its target is still being walked.
     let mut seen: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut unresolved = None;
     while let Some(part) = rest.pop() {
         let name = match part {
             Part::Resolved(link) => {
@@ -100,17 +135,28 @@ pub(crate) fn resolve_lenient(path: &Path) -> PathBuf {
             continue;
         }
         let candidate = resolved.join(&name);
-        let is_link = std::fs::symlink_metadata(&candidate)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        let is_link = match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata.file_type().is_symlink(),
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    unresolved.get_or_insert(LinkUnresolved::Unreadable);
+                }
+                false
+            }
+        };
         if !is_link {
             resolved = candidate;
             continue;
         }
         if let Some(known) = seen.get(&candidate) {
+            if known.is_none() {
+                unresolved.get_or_insert(LinkUnresolved::Loop);
+            }
             resolved = known.clone().unwrap_or(candidate);
             continue;
         }
         let Ok(target) = std::fs::read_link(&candidate) else {
+            unresolved.get_or_insert(LinkUnresolved::Unreadable);
             resolved = candidate;
             continue;
         };
@@ -121,7 +167,7 @@ pub(crate) fn resolve_lenient(path: &Path) -> PathBuf {
         rest.push(Part::Resolved(candidate));
         rest.extend(parts(target.as_os_str()).rev());
     }
-    resolved
+    (resolved, unresolved)
 }
 
 /// Python's `ntpath.realpath(strict=False)` resolves through the final-path API, which does

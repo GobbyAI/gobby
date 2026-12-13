@@ -6,6 +6,7 @@ use std::{
     fmt,
 };
 
+use gobby_workflows::event::HookResponse;
 use serde::{Serialize, Serializer, ser::SerializeTuple};
 use serde_json::Value;
 
@@ -267,4 +268,110 @@ fn carried_piece(item: &Value) -> Option<ContextPiece> {
 fn page_number(value: &Value) -> Option<usize> {
     let number = value.as_u64().or_else(|| value.as_bool().map(u64::from))?;
     usize::try_from(number).ok()
+}
+
+/// The shared degradation helper only examines presence, not field contents.
+pub(super) fn present_response_fields(response: &HookResponse) -> Value {
+    let fields = [
+        ("auto_approve", response.auto_approve),
+        (
+            "context",
+            response
+                .context
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        ("decision", true),
+        (
+            "display_content",
+            response
+                .display_content
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        ("elicitation_action", response.elicitation_action.is_some()),
+        (
+            "elicitation_content",
+            response
+                .elicitation_content
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        (
+            "elicitation_error",
+            response
+                .elicitation_error
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        ("metadata", !response.metadata.is_empty()),
+        (
+            "modified_input",
+            response
+                .modified_input
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        (
+            "modify_args",
+            response
+                .modify_args
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        (
+            "permission_decision",
+            response.permission_decision.is_some(),
+        ),
+        (
+            "reason",
+            response
+                .reason
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        ("retry", response.retry),
+        (
+            "system_message",
+            response
+                .system_message
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        (
+            "trigger_action",
+            response
+                .trigger_action
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        (
+            "updated_permissions",
+            response
+                .updated_permissions
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        (
+            "watch_paths",
+            response
+                .watch_paths
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+        (
+            "worktree_path",
+            response
+                .worktree_path
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        ),
+    ];
+    Value::Object(
+        fields
+            .into_iter()
+            .filter(|(_, present)| *present)
+            .map(|(name, _)| (name.into(), Value::Bool(true)))
+            .collect(),
+    )
 }
