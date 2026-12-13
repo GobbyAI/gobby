@@ -7,6 +7,7 @@ pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
 pub(crate) mod instructions;
+pub(crate) mod mcp_conditions;
 pub mod message_delivery;
 pub mod paths;
 pub mod posix_glob;
@@ -181,10 +182,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("is_discovery_tool", Unwired),
         ("is_tool_unlocked", Unwired),
         ("is_validation_command", Evidence),
-        ("mcp_called", Unwired),
-        ("mcp_failed", Unwired),
-        ("mcp_result_has", Unwired),
-        ("mcp_result_is_null", Unwired),
         ("navigation_requires_index", Unwired),
         ("outstanding_monolith_paths", Gates),
         ("paths_written_this_turn", Unwired),

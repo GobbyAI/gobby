@@ -70,3 +70,30 @@ async fn mcp_conditions_match_python_in_the_rule_pass() {
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
+
+#[tokio::test]
+async fn mcp_conditions_ignore_unrelated_deep_servers() {
+    let deep =
+        (0..=gobby_core::json::MAX_DEPTH).fold(Json::Null, |child, _| Json::Array(vec![child]));
+    let variables = serde_json::json!({
+        "mcp_calls": {"target": ["tool"], "unrelated": deep},
+        "mcp_results": {
+            "target": {"tool": {"error": "failure", "field": 1}},
+            "unrelated": {"tool": deep},
+        },
+    });
+    let variables = variables.as_object().expect("fixture variables");
+    // Literal arguments keep the fixture out of the expression variable bridge.
+    for (expression, expected) in [
+        ("mcp_called('target', 'tool')", true),
+        ("mcp_result_is_null('target', 'tool')", false),
+        ("mcp_failed('target', 'tool')", true),
+        ("mcp_result_has('target', 'tool', 'field', True)", true),
+    ] {
+        let actual = evaluate(expression, &Map::new(), &Map::new(), variables).await;
+        assert!(
+            matches!(&actual, Ok(Value::Bool(answer)) if *answer == expected),
+            "{expression}: expected {expected}, got {actual:?}"
+        );
+    }
+}

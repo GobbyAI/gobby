@@ -471,6 +471,10 @@ const CONTEXT_INSTRUCTIONS: &str = "context_instructions";
 const FIRST_UNLOADED_INSTRUCTION: &str = "first_unloaded_instruction";
 const MISSING_CLAIMED_TASK_EXTRA_SKILLS: &str = "missing_claimed_task_extra_skills";
 const TIME_IN_WINDOWS: &str = "time_in_windows";
+const MCP_CALLED: &str = "mcp_called";
+const MCP_RESULT_IS_NULL: &str = "mcp_result_is_null";
+const MCP_FAILED: &str = "mcp_failed";
+const MCP_RESULT_HAS: &str = "mcp_result_has";
 const HAS_OPEN_TOOL_ERROR: &str = "has_open_tool_error";
 const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
 const TOOL_CALL_FAILED: &str = "tool_call_failed";
@@ -489,6 +493,10 @@ impl Scope for PassScope<'_, '_> {
             || name == FIRST_UNLOADED_INSTRUCTION
             || name == MISSING_CLAIMED_TASK_EXTRA_SKILLS
             || name == TIME_IN_WINDOWS
+            || name == MCP_CALLED
+            || name == MCP_RESULT_IS_NULL
+            || name == MCP_FAILED
+            || name == MCP_RESULT_HAS
             || name == HAS_OPEN_TOOL_ERROR
             || name == TOOL_CALL_SUCCEEDED
             || name == TOOL_CALL_FAILED
@@ -511,6 +519,12 @@ impl Scope for PassScope<'_, '_> {
             TIME_IN_WINDOWS => {
                 helpers::time_windows::time_in_windows(&args, || self.input.host.rule_now())
             }
+            MCP_CALLED => helpers::mcp_conditions::mcp_called(self.variables, &args),
+            MCP_RESULT_IS_NULL => {
+                helpers::mcp_conditions::mcp_result_is_null(self.variables, &args)
+            }
+            MCP_FAILED => helpers::mcp_conditions::mcp_failed(self.variables, &args),
+            MCP_RESULT_HAS => helpers::mcp_conditions::mcp_result_has(self.variables, &args),
             HAS_OPEN_TOOL_ERROR => {
                 helpers::tool_outcomes::has_open_tool_error(self.variables, &args)
             }
