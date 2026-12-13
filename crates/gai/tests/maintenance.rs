@@ -908,11 +908,11 @@ async fn agy_capability_collector_unsupported_version_does_not_run() {
     );
 }
 
-type ClaudeFixtureFetch = Arc<
+type FixtureDocFetch = Arc<
     dyn Fn(String) -> BoxFut<'static, Result<String, gobby_ai::host::TransportError>> + Send + Sync,
 >;
 
-fn claude_fixture_fetch(case: &Value, calls: Arc<Mutex<Vec<String>>>) -> ClaudeFixtureFetch {
+fn claude_fixture_fetch(case: &Value, calls: Arc<Mutex<Vec<String>>>) -> FixtureDocFetch {
     let documents: BTreeMap<String, Value> = case["expect"]["result"]["calls"]
         .as_array()
         .unwrap()
@@ -950,7 +950,7 @@ fn claude_expected_calls(case: &Value) -> Vec<String> {
 }
 
 fn claude_fixture_collector(
-    fetch: ClaudeFixtureFetch,
+    fetch: FixtureDocFetch,
     clock: DateTime<Utc>,
 ) -> Arc<dyn CapabilityCollector> {
     Arc::new(
@@ -975,10 +975,10 @@ fn claude_coordinator(
     )
 }
 
-async fn published_claude_models(pool: &Pool) -> Vec<Value> {
+async fn published_doc_models(pool: &Pool, provider: &str) -> Vec<Value> {
     pool.get().await.unwrap().query(
-        "SELECT (to_jsonb(m) - 'provider' - 'generation')::text FROM provider_model_capabilities m WHERE provider='claude' ORDER BY canonical_model",
-        &[],
+        "SELECT (to_jsonb(m) - 'provider' - 'generation')::text FROM provider_model_capabilities m WHERE provider=$1 ORDER BY canonical_model",
+        &[&provider],
     ).await.unwrap().iter().map(|row| serde_json::from_str(&row.get::<_,String>(0)).unwrap()).collect()
 }
 
@@ -1012,7 +1012,7 @@ async fn claude_capability_collector_matches_python() {
     let mut expected = snapshot["models"].as_array().unwrap().clone();
     expected.sort_by_key(|model| model["canonical_model"].as_str().unwrap().to_owned());
     assert_eq!(
-        published_claude_models(&pool).await,
+        published_doc_models(&pool, "claude").await,
         expected,
         "all documented model facts and their source precedence"
     );
@@ -1037,7 +1037,7 @@ async fn claude_capability_collector_required_fetch_failure() {
     };
     let pool = pool(database.url());
     insert_model(&pool, "claude", "synthetic-last-good").await;
-    let last_good = published_claude_models(&pool).await;
+    let last_good = published_doc_models(&pool, "claude").await;
     let case = vector("collector_claude_source_failure");
     let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
         .as_str()
@@ -1070,7 +1070,7 @@ async fn claude_capability_collector_required_fetch_failure() {
     let mut actual_calls = calls.lock().unwrap().clone();
     actual_calls.sort();
     assert_eq!(actual_calls, claude_expected_calls(&case));
-    assert_eq!(published_claude_models(&pool).await, last_good);
+    assert_eq!(published_doc_models(&pool, "claude").await, last_good);
 }
 
 #[tokio::test]
@@ -1104,7 +1104,7 @@ async fn publish_claude_overview_fixture(pool: &Arc<Pool>, overview: &str) -> Ve
     let collector = claude_fixture_collector(claude_fixture_fetch(&case, calls), observed);
     let service = claude_coordinator(pool.clone(), collector, observed);
     assert!(service.refresh_provider("claude").await);
-    published_claude_models(pool).await
+    published_doc_models(pool, "claude").await
 }
 
 #[tokio::test]
@@ -1170,5 +1170,175 @@ async fn claude_capability_collector_uses_documented_default_effort() {
     assert_eq!(
         opus["provenance"]["supported_efforts"]["source_key"],
         "effort-docs"
+    );
+}
+
+fn droid_fixture_fetch(case: &Value, calls: Arc<Mutex<Vec<String>>>) -> FixtureDocFetch {
+    let expected_url = case["expect"]["result"]["calls"][0]["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let document = case["kwargs"]["document"]["result"]
+        .as_str()
+        .map(str::to_owned);
+    Arc::new(move |url| {
+        assert_eq!(url, expected_url, "recorded public documentation URL");
+        calls.lock().unwrap().push(url);
+        let document = document.clone();
+        Box::pin(async move {
+            document.ok_or_else(|| {
+                gobby_ai::host::TransportError::Other("fixture source unavailable".into())
+            })
+        })
+    })
+}
+
+// Represent the absent documentation collector without any live or fixture I/O.
+struct DroidUnavailable;
+
+impl CapabilityCollector for DroidUnavailable {
+    fn sources(&self) -> Vec<SourceSpec> {
+        let case = vector("collector_droid_ok");
+        let source = &case["expect"]["result"]["snapshot"]["sources"][0];
+        vec![SourceSpec {
+            key: source["source_key"].as_str().unwrap().into(),
+            url: source["source_url"].as_str().map(str::to_owned),
+            required: source["required"].as_bool().unwrap(),
+        }]
+    }
+
+    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
+        Box::pin(async { Err(CollectorFailure { source_key: None }) })
+    }
+}
+
+fn droid_fixture_collector(
+    _fetch: FixtureDocFetch,
+    _clock: DateTime<Utc>,
+) -> Arc<dyn CapabilityCollector> {
+    Arc::new(DroidUnavailable)
+}
+
+fn droid_coordinator(
+    pool: Arc<Pool>,
+    collector: Arc<dyn CapabilityCollector>,
+    observed: DateTime<Utc>,
+) -> CapabilityCoordinator {
+    CapabilityCoordinator::new(
+        pool,
+        BTreeMap::from([("droid".into(), collector)]),
+        Arc::new(move || observed),
+        Arc::new(|| Duration::from_secs(100)),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn droid_capability_collector_matches_python() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let case = vector("collector_droid_ok");
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = droid_fixture_collector(droid_fixture_fetch(&case, calls.clone()), observed);
+    let service = droid_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("droid").await);
+    let expected_url = case["expect"]["result"]["calls"][0]["url"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [expected_url],
+        "exact Droid public documentation fetch"
+    );
+    let snapshot = &case["expect"]["result"]["snapshot"];
+    let mut expected = snapshot["models"].as_array().unwrap().clone();
+    expected.sort_by_key(|model| model["canonical_model"].as_str().unwrap().to_owned());
+    assert_eq!(published_doc_models(&pool, "droid").await, expected);
+    let declared = &snapshot["sources"][0];
+    let key = declared["source_key"].as_str().unwrap();
+    assert_eq!(
+        source(&pool, "droid", key).await,
+        Some(json!({
+            "state": declared["state"], "attempts": declared["attempts"], "last_error": declared["last_error"]
+        }))
+    );
+}
+
+#[tokio::test]
+async fn droid_capability_collector_required_fetch_failure() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    insert_model(&pool, "droid", "synthetic-last-good").await;
+    let previous = published_doc_models(&pool, "droid").await;
+    let case = vector("collector_droid_source_failure");
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = droid_fixture_collector(droid_fixture_fetch(&case, calls.clone()), observed);
+    let expected_call = &case["expect"]["result"]["calls"][0];
+    let key = expected_call["fetch"].as_str().unwrap();
+    let error = collector.collect().await.unwrap_err();
+    assert_eq!(
+        error.source_key.as_deref(),
+        Some(key),
+        "required Droid fetch failure names its source"
+    );
+    let service = droid_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("droid").await);
+    assert_eq!(
+        source(&pool, "droid", key).await,
+        Some(json!({
+            "state": "stale", "attempts": 1, "last_error": "Provider capability refresh failed"
+        }))
+    );
+    assert_eq!(published_doc_models(&pool, "droid").await, previous);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [expected_call["url"].as_str().unwrap(); 2]
+    );
+}
+
+#[tokio::test]
+async fn droid_capability_collector_required_parse_failure() {
+    let mut case = vector("collector_droid_ok");
+    let document = &mut case["kwargs"]["document"]["result"];
+    let original = document.as_str().unwrap();
+    assert_eq!(original.matches("| 2× |").count(), 1);
+    *document = json!(original.replacen("| 2× |", "| malformed |", 1));
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = droid_fixture_collector(droid_fixture_fetch(&case, calls.clone()), observed);
+    let expected_call = &case["expect"]["result"]["calls"][0];
+    let error = collector.collect().await.unwrap_err();
+    assert_eq!(
+        error.source_key.as_deref(),
+        expected_call["fetch"].as_str(),
+        "invalid multiplier names its source"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [expected_call["url"].as_str().unwrap()]
     );
 }
