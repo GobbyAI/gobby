@@ -28,17 +28,26 @@ type Names = BTreeMap<String, Uuid>;
 #[derive(Default)]
 struct Owner {
     released: Vec<Uuid>,
+    /// A session that turns 45 minutes old while the owner answers.
+    ages: Option<Uuid>,
     asked: Mutex<Vec<Vec<HandoffCandidate>>>,
 }
 
 impl ReleasedTerminals for Owner {
     fn released_handoff_sessions<'a>(
         &'a self,
-        _tx: &'a Transaction<'_>,
+        tx: &'a Transaction<'_>,
         candidates: &'a [HandoffCandidate],
     ) -> BoxFut<'a, Result<Vec<Uuid>, TransactionError>> {
         Box::pin(async move {
             self.asked.lock().unwrap().push(candidates.to_vec());
+            if let Some(session) = self.ages {
+                tx.execute(
+                    "UPDATE sessions SET updated_at = NOW() - INTERVAL '45 minutes' WHERE id = $1",
+                    &[&session],
+                )
+                .await?;
+            }
             Ok(self.released.clone())
         })
     }
@@ -599,6 +608,32 @@ fn expiry_keeps_guarded_and_retained_sessions() -> Result<()> {
             statuses(&pool, &names).await?,
             expected(&[("old", "expired"), ("young", "paused")])
         );
+
+        // The pinned schema has no pending_approvals table. Where one exists, its sessions stay.
+        let request = &cases["expiry.keep_pending_approvals_when_present"]["request"];
+        let names = commit_seed(&pool, request).await?;
+        let target = names["synthetic-reference-target"];
+        pool.get()
+            .await?
+            .batch_execute(&format!(
+                "RESET ROLE;
+                 CREATE TABLE pending_approvals (session_id uuid NOT NULL);
+                 INSERT INTO pending_approvals (session_id) VALUES ('{target}');
+                 GRANT SELECT ON pending_approvals TO gobby_daemon_runtime;
+                 SET ROLE gobby_daemon_runtime;"
+            ))
+            .await?;
+        let step = ExpiryStep::PruneEmpty;
+        let count = run(&pool, step, &settings(None), &Owner::default(), &sent).await?;
+        assert_eq!(count, 1);
+        assert_eq!(
+            statuses(&pool, &names).await?,
+            expected(&[
+                ("synthetic-child", "active"),
+                ("synthetic-control", "absent"),
+                ("synthetic-reference-target", "expired"),
+            ])
+        );
         Ok(())
     })
 }
@@ -727,6 +762,18 @@ fn orphaned_handoff_reads_terminals_only_through_owner_api() -> Result<()> {
         after.insert("released".to_owned(), "expired".to_owned());
         assert_eq!(statuses(&pool, &names).await?, after);
         assert_eq!(sent.transitions(&names), [pair("released")]);
+
+        // Nor one that becomes eligible only after the owner was asked.
+        let owner = Owner {
+            released: vec![names["recent"]],
+            ages: Some(names["recent"]),
+            ..Owner::default()
+        };
+        let count = run(&pool, step, &settings(None), &owner, &sent).await?;
+        assert_eq!(asked(owner), [[candidate("kept", exited)]]);
+        assert_eq!(count, 0);
+        assert_eq!(statuses(&pool, &names).await?, after);
+        assert_eq!(sent.transitions(&names), []);
         Ok(())
     })
 }
