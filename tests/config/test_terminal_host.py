@@ -31,6 +31,7 @@ def test_terminal_host_config_defaults_and_shared_keys() -> None:
     assert host.health_interval_seconds > 0
     assert host.shutdown_grace_seconds > 0
     assert host.commit_deadline_ms == 30_000
+    assert host.frame_attach_ack_timeout_seconds == 5.0
     fields = set(TerminalHostConfig.model_fields)
     assert "spawn_in_doubt_seconds" not in fields
     assert "default_backend" not in fields
@@ -50,3 +51,10 @@ def test_terminal_host_commit_deadline_bounds() -> None:
     assert TerminalHostConfig(commit_deadline_ms=1_000).commit_deadline_ms == 1_000
     with pytest.raises(ValidationError):
         TerminalHostConfig(commit_deadline_ms=999)
+
+
+def test_terminal_host_frame_attach_ack_timeout_is_positive() -> None:
+    host = TerminalHostConfig(frame_attach_ack_timeout_seconds=0.25)
+    assert host.frame_attach_ack_timeout_seconds == 0.25
+    with pytest.raises(ValidationError, match="greater than 0"):
+        TerminalHostConfig(frame_attach_ack_timeout_seconds=0)
