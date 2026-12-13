@@ -252,7 +252,7 @@ fn open_held(folder: &HeldFolder, path: &Path) -> Result<File, FilesHomeError> {
     folder.open(path.file_name().ok_or(FilesHomeError::InvalidPath)?)
 }
 
-fn held_error(error: FilesHomeError) -> io::Error {
+pub(crate) fn held_error(error: FilesHomeError) -> io::Error {
     match error {
         FilesHomeError::Io(error) => error,
         FilesHomeError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),

@@ -3,52 +3,67 @@
 //!
 //! The order is fixed: destination refusals, archive lookup, missing parent directories,
 //! staging, publication. Owner and caller authority are checked by the transport before
-//! this module touches a path. Publication hard-links the staged file to the destination,
-//! which fails when the destination exists, and falls back to an exclusive copy only when
-//! the filesystem does not support hard links.
+//! this module touches a path. The destination's folder is held before anything is written,
+//! and every write names an entry in it. Publication renames the staged file to the
+//! destination, which fails when the destination exists, and falls back to an exclusive copy
+//! only when the filesystem does not support that rename.
 
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
+use gobby_core::files_home::held_folder::HeldFolder;
 use uuid::Uuid;
 
 use crate::transcripts::archive::decompress_archive;
 use crate::transcripts::gzip_seek::{DEFAULT_BLOCK_SIZE, write_blocked_gzip};
-use crate::transcripts::raw_read::{archive_file_name, open_regular_io};
+use crate::transcripts::raw_read::{archive_file_name, held_error, open_regular_io};
 
 /// The two filesystem calls publication makes, so a test can inject a filesystem without
-/// hard links, a racing writer or a failing copy.
+/// a no-replace rename, a racing writer or a failing copy.
 pub trait PublishOps {
-    /// Create `destination` as a hard link to `staged`; fails when `destination` exists.
-    fn hard_link(&self, staged: &Path, destination: &Path) -> io::Result<()>;
-    /// Create `destination` exclusively and copy `staged` into it, returning the bytes
-    /// written. On an error after creation it removes the destination it created.
-    fn copy_new(&self, staged: &Path, destination: &Path) -> io::Result<u64>;
+    /// Rename `staged` to `destination` in `folder`; fails when `destination` exists.
+    fn rename_new(
+        &self,
+        folder: &HeldFolder,
+        staged: &OsStr,
+        destination: &OsStr,
+    ) -> io::Result<()>;
+    /// Create `destination` in `folder` exclusively and copy `staged` into it, returning the
+    /// bytes written. On an error after creation it removes the destination it created.
+    fn copy_new(&self, folder: &HeldFolder, staged: &OsStr, destination: &OsStr)
+    -> io::Result<u64>;
 }
 
-/// The standard-library publication used in production.
+/// The publication used in production.
 pub struct StdPublishOps;
 
 impl PublishOps for StdPublishOps {
-    fn hard_link(&self, staged: &Path, destination: &Path) -> io::Result<()> {
-        fs::hard_link(staged, destination)
+    fn rename_new(
+        &self,
+        folder: &HeldFolder,
+        staged: &OsStr,
+        destination: &OsStr,
+    ) -> io::Result<()> {
+        folder.rename_new(staged, destination).map_err(held_error)
     }
 
-    fn copy_new(&self, staged: &Path, destination: &Path) -> io::Result<u64> {
-        let mut input = open_regular_io(staged)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut output = options.open(destination)?;
+    fn copy_new(
+        &self,
+        folder: &HeldFolder,
+        staged: &OsStr,
+        destination: &OsStr,
+    ) -> io::Result<u64> {
+        let mut input = folder.open(staged).map_err(held_error)?;
+        let mut output = folder.create(destination).map_err(held_error)?;
         let copied = io::copy(&mut input, &mut output).and_then(|bytes| {
             output.sync_all()?;
             Ok(bytes)
         });
         if copied.is_err() {
             drop(output);
-            let _ = fs::remove_file(destination);
+            let _ = folder.remove(destination);
         }
         copied
     }
@@ -119,15 +134,41 @@ pub fn restore_transcript(
         io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => RestoreError::ArchiveMissing,
         _ => RestoreError::Io(error),
     })?;
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(RestoreError::Io)?;
-    let staged = Staged::create(parent, destination)?;
+    let destination = std::path::absolute(destination).map_err(RestoreError::Io)?;
+    let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
+        return Err(RestoreError::Io(io::ErrorKind::InvalidInput.into()));
+    };
+    let folder = hold_or_create(parent).map_err(RestoreError::Io)?;
+    let staged = Staged::create(&folder, name)?;
     let bytes = staged.fill(source)?;
-    staged.publish(destination, ops)?;
+    staged.publish(name, ops)?;
     Ok(RestoreOutcome { bytes })
+}
+
+/// Holds the folder at the absolute path `path`, creating what is missing of it. Links in the
+/// part that exists are followed before it is held. The rest is created by name below it, so a
+/// `..` there is refused before anything is created.
+fn hold_or_create(path: &Path) -> io::Result<HeldFolder> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    let resolved = loop {
+        match existing.canonicalize() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (Some(above), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                };
+                missing.push(name);
+                existing = above;
+            }
+            resolved => break resolved?,
+        }
+    };
+    HeldFolder::hold(&resolved)
+        .and_then(|held| {
+            let mut names = missing.iter().rev();
+            names.try_fold(held, |folder, name| folder.create_folder(name))
+        })
+        .map_err(held_error)
 }
 
 /// Refuse an existing, symbolic-link or non-regular destination. A dangling symbolic link
@@ -143,26 +184,23 @@ fn refuse_destination(destination: &Path) -> Result<(), RestoreError> {
     }
 }
 
-/// A private file in the destination's directory, removed when dropped.
-struct Staged {
-    path: PathBuf,
+/// A private file in the destination's folder, removed when dropped.
+struct Staged<'a> {
+    folder: &'a HeldFolder,
+    name: OsString,
     file: Option<File>,
 }
 
-impl Staged {
-    fn create(parent: &Path, destination: &Path) -> Result<Self, RestoreError> {
-        let stem = destination
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let path = parent.join(format!(".{stem}.restore-{}", Uuid::new_v4().simple()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(&path).map_err(RestoreError::Io)?;
+impl<'a> Staged<'a> {
+    fn create(folder: &'a HeldFolder, destination: &OsStr) -> Result<Self, RestoreError> {
+        let stem = destination.to_string_lossy();
+        let name = OsString::from(format!(".{stem}.restore-{}", Uuid::new_v4().simple()));
+        let file = folder
+            .create(&name)
+            .map_err(|error| RestoreError::Io(held_error(error)))?;
         Ok(Self {
-            path,
+            folder,
+            name,
             file: Some(file),
         })
     }
@@ -185,40 +223,42 @@ impl Staged {
         Ok(bytes)
     }
 
-    fn publish(mut self, destination: &Path, ops: &impl PublishOps) -> Result<(), RestoreError> {
+    fn publish(mut self, destination: &OsStr, ops: &impl PublishOps) -> Result<(), RestoreError> {
         drop(self.file.take());
-        match ops.hard_link(&self.path, destination) {
+        match ops.rename_new(self.folder, &self.name, destination) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Err(RestoreError::DestinationExists)
             }
-            Err(error) if link_unsupported(&error) => match ops.copy_new(&self.path, destination) {
-                Ok(_) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    Err(RestoreError::DestinationExists)
+            Err(error) if rename_unsupported(&error) => {
+                match ops.copy_new(self.folder, &self.name, destination) {
+                    Ok(_) => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        Err(RestoreError::DestinationExists)
+                    }
+                    Err(error) => Err(RestoreError::Io(error)),
                 }
-                Err(error) => Err(RestoreError::Io(error)),
-            },
+            }
             Err(error) => Err(RestoreError::Io(error)),
         }
     }
 }
 
-impl Drop for Staged {
+impl Drop for Staged<'_> {
     fn drop(&mut self) {
         drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
+        let _ = self.folder.remove(&self.name);
     }
 }
 
-/// Whether a hard-link failure means the filesystem cannot link, the one case that takes
-/// the copy fallback. Every other link error fails the restore.
-fn link_unsupported(error: &io::Error) -> bool {
+/// Whether a rename failure means the filesystem has no no-replace rename, the one case that
+/// takes the copy fallback. Every other rename error fails the restore.
+fn rename_unsupported(error: &io::Error) -> bool {
     match error.raw_os_error() {
         #[cfg(target_os = "macos")]
         Some(code) => code == libc::ENOTSUP || code == libc::EOPNOTSUPP,
         #[cfg(target_os = "linux")]
-        Some(code) => code == libc::EPERM || code == libc::EOPNOTSUPP || code == libc::ENOSYS,
+        Some(code) => code == libc::EINVAL || code == libc::EOPNOTSUPP || code == libc::ENOSYS,
         // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
         #[cfg(windows)]
         Some(code) => code == 1 || code == 50,

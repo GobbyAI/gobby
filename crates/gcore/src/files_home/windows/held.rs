@@ -7,8 +7,10 @@ use std::io::{self, ErrorKind};
 use std::os::windows::io::OwnedHandle;
 use std::path::{Component, Path};
 
-use windows_sys::Wdk::Storage::FileSystem::{FILE_NON_DIRECTORY_FILE, FILE_OPEN};
-use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
+};
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
 
 use super::super::FilesHomeError;
 use super::super::windows_grammar::split_root;
@@ -67,6 +69,59 @@ impl Folder {
             names.push(name);
         }
         Ok(names)
+    }
+
+    pub(in crate::files_home) fn create_folder(
+        &self,
+        name: &OsStr,
+    ) -> Result<Self, FilesHomeError> {
+        Self::admit(nt::open_at(
+            &self.0,
+            &entry_name(name)?,
+            DIRECTORY_ACCESS,
+            SHARE_ALL,
+            FILE_OPEN_IF,
+            FILE_DIRECTORY_FILE,
+        )?)
+    }
+
+    pub(in crate::files_home) fn create(&self, name: &OsStr) -> Result<File, FilesHomeError> {
+        let created = nt::open_at(
+            &self.0,
+            &entry_name(name)?,
+            FILE_GENERIC_WRITE,
+            SHARE_ALL,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+        )?;
+        Ok(File::from(created))
+    }
+
+    pub(in crate::files_home) fn rename_new(
+        &self,
+        from: &OsStr,
+        to: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        let (from, to) = (entry_name(from)?, entry_name(to)?);
+        let file = self.deletable(&from)?;
+        Ok(nt::rename(&file, None, &to, false)?)
+    }
+
+    pub(in crate::files_home) fn remove(&self, name: &OsStr) -> Result<(), FilesHomeError> {
+        Ok(nt::delete(&self.deletable(&entry_name(name)?)?)?)
+    }
+
+    /// Opens the file `name` itself, never what it links to, with the access a rename or a
+    /// removal needs.
+    fn deletable(&self, name: &[u16]) -> io::Result<OwnedHandle> {
+        nt::open_at(
+            &self.0,
+            name,
+            DELETE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+        )
     }
 
     fn child(&self, name: &[u16]) -> Result<Self, FilesHomeError> {

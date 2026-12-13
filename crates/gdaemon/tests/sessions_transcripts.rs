@@ -1,6 +1,7 @@
 //! Sessions transcript contracts over synthetic rows and isolated files.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Cursor};
 use std::net::SocketAddr;
@@ -13,6 +14,7 @@ use axum::body::Body;
 use axum::http::HeaderMap;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::files_home::held_folder::HeldFolder;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -281,30 +283,34 @@ fn raw_transcripts_preserve_stream_contract() -> Result<()> {
     Ok(())
 }
 
-struct NoHardLinks {
+/// A filesystem without a no-replace rename.
+struct NoRename {
     copy_fails: bool,
 }
 
-impl PublishOps for NoHardLinks {
-    fn hard_link(&self, _staged: &Path, _destination: &Path) -> io::Result<()> {
+impl PublishOps for NoRename {
+    fn rename_new(
+        &self,
+        _folder: &HeldFolder,
+        _staged: &OsStr,
+        _destination: &OsStr,
+    ) -> io::Result<()> {
         #[cfg(unix)]
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
         #[cfg(not(unix))]
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    fn copy_new(&self, staged: &Path, destination: &Path) -> io::Result<u64> {
+    fn copy_new(
+        &self,
+        folder: &HeldFolder,
+        staged: &OsStr,
+        destination: &OsStr,
+    ) -> io::Result<u64> {
         if self.copy_fails {
             return Err(io::Error::other("fixture copy failure"));
         }
-        let mut input = fs::File::open(staged)?;
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)?;
-        let bytes = io::copy(&mut input, &mut output)?;
-        output.sync_all()?;
-        Ok(bytes)
+        StdPublishOps.copy_new(folder, staged, destination)
     }
 }
 
@@ -325,7 +331,7 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
     fs::write(&corrupt_archive, b"not a gzip stream")?;
     let corrupt = restore_transcript(&corrupt_archive, &corrupt_destination, &StdPublishOps);
     let fallback_destination = temp.path().join("fallback.jsonl");
-    let fallback_ops = NoHardLinks { copy_fails: false };
+    let fallback_ops = NoRename { copy_fails: false };
     let fallback = restore_transcript(&archive, &fallback_destination, &fallback_ops);
     let fallback_bytes = fs::read(&fallback_destination).ok();
     let fallback_conflict = restore_transcript(&archive, &fallback_destination, &fallback_ops);
@@ -334,7 +340,7 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
     let copy_failure = restore_transcript(
         &archive,
         &failed_destination,
-        &NoHardLinks { copy_fails: true },
+        &NoRename { copy_fails: true },
     );
     let expected =
         recording("sessions_http_restore_transcript_no_file")?["response"]["body"].clone();

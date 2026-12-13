@@ -1,4 +1,4 @@
-//! A read-only folder held open by descriptor or handle.
+//! A folder held open by descriptor or handle.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -10,9 +10,9 @@ use super::unix::held::Folder;
 #[cfg(windows)]
 use super::windows::held::Folder;
 
-/// A folder held open, so every read below it starts from the folder itself.
+/// A folder held open, so every read and write below it starts from the folder itself.
 ///
-/// Unlike [`super::FilesHome`] it takes a folder of any owner or mode and creates nothing.
+/// Unlike [`super::FilesHome`] it takes a folder of any owner or mode.
 #[derive(Debug)]
 pub struct HeldFolder(Folder);
 
@@ -39,23 +39,23 @@ impl HeldFolder {
     }
 
     /// Holds the folder `name` in this folder, creating it when it is absent.
-    pub fn create_folder(&self, _name: &OsStr) -> Result<Self, FilesHomeError> {
-        Err(FilesHomeError::Unsupported)
+    pub fn create_folder(&self, name: &OsStr) -> Result<Self, FilesHomeError> {
+        self.0.create_folder(name).map(Self)
     }
 
     /// Creates the private file `name` in this folder. A taken name is refused.
-    pub fn create(&self, _name: &OsStr) -> Result<File, FilesHomeError> {
-        Err(FilesHomeError::Unsupported)
+    pub fn create(&self, name: &OsStr) -> Result<File, FilesHomeError> {
+        self.0.create(name)
     }
 
     /// Renames `from` to `to` in this folder. A taken name is refused.
-    pub fn rename_new(&self, _from: &OsStr, _to: &OsStr) -> Result<(), FilesHomeError> {
-        Err(FilesHomeError::Unsupported)
+    pub fn rename_new(&self, from: &OsStr, to: &OsStr) -> Result<(), FilesHomeError> {
+        self.0.rename_new(from, to)
     }
 
     /// Removes the file `name` from this folder.
-    pub fn remove(&self, _name: &OsStr) -> Result<(), FilesHomeError> {
-        Err(FilesHomeError::Unsupported)
+    pub fn remove(&self, name: &OsStr) -> Result<(), FilesHomeError> {
+        self.0.remove(name)
     }
 }
 
@@ -78,6 +78,22 @@ impl Folder {
     }
 
     fn names(&self) -> Result<Vec<OsString>, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn create_folder(&self, _name: &OsStr) -> Result<Self, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn create(&self, _name: &OsStr) -> Result<File, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn rename_new(&self, _from: &OsStr, _to: &OsStr) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn remove(&self, _name: &OsStr) -> Result<(), FilesHomeError> {
         Err(FilesHomeError::Unsupported)
     }
 }
