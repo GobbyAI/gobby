@@ -1144,6 +1144,88 @@ fn before_handler_condition_decides() {
     assert_answers(rows);
 }
 
+/// A `notes:erase` call in a session that loaded the `sewing` skill and its `hems` reference.
+fn sewing(handlers: Value) -> Call {
+    let mut call = erase(handlers);
+    call.variables[0]["loaded_skills"] = json!(["sewing"]);
+    call.variables[0]["loaded_skill_references"] = json!(["sewing:references/hems.md"]);
+    call
+}
+
+/// Calls of `skill_loaded` and their answers in a `sewing` session.
+const SKILL_CHECKS: [(&str, bool); 4] = [
+    ("skill_loaded('sewing')", true),
+    ("skill_loaded('sewing:references/hems.md')", true),
+    ("skill_loaded('knitting')", false),
+    ("skill_loaded('sewing:references/darts.md')", false),
+];
+
+/// safe_evaluator.py:428-448: a handler's condition asks whether a skill is loaded. It reads the
+/// instance's ledger over the session's, with the writes so far.
+#[test]
+fn before_handler_condition_reads_the_loaded_skills() {
+    let block = |when: &str| json!({"when": when, "action": "block"});
+    let mut rows = Vec::new();
+    for (check, loaded) in SKILL_CHECKS {
+        let answer = if loaded {
+            stopped_by_default(&[])
+        } else {
+            ADMIT
+        };
+        rows.push((sewing(json!([block(check)])), answer));
+    }
+    let mut hidden = sewing(json!([block("skill_loaded('sewing')")]));
+    hidden.variables[1]["loaded_skills"] = json!(["knitting"]);
+    rows.push((hidden, ADMIT));
+    rows.push((
+        sewing(json!([
+            write("loaded_skills", json!(["knitting"])),
+            block("skill_loaded('sewing')"),
+            block("skill_loaded('knitting')"),
+        ])),
+        stopped_by_default(&[("loaded_skills", json!(["knitting"]))]),
+    ));
+    // A call without a name cannot be evaluated.
+    rows.push((
+        sewing(json!([block("skill_loaded()")])),
+        stopped_by_default(&[]),
+    ));
+    assert_answers(rows);
+}
+
+/// safe_evaluator.py:428-448: a handler's value asks the same, over the same ledgers.
+#[test]
+fn before_handler_value_reads_the_loaded_skills() {
+    let store = |source: &str| write("sample_note", json!(source));
+    let mut rows = Vec::new();
+    for (check, loaded) in SKILL_CHECKS {
+        rows.push((
+            sewing(json!([store(&format!("bool({check})"))])),
+            wrote(&[("sample_note", json!(loaded))]),
+        ));
+    }
+    let mut hidden = sewing(json!([store("bool(skill_loaded('sewing'))")]));
+    hidden.variables[1]["loaded_skills"] = json!(["knitting"]);
+    rows.push((hidden, wrote(&[("sample_note", json!(false))])));
+    rows.push((
+        sewing(json!([
+            write("loaded_skills", json!(["knitting"])),
+            store("bool(skill_loaded('knitting'))"),
+        ])),
+        wrote(&[
+            ("loaded_skills", json!(["knitting"])),
+            ("sample_note", json!(true)),
+        ]),
+    ));
+    // The call alone holds no marker of an expression, and one without a name cannot be evaluated.
+    rows.push((
+        sewing(json!([store("skill_loaded('sewing')")])),
+        wrote(&[("sample_note", json!("skill_loaded('sewing')"))]),
+    ));
+    rows.push((sewing(json!([store("bool(skill_loaded())")])), ADMIT));
+    assert_answers(rows);
+}
+
 /// templating.py:383-395: a deadline in a condition refuses the call with a typed error, whatever
 /// the handler does. Any other helper failure is a condition that cannot be evaluated.
 #[test]
