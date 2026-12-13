@@ -1,13 +1,19 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use gobby_tasks::session_refs::{TaskRefsByRole, claimed_tasks, fetch_task_refs_by_session};
+use gobby_tasks::session_refs::{
+    SessionTaskSummary, TaskRefsByRole, claimed_tasks, fetch_task_refs_by_session,
+    session_task_summaries,
+};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
 mod support;
 
-use support::{BLOCKER, CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database};
+use support::{
+    BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, add_edge,
+    with_database,
+};
 
 const HOME: Uuid = Uuid::from_u128(0x31000000000040008000000000000001);
 const EMPTY: Uuid = Uuid::from_u128(0x31000000000040008000000000000002);
@@ -83,6 +89,100 @@ fn claimed_task_ids_match_summary_context_links() -> Result<()> {
         assert_eq!(claimed_tasks(&client, HOME).await?, vec![root, child, root]);
         assert!(claimed_tasks(&client, EMPTY).await?.is_empty());
         assert!(claimed_tasks(&client, ABSENT).await?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn session_task_summaries_match_summary_context_rows() -> Result<()> {
+    with_database(async |client| {
+        seed_session_refs(&client).await?;
+        add_edge(&client, CHILD, BLOCKER).await?;
+        add_edge(&client, CHILD, BLOCKED).await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO task_dependencies (task_id, depends_on, dep_type)
+                 VALUES ('{CHILD}', '{BLOCKED_CHILD}', 'related');
+                 UPDATE tasks SET description = 'First line' || chr(10) || 'second line'
+                 WHERE id = '{CHILD}';
+                 UPDATE tasks SET closed_at = '2026-01-05 00:00:00+00', closed_reason = 'done'
+                 WHERE id = '{BLOCKER}';
+                 INSERT INTO session_tasks (session_id, task_id, action, created_at)
+                 VALUES ('{home}', '{BLOCKER}', 'closed', '2026-01-06 00:00:00+00');",
+                home = HOME.hyphenated(),
+            ))
+            .await?;
+        let root = || SessionTaskSummary {
+            id: ROOT.parse().expect("root id"),
+            seq_num: Some(1),
+            title: "fox trail".into(),
+            description: None,
+            state: "in_progress".into(),
+            blocked_by: Vec::new(),
+        };
+        // `_get_claimed_tasks` in src/gobby/sessions/summary_context.py prints one line per link
+        // and every `blocks` edge, closed blockers included. An open blocker leaves the task open.
+        assert_eq!(
+            session_task_summaries(&client, HOME).await?,
+            vec![
+                SessionTaskSummary {
+                    id: BLOCKER.parse()?,
+                    seq_num: None,
+                    title: "waiting prerequisite".into(),
+                    description: None,
+                    state: "closed".into(),
+                    blocked_by: Vec::new(),
+                },
+                root(),
+                SessionTaskSummary {
+                    id: CHILD.parse()?,
+                    seq_num: Some(2),
+                    title: "child".into(),
+                    description: Some("First line\nsecond line".into()),
+                    state: "open".into(),
+                    blocked_by: vec![BLOCKER.parse()?, BLOCKED.parse()?],
+                },
+                root(),
+            ]
+        );
+        assert!(session_task_summaries(&client, EMPTY).await?.is_empty());
+        assert!(session_task_summaries(&client, ABSENT).await?.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn session_task_summary_states_follow_python_precedence() -> Result<()> {
+    with_database(async |client| {
+        seed_session_refs(&client).await?;
+        // `projected_task_state` in src/gobby/tasks/state_semantics.py. Each step keeps the
+        // earlier ones, so each state must win over those before it.
+        let claim = format!("claimed_by_session_id = '{}'", AWAY.hyphenated());
+        for (change, state) in [
+            ("claimed_by_session_id = NULL", "open"),
+            (claim.as_str(), "in_progress"),
+            ("blocked_by_merge = TRUE", "blocked"),
+            (r#"labels = '["awaiting-human-review"]'"#, "needs_human"),
+            (
+                "hold_state = 'deferred', follow_up_at = '2026-02-01 00:00:00+00'",
+                "deferred",
+            ),
+            ("is_escalated = TRUE", "escalated"),
+            (
+                "closed_at = '2026-01-05 00:00:00+00', closed_reason = 'done'",
+                "closed",
+            ),
+        ] {
+            client
+                .batch_execute(&format!("UPDATE tasks SET {change} WHERE id = '{FOREIGN}'"))
+                .await?;
+            let states: Vec<_> = session_task_summaries(&client, AWAY)
+                .await?
+                .into_iter()
+                .map(|task| task.state)
+                .collect();
+            assert_eq!(states, [state], "{change}");
+        }
         Ok(())
     })
 }
