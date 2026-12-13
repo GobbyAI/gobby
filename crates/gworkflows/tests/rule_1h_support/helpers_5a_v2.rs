@@ -233,6 +233,9 @@ impl SessionQueries for Scripted<'_> {
 
     fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
         self.ask("role", json!({"session_id": session_id}), |reply| {
+            if reply == json!({"unavailable": true}) {
+                return SessionRole::Unavailable;
+            }
             SessionRole::Admitted((!reply.is_null()).then_some(reply))
         })
     }
