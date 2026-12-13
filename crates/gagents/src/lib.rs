@@ -5,6 +5,7 @@
 //! computed by dormant pure functions, with a dormant transaction seam for activation.
 
 pub mod activation;
+pub mod activation_reads;
 pub mod admission;
 pub mod definition_changes;
 pub mod definitions;
@@ -15,6 +16,7 @@ pub mod personas;
 pub mod run_reads;
 pub mod run_store;
 pub mod runs;
+pub mod step_instances;
 pub mod termination;
 pub mod turn;
 pub mod workspaces;
