@@ -14,6 +14,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use gobby_core::admission::AgentClaims;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
     config_channel,
@@ -517,6 +518,7 @@ struct Delivery {
     hook_type: &'static str,
     scope: EpochScope,
     header: Option<String>,
+    agent: Option<AgentClaims>,
     envelope: Option<String>,
     live: Option<String>,
     input: Value,
@@ -531,6 +533,7 @@ impl Delivery {
             hook_type,
             scope,
             header: None,
+            agent: None,
             envelope: None,
             live: None,
             input,
@@ -569,6 +572,7 @@ impl Delivery {
             admitted_header: self.envelope.clone(),
             live_decision_id: self.live.clone(),
             platform_session_id: self.header.clone(),
+            verified_agent: self.agent.clone(),
             scope: self.scope,
             deadline: self.deadline,
             admission: Box::new(Released(Arc::clone(&self.released))),
@@ -740,6 +744,27 @@ mod saved_results {
         Ok(file)
     }
 
+    /// A hub that holds the Claude session `EXTERNAL` as `SESSION`.
+    fn claude_hub() -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+        Ok(hub)
+    }
+
+    /// The claims of a session token minted on `machine`.
+    fn claims(session: &str, machine: &str) -> AgentClaims {
+        AgentClaims {
+            kind: "session".to_owned(),
+            session_id: session.to_owned(),
+            project_id: PROJECT.to_owned(),
+            machine_id: machine.to_owned(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 0,
+            exp: i64::MAX,
+        }
+    }
+
     fn own_session() -> String {
         format!("{FOLDER}/{EXTERNAL}")
     }
@@ -767,7 +792,10 @@ mod saved_results {
             "tool_input": {"status": "open"},
             "tool_response": notice(saved),
         });
-        Delivery::claude("post-tool-use", scope, input)
+        Delivery {
+            agent: Some(claims(SESSION, machine)),
+            ..Delivery::claude("post-tool-use", scope, input)
+        }
     }
 
     fn parts(pass: &Arc<Recorder>, home: &Path) -> Parts {
@@ -797,7 +825,7 @@ mod saved_results {
     /// Python opens the file as text, so CRLF and CR line ends arrive as LF.
     #[test]
     fn a_sessions_own_saved_result_replaces_its_notice() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         for (saved, expected) in [(TEXT, TEXT), ("a\r\nb\rc\n", "a\nb\nc\n")] {
             let path = save(&home, &own_session(), saved)?;
@@ -809,7 +837,7 @@ mod saved_results {
     /// Python's text read fails the hook on bytes that are not UTF-8.
     #[test]
     fn a_saved_result_that_is_not_utf8_fails_the_hook() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), b"text \xff\xfe")?;
         let pass = Recorder::new(allow);
@@ -841,7 +869,7 @@ mod saved_results {
 
     #[test]
     fn the_configured_limit_is_inclusive() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
         for (limit, expected) in [(TEXT.len(), json!(TEXT)), (TEXT.len() - 1, notice(&saved))] {
@@ -854,7 +882,7 @@ mod saved_results {
     /// A limit that is not a positive integer means the 16 MiB default, never no limit.
     #[test]
     fn an_unusable_limit_means_the_default() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
         let oversized = saved.with_file_name("mcp-oversized-1.txt");
@@ -875,7 +903,7 @@ mod saved_results {
     /// none is free.
     #[test]
     fn a_saved_result_is_read_under_a_transcript_permit() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
         let permits = Arc::clone(hub.transcripts.permits());
@@ -907,7 +935,7 @@ mod saved_results {
     /// hook, and an unknown one, finishes although its payload carries the same notice.
     #[test]
     fn only_post_tool_hooks_reach_for_a_saved_result() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
         let permits = Arc::clone(hub.transcripts.permits());
@@ -952,9 +980,69 @@ mod saved_results {
         Ok(())
     }
 
+    /// A saved result is read only for the session a token minted on the hub proves. With no
+    /// permit free, a delivery that reaches for the file waits; every one here finishes with
+    /// its notice, although the payload names a real hub session.
+    #[test]
+    fn a_saved_result_needs_a_proven_session_on_the_hub() -> Result<()> {
+        const ON_NODE: &str = "22222222-2222-4333-8444-555555555555";
+        const CODEX: &str = "33333333-2222-4333-8444-555555555555";
+        const OTHER: &str = "44444444-2222-4333-8444-555555555555";
+        const UNKNOWN: &str = "55555555-2222-4333-8444-555555555555";
+        let hub = claude_hub()?;
+        hub.session(ON_NODE, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+        hub.session(CODEX, EXTERNAL, HUB, "codex", PROJECT)?;
+        hub.session(OTHER, "claude-external-other", HUB, "claude", PROJECT)?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let permits = Arc::clone(hub.transcripts.permits());
+        let free = u32::try_from(permits.available_permits())?;
+        let _held = permits.try_acquire_many_owned(free)?;
+        let cases: Vec<_> = [
+            ("no verified token", None),
+            ("a token minted on a node", Some(claims(SESSION, NODE))),
+            ("a token that names no machine", Some(claims(SESSION, ""))),
+            ("a session without a row", Some(claims(UNKNOWN, HUB))),
+            ("a session on a node", Some(claims(ON_NODE, HUB))),
+            ("another CLI's session", Some(claims(CODEX, HUB))),
+            ("another Claude session", Some(claims(OTHER, HUB))),
+        ]
+        .into_iter()
+        .map(|(case, agent)| {
+            let pass = Recorder::new(allow);
+            let delivery = Delivery {
+                agent,
+                ..post_tool(EpochScope::Local, &hub.project_dir, &saved).header(SESSION)
+            };
+            (case, binding(&hub, parts(&pass, &home)), pass, delivery)
+        })
+        .collect();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let outcomes = runtime.block_on(async {
+            join_all(cases.iter().map(|(_, binding, _, delivery)| {
+                tokio::time::timeout(Duration::from_secs(5), binding.execute(delivery.admitted()))
+            }))
+            .await
+        });
+        let reached: Vec<&str> = cases
+            .iter()
+            .zip(&outcomes)
+            .filter(|(_, outcome)| outcome.is_err())
+            .map(|((case, ..), _)| *case)
+            .collect();
+        assert_eq!(reached, [""; 0]);
+        for (case, _, pass, _) in &cases {
+            let seen = pass.seen().context("the rule pass ran")?;
+            assert_eq!(seen.tool_response, Some(notice(&saved)), "{case}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_path_that_is_not_the_sessions_own_saved_result_keeps_its_notice() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let own = own_session();
         let outside = format!(".claude/projects-old/-srv-app/{EXTERNAL}");
@@ -998,7 +1086,7 @@ mod saved_results {
 
     #[test]
     fn a_linked_saved_result_keeps_its_notice() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
         let results = home.join(own_session()).join("tool-results");
@@ -1022,7 +1110,7 @@ mod saved_results {
 
     #[test]
     fn a_root_open_to_other_users_keeps_the_notice() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
         std::fs::set_permissions(home.join(PROJECTS), Permissions::from_mode(0o755))?;
@@ -1032,7 +1120,7 @@ mod saved_results {
 
     #[test]
     fn a_saved_result_without_a_transcript_service_keeps_its_notice() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
         let parts = Parts {
@@ -1047,7 +1135,7 @@ mod saved_results {
     /// A node's path names a file on the node, so the hub never opens it.
     #[test]
     fn a_node_saved_result_keeps_its_notice() -> Result<()> {
-        let hub = Hub::new(Some(HUB))?;
+        let hub = claude_hub()?;
         let (_guard, home) = claude_home()?;
         let saved = save(&home, &own_session(), TEXT)?;
         let delivery = post_tool(node()?, "/srv/node-app", &saved);
