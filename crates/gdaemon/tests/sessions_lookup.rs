@@ -254,6 +254,78 @@ fn hook_rule_stop_signal_uses_project_at_read_time() {
     });
 }
 
+#[test]
+fn hook_rule_session_role_reads_stored_json_within_scope() {
+    let seed = format!(
+        "INSERT INTO session_variables (session_id, variables) VALUES
+         ('{SESSION}', jsonb_build_object('_agent_type', 'fixture-role'::text)),
+         ('{AWAY_SESSION}', jsonb_build_object('_agent_type', 7));
+         INSERT INTO session_variable_defaults (id, project_id, name, default_value, source)
+         VALUES ('55000000-0000-4000-8000-000000000001', '{PROJECT}',
+                 '_agent_type', to_jsonb('fixture-default'::text), 'project');"
+    );
+    seeded(&seed, async |pool| {
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+
+        assert_eq!(
+            confined.role(SESSION).await,
+            Ok(Some(json!("fixture-role")))
+        );
+        assert_eq!(confined.role(AWAY_SESSION).await, Ok(None));
+        assert_eq!(unconfined.role(AWAY_SESSION).await, Ok(Some(json!(7))));
+    });
+}
+
+#[test]
+fn hook_rule_session_role_uses_project_default_until_explicitly_unset() {
+    let seed = format!(
+        "INSERT INTO session_variable_defaults (id, project_id, name, default_value, source)
+         VALUES ('55000000-0000-4000-8000-000000000001', '{PROJECT}',
+                 '_agent_type', to_jsonb('fixture-default'::text), 'project');"
+    );
+    seeded(&seed, async |pool| {
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
+        let expected = Some(json!("fixture-default"));
+        assert_eq!(roles, (Ok(expected.clone()), Ok(expected)));
+        assert_eq!(unconfined.role(AWAY_SESSION).await, Ok(None));
+
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO session_variables (session_id, variables)
+                 VALUES ($1::text::uuid, jsonb_build_object('_agent_type', NULL::text))",
+                &[&SESSION],
+            )
+            .await
+            .unwrap();
+        let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
+        assert_eq!(roles, (Ok(None), Ok(None)));
+    });
+}
+
+#[test]
+fn hook_rule_session_role_is_absent_without_stored_value_or_default() {
+    fixture(false, async |pool| {
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
+        assert_eq!(roles, (Ok(None), Ok(None)));
+    });
+}
+
 fn seeded(seed: &str, test: impl AsyncFnOnce(Arc<Pool>)) {
     let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
