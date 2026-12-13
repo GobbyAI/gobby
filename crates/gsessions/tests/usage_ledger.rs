@@ -14,6 +14,8 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::transcript_processing::{
     ModelWindows, TranscriptPersist, persist_session_transcript,
 };
+use gobby_sessions::transcripts::index_sidecar::load_index_sidecar;
+use gobby_sessions::transcripts::parser::CliFormat;
 use gobby_sessions::usage_ledger::{ReportedRun, TokenEvent, record_batch, upsert_runs};
 use serde_json::{Map, Value, json};
 
@@ -375,16 +377,25 @@ fn calls(state: &Value) -> Vec<(Option<&str>, Option<i64>)> {
 }
 
 async fn persist(pool: &Pool, case: &Case, root: &Path, path: &Path) -> Result<Value> {
+    persist_with_index(pool, case, root, path, tempfile::tempdir()?.path()).await
+}
+
+async fn persist_with_index(
+    pool: &Pool,
+    case: &Case,
+    root: &Path,
+    path: &Path,
+    index_cache: &Path,
+) -> Result<Value> {
     let windows = Windows {
         answers: &case.windows,
         asked: Mutex::default(),
     };
-    let cache = tempfile::tempdir()?;
     let persisted = persist_session_transcript(
         &TranscriptPersist {
             pool,
             transcript_roots: &[root.to_path_buf()],
-            index_cache: cache.path(),
+            index_cache,
             windows: &windows,
             now: Utc::now(),
         },
@@ -488,6 +499,31 @@ fn persist_reads_only_a_transcript_inside_its_folders() -> Result<()> {
     })
 }
 
+#[test]
+fn persist_stores_the_index_and_can_do_without_it() -> Result<()> {
+    with_session("expired", async |pool| {
+        let start = (Utc::now() - Duration::days(1)).trunc_subsecs(0);
+        let case = claude(start);
+        let (folder, cache) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = folder.path().canonicalize()?;
+        let path = write_files(&root, &case, start)?;
+        let unusable = cache.path().join("file");
+        fs::write(&unusable, "")?;
+
+        reset(&pool, &case, &path, start).await?;
+        persist_with_index(&pool, &case, &root, &path, &unusable).await?;
+        let stored = state(&pool).await?;
+        assert!(!calls(&stored).is_empty(), "usage without an index");
+
+        persist_with_index(&pool, &case, &root, &path, cache.path()).await?;
+        let session = SESSION.to_string();
+        let index = load_index_sidecar(&path, cache.path(), CliFormat::Claude, &session)?;
+        assert!(index.is_some(), "a stored index");
+        assert_eq!(state(&pool).await?, stored);
+        Ok(())
+    })
+}
+
 fn event(message_id: Option<&str>, event_at: DateTime<Utc>) -> TokenEvent {
     TokenEvent {
         session_id: SESSION,
@@ -529,7 +565,7 @@ async fn stored(pool: &Pool, message_id: &str) -> Result<i64> {
 #[test]
 fn usage_ledger_inserts_each_message_once() -> Result<()> {
     with_session("expired", async |pool| {
-        let now = Utc::now().trunc_subsecs(6);
+        let now = Utc::now().trunc_subsecs(0);
         let cutoff = now - Duration::days(180);
         // The recorded event is past the retention, so neither attempt stores it.
         let cases: Value = serde_json::from_str(CASES)?;

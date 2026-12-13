@@ -26,6 +26,7 @@ use crate::ports::TerminalBinding;
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::register::{past_revival_horizon, revive_terminal};
 use crate::store::{RowLock, SELECT_SESSIONS, SessionSelector, session_row, session_rows};
+use crate::usage_ledger::{write_context_usage, write_session_usage};
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CACHE_LIMIT: usize = 4096;
@@ -661,36 +662,11 @@ impl<'a> HookRows<'a> {
         session_id: Uuid,
         usage: HookUsage<'_>,
     ) -> Result<bool, DomainError> {
-        if [
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_creation_tokens,
-            usage.cache_read_tokens,
-        ]
-        .into_iter()
-        .any(|count| count < 0)
-        {
-            tracing::warn!(%session_id, "Rejected absolute usage update with negative token counts");
-            return Ok(false);
-        }
-        Ok(self
-            .write_usage(
-                session_id,
-                "UPDATE sessions SET usage_input_tokens = $2, usage_output_tokens = $3,
-                usage_cache_creation_tokens = $4, usage_cache_read_tokens = $5,
-                context_window = COALESCE($6, context_window), model = COALESCE($7, model),
-                updated_at = CURRENT_TIMESTAMP WHERE id = $1",
-                &[
-                    &session_id,
-                    &usage.input_tokens,
-                    &usage.output_tokens,
-                    &usage.cache_creation_tokens,
-                    &usage.cache_read_tokens,
-                    &usage.context_window,
-                    &usage.model,
-                ],
-            )
-            .await)
+        let write = async |tx: &Transaction<'_>| write_session_usage(tx, session_id, &usage).await;
+        Ok(written(
+            session_id,
+            self.pool.transaction(None, write).await,
+        ))
     }
 
     pub async fn update_context_usage(
@@ -698,33 +674,11 @@ impl<'a> HookRows<'a> {
         session_id: Uuid,
         usage: HookContextUsage<'_>,
     ) -> Result<bool, DomainError> {
-        Ok(self
-            .write_usage(
-                session_id,
-                "UPDATE sessions SET context_window = COALESCE($2, context_window),
-                context_used_tokens = $3, context_usage_ratio = $4, context_usage_source = $5,
-                context_usage_confidence = $6, context_usage_updated_at = $7,
-                last_prompt_input_tokens = $8, last_prompt_uncached_input_tokens = $9,
-                last_prompt_cache_read_tokens = $10, last_prompt_cache_creation_tokens = $11,
-                last_completion_output_tokens = $12, model = COALESCE($13, model),
-                updated_at = CURRENT_TIMESTAMP WHERE id = $1",
-                &[
-                    &session_id,
-                    &usage.context_window,
-                    &usage.context_used_tokens,
-                    &usage.context_usage_ratio,
-                    &usage.source,
-                    &usage.confidence,
-                    &usage.timestamp,
-                    &usage.raw_prompt_footprint,
-                    &usage.uncached_prompt_tokens,
-                    &usage.cache_read_tokens,
-                    &usage.cache_creation_tokens,
-                    &usage.output_tokens,
-                    &usage.model,
-                ],
-            )
-            .await)
+        let write = async |tx: &Transaction<'_>| write_context_usage(tx, session_id, &usage).await;
+        Ok(written(
+            session_id,
+            self.pool.transaction(None, write).await,
+        ))
     }
 
     pub async fn mark_had_edits(&self, session_id: Uuid) -> Row {
@@ -769,25 +723,6 @@ impl<'a> HookRows<'a> {
             })
             .await
             .map_err(DomainError::internal)
-    }
-
-    async fn write_usage(
-        &self,
-        session_id: Uuid,
-        sql: &str,
-        parameters: &[&(dyn ToSql + Sync)],
-    ) -> bool {
-        match self
-            .pool
-            .transaction(None, async |tx| tx.execute(sql, parameters).await)
-            .await
-        {
-            Ok(changed) => changed > 0,
-            Err(error) => {
-                tracing::error!(%session_id, %error, "Failed to update session usage");
-                false
-            }
-        }
     }
 
     async fn query_rows(
@@ -915,6 +850,13 @@ impl<'a> HookRows<'a> {
         }
         mappings.insert(key, (row.id, now));
     }
+}
+
+/// Whether a usage write changed its row. A failed one is logged and does not stop the hook.
+fn written(session_id: Uuid, write: Result<u64, TransactionError>) -> bool {
+    write
+        .inspect_err(|error| tracing::error!(%session_id, %error, "Failed to update session usage"))
+        .is_ok_and(|changed| changed > 0)
 }
 
 fn cacheable(row: &SessionRow) -> bool {

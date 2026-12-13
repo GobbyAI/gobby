@@ -90,14 +90,14 @@ fn event(row: &Row) -> Result<Value, tokio_postgres::Error> {
 /// Python's `canonicalize_event_timestamp` for a nonempty string: `fromisoformat` after
 /// every `Z` becomes `+00:00`, a naive value read as UTC, and the ingestion time where
 /// Python raises, truncated to whole seconds.
-fn event_timestamp(text: &str, now: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn event_timestamp(text: &str, now: DateTime<Utc>) -> DateTime<Utc> {
     fromisoformat(&text.replace('Z', "+00:00"))
         .unwrap_or(now)
         .trunc_subsecs(0)
 }
 
 /// The UTC instant `datetime.fromisoformat` names, a naive value taken as UTC.
-fn fromisoformat(text: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn fromisoformat(text: &str) -> Option<DateTime<Utc>> {
     let (date, suffix) = iso_date(text)?;
     let Some(separator) = suffix.chars().next() else {
         return Some(date.and_time(NaiveTime::MIN).and_utc());
