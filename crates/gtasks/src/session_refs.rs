@@ -19,6 +19,51 @@ pub struct UnclaimedFoundWorkCandidate {
     pub labels: Value,
 }
 
+/// The task fields needed for linked close and labeled-deferral evidence.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FoundWorkTaskLink {
+    pub created_in_session_id: Option<Uuid>,
+    pub closed_in_session_id: Option<Uuid>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub labels: Vec<String>,
+}
+
+/// Read linked tasks in the same newest-first order as the session-task store.
+/// Multiple actions on a task retain their separate rows.
+pub async fn found_work_task_links(
+    client: &impl GenericClient,
+    session: Uuid,
+) -> Result<Vec<FoundWorkTaskLink>, Error> {
+    let rows = client
+        .query(
+            "SELECT t.created_in_session_id, t.closed_in_session_id, t.closed_at, t.labels
+             FROM session_tasks st
+             JOIN tasks t ON t.id = st.task_id
+             WHERE st.session_id = $1
+             ORDER BY st.created_at DESC",
+            &[&session],
+        )
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            let labels: Option<Value> = row.try_get(3)?;
+            Ok(FoundWorkTaskLink {
+                created_in_session_id: row.try_get(0)?,
+                closed_in_session_id: row.try_get(1)?,
+                closed_at: row.try_get(2)?,
+                labels: labels
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 /// Read open, unclaimed tasks created by the given session after its duty began.
 /// Authored task trees and live delegate assignments are excluded in the same snapshot.
 pub async fn unclaimed_found_work_candidates(

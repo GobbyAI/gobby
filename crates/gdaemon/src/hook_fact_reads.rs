@@ -11,15 +11,16 @@ use gobby_agents::checkout_reads::{clone_branch_owner, worktree_branch_owner};
 use gobby_agents::run_reads::has_active_agent_wait;
 use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::checkouts_for_machine;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::stop::count_active_waits;
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::variables::effective_agent_role;
 use gobby_sessions::{fingerprint, git_blob_sha1};
 use gobby_tasks::detail::read_task_durable_stop_wait;
-use gobby_tasks::session_refs::unclaimed_found_work_candidates;
+use gobby_tasks::session_refs::{found_work_task_links, unclaimed_found_work_candidates};
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::{
@@ -613,16 +614,80 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn found_work_assistant_row<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<FoundWorkAssistantRow>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            if session_id.parse::<Uuid>() != Ok(self.session) {
+                return Read::Unavailable;
+            }
+            let rows = self
+                .pool
+                .transaction(None, async |txn| -> Result<_, TransactionError> {
+                    session_rows(
+                        txn,
+                        SessionSelector::SessionIds(&[self.session]),
+                        RowLock::None,
+                    )
+                    .await
+                })
+                .await;
+            match rows {
+                Ok(rows) => match rows.into_iter().next() {
+                    Some(row) => Read::Available(FoundWorkAssistantRow {
+                        last_assistant_content: row.last_assistant_content,
+                        handoff_markdown: row.handoff_markdown,
+                    }),
+                    None => Read::Missing,
+                },
+                Err(_) => Read::Unavailable,
+            }
+        })
     }
 
     fn found_work_linked_tasks<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            if session_id.parse::<Uuid>() != Ok(self.session) {
+                return Read::Unavailable;
+            }
+            let Ok(client) = self.pool.get().await else {
+                return Read::Unavailable;
+            };
+            let Ok(rows) = found_work_task_links(&**client, self.session).await else {
+                return Read::Unavailable;
+            };
+            let linked = rows
+                .into_iter()
+                .map(|row| {
+                    let closed_at = row
+                        .closed_at
+                        .map(|timestamp| {
+                            OffsetDateTime::from_unix_timestamp(timestamp.timestamp())?
+                                .replace_nanosecond(timestamp.timestamp_subsec_nanos())
+                        })
+                        .transpose()?;
+                    Ok(FoundWorkLinkedTask {
+                        created_in_session_id: row.created_in_session_id.map(|id| id.to_string()),
+                        closed_in_session_id: row.closed_in_session_id.map(|id| id.to_string()),
+                        closed_at,
+                        labels: row.labels,
+                        // Foreign-task evidence is absent until the expanded link read is bound.
+                        action: String::new(),
+                        link_created_at: None,
+                        created_at: None,
+                        title: String::new(),
+                        description: None,
+                        delegated_to_session_id: None,
+                    })
+                })
+                .collect::<Result<Vec<_>, time::error::ComponentRange>>();
+            match linked {
+                Ok(rows) => Read::Available(rows),
+                Err(_) => Read::Unavailable,
+            }
+        })
     }
 
     fn confirm_found_work_shirk<'a>(

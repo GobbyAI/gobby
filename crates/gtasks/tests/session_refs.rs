@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use gobby_tasks::session_refs::{
-    TaskRefsByRole, UnclaimedFoundWorkCandidate, claimed_tasks, fetch_task_refs_by_session,
-    unclaimed_found_work_candidates,
+    FoundWorkTaskLink, TaskRefsByRole, UnclaimedFoundWorkCandidate, claimed_tasks,
+    fetch_task_refs_by_session, found_work_task_links, unclaimed_found_work_candidates,
 };
 use serde_json::{Value, json};
 use tokio_postgres::Client;
@@ -131,6 +131,44 @@ fn unclaimed_found_work_keeps_nullable_rows_and_observes_delegate_liveness() -> 
                 },
             ]
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn found_work_links_preserve_order_duplicates_and_nullable_fields() -> Result<()> {
+    with_database(async |client| {
+        seed_session_refs(&client).await?;
+        client
+            .batch_execute(&format!(
+                r#"UPDATE tasks SET labels = '["needs-decision", 1, "custom"]',
+                          closed_at = '1970-01-01T00:00:05.123456Z', closed_reason = 'fixture',
+                          closed_in_session_id = '{HOME}' WHERE id = '{ROOT}';
+                   UPDATE tasks SET labels = NULL, created_in_session_id = NULL,
+                          closed_in_session_id = NULL, closed_at = NULL WHERE id = '{CHILD}';"#
+            ))
+            .await?;
+        let root = FoundWorkTaskLink {
+            created_in_session_id: Some(HOME),
+            closed_in_session_id: Some(HOME),
+            closed_at: chrono::DateTime::from_timestamp(5, 123_456_000),
+            labels: vec!["needs-decision".into(), "custom".into()],
+        };
+        let child = FoundWorkTaskLink {
+            created_in_session_id: None,
+            closed_in_session_id: None,
+            closed_at: None,
+            labels: Vec::new(),
+        };
+        let root_again = FoundWorkTaskLink {
+            labels: root.labels.clone(),
+            ..root
+        };
+        assert_eq!(
+            found_work_task_links(&client, HOME).await?,
+            vec![root, child, root_again]
+        );
+        assert!(found_work_task_links(&client, EMPTY).await?.is_empty());
         Ok(())
     })
 }
