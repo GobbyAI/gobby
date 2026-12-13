@@ -199,24 +199,6 @@ async fn variable_definition_matrix_preserves_presence_and_provenance() -> Resul
         restore.body,
         json!({"detail": format!("No bundled template found for '{NAME}'")})
     );
-    let answer = fixture
-        .registry
-        .call(SERVER, "list_variables", operator(), json!({}))
-        .await?;
-    assert_eq!(answer["count"], 1);
-    assert_eq!(answer["variables"][0]["name"], NAME);
-    let answer = fixture
-        .registry
-        .call(
-            SERVER,
-            "get_variable_definition",
-            operator(),
-            json!({"name": NAME}),
-        )
-        .await?;
-    assert_eq!(answer["variable"]["value"], Value::Null);
-    assert_eq!(answer["variable"]["source"], "custom");
-
     let deleted = fixture
         .send(
             Method::DELETE,
@@ -243,6 +225,97 @@ async fn variable_definition_matrix_preserves_presence_and_provenance() -> Resul
         .await?;
     assert_status(&all, 200, "HTTP list includes requested tombstones");
     assert_eq!(all.body["variables"][0]["id"], id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_variable_list_reads_seeded_definitions() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(&fixture, NAME, None, &Value::Null, "custom", false).await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let answer = fixture
+        .registry
+        .call(SERVER, "list_variables", operator(), json!({}))
+        .await;
+    assert!(answer.is_ok(), "native variable list: {answer:?}");
+    let answer = answer?;
+    assert_eq!(answer["count"], 1);
+    assert_eq!(answer["variables"][0]["name"], NAME);
+    assert_eq!(stored(&fixture).await?, before);
+
+    let project_name = format!("{NAME}_project");
+    seed(
+        &fixture,
+        &project_name,
+        Some(CLAIM),
+        &json!("project"),
+        "custom",
+        false,
+    )
+    .await?;
+    seed(
+        &fixture,
+        "synthetic_foreign_default",
+        Some(FOREIGN),
+        &json!("foreign"),
+        "custom",
+        false,
+    )
+    .await?;
+    seed(
+        &fixture,
+        "synthetic_deleted_default",
+        Some(CLAIM),
+        &json!("deleted"),
+        "custom",
+        true,
+    )
+    .await?;
+    let before = stored(&fixture).await?;
+    let answer = fixture
+        .registry
+        .call(
+            SERVER,
+            "list_variables",
+            operator(),
+            json!({"project_id": CLAIM, "enabled": true}),
+        )
+        .await?;
+    assert_eq!(answer["success"], true);
+    assert_eq!(answer["count"], 2);
+    assert_eq!(answer["variables"][0]["name"], NAME);
+    assert_eq!(answer["variables"][1]["name"], project_name);
+    assert_eq!(answer["variables"][1]["project_id"], CLAIM.to_string());
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_variable_detail_reads_seeded_definition() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let id = seed(&fixture, NAME, None, &Value::Null, "custom", false).await?;
+    seed(&fixture, NAME, Some(CLAIM), &json!(true), "custom", false).await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let answer = fixture
+        .registry
+        .call(
+            SERVER,
+            "get_variable_definition",
+            operator(),
+            json!({"name": NAME}),
+        )
+        .await;
+    assert!(answer.is_ok(), "native variable detail: {answer:?}");
+    let answer = answer?;
+    assert_eq!(answer["success"], true);
+    assert_eq!(answer["variable"]["id"], id.to_string());
+    assert_eq!(answer["variable"]["value"], Value::Null);
+    assert_eq!(answer["variable"]["source"], "custom");
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
     Ok(())
 }
 
