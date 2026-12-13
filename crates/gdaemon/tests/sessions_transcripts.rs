@@ -77,6 +77,18 @@ fn front_door_to(
     target: SocketAddr,
     compare_log: Option<Arc<CompareLog>>,
 ) -> Result<FrontDoor> {
+    front_door_over(&home.join("work"), home, pool, backend, target, compare_log)
+}
+
+/// A door whose configured Claude transcript folder is `transcripts`.
+fn front_door_over(
+    transcripts: &Path,
+    home: &Path,
+    pool: Arc<Pool>,
+    backend: RouteBackend,
+    target: SocketAddr,
+    compare_log: Option<Arc<CompareLog>>,
+) -> Result<FrontDoor> {
     let auth = AuthState::new(
         "transcript-fixture-proof".into(),
         Some(Arc::new(FixtureKey)),
@@ -85,7 +97,12 @@ fn front_door_to(
     let mut state = FrontDoorState::new(target, BackendState::Down, Arc::new(auth))
         .with_credential_home(home.to_path_buf());
     state.compare_log = compare_log;
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut config = ConfigEpoch::unpublished();
+    Arc::make_mut(&mut config.active_values).insert(
+        "session_lifecycle.claude_transcript_dir".into(),
+        json!(transcripts),
+    );
+    let (config_publisher, config) = config_channel(config);
     let mut extensions = Extensions::new();
     extensions.insert(TranscriptHost::new(Arc::clone(&pool), home.to_path_buf()));
     state.context = Arc::new(FamilyContext::new(ContextParts {
@@ -1089,7 +1106,14 @@ fn status_cases_match_the_recorded_oracle() -> Result<()> {
                 )
             );
             let archive_existed = archive.try_exists()?;
-            let door = front_door(&gobby_home, pool, RouteBackend::Native)?;
+            let door = front_door_over(
+                &home.join("work"),
+                &gobby_home,
+                pool,
+                RouteBackend::Native,
+                "127.0.0.1:9".parse()?,
+                None,
+            )?;
             let queries = case["queries"].as_array().context("status queries")?;
             let answers = case["expect"]["answers"]
                 .as_array()
@@ -1348,6 +1372,211 @@ fn message_reads_refuse_final_symlinks() -> Result<()> {
                 ("search_session_messages", json!(0), false, false),
             ],
         )
+    );
+    Ok(())
+}
+
+/// Record `path` as the fixture session's transcript.
+#[cfg(unix)]
+async fn record_path(pool: &Pool, path: &Path) -> Result<()> {
+    let path = path.to_str().context("recorded path")?;
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET transcript_path = $2 WHERE id = $1",
+            &[&SESSION, &path],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Archive `text` as the fixture session's transcript.
+#[cfg(unix)]
+fn archive_text(home: &Path, text: &str) -> Result<()> {
+    let archives = home.join("session_transcripts");
+    fs::create_dir_all(&archives)?;
+    write_blocked_gzip(
+        &mut Cursor::new(text.as_bytes()),
+        &archives.join("synthetic-session.jsonl.gz"),
+        65536,
+    )?;
+    Ok(())
+}
+
+/// Coordinator ruling, 2026-12-12: a recorded path outside the transcript folders answers as a
+/// missing file does.
+#[cfg(unix)]
+#[test]
+fn recorded_transcripts_answer_by_their_folder() -> Result<()> {
+    let live = one_message("Synthetic outside.");
+    let archived = one_message("Synthetic archived.");
+    let cases = ["outside", "parent", "linked folder", "hard link"];
+    let (missing, kept) = row_fixture("", async |home, pool, primary, url| {
+        without_disk_discovery(url)?;
+        let root = primary.parent().context("fixture root")?;
+        let outside = home.join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("live.jsonl"), &live)?;
+        std::os::unix::fs::symlink(&outside, root.join("linked"))?;
+        fs::write(outside.join("paired.jsonl"), &live)?;
+        fs::hard_link(outside.join("paired.jsonl"), root.join("paired.jsonl"))?;
+        let paths = [
+            outside.join("live.jsonl"),
+            root.join("../outside/live.jsonl"),
+            root.join("linked/live.jsonl"),
+            root.join("paired.jsonl"),
+        ];
+        let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+        let mut answers = [Vec::new(), Vec::new()];
+        for (index, answers) in answers.iter_mut().enumerate() {
+            if index == 1 {
+                archive_text(home, &archived)?;
+            }
+            for (case, path) in cases.iter().zip(&paths) {
+                record_path(&pool, path).await?;
+                let (_, status) =
+                    response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
+                let (code, body) = request(&door, "GET", SESSION, "transcript").await?;
+                let raw = (code == 200).then(|| String::from_utf8_lossy(&body).into_owned());
+                answers.push((*case, status["availability"].clone(), code, raw));
+            }
+        }
+        let [missing, kept] = answers;
+        Ok((missing, kept))
+    })?;
+    assert_eq!(
+        missing,
+        cases.map(|case| (case, json!("missing"), 404, None))
+    );
+    assert_eq!(
+        kept,
+        cases.map(|case| (case, json!("archive_only"), 200, Some(archived.clone())))
+    );
+    Ok(())
+}
+
+/// Discovery follows a linked project folder, so what it finds is confined too.
+#[cfg(unix)]
+#[test]
+fn discovered_transcripts_answer_by_their_folder() -> Result<()> {
+    let status = row_fixture("", async |home, pool, primary, _| {
+        let root = primary.parent().context("fixture root")?;
+        let outside = home.join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(
+            outside.join("synthetic-session.jsonl"),
+            one_message("Synthetic outside."),
+        )?;
+        std::os::unix::fs::symlink(&outside, root.join("project"))?;
+        fs::remove_file(primary)?;
+        let door = front_door(home, pool, RouteBackend::Native)?;
+        Ok(response_json(request(&door, "GET", SESSION, "transcript/status").await?)?.1)
+    })?;
+    assert_eq!(
+        (&status["live_exists"], &status["availability"]),
+        (&json!(false), &json!("missing"))
+    );
+    Ok(())
+}
+
+/// A refused restore answers as one without an archive does, and leaves nothing behind.
+#[cfg(unix)]
+#[test]
+fn restores_answer_by_their_folder() -> Result<()> {
+    let text = one_message("Synthetic archived.");
+    let refused =
+        recording("sessions_http_restore_transcript_no_file")?["response"]["body"].clone();
+    let cases = ["outside", "parent", "linked folder"];
+    let (http, tools, root_created, created) = row_fixture("", async |home, pool, primary, _| {
+        let root = primary.parent().context("fixture root")?;
+        let outside = home.join("outside");
+        fs::create_dir(&outside)?;
+        std::os::unix::fs::symlink(&outside, root.join("linked"))?;
+        let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+
+        record_path(&pool, &outside.join("new/long.jsonl")).await?;
+        request(&door, "POST", SESSION, "restore-transcript").await?;
+        let root_created = home.join("session_transcripts").try_exists()?;
+
+        archive_text(home, &text)?;
+        let mut http = Vec::new();
+        let mut tools = Vec::new();
+        for (index, (case, folder)) in cases
+            .iter()
+            .zip([
+                outside.clone(),
+                root.join("../outside"),
+                root.join("linked"),
+            ])
+            .enumerate()
+        {
+            // Separate names, so that one case's write cannot refuse the next case.
+            record_path(&pool, &folder.join(format!("http-{index}/long.jsonl"))).await?;
+            let answer =
+                response_json(request(&door, "POST", SESSION, "restore-transcript").await?)?;
+            http.push((*case, answer));
+            record_path(&pool, &folder.join(format!("tool-{index}/long.jsonl"))).await?;
+            let answer = local_tools(home, &pool)?
+                .call(
+                    "gobby-sessions",
+                    "restore_session_transcript",
+                    operator(),
+                    json!({"session_id": SESSION}),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            tools.push((*case, answer));
+        }
+        let created = fs::read_dir(&outside)?.count();
+        Ok((http, tools, root_created, created))
+    })?;
+    assert_eq!(http, cases.map(|case| (case, (404, refused.clone()))));
+    assert_eq!(
+        tools,
+        cases.map(|case| (
+            case,
+            json!({
+                "error": "No archive found or original file still exists",
+                "session_id": SESSION,
+            })
+        ))
+    );
+    assert_eq!((root_created, created), (false, 0));
+    Ok(())
+}
+
+/// Guards, passing before the fix too: a restore creates the missing folders inside a transcript
+/// folder, and an operator's own target may be anywhere (coordinator ruling, 2026-12-12).
+#[cfg(unix)]
+#[test]
+fn an_allowed_restore_creates_its_folders() -> Result<()> {
+    let text = one_message("Synthetic archived.");
+    let (status, inside, tool, chosen) = row_fixture("", async |home, pool, primary, _| {
+        archive_text(home, &text)?;
+        let inside = primary.with_file_name("new").join("deep/long.jsonl");
+        record_path(&pool, &inside).await?;
+        let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+        let (status, _) = request(&door, "POST", SESSION, "restore-transcript").await?;
+        let chosen = home.join("chosen/deep/long.jsonl");
+        let tool = local_tools(home, &pool)?
+            .call(
+                "gobby-sessions",
+                "restore_session_transcript",
+                operator(),
+                json!({"session_id": SESSION, "target_path": chosen}),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok((
+            status,
+            fs::read_to_string(inside)?,
+            tool["status"].clone(),
+            fs::read_to_string(chosen)?,
+        ))
+    })?;
+    assert_eq!(
+        (status, inside, tool, chosen),
+        (200, text.clone(), json!("restored"), text)
     );
     Ok(())
 }
