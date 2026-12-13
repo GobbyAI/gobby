@@ -18,7 +18,7 @@ use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
-use crate::templates::{RenderError, TemplateMode};
+use crate::templates::RenderError;
 
 use super::PassError;
 use super::compiled::{
@@ -224,7 +224,7 @@ pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) context: Vec<ContextPart>,
 }
 
-impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
+impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
     /// One rule through the loop; true when it applied an effect or blocked.
     async fn rule_applies(
         &mut self,
@@ -258,7 +258,7 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
                 {
                     // The replay keeps effect metadata. A later inline gate in a full pass
                     // carries no delivery metadata (evaluation.py:778-783).
-                    gates.push(self.gate(rule, effect, replay)?);
+                    gates.push(self.gate(rule, effect, replay).await?);
                     return Ok(true);
                 }
             }
@@ -284,7 +284,7 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
             }
         }
         if let Some(effect) = deferred {
-            gates.push(self.gate(rule, effect, true)?);
+            gates.push(self.gate(rule, effect, true).await?);
             applied = true;
         } else if let Some((evaluations, started)) = allow_evaluations.zip(started) {
             // Telemetry records evaluated rules even when all effect conditions miss.
@@ -330,14 +330,14 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
 
     /// One rendered denial (evaluation.py:676-684, 778-783, 799-807). `delivery` carries the
     /// effect's acknowledgement, delivery and recovery metadata; a later inline gate has none.
-    fn gate(
-        &self,
+    async fn gate(
+        &mut self,
         rule: &CompiledRule,
         effect: &CompiledEffect,
         delivery: bool,
     ) -> Result<BlockGate, PassError> {
         let mut reason = match &effect.effect.reason {
-            Some(reason) => self.render(reason)?,
+            Some(reason) => self.render(reason).await?,
             None => OMITTED_REASON.to_owned(),
         };
         if let Some(refusal) = &rule.refused {
@@ -402,25 +402,28 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
         &mut self,
         condition: &crate::condition::Condition,
     ) -> Result<Value, ConditionError> {
-        let mut scope = PassScope {
+        condition.evaluate(&mut self.scope()).await
+    }
+
+    fn scope(&mut self) -> PassScope<'_, 'i, 'c, B> {
+        PassScope {
             input: self.input,
             variables: &self.variables,
             reads: self.reads,
-        };
-        condition.evaluate(&mut scope).await
+        }
     }
 
     /// Render a rule template; text without template syntax is returned as is. A render
     /// failure other than a deadline yields the source text, as the rule environment does.
-    pub(super) fn render(&self, source: &str) -> Result<String, PassError> {
+    pub(super) async fn render(&mut self, source: &str) -> Result<String, PassError> {
         if !source.contains("{{") && !source.contains("{%") {
             return Ok(source.to_owned());
         }
         let context = context_map(self.input, &self.variables);
-        match self
-            .rules
-            .templates()
-            .render(TemplateMode::Rule, source, &context)
+        let templates = self.rules.shared_templates();
+        match templates
+            .render_rule_with_scope(source, context, &mut self.scope())
+            .await
         {
             Ok(text) => Ok(text),
             Err(RenderError::DeadlineExceeded) => Err(PassError::DeadlineExceeded),

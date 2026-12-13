@@ -50,7 +50,7 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
                 let Some(template) = &effect.template else {
                     return Ok(false);
                 };
-                let text = self.render(template)?;
+                let text = self.render(template).await?;
                 if text.trim().is_empty() {
                     return Ok(false);
                 }
@@ -61,12 +61,12 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
                 let Some(template) = &effect.template else {
                     return Ok(false);
                 };
-                self.response.display_content = Some(self.render(template)?);
+                self.response.display_content = Some(self.render(template).await?);
                 Ok(true)
             }
             EffectType::RewriteInput => {
                 if let Some(updates) = &effect.input_updates {
-                    self.rewrite_input(updates)?;
+                    self.rewrite_input(updates).await?;
                 }
                 self.response.auto_approve |= effect.auto_approve;
                 Ok(true)
@@ -76,12 +76,12 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
                     self.response.permission_decision = effect.permission_decision;
                 }
                 if let Some(updates) = &effect.input_updates {
-                    self.rewrite_input(updates)?;
+                    self.rewrite_input(updates).await?;
                 }
                 if let Some(permissions) = &effect.updated_permissions {
                     let mut rendered = Vec::with_capacity(permissions.len());
                     for permission in permissions {
-                        rendered.push(self.render_map(permission)?);
+                        rendered.push(self.render_map(permission).await?);
                     }
                     self.response.updated_permissions = Some(rendered);
                 }
@@ -94,7 +94,7 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
             EffectType::SetWatchPaths => {
                 let mut paths = Vec::new();
                 for path in effect.watch_paths.iter().flatten() {
-                    paths.push(self.render(path)?);
+                    paths.push(self.render(path).await?);
                 }
                 self.response.watch_paths = Some(paths);
                 Ok(true)
@@ -103,16 +103,16 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
                 let Some(path) = &effect.worktree_path else {
                     return Ok(false);
                 };
-                self.response.worktree_path = Some(self.render(path)?);
+                self.response.worktree_path = Some(self.render(path).await?);
                 Ok(true)
             }
             EffectType::SetElicitation => {
                 self.response.elicitation_action = effect.elicitation_action;
                 if let Some(content) = &effect.elicitation_content {
-                    self.response.elicitation_content = Some(self.render_map(content)?);
+                    self.response.elicitation_content = Some(self.render_map(content).await?);
                 }
                 if let Some(error) = &effect.elicitation_error {
-                    self.response.elicitation_error = Some(self.render(error)?);
+                    self.response.elicitation_error = Some(self.render(error).await?);
                 }
                 Ok(true)
             }
@@ -131,7 +131,7 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
             return Ok(false);
         };
         let value = match &effect.value {
-            Json::String(text) if text.contains("{{") => coerce(self.render(text)?),
+            Json::String(text) if text.contains("{{") => coerce(self.render(text).await?),
             Json::String(text) if EXPRESSION_MARKERS.iter().any(|mark| text.contains(mark)) => {
                 match self.expression(text).await? {
                     Some(value) => value,
@@ -147,8 +147,8 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
 
     /// `modified_input = {**base, **provider_native_input_updates(raw, updates)}`, where the
     /// base is the input an earlier effect already rewrote, else the event's tool input.
-    fn rewrite_input(&mut self, updates: &Map<String, Json>) -> Result<(), PassError> {
-        let updates = self.render_map(updates)?;
+    async fn rewrite_input(&mut self, updates: &Map<String, Json>) -> Result<(), PassError> {
+        let updates = self.render_map(updates).await?;
         let data = self.data();
         let raw = data
             .get("_raw_tool_input")
@@ -163,24 +163,28 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, B> {
         Ok(())
     }
 
-    fn render_map(&self, map: &Map<String, Json>) -> Result<Map<String, Json>, PassError> {
+    async fn render_map(
+        &mut self,
+        map: &Map<String, Json>,
+    ) -> Result<Map<String, Json>, PassError> {
         let mut rendered = Map::with_capacity(map.len());
         for (key, value) in map {
-            rendered.insert(key.clone(), self.render_value(value)?);
+            rendered.insert(key.clone(), self.render_value(value).await?);
         }
         Ok(rendered)
     }
 
-    fn render_value(&self, value: &Json) -> Result<Json, PassError> {
+    async fn render_value(&mut self, value: &Json) -> Result<Json, PassError> {
         Ok(match value {
-            Json::String(text) => Json::String(self.render(text)?),
-            Json::Array(items) => Json::Array(
-                items
-                    .iter()
-                    .map(|item| self.render_value(item))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Json::Object(map) => Json::Object(self.render_map(map)?),
+            Json::String(text) => Json::String(self.render(text).await?),
+            Json::Array(items) => {
+                let mut rendered = Vec::with_capacity(items.len());
+                for item in items {
+                    rendered.push(Box::pin(self.render_value(item)).await?);
+                }
+                Json::Array(rendered)
+            }
+            Json::Object(map) => Json::Object(Box::pin(self.render_map(map)).await?),
             other => other.clone(),
         })
     }
