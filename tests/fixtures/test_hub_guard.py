@@ -155,13 +155,18 @@ def test_the_admitted_ports_are_exactly_the_vector_files_test_hub_ports() -> Non
     assert admitted == _DOCUMENT["test_hub_ports"]
 
 
-@pytest.mark.parametrize("port", [60891, 60894])
-def test_a_port_beside_the_pair_is_refused_naming_both_ports(port: int) -> None:
+@pytest.mark.parametrize("port", [60894, 60895])
+def test_third_and_fourth_test_hub_ports_are_admitted(port: int) -> None:
+    assert _admitted(port) is True
+
+
+@pytest.mark.parametrize("port", [60891, 60896])
+def test_adjacent_ports_are_refused_with_the_test_hub_range(port: int) -> None:
     with pytest.raises(HubGuardError) as refusal:
         check_test_hub(_test_hub_url_on(port), {})
     assert (refusal.value.rule, refusal.value.detail) == (
         "R3",
-        "DATABASE_URL must use port 60892 or 60893",
+        "DATABASE_URL must use a port from 60892 to 60895",
     )
 
 
@@ -270,7 +275,7 @@ def test_sweep_keeps_a_database_whose_pid_is_alive() -> None:
 _LIVE_HUB_URL = "postgresql://gobby:gobby@localhost:60891/gobby"
 # Refused by R3 (wrong port), and never the live hub: the live coordinates stay out of
 # the pytest process's environment, even for a test that only exercises a refusal.
-_REFUSED_URL = "postgresql://gobby_test:gobby_test@127.0.0.1:60894/gobby_test"
+_REFUSED_URL = "postgresql://gobby_test:gobby_test@127.0.0.1:60896/gobby_test"
 _OVERRIDE = "GOBBY_ALLOW_WORKTREE_DAEMON"
 _GUARD_AMBIENT = ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "GOBBY_HUB_REHEARSAL_PROFILE")
 
