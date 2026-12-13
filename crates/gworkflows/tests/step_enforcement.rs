@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use driver_cases::event;
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::variables::StepInstanceMutation;
@@ -31,6 +32,8 @@ use gobby_workflows::engine::lifecycle::{
 use gobby_workflows::engine::pass::{HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEventType, SessionSource};
+use gobby_workflows::seams::memory::ScriptedCheckout;
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use step_state_fixtures::seed_step_fixture;
 use support::{fixture_pool, fixture_runtime, migrated_database};
@@ -312,7 +315,7 @@ impl Hub {
 
     async fn check_as(&self, session_id: Option<Uuid>, call: (&str, Value)) -> Answer {
         self.judge(session_id, call, async |input| {
-            self.enforcement.step(input).await
+            self.enforcement.step(input, None).await
         })
         .await
     }
@@ -685,6 +688,28 @@ fn handler_writes_are_stored_and_answered() {
                 written("seen"),
             ]
         );
+    });
+}
+
+/// The step check hands a handler's condition the checkout helpers it was lent.
+#[test]
+fn handler_condition_reads_the_lent_checkout() {
+    with_hub(async |hub| {
+        let handlers = json!([{"name": "polish", "on_mcp_before": [
+            {"server": "relay", "tool": "keep", "variable": "hue", "value": "red",
+             "when": "write_paths_match({}, {'file_path': 'docs/a.md'}, '/synthetic/work/docs/.*')"},
+        ]}]);
+        hub.on_step("polish", json!({}), handlers).await;
+        let local = LocalCheckout::default();
+        let mut node = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, "/synthetic/work", &local, &mut node);
+        let call = proxied("relay:keep", json!({}));
+        let answer = hub
+            .judge(Some(SESSION), call, async |input| {
+                hub.enforcement.step(input, Some(&mut reads)).await
+            })
+            .await;
+        assert_eq!(answer, admitted(json!({"hue": "red"})));
     });
 }
 

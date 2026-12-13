@@ -80,6 +80,31 @@ pub trait HelperHost: Send + Sync {
     ) -> HelperFuture<'a>;
 }
 
+/// The helpers that read the delivery's checkout, lent to a step handler's `when`.
+pub trait CheckoutHelpers: Send {
+    /// `project_id` is the project the caller verified, and `variables` the handler's, with the
+    /// writes so far.
+    fn call(
+        &mut self,
+        project_id: Option<Uuid>,
+        variables: &Map<String, Json>,
+        name: &str,
+        args: Args,
+    ) -> Result<Value, HelperError>;
+}
+
+impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
+    fn call(
+        &mut self,
+        _project_id: Option<Uuid>,
+        _variables: &Map<String, Json>,
+        _name: &str,
+        _args: Args,
+    ) -> Result<Value, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+}
+
 /// One event's verified inputs.
 pub struct PassInput<'a> {
     pub event: RuleTriggerEvent,

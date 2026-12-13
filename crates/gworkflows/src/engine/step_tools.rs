@@ -20,7 +20,7 @@ use super::driver::{DriverError, PassProject};
 use super::lifecycle::{
     DenialRecord, EnforcementDenial, EnforcementInput, is_gobby_call_tool, truthy,
 };
-use super::pass::{GATE_HEADER, HelperHost};
+use super::pass::{CheckoutHelpers, GATE_HEADER, HelperHost};
 use super::skill_loading::refusal_text;
 use super::step_handlers;
 
@@ -232,10 +232,11 @@ pub enum StepOutcome {
 }
 
 /// Check one call against the session's active step. `host` answers the rule helpers that a
-/// before-call handler's `when` names.
+/// before-call handler's `when` names, and `checkout` those that read the delivery's checkout.
 pub async fn check(
     queries: &mut (impl StepQueries + ?Sized),
     host: &dyn HelperHost,
+    _checkout: Option<&mut dyn CheckoutHelpers>,
     input: EnforcementInput<'_>,
     step: &ActiveStep,
 ) -> Result<StepOutcome, DriverError> {
