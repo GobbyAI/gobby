@@ -840,7 +840,6 @@ fn a_node_delivery_never_binds_a_hub_owned_session() -> Result<()> {
     Ok(())
 }
 
-/// Declared pin: the driver-not-called assert passes in red; the outcome assert fails first.
 /// Python's `find_active_by_external_id` (storage/sessions/_discovery.py:74-103) passes over
 /// an ended session, however recent.
 #[test]
@@ -870,6 +869,7 @@ fn a_live_session_names_the_project_over_a_newer_ended_one() -> Result<()> {
     Ok(())
 }
 
+/// Declared pin: the driver-not-called assert passes in red; the outcome assert fails first.
 #[test]
 fn a_skipped_project_allows_without_the_pass() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;

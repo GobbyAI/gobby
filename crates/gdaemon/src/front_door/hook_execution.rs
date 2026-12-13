@@ -506,8 +506,7 @@ impl HookProjectReads for BindingReads<'_> {
         Box::pin(async { None })
     }
 
-    /// Python's `find_active_by_external_id`, without its live-status filter until a
-    /// session reader carries it.
+    /// Python's `find_active_by_external_id`: an ended session names no project here.
     fn active_session<'a>(
         &'a self,
         external_id: &'a str,
@@ -516,7 +515,7 @@ impl HookProjectReads for BindingReads<'_> {
         Box::pin(async move {
             let row = self
                 .rows
-                .find_by_external_id_any_project(external_id, source, Some("terminal"))
+                .find_active_by_external_id(external_id, source, "terminal")
                 .await;
             owned(row.ok().flatten())
         })
