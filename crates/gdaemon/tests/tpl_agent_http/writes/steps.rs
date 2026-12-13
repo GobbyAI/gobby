@@ -18,16 +18,16 @@ use super::{
 use crate::common;
 
 /// The recorded step program, as a create request carries it.
-const STEP_REQUEST: &str = r#"{"steps": [{"name": "begin", "transitions": [{"to": "finish", "when": "variables.get('ready')"}]}, {"name": "finish"}], "exit_condition": "current_step == 'finish'"}"#;
+pub(super) const STEP_REQUEST: &str = r#"{"steps": [{"name": "begin", "transitions": [{"to": "finish", "when": "variables.get('ready')"}]}, {"name": "finish"}], "exit_condition": "current_step == 'finish'"}"#;
 
 /// The recorded child's `steps_json` in the database's key order: the stored text, and the
 /// steps Python's `json.dumps` writes into the answer.
-const STEPS_TEXT: &str = r#"[{"idle": false, "name": "begin", "on_exit": [], "on_enter": [], "exit_when": null, "description": null, "transitions": [{"to": "finish", "when": "variables.get('ready')", "on_transition": []}], "on_mcp_error": [], "allowed_tools": "all", "blocked_tools": [], "on_mcp_before": [], "on_mcp_success": [], "status_message": null, "mcp_error_policy": null, "allowed_mcp_tools": "all", "blocked_mcp_tools": []}, {"idle": false, "name": "finish", "on_exit": [], "on_enter": [], "exit_when": null, "description": null, "transitions": [], "on_mcp_error": [], "allowed_tools": "all", "blocked_tools": [], "on_mcp_before": [], "on_mcp_success": [], "status_message": null, "mcp_error_policy": null, "allowed_mcp_tools": "all", "blocked_mcp_tools": []}]"#;
+pub(super) const STEPS_TEXT: &str = r#"[{"idle": false, "name": "begin", "on_exit": [], "on_enter": [], "exit_when": null, "description": null, "transitions": [{"to": "finish", "when": "variables.get('ready')", "on_transition": []}], "on_mcp_error": [], "allowed_tools": "all", "blocked_tools": [], "on_mcp_before": [], "on_mcp_success": [], "status_message": null, "mcp_error_policy": null, "allowed_mcp_tools": "all", "blocked_mcp_tools": []}, {"idle": false, "name": "finish", "on_exit": [], "on_enter": [], "exit_when": null, "description": null, "transitions": [], "on_mcp_error": [], "allowed_tools": "all", "blocked_tools": [], "on_mcp_before": [], "on_mcp_success": [], "status_message": null, "mcp_error_policy": null, "allowed_mcp_tools": "all", "blocked_mcp_tools": []}]"#;
 
-const EXIT: &str = "current_step == 'finish'";
+pub(super) const EXIT: &str = "current_step == 'finish'";
 
 /// A child row seeded beside the restorable seed.
-const SEEDED_CHILD: &str = "73000000-0000-4000-8000-000000000001";
+pub(super) const SEEDED_CHILD: &str = "73000000-0000-4000-8000-000000000001";
 
 /// The answer's body text: the stored parent text with the read-back child appended last
 /// (`agents.py:263-268`).
@@ -41,16 +41,16 @@ fn with_steps(parent: &str) -> String {
 
 /// A stored `agent_step_workflows` row.
 #[derive(Debug, PartialEq)]
-struct Child {
-    id: String,
-    steps: String,
-    variables: String,
-    exit_condition: Option<String>,
+pub(super) struct Child {
+    pub(super) id: String,
+    pub(super) steps: String,
+    pub(super) variables: String,
+    pub(super) exit_condition: Option<String>,
 }
 
 impl Writes {
     /// The `agent_step_workflows` definition revision; zero before the first write.
-    async fn steps_revision(&self) -> i64 {
+    pub(super) async fn steps_revision(&self) -> i64 {
         self.client
             .query_one(
                 "SELECT COALESCE((SELECT revision::bigint FROM definition_revisions
@@ -63,7 +63,7 @@ impl Writes {
     }
 
     /// The child rows of definition `id`.
-    async fn children(&self, id: &str) -> Vec<Child> {
+    pub(super) async fn children(&self, id: &str) -> Vec<Child> {
         self.client
             .query(
                 "SELECT id::text, steps_json::text, variables_json::text, exit_condition
@@ -83,7 +83,7 @@ impl Writes {
     }
 
     /// Seeds the recorded child under definition `parent`.
-    async fn seed_child(&self, id: &str, parent: &str) {
+    pub(super) async fn seed_child(&self, id: &str, parent: &str) {
         self.client
             .execute(
                 "INSERT INTO agent_step_workflows

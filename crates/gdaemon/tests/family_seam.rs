@@ -1661,6 +1661,14 @@ fn serve_builds_families_through_the_registry_and_shares_the_pool() {
     }
 }
 
+/// A source check: no test can read the context a running serve builds.
+#[test]
+fn serve_binds_the_production_codex_observations_once() {
+    let serve = production_text(include_str!("../src/serve.rs"));
+
+    assert_eq!(serve.matches("session_codex_observations(").count(), 1);
+}
+
 #[test]
 fn worker_form_binds_before_the_supervisor_runs_the_phases() {
     let serve = production_text(include_str!("../src/serve.rs"));

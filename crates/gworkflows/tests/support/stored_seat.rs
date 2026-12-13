@@ -124,7 +124,7 @@ impl StepQueries for StoredSeat {
         project: &'a str,
     ) -> QueryFuture<'a, Option<String>> {
         let found = (project == "harbor" || project == PROJECT.to_string())
-            && matches!(reference, "#7" | "7" | "3.7");
+            && matches!(reference, "#7" | "7" | "3.7" | "harbor#7");
         self.answer("task_id", found.then(|| TASK.to_string()))
     }
 }

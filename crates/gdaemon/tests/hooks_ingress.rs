@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -197,6 +198,7 @@ impl Home {
         }
         let break_glass = path.join("break_glass");
         std::fs::write(&break_glass, BREAK_GLASS.as_str()).expect("the break-glass credential");
+        #[cfg(unix)]
         std::fs::set_permissions(&break_glass, std::fs::Permissions::from_mode(0o600))
             .expect("an owner-only break-glass file");
         write_capability_signing_key(&path, &SIGNING_KEY).expect("the capability signing key");

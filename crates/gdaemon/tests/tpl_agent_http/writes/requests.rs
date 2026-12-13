@@ -127,7 +127,8 @@ const CONVERTED: &str = r#"[
     ["timeout", true, 1.0],
     ["reasoning_effort", " High ", "high"],
     ["reasoning_effort", 5, "5"],
-    ["reasoning_effort", true, "true"]
+    ["reasoning_effort", true, "true"],
+    ["reasoning_effort", [" High ", 5, true, null], "[' high ', 5, true, none]"]
 ]"#;
 
 /// What one refused create did: its body, status, `detail`, the `agents` revision after it
