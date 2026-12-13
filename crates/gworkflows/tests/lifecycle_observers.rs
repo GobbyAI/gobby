@@ -8,6 +8,8 @@ pub mod lifecycle_fixtures;
 pub mod lifecycle_rewrite;
 #[path = "support/observer_reads.rs"]
 pub mod observer_reads;
+#[path = "support/step_verdict.rs"]
+mod step_verdict;
 
 use std::sync::Arc;
 

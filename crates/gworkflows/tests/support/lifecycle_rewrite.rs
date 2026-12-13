@@ -10,6 +10,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_workflows::definitions::{Delivery, RuleDefinitionBody};
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
 use gobby_workflows::engine::pass::{BlockGate, DeferredProxyHook, Outcome, PassOutcome};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -18,7 +19,8 @@ use crate::driver_cases::{DriverLifecycle, LifecycleContext, PassMode, PassRunne
 use crate::lifecycle_fixtures::{Observers, ScriptedObservers, hook};
 
 pub use gobby_workflows::engine::lifecycle::{
-    NativeLifecycle, ProcessIdentity, ProxyHooks, ProxyResult, ToolEnforcement,
+    DenialRecord, EnforcementDenial, EnforcementInput, NativeLifecycle, ProcessIdentity,
+    ProxyHooks, ProxyResult, StepVerdict, ToolEnforcement,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,43 +59,41 @@ fn tool_input(data: &Map<String, Value>) -> Value {
 impl ToolEnforcement for RecordingEnforcement {
     fn agent<'a>(
         &'a self,
-        data: &'a Map<String, Value>,
-        _variables: &'a Map<String, Value>,
+        input: EnforcementInput<'a>,
         base_merge_write: bool,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>> {
+    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>> {
         Box::pin(async move {
             self.calls
                 .lock()
                 .expect("fixture enforcement calls")
                 .push(EnforcementCall::Agent {
-                    tool_input: tool_input(data),
+                    tool_input: tool_input(input.data),
                     base_merge_write,
                 });
             let listed = matches!(
-                data.get("tool_name").and_then(Value::as_str),
+                input.data.get("tool_name").and_then(Value::as_str),
                 Some("Edit" | "Write")
             );
-            Ok((listed && !base_merge_write).then(|| HookResponse {
-                decision: HookDecision::Block,
-                reason: Some(ENFORCEMENT_REASON.into()),
-                ..Default::default()
+            Ok((listed && !base_merge_write).then(|| EnforcementDenial {
+                rule_name: "fixture-enforcement",
+                reason: ENFORCEMENT_REASON.into(),
+                record: DenialRecord::default(),
             }))
         })
     }
 
     fn step<'a>(
         &'a self,
-        data: &'a Map<String, Value>,
-        _variables: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>> {
+        input: EnforcementInput<'a>,
+    ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
         Box::pin(async move {
             self.calls
                 .lock()
                 .expect("fixture enforcement calls")
                 .push(EnforcementCall::Step {
-                    tool_input: tool_input(data),
+                    tool_input: tool_input(input.data),
                 });
-            Ok(None)
+            Ok(StepVerdict::default())
         })
     }
 }
@@ -148,18 +148,19 @@ pub struct PassCall {
     pub tool_input: Value,
 }
 
-/// Returns its scripted results in call order and records each call's mode and input.
+/// Returns its scripted results in call order and records each call's mode, input and variables.
 #[derive(Default)]
 pub struct ScriptedPasses {
     pub results: VecDeque<PassOutcome>,
     pub calls: Vec<PassCall>,
+    pub variables: Vec<Map<String, Value>>,
 }
 
 impl ScriptedPasses {
     pub fn new(results: impl IntoIterator<Item = PassOutcome>) -> Self {
         Self {
             results: results.into_iter().collect(),
-            calls: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -169,11 +170,12 @@ impl PassRunner for ScriptedPasses {
         &'a mut self,
         _triggers: &'a [gobby_workflows::definitions::RuleTriggerEvent],
         data: &'a Map<String, Value>,
-        _variables: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
         _facts: &'a Map<String, Value>,
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
+            self.variables.push(variables.clone());
             self.calls.push(PassCall {
                 mode,
                 tool_input: tool_input(data),
@@ -281,19 +283,17 @@ struct AdmitAll;
 impl ToolEnforcement for AdmitAll {
     fn agent<'a>(
         &'a self,
-        _data: &'a Map<String, Value>,
-        _variables: &'a Map<String, Value>,
+        _input: EnforcementInput<'a>,
         _base_merge_write: bool,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>> {
+    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>> {
         Box::pin(async { Ok(None) })
     }
 
     fn step<'a>(
         &'a self,
-        _data: &'a Map<String, Value>,
-        _variables: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>> {
-        Box::pin(async { Ok(None) })
+        _input: EnforcementInput<'a>,
+    ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
+        Box::pin(async { Ok(StepVerdict::default()) })
     }
 }
 
@@ -343,6 +343,7 @@ pub async fn run_event(
                 event: &event,
                 session_id: Some(Uuid::from_u128(502)),
                 project: PassProject::GlobalOnly,
+                tool_classes: &ToolClassPolicy::default(),
                 variables,
                 can_rewrite_input: true,
                 is_spawned_agent: false,
