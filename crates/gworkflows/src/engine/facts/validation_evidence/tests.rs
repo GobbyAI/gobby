@@ -347,3 +347,5 @@ fn validation_evidence_matches_python_and_documented_differences() {
 }
 
 mod codex;
+
+mod background;

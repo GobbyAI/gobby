@@ -83,6 +83,19 @@ impl RunAssembly<'_> {
         self.order += 1;
         match record {
             TranscriptRecord::Message(message) => {
+                if matches!(self.source, CliFormat::Claude) {
+                    let pending = message
+                        .tool_use_id
+                        .as_deref()
+                        .and_then(|id| self.pending.get(id));
+                    background::recover_background(
+                        &mut self.runs,
+                        &message,
+                        pending,
+                        at,
+                        self.order,
+                    );
+                }
                 match (message.content_type.as_str(), message.tool_use_id) {
                     ("tool_use", Some(id)) if !id.is_empty() => {
                         self.begin(
@@ -101,7 +114,7 @@ impl RunAssembly<'_> {
                                 ),
                                 ("raw_json".into(), Value::Object(message.raw_json)),
                             ]));
-                            self.record_run(&pending, &result, at);
+                            self.record_run(&id, &pending, &result, at);
                         }
                     }
                     _ => {}
@@ -123,7 +136,7 @@ impl RunAssembly<'_> {
                             } else {
                                 event.result.unwrap_or(Value::Null)
                             };
-                        self.record_run(&pending, &result, at);
+                        self.record_run(&id, &pending, &result, at);
                     }
                 }
                 _ => {}
@@ -148,7 +161,13 @@ impl RunAssembly<'_> {
         );
     }
 
-    fn record_run(&mut self, pending: &PendingCall, result: &Value, completed_at: OffsetDateTime) {
+    fn record_run(
+        &mut self,
+        call_id: &str,
+        pending: &PendingCall,
+        result: &Value,
+        completed_at: OffsetDateTime,
+    ) {
         // The landed outcome extractor resolves an incomplete walk as Unknown or Failure.
         let source = matches!(self.source, CliFormat::Claude).then_some("claude");
         if tool_execution(result, source) == ToolExecution::Unexecuted
@@ -163,7 +182,10 @@ impl RunAssembly<'_> {
         else {
             return;
         };
-        let run = self.build_run(command, pending.started_at, completed_at, result, result);
+        let mut run = self.build_run(command, pending.started_at, completed_at, result, result);
+        if matches!(self.source, CliFormat::Claude) {
+            background::bind_background(&mut run, pending, call_id);
+        }
         self.push_run(run, result);
     }
 
@@ -377,6 +399,7 @@ pub(super) fn derive_latest_turn_evidence(
     })
 }
 
+mod background;
 mod codex_outcomes;
 
 #[cfg(test)]
