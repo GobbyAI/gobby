@@ -12,6 +12,7 @@ mod effects;
 pub mod enforcement;
 pub mod enforcement_completion;
 pub mod external_commands;
+mod git_lone_command;
 pub mod lifecycle;
 pub mod native_driver;
 pub mod observers;

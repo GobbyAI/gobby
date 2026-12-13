@@ -77,7 +77,7 @@ pub(super) type RecoveryFuture = Pin<Box<dyn Future<Output = Recovery> + 'static
 fn attach_refusal_is_transient(code: &str) -> bool {
     matches!(
         code,
-        "host_not_ready" | "host_open_timeout" | "proxy_start_timeout"
+        "capacity" | "host_not_ready" | "host_open_timeout" | "proxy_start_timeout"
     )
 }
 
@@ -151,6 +151,10 @@ impl Workspace<LiveDaemon> {
                 }
             }
             Err(FrameError::Finalized { .. }) => self.retire_pane_attachment(pane_id),
+            Err(FrameError::AttachRefused { code }) if code == "capacity" => {
+                self.defer_capacity_attach(pane_id);
+                return true;
+            }
             Err(error) => {
                 promotion::log_direct_fallback(&self.panes[&pane_id], &error.to_string());
                 return false;
@@ -223,6 +227,29 @@ impl Workspace<LiveDaemon> {
             pane.defer_attach(code, &error.to_string(), tokio::time::Instant::now());
         } else {
             pane.refuse_attach(code, &error.to_string());
+        }
+    }
+
+    pub(super) fn defer_capacity_attach(&mut self, pane_id: PaneId) {
+        let generation = self.daemon.generation();
+        let pane = self.panes.get_mut(&pane_id).expect("pane exists");
+        let attachment = pane.attachment_id().to_owned();
+        let release = if attachment.is_empty() {
+            None
+        } else {
+            let current = pane.attached_generation() == Some(generation);
+            pane.retire_attachment(&attachment, None);
+            current.then(|| pane.terminal_id.clone())
+        };
+        pane.defer_attach(
+            "capacity",
+            "terminal host attachment capacity is full",
+            tokio::time::Instant::now(),
+        );
+        self.clear_fallback_flight(pane_id);
+        self.attached_generation.remove(&pane_id);
+        if let Some(terminal_id) = release {
+            self.release_attachment(&terminal_id, &attachment);
         }
     }
 
@@ -467,14 +494,20 @@ async fn request_direct_source(
     match connect_direct_reply(gobby_home, &reply).await {
         Ok((locator, source)) => Ok((reply, attachment, locator, source)),
         Err(error) => {
-            daemon
+            let cleanup = daemon
                 .notify(json!({
                     "type": "terminal_detach",
                     "request_id": uuid::Uuid::new_v4().to_string(),
                     "terminal_id": terminal_id,
                     "attachment_id": attachment,
                 }))
-                .await?;
+                .await;
+            if let Err(cleanup_error) = cleanup {
+                if !matches!(&error, FrameError::AttachRefused { code } if code == "capacity") {
+                    return Err(cleanup_error.into());
+                }
+                tracing::debug!(error = %cleanup_error, "releasing the refused direct attachment failed");
+            }
             Err(error)
         }
     }
@@ -497,6 +530,11 @@ async fn request_direct_attachment(
         }))
         .await?;
     if reply.get("success").and_then(Value::as_bool) != Some(true) {
+        if reply.get("code").and_then(Value::as_str) == Some("capacity") {
+            return Err(FrameError::AttachRefused {
+                code: "capacity".into(),
+            });
+        }
         return Err(FrameError::Protocol(
             reply
                 .get("reason")

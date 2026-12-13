@@ -16,7 +16,7 @@ use super::{
 };
 use crate::control::{ControlError, Snapshot};
 use crate::frames::{
-    ClientMessage, FrameClient, FrameError, RenderEncoding, encode_frame, recv_raw,
+    ClientMessage, FrameClient, FrameError, RenderEncoding, ServerMessage, encode_frame, recv_raw,
 };
 use crate::host::{HostOptions, READY_DEADLINE, dial_control, open_control};
 use crate::repository::{State, Terminal};
@@ -24,7 +24,7 @@ use crate::write::BoxFuture;
 
 /// `PROXY_FRAME_OPEN_SECONDS` in Python's `terminal_ws.py`.
 const FRAME_OPEN_DEADLINE: Duration = Duration::from_secs(1);
-/// `PROXY_START_SECONDS` in Python's `terminal_ws.py`.
+/// Budget for starting the native frame stream, including host acknowledgement.
 const FRAME_START_DEADLINE: Duration = Duration::from_secs(1);
 /// The size a frame connection declares before its viewer reports one.
 const INITIAL_COLS: u16 = 80;
@@ -107,7 +107,6 @@ impl HostAttach {
         timeout(FRAME_START_DEADLINE, self.start(stream, locator, encoding))
             .await
             .map_err(|_| AttachFailure::ProxyStartTimeout)?
-            .ok_or(AttachFailure::ProxyStartFailed)
     }
 
     async fn start(
@@ -115,14 +114,15 @@ impl HostAttach {
         stream: UnixStream,
         locator: &Locator,
         encoding: RenderEncoding,
-    ) -> Option<Box<dyn FrameStream>> {
-        let home = self.options.gobby_home.clone()?;
+    ) -> Result<Box<dyn FrameStream>, AttachFailure> {
+        let failed = AttachFailure::ProxyStartFailed;
+        let home = self.options.gobby_home.clone().ok_or(failed)?;
         // Read for each connection, because a login replaces it.
         let token =
             tokio::task::spawn_blocking(move || gobby_core::local_token::read_api_key_at(&home))
                 .await
-                .ok()?
-                .ok()?;
+                .map_err(|_| failed)?
+                .map_err(|_| failed)?;
         let mut client = FrameClient::new(stream);
         client
             .handshake(
@@ -133,16 +133,27 @@ impl HostAttach {
                 INITIAL_ROWS,
             )
             .await
-            .ok()?;
+            .map_err(|_| failed)?;
+        let host_terminal_id = locator.host_terminal_id.as_deref().unwrap_or_default();
         client
             .send(&ClientMessage::AttachTerminal {
-                host_terminal_id: locator.host_terminal_id.clone().unwrap_or_default(),
+                host_terminal_id: host_terminal_id.to_owned(),
                 reservation_id: None,
             })
             .await
-            .ok()?;
+            .map_err(|_| failed)?;
+        match client.recv().await.map_err(|_| failed)? {
+            ServerMessage::Attached {
+                host_terminal_id: acknowledged,
+                ..
+            } if acknowledged == host_terminal_id => {}
+            ServerMessage::Error { code, .. } if code == "capacity" => {
+                return Err(AttachFailure::HostCapacity);
+            }
+            _ => return Err(failed),
+        }
         let (reader, writer) = client.into_inner().into_split();
-        Some(Box::new(HostStream {
+        Ok(Box::new(HostStream {
             reader,
             writer: Arc::new(HostWriter(Mutex::new(Some(writer)))),
         }))

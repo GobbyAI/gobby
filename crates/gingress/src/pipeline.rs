@@ -14,6 +14,7 @@ mod tests;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DispatchError {
     SeamUnavailable,
+    CallerScopeRefused,
     Handler(crate::seams::HandlerError),
     Rule(gobby_workflows::engine::driver::DriverError),
     ProjectUnavailable {
@@ -35,6 +36,7 @@ impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SeamUnavailable => f.write_str("hook dispatch seam unavailable"),
+            Self::CallerScopeRefused => f.write_str("hook caller scope refused"),
             Self::Handler(error) => std::fmt::Display::fmt(error, f),
             Self::Rule(error) => write!(f, "rule driver: {error:?}"),
             Self::ProjectUnavailable { reason } | Self::ManagedRunRetryable { reason } => {

@@ -3,6 +3,7 @@
 
 use super::latch::{CheckoutReadCode, CheckoutReadError, CheckoutReadUnavailable, LatchedReads};
 use super::local_checkout::{LocalCheckout, PrefixRead};
+use crate::condition::helpers::definition_pins::MAX_SOURCE_BYTES;
 use crate::normalize::pyre::py_strip;
 use gobby_core::deployment::LinkUnresolved;
 use gobby_core::git_child::{GitChildError, GitOutput};
@@ -101,6 +102,7 @@ enum Checkout<'a, B: NodeCheckoutBackend> {
 
 pub struct CheckoutReads<'a, B: NodeCheckoutBackend> {
     checkout: Checkout<'a, B>,
+    delivery_cwd: &'a str,
 }
 
 impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
@@ -116,7 +118,58 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
                 Checkout::Remote(LatchedReads::new(machine_id, delivery_cwd, backend))
             }
         };
-        Self { checkout }
+        Self {
+            checkout,
+            delivery_cwd,
+        }
+    }
+
+    pub(crate) fn delivery_cwd(&self) -> Option<&'a str> {
+        Path::new(self.delivery_cwd)
+            .is_absolute()
+            .then_some(self.delivery_cwd)
+    }
+
+    /// Match the checkout's reported project to the admission's project before using its root.
+    pub(crate) fn admitted_project_root(
+        &mut self,
+        project: Uuid,
+    ) -> Result<Option<PathBuf>, CheckoutReadError> {
+        let Some(cwd) = self.delivery_cwd() else {
+            return Ok(None);
+        };
+        match &mut self.checkout {
+            Checkout::Local(local) => Ok(local
+                .project_root(Path::new(cwd))
+                .map_err(unresolved_link)?
+                .filter(|root| {
+                    let Some((_, bytes)) =
+                        local.read_prefix(".gobby/project.json", Some(root), MAX_SOURCE_BYTES + 1)
+                    else {
+                        return false;
+                    };
+                    bytes.len() <= MAX_SOURCE_BYTES
+                        && serde_json::from_slice::<serde_json::Value>(&bytes)
+                            .ok()
+                            .and_then(|marker| Uuid::parse_str(marker.get("id")?.as_str()?).ok())
+                            == Some(project)
+                })),
+            Checkout::Remote(node) => {
+                let facts = node.path_facts(None, &[], None)?;
+                let root = PathBuf::from(facts.root);
+                Ok(
+                    (root.is_absolute()
+                        && Uuid::parse_str(&facts.project_id).ok() == Some(project))
+                    .then_some(root),
+                )
+            }
+        }
+    }
+
+    pub(crate) fn hub_home(&self) -> Result<Option<PathBuf>, CheckoutReadError> {
+        LocalCheckout::default()
+            .resolve_tool_path("~", None)
+            .map_err(unresolved_link)
     }
 
     /// Node facts for `paths`; a hub-local delivery has none (`_require_node_delivery`).

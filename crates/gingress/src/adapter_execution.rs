@@ -1,0 +1,137 @@
+//! Adapter execution port: the door hands one admitted delivery to its CLI adapter.
+//!
+//! The binding owns the adapter work and everything behind it, the rule pass included
+//! (Python's `adapter.handle_native(payload, hook_manager)`). The caller owns admission,
+//! the adapter deadline and late finalization, so a binding never reports a timeout.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::route_family::BoxFut;
+use gobby_workflows::engine::driver::AdmissionRelease;
+use serde_json::{Map, Value};
+
+use crate::envelope::{AdapterDelivery, Envelope};
+
+/// One admitted delivery, owned so its execution can outlive the request.
+pub struct AdmittedDelivery {
+    pub envelope: Envelope,
+    /// The envelope id header admission accepted, before stripping.
+    pub admitted_header: Option<String>,
+    /// The validated live decision id; a live decision has no envelope header.
+    pub live_decision_id: Option<String>,
+    pub platform_session_id: Option<String>,
+    /// The origin admission accepted. Every read the binding makes binds this machine,
+    /// never a machine the payload names.
+    pub scope: EpochScope,
+    /// The caller's adapter deadline, which the rule pass must finish before.
+    pub deadline: Instant,
+    /// The session's admission, for the rule pass to give up before an external wait
+    /// (Python's `release_session_admission_for_external_wait`). Releasing is idempotent,
+    /// and the worker's end releases whatever is still held.
+    pub admission: Box<dyn AdmissionRelease>,
+}
+
+impl fmt::Debug for AdmittedDelivery {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AdmittedDelivery")
+            .field("envelope", &self.envelope)
+            .field("admitted_header", &self.admitted_header)
+            .field("live_decision_id", &self.live_decision_id)
+            .field("platform_session_id", &self.platform_session_id)
+            .field("scope", &self.scope)
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AdmittedDelivery {
+    /// The adapter's view of this delivery.
+    pub fn adapter_delivery(&self) -> AdapterDelivery<'_> {
+        self.envelope.delivery(
+            self.admitted_header.as_deref(),
+            self.live_decision_id.as_deref(),
+            self.platform_session_id.as_deref(),
+        )
+    }
+}
+
+/// The failures a binding reports, one per branch of Python's route around the adapter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdapterExecutionError {
+    /// No adapter execution service is bound. Fails closed: the caller answers a typed
+    /// unavailable response and never treats it as an allow that skips the rule pass.
+    Unavailable { message: String },
+    /// `AgentRunIngressRetryableError`: 503 ingress backpressure,
+    /// reason `agent_run_identity_pending`.
+    AgentRunIdentityPending { reason: String },
+    /// `DaemonNotReadyError`: 503 ingress backpressure, reason `daemon_not_ready`.
+    DaemonNotReady { reason: String },
+    /// `ValueError`: the adapter refused the request; the CLI receives its exception response.
+    InvalidRequest { message: String },
+    /// Any other adapter failure; the CLI receives its exception response.
+    Failed { message: String },
+}
+
+impl fmt::Display for AdapterExecutionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable { message } => {
+                write!(formatter, "adapter execution unavailable: {message}")
+            }
+            Self::AgentRunIdentityPending { reason } => {
+                write!(formatter, "agent run identity pending: {reason}")
+            }
+            Self::DaemonNotReady { reason } => write!(formatter, "daemon not ready: {reason}"),
+            Self::InvalidRequest { message } => {
+                write!(formatter, "invalid hook request: {message}")
+            }
+            Self::Failed { message } => write!(formatter, "hook execution failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for AdapterExecutionError {}
+
+/// What one adapter run returns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdapterOutcome {
+    /// The CLI response the adapter produced.
+    pub response: Map<String, Value>,
+    /// True when the rule pass reached a verdict for this tool decision delivery: Python
+    /// sets it once the hook manager has handled a matching decision event with a platform
+    /// session (`hook_manager.py:759-760`). The door alone turns its absence into the
+    /// `no_verdict` retry and its presence into the evaluated verdict header.
+    pub evaluated: bool,
+}
+
+/// Runs one admitted delivery through its CLI adapter and returns its outcome.
+pub trait AdapterExecution: Send + Sync {
+    fn execute(
+        &self,
+        delivery: AdmittedDelivery,
+    ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>>;
+}
+
+/// Explicit dormant binding. No adapter execution service is available.
+pub struct UnboundAdapterExecution;
+
+impl AdapterExecution for UnboundAdapterExecution {
+    fn execute(
+        &self,
+        _delivery: AdmittedDelivery,
+    ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>> {
+        Box::pin(async {
+            Err(AdapterExecutionError::Unavailable {
+                message: "adapter execution is not bound".to_owned(),
+            })
+        })
+    }
+}
+
+/// The context extension that carries the bound port; an absent handle reads as Unbound.
+#[derive(Clone)]
+pub struct AdapterExecutionPort(pub Arc<dyn AdapterExecution>);

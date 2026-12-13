@@ -1,3 +1,5 @@
+#[path = "support/current_step.rs"]
+mod current_step;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
 #[path = "support/lifecycle_fixtures.rs"]
@@ -3275,6 +3277,430 @@ async fn owed_merge_read_writes_only_the_commit_credit() {
     )
     .await;
     assert_eq!(result, ObserverResult::Unchanged);
+}
+
+#[tokio::test]
+async fn driver_observes_merge_history_on_the_admitted_node() {
+    use driver_cases::{Admission, Probe, input};
+    use gobby_core::hook_ledger::EpochScope;
+    use gobby_workflows::engine::driver::{DriverInput, RuleDriver};
+    use gobby_workflows::engine::tool_class::ToolClassPolicy;
+    use gobby_workflows::event::SessionSource;
+    use gobby_workflows::seams::{
+        NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
+    };
+    use lifecycle_rewrite::Seams;
+    use observer_reads::{ScriptedReads, event, observers};
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SECOND_PARENT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const CWD: &str = "/synthetic/node/checkout";
+    const REPO: &str = "/synthetic/node/checkout/side";
+    const HISTORY: &str = "_authored_merge_commits";
+    const MACHINE: Uuid = Uuid::from_u128(505);
+
+    struct MergeCheckout {
+        reads: Arc<Mutex<Vec<String>>>,
+        parent_available: bool,
+    }
+
+    impl NodeCheckoutBackend for MergeCheckout {
+        fn read(
+            &mut self,
+            machine_id: Uuid,
+            request: NodeRequest,
+        ) -> Result<NodeReply, NodeReadError> {
+            assert_eq!(machine_id, MACHINE);
+            let NodeRequest::Git {
+                cwd,
+                args,
+                stdin,
+                timeout_ms,
+            } = request
+            else {
+                panic!("expected a bounded revision read, got {request:?}");
+            };
+            assert_eq!(cwd, REPO);
+            assert!(stdin.is_none());
+            assert!((1..=5_000).contains(&timeout_ms));
+            let [verb, verify, quiet, revision] = args.as_slice() else {
+                panic!("expected git rev-parse with a single revision, got {args:?}");
+            };
+            assert_eq!(verb, "rev-parse");
+            assert_eq!(verify, "--verify");
+            assert!(quiet == "-q" || quiet == "--quiet");
+            let revision = revision.to_str().expect("fixture revision");
+            let mut reads = self.reads.lock().expect("revision reads");
+            let sha = match reads.as_slice() {
+                [] => {
+                    assert_eq!(revision, "HEAD^{commit}");
+                    HEAD
+                }
+                [_] => {
+                    assert_eq!(revision, format!("{HEAD}^2"));
+                    SECOND_PARENT
+                }
+                _ => panic!("unexpected extra revision read {revision}"),
+            };
+            reads.push(revision.to_owned());
+            if sha == SECOND_PARENT && !self.parent_available {
+                return Err(NodeReadError::TransportClosed);
+            }
+            Ok(NodeReply::Git(NodeGitResult {
+                exit_code: Some(0),
+                timed_out: false,
+                stdout: format!("{sha}\n").into_bytes(),
+                stderr: String::new(),
+                truncated: false,
+            }))
+        }
+    }
+
+    let history: Vec<_> = (0..50).map(|n| json!(format!("{n:040x}"))).collect();
+    let mut stored = history.clone();
+    stored.extend([history[10].clone(), json!(false)]);
+    let mut bounded = history[1..].to_vec();
+    bounded.push(json!(HEAD));
+
+    for (command, output, parent_available, committed, expected, expected_reads) in [
+        (
+            "git -C side merge --no-ff fixture",
+            "Merge made by the 'ort' strategy.\n",
+            true,
+            false,
+            &bounded,
+            2,
+        ),
+        (
+            "git -C side commit --no-edit",
+            "[fixture abc1234] fixture\n",
+            false,
+            true,
+            &stored,
+            2,
+        ),
+        (
+            "git -C side merge --continue",
+            "[fixture abc1234] fixture\n",
+            true,
+            false,
+            &bounded,
+            2,
+        ),
+        (
+            "git -C side merge --no-ff fixture && echo credited",
+            "Merge made by the 'ort' strategy.\n",
+            true,
+            false,
+            &stored,
+            0,
+        ),
+    ] {
+        let probe = Arc::new(Probe::default());
+        probe
+            .persisted
+            .lock()
+            .expect("stored variables")
+            .insert(HISTORY.into(), json!(stored));
+        let lifecycle = lifecycle_rewrite::subject(Seams {
+            observers: observers(Arc::new(ScriptedReads::default())),
+            ..Seams::default()
+        });
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let backend_reads = reads.clone();
+        let driver = driver_cases::subject(Vec::new(), probe.clone(), Arc::new(lifecycle))
+            .with_node_checkout(move || {
+                Box::new(MergeCheckout {
+                    reads: backend_reads.clone(),
+                    parent_available,
+                })
+            });
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        let mut hook = event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Bash", "command": command, "tool_output": output}),
+        );
+        hook.cwd = Some(CWD.into());
+        hook.machine_id = Some(Uuid::from_u128(506).to_string());
+        let mut admission = Admission(0);
+        let result = driver
+            .evaluate(DriverInput {
+                checkout_origin: EpochScope::Remote(MACHINE),
+                ..input(
+                    &mut hook,
+                    Some(Uuid::from_u128(507)),
+                    &classes,
+                    &mut admission,
+                )
+            })
+            .await
+            .expect("passive observation completes");
+
+        assert_eq!(result.response.decision, HookDecision::Allow, "{command}");
+        assert_eq!(admission.0, 1, "{command}");
+        let variables = probe.variables();
+        assert_eq!(variables.get(HISTORY), Some(&json!(expected)), "{command}");
+        assert_eq!(
+            reads.lock().expect("revision reads").len(),
+            expected_reads,
+            "{command}"
+        );
+        assert_eq!(
+            variables.get("task_has_commits"),
+            committed.then_some(&json!(true)),
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn driver_admits_only_the_original_conflicted_write() {
+    use driver_cases::{
+        Admission, DriverLifecycle, LifecycleContext, PassMode, PassRunner, Probe, input,
+    };
+    use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
+    use gobby_workflows::engine::native_driver::BaseMergeBranches;
+    use gobby_workflows::engine::pass::PassOutcome;
+    use gobby_workflows::engine::tool_class::ToolClassPolicy;
+    use gobby_workflows::event::SessionSource;
+    use gobby_workflows::seams::{
+        CheckoutFacts, NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
+        PathFact, PathKind,
+    };
+    use lifecycle_rewrite::{
+        EnforcementCall, ProxyResult, RecordingEnforcement, ScriptedProxy, Seams, object,
+        proxy_hook,
+    };
+    use observer_reads::event;
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use uuid::Uuid;
+
+    const ROOT: &str = "/synthetic/node/task-checkout";
+    const INTEGRATION_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const LANDING_TIP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const MACHINE: Uuid = Uuid::from_u128(508);
+    const SESSION: Uuid = Uuid::from_u128(509);
+    const PROJECT: Uuid = Uuid::from_u128(510);
+
+    // The native pass does not produce deferred proxy hooks yet. Only that output is synthetic.
+    struct WithProxyHook<'a>(&'a mut dyn PassRunner);
+
+    impl PassRunner for WithProxyHook<'_> {
+        fn evaluate<'a>(
+            &'a mut self,
+            triggers: &'a [RuleTriggerEvent],
+            data: &'a Map<String, Value>,
+            variables: &'a Map<String, Value>,
+            facts: &'a Map<String, Value>,
+            mode: PassMode,
+        ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+            Box::pin(async move {
+                let mut result = self
+                    .0
+                    .evaluate(triggers, data, variables, facts, mode)
+                    .await?;
+                if mode == PassMode::Full {
+                    result.proxy_hooks.push(proxy_hook());
+                }
+                Ok(result)
+            })
+        }
+    }
+
+    struct ProxyFixture<L>(L);
+
+    impl<L: DriverLifecycle> DriverLifecycle for ProxyFixture<L> {
+        fn run<'a>(
+            &'a self,
+            context: LifecycleContext<'a>,
+            pass: &'a mut dyn PassRunner,
+        ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+            Box::pin(async move { self.0.run(context, &mut WithProxyHook(pass)).await })
+        }
+    }
+
+    struct WriteCheckout(Arc<AtomicUsize>);
+
+    impl NodeCheckoutBackend for WriteCheckout {
+        fn read(
+            &mut self,
+            machine_id: Uuid,
+            request: NodeRequest,
+        ) -> Result<NodeReply, NodeReadError> {
+            assert_eq!(machine_id, MACHINE);
+            match request {
+                NodeRequest::Files {
+                    paths, read_limit, ..
+                } => {
+                    assert!(read_limit.is_none());
+                    let files = paths
+                        .into_iter()
+                        .map(|path| {
+                            let resolved =
+                                Path::new(ROOT).join(&path).to_string_lossy().into_owned();
+                            assert!(resolved == ROOT || resolved.starts_with(&format!("{ROOT}/")));
+                            PathFact {
+                                kind: if resolved == ROOT {
+                                    PathKind::Dir
+                                } else {
+                                    PathKind::File
+                                },
+                                path,
+                                resolved,
+                                checkout_root: Some(ROOT.into()),
+                                git_common_dir: None,
+                                project_root: Some(ROOT.into()),
+                                project_id: Some(PROJECT.to_string()),
+                                data: None,
+                                truncated: false,
+                            }
+                        })
+                        .collect();
+                    Ok(NodeReply::Files(CheckoutFacts {
+                        root: ROOT.into(),
+                        project_id: PROJECT.to_string(),
+                        home: "/synthetic/node".into(),
+                        temp_dir: "/synthetic/tmp".into(),
+                        files,
+                    }))
+                }
+                NodeRequest::Git {
+                    cwd,
+                    args,
+                    stdin,
+                    timeout_ms,
+                } => {
+                    assert_eq!(cwd, ROOT);
+                    assert!(stdin.is_none());
+                    assert!((1..=5_000).contains(&timeout_ms));
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    let args: Vec<_> = args
+                        .iter()
+                        .map(|arg| arg.to_str().expect("fixture revision"))
+                        .collect();
+                    let stdout = match args.as_slice() {
+                        [
+                            "rev-parse",
+                            "--verify",
+                            "-q",
+                            "MERGE_HEAD" | "refs/heads/fixture-integration^{commit}",
+                        ] => format!("{INTEGRATION_TIP}\n").into_bytes(),
+                        [
+                            "rev-parse",
+                            "--verify",
+                            "-q",
+                            "refs/heads/fixture-landing^{commit}",
+                        ] => format!("{LANDING_TIP}\n").into_bytes(),
+                        ["diff", "-z", "--name-only", "--diff-filter=U"] => {
+                            b"conflict.txt\0".to_vec()
+                        }
+                        _ => panic!("unexpected read-only Git request {args:?}"),
+                    };
+                    Ok(NodeReply::Git(NodeGitResult {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout,
+                        stderr: String::new(),
+                        truncated: false,
+                    }))
+                }
+            }
+        }
+    }
+
+    for (has_authority, path, admitted) in [
+        (true, "conflict.txt", true),
+        (false, "conflict.txt", false),
+        (true, "unrelated.txt", false),
+        (true, "conflict.txt ", false),
+    ] {
+        let probe = Arc::new(Probe::default());
+        if has_authority {
+            probe
+                .base_merge_branches
+                .lock()
+                .expect("fixture merge authority")
+                .insert(
+                    (SESSION, PROJECT, PathBuf::from(ROOT)),
+                    BaseMergeBranches {
+                        integration: "fixture-integration".into(),
+                        landing: "fixture-landing".into(),
+                    },
+                );
+        }
+        let original = json!({"file_path": format!("{ROOT}/{path}"), "old_string": "old", "new_string": "new"});
+        let rewritten = json!({"file_path": format!("{ROOT}/rewritten.txt"), "old_string": "old", "new_string": "new"});
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let proxy = Arc::new(ScriptedProxy::new(ProxyResult::Changed(object(
+            rewritten.clone(),
+        ))));
+        let lifecycle = lifecycle_rewrite::subject(Seams {
+            enforcement: enforcement.clone(),
+            proxies: proxy.clone(),
+            ..Seams::default()
+        });
+        let git_reads = Arc::new(AtomicUsize::new(0));
+        let node_reads = git_reads.clone();
+        let driver =
+            driver_cases::subject(Vec::new(), probe.clone(), Arc::new(ProxyFixture(lifecycle)))
+                .with_node_checkout(move || Box::new(WriteCheckout(node_reads.clone())));
+        let mut hook = event(
+            HookEventType::BeforeTool,
+            SessionSource::Claude,
+            json!({
+                "tool_name": "Edit", "tool_input": original, "base_merge_write": true,
+            }),
+        );
+        hook.cwd = Some(ROOT.into());
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        let mut admission = Admission(0);
+        let outcome = driver
+            .evaluate(DriverInput {
+                project: PassProject::Project(PROJECT),
+                checkout_origin: EpochScope::Remote(MACHINE),
+                ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+            })
+            .await
+            .expect("completed before-tool decision");
+
+        let calls = enforcement.calls();
+        assert_eq!(
+            calls.first(),
+            Some(&EnforcementCall::Agent {
+                tool_input: original.clone(),
+                base_merge_write: admitted
+            })
+        );
+        if admitted {
+            assert_eq!(
+                calls[1..],
+                [
+                    EnforcementCall::Step {
+                        tool_input: original
+                    },
+                    EnforcementCall::Agent {
+                        tool_input: rewritten,
+                        base_merge_write: false
+                    },
+                ]
+            );
+        } else {
+            assert_eq!(calls.len(), 1);
+        }
+        assert_eq!(proxy.calls().len(), usize::from(admitted));
+        assert_eq!(
+            git_reads.load(Ordering::SeqCst),
+            if has_authority { 4 } else { 0 }
+        );
+        assert_eq!(outcome.response.decision, HookDecision::Block);
+        assert_eq!(admission.0, 1);
+    }
 }
 
 // Red 9e. link_commit and auto_link_commits credit a commit on any envelope that is not a

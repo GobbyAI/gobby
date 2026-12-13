@@ -1,0 +1,27 @@
+{
+  "kind": "delivery_receipts",
+  "rows": {
+    "receipt_attached": {
+      "status": 200,
+      "body": {
+        "continue": true,
+        "systemMessage": "\nGobby Session ID: synthetic-app#1 (<session>)",
+        "hookSpecificOutput": {
+          "hookEventName": "UserPromptSubmit",
+          "additionalContext": "Gobby Session ID: synthetic-app#1 (<session>)\nCLI-Specific Session ID (external_id): 3f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d\nmachine_id: 7a1e2b3c-4d5e-4f60-8172-839405162738\nproject_id: 5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e"
+        },
+        "_gobby_delivery_receipt": {
+          "receipt_id": "<receipt>",
+          "original_envelope_id": "n-1767225600000-fixture-receipt",
+          "delivery_generation": 1
+        }
+      }
+    },
+    "ack_consumed": {
+      "status": 200,
+      "receipt_state": "acknowledged",
+      "delivery_generation": 1,
+      "ack_file_present": false
+    }
+  }
+}
