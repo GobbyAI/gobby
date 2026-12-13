@@ -415,6 +415,79 @@ async fn all_rule_routes_replay_with_scope_and_effects() -> Result<()> {
     assert_eq!(fixture.frames(), frames);
     assert!(revisions.through_fence().await?.is_empty());
     assert!(!yaml.exists());
+    expect_rule_delete(&fixture, &mut revisions, &after_toggle, &id.to_string()).await?;
+    assert_eq!(fixture.frames(), frames);
+    assert!(!yaml.exists());
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_rule_delete_tombstones_seeded_row() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(
+        &fixture,
+        PROBE,
+        None,
+        true,
+        "synthetic-group",
+        &definition("synthetic-group"),
+    )
+    .await?;
+    let before = stored(&fixture).await?;
+    let id = before["rules"][0]["id"]
+        .as_str()
+        .context("seeded rule id")?;
+    let mut revisions = fixture.watch_revisions().await?;
+    expect_rule_delete(&fixture, &mut revisions, &before, id).await?;
+    assert!(fixture.frames().is_empty());
+    assert!(
+        !fixture
+            .home()
+            .join("workflows/rules")
+            .join(format!("{PROBE}.yaml"))
+            .exists()
+    );
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_reserved_rule_delete_requires_operator() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(
+        &fixture,
+        PROBE,
+        None,
+        true,
+        "synthetic-group",
+        &reserved_definition(),
+    )
+    .await?;
+    let before = stored(&fixture).await?;
+    let id = before["rules"][0]["id"]
+        .as_str()
+        .context("seeded rule id")?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let refused = fixture
+        .send_agent(Method::DELETE, DETAIL, &Value::Null)
+        .await?;
+    status(&refused, 401, "agent cannot delete a reserved writer");
+    assert!(refused.body.to_string().contains("route_not_permitted"));
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    expect_rule_delete(&fixture, &mut revisions, &before, id).await?;
+    assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+async fn expect_rule_delete(
+    fixture: &Fixture,
+    revisions: &mut super::rule2_support::RevisionWatch,
+    before: &Value,
+    id: &str,
+) -> Result<()> {
     let deleted = fixture
         .send(Method::DELETE, DETAIL, &Value::Null, None)
         .await?;
@@ -422,21 +495,12 @@ async fn all_rule_routes_replay_with_scope_and_effects() -> Result<()> {
     assert_eq!(
         deleted.body,
         json!({
-            "status": "success", "deleted": {"id": id.to_string(), "name": PROBE}
+            "status": "success", "deleted": {"id": id, "name": PROBE}
         })
     );
-    let tombstone = stored(&fixture).await?["rules"][0]["deleted_at"].clone();
+    let tombstone = stored(fixture).await?["rules"][0]["deleted_at"].clone();
     assert!(tombstone.is_string());
-    expect_rule_write(
-        &fixture,
-        &mut revisions,
-        &after_toggle,
-        &[("deleted_at", tombstone)],
-    )
-    .await?;
-    assert_eq!(fixture.frames(), frames);
-    assert!(!yaml.exists());
-    assert_eq!(fixture.relays(), 0);
+    expect_rule_write(fixture, revisions, before, &[("deleted_at", tombstone)]).await?;
     Ok(())
 }
 
