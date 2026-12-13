@@ -132,6 +132,21 @@ impl FactReads for FakeReads {
     ) -> BoxFut<'a, Read<bool>> {
         Box::pin(async { panic!("checkout and landing facts must not read capabilities") })
     }
+
+    fn active_coordination_wait_count<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<u64>> {
+        Box::pin(async { panic!("these facts must not read coordination waits") })
+    }
+
+    fn has_active_agent_wait<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { panic!("these facts must not read agent waits") })
+    }
+
+    fn all_tasks_have_durable_stop_wait<'a>(
+        &'a self,
+        _task_ids: &'a [&'a str],
+    ) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async { panic!("these facts must not read task waits") })
+    }
 }
 
 fn cases() -> impl Iterator<Item = Case> {
