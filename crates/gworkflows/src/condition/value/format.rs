@@ -11,7 +11,7 @@ use super::number::{decimal_integer, integer};
 use super::unicode::is_printable;
 use super::{OpaqueKind, Result, Value, ValueErrorKind, error, string, type_error};
 
-pub(super) fn str_value(value: &Value) -> Result<String> {
+pub(crate) fn str_value(value: &Value) -> Result<String> {
     match value {
         Value::Str(text) => Ok(text.to_string()),
         value => repr(value),

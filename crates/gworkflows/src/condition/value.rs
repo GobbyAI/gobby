@@ -16,6 +16,7 @@ use num_bigint::BigInt;
 
 pub use builtin::call_builtin;
 pub use container::{Dict, DictView, attribute, call_method, contains, subscript};
+pub(crate) use format::str_value;
 pub use number::{add, floordiv, modulo, neg, pos, sub};
 pub(crate) use unicode::{decimal, is_space};
 

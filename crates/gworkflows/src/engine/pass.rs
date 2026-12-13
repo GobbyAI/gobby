@@ -459,6 +459,9 @@ struct PassScope<'s, 'i> {
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
 const ASSISTANT_RESPONSE_MATCHES_ANY: &str = "assistant_response_matches_any";
 const SKILL_LOADED: &str = "skill_loaded";
+const CONTEXT_INSTRUCTIONS: &str = "context_instructions";
+const FIRST_UNLOADED_INSTRUCTION: &str = "first_unloaded_instruction";
+const MISSING_CLAIMED_TASK_EXTRA_SKILLS: &str = "missing_claimed_task_extra_skills";
 const TIME_IN_WINDOWS: &str = "time_in_windows";
 
 impl Scope for PassScope<'_, '_> {
@@ -471,6 +474,9 @@ impl Scope for PassScope<'_, '_> {
         name == IS_OPERATOR_TOOL
             || name == ASSISTANT_RESPONSE_MATCHES_ANY
             || name == SKILL_LOADED
+            || name == CONTEXT_INSTRUCTIONS
+            || name == FIRST_UNLOADED_INSTRUCTION
+            || name == MISSING_CLAIMED_TASK_EXTRA_SKILLS
             || name == TIME_IN_WINDOWS
             || self.input.host.has_function(name)
     }
@@ -479,6 +485,15 @@ impl Scope for PassScope<'_, '_> {
         let result = match name {
             IS_OPERATOR_TOOL => self.input.tool_classes.call(&args),
             SKILL_LOADED => helpers::skill_loaded(self.variables, &args),
+            CONTEXT_INSTRUCTIONS => {
+                helpers::instructions::context_instructions(self.variables, &args)
+            }
+            FIRST_UNLOADED_INSTRUCTION => {
+                helpers::instructions::first_unloaded_instruction(self.variables, &args)
+            }
+            MISSING_CLAIMED_TASK_EXTRA_SKILLS => {
+                helpers::instructions::missing_claimed_task_extra_skills(self.variables, &args)
+            }
             TIME_IN_WINDOWS => {
                 helpers::time_windows::time_in_windows(&args, || self.input.host.rule_now())
             }

@@ -6,6 +6,7 @@ pub(super) mod arguments;
 pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
+pub(crate) mod instructions;
 pub mod message_delivery;
 pub mod paths;
 pub mod posix_glob;
@@ -169,9 +170,7 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("all_tasks_have_label", Claims),
         ("approval_command_word_expansion", Unwired),
         ("claims_without_edit_target", Claims),
-        ("context_instructions", Claims),
         ("dev_pod_launch_refusal", Dormant),
-        ("first_unloaded_instruction", Claims),
         ("git_mutating_mcp_call", Unwired),
         ("has_active_agent_wait", Unwired),
         ("has_active_coordination_wait", Unwired),
@@ -186,7 +185,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("mcp_failed", Unwired),
         ("mcp_result_has", Unwired),
         ("mcp_result_is_null", Unwired),
-        ("missing_claimed_task_extra_skills", Claims),
         ("navigation_requires_index", Unwired),
         ("outstanding_monolith_paths", Gates),
         ("paths_written_this_turn", Unwired),
