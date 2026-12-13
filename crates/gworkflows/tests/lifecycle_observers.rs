@@ -7946,6 +7946,18 @@ mod eval_context {
         ("unclaimed_found_work_tasks", || json!([])),
     ];
 
+    /// The names Python sets before every pass, with no default (hooks.py:739-745,
+    /// core.py:396-399).
+    const OWED_ALWAYS: [OwedFact; 7] = [
+        ("has_dirty_files", || json!(false)),
+        ("has_target_task_dirty_files", || json!(false)),
+        ("target_task_has_edits", || json!(false)),
+        ("_has_active_agent_wait", || json!(false)),
+        ("_has_active_coordination_wait", || json!(false)),
+        ("_active_coordination_wait_count", || json!(0)),
+        ("_has_durable_stop_wait", || json!(false)),
+    ];
+
     fn rule(id: u128, name: &str, body: Value) -> StoredRule {
         StoredRule {
             id: Uuid::from_u128(id),
@@ -8011,7 +8023,7 @@ mod eval_context {
     #[tokio::test]
     async fn stored_variable_never_answers_for_an_owed_fact() {
         let mut opened = Vec::new();
-        for (name, falsy) in OWED {
+        for (name, falsy) in OWED.into_iter().chain(OWED_ALWAYS) {
             for mode in [PassMode::Full, PassMode::BlockEffectsOnly] {
                 let stored = Value::Object(Map::from_iter([(name.to_owned(), falsy())]));
                 let rows = vec![block(1, "fixture-gate", name, "Fixture gate")];
@@ -8031,7 +8043,7 @@ mod eval_context {
     #[tokio::test]
     async fn earlier_write_never_answers_for_a_fact() {
         let mut opened = Vec::new();
-        for (name, falsy) in OWED {
+        for (name, falsy) in OWED.into_iter().chain(OWED_ALWAYS) {
             for facts in [
                 json!({}),
                 Value::Object(Map::from_iter([(name.to_owned(), json!("fixture"))])),
@@ -8055,6 +8067,68 @@ mod eval_context {
             }
         }
         assert!(opened.is_empty(), "{opened:#?}");
+    }
+
+    // Python rewrites both variables before every pass (hooks.py:534-557 and :734).
+    #[tokio::test]
+    async fn stale_task_variable_never_opens_a_gate() {
+        let mut opened = Vec::new();
+        for (name, stale, not) in [
+            ("target_task_has_edits", json!(false), ""),
+            ("target_task_has_commits", json!(true), "not "),
+        ] {
+            for read in [format!("variables.get('{name}')"), name.to_owned()] {
+                let gate = block(2, "fixture-gate", &format!("{not}{read}"), "Fixture gate");
+                let stored = Value::Object(Map::from_iter([(name.to_owned(), stale.clone())]));
+                for (label, rows, stored, kept) in [
+                    ("absent", vec![gate.clone()], json!({}), None),
+                    ("stored", vec![gate.clone()], stored, Some(&stale)),
+                    (
+                        "written",
+                        vec![write(1, name, stale.clone()), gate.clone()],
+                        json!({}),
+                        Some(&stale),
+                    ),
+                ] {
+                    let (outcome, probe) = turn_end(
+                        rows,
+                        stored,
+                        json!({}),
+                        PassMode::Full,
+                        RuleConfig::default(),
+                    )
+                    .await;
+                    if outcome.response.decision != HookDecision::Block {
+                        opened.push(format!("{label}: {not}{read}"));
+                    }
+                    // The answer is for reading only: it is never stored.
+                    assert_eq!(probe.variables().get(name), kept, "{label}: {read}");
+                }
+            }
+        }
+        assert!(opened.is_empty(), "{opened:#?}");
+    }
+
+    // Stricter than Python until both producers are ported. An unknown name would block here.
+    #[tokio::test]
+    async fn task_variables_answer_with_the_stricter_value() {
+        let rows = vec![block(
+            1,
+            "fixture-gate",
+            "not target_task_has_edits or target_task_has_commits \
+             or not variables.get('target_task_has_edits') \
+             or variables.get('target_task_has_commits')",
+            "Fixture gate",
+        )];
+        let (outcome, _) = turn_end(
+            rows,
+            json!({"target_task_has_edits": false, "target_task_has_commits": true}),
+            json!({}),
+            PassMode::Full,
+            RuleConfig::default(),
+        )
+        .await;
+        assert_eq!(outcome.response.decision, HookDecision::Allow);
     }
 
     #[tokio::test]
@@ -8662,7 +8736,7 @@ mod eval_context {
             ),
             (
                 "an event without a trigger",
-                HookEventType::ConfigChange,
+                HookEventType::Interrupt,
                 json!({}),
                 PassProject::Project(PROJECT),
                 None,
@@ -8692,7 +8766,7 @@ mod eval_context {
             );
         }
 
-        for (name, _) in OWED {
+        for (name, _) in OWED.into_iter().chain(OWED_ALWAYS) {
             let rows = vec![block(1, "fixture-gate", name, "Fixture gate")];
             let (outcome, _) = turn_end(
                 rows,
