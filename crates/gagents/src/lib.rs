@@ -8,6 +8,7 @@ pub mod capture;
 pub mod effects;
 pub mod family;
 pub mod messaging;
+pub mod retry;
 pub mod run_reads;
 pub mod run_store;
 pub mod runs;
