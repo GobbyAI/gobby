@@ -463,32 +463,49 @@ impl Scope for PassScope<'_, '_> {
     }
 
     fn has_function(&self, name: &str) -> bool {
-        name == IS_OPERATOR_TOOL
-            || name == ASSISTANT_RESPONSE_MATCHES_ANY
-            || self.input.host.has_function(name)
+        has_helper(self.input.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
-        let result = match name {
-            IS_OPERATOR_TOOL => self.input.tool_classes.call(&args),
-            ASSISTANT_RESPONSE_MATCHES_ANY => {
-                let text = assistant_response_text(
-                    &Json::Object(self.input.data.clone()),
-                    &Json::Object(self.variables.clone()),
-                );
-                helpers::assistant_response_matches_any(&text, &args)
-            }
-            _ => {
-                let context = HelperContext {
-                    variables: self.variables,
-                    data: self.input.data,
-                    metadata: self.input.metadata,
-                    tool_input: super::selection::tool_input(self.input.data),
-                    project_path: self.input.project_path,
-                };
-                return self.input.host.call(context, name, args);
-            }
+        let context = HelperContext {
+            variables: self.variables,
+            data: self.input.data,
+            metadata: self.input.metadata,
+            tool_input: super::selection::tool_input(self.input.data),
+            project_path: self.input.project_path,
         };
-        Box::pin(async move { result })
+        call_helper(
+            self.input.host,
+            self.input.tool_classes,
+            context,
+            name,
+            args,
+        )
     }
+}
+
+/// Whether a condition's helper is answered here or by the host.
+pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
+    name == IS_OPERATOR_TOOL || name == ASSISTANT_RESPONSE_MATCHES_ANY || host.has_function(name)
+}
+
+pub(super) fn call_helper<'a>(
+    host: &'a dyn HelperHost,
+    tool_classes: &ToolClassPolicy,
+    context: HelperContext<'a>,
+    name: &'a str,
+    args: Args,
+) -> HelperFuture<'a> {
+    let result = match name {
+        IS_OPERATOR_TOOL => tool_classes.call(&args),
+        ASSISTANT_RESPONSE_MATCHES_ANY => {
+            let text = assistant_response_text(
+                &Json::Object(context.data.clone()),
+                &Json::Object(context.variables.clone()),
+            );
+            helpers::assistant_response_matches_any(&text, &args)
+        }
+        _ => return host.call(context, name, args),
+    };
+    Box::pin(async move { result })
 }

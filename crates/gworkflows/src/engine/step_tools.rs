@@ -1,6 +1,8 @@
 //! Step-level restrictions applied after the agent's tool policy
 //! (`src/gobby/workflows/engine/enforcement_checks.py:543-897`).
 
+use std::borrow::Cow;
+
 use gobby_runtime::pystr;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -20,6 +22,7 @@ use super::lifecycle::{
 };
 use super::pass::{GATE_HEADER, HelperHost};
 use super::skill_loading::refusal_text;
+use super::step_handlers;
 
 const AGENTS_SERVER: &str = "gobby-agents";
 const END_RUN_TOOL: &str = "end_agent_run";
@@ -102,15 +105,19 @@ pub struct ActiveStep {
 }
 
 impl ActiveStep {
-    fn deny(&self, record: DenialRecord, detail: &str) -> StepOutcome {
-        StepOutcome::Deny(EnforcementDenial {
+    fn denial(&self, record: DenialRecord, detail: &str) -> EnforcementDenial {
+        EnforcementDenial {
             rule_name: "step-tool-enforcement",
             reason: format!(
                 "{GATE_HEADER}[step-enforcement:{}/{}]\n{detail}",
                 self.agent_name, self.rules.name
             ),
             record,
-        })
+        }
+    }
+
+    fn deny(&self, record: DenialRecord, detail: &str) -> StepOutcome {
+        StepOutcome::Deny(self.denial(record, detail))
     }
 
     /// Refuse a call the step's allowlist leaves out (`enforcement_guidance.py:24-37`).
@@ -228,7 +235,7 @@ pub enum StepOutcome {
 /// before-call handler's `when` names.
 pub async fn check(
     queries: &mut (impl StepQueries + ?Sized),
-    _host: &dyn HelperHost,
+    host: &dyn HelperHost,
     input: EnforcementInput<'_>,
     step: &ActiveStep,
 ) -> Result<StepOutcome, DriverError> {
@@ -295,7 +302,7 @@ pub async fn check(
         ));
     }
     if proxy {
-        return proxy_call(queries, input, tool_input, &canonical, step).await;
+        return proxy_call(queries, host, input, tool_input, &canonical, step).await;
     }
     Ok(StepOutcome::Admit {
         clears: Some(call_target(&canonical, tool_input)?),
@@ -305,6 +312,7 @@ pub async fn check(
 /// Judge a proxy call the native lists admit (`enforcement_checks.py:698-889`).
 async fn proxy_call(
     queries: &mut (impl StepQueries + ?Sized),
+    host: &dyn HelperHost,
     input: EnforcementInput<'_>,
     call: Option<&Map<String, Value>>,
     canonical: &str,
@@ -383,20 +391,31 @@ async fn proxy_call(
     if let Some(name) = reserved_write(Some(call), false, tool_name)? {
         return Ok(step.deny_runtime_variable(&name, mcp_key));
     }
-    if mcp_key.is_some() {
+    let mut writes = Vec::new();
+    if let Some(key) = &mcp_key {
         // The proxy marks its second check of one call; the first ran the handlers and cleared
         // the count.
         if input.event.metadata.get("_mcp_proxy_duplicate_before_tool") == Some(&Value::Bool(true))
         {
             return Ok(StepOutcome::Admit { clears: None });
         }
-        if rules
+        let handlers: Vec<_> = rules
             .on_mcp_before
             .iter()
-            .any(|handler| handler.get("server") == server && handler.get("tool") == tool)
-        {
-            // The step's before-call handlers are not ported, so this call has no answer.
-            return Err(DriverError::SeamUnavailable);
+            .filter(|handler| handler.get("server") == server && handler.get("tool") == tool)
+            .collect();
+        if !handlers.is_empty() {
+            let arguments = handler_arguments(queries, input.project, call).await?;
+            let run = step_handlers::run(&handlers, host, input, step, key, arguments).await?;
+            if let Some(reason) = run.refusal {
+                let record = mcp_record("step-mcp-before-handler", key);
+                return Ok(StepOutcome::Handled {
+                    mcp_key: key.clone(),
+                    writes: run.writes,
+                    end: Err(step.denial(record, &reason)),
+                });
+            }
+            writes = run.writes;
         }
     }
     let written = match tool_name {
@@ -410,9 +429,53 @@ async fn proxy_call(
     let target = variable
         .or_else(|| mcp_key.as_deref().map(mcp_target))
         .unwrap_or_else(|| tool_target(canonical));
-    Ok(StepOutcome::Admit {
-        clears: Some(target),
+    Ok(match mcp_key {
+        Some(mcp_key) if !writes.is_empty() => StepOutcome::Handled {
+            mcp_key,
+            writes,
+            end: Ok(target),
+        },
+        _ => StepOutcome::Admit {
+            clears: Some(target),
+        },
     })
+}
+
+/// The inner call's arguments as a handler reads them: a short `task_id` of a task tool becomes
+/// the task's ID, in the wrapper's project or else the call's (`step_tool_input.py:31-64`).
+async fn handler_arguments(
+    queries: &mut (impl StepQueries + ?Sized),
+    project: PassProject,
+    call: &Map<String, Value>,
+) -> Result<Map<String, Value>, DriverError> {
+    let mut arguments = inner_arguments(call)?.map_or_else(Map::new, Cow::into_owned);
+    if call.get("server_name").and_then(Value::as_str) != Some("gobby-tasks") {
+        return Ok(arguments);
+    }
+    let reference = arguments
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|text| {
+            text.starts_with('#')
+                || text.contains('.')
+                || (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+    let project = match (call.get("project_id"), project) {
+        (Some(named), _) if truthy(Some(named)) => named.as_str().map(str::to_owned),
+        (_, PassProject::Project(id)) => Some(id.to_string()),
+        (_, PassProject::GlobalOnly) => None,
+    };
+    let task = match (reference, project) {
+        (Some(reference), Some(project)) => queries
+            .task_id(reference, &project)
+            .await
+            .map_err(read_error)?,
+        _ => None,
+    };
+    if let Some(id) = task {
+        arguments.insert("task_id".to_owned(), id.into());
+    }
+    Ok(arguments)
 }
 
 /// Whether the claim names the run's own task, free or already the caller's

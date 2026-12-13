@@ -323,7 +323,7 @@ pub(super) fn read_error(error: impl Into<HelperError>) -> DriverError {
     }
 }
 
-fn is_reserved(name: &str) -> bool {
+pub(super) fn is_reserved(name: &str) -> bool {
     RESERVED.contains(&name)
         || RESERVED_PREFIXES
             .iter()
