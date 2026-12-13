@@ -366,13 +366,13 @@ impl TranscriptParser {
         events
     }
 
-    pub(super) fn start_positioned(&mut self) {
+    pub(crate) fn start_positioned(&mut self) {
         if let Provider::Droid(parser) = &mut self.provider {
             parser.start(&self.context);
         }
     }
 
-    pub(super) fn parse_positioned_line(
+    pub(crate) fn parse_positioned_line(
         &mut self,
         line: &str,
         line_no: usize,

@@ -59,7 +59,7 @@ const TELLING_ARGUMENTS: [&str; 18] = [
     "content",
 ];
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct HandoffContext {
     pub active_gobby_task: Option<Value>,
     pub task_progress: Vec<Value>,
