@@ -236,6 +236,10 @@ pub async fn applied_notes(
 struct NoHelpers;
 
 impl HelperHost for NoHelpers {
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
     fn has_function(&self, _name: &str) -> bool {
         false
     }

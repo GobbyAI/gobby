@@ -1,0 +1,695 @@
+[
+  {
+    "group": "paths",
+    "label": "unstructured plan and provider Markdown",
+    "args": [
+      {
+        "file_paths": [
+          "$ROOT/.gobby/plans/plan.md",
+          "$ROOT/.codex/notes.md"
+        ]
+      },
+      "codex",
+      false
+    ],
+    "expected": false
+  },
+  {
+    "group": "paths",
+    "label": "feedback inbox needs a claim",
+    "args": [
+      {
+        "file_paths": [
+          "docs/research/gobby-feedback/inbox/synthetic.md"
+        ]
+      },
+      "codex",
+      false
+    ],
+    "expected": true
+  },
+  {
+    "group": "paths",
+    "label": "mixed plan and source",
+    "args": [
+      {
+        "file_paths": [
+          "$ROOT/.gobby/plans/plan.md",
+          "$ROOT/src/main.py"
+        ]
+      },
+      "codex",
+      false
+    ],
+    "expected": true
+  },
+  {
+    "group": "paths",
+    "label": "plan mode allows Markdown",
+    "args": [
+      {
+        "file_paths": [
+          "$ROOT/docs/notes.md"
+        ]
+      },
+      "codex",
+      true
+    ],
+    "expected": false
+  },
+  {
+    "group": "paths",
+    "label": "opaque patch fails closed",
+    "args": [
+      {
+        "patch": "*** Begin Patch\n*** End Patch\n"
+      },
+      "codex",
+      false
+    ],
+    "expected": true
+  },
+  {
+    "group": "paths",
+    "label": "structured tool path wins over canonical fallback",
+    "args": [
+      {
+        "file_path": "src/main.py"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "canonical_file_path": ".gobby/plans/plan.md"
+      }
+    },
+    "expected": true
+  },
+  {
+    "group": "paths",
+    "label": "canonical list strips and deduplicates before singular",
+    "args": [
+      {}
+    ],
+    "kwargs": {
+      "event_data": {
+        "canonical_file_paths": [
+          1,
+          " ",
+          " .gobby/plans/plan.md ",
+          ".gobby/plans/plan.md"
+        ],
+        "canonical_file_path": "src/main.py"
+      }
+    },
+    "expected": false
+  },
+  {
+    "group": "paths",
+    "label": "empty canonical list uses trimmed singular",
+    "args": [
+      {}
+    ],
+    "kwargs": {
+      "event_data": {
+        "canonical_file_paths": [
+          1,
+          null,
+          " "
+        ],
+        "canonical_file_path": " .gobby/plans/plan.md "
+      }
+    },
+    "expected": false
+  },
+  {
+    "group": "paths",
+    "label": "non-list canonical field falls back to singular",
+    "args": [
+      {}
+    ],
+    "kwargs": {
+      "event_data": {
+        "canonical_file_paths": ".gobby/plans/plan.md",
+        "canonical_file_path": "src/main.py"
+      }
+    },
+    "expected": true
+  },
+  {
+    "group": "paths",
+    "label": "non-mapping event is ignored",
+    "args": [
+      {
+        "file_path": ".gobby/plans/plan.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": [
+        true
+      ]
+    },
+    "expected": false
+  },
+  {
+    "group": "paths",
+    "label": "plan mode uses truthiness",
+    "args": [
+      {
+        "file_path": "docs/detail.md"
+      }
+    ],
+    "kwargs": {
+      "plan_mode": "active"
+    },
+    "expected": false
+  },
+  {
+    "group": "paths",
+    "label": "plan mode uses case-sensitive suffix",
+    "args": [
+      {
+        "file_path": "docs/detail.MD"
+      }
+    ],
+    "kwargs": {
+      "plan_mode": true
+    },
+    "expected": true
+  },
+  {
+    "group": "paths",
+    "label": "structured flag: exact true",
+    "args": [
+      {
+        "file_path": ".gobby/plans/plan.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "canonical_structured_mutation": true
+      }
+    },
+    "expected": true
+  },
+  {
+    "group": "paths",
+    "label": "structured flag: number",
+    "args": [
+      {
+        "file_path": ".gobby/plans/plan.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "canonical_structured_mutation": 1
+      }
+    },
+    "expected": false
+  },
+  {
+    "group": "paths",
+    "label": "structured flag: text",
+    "args": [
+      {
+        "file_path": ".gobby/plans/plan.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "canonical_structured_mutation": "true"
+      }
+    },
+    "expected": false
+  },
+  {
+    "group": "paths",
+    "label": "only tool input is required",
+    "args": [],
+    "kwargs": {
+      "tool_input": {
+        "file_path": "src/main.py"
+      }
+    },
+    "expected": true
+  },
+  {
+    "group": "paths",
+    "label": "missing tool input",
+    "args": [],
+    "kwargs": {
+      "plan_mode": true
+    },
+    "expected": null
+  },
+  {
+    "group": "paths",
+    "label": "unknown keyword",
+    "args": [
+      {}
+    ],
+    "kwargs": {
+      "wrong": true
+    },
+    "expected": null
+  },
+  {
+    "group": "patterns",
+    "label": "numbered export",
+    "args": [
+      {},
+      null,
+      false,
+      {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true,
+        "canonical_file_paths": [
+          "$ROOT/exports/entry-12.md"
+        ]
+      },
+      false,
+      [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    ],
+    "expected": false
+  },
+  {
+    "group": "patterns",
+    "label": "named snapshot",
+    "args": [
+      {},
+      null,
+      false,
+      {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true,
+        "canonical_file_paths": [
+          "$ROOT/notes/snapshot-alpha.txt"
+        ]
+      },
+      false,
+      [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    ],
+    "expected": false
+  },
+  {
+    "group": "patterns",
+    "label": "different patterns exempt different paths",
+    "args": [
+      {},
+      null,
+      false,
+      {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true,
+        "canonical_file_paths": [
+          "$ROOT/exports/entry-12.md",
+          "$ROOT/notes/snapshot-alpha.txt"
+        ]
+      },
+      false,
+      [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    ],
+    "expected": false
+  },
+  {
+    "group": "patterns",
+    "label": "nested export fails full match",
+    "args": [
+      {},
+      null,
+      false,
+      {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true,
+        "canonical_file_paths": [
+          "$ROOT/exports/nested/entry-12.md"
+        ]
+      },
+      false,
+      [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    ],
+    "expected": true
+  },
+  {
+    "group": "patterns",
+    "label": "export requires a number",
+    "args": [
+      {},
+      null,
+      false,
+      {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true,
+        "canonical_file_paths": [
+          "$ROOT/exports/entry-other.md"
+        ]
+      },
+      false,
+      [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    ],
+    "expected": true
+  },
+  {
+    "group": "patterns",
+    "label": "matching export cannot exempt unrelated source",
+    "args": [
+      {},
+      null,
+      false,
+      {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true,
+        "canonical_file_paths": [
+          "$ROOT/exports/entry-12.md",
+          "$ROOT/src/main.py"
+        ]
+      },
+      false,
+      [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    ],
+    "expected": true
+  },
+  {
+    "group": "patterns",
+    "label": "parent path resolves outside root",
+    "args": [
+      {},
+      null,
+      false,
+      {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true,
+        "canonical_file_paths": [
+          "$ROOT/../exports/entry-12.md"
+        ]
+      },
+      false,
+      [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    ],
+    "expected": true
+  },
+  {
+    "group": "patterns",
+    "label": "empty paths fail closed with exemptions",
+    "args": [
+      {},
+      null,
+      false,
+      {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true,
+        "canonical_file_paths": []
+      },
+      false,
+      [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    ],
+    "expected": true
+  },
+  {
+    "group": "patterns",
+    "label": "exemptions are opt-in",
+    "args": [
+      {
+        "file_path": "$ROOT/exports/entry-12.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "canonical_structured_mutation": true
+      }
+    },
+    "expected": true
+  },
+  {
+    "group": "patterns",
+    "label": "absolute target uses project pattern anchor",
+    "args": [
+      {
+        "file_path": "$ROOT/exports/entry-12.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT/elsewhere",
+        "canonical_structured_mutation": true
+      },
+      "exempt_path_patterns": [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    },
+    "expected": false
+  },
+  {
+    "group": "patterns",
+    "label": "relative target uses cwd alongside project pattern anchor",
+    "args": [
+      {
+        "file_path": "../exports/entry-12.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT/elsewhere",
+        "canonical_structured_mutation": true
+      },
+      "exempt_path_patterns": [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    },
+    "expected": false
+  },
+  {
+    "group": "patterns",
+    "label": "first matching pattern skips later invalid pattern",
+    "args": [
+      {
+        "file_path": "exports/entry-12.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true
+      },
+      "exempt_path_patterns": [
+        "./exports/entry-[0-9]+[.]md",
+        "["
+      ]
+    },
+    "expected": false,
+    "compiles": 1
+  },
+  {
+    "group": "patterns",
+    "label": "first unexempt path skips later path",
+    "args": [
+      {
+        "file_paths": [
+          "src/main.py",
+          "exports/entry-12.md"
+        ]
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true
+      },
+      "exempt_path_patterns": [
+        "./exports/entry-[0-9]+[.]md"
+      ]
+    },
+    "expected": true,
+    "compiles": 1
+  },
+  {
+    "group": "grants",
+    "label": "plan grant and pattern combine per path",
+    "args": [
+      {},
+      null,
+      false,
+      {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true,
+        "canonical_file_paths": [
+          "$ROOT/.gobby/plans/fixture.md",
+          "$ROOT/exports/entry-12.md"
+        ]
+      },
+      true,
+      [
+        "./exports/entry-[0-9]+[.]md",
+        "./notes/snapshot-[a-z]+[.]txt"
+      ]
+    ],
+    "expected": false
+  },
+  {
+    "group": "grants",
+    "label": "coverage artifact needs no Markdown suffix",
+    "args": [
+      {
+        "file_path": ".gobby/plans/coverage/state.json"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true
+      },
+      "allow_plan_artifacts": true
+    },
+    "expected": false
+  },
+  {
+    "group": "grants",
+    "label": "bare coverage directory is not an artifact",
+    "args": [
+      {
+        "file_path": ".gobby/plans/coverage"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true
+      },
+      "allow_plan_artifacts": true
+    },
+    "expected": true
+  },
+  {
+    "group": "grants",
+    "label": "grant applies before pattern evaluation",
+    "args": [
+      {
+        "file_path": ".gobby/plans/plan.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true
+      },
+      "allow_plan_artifacts": true,
+      "exempt_path_patterns": [
+        "["
+      ]
+    },
+    "expected": false,
+    "compiles": 0
+  },
+  {
+    "group": "grants",
+    "label": "numeric grant does not count",
+    "args": [
+      {
+        "file_path": ".gobby/plans/plan.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true
+      },
+      "allow_plan_artifacts": 1
+    },
+    "expected": true
+  },
+  {
+    "group": "grants",
+    "label": "text grant does not count",
+    "args": [
+      {
+        "file_path": ".gobby/plans/plan.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true
+      },
+      "allow_plan_artifacts": "true"
+    },
+    "expected": true
+  },
+  {
+    "group": "grants",
+    "label": "missing project root declines grant",
+    "args": [
+      {
+        "file_path": ".gobby/plans/plan.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "canonical_structured_mutation": true
+      },
+      "allow_plan_artifacts": true
+    },
+    "expected": true
+  },
+  {
+    "group": "grants",
+    "label": "symlink inside plans points outside checkout",
+    "args": [
+      {
+        "file_path": ".gobby/plans/outside.md"
+      }
+    ],
+    "kwargs": {
+      "event_data": {
+        "project_path": "$ROOT",
+        "cwd": "$ROOT",
+        "canonical_structured_mutation": true
+      },
+      "allow_plan_artifacts": true
+    },
+    "expected": true
+  }
+]

@@ -378,6 +378,10 @@ impl SessionQueries for Scripted<'_> {
         )
     }
 
+    fn has_pending_stop_signal<'a>(&'a mut self, _session_id: &'a str) -> QueryFuture<'a, bool> {
+        unscripted()
+    }
+
     fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64> {
         self.ask(
             Invocation::PendingMessageCount(json!(session_id)),
