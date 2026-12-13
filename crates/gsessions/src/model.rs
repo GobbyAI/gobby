@@ -357,12 +357,26 @@ impl McpSession {
 
 /// Python's `Session.ref`: `<project name or ID>#<seq>`, or the ID without a sequence.
 pub(crate) fn session_ref(row: &SessionRow) -> String {
-    let Some(seq) = row.seq_num else {
-        return row.id.to_string();
+    session_ref_text(
+        row.id,
+        row.project_id,
+        row.project_name.as_deref(),
+        row.seq_num,
+    )
+}
+
+pub(crate) fn session_ref_text(
+    id: Uuid,
+    project_id: Uuid,
+    project_name: Option<&str>,
+    seq_num: Option<i32>,
+) -> String {
+    let Some(seq) = seq_num else {
+        return id.to_string();
     };
-    match row.project_name.as_deref().map(str::trim) {
+    match project_name.map(str::trim) {
         Some(name) if !name.is_empty() => format!("{name}#{seq}"),
-        _ => format!("{}#{seq}", row.project_id),
+        _ => format!("{project_id}#{seq}"),
     }
 }
 
