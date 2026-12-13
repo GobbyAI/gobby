@@ -248,3 +248,4 @@ mod foreign_dirty_edit;
 mod foreign_staged_commit;
 mod ownership_evidence;
 mod stop_wait;
+mod unclaimed_found_work;

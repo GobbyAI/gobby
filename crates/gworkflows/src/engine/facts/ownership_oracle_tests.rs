@@ -6,9 +6,12 @@ use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::route_family::BoxFut;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use time::{OffsetDateTime, UtcOffset};
 
 use super::super::FactReads;
-use super::super::reads::{ClaimedTaskCarriers, OwnershipReadError, PathOwners};
+use super::super::reads::{
+    ClaimedTaskCarriers, OwnershipReadError, PathOwners, UnclaimedFoundWorkRow,
+};
 use crate::engine::observers::Read;
 use crate::seams::PathKind;
 
@@ -277,6 +280,51 @@ impl FactReads for FakeReads<'_> {
                 Value::Null => Read::Missing,
                 Value::String(state) if state == "unavailable" => Read::Unavailable,
                 _ => panic!("invalid in-flight state {reply}"),
+            }
+        })
+    }
+
+    fn unclaimed_found_work_candidates<'a>(
+        &'a self,
+        session_id: &'a str,
+        armed_after: OffsetDateTime,
+    ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>> {
+        Box::pin(async move {
+            assert_eq!(
+                armed_after.offset(),
+                UtcOffset::UTC,
+                "candidate query uses UTC"
+            );
+            let fraction = match armed_after.microsecond() {
+                0 => String::new(),
+                micros => format!(".{micros:06}"),
+            };
+            let cutoff = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{fraction}+00:00",
+                armed_after.year(),
+                u8::from(armed_after.month()),
+                armed_after.day(),
+                armed_after.hour(),
+                armed_after.minute(),
+                armed_after.second(),
+            );
+            match self.next(json!(["candidates", session_id, cutoff])) {
+                Value::String(state) if state == "missing" => Read::Missing,
+                Value::String(state) if state == "unavailable" => Read::Unavailable,
+                Value::Array(rows) => Read::Available(
+                    rows.into_iter()
+                        .map(|row| {
+                            let Value::Object(mut row) = row else {
+                                panic!("invalid candidate row {row}");
+                            };
+                            UnclaimedFoundWorkRow {
+                                seq_num: row["seq_num"].as_i64(),
+                                labels: row.remove("labels").expect("scripted row labels"),
+                            }
+                        })
+                        .collect(),
+                ),
+                reply => panic!("invalid candidate read {reply}"),
             }
         })
     }

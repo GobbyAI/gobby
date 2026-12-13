@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::route_family::BoxFut;
+use serde_json::Value;
+use time::OffsetDateTime;
 
 use crate::engine::observers::Read;
 use crate::seams::PathKind;
@@ -55,6 +57,13 @@ pub type PathOwners = BTreeMap<String, Vec<ForeignPathOwner>>;
 pub struct ClaimedTaskCarriers {
     pub task_ids: BTreeSet<String>,
     pub paths: BTreeSet<String>,
+}
+
+/// An unclaimed task candidate returned by the found-work query.
+#[derive(Debug)]
+pub struct UnclaimedFoundWorkRow {
+    pub seq_num: Option<i64>,
+    pub labels: Value,
 }
 
 /// External reads used to assemble rule facts.
@@ -177,4 +186,12 @@ pub trait FactReads: Send + Sync {
         root: &'a str,
         current_execution_id: Option<&'a str>,
     ) -> BoxFut<'a, Read<bool>>;
+
+    /// Returns candidate rows in numeric sequence order. Available(empty) proves no matches.
+    /// Unavailable means the query could not be completed.
+    fn unclaimed_found_work_candidates<'a>(
+        &'a self,
+        session_id: &'a str,
+        armed_after: OffsetDateTime,
+    ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>>;
 }

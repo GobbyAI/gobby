@@ -8,7 +8,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{CommitReviewInput, CommitReviewScope, FactReads, inspect_commit_review_scope};
-use crate::engine::facts::reads::{ClaimedTaskCarriers, OwnershipReadError, PathOwners};
+use crate::engine::facts::reads::{
+    ClaimedTaskCarriers, OwnershipReadError, PathOwners, UnclaimedFoundWorkRow,
+};
 use crate::engine::observers::Read;
 use crate::seams::PathKind;
 
@@ -301,6 +303,14 @@ impl FactReads for FakeReads {
         _current_execution_id: Option<&'a str>,
     ) -> BoxFut<'a, Read<bool>> {
         panic!("these facts must not inspect calls in flight")
+    }
+
+    fn unclaimed_found_work_candidates<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _armed_after: time::OffsetDateTime,
+    ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>> {
+        panic!("these facts must not read unclaimed found-work candidates")
     }
 }
 
