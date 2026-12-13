@@ -7,7 +7,7 @@ use super::sessions::{NamedDefinition, Reads};
 use super::{bind_with, call_session_helper, is_helper};
 use crate::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, MessageRecord, QueryFuture, SessionQueries,
-    SessionRecord,
+    SessionRecord, SessionRole,
 };
 use crate::condition::value::{Dict, Value};
 use crate::condition::{Args, Cause, Condition, ConditionError, HelperError, HelperFuture, Scope};
@@ -40,7 +40,7 @@ impl SessionQueries for SessionQueryStub {
     fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
         refused()
     }
-    fn role<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<Json>> {
+    fn role<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, SessionRole> {
         refused()
     }
     fn live_terminal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
