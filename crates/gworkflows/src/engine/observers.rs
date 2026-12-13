@@ -18,6 +18,7 @@
 mod claimed_tasks;
 mod commit;
 mod context;
+mod extra_skills;
 mod found_work;
 mod handoff_epoch;
 mod interrupt;
