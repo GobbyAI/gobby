@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::definitions::RuleTriggerEvent;
-use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse};
+use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 
 use super::driver::{DriverError, DriverOutcome, PassProject};
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
@@ -45,7 +45,7 @@ pub(super) use state::{agent_context_key, truthy};
 const TERMINAL_HOSTED: &str = "native_terminal_hosted";
 
 /// One tool call as enforcement sees it. `data` and `variables` are the lifecycle's current
-/// values; `event.data` is the original input, which a rewrite leaves stale.
+/// values; `event.data` is the driver's prepared input, which a rewrite leaves stale.
 #[derive(Clone, Copy)]
 pub struct EnforcementInput<'a> {
     pub event: &'a HookEvent,
@@ -238,7 +238,13 @@ impl NativeLifecycle {
 
         // core.py:280-306.
         let mut rule_events = triggers::resolve_rule_events(event.event_type, event.source);
+        if event.event_type == HookEventType::PostCompact && event.source == SessionSource::Grok {
+            triggers::default_compact_source(&mut data)?;
+        }
         triggers::apply_compact_bypass(&mut state, &mut rule_events);
+        if event.event_type == HookEventType::PreCompact && triggers::is_manual_compact(&data) {
+            triggers::arm_compact_bypass(&mut state);
+        }
         if rule_events.is_empty() {
             return Ok(outcome(HookResponse::default(), state, Outcome::ZeroMatch));
         }

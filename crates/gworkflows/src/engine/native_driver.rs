@@ -43,6 +43,9 @@ use crate::templates::Templates;
 
 mod base_merge;
 
+/// The event metadata key rule conditions read the session id from.
+const PLATFORM_SESSION_ID: &str = "_platform_session_id";
+
 /// What a lifecycle sees of one admitted event.
 pub struct LifecycleContext<'a> {
     pub event: &'a HookEvent,
@@ -258,8 +261,9 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         } else {
             false
         };
+        let prepared = prepare_event(&mut checkout, event, session_id, can_rewrite_input)?;
         let context = LifecycleContext {
-            event,
+            event: &prepared,
             session_id,
             project,
             tool_classes,
@@ -271,7 +275,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         };
         let mut runner = Runner {
             driver: self,
-            metadata: &event.metadata,
+            metadata: &prepared.metadata,
             classes: tool_classes,
             project,
             checkout,
@@ -523,6 +527,38 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             Ok(outcome)
         })
     }
+}
+
+/// The copy of the event that observers, enforcement and the pass read (workflows/hooks.py:316-325,
+/// core.py:259-278). The verified session id replaces any id that came with the event.
+fn prepare_event(
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    event: &HookEvent,
+    session_id: Option<Uuid>,
+    can_rewrite_input: bool,
+) -> Result<HookEvent, DriverError> {
+    let mut prepared = event.clone();
+    prepared
+        .data
+        .entry("cwd")
+        .or_insert_with(|| event.cwd.clone().map_or(Value::Null, Value::String));
+    if let Some(Value::String(path)) = event.metadata.get("project_path")
+        && !path.is_empty()
+    {
+        prepared
+            .data
+            .entry("project_path")
+            .or_insert_with(|| Value::String(path.clone()));
+    }
+    normalize_tool_fields(checkout, &mut prepared.data, can_rewrite_input)
+        .map_err(|_| DriverError::InputUnavailable)?;
+    match session_id {
+        Some(id) => prepared
+            .metadata
+            .insert(PLATFORM_SESSION_ID.into(), Value::String(id.to_string())),
+        None => prepared.metadata.remove(PLATFORM_SESSION_ID),
+    };
+    Ok(prepared)
 }
 
 fn checkout_revision(
