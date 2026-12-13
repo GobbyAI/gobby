@@ -83,6 +83,15 @@ pub trait PassRunner: Send {
         Box::pin(async { Ok(None) })
     }
 
+    /// Hear of an agent or step refusal, with the event data and variables it was made on.
+    fn refused(
+        &mut self,
+        _rule_name: &'static str,
+        _data: &Map<String, Value>,
+        _variables: &Map<String, Value>,
+    ) {
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         triggers: &'a [RuleTriggerEvent],
