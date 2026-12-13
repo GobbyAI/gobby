@@ -77,6 +77,8 @@ pub enum StopFailure {
 #[derive(Debug, Clone, Copy)]
 pub struct RunTermination<'a> {
     pub intent: TerminationIntent<'a>,
+    /// Tool calls, then turns. A cancelled run keeps its stored counts.
+    pub counters: [i32; 2],
     /// `None` when the run has no trusted violation log, which keeps a stored count.
     pub sandbox_violations: Option<SandboxViolations>,
     /// Terminals whose spawn is still in doubt, which keep their state.
@@ -87,6 +89,8 @@ pub struct RunTermination<'a> {
 pub struct EndedRun {
     /// The stored status, which another writer may have set first.
     pub status: RunStatus,
+    /// Whether this call stored that status.
+    pub ended_here: bool,
     pub effect: StopEffect,
 }
 
@@ -174,7 +178,7 @@ pub async fn terminate_run(
 ) -> Result<EndedRun, StopFailure> {
     let stopped = capture_then_stop(pool, terminal, &request.intent).await?;
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
-    let status = pool
+    let (status, ended_here) = pool
         .fenced_transaction(None, async |tx| {
             end_run(tx, sessions, request, &error).await
         })
@@ -183,17 +187,19 @@ pub async fn terminate_run(
         .ok_or(StopFailure::NotFound)?;
     Ok(EndedRun {
         status,
+        ended_here,
         effect: stopped.effect,
     })
 }
 
-/// The status the run ends with, or `None` when the run is gone. An ending stored first wins.
+/// The status the run ends with and whether this call stored it, or `None` when the run is
+/// gone. An ending stored first wins.
 async fn end_run(
     tx: &Transaction<'_>,
     sessions: StatusSink,
     request: &RunTermination<'_>,
     error: &str,
-) -> Result<Option<RunStatus>, RunReadError> {
+) -> Result<Option<(RunStatus, bool)>, RunReadError> {
     let intent = &request.intent;
     let Some(row) = tx
         .query_opt(
@@ -206,7 +212,7 @@ async fn end_run(
     };
     let stored = status_from_stored(row.get(0))?;
     if !matches!(stored, RunStatus::Pending | RunStatus::Running) {
-        return Ok(Some(stored));
+        return Ok(Some((stored, false)));
     }
     let terminal_id: Option<Uuid> = row.get(1);
     if let Some(terminal_id) = terminal_id {
@@ -226,12 +232,12 @@ async fn end_run(
         error,
         result: None,
         terminal_reason: intent.reason.filter(|_| cancelled),
-        counters: (!cancelled).then_some([0, 0]),
+        counters: (!cancelled).then_some(request.counters),
         sandbox_violations: request.sandbox_violations,
         held_terminals: request.held_terminals,
     };
     store_ending(tx, sessions, &ending).await?;
-    Ok(Some(status))
+    Ok(Some((status, true)))
 }
 
 fn error_text(reason: Option<&str>, captured: Option<&str>) -> String {

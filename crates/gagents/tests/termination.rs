@@ -2178,6 +2178,7 @@ fn terminate(
 fn termination(run_id: Uuid, action: TerminalAction) -> RunTermination<'static> {
     RunTermination {
         intent: intent(run_id, action),
+        counters: [0, 0],
         sandbox_violations: None,
         held_terminals: &[],
     }
@@ -2638,6 +2639,7 @@ fn each_action_writes_its_own_ending() {
             &outcome,
             &EndedRun {
                 status,
+                ended_here: true,
                 effect: StopEffect::Killed,
             },
         );
@@ -2693,6 +2695,7 @@ fn the_ending_keeps_a_held_terminal_and_stores_the_violation_count() {
         &outcome,
         &EndedRun {
             status: RunStatus::Error,
+            ended_here: true,
             effect: StopEffect::Killed,
         },
     );
@@ -2727,6 +2730,7 @@ fn a_run_ended_during_the_stop_keeps_that_ending() {
         &outcome,
         &EndedRun {
             status: RunStatus::Success,
+            ended_here: false,
             effect: StopEffect::Killed,
         },
     );
@@ -2874,6 +2878,7 @@ fn a_daemon_stop_parks_the_runs_sessions() {
         &outcome,
         &EndedRun {
             status: RunStatus::Cancelled,
+            ended_here: true,
             effect: StopEffect::Killed,
         },
     );
