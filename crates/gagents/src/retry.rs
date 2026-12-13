@@ -8,10 +8,10 @@ use gobby_core::postgres_pool::Pool;
 use gobby_sessions::mutate::StatusSink;
 use uuid::Uuid;
 
-use crate::capture::{EndedRun, RunTerminal, StopFailure};
-use crate::runs::completion::CompletionDelivery;
+use crate::capture::{EndedRun, RunTerminal, RunTermination, StopFailure, terminate_run};
+use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{RunReadError, TerminalAction};
-use crate::termination::SandboxViolations;
+use crate::termination::{SandboxViolations, TerminationIntent};
 
 /// An active run whose termination was recorded, or whose session ended under a terminal that
 /// may still run.
@@ -40,20 +40,119 @@ pub struct TerminationRetry<'a> {
 
 /// The machine's candidates, the earliest request first.
 pub async fn termination_candidates(
-    _pool: &Pool,
-    _machine_id: Uuid,
-    _limit: i64,
+    pool: &Pool,
+    machine_id: Uuid,
+    limit: i64,
 ) -> Result<Vec<TerminationCandidate>, RunReadError> {
-    Ok(Vec::new())
+    pool.read_snapshot(async |tx| {
+        let rows = tx
+            .query(
+                "SELECT run.id, run.terminal_id, run.child_session_id,
+                        run.pending_terminal_action, run.pending_terminal_reason,
+                        COALESCE(run.tool_calls_count, 0), COALESCE(run.turns_used, 0)
+                 FROM agent_runs AS run
+                 WHERE run.status IN ('pending', 'running')
+                   AND run.machine_id = $1
+                   AND (
+                       run.pending_terminal_action IS NOT NULL
+                       OR (
+                           EXISTS (
+                               SELECT 1 FROM terminals
+                               WHERE terminals.id = run.terminal_id
+                                 AND terminals.state IN ('pending', 'live')
+                           )
+                           AND EXISTS (
+                               SELECT 1 FROM sessions
+                               WHERE sessions.status IN ('expired', 'deleted')
+                                 AND (
+                                     sessions.id = run.child_session_id
+                                     OR sessions.agent_run_id = run.id
+                                 )
+                           )
+                       )
+                   )
+                 ORDER BY run.termination_requested_at NULLS LAST, run.updated_at
+                 LIMIT $2",
+                &[&machine_id, &limit],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| TerminationCandidate {
+                run_id: row.get(0),
+                terminal_id: row.get(1),
+                child_session_id: row.get(2),
+                action: row.get::<_, Option<&str>>(3).and_then(pending_action),
+                reason: row.get(4),
+                counters: [row.get(5), row.get(6)],
+            })
+            .collect())
+    })
+    .await
+}
+
+/// The table admits only these four.
+fn pending_action(text: &str) -> Option<TerminalAction> {
+    match text {
+        "complete" => Some(TerminalAction::Complete),
+        "fail" => Some(TerminalAction::Fail),
+        "timeout" => Some(TerminalAction::Timeout),
+        "cancel" => Some(TerminalAction::Cancel),
+        _ => None,
+    }
 }
 
 /// Ends one candidate, then hands its completion off once if this call ended it.
 pub async fn retry_termination(
-    _pool: &Pool,
-    _terminal: &dyn RunTerminal,
-    _delivery: &dyn CompletionDelivery,
-    _sessions: StatusSink,
-    _retry: &TerminationRetry<'_>,
+    pool: &Pool,
+    terminal: &dyn RunTerminal,
+    delivery: &dyn CompletionDelivery,
+    sessions: StatusSink,
+    retry: &TerminationRetry<'_>,
 ) -> Result<EndedRun, StopFailure> {
-    Err(StopFailure::NotFound)
+    let run_id = retry.candidate.run_id;
+    let action = retry
+        .candidate
+        .action
+        .unwrap_or(if retry.counters == [0, 0] {
+            TerminalAction::Fail
+        } else {
+            TerminalAction::Complete
+        });
+    let recorded = retry
+        .candidate
+        .reason
+        .as_deref()
+        .filter(|reason| !reason.is_empty());
+    let (default_reason, verb) = match action {
+        TerminalAction::Complete => (None, "completed"),
+        TerminalAction::Fail => (
+            Some("Agent completed with no activity (0 tool calls, 0 turns)"),
+            "failed",
+        ),
+        TerminalAction::Timeout => (None, "failed"),
+        TerminalAction::Cancel => (Some("user_cancelled"), "cancelled"),
+    };
+    let request = RunTermination {
+        intent: TerminationIntent {
+            run_id,
+            action,
+            reason: recorded.or(default_reason),
+            result_prefix: None,
+        },
+        counters: retry.counters,
+        sandbox_violations: retry.sandbox_violations,
+        held_terminals: retry.held_terminals,
+    };
+    let ended = terminate_run(pool, terminal, sessions, &request).await?;
+    if ended.ended_here {
+        // The run is already ended, so a refusal while the daemon stops changes nothing here.
+        let _ = delivery
+            .deliver_completion(CompletionHandoff::Existing {
+                run_id,
+                message: Some(format!("Agent {run_id} {verb}")),
+            })
+            .await;
+    }
+    Ok(ended)
 }
