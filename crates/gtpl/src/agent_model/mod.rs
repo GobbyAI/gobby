@@ -155,6 +155,18 @@ impl AgentDefinitionBody {
     pub fn declares(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|held| held == capability)
     }
+
+    /// Whether an operator may activate this definition in the current session.
+    pub fn supports_current_session_activation(&self) -> bool {
+        let body = &self.normalized;
+        body["enabled"] == true
+            && body["surfaces"]
+                .as_array()
+                .is_some_and(|surfaces| surfaces.iter().any(|surface| surface == "persona"))
+            && body["workflows"]["pipeline"]
+                .as_str()
+                .is_none_or(str::is_empty)
+    }
 }
 
 /// `AgentWorkflows.model_validate(raw).model_dump()` for a stored body's `workflows` alone.
