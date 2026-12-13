@@ -16,6 +16,7 @@ pub mod seats;
 pub mod sessions;
 pub mod spawn;
 pub(crate) mod time_windows;
+pub(crate) mod tool_outcomes;
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]
@@ -175,7 +176,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("has_active_agent_wait", Unwired),
         ("has_active_coordination_wait", Unwired),
         ("has_durable_stop_wait", Unwired),
-        ("has_open_tool_error", Evidence),
         ("is_argumentless_proxy_tool", Unwired),
         ("is_current_plan_artifact", Unwired),
         ("is_discovery_tool", Unwired),
@@ -202,8 +202,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("task_needs_human_review", Claims),
         ("task_state_in", Claims),
         ("task_type_in", Claims),
-        ("tool_call_failed", Unwired),
-        ("tool_call_succeeded", Unwired),
         ("wrapped_validation_command", Gates),
     ]
 };

@@ -467,6 +467,9 @@ const CONTEXT_INSTRUCTIONS: &str = "context_instructions";
 const FIRST_UNLOADED_INSTRUCTION: &str = "first_unloaded_instruction";
 const MISSING_CLAIMED_TASK_EXTRA_SKILLS: &str = "missing_claimed_task_extra_skills";
 const TIME_IN_WINDOWS: &str = "time_in_windows";
+const HAS_OPEN_TOOL_ERROR: &str = "has_open_tool_error";
+const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
+const TOOL_CALL_FAILED: &str = "tool_call_failed";
 
 impl Scope for PassScope<'_, '_> {
     fn variable(&self, name: &str) -> Option<Value> {
@@ -482,6 +485,9 @@ impl Scope for PassScope<'_, '_> {
             || name == FIRST_UNLOADED_INSTRUCTION
             || name == MISSING_CLAIMED_TASK_EXTRA_SKILLS
             || name == TIME_IN_WINDOWS
+            || name == HAS_OPEN_TOOL_ERROR
+            || name == TOOL_CALL_SUCCEEDED
+            || name == TOOL_CALL_FAILED
             || self.input.host.has_function(name)
     }
 
@@ -501,6 +507,15 @@ impl Scope for PassScope<'_, '_> {
             TIME_IN_WINDOWS => {
                 helpers::time_windows::time_in_windows(&args, || self.input.host.rule_now())
             }
+            HAS_OPEN_TOOL_ERROR => {
+                helpers::tool_outcomes::has_open_tool_error(self.variables, &args)
+            }
+            TOOL_CALL_SUCCEEDED | TOOL_CALL_FAILED => helpers::tool_outcomes::tool_call_matches(
+                self.input.data,
+                self.input.metadata,
+                &args,
+                name == TOOL_CALL_SUCCEEDED,
+            ),
             ASSISTANT_RESPONSE_MATCHES_ANY => {
                 let text = assistant_response_text(
                     &Json::Object(self.input.data.clone()),

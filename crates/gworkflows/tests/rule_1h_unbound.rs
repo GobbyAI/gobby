@@ -116,7 +116,6 @@ enum Failure {
 // Each row records the helper's Python source and its port commit.
 const DEFERRED: &[(&str, u8, Owner)] = &[
     // Evidence: safe_evaluator.py:734-751; condition_helpers.py:485-487.
-    ("has_open_tool_error", 7, Owner::Evidence),
     ("is_validation_command", 7, Owner::Evidence),
     // Task claims: condition_helpers.py:32-66,633-660,730-826;
     // safe_evaluator.py:562-577,753-788; engine/templating.py:86-91.
@@ -164,8 +163,6 @@ const UNWIRED: &[&str] = &[
     "remote_fetch_execution",
     "schema_lease_key",
     "task_mutation_requires_tasks_skill",
-    "tool_call_failed",
-    "tool_call_succeeded",
 ];
 
 // Names that are answered: the language's builtins, the helper dispatchers, and
@@ -186,6 +183,7 @@ const ANSWERED: &[&str] = &[
     "dict",
     "first_unloaded_instruction",
     "get_touched_file_paths",
+    "has_open_tool_error",
     "has_pending_messages",
     "has_stop_signal",
     "int",
@@ -221,6 +219,8 @@ const ANSWERED: &[&str] = &[
     "temp_scratchpad_write",
     "temp_write_admitted_dirs",
     "time_in_windows",
+    "tool_call_failed",
+    "tool_call_succeeded",
     "touches_claude_memory_path",
     "touches_docker_policy_path",
     "touches_ui_design_path",
