@@ -51,7 +51,6 @@ pub struct ApplyDefinitionInput<'a> {
 pub struct ApplyDefinitionAnswer {
     pub answer: Value,
     pub invalid_definition: Option<String>,
-    pub malformed_skill: Option<String>,
     pub step_recovery: Option<Result<StepRecovery, StepRecoveryError>>,
     pub step_read_error: Option<StepInstanceError>,
     pub cleared_panes: Vec<Uuid>,
@@ -62,7 +61,6 @@ impl ApplyDefinitionAnswer {
         Self {
             answer,
             invalid_definition: None,
-            malformed_skill: None,
             step_recovery: None,
             step_read_error: None,
             cleared_panes: Vec::new(),
@@ -297,7 +295,7 @@ async fn prepare_activation(
 
     let rows = match read_activation_rows(tx, input.session_id).await {
         Ok(rows) => rows,
-        Err(ActivationReadError::MalformedSkillRow { skill }) => return Ok(malformed_skill(skill)),
+        Err(ActivationReadError::MalformedSkillRow { .. }) => return Ok(malformed_skill()),
         Err(error) => return Err(ApplyDefinitionError::Rows(error)),
     };
     let skills = rows.skills();
@@ -310,8 +308,8 @@ async fn prepare_activation(
         spawned: false,
     }) {
         Ok(changes) => changes,
-        Err(DefinitionChangesError::SkillMetadata(error)) => {
-            return Ok(malformed_skill(error.skill));
+        Err(DefinitionChangesError::SkillMetadata(_)) => {
+            return Ok(malformed_skill());
         }
         Err(DefinitionChangesError::Pin(_)) => return Err(ApplyDefinitionError::Pin),
     };
@@ -379,13 +377,11 @@ fn refuse(code: &str, error: &str) -> PreparedActivation {
     PreparedActivation::Answer(ApplyDefinitionAnswer::new(refusal(code, error)))
 }
 
-fn malformed_skill(skill: String) -> PreparedActivation {
-    let mut answer = ApplyDefinitionAnswer::new(refusal(
+fn malformed_skill() -> PreparedActivation {
+    PreparedActivation::Answer(ApplyDefinitionAnswer::new(refusal(
         "skill_metadata_invalid",
         "A skill has malformed metadata",
-    ));
-    answer.malformed_skill = Some(skill);
-    PreparedActivation::Answer(answer)
+    )))
 }
 
 async fn definition_refusal(

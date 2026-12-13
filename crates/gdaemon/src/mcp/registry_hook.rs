@@ -93,6 +93,7 @@ pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>>
         Arc::clone(&deps.pool),
         deps.worker_ops.clone(),
     ));
+    families.push(crate::agent_tools::family());
     families
 }
 

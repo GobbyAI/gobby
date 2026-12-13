@@ -365,7 +365,6 @@ fn applied_answer_reports_counts_overlays_and_step_instance() -> Result<()> {
         );
         assert_eq!(result.cleared_panes, [LIVE_PANE, PENDING_PANE]);
         assert!(result.invalid_definition.is_none());
-        assert!(result.malformed_skill.is_none());
         assert!(result.step_read_error.is_none());
         assert!(matches!(
             result.step_recovery,
@@ -585,14 +584,12 @@ fn terminal_backend_and_malformed_skill_have_public_refusals() -> Result<()> {
             result.answer, expected,
             "terminal backend refusal includes choices"
         );
-        assert!(result.malformed_skill.is_none());
         let result = apply(&pool, &binding, input(AGENT)).await?;
         assert_eq!(
             result.answer,
             refusal("skill_metadata_invalid", "A skill has malformed metadata"),
             "malformed skill refusal excludes its private name"
         );
-        assert_eq!(result.malformed_skill.as_deref(), Some(BAD_SKILL));
         assert_eq!(rows_snapshot(&pool).await?, before);
         assert!(binding.take_calls().is_empty());
         Ok(())

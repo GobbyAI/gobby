@@ -3,6 +3,7 @@
 #![recursion_limit = "256"]
 
 pub mod admin_lifecycle;
+mod agent_tools;
 pub mod auth_family;
 mod casefold;
 pub mod cron_runtime;
