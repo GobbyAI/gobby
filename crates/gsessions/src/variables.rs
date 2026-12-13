@@ -332,6 +332,21 @@ async fn mutate(
     .map_err(DomainError::internal)
 }
 
+/// Whether a queued, pending or running agent run names the session as its child, or the session's
+/// step instance is enabled. A corrupt stored snapshot still counts as a seat, so it refuses.
+pub async fn holds_seat(txn: &Transaction<'_>, session_id: Uuid) -> Result<bool, TransactionError> {
+    let row = txn
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM agent_runs WHERE child_session_id = $1
+                            AND status IN ('queued', 'pending', 'running'))
+                 OR EXISTS (SELECT 1 FROM agent_step_instances
+                            WHERE session_id = $1 AND enabled)",
+            &[&session_id],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
 /// Python's `native_variable_write_error` without its prefix. `None` admits the write.
 async fn write_refusal(
     pool: &Pool,
@@ -345,18 +360,7 @@ async fn write_refusal(
             .transaction(None, async |txn| -> Result<_, SessionVariableError> {
                 let role = layered(txn, caller).await?.remove(AGENT_TYPE);
                 let row = session_row(txn, caller).await?;
-                // A corrupt stored snapshot still counts as a seat, so it refuses.
-                let seated: bool = txn
-                    .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM agent_runs WHERE child_session_id = $1
-                                        AND status IN ('queued', 'pending', 'running'))
-                             OR EXISTS (SELECT 1 FROM agent_step_instances
-                                        WHERE session_id = $1 AND enabled)",
-                        &[&caller],
-                    )
-                    .await?
-                    .get(0);
-                Ok((role, row, seated))
+                Ok((role, row, holds_seat(txn, caller).await?))
             })
             .await
             .map_err(DomainError::internal)?,
