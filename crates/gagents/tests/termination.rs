@@ -4147,3 +4147,33 @@ fn a_retried_completion_gets_close_details() {
         json!(format!("{STORED_RESULT}\n\n{CLOSE_DETAILS}"))
     );
 }
+
+/// Python ends only a pending or running run (`src/gobby/agents/runner_queries.py:127`) and
+/// hands off only an ended one (`src/gobby/agents/run_completion.py:379`).
+#[test]
+fn a_queued_run_is_neither_ended_nor_handed_off() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "queued", None);
+    fixture.seed_task(RUN, TASK);
+    let before = stored_run(&fixture, RUN);
+    let request = structured(RUN, clean_exit(RUN).0);
+    let terminal = FakeTerminal::live();
+    let actual = [Some(&terminal), None]
+        .map(|terminal| end_structured(&fixture, terminal, &request, [false, false]));
+    let after = stored_run(&fixture, RUN);
+    fixture.teardown();
+    for (outcome, steps) in actual {
+        assert!(
+            matches!(
+                outcome,
+                Err(StopFailure::NotActive {
+                    status: RunStatus::Queued
+                })
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(steps, []);
+    }
+    assert!(terminal.effects().is_empty());
+    assert_eq!(after, before);
+}
