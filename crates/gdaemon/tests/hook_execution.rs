@@ -71,6 +71,7 @@ const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
 const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
 const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
 const SESSION: &str = "11111111-2222-4333-8444-555555555555";
+const DROID_SESSION: &str = "44444444-5555-4666-8777-888888888888";
 const EXTERNAL: &str = "claude-external-1";
 const DENY_REASON: &str = "blocked by a synthetic rule";
 const ENVELOPE: &str = "n-1767225600000-door";
@@ -1742,12 +1743,16 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
     let claude_submit = ("claude", "user-prompt-submit", "UserPromptSubmit");
     let codex_pre = ("codex", "PreToolUse", "PreToolUse");
     let codex_ask = ("codex", "PermissionRequest", "PermissionRequest");
+    let droid_pre = ("droid", "PreToolUse", "PreToolUse");
+    let droid_submit = ("droid", "UserPromptSubmit", "UserPromptSubmit");
     let claude = Some(SESSION);
     let codex = Some(CODEX_SESSION);
+    let droid = Some(DROID_SESSION);
 
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     hub.session(CODEX_SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    hub.session(DROID_SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
     let home = Home::new(Some(HUB));
     let peer: SocketAddr = PEER.parse()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1799,6 +1804,21 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             denial,
             codex_permission,
         ),
+        ("droid tool", droid_pre, droid, denial, droid_tool_deny()),
+        (
+            "droid tool unbound",
+            droid_pre,
+            None,
+            denial,
+            droid_tool_deny(),
+        ),
+        (
+            "droid prompt",
+            droid_submit,
+            droid,
+            denial,
+            json!({"continue": true, "decision": "block", "reason": DENY_REASON}),
+        ),
         (
             "claude tool allow",
             claude_tool,
@@ -1835,7 +1855,7 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
                     session,
                     &envelope_id,
                     json!(StagedEffects::default()),
-                    hook_type != "user-prompt-submit",
+                    event_name != "UserPromptSubmit",
                 )
             })
             .into_iter()
@@ -2254,13 +2274,151 @@ fn a_node_tool_call_fails_closed_on_the_unbound_checkout() -> Result<()> {
     Ok(())
 }
 
+/// Grok and Droid deliveries run the path Claude's do: the pass sees the checked session and
+/// the project, and its answer renders in the CLI's own shape.
+#[test]
+fn grok_and_droid_run_the_pass_and_render_its_answer() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "grok", PROJECT)?;
+    hub.session(DROID_SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
+    let proceeds = json!({"continue": true});
+    let grok_deny = json!({"continue": true, "decision": "deny", "reason": DENY_REASON});
+    let droid_deny = droid_tool_deny();
+    let block = json!({"continue": true, "decision": "block", "reason": DENY_REASON});
+    let (grok, droid) = (Some(SESSION), Some(DROID_SESSION));
+    let grok_tool = ("grok", "pre_tool_use");
+    let droid_tool = ("droid", "PreToolUse");
+    let (local, remote) = (EpochScope::Local, node()?);
+    let (allow, deny): (Reply, Reply) = (allow, deny);
+
+    let mut wrong = Vec::new();
+    for (name, (source, hook_type), scope, session, reply, want) in [
+        ("grok allow", grok_tool, local, grok, allow, &proceeds),
+        ("grok deny", grok_tool, local, grok, deny, &grok_deny),
+        (
+            "grok deny unbound",
+            grok_tool,
+            local,
+            None,
+            deny,
+            &grok_deny,
+        ),
+        ("grok stop", ("grok", "stop"), local, grok, deny, &block),
+        ("grok node", grok_tool, remote, None, deny, &grok_deny),
+        ("droid allow", droid_tool, local, droid, allow, &proceeds),
+        ("droid deny", droid_tool, local, droid, deny, &droid_deny),
+        (
+            "droid deny unbound",
+            droid_tool,
+            local,
+            None,
+            deny,
+            &droid_deny,
+        ),
+        ("droid stop", ("droid", "Stop"), local, droid, deny, &block),
+        ("droid node", droid_tool, remote, None, deny, &droid_deny),
+    ] {
+        let (cwd, machine, project) = if scope == EpochScope::Local {
+            (hub.project_dir.as_str(), HUB, PROJECT)
+        } else {
+            ("/srv/node-app", NODE, NODE_PROJECT)
+        };
+        let mut input = hub_tool_call(cwd);
+        input["hook_event_name"] = json!(hook_type);
+        input["machine_id"] = json!(machine);
+        let mut delivery = Delivery::claude(hook_type, scope, input);
+        delivery.source = source;
+        delivery.header = session.map(str::to_owned);
+        let pass = Recorder::new(reply);
+        let answer = run(&binding(&hub, Parts::with(&pass)), &delivery)?
+            .map(|outcome| (json!(outcome.response), outcome.evaluated));
+        let observed = (
+            answer,
+            pass.seen().map(|seen| (seen.session_id, seen.project)),
+        );
+        let decides = !hook_type.eq_ignore_ascii_case("stop");
+        let expected = (
+            Ok((want.clone(), decides && session.is_some())),
+            Some((
+                session.map(uuid).transpose()?,
+                PassProject::Project(uuid(project)?),
+            )),
+        );
+        if observed != expected {
+            wrong.push((name, observed, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+    Ok(())
+}
+
+/// Droid's answer to a denied tool call.
+fn droid_tool_deny() -> Value {
+    json!({
+        "continue": true,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": DENY_REASON,
+        },
+    })
+}
+
+/// One warning names the delivery's keys, sorted, and none of its values (droid.py:131-138).
+#[test]
+fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let binding = binding(&hub, Parts::with(&Recorder::new(allow)));
+    let mut unnamed = Delivery::claude(
+        "SessionStart",
+        EpochScope::Local,
+        json!({"source": "synthetic-value", "machine_id": HUB, "cwd": hub.project_dir}),
+    );
+    unnamed.source = "droid";
+    let mut named = Delivery::claude("SessionStart", EpochScope::Local, unnamed.input.clone());
+    named.source = "droid";
+    named.input["session_id"] = json!(EXTERNAL);
+
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let outcomes = tracing::subscriber::with_default(subscriber, || {
+        [run(&binding, &unnamed), run(&binding, &named)]
+    });
+    for outcome in outcomes {
+        let outcome = outcome?;
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+    let warned: Vec<String> = logs
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("Droid SessionStart missing session id"))
+        .collect();
+    let [line] = warned.as_slice() else {
+        anyhow::bail!("expected one warning: {warned:?}");
+    };
+    assert!(line.contains("WARN"), "{line}");
+    assert!(
+        line.contains(r#"input_data_keys=["cwd", "machine_id", "source"]"#),
+        "{line}"
+    );
+    for value in ["synthetic-value", HUB, hub.project_dir.as_str()] {
+        assert!(!line.contains(value), "{line}");
+    }
+    Ok(())
+}
+
 #[test]
 fn other_clis_are_unavailable() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let pass = Recorder::new(allow);
     let binding = binding(&hub, Parts::with(&pass));
     let mut answers = Vec::new();
-    for source in ["droid", "grok", "agy", "git"] {
+    for source in ["agy", "git"] {
         let mut delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call("/"));
         delivery.source = source;
         answers.push(run(&binding, &delivery)?);
@@ -2268,8 +2426,6 @@ fn other_clis_are_unavailable() -> Result<()> {
     assert_eq!(
         answers,
         vec![
-            unavailable("no adapter execution for droid"),
-            unavailable("no adapter execution for grok"),
             unavailable("no adapter execution for agy"),
             unavailable("no adapter execution for git"),
         ]
