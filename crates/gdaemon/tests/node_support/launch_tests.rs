@@ -971,6 +971,28 @@ fn agy_gate_probes_again_after_a_timeout() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn agy_gate_probes_again_after_output_held_past_the_exit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().display().to_string();
+    let ready = root.path().join("ready");
+    // The holder keeps stdout open until `root` is dropped and takes this script with it.
+    executable(
+        &root.path().join("agy"),
+        &format!(
+            "hold() {{ for _ in $(seq 300); do [ -e \"$0\" ] || exit 0; sleep 0.1; done; }}\n\
+             [ -e '{}' ] || {{ hold & exit 0; }}\n\
+             echo 'Antigravity v1.1.18'",
+            ready.display()
+        ),
+    )?;
+    let reason = agy_support(&path, root.path()).expect_err("held output must refuse");
+    assert!(reason.contains("version none"), "{reason}");
+    fs::write(&ready, "")?;
+    agy_support(&path, root.path()).map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn agy_refusal_is_prepare_failed() -> Result<()> {
     let mut fixture = LaunchFixture::new().await?;
