@@ -14,6 +14,8 @@ use gobby_core::session_variables::SessionVariableError;
 use gobby_templates::{AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision};
 use serde_json::{Map, Value, json};
 
+#[path = "activation/apply_definition.rs"]
+mod apply_definition;
 #[path = "support/activation_db.rs"]
 mod db;
 #[path = "support/definition_binding.rs"]
