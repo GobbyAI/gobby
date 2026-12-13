@@ -3484,6 +3484,7 @@ async fn driver_admits_only_the_original_conflicted_write() {
     use uuid::Uuid;
 
     const ROOT: &str = "/synthetic/node/task-checkout";
+    const METADATA_NAME: &str = "original_tool_name";
     const INTEGRATION_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const LANDING_TIP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const MACHINE: Uuid = Uuid::from_u128(508);
@@ -3544,8 +3545,12 @@ async fn driver_admits_only_the_original_conflicted_write() {
                     let files = paths
                         .into_iter()
                         .map(|path| {
-                            let resolved =
-                                Path::new(ROOT).join(&path).to_string_lossy().into_owned();
+                            // The node expands a leading `~`.
+                            let expanded = path.replacen("~/", "/synthetic/node/", 1);
+                            let resolved = Path::new(ROOT)
+                                .join(&expanded)
+                                .to_string_lossy()
+                                .into_owned();
                             assert!(resolved == ROOT || resolved.starts_with(&format!("{ROOT}/")));
                             PathFact {
                                 kind: if resolved == ROOT {
@@ -3703,6 +3708,296 @@ async fn driver_admits_only_the_original_conflicted_write() {
         assert_eq!(outcome.response.decision, HookDecision::Block);
         assert_eq!(admission.0, 1);
     }
+
+    // The admission reads the prepared input. A patch call is admitted only when every file its
+    // text names is conflicted and agrees with the path sent beside it.
+    let update = |path: &str| {
+        format!("*** Begin Patch\n*** Update File: {path}\n@@\n-old\n+new\n*** End Patch\n")
+    };
+    let with_line = |line: &str| {
+        format!(
+            "*** Begin Patch\n*** Update File: conflict.txt\n@@\n-old\n+new\n{line}\n*** End Patch\n"
+        )
+    };
+    let honest = update("conflict.txt");
+    let patch = |tool_input: Value| json!({"tool_name": "apply_patch", "tool_input": tool_input});
+    let edit = json!({"file_path": "conflict.txt", "old_string": "old", "new_string": "new"});
+    // The forms an adapter delivers after its own normalization.
+    let normalized = |key: &str, text: Value| {
+        json!({
+            "tool_name": "Write", "_original_tool_name": "apply_patch",
+            "tool_input": {"file_path": "conflict.txt", key: text},
+        })
+    };
+    let in_metadata = |mut data: Value| {
+        let fields = data.as_object_mut().expect("event data");
+        let name = fields.remove("_original_tool_name").expect("tool name");
+        fields.insert(METADATA_NAME.into(), name);
+        data
+    };
+    let changes = |changes: Value| {
+        json!({
+            "tool_name": "Write",
+            "tool_input": {"file_path": "conflict.txt", "changes": changes},
+        })
+    };
+    let change =
+        |kind: Value| changes(json!([{"path": "conflict.txt", "kind": kind, "diff": "+new\n"}]));
+    let rows = [
+        ("patch", patch(json!({"patch": honest})), true),
+        ("content", patch(json!({"content": honest})), true),
+        ("text", patch(json!({"text": honest})), true),
+        ("diff", patch(json!({"diff": honest})), true),
+        ("bare text", patch(json!(honest)), true),
+        (
+            "same file, absolute",
+            patch(json!({"patch": honest, "file_path": format!("{ROOT}/conflict.txt")})),
+            true,
+        ),
+        (
+            "tool aliases",
+            json!({"toolName": "Edit", "toolArgs": edit}),
+            true,
+        ),
+        (
+            "JSON text",
+            json!({"tool_name": "Edit", "tool_input": edit.to_string()}),
+            true,
+        ),
+        (
+            "change list",
+            json!({"tool_name": "Write", "tool_input": {"changes": [{"path": "conflict.txt", "content": "new"}]}}),
+            true,
+        ),
+        (
+            "mixed change list",
+            json!({"tool_name": "Write", "tool_input": {"changes": [
+                {"path": "conflict.txt", "content": "new"},
+                {"path": "unrelated.txt", "content": "new"},
+            ]}}),
+            false,
+        ),
+        (
+            "mixed update",
+            patch(json!({"patch": with_line("*** Update File: unrelated.txt")})),
+            false,
+        ),
+        (
+            "mixed delete",
+            patch(json!({"patch": with_line("*** Delete File: unrelated.txt")})),
+            false,
+        ),
+        (
+            "mixed move",
+            patch(json!({"patch": with_line("*** Move to: unrelated.txt")})),
+            false,
+        ),
+        (
+            "two texts",
+            patch(json!({"patch": honest, "diff": update("unrelated.txt")})),
+            false,
+        ),
+        (
+            "other path sent",
+            patch(json!({"patch": honest, "file_path": "unrelated.txt"})),
+            false,
+        ),
+        (
+            "no header",
+            patch(json!({"patch": "-old\n+new\n", "file_path": "conflict.txt"})),
+            false,
+        ),
+        (
+            "unknown header",
+            patch(json!({"patch": with_line("*** Fixture File: unrelated.txt")})),
+            false,
+        ),
+        (
+            "trailing space",
+            patch(json!({"patch": update("conflict.txt ")})),
+            false,
+        ),
+        (
+            "line separator",
+            patch(json!({"patch": update("conflict.txt\u{2028}")})),
+            false,
+        ),
+        (
+            "own directory",
+            patch(json!({"patch": honest, "workdir": ROOT})),
+            false,
+        ),
+        ("command text", patch(json!({"command": honest})), false),
+        (
+            "extra text",
+            patch(json!({"patch": honest, "input": update("unrelated.txt")})),
+            false,
+        ),
+        (
+            "home path",
+            patch(json!({"patch": update("~/task-checkout/conflict.txt")})),
+            false,
+        ),
+        ("normalized", normalized("patch", json!(honest)), true),
+        (
+            "normalized, mixed",
+            normalized("patch", json!(with_line("*** Update File: unrelated.txt"))),
+            false,
+        ),
+        (
+            "normalized, other path sent",
+            normalized("patch", json!(update("unrelated.txt"))),
+            false,
+        ),
+        (
+            "name in metadata",
+            in_metadata(normalized("content", json!(honest))),
+            true,
+        ),
+        (
+            "name in metadata, other path sent",
+            in_metadata(normalized("content", json!(update("unrelated.txt")))),
+            false,
+        ),
+        (
+            "edit with a patch",
+            json!({"tool_name": "Edit", "tool_input": {
+                "file_path": "conflict.txt", "patch": update("unrelated.txt"),
+            }}),
+            false,
+        ),
+        (
+            "edit with a diff",
+            json!({"tool_name": "Edit", "tool_input": {
+                "file_path": "conflict.txt", "diff": update("unrelated.txt"),
+            }}),
+            false,
+        ),
+        (
+            "patch is a list",
+            normalized("patch", json!([update("unrelated.txt")])),
+            false,
+        ),
+        ("change add", change(json!({"type": "add"})), true),
+        ("change delete", change(json!({"type": "delete"})), true),
+        (
+            "change update",
+            change(json!({"type": "update", "move_path": null})),
+            true,
+        ),
+        (
+            "change update, no move key",
+            change(json!({"type": "update"})),
+            true,
+        ),
+        (
+            "change move to a conflicted file",
+            change(json!({"type": "update", "move_path": "conflict.txt"})),
+            true,
+        ),
+        (
+            "change move away",
+            change(json!({"type": "update", "move_path": "unrelated.txt"})),
+            false,
+        ),
+        (
+            "change add with a move",
+            change(json!({"type": "add", "move_path": null})),
+            false,
+        ),
+        (
+            "change of unknown kind",
+            change(json!({"type": "fixture"})),
+            false,
+        ),
+        (
+            "change kind with an unknown key",
+            change(json!({"type": "update", "fixture": "unrelated.txt"})),
+            false,
+        ),
+        ("change kind is text", change(json!("update")), false),
+        (
+            "change with an unknown key",
+            changes(json!([{"path": "conflict.txt", "fixture": "unrelated.txt"}])),
+            false,
+        ),
+        (
+            "change diff is a list",
+            changes(json!([{"path": "conflict.txt", "diff": ["+new"]}])),
+            false,
+        ),
+        (
+            "change is text",
+            changes(json!([{"path": "conflict.txt"}, "unrelated.txt"])),
+            false,
+        ),
+        ("no changes", changes(json!([])), false),
+        (
+            "changes by path",
+            changes(json!({"unrelated.txt": {"type": "update"}})),
+            false,
+        ),
+        (
+            "changes with their own directory",
+            json!({"tool_name": "Write", "tool_input": {
+                "changes": [{"path": "conflict.txt"}], "workdir": "/elsewhere",
+            }}),
+            false,
+        ),
+    ];
+    let mut answers = Vec::new();
+    for (name, data, _) in &rows {
+        let probe = Arc::new(Probe::default());
+        probe
+            .base_merge_branches
+            .lock()
+            .expect("fixture merge authority")
+            .insert(
+                (SESSION, PROJECT, PathBuf::from(ROOT)),
+                BaseMergeBranches {
+                    integration: "fixture-integration".into(),
+                    landing: "fixture-landing".into(),
+                },
+            );
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let lifecycle = lifecycle_rewrite::subject(Seams {
+            enforcement: enforcement.clone(),
+            ..Seams::default()
+        });
+        let driver = driver_cases::subject(Vec::new(), probe, Arc::new(lifecycle))
+            .with_node_checkout(|| Box::new(WriteCheckout(Arc::default())));
+        let mut hook = event(
+            HookEventType::BeforeTool,
+            SessionSource::Claude,
+            data.clone(),
+        );
+        if let Some(name) = hook.data.remove(METADATA_NAME) {
+            hook.metadata.insert(METADATA_NAME.into(), name);
+        }
+        hook.cwd = Some(ROOT.into());
+        let classes = ToolClassPolicy::default();
+        let mut admission = Admission(0);
+        driver
+            .evaluate(DriverInput {
+                project: PassProject::Project(PROJECT),
+                checkout_origin: EpochScope::Remote(MACHINE),
+                ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+            })
+            .await
+            .expect(name);
+        let Some(EnforcementCall::Agent {
+            base_merge_write, ..
+        }) = enforcement.calls().into_iter().next()
+        else {
+            panic!("{name}: enforcement is called first for the agent");
+        };
+        answers.push((*name, base_merge_write));
+    }
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|(name, _, admitted)| (*name, *admitted))
+        .collect();
+    assert_eq!(answers, expected);
 }
 
 // Red 9e. link_commit and auto_link_commits credit a commit on any envelope that is not a
@@ -7171,4 +7466,425 @@ async fn lifecycle_observed_claim_id_born_passing_controls() {
         ("failed after writes", HookDecision::Allow, None),
     ];
     assert_eq!(observed, expected);
+}
+
+// Red 12a. The driver prepares one copy of the event before its observers, enforcement and
+// pass read it (workflows/hooks.py:316-325, engine/core.py:259-278).
+mod event_preparation {
+    use super::*;
+    use std::sync::Mutex;
+
+    use driver_cases::{Admission, PassMode, PassRunner, Probe, input, note_row};
+    use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+    use gobby_workflows::definitions::StoredRule;
+    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, RuleDriver};
+    use gobby_workflows::engine::pass::PassOutcome;
+    use gobby_workflows::engine::tool_class::ToolClassPolicy;
+    use gobby_workflows::event::{HookEvent, SessionSource};
+    use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
+    use lifecycle_fixtures::Observers;
+    use lifecycle_rewrite::{EnforcementCall, RecordingEnforcement, Seams};
+    use observer_reads::event;
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    const SESSION: Uuid = Uuid::from_u128(520);
+    const MACHINE: Uuid = Uuid::from_u128(521);
+    const SESSION_KEY: &str = "_platform_session_id";
+    const BYPASS: &str = "_compact_turn_end_bypass_pending";
+
+    /// Keeps each event an observer receives. It changes nothing.
+    #[derive(Default)]
+    struct SeenEvents(Mutex<Vec<HookEvent>>);
+
+    impl SeenEvents {
+        fn events(&self) -> Vec<HookEvent> {
+            self.0.lock().expect("fixture events").clone()
+        }
+    }
+
+    impl Observers for SeenEvents {
+        fn observe<'a>(
+            &'a self,
+            _kind: Kind,
+            event: &'a HookEvent,
+            _variables: &'a Map<String, Value>,
+            _session_id: Option<Uuid>,
+        ) -> BoxFut<'a, ObserverResult> {
+            self.0.lock().expect("fixture events").push(event.clone());
+            Box::pin(async { ObserverResult::Unchanged })
+        }
+    }
+
+    /// Every node read fails, so the event cannot be normalized.
+    struct ClosedNode;
+
+    impl NodeCheckoutBackend for ClosedNode {
+        fn read(&mut self, _: Uuid, _: NodeRequest) -> Result<NodeReply, NodeReadError> {
+            Err(NodeReadError::TransportClosed)
+        }
+    }
+
+    async fn drive(
+        rows: Vec<StoredRule>,
+        seams: Seams,
+        hook: &mut HookEvent,
+        session_id: Option<Uuid>,
+        checkout_origin: EpochScope,
+    ) -> Result<DriverOutcome, DriverError> {
+        let driver = driver_cases::subject(
+            rows,
+            Arc::new(Probe::default()),
+            Arc::new(lifecycle_rewrite::subject(seams)),
+        )
+        .with_node_checkout(|| Box::new(ClosedNode));
+        let classes = ToolClassPolicy::default();
+        let mut admission = Admission(0);
+        driver
+            .evaluate(DriverInput {
+                checkout_origin,
+                ..input(hook, session_id, &classes, &mut admission)
+            })
+            .await
+    }
+
+    /// The event the first observer receives for one before-tool hook.
+    async fn observed(mut hook: HookEvent, session_id: Option<Uuid>) -> HookEvent {
+        let seen = Arc::new(SeenEvents::default());
+        let seams = Seams {
+            observers: seen.clone(),
+            ..Seams::default()
+        };
+        drive(Vec::new(), seams, &mut hook, session_id, EpochScope::Local)
+            .await
+            .expect("completed fixture event");
+        seen.events().remove(0)
+    }
+
+    fn tool(data: Value) -> HookEvent {
+        event(HookEventType::BeforeTool, SessionSource::Claude, data)
+    }
+
+    #[tokio::test]
+    async fn driver_fills_cwd_and_project_path_before_observers() {
+        // hooks.py:320 is a setdefault: the key is always there afterwards, and a value the
+        // payload sent stays, a null included.
+        for (cwd, data, expected) in [
+            (Some("/synthetic/a"), json!({}), json!("/synthetic/a")),
+            (Some(""), json!({}), json!("")),
+            (None, json!({}), Value::Null),
+            (
+                Some("/synthetic/a"),
+                json!({"cwd": "/synthetic/b"}),
+                json!("/synthetic/b"),
+            ),
+            (Some("/synthetic/a"), json!({"cwd": null}), Value::Null),
+        ] {
+            let mut hook = tool(data.clone());
+            hook.cwd = cwd.map(Into::into);
+            let seen = observed(hook, Some(SESSION)).await;
+            assert_eq!(seen.data.get("cwd"), Some(&expected), "{cwd:?} {data}");
+        }
+
+        // core.py:266-272: only a non-empty metadata string fills an absent key.
+        for (path, data, expected) in [
+            (
+                json!("/synthetic/p"),
+                json!({}),
+                Some(json!("/synthetic/p")),
+            ),
+            (json!(""), json!({}), None),
+            (json!(7), json!({}), None),
+            (
+                json!("/synthetic/p"),
+                json!({"project_path": null}),
+                Some(Value::Null),
+            ),
+        ] {
+            let mut hook = tool(data.clone());
+            hook.metadata.insert("project_path".into(), path.clone());
+            let seen = observed(hook, Some(SESSION)).await;
+            assert_eq!(
+                seen.data.get("project_path"),
+                expected.as_ref(),
+                "{path} {data}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn driver_writes_the_verified_session_id_into_metadata() {
+        // Python reads its session id from this key (hooks.py:302), so the two never differ
+        // there. The verified id replaces any value; with no verified id none is left.
+        let verified = json!(SESSION.to_string());
+        for (stored, session_id, expected) in [
+            (None, Some(SESSION), Some(&verified)),
+            (Some(json!("")), Some(SESSION), Some(&verified)),
+            (Some(Value::Null), Some(SESSION), Some(&verified)),
+            (Some(json!("fixture-other")), Some(SESSION), Some(&verified)),
+            (Some(json!("fixture-other")), None, None),
+        ] {
+            let mut hook = tool(json!({}));
+            hook.metadata
+                .insert("_mcp_proxy_duplicate_before_tool".into(), json!(true));
+            if let Some(stored) = &stored {
+                hook.metadata.insert(SESSION_KEY.into(), stored.clone());
+            }
+            let seen = observed(hook, session_id).await;
+            assert_eq!(seen.metadata.get(SESSION_KEY), expected, "{stored:?}");
+            assert_eq!(
+                seen.metadata.get("_mcp_proxy_duplicate_before_tool"),
+                Some(&json!(true))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_conditions_read_the_prepared_event() {
+        let row = |id, variable: &str, when: String| StoredRule {
+            id: Uuid::from_u128(id),
+            name: variable.into(),
+            definition: Some(json!({
+                "event": "before_tool",
+                "mandatory": true,
+                "when": when,
+                "effects": [{"type": "set_variable", "variable": variable, "value": true}],
+            })),
+            ..note_row()
+        };
+        let rows = vec![
+            row(
+                1,
+                "fixture_session",
+                format!("event.metadata.get('{SESSION_KEY}') == '{SESSION}'"),
+            ),
+            row(
+                2,
+                "fixture_cwd",
+                "event.data.get('cwd') == '/synthetic/a'".into(),
+            ),
+        ];
+        let mut hook = tool(json!({}));
+        hook.cwd = Some("/synthetic/a".into());
+        let outcome = drive(
+            rows,
+            Seams::default(),
+            &mut hook,
+            Some(SESSION),
+            EpochScope::Local,
+        )
+        .await
+        .expect("completed fixture pass");
+        let seen = json!(true);
+        assert_eq!(
+            ["fixture_session", "fixture_cwd"].map(|name| outcome.eager_changes.get(name)),
+            [Some(&seen), Some(&seen)]
+        );
+    }
+
+    #[tokio::test]
+    async fn enforcement_receives_the_prepared_data() {
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let seams = Seams {
+            enforcement: enforcement.clone(),
+            ..Seams::default()
+        };
+        let mut hook = tool(json!({"tool_name": "fixture_tool", "toolArgs": {"note": "sample"}}));
+        drive(
+            Vec::new(),
+            seams,
+            &mut hook,
+            Some(SESSION),
+            EpochScope::Local,
+        )
+        .await
+        .expect("completed fixture event");
+        let tool_input = json!({"note": "sample"});
+        assert_eq!(
+            enforcement.calls(),
+            [
+                EnforcementCall::Agent {
+                    tool_input: tool_input.clone(),
+                    base_merge_write: false,
+                },
+                EnforcementCall::Step { tool_input },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unprepared_event_reaches_no_reader() {
+        let seen = Arc::new(SeenEvents::default());
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let seams = Seams {
+            observers: seen.clone(),
+            enforcement: enforcement.clone(),
+            ..Seams::default()
+        };
+        let mut hook = tool(json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "git -C /synthetic/node/checkout merge --ff-only fixture"},
+        }));
+        hook.cwd = Some("/synthetic/node/checkout".into());
+        let result = drive(
+            Vec::new(),
+            seams,
+            &mut hook,
+            Some(SESSION),
+            EpochScope::Remote(MACHINE),
+        )
+        .await;
+        assert_eq!(result.err(), Some(DriverError::InputUnavailable));
+        // Enforcement runs before the pass, so no call here means no pass either.
+        assert_eq!((seen.events(), enforcement.calls()), (vec![], vec![]));
+    }
+
+    /// Records the `source` each pass reads. A Grok post-compact event has two triggers, which
+    /// the driver's own pass does not take yet.
+    #[derive(Default)]
+    struct SourcePass {
+        inner: ScriptedPass,
+        sources: Vec<Option<Value>>,
+    }
+
+    impl PassRunner for SourcePass {
+        fn evaluate<'a>(
+            &'a mut self,
+            triggers: &'a [RuleTriggerEvent],
+            data: &'a Map<String, Value>,
+            variables: &'a Map<String, Value>,
+            facts: &'a Map<String, Value>,
+            mode: PassMode,
+        ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+            self.sources.push(data.get("source").cloned());
+            self.inner.evaluate(triggers, data, variables, facts, mode)
+        }
+    }
+
+    async fn source_read(hook: &HookEvent) -> Result<Vec<Option<Value>>, DriverError> {
+        let variables = Map::new();
+        let mut pass = SourcePass::default();
+        driver_cases::DriverLifecycle::run(
+            &lifecycle_rewrite::subject(Seams::default()),
+            driver_cases::LifecycleContext {
+                event: hook,
+                session_id: Some(SESSION),
+                project: gobby_workflows::engine::driver::PassProject::GlobalOnly,
+                tool_classes: &ToolClassPolicy::default(),
+                variables: &variables,
+                can_rewrite_input: false,
+                is_spawned_agent: false,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                base_merge_write: false,
+            },
+            &mut pass,
+        )
+        .await?;
+        Ok(pass.sources)
+    }
+
+    // core.py:282-288.
+    #[tokio::test]
+    async fn grok_post_compact_source_reads_as_compact() {
+        use HookEventType::{PostCompact, SessionStart};
+        use SessionSource::{Claude, Grok};
+
+        let compact = json!({"source": "compact"});
+        for (kind, provider, data, expected) in [
+            (PostCompact, Grok, json!({}), &compact),
+            (PostCompact, Grok, json!({"source": "auto"}), &compact),
+            (PostCompact, Grok, json!({"source": null}), &compact),
+            (PostCompact, Grok, json!({"source": 7}), &compact),
+            (
+                PostCompact,
+                Grok,
+                json!({"source": "startup"}),
+                &json!({"source": "startup"}),
+            ),
+            (
+                PostCompact,
+                Grok,
+                json!({"source": "resume"}),
+                &json!({"source": "resume"}),
+            ),
+            (
+                PostCompact,
+                Grok,
+                json!({"source": "clear"}),
+                &json!({"source": "clear"}),
+            ),
+            (PostCompact, Grok, compact.clone(), &compact),
+            (
+                PostCompact,
+                Claude,
+                json!({"source": "auto"}),
+                &json!({"source": "auto"}),
+            ),
+            (
+                SessionStart,
+                Grok,
+                json!({"source": "auto"}),
+                &json!({"source": "auto"}),
+            ),
+        ] {
+            let sources = source_read(&event(kind, provider, data.clone()))
+                .await
+                .expect("completed fixture event");
+            assert_eq!(
+                sources,
+                [expected.get("source").cloned()],
+                "{kind:?} {provider:?} {data}"
+            );
+        }
+
+        // Python's set membership raises on an unhashable source, which fails the evaluation.
+        for source in [json!([]), json!({})] {
+            let hook = event(PostCompact, Grok, json!({"source": source}));
+            assert_eq!(
+                source_read(&hook).await,
+                Err(DriverError::InputUnavailable),
+                "{source}"
+            );
+        }
+    }
+
+    // event_utils.py:104-114 and core.py:302-303.
+    #[tokio::test]
+    async fn manual_compact_arms_the_turn_end_bypass() {
+        use HookEventType::{PostCompact, PreCompact};
+
+        for (kind, data, armed) in [
+            (PreCompact, json!({"trigger": "manual"}), true),
+            (PreCompact, json!({"trigger": "USER"}), true),
+            (PreCompact, json!({"trigger": "clear"}), true),
+            (PreCompact, json!({"trigger": "Compact"}), true),
+            (PreCompact, json!({"trigger": "compress"}), true),
+            (
+                PreCompact,
+                json!({"trigger": "auto", "custom_instructions": ""}),
+                true,
+            ),
+            (PreCompact, json!({"custom_instructions": false}), true),
+            (PreCompact, json!({"trigger": "auto"}), false),
+            (PreCompact, json!({"trigger": " manual"}), false),
+            (PreCompact, json!({"trigger": ["manual"]}), false),
+            (PreCompact, json!({"custom_instructions": null}), false),
+            (PreCompact, json!({}), false),
+            (PostCompact, json!({"trigger": "manual"}), false),
+        ] {
+            let outcome = run_case(
+                &lifecycle_rewrite::subject(Seams::default()),
+                &event(kind, SessionSource::Claude, data.clone()),
+                &Map::new(),
+                &mut ScriptedPass::default(),
+            )
+            .await
+            .expect("completed fixture compact");
+            assert_eq!(
+                outcome.eager_changes.get(BYPASS),
+                armed.then_some(&json!(true)),
+                "{kind:?} {data}"
+            );
+        }
+    }
 }
