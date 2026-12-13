@@ -4,7 +4,8 @@
 //! after the first pass's declarative rewrite has been applied to the tool input. A rewrite or
 //! a proxy change sends the transformed input through agent enforcement again without the
 //! base-merge admission (ruling 16), then step enforcement, then a block-effects-only replay
-//! of the pass whose gates replace the first pass's (none, by the entry condition).
+//! of the pass whose gates replace the first pass's (none, by the entry condition). The replay
+//! never sees the write admission, and sees the git step only behind the command launcher.
 
 use serde_json::{Map, Value};
 
@@ -94,18 +95,36 @@ impl Rewrite<'_> {
             return Ok(Recheck::EnforcementBlocked(denial.into_response()));
         }
 
-        // core.py:783-788.
+        // core.py:783-788. Both admissions were proved on the original input.
+        let mut facts = self.facts.clone();
+        facts.insert("base_merge_write".to_owned(), Value::Bool(false));
+        if !self.only_launched(data) {
+            facts.insert("base_merge_git_step".to_owned(), Value::Bool(false));
+        }
         let replay = pass
             .evaluate(
                 self.triggers,
                 data,
                 &state.vars,
-                self.facts,
+                &facts,
                 PassMode::BlockEffectsOnly,
             )
             .await?;
         state.absorb(replay.eager_changes);
         Ok(Recheck::Replayed(replay.gates))
+    }
+
+    /// Whether the rewrite only put the command launcher before the original command.
+    fn only_launched(&self, data: &Map<String, Value>) -> bool {
+        let original = self.context.event.data.get("tool_input");
+        let Some(mut launched) = original.and_then(Value::as_object).cloned() else {
+            return false;
+        };
+        let Some(Value::String(command)) = launched.get_mut("command") else {
+            return false;
+        };
+        command.insert_str(0, "rtk ");
+        data.get("tool_input").and_then(Value::as_object) == Some(&launched)
     }
 }
 
