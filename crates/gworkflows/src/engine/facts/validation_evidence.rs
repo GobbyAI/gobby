@@ -42,6 +42,7 @@ pub(super) struct TurnValidationEvidence {
 struct AssembledRun {
     run: ValidationRun,
     exit_code: Option<i64>,
+    completed_at: OffsetDateTime,
     recovered_token: Option<String>,
 }
 
@@ -100,7 +101,7 @@ impl RunAssembly<'_> {
                                 ),
                                 ("raw_json".into(), Value::Object(message.raw_json)),
                             ]));
-                            self.record_run(&pending, &result);
+                            self.record_run(&pending, &result, at);
                         }
                     }
                     _ => {}
@@ -122,7 +123,7 @@ impl RunAssembly<'_> {
                             } else {
                                 event.result.unwrap_or(Value::Null)
                             };
-                        self.record_run(&pending, &result);
+                        self.record_run(&pending, &result, at);
                     }
                 }
                 _ => {}
@@ -147,7 +148,7 @@ impl RunAssembly<'_> {
         );
     }
 
-    fn record_run(&mut self, pending: &PendingCall, result: &Value) {
+    fn record_run(&mut self, pending: &PendingCall, result: &Value, completed_at: OffsetDateTime) {
         // The landed outcome extractor resolves an incomplete walk as Unknown or Failure.
         let source = matches!(self.source, CliFormat::Claude).then_some("claude");
         if tool_execution(result, source) == ToolExecution::Unexecuted
@@ -162,8 +163,19 @@ impl RunAssembly<'_> {
         else {
             return;
         };
+        let run = self.build_run(command, pending.started_at, completed_at, result, result);
+        self.push_run(run, result);
+    }
+
+    fn build_run(
+        &self,
+        command: &str,
+        started_at: OffsetDateTime,
+        completed_at: OffsetDateTime,
+        result: &Value,
+        outcome_fields: &Value,
+    ) -> AssembledRun {
         let matches = classify_validation_segments(command, Some(self.config));
-        let recall = RECALL.captures(command);
         let trustworthy = matches.first().map_or_else(
             || !classify_validation_command_equivalence(command).wrapped,
             |matched| matched.segment_count <= 1 && matched.shell_operators.is_empty(),
@@ -189,9 +201,10 @@ impl RunAssembly<'_> {
             });
         }
         let (output, output_truncated) = extract_output(result);
-        let (outcome, exit_code, _) = extract_outcome(result, output.as_deref(), trustworthy);
-        let retain_output = !segments.is_empty() || recall.is_some();
-        self.runs.push(AssembledRun {
+        let (outcome, exit_code, _) =
+            extract_outcome(outcome_fields, output.as_deref(), trustworthy);
+        let retain_output = !segments.is_empty() || RECALL.is_match(py_strip(command));
+        AssembledRun {
             run: ValidationRun {
                 command: command.to_owned(),
                 order: self.order,
@@ -200,7 +213,7 @@ impl RunAssembly<'_> {
                     EvidenceOutcome::Failure => ValidationOutcome::Failure,
                     EvidenceOutcome::Unknown => ValidationOutcome::Unknown,
                 },
-                started_at: pending.started_at,
+                started_at,
                 categories,
                 output: if retain_output { output } else { None },
                 output_truncated: retain_output && output_truncated,
@@ -208,12 +221,20 @@ impl RunAssembly<'_> {
                 validation_segments: segments,
             },
             exit_code,
+            completed_at,
             recovered_token: None,
-        });
-        if let Some(recall) = recall
-            && !classify_validation_command_equivalence(command).wrapped
-        {
-            self.recover_recall(&recall[1], result);
+        }
+    }
+
+    fn push_run(&mut self, run: AssembledRun, result: &Value) {
+        let command = py_strip(&run.run.command);
+        let token = RECALL
+            .captures(command)
+            .filter(|_| !classify_validation_command_equivalence(command).wrapped)
+            .map(|recall| recall[1].to_owned());
+        self.runs.push(run);
+        if let Some(token) = token {
+            self.recover_recall(&token, result);
         }
     }
 
@@ -257,15 +278,19 @@ impl RunAssembly<'_> {
     }
 }
 
-fn is_shell_tool(name: &str) -> bool {
+fn tool_basename(name: &str) -> String {
     let normalized = casefold(name).replace('-', "_");
-    let basename = ["__", ".", "/"]
+    ["__", ".", "/"]
         .into_iter()
         .fold(normalized.as_str(), |name, separator| {
             name.rsplit_once(separator).map_or(name, |(_, leaf)| leaf)
-        });
+        })
+        .to_owned()
+}
+
+fn is_shell_tool(name: &str) -> bool {
     matches!(
-        basename,
+        tool_basename(name).as_str(),
         "bash"
             | "exec_command"
             | "execute"
