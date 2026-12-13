@@ -1,5 +1,6 @@
 //! Owner reads for dormant native hook facts.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,9 +14,9 @@ use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::checkouts_for_machine;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_templates::{DefinitionUnread, enabled_definition};
-use gobby_workflows::engine::FactReads;
 use gobby_workflows::engine::observers::Read;
-use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend};
+use gobby_workflows::engine::{FactReads, OwnershipReadError, PathOwners};
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend, PathKind};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -288,6 +289,47 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
     ) -> BoxFut<'a, Read<bool>> {
         Box::pin(async { Read::Unavailable })
     }
+
+    fn path_kinds<'a>(
+        &'a self,
+        _cwd: Option<&'a str>,
+        _paths: &'a [&'a str],
+    ) -> BoxFut<'a, Result<Vec<PathKind>, OwnershipReadError>> {
+        Box::pin(async { Err(ownership_unserved()) })
+    }
+
+    fn live_path_owners<'a>(
+        &'a self,
+        _root: &'a str,
+        _exclude_session_id: &'a str,
+        _paths: Option<&'a BTreeSet<String>>,
+    ) -> BoxFut<'a, Result<PathOwners, OwnershipReadError>> {
+        Box::pin(async { Err(ownership_unserved()) })
+    }
+
+    fn operation_identity<'a>(
+        &'a self,
+        _root: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, OwnershipReadError>> {
+        Box::pin(async { Err(ownership_unserved()) })
+    }
+
+    fn file_fingerprints<'a>(
+        &'a self,
+        _root: &'a str,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, BTreeMap<String, Read<Option<String>>>> {
+        Box::pin(async move {
+            paths
+                .iter()
+                .map(|path| (path.clone(), Read::Unavailable))
+                .collect()
+        })
+    }
+}
+
+fn ownership_unserved() -> OwnershipReadError {
+    OwnershipReadError::Unavailable("ownership reads are not served".into())
 }
 
 fn branch_owner(

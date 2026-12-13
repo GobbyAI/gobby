@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use gobby_core::session_credential::{SessionCredential, cli_pid_key, store};
@@ -23,12 +24,14 @@ use crate::common::serve_http1;
 use super::corpus::{Case, Kind};
 use super::differential::{Observation, RecordedTarget, spawn_listener_target};
 use super::mcp_session::{
-    CALL_ID, INITIALIZE_ID, TIMEOUT, call_message, initialize_message, initialized_message,
-    replay_bearer, replay_key, transport, unsupported,
+    CALL_ID, INITIALIZE_ID, call_message, initialize_message, initialized_message, replay_bearer,
+    replay_key, transport, unsupported,
 };
 use super::normalize::Window;
 use super::{DriverError, expanded, recorded_response, self_db_delta, self_side_effects, shape};
 
+/// The wrapper's launch, exchange and exit: only a hang reaches this, however loaded the host is.
+const HANG_GUARD: Duration = Duration::from_secs(60);
 const LEDGER_KEY: &str = "MCP stdio gobby:list_tools";
 pub(super) const BOUND_CASE: &str = "mcp_stdio_gobby_list_tools_bound";
 const UNBOUND_CASE: &str = "mcp_stdio_gobby_list_tools";
@@ -154,7 +157,7 @@ pub(super) async fn observe(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = command.spawn().map_err(DriverError::Io)?;
-    let response = timeout(TIMEOUT, exchange(&mut child, invocation))
+    let response = timeout(HANG_GUARD, exchange(&mut child, invocation))
         .await
         .unwrap_or_else(|_| Err(shape("gmcp stdio exchange or shutdown timed out")));
     if response.is_err() && child.try_wait().map_err(DriverError::Io)?.is_none() {

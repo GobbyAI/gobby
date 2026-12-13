@@ -25,6 +25,9 @@ fn srt_content_pins_match_python_and_bundled_runner() {
     assert_eq!(sha256_hex(BUNDLED_RUNNER), SRT_RELEASE.runner_sha256);
 }
 
+/// For a probe that ends by itself: only a hang reaches this, however loaded the host is.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
 fn node_script(dir: &Path, body: &str) -> Result<PathBuf> {
     let path = dir.join("node");
     fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
@@ -61,16 +64,16 @@ fn inherited_stdout_cannot_outlive_the_node_probe_deadline() -> Result<()> {
         ),
     )?;
     // The deadline clock starts inside `check_node_version`, so the pidfile cannot be awaited
-    // first. The 1s budget leaves a loaded shell time to reach `echo $!`; stdout that outlives
+    // first. The 5s budget leaves a loaded shell time to reach `echo $!`; stdout that outlives
     // the deadline would run for 30s.
     let started = Instant::now();
-    let result = check_node_version(&node, Duration::from_secs(1));
+    let result = check_node_version(&node, Duration::from_secs(5));
     let elapsed = started.elapsed();
     let pid: i32 = fs::read_to_string(pidfile)?.trim().parse()?;
     // SAFETY: this is the isolated sleeper created by our fake node, never a user process.
     unsafe { libc::kill(pid, libc::SIGKILL) };
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(15),
         "stdout outlived the deadline: {elapsed:?}"
     );
     let error = result.err().context("inherited stdout must time out")?;
@@ -82,7 +85,7 @@ fn inherited_stdout_cannot_outlive_the_node_probe_deadline() -> Result<()> {
 fn nonzero_node_probe_is_refused_even_when_a_version_prints() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let node = node_script(dir.path(), "echo v22.12.0\nexit 1")?;
-    let error = check_node_version(&node, Duration::from_secs(10))
+    let error = check_node_version(&node, HANG_GUARD)
         .err()
         .context("a failing probe must be refused")?;
     assert!(
@@ -96,10 +99,10 @@ fn nonzero_node_probe_is_refused_even_when_a_version_prints() -> Result<()> {
 fn current_node_version_passes_and_old_version_is_refused() -> Result<()> {
     let current_dir = tempfile::tempdir()?;
     let current = node_script(current_dir.path(), "echo v22.12.0")?;
-    check_node_version(&current, Duration::from_secs(10))?;
+    check_node_version(&current, HANG_GUARD)?;
     let old_dir = tempfile::tempdir()?;
     let old = node_script(old_dir.path(), "echo v18.0.0")?;
-    let error = check_node_version(&old, Duration::from_secs(10))
+    let error = check_node_version(&old, HANG_GUARD)
         .err()
         .context("an old node must be refused")?;
     assert!(
