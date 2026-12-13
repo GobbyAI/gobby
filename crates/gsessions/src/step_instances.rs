@@ -5,8 +5,9 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -39,7 +40,7 @@ pub struct ActiveStepInstance {
     pub installed: Option<StepWorkflowMetadata>,
 }
 
-/// An enabled instance with its workflows as stored, for a caller that validates them itself.
+/// An enabled instance with its workflows as stored.
 #[derive(PartialEq, Eq)]
 pub struct StoredStepPolicy {
     pub agent_name: String,
@@ -63,6 +64,74 @@ impl fmt::Debug for StoredStepPolicy {
             .field("installed", &self.installed)
             .finish_non_exhaustive()
     }
+}
+
+impl StoredStepPolicy {
+    /// The snapshot and the installed workflow as the agent definition model normalizes them
+    /// (`src/gobby/workflows/step_instances.py:149-163`, `:209-234`). `None` when the snapshot is
+    /// refused. A refused installed workflow is left out, so the snapshot decides.
+    pub fn validated_workflows(&self, session_id: Uuid) -> Option<(Value, Option<Value>)> {
+        let Some(snapshot) = snapshot_workflow(&self.snapshot) else {
+            tracing::warn!(%session_id, "Ignoring invalid step instance snapshot");
+            return None;
+        };
+        let installed = self.installed.as_ref().and_then(|workflow| {
+            let workflow = installed_workflow(&self.agent_name, self.definition.as_ref(), workflow);
+            if workflow.is_none() {
+                tracing::warn!(%session_id, "Ignoring invalid installed agent definition");
+            }
+            workflow
+        });
+        Some((snapshot, installed))
+    }
+}
+
+/// The step workflow of a definition that is valid as a whole.
+fn validated(definition: Value) -> Option<Value> {
+    let body = AgentDefinitionBody::validate(definition, InputMode::IgnoreExtras).ok()?;
+    // The model admits a null workflow, which is none.
+    Some(&body.normalized()["step_workflow"])
+        .filter(|workflow| workflow.is_object())
+        .cloned()
+}
+
+/// A snapshot is stored without its definition, so a minimal one holds it. A snapshot stored as
+/// JSON text is read too.
+fn snapshot_workflow(stored: &Value) -> Option<Value> {
+    let stored = match stored {
+        Value::String(text) => serde_json::from_str(text).ok()?,
+        stored => stored.clone(),
+    };
+    validated(json!({
+        "name": "stored",
+        "prompts": {"agent": "stored"},
+        "workflows": {"rule_selectors": {}},
+        "step_workflow": stored,
+    }))
+}
+
+/// The installed workflow under the definition that holds it (`agent_resolver.py:89-150`). The
+/// body's own step fields and an empty `skills` map are dropped first, as Python does when it
+/// reads the row (`src/gobby/storage/definitions/agents.py:124-138`, `:258-268`).
+fn installed_workflow(
+    agent_name: &str,
+    definition: Option<&Value>,
+    workflow: &Value,
+) -> Option<Value> {
+    let mut body = definition?.as_object()?.clone();
+    // The model ignores this key, so it is refused here.
+    if body.contains_key("terminal_backend") {
+        return None;
+    }
+    for field in ["steps", "step_variables", "exit_condition"] {
+        body.remove(field);
+    }
+    if body.get("skills") == Some(&json!({})) {
+        body.remove("skills");
+    }
+    body.entry("name").or_insert_with(|| agent_name.into());
+    body.insert("step_workflow".to_owned(), workflow.clone());
+    validated(Value::Object(body))
 }
 
 /// Whether the session's projected claims can establish that the binding still holds.
@@ -215,7 +284,7 @@ pub async fn active_step_instance(
         }))
 }
 
-/// Read the enabled instance without decoding its workflows, so a malformed one is returned.
+/// Read the enabled instance without validating its workflows, so a refused one is returned.
 pub async fn stored_step_policy(
     txn: &Transaction<'_>,
     session_id: Uuid,
@@ -223,14 +292,18 @@ pub async fn stored_step_policy(
     let Some(row) = step_instance_row(txn, session_id).await? else {
         return Ok(None);
     };
-    Ok(Some(StoredStepPolicy {
-        agent_name: row.try_get("agent_name").map_err(RowError::from)?,
-        current_step: row.try_get("current_step").map_err(RowError::from)?,
-        variables: instance_variables(&row, session_id)?,
-        snapshot: row.try_get("snapshot").map_err(RowError::from)?,
-        installed: row.try_get("installed").map_err(RowError::from)?,
-        definition: row.try_get("definition").map_err(RowError::from)?,
-    }))
+    Ok(Some(row_policy(&row, session_id)?))
+}
+
+fn row_policy(row: &Row, session_id: Uuid) -> Result<StoredStepPolicy, RowError> {
+    Ok(StoredStepPolicy {
+        agent_name: row.try_get("agent_name")?,
+        current_step: row.try_get("current_step")?,
+        variables: instance_variables(row, session_id)?,
+        snapshot: row.try_get("snapshot")?,
+        installed: row.try_get("installed")?,
+        definition: row.try_get("definition")?,
+    })
 }
 
 async fn step_instance_row(
@@ -266,29 +339,23 @@ async fn load_step_instance(
     let Some(row) = step_instance_row(txn, session_id).await? else {
         return Ok(None);
     };
-    let Some(snapshot) = decode_workflow(row.try_get("snapshot").map_err(RowError::from)?) else {
-        tracing::warn!(%session_id, "Ignoring malformed step instance snapshot");
+    let policy = row_policy(&row, session_id)?;
+    let Some((snapshot, installed)) = policy.validated_workflows(session_id) else {
         return Ok(None);
     };
-    let installed = row
-        .try_get::<_, Option<Value>>("installed")
-        .map_err(RowError::from)?
-        .and_then(|installed| {
-            let workflow = decode_workflow(installed);
-            if workflow.is_none() {
-                tracing::warn!(%session_id, "Ignoring malformed installed step metadata");
-            }
-            workflow
-        });
-    let variables = instance_variables(&row, session_id)?;
+    // A workflow the model normalized always decodes.
+    let decode = |workflow| serde_json::from_value::<WorkflowDefinition>(workflow).ok();
+    let Some(snapshot) = decode(snapshot) else {
+        return Ok(None);
+    };
     Ok(Some(StoredStepInstance {
         id: row.try_get("id").map_err(RowError::from)?,
         updated_at: row.try_get("updated_at").map_err(RowError::from)?,
-        agent_name: row.try_get("agent_name").map_err(RowError::from)?,
-        current_step: row.try_get("current_step").map_err(RowError::from)?,
-        variables,
+        agent_name: policy.agent_name,
+        current_step: policy.current_step,
+        variables: policy.variables,
         snapshot,
-        installed,
+        installed: installed.and_then(decode),
     }))
 }
 
@@ -302,14 +369,6 @@ fn instance_variables(row: &Row, session_id: Uuid) -> Result<Map<String, Value>,
         tracing::warn!(%session_id, "Ignoring malformed step instance variables");
         Map::new()
     }))
-}
-
-fn decode_workflow(value: Value) -> Option<WorkflowDefinition> {
-    match value {
-        Value::String(text) => serde_json::from_str(&text),
-        value => serde_json::from_value(value),
-    }
-    .ok()
 }
 
 fn truthy(value: &Value) -> bool {
