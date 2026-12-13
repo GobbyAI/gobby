@@ -45,4 +45,20 @@ pub trait FactReads: Send + Sync {
         session_id: &'a str,
         capability: &'a str,
     ) -> BoxFut<'a, Read<bool>>;
+
+    /// Available includes zero when the session has no active coordination holds.
+    /// Unavailable means the lookup failed and counts as no wait.
+    fn active_coordination_wait_count<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<u64>>;
+
+    /// True when this session has a durable subscription to an active or recoverable run.
+    /// Unavailable means the lookup failed and counts as no wait.
+    fn has_active_agent_wait<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>>;
+
+    /// True when each task has an active external blocker or a documented escalation.
+    /// The host resolves short refs, including bare numbers and `#N` when unique across projects.
+    /// Unavailable means the lookup failed and counts as no wait.
+    fn all_tasks_have_durable_stop_wait<'a>(
+        &'a self,
+        task_ids: &'a [&'a str],
+    ) -> BoxFut<'a, Read<bool>>;
 }

@@ -10,7 +10,7 @@ use super::{FactReads, session_dirty_file_set_for_checkout};
 use crate::condition::helpers::message_delivery::is_session_uuid;
 use crate::condition::helpers::paths::is_resolved_plan_artifact;
 use crate::engine::observers::Read;
-use crate::normalize::paths::{join, normpath};
+use crate::normalize::git_commit::resolve_commit_inspect_cwd;
 use crate::normalize::pyre::py_strip;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,7 +69,8 @@ pub(super) async fn inspect_commit_review_scope(
         };
     };
 
-    let cwd = inspect_cwd(&input, scope.chdir.as_deref());
+    let cwd =
+        resolve_commit_inspect_cwd(scope.chdir.as_deref(), None, input.cwd, input.project_path);
     let Some(paths) = recorded_paths(reads, &cwd, &scope)
         .await
         .filter(|paths| !paths.is_empty())
@@ -124,24 +125,13 @@ pub(super) async fn inspect_commit_review_scope(
     }
 }
 
-fn inspect_cwd(input: &CommitReviewInput<'_>, chdir: Option<&str>) -> String {
-    let base = input
-        .cwd
-        .filter(|cwd| !cwd.is_empty())
-        .unwrap_or(input.project_path);
-    match chdir.filter(|path| !path.is_empty()) {
-        Some(path) => normpath(&join(base, path)),
-        None => normpath(base),
-    }
-}
-
 async fn reviewed_fast_forward(
     reads: &dyn FactReads,
     input: &CommitReviewInput<'_>,
     target_ref: &str,
     chdir: Option<&str>,
 ) -> bool {
-    let cwd = inspect_cwd(input, chdir);
+    let cwd = resolve_commit_inspect_cwd(chdir, None, input.cwd, input.project_path);
     let registered_branch;
     let branch = if let Some(project) = input.project_id.filter(|id| !id.is_empty()) {
         let Read::Available((path, branch)) = reads.main_checkout_target(project).await else {
