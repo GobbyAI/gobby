@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::checkouts_for_machine;
 use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::variables::effective_agent_role;
+use gobby_sessions::{fingerprint, git_blob_sha1};
 use gobby_tasks::detail::read_task_durable_stop_wait;
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use gobby_workflows::engine::observers::Read;
@@ -27,6 +29,7 @@ use uuid::Uuid;
 mod tests;
 
 const MAIN_CHECKOUT_GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const NODE_FINGERPRINT_READ_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Fact reads bound to one admitted hook delivery.
 pub struct HookFactReads<B> {
@@ -330,10 +333,50 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn path_kinds<'a>(
         &'a self,
-        _cwd: Option<&'a str>,
-        _paths: &'a [&'a str],
+        cwd: Option<&'a str>,
+        paths: &'a [&'a str],
     ) -> BoxFut<'a, Result<Vec<PathKind>, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(async move {
+            if paths.is_empty() {
+                return Ok(Vec::new());
+            }
+            let scope = self.scope;
+            let project = self.project;
+            let origin = cwd.unwrap_or(paths[0]);
+            if !Path::new(origin).is_absolute() {
+                return Err(ownership_unavailable(
+                    "path inspection needs an absolute origin",
+                ));
+            }
+            let has_cwd = cwd.is_some();
+            let paths: Vec<_> = paths.iter().map(|path| (*path).to_owned()).collect();
+            self.with_checkout(origin.to_owned(), self.deadline, move |checkout, origin| {
+                if matches!(scope, EpochScope::Remote(_)) {
+                    if !has_cwd && paths.iter().any(|path| !Path::new(path).is_absolute()) {
+                        return Err(ownership_unavailable("relative path without a checkout"));
+                    }
+                    let facts =
+                        checkout
+                            .path_facts(Some(origin), &paths, None)
+                            .map_err(|error| {
+                                ownership_unavailable(format!("node path inspection: {error:?}"))
+                            })?;
+                    if facts.project_id.parse::<Uuid>() != Ok(project) {
+                        return Err(ownership_unavailable("node returned another project"));
+                    }
+                    return Ok(facts.files.into_iter().map(|fact| fact.kind).collect());
+                }
+                let root = has_cwd
+                    .then(|| resolve_ownership_path(checkout, origin, None))
+                    .transpose()?;
+                paths
+                    .iter()
+                    .map(|path| local_path_kind(checkout, path, root.as_deref()))
+                    .collect()
+            })
+            .await
+            .map_err(|error| ownership_unavailable(error.to_string()))?
+        })
     }
 
     fn live_path_owners<'a>(
@@ -347,20 +390,77 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn operation_identity<'a>(
         &'a self,
-        _root: &'a str,
+        root: &'a str,
     ) -> BoxFut<'a, Result<Option<String>, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(async move {
+            if !matches!(self.scope, EpochScope::Local) {
+                return Err(ownership_unavailable(
+                    "operation metadata is unavailable from the node",
+                ));
+            }
+            let output = self
+                .git(
+                    root,
+                    &["rev-parse", "--absolute-git-dir"],
+                    MAIN_CHECKOUT_GIT_TIMEOUT,
+                )
+                .await
+                .map_err(|error| ownership_unavailable(error.to_string()))?;
+            if output.status != GitExit::Code(0) {
+                return Err(ownership_unavailable(
+                    "git could not locate the operation directory",
+                ));
+            }
+            let git_dir = std::str::from_utf8(&output.stdout)
+                .map_err(|error| ownership_unavailable(error.to_string()))?
+                .trim();
+            if !Path::new(git_dir).is_absolute() {
+                return Err(ownership_unavailable(
+                    "git returned a non-absolute operation directory",
+                ));
+            }
+            self.with_checkout(git_dir.to_owned(), self.deadline, |_, git_dir| {
+                local_operation_identity(Path::new(git_dir))
+            })
+            .await
+            .map_err(|error| ownership_unavailable(error.to_string()))?
+        })
     }
 
     fn file_fingerprints<'a>(
         &'a self,
-        _root: &'a str,
+        root: &'a str,
         paths: &'a BTreeSet<String>,
     ) -> BoxFut<'a, BTreeMap<String, Read<Option<String>>>> {
         Box::pin(async move {
+            let scope = self.scope;
+            let project = self.project;
+            let operands = paths
+                .iter()
+                .filter(|path| is_checkout_relative(path))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut reads = if Path::new(root).is_absolute() && !operands.is_empty() {
+                self.with_checkout(root.to_owned(), self.deadline, move |checkout, root| {
+                    if matches!(scope, EpochScope::Remote(_)) {
+                        node_fingerprints(checkout, project, root, &operands)
+                    } else {
+                        local_fingerprints(checkout, root, operands)
+                    }
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
             paths
                 .iter()
-                .map(|path| (path.clone(), Read::Unavailable))
+                .map(|path| {
+                    (
+                        path.clone(),
+                        reads.remove(path).unwrap_or(Read::Unavailable),
+                    )
+                })
                 .collect()
         })
     }
@@ -368,6 +468,178 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
 fn ownership_unserved() -> OwnershipReadError {
     OwnershipReadError::Unavailable("ownership reads are not served".into())
+}
+
+fn ownership_unavailable(detail: impl Into<String>) -> OwnershipReadError {
+    OwnershipReadError::Unavailable(detail.into())
+}
+
+fn resolve_ownership_path<B: NodeCheckoutBackend>(
+    checkout: &mut CheckoutReads<'_, B>,
+    path: &str,
+    root: Option<&Path>,
+) -> Result<PathBuf, OwnershipReadError> {
+    checkout
+        .resolve_tool_path(path, root)
+        .map_err(|error| ownership_unavailable(format!("path resolution: {error:?}")))?
+        .ok_or_else(|| ownership_unavailable("path inspection could not resolve the operand"))
+}
+
+fn local_path_kind<B: NodeCheckoutBackend>(
+    checkout: &mut CheckoutReads<'_, B>,
+    path: &str,
+    root: Option<&Path>,
+) -> Result<PathKind, OwnershipReadError> {
+    let resolved = resolve_ownership_path(checkout, path, root)?;
+    if root.is_some_and(|root| !resolved.starts_with(root)) {
+        return Ok(PathKind::Outside);
+    }
+    match resolved.metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(PathKind::File),
+        Ok(metadata) if metadata.is_dir() => Ok(PathKind::Dir),
+        Ok(_) => Ok(PathKind::Other),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // Resolving the target of a dangling link loses evidence of its existing leaf.
+            let operand = root.map_or_else(|| Path::new(path).to_owned(), |root| root.join(path));
+            match operand.symlink_metadata() {
+                Ok(metadata) if metadata.is_symlink() => Ok(PathKind::Other),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(PathKind::Missing),
+                Err(error) => Err(ownership_unavailable(error.to_string())),
+                Ok(_) => Err(ownership_unavailable("path changed during inspection")),
+            }
+        }
+        Err(error) => Err(ownership_unavailable(error.to_string())),
+    }
+}
+
+#[cfg(unix)]
+fn local_operation_identity(git_dir: &Path) -> Result<Option<String>, OwnershipReadError> {
+    use std::fs::OpenOptions;
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    for name in [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ] {
+        let path = git_dir.join(name);
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(ownership_unavailable(error.to_string())),
+        };
+        let (metadata, content) = if metadata.is_dir() {
+            (metadata, String::new())
+        } else {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+                .map_err(|error| ownership_unavailable(error.to_string()))?;
+            let metadata = file
+                .metadata()
+                .map_err(|error| ownership_unavailable(error.to_string()))?;
+            if !metadata.is_file() {
+                return Err(ownership_unavailable(
+                    "operation marker is not a regular file",
+                ));
+            }
+            let mut content = String::new();
+            file.read_to_string(&mut content)
+                .map_err(|error| ownership_unavailable(error.to_string()))?;
+            (metadata, content.replace("\r\n", "\n").replace('\r', "\n"))
+        };
+        let ctime_ns =
+            i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
+        let ctime_ns =
+            i64::try_from(ctime_ns).map_err(|error| ownership_unavailable(error.to_string()))?;
+        return serde_json::to_string(&(path, metadata.dev(), metadata.ino(), ctime_ns, content))
+            .map(Some)
+            .map_err(|error| ownership_unavailable(error.to_string()));
+    }
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+fn local_operation_identity(_: &Path) -> Result<Option<String>, OwnershipReadError> {
+    Err(ownership_unavailable(
+        "operation metadata is unavailable on this platform",
+    ))
+}
+
+fn is_checkout_relative(path: &str) -> bool {
+    let mut components = Path::new(path).components().peekable();
+    components.peek().is_some() && components.all(|part| matches!(part, Component::Normal(_)))
+}
+
+fn local_fingerprints<B: NodeCheckoutBackend>(
+    checkout: &mut CheckoutReads<'_, B>,
+    root: &str,
+    paths: Vec<String>,
+) -> BTreeMap<String, Read<Option<String>>> {
+    let Ok(root) = resolve_ownership_path(checkout, root, None) else {
+        return BTreeMap::new();
+    };
+    if !matches!(checkout.checkout_root(&root), Ok(Some(checkout_root)) if checkout_root == root) {
+        return BTreeMap::new();
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let operand = Path::new(&path);
+            // Resolve the parents for confinement but leave the leaf to fingerprint, which hashes
+            // a symlink's target bytes rather than opening the file it refers to.
+            let read = match (operand.parent().and_then(Path::to_str), operand.file_name()) {
+                (Some(""), Some(name)) => fingerprint(&root.join(name)).ok(),
+                (Some(parent), Some(name)) => resolve_ownership_path(checkout, parent, Some(&root))
+                    .ok()
+                    .filter(|parent| parent.starts_with(&root))
+                    .and_then(|parent| fingerprint(&parent.join(name)).ok()),
+                _ => None,
+            };
+            (path, read.map_or(Read::Unavailable, Read::Available))
+        })
+        .collect()
+}
+
+fn node_fingerprints<B: NodeCheckoutBackend>(
+    checkout: &mut CheckoutReads<'_, B>,
+    project: Uuid,
+    root: &str,
+    paths: &[String],
+) -> BTreeMap<String, Read<Option<String>>> {
+    let Ok(facts) = checkout.path_facts(Some(root), paths, Some(NODE_FINGERPRINT_READ_LIMIT))
+    else {
+        return BTreeMap::new();
+    };
+    if facts.project_id.parse::<Uuid>() != Ok(project) {
+        return BTreeMap::new();
+    }
+    let root = Path::new(root);
+    facts
+        .files
+        .into_iter()
+        .map(|fact| {
+            // The node returns resolved file bytes. A changed path cannot prove what was stored
+            // in the checkout's original entry, which may be a symlink.
+            let read = if fact.truncated
+                || fact.checkout_root.as_deref().map(Path::new) != Some(root)
+                || Path::new(&fact.resolved) != root.join(&fact.path)
+            {
+                Read::Unavailable
+            } else {
+                match (fact.kind, fact.data) {
+                    (PathKind::Missing, None) => Read::Available(None),
+                    (PathKind::File, Some(data)) => Read::Available(Some(git_blob_sha1(&data))),
+                    _ => Read::Unavailable,
+                }
+            };
+            (fact.path, read)
+        })
+        .collect()
 }
 
 fn branch_owner(
