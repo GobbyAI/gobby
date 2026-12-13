@@ -6,14 +6,20 @@ pub(super) mod arguments;
 pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
+pub(crate) mod instruction_requirements;
+pub(crate) mod instructions;
+pub(crate) mod mcp_conditions;
 pub mod message_delivery;
 pub mod paths;
 pub mod posix_glob;
+pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
 pub mod seats;
 pub mod sessions;
 pub mod spawn;
+pub(crate) mod time_windows;
+pub(crate) mod tool_outcomes;
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]
@@ -22,10 +28,12 @@ mod tests;
 use std::sync::Arc;
 
 use num_bigint::BigInt;
+use serde_json::{Map, Value as Json};
 
 use super::regex_specs::PatternCompiler;
-use super::value::Value;
+use super::value::{Value, require_hashable, truthy};
 use super::{Args, Cause, ConditionError, HelperError, deterministic};
+use crate::engine::observers::mcp_skills::instruction_identity;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use paths::{FileIdentities, PathHost};
 use sessions::{HelperQueries, Reads};
@@ -161,64 +169,59 @@ impl UnboundOwner {
 
 /// Helpers whose owning module is not bound yet; a call fails closed.
 const UNBOUND: &[(&str, UnboundOwner)] = {
-    use UnboundOwner::{Claims, Dormant, Evidence, Gates, Unwired};
+    use UnboundOwner::{Claims, Dormant, Gates, Unwired};
     &[
         ("all_tasks_have_label", Claims),
-        ("approval_command_word_expansion", Unwired),
-        ("blocks_direct_provider_launch", Unwired),
-        ("claimed_task_source_code_write", Claims),
-        ("claims_without_edit_target", Claims),
-        ("command_sets_environment", Unwired),
-        ("context_instructions", Claims),
         ("dev_pod_launch_refusal", Dormant),
-        ("first_unloaded_instruction", Claims),
-        ("get_touched_file_paths", Unwired),
-        ("git_mutating_mcp_call", Unwired),
         ("has_active_agent_wait", Unwired),
         ("has_active_coordination_wait", Unwired),
         ("has_durable_stop_wait", Unwired),
-        ("has_open_tool_error", Evidence),
-        ("has_stop_signal", Gates),
-        ("is_argumentless_proxy_tool", Unwired),
-        ("is_current_plan_artifact", Unwired),
-        ("is_discovery_tool", Unwired),
-        ("is_plan_file", Unwired),
         ("is_tool_unlocked", Unwired),
-        ("is_validation_command", Evidence),
-        ("mcp_called", Unwired),
-        ("mcp_failed", Unwired),
-        ("mcp_result_has", Unwired),
-        ("mcp_result_is_null", Unwired),
-        ("missing_claimed_task_extra_skills", Claims),
         ("navigation_requires_index", Unwired),
-        ("normalize_path", Unwired),
         ("outstanding_monolith_paths", Gates),
         ("paths_written_this_turn", Unwired),
         ("pending_selection_fence_calls", Unwired),
-        ("plan_write_paths_allowed", Unwired),
         ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
-        ("requires_task_for_any_touched_file", Claims),
-        ("schema_lease_key", Unwired),
-        ("skill_fetch_batch_directive", Claims),
-        ("skill_fetch_directive", Claims),
-        ("skill_loaded", Unwired),
-        ("task_commit_project_path_allowlist_violation", Unwired),
         ("task_has_no_commits", Claims),
         ("task_label_update_allowed", Claims),
-        ("task_mutation_requires_tasks_skill", Unwired),
         ("task_needs_human_review", Claims),
         ("task_state_in", Claims),
         ("task_type_in", Claims),
-        ("time_in_windows", Unwired),
-        ("tool_call_failed", Unwired),
-        ("tool_call_succeeded", Unwired),
-        ("touches_claude_memory_path", Unwired),
-        ("touches_ui_design_path", Unwired),
         ("wrapped_validation_command", Gates),
     ]
 };
+
+/// Checks the exact instruction identity in its corresponding loaded ledger.
+pub(crate) fn instruction_is_loaded<'a>(
+    value: &str,
+    variable: impl FnOnce(&str) -> Option<&'a Json>,
+) -> bool {
+    let Some((identity, reference)) = instruction_identity(value) else {
+        return false;
+    };
+    let ledger = if reference {
+        "loaded_skill_references"
+    } else {
+        "loaded_skills"
+    };
+    variable(ledger)
+        .and_then(Json::as_array)
+        .is_some_and(|loaded| {
+            loaded
+                .iter()
+                .any(|entry| entry.as_str() == Some(identity.as_str()))
+        })
+}
+
+/// Checks whether the requested instruction has been loaded in this pass.
+pub fn skill_loaded(variables: &Map<String, Json>, args: &Args) -> Result<Value, HelperError> {
+    let [name] = bind(args, &["name"])?;
+    Ok(Value::Bool(text(&name).is_some_and(|name| {
+        instruction_is_loaded(name, |key| variables.get(key))
+    })))
+}
 
 /// The owner of a helper not bound yet, or `None` when `name` is bound or no helper.
 pub fn unbound_owner(name: &str) -> Option<UnboundOwner> {
@@ -265,6 +268,16 @@ pub async fn call_session_helper(
     args: &Args,
 ) -> Option<Result<Value, HelperError>> {
     let result = match name {
+        "has_stop_signal" => match bind(args, &["session_id"]) {
+            Ok([Value::None]) => Ok(Value::Bool(false)),
+            Ok([Value::Str(session_id)]) => reads
+                .queries()
+                .has_pending_stop_signal(&session_id)
+                .await
+                .map(Value::Bool),
+            Ok(_) => Err(HelperError::Exception),
+            Err(error) => Err(error),
+        },
         "has_pending_messages" => match bind(args, &["session_id"]) {
             Ok([session]) => {
                 let session = uuid_candidate(&session);
@@ -428,6 +441,8 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         )
     };
     Some(match name {
+        "is_current_plan_artifact" => paths::plan_write::current_artifact(host, args),
+        "plan_write_paths_allowed" => paths::plan_write::allowed(reads, host, args),
         "credential_file_access" => bind(args, &event_tool).and_then(|[event, tool]| {
             credential_file::credential_file_access(reads, host, &event, &tool).map(Value::Bool)
         }),
@@ -444,6 +459,9 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
                     .map(Value::Bool)
             },
         ),
+        "requires_task_for_any_touched_file" => {
+            paths::task_requirement::requires_task_for_any_touched_file(reads, host, compiler, args)
+        }
         "agent_workspace_write_dirs" => bind(args, &["variables"])
             .and_then(|[variables]| paths::agent_workspace_write_dirs(&variables))
             .map(directories),
@@ -594,13 +612,11 @@ fn uuid_candidate(value: &Value) -> Arc<str> {
 /// `tool_name in MESSAGE_DELIVERY_TOOLS if tool_name else False`: a falsy value is false and an
 /// unhashable one raises.
 fn delivery_tool(tool: &Value) -> Result<bool, HelperError> {
-    match tool {
-        Value::Str(name) => Ok(message_delivery::is_message_delivery_tool(Some(&**name))),
-        Value::List(_) | Value::Dict(_) | Value::View(_)
-            if crate::condition::value::truthy(tool) =>
-        {
-            Err(HelperError::Exception)
-        }
-        _ => Ok(false),
+    if let Value::Str(name) = tool {
+        return Ok(message_delivery::is_message_delivery_tool(Some(name)));
     }
+    if truthy(tool) {
+        require_hashable(tool).map_err(|_| HelperError::Exception)?;
+    }
+    Ok(false)
 }

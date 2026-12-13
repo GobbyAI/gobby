@@ -75,6 +75,10 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         unavailable()
     }
 
+    fn has_pending_stop_signal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
+        unavailable()
+    }
+
     fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
         unavailable()
     }
