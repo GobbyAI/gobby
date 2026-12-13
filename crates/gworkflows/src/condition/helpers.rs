@@ -9,6 +9,7 @@ pub mod definition_pins;
 pub mod message_delivery;
 pub mod paths;
 pub mod posix_glob;
+pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
 pub mod seats;
@@ -171,7 +172,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("context_instructions", Claims),
         ("dev_pod_launch_refusal", Dormant),
         ("first_unloaded_instruction", Claims),
-        ("git_mutating_mcp_call", Unwired),
         ("has_active_agent_wait", Unwired),
         ("has_active_coordination_wait", Unwired),
         ("has_durable_stop_wait", Unwired),
@@ -196,7 +196,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("skill_loaded", Unwired),
         ("task_has_no_commits", Claims),
         ("task_label_update_allowed", Claims),
-        ("task_mutation_requires_tasks_skill", Unwired),
         ("task_needs_human_review", Claims),
         ("task_state_in", Claims),
         ("task_type_in", Claims),
