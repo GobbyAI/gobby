@@ -115,9 +115,8 @@ enum Failure {
 
 // Each row records the helper's Python source and its port commit.
 const DEFERRED: &[(&str, u8, Owner)] = &[
-    // Evidence: safe_evaluator.py:734-751; condition_helpers.py:485-487.
+    // Evidence: safe_evaluator.py:734-751.
     ("has_open_tool_error", 7, Owner::Evidence),
-    ("is_validation_command", 7, Owner::Evidence),
     // Task claims: condition_helpers.py:32-66,633-660,730-826;
     // safe_evaluator.py:562-577,753-788; engine/templating.py:86-91.
     ("all_tasks_have_label", 11, Owner::Claims),
@@ -190,6 +189,7 @@ const ANSWERED: &[&str] = &[
     "is_message_delivery_tool",
     "is_operator_tool",
     "is_plan_file",
+    "is_validation_command",
     "isinstance",
     "len",
     "list",

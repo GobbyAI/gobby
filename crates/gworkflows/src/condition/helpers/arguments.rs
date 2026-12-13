@@ -4,6 +4,8 @@ mod discovery;
 mod mcp_mutation;
 mod shell_review;
 
+use gobby_runtime::classifier::classify_validation_command;
+
 use super::{bind, instruction_requirements, paths};
 use crate::condition::value::{Value, str_value};
 use crate::condition::{Args, HelperError};
@@ -17,6 +19,7 @@ pub(crate) fn call_argument_helper(name: &str, args: &Args) -> Option<Result<Val
         "is_argumentless_proxy_tool" => discovery::is_argumentless_proxy_tool(args),
         "is_discovery_tool" => discovery::is_discovery_tool(args),
         "is_plan_file" => paths::is_plan_file(args),
+        "is_validation_command" => is_validation_command(args),
         "normalize_path" => paths::normalize_path(args),
         "schema_lease_key" => discovery::schema_lease_key(args),
         "skill_fetch_batch_directive" => instruction_requirements::batch_directive(args),
@@ -58,4 +61,12 @@ fn claims_without_edit_target(args: &Args) -> Result<Value, HelperError> {
         }
     }
     Ok(Value::Bool(!claims.is_empty()))
+}
+
+fn is_validation_command(args: &Args) -> Result<Value, HelperError> {
+    let [command] = bind(args, &["command"])?;
+    Ok(Value::Bool(matches!(
+        command,
+        Value::Str(command) if classify_validation_command(&command, None).is_some()
+    )))
 }

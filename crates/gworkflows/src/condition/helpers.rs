@@ -178,7 +178,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("has_open_tool_error", Evidence),
         ("has_stop_signal", Gates),
         ("is_tool_unlocked", Unwired),
-        ("is_validation_command", Evidence),
         ("mcp_called", Unwired),
         ("mcp_failed", Unwired),
         ("mcp_result_has", Unwired),

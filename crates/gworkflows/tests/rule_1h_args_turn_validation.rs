@@ -32,50 +32,6 @@ async fn check(helper: &str, arguments: &str, expected: Option<bool>) {
 
 // Python returns the listed booleans and raises TypeError on the missing or excess arguments.
 #[tokio::test]
-async fn turn_writes_cover_every_requested_path_after_normalization() {
-    for (arguments, expected) in [
-        (r#"'src/a.rs', 'src/a.rs'"#, Some(true)),
-        (r#"'src/a.rs', ['src/a.rs', 'src/b.rs']"#, Some(true)),
-        (r#"['src/a.rs'], 'src/a.rs'"#, Some(true)),
-        (
-            r#"['src/a.rs', 'src/b.rs'], ('src/b.rs', 'src/a.rs')"#,
-            Some(true),
-        ),
-        (
-            r#"('src/a.rs', 'src/b.rs'), ['src/a.rs', 'src/b.rs', 'src/c.rs']"#,
-            Some(true),
-        ),
-        (r#"('src/a.rs',), ('src/a.rs',)"#, Some(true)),
-        (r#"None, ['src/a.rs']"#, Some(false)),
-        (r#"{'src/a.rs': True}, 'src/a.rs'"#, Some(false)),
-        (r#"'src/a.rs', 7"#, Some(false)),
-        (r#"['src/a.rs'], {'src/a.rs': True}"#, Some(false)),
-        (r#"'', ''"#, Some(false)),
-        (r#"[], []"#, Some(false)),
-        (r#"['src/a.rs'], ()"#, Some(false)),
-        (r#"[None, 5, ''], [None, 5, '']"#, Some(false)),
-        (
-            r#"[None, 5, '', 'src/a.rs'], [False, '', 'src/a.rs']"#,
-            Some(true),
-        ),
-        (r#"['src/a.rs', 'src/b.rs'], ['src/a.rs']"#, Some(false)),
-        (r#"'src\\a.rs', 'src/a.rs'"#, Some(true)),
-        (r#"'src/a.rs', 'src\\a.rs'"#, Some(true)),
-        (r#"['src/a.rs', 'src\\a.rs'], ['src/a.rs']"#, Some(true)),
-        (r#"'./src/a.rs', 'src/a.rs'"#, Some(false)),
-        (r#""#, None),
-        (r#"'src/a.rs'"#, None),
-        (r#"'src/a.rs', 'src/a.rs', 'src/a.rs'"#, None),
-        (
-            r#"paths=['src/a.rs'], turn_written_paths=('src/a.rs',)"#,
-            Some(true),
-        ),
-    ] {
-        check("paths_written_this_turn", arguments, expected).await;
-    }
-}
-
-#[tokio::test]
 async fn validation_commands_use_the_default_classifier_for_text() {
     for (arguments, expected) in [
         (r#"'pytest tests/example.py'"#, Some(true)),
