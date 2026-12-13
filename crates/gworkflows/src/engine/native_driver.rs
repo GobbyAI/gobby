@@ -135,6 +135,16 @@ pub trait DriverStore: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Verify the task belongs to the admitted project before reading its linked commits.
+    /// A missing task or project mismatch returns `None`.
+    fn target_task_commit_presence(
+        &self,
+        _project_id: Uuid,
+        _task_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
     fn merge<'a>(
         &'a self,

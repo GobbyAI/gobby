@@ -10,6 +10,8 @@ pub mod lifecycle_rewrite;
 pub mod observer_reads;
 #[path = "support/step_verdict.rs"]
 mod step_verdict;
+#[path = "support/target_task_projection.rs"]
+mod target_task_projection;
 
 use std::sync::Arc;
 
