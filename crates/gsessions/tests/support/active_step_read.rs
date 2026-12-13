@@ -123,8 +123,9 @@ fn stored_step_policy_returns_the_workflows_as_stored() -> Result<()> {
                    VALUES (gen_random_uuid(), '{SESSION}', 'fixture-step-seat', 'wait',
                        '{{"count":2}}', '{{"steps":[{{"allowed_tools":7}}]}}');
                    INSERT INTO agent_definitions (id, project_id, name, definition_json)
-                   VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-step-seat', '{{}}'),
-                          (gen_random_uuid(), NULL, 'fixture-step-seat', '{{}}');
+                   VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-step-seat',
+                           '{{"mode":"project"}}'),
+                          (gen_random_uuid(), NULL, 'fixture-step-seat', '{{"mode":"global"}}');
                    INSERT INTO agent_step_workflows
                        (id, agent_definition_id, variables_json, steps_json, exit_condition)
                    SELECT gen_random_uuid(), id, '{{"count":1,"hue":"red"}}'::jsonb,
@@ -154,13 +155,14 @@ fn stored_step_policy_returns_the_workflows_as_stored() -> Result<()> {
         reads.push(read_policy(&pool, SESSION).await?);
         reads.push(read_policy(&pool, Uuid::nil()).await?);
 
-        let policy = |installed: Option<Value>| {
+        let policy = |definition: Option<Value>, installed: Option<Value>| {
             Some(StoredStepPolicy {
                 agent_name: "fixture-step-seat".into(),
                 current_step: Some("wait".into()),
                 variables: Map::from_iter([("count".to_owned(), json!(2))]),
                 snapshot: json!({"steps": [{"allowed_tools": 7}]}),
                 installed,
+                definition,
             })
         };
         let installed = |steps: Value, exit_condition: Value| {
@@ -173,12 +175,18 @@ fn stored_step_policy_returns_the_workflows_as_stored() -> Result<()> {
         assert_eq!(
             reads,
             vec![
-                policy(installed(
-                    json!([{"name": "wait", "blocked_tools": ["Write"]}]),
-                    Value::Null,
-                )),
-                policy(installed(json!([{"name": "global"}]), json!("done"))),
-                policy(None),
+                policy(
+                    Some(json!({"mode": "project"})),
+                    installed(
+                        json!([{"name": "wait", "blocked_tools": ["Write"]}]),
+                        Value::Null,
+                    ),
+                ),
+                policy(
+                    Some(json!({"mode": "global"})),
+                    installed(json!([{"name": "global"}]), json!("done")),
+                ),
+                policy(None, None),
                 None,
                 None,
             ]

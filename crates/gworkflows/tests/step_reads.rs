@@ -53,17 +53,29 @@ async fn store(pool: &Pool, current_step: Option<&str>, variables: Value, snapsh
         .expect("store the step instance");
 }
 
-async fn install(pool: &Pool, variables: Value, steps: Value) {
-    let client = pool.get().await.expect("fixture client");
-    let definition = Uuid::from_u128(47).to_string();
-    client
+/// A body that is valid under the name its row gives it (agent_resolver.py:98-100).
+fn valid_definition() -> Value {
+    json!({"prompts": {"agent": "synthetic"}, "workflows": {"rule_selectors": {}}})
+}
+
+async fn define(pool: &Pool, body: &Value) {
+    pool.get()
+        .await
+        .expect("fixture client")
         .execute(
             "INSERT INTO agent_definitions (id, name, definition_json)
-             VALUES ($1::text::uuid, $2, '{}') ON CONFLICT (id) DO NOTHING",
-            &[&definition, &AGENT],
+             VALUES ($1::text::uuid, $2, $3::text::jsonb)
+             ON CONFLICT (id) DO UPDATE SET definition_json = EXCLUDED.definition_json",
+            &[&Uuid::from_u128(47).to_string(), &AGENT, &body.to_string()],
         )
         .await
         .expect("install the definition");
+}
+
+async fn install(pool: &Pool, variables: Value, steps: Value) {
+    define(pool, &valid_definition()).await;
+    let client = pool.get().await.expect("fixture client");
+    let definition = Uuid::from_u128(47).to_string();
     client
         .execute(
             "INSERT INTO agent_step_workflows (id, agent_definition_id, variables_json, steps_json)
@@ -185,6 +197,69 @@ fn active_step_without_a_valid_installed_workflow_reads_the_snapshot() {
             )
         };
         assert_eq!([absent, malformed], [snapshot(), snapshot()]);
+    });
+}
+
+/// agent_resolver.py:127-150, step_instances.py:217-234: a valid installed workflow decides only
+/// under a definition that is valid as a whole. Stored step fields and an empty `skills` map in
+/// the body are dropped before it is judged (storage/definitions/agents.py:124-138).
+#[test]
+fn active_step_under_an_invalid_installed_definition_reads_the_snapshot() {
+    with_seat(async |pool| {
+        store(
+            &pool,
+            Some("polish"),
+            json!({"count": 2}),
+            json!({"steps": [{"name": "polish", "blocked_tools": ["Write"]}]}),
+        )
+        .await;
+        install(&pool, json!({"hue": "red"}), json!([{"name": "polish"}])).await;
+        let with = |key: &str, value: Value| {
+            let mut body = object(valid_definition());
+            body.insert(key.to_owned(), value);
+            Value::Object(body)
+        };
+        let snapshot = || {
+            on_step(
+                StepRules {
+                    name: "polish".to_owned(),
+                    blocked_tools: vec!["Write".to_owned()],
+                    ..StepRules::default()
+                },
+                json!({"count": 2}),
+            )
+        };
+        let installed = || {
+            on_step(
+                StepRules {
+                    name: "polish".to_owned(),
+                    ..StepRules::default()
+                },
+                json!({"count": 2, "hue": "red"}),
+            )
+        };
+        let expected = [
+            (with("terminal_backend", json!("synthetic")), snapshot()),
+            (with("terminal_backend", Value::Null), snapshot()),
+            (with("workflows", json!(7)), snapshot()),
+            (with("skills", json!({"look": 1})), snapshot()),
+            (with("skills", Value::Null), snapshot()),
+            (with("name", Value::Null), snapshot()),
+            (json!({}), snapshot()),
+            (json!([]), snapshot()),
+            (json!(valid_definition().to_string()), snapshot()),
+            (with("skills", json!({})), installed()),
+            (with("steps", json!(7)), installed()),
+            (with("step_variables", json!(7)), installed()),
+            (with("exit_condition", json!(7)), installed()),
+            (with("step_workflow", json!(7)), installed()),
+        ];
+        let mut answers = Vec::new();
+        for (body, _) in &expected {
+            define(&pool, body).await;
+            answers.push((body.clone(), read(&pool, SESSION).await));
+        }
+        assert_eq!(answers, expected);
     });
 }
 

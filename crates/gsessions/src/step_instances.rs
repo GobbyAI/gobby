@@ -1,6 +1,7 @@
 //! Stored state for a session's bound step workflow.
 
 use std::borrow::Cow;
+use std::fmt;
 
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
@@ -38,13 +39,29 @@ pub struct ActiveStepInstance {
 }
 
 /// An enabled instance with its workflows as stored, for a caller that validates them itself.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct StoredStepPolicy {
     pub agent_name: String,
     pub current_step: Option<String>,
     pub variables: Map<String, Value>,
     pub snapshot: Value,
     pub installed: Option<Value>,
+    /// The body of the installed agent definition, without its step workflow.
+    pub definition: Option<Value>,
+}
+
+/// Omits the definition: its body can hold a plaintext `api_token`.
+impl fmt::Debug for StoredStepPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StoredStepPolicy")
+            .field("agent_name", &self.agent_name)
+            .field("current_step", &self.current_step)
+            .field("variables", &self.variables)
+            .field("snapshot", &self.snapshot)
+            .field("installed", &self.installed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Whether the session's projected claims can establish that the binding still holds.
