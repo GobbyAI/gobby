@@ -103,7 +103,7 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
             };
             effective_agent_role(self.pool, session_id, project_id)
                 .await
-                .map(SessionRole::Admitted)
+                .map(|answer| answer.map_or(SessionRole::Unavailable, SessionRole::Admitted))
                 .map_err(|_| HelperError::Seam)
         })
     }
