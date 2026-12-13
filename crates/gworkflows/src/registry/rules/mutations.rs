@@ -1,4 +1,4 @@
-//! HTTP rule updates and toggles.
+//! HTTP rule updates, toggles, and deletes.
 
 use axum::RequestPartsExt;
 use axum::body::Body;
@@ -32,23 +32,26 @@ pub(super) async fn serve(
         ));
     }
 
+    if matches!(route, Route::Delete) {
+        let name = rule_name(parts).await?;
+        let query = Query::of(parts);
+        let force = query.flag("force")?.unwrap_or(false);
+        let row = delete(services, &name, query.last("project_id"), force)
+            .await
+            .map_err(Failure::http)?;
+        return success(
+            Status::OK,
+            Map::from_iter([("deleted".into(), json!({"id": row.id, "name": row.name}))]),
+        );
+    }
+
     let body = json_body(&parts.headers, body).await?;
     let request = body.as_object().ok_or_else(|| invalid_type("body"))?;
     if matches!(route, Route::BulkToggle) {
         return bulk_toggle(services, request).await;
     }
 
-    let name = match parts.uri.path() {
-        "/api/rules/groups" => "groups".into(),
-        "/api/rules/tags" => "tags".into(),
-        _ => {
-            let Path(name) = parts
-                .extract::<Path<String>>()
-                .await
-                .map_err(|_| detail(Status::BAD_REQUEST, "Invalid rule name"))?;
-            name
-        }
-    };
+    let name = rule_name(parts).await?;
     let query = Query::of(parts);
     let target = Target::Name(&name, query.last("project_id"));
     let toggle = matches!(route, Route::Toggle);
@@ -68,6 +71,18 @@ pub(super) async fn serve(
         }
     }
     success(Status::OK, Map::from_iter([("rule".into(), rule)]))
+}
+
+async fn rule_name(parts: &mut Parts) -> Result<String, Refused> {
+    match parts.uri.path() {
+        "/api/rules/groups" => Ok("groups".into()),
+        "/api/rules/tags" => Ok("tags".into()),
+        _ => parts
+            .extract::<Path<String>>()
+            .await
+            .map(|Path(name)| name)
+            .map_err(|_| detail(Status::BAD_REQUEST, "Invalid rule name")),
+    }
 }
 
 fn invalid_type(key: &str) -> Refused {
@@ -172,6 +187,7 @@ enum Failure {
     Missing(String),
     Conflict(String),
     Invalid(String),
+    Bundled(String),
     Store,
 }
 
@@ -204,6 +220,7 @@ impl Failure {
                 detail(Status::CONFLICT, format!("Rule '{name}' already exists"))
             }
             Self::Invalid(message) => detail(Status::BAD_REQUEST, message),
+            Self::Bundled(message) => detail(Status::FORBIDDEN, message),
             Self::Store => internal_error(),
         }
     }
@@ -212,10 +229,34 @@ impl Failure {
         match self {
             Self::Missing(name) => format!("Rule '{name}' not found"),
             Self::Conflict(name) => format!("Rule '{name}' already exists"),
-            Self::Invalid(message) => message,
+            Self::Invalid(message) | Self::Bundled(message) => message,
             Self::Store => "operation failed".into(),
         }
     }
+}
+
+async fn delete(
+    services: &RuleServices,
+    name: &str,
+    project: Option<&str>,
+    force: bool,
+) -> Result<RuleRow, Failure> {
+    services
+        .pool()
+        .transaction(None, async |txn| {
+            let row = rule_store::lock_name(txn, name, project)
+                .await?
+                .ok_or_else(|| Failure::Missing(name.to_owned()))?;
+            if !force && row.tag_names().any(|tag| tag == "gobby") {
+                return Err(Failure::Bundled(format!(
+                    "Rule '{name}' is bundled and will be re-created on restart. \
+                     Use force=True to delete anyway."
+                )));
+            }
+            rule_store::tombstone_locked(txn, &row.id).await?;
+            Ok(row)
+        })
+        .await
 }
 
 async fn write(

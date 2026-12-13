@@ -24,9 +24,11 @@ struct RulesScope;
 impl BrowserScope for RulesScope {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
         match Route::matches(method, path)? {
-            Route::CheckCreate | Route::Update | Route::Toggle | Route::BulkToggle => {
-                Some(ObjectScope::Refuse)
-            }
+            Route::CheckCreate
+            | Route::Update
+            | Route::Toggle
+            | Route::BulkToggle
+            | Route::Delete => Some(ObjectScope::Refuse),
             Route::Groups | Route::Tags | Route::List | Route::Get => {
                 Some(ObjectScope::Object { kind: "rule" })
             }

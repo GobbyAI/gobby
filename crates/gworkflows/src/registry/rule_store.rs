@@ -299,6 +299,22 @@ pub(super) async fn update_locked(
     Ok(row)
 }
 
+/// Tombstone a locked live row and publish its revision in the same transaction.
+pub(super) async fn tombstone_locked(
+    txn: &Transaction<'_>,
+    id: &str,
+) -> Result<(), TransactionError> {
+    txn.query_one(
+        "UPDATE rule_definitions \
+         SET deleted_at = statement_timestamp(), updated_at = statement_timestamp() \
+         WHERE id = $1::text::uuid AND deleted_at IS NULL RETURNING 1",
+        &[&id],
+    )
+    .await?;
+    touch_revision_in_pool(txn, "rules").await?;
+    Ok(())
+}
+
 /// Publish one globally scoped HTTP-authored rule and its revision together.
 pub(crate) async fn insert_custom(
     txn: &Transaction<'_>,

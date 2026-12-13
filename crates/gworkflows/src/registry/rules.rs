@@ -39,6 +39,7 @@ pub(crate) enum Route {
     List,
     CheckCreate,
     Get,
+    Delete,
 }
 
 impl Route {
@@ -54,6 +55,7 @@ impl Route {
             }
             (&Method::PUT, path) if named_path(path) => Some(Self::Update),
             (&Method::GET, path) if named_path(path) => Some(Self::Get),
+            (&Method::DELETE, path) if named_path(path) => Some(Self::Delete),
             _ => None,
         }
     }
@@ -128,7 +130,7 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
         Route::Tags => facets(&services.0, &parts, Facet::Tags).await,
         Route::List => list(context, &services.0, &parts, &Query::of(&parts)).await,
         Route::CheckCreate => create(context, &services.0, &parts.headers, body).await,
-        Route::Update | Route::Toggle | Route::BulkToggle => {
+        Route::Update | Route::Toggle | Route::BulkToggle | Route::Delete => {
             mutations::serve(&services.0, &mut parts, route, body).await
         }
         Route::Get => match parts.extract::<Path<String>>().await {
