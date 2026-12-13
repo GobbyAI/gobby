@@ -59,7 +59,7 @@
     {
       "row": "MCP gobby-workflows:create_agent_definition",
       "status": "partial",
-      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export. Descriptor labels: the native tools carry Python's text. The inert descriptors in agent_descriptors.rs keep their neutral labels until activation."
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5, corrected in cfde3505e20a178f282424e10594cdf8c188e5dc; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export. Descriptor labels: the native tools carry Python's text. The inert descriptors in agent_descriptors.rs keep their neutral labels until activation."
     },
     {
       "row": "MCP gobby-workflows:delete_agent_definition",
@@ -84,17 +84,17 @@
     {
       "row": "MCP gobby-workflows:update_agent_rules",
       "status": "partial",
-      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5, corrected in cfde3505e20a178f282424e10594cdf8c188e5dc; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
     },
     {
       "row": "MCP gobby-workflows:update_agent_step_workflow",
       "status": "partial",
-      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5, corrected in cfde3505e20a178f282424e10594cdf8c188e5dc; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
     },
     {
       "row": "MCP gobby-workflows:update_agent_variables",
       "status": "partial",
-      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5, corrected in cfde3505e20a178f282424e10594cdf8c188e5dc; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
     }
   ]
 }
