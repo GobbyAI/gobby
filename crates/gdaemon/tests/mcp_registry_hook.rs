@@ -329,7 +329,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let table = BackendTable::compiled_default(&registry);
     assert_eq!(
         table.entries().count(),
-        task_tool_count() + session_tool_count() + terminal_tools.len() + 1
+        task_tool_count() + session_tool_count() + terminal_tools.len() + 2
     );
     assert!(
         table
@@ -369,7 +369,7 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     );
     assert_eq!(
         BackendTable::compiled_default(&registry).entries().count(),
-        task_tool_count() + session_tool_count() + 1
+        task_tool_count() + session_tool_count() + 2
     );
 }
 
