@@ -10,6 +10,7 @@
 //! through the same rules to a bounded depth. Past that bound, or when a subject cannot be
 //! read safely, the selector fails closed and matches.
 
+pub(crate) mod approval;
 pub(crate) mod environment;
 mod fed;
 pub(crate) mod heredoc;

@@ -175,23 +175,35 @@ pub(crate) fn normalize_file_change_input(tool_input: Value) -> Value {
 /// `_normalization_paths._extract_tool_input_paths` (:139).
 pub(crate) fn extract_tool_input_paths(tool_input: &Value) -> Vec<String> {
     let mut paths = Vec::new();
-    let Value::Object(tool_input) = tool_input else {
-        return paths;
-    };
-    for key in PATH_LIST_FIELDS {
-        if let Some(Value::Array(items)) = tool_input.get(key) {
-            for item in items {
-                append_value(&mut paths, Some(item));
-            }
-        }
-    }
-    for key in PATH_FIELDS {
-        append_value(&mut paths, tool_input.get(key));
-    }
-    if let Some(Value::Array(changes)) = tool_input.get("changes") {
-        changes_paths(changes, &mut paths);
+    for path in original_tool_input_paths(tool_input) {
+        append_unique_path(&mut paths, path);
     }
     paths
+}
+
+/// The supplied path spellings before display normalization trims or deduplicates them.
+pub(crate) fn original_tool_input_paths(tool_input: &Value) -> impl Iterator<Item = &str> {
+    let listed = PATH_LIST_FIELDS
+        .into_iter()
+        .filter_map(move |key| tool_input.get(key).and_then(Value::as_array))
+        .flatten();
+    let direct = PATH_FIELDS
+        .into_iter()
+        .filter_map(move |key| tool_input.get(key));
+    let changes = tool_input
+        .get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|change| {
+            PATH_FIELDS
+                .into_iter()
+                .filter_map(move |key| change.get(key))
+        });
+    listed
+        .chain(direct)
+        .chain(changes)
+        .filter_map(Value::as_str)
 }
 
 /// `_normalization_paths._setdefault_tool_input_paths` (:164).
@@ -226,9 +238,7 @@ pub(crate) fn extract_apply_patch_write_paths(tool_input: &Value) -> Vec<String>
             if current_file_is_authored {
                 append_unique_path(&mut paths, &found["path"]);
             }
-        } else if current_file_is_authored
-            && let Some(found) = APPLY_PATCH_MOVE.captures(line)
-        {
+        } else if current_file_is_authored && let Some(found) = APPLY_PATCH_MOVE.captures(line) {
             append_unique_path(&mut paths, &found[1]);
         }
     }

@@ -6,8 +6,8 @@
 //! door fails closed instead of treating it as an allow that skips the rule pass.
 
 use std::error::Error;
-use std::io::ErrorKind;
-use std::path::Path;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gobby_core::family::FamilyContext;
@@ -19,13 +19,13 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
-use gobby_ingress::adapters::claude::ClaudeAdapter;
+use gobby_ingress::adapters::claude::{ClaudeAdapter, is_post_tool, spill_path};
 use gobby_ingress::adapters::codex::{CodexAdapter, CodexObservations};
 use gobby_ingress::adapters::{Adapter, AdapterKind, select};
 use gobby_ingress::cwd_marker_checkout::{
     CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort, register_marker,
 };
-use gobby_ingress::envelope::AdapterDelivery;
+use gobby_ingress::envelope::{AdapterDelivery, Envelope};
 use gobby_ingress::pipeline::receipt::{
     ReceiptPreparation, ReceiptRequest, UnboundReceiptPreparation, prepare_delivery_receipt,
 };
@@ -36,6 +36,8 @@ use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
@@ -43,7 +45,11 @@ use gobby_workflows::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
+
+use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
+use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
 
 /// The rule pass a delivery runs through. The driver owns audit records and session
 /// variables, and derives whether it may rewrite tool input from the event's source.
@@ -56,13 +62,45 @@ pub struct RulePass {
 pub struct HookStatusSink(pub StatusSink);
 
 /// Builds the Codex observations for one delivery from its admitted scope, this hub's
-/// machine id and its checked session row. Without a row they must observe nothing. No
-/// delivery is passed, because a path in a hook is not a trusted file location.
-pub type CodexObservationsFactory =
-    dyn Fn(EpochScope, Uuid, Option<&SessionRow>) -> Box<dyn CodexObservations> + Send + Sync;
+/// machine id, its checked session row and the active configuration's read limits. Without
+/// a row they must observe nothing. No delivery is passed, because a path in a hook is not
+/// a trusted file location.
+pub type CodexObservationsFactory = dyn Fn(EpochScope, Uuid, Option<&SessionRow>, CodexObservationLimits) -> Box<dyn CodexObservations>
+    + Send
+    + Sync;
 
 /// The Codex observations factory, as a context extension.
 pub struct CodexObservationsPort(pub Arc<CodexObservationsFactory>);
+
+/// The production factory. It trusts only Codex's sessions directory under the OS `home`
+/// (Python's `CODEX_SESSIONS_DIR`, codex_impl/client.py:35); without a home it observes
+/// nothing.
+pub fn session_codex_observations(home: Option<&Path>) -> CodexObservationsPort {
+    let trusted: Vec<PathBuf> = home
+        .map(|home| home.join(".codex/sessions"))
+        .into_iter()
+        .collect();
+    CodexObservationsPort(Arc::new(move |scope, hub, row, limits| {
+        let roots = TranscriptRoots {
+            transcript_roots: &trusted,
+            // The observations never read the archive.
+            archive_dir: Path::new(""),
+        };
+        Box::new(
+            SessionCodexObservations::from_session(scope, hub, row, &roots).with_limits(limits),
+        )
+    }))
+}
+
+/// The one directory a Claude saved result may be read back under, as a context extension.
+/// While none is bound, every saved result's notice stays as it arrived.
+pub struct ClaudeProjectsRoot(pub Option<PathBuf>);
+
+/// The production root: Claude's projects directory under the OS `home`. A delivery never
+/// names it; without a home no saved result is read.
+pub fn claude_projects_root(home: Option<&Path>) -> ClaudeProjectsRoot {
+    ClaudeProjectsRoot(home.map(|home| home.join(".claude/projects")))
+}
 
 /// The projects domain's cwd-marker checkout writer, as a context extension.
 pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
@@ -109,9 +147,18 @@ impl HookExecution {
 
     async fn run(
         &self,
-        mut delivery: AdmittedDelivery,
+        delivery: AdmittedDelivery,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
-        let source = delivery.envelope.source.clone();
+        let AdmittedDelivery {
+            envelope,
+            admitted_header,
+            live_decision_id,
+            platform_session_id,
+            scope,
+            deadline,
+            mut admission,
+        } = delivery;
+        let source = envelope.source.clone();
         let kind = match select(&source) {
             Some(kind @ (AdapterKind::ClaudeCode | AdapterKind::CodexHooks)) => kind,
             _ => return Err(unavailable(format!("no adapter execution for {source}"))),
@@ -133,24 +180,35 @@ impl HookExecution {
             .and_then(|id| Uuid::parse_str(&id).ok())
             .ok_or_else(|| unavailable("hub machine id unavailable"))?;
         let codex = match kind {
-            AdapterKind::CodexHooks => Some(
-                self.context
+            AdapterKind::CodexHooks => {
+                let port = self
+                    .context
                     .extension::<CodexObservationsPort>()
-                    .ok_or_else(|| unavailable("no Codex observations are bound"))?,
-            ),
+                    .ok_or_else(|| unavailable("no Codex observations are bound"))?;
+                let transcripts = self
+                    .context
+                    .extension::<TranscriptHost>()
+                    .ok_or_else(|| unavailable("no transcript service is bound"))?;
+                Some(CodexReads {
+                    port,
+                    permits: Arc::clone(transcripts.permits()),
+                    limits: CodexObservationLimits::from_values(
+                        &self.context.config_epoch().active_values,
+                    ),
+                })
+            }
             _ => None,
         };
         let rows = HookRows::new(&pool, &sink.0, None, hub);
-        let admitted_machine = match delivery.scope {
+        let admitted_machine = match scope {
             EpochScope::Local => hub,
             EpochScope::Remote(machine) => machine,
         };
-        let header = delivery.platform_session_id.clone();
+        let header = platform_session_id.clone();
         // Codex observations are built to translate, so a Codex row is checked before the
         // event exists, on the id the adapter copies into it.
         let codex_row = if codex.is_some() {
-            let external_id = delivery
-                .envelope
+            let external_id = envelope
                 .input_data
                 .get("session_id")
                 .and_then(Value::as_str)
@@ -167,12 +225,24 @@ impl HookExecution {
         } else {
             None
         };
-        let adapter = Translator {
-            codex: codex.as_deref(),
-            hub,
-            row: codex_row.as_ref(),
+        let saved_result = match kind {
+            AdapterKind::ClaudeCode if is_post_tool(&envelope.hook_type) => {
+                self.saved_result(scope, &envelope.input_data).await
+            }
+            _ => Err(refused_read()),
         };
-        let Some(mut event) = adapter.translate(&delivery)? else {
+        let adapter = Arc::new(Translator {
+            saved_result,
+            envelope,
+            admitted_header,
+            live_decision_id,
+            platform_session_id,
+            scope,
+            codex,
+            hub,
+            row: codex_row,
+        });
+        let Some(mut event) = adapter.translate().await? else {
             return Ok(AdapterOutcome {
                 response: Map::new(),
                 evaluated: false,
@@ -184,13 +254,13 @@ impl HookExecution {
             pool: &pool,
         };
         let hub_machine = hub.to_string();
-        let resolution = resolve_hook_project(&mut event, delivery.scope, &hub_machine, &reads)
+        let resolution = resolve_hook_project(&mut event, scope, &hub_machine, &reads)
             .await
             .map_err(|error| project_error(&error))?;
         let project = match resolution {
             Resolution::Skipped { .. } => {
                 return Ok(AdapterOutcome {
-                    response: adapter.render(&delivery, HookResponse::default())?,
+                    response: adapter.render(HookResponse::default()).await?,
                     evaluated: false,
                 });
             }
@@ -211,8 +281,8 @@ impl HookExecution {
             }
         };
 
-        let session_id = if codex.is_some() {
-            codex_row.as_ref().map(|row| row.id)
+        let session_id = if adapter.codex.is_some() {
+            adapter.row.as_ref().map(|row| row.id)
         } else {
             bound_session(
                 &rows,
@@ -230,23 +300,24 @@ impl HookExecution {
                 event: &mut event,
                 session_id,
                 project: PassProject::Project(project),
+                checkout_origin: scope,
                 tool_classes: &pass.tool_classes,
-                deadline: delivery.deadline,
-                admission: &mut *delivery.admission,
+                deadline,
+                admission: &mut *admission,
             })
             .await
             .map_err(|error| failed(format!("rule pass failed: {error:?}")))?;
-        let tool_decision = is_tool_decision(&source, &delivery.envelope.hook_type);
-        let mut response = adapter.render(&delivery, outcome.response)?;
+        let tool_decision = is_tool_decision(&source, &adapter.envelope.hook_type);
+        let mut response = adapter.render(outcome.response).await?;
         // The store picks receipts by session id alone, so only a bound session asks it.
         let receipt_session = session_id.map(|id| id.to_string());
         // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
-        let delivery_id = delivery.adapter_delivery().input_data["source_event_id"]
+        let delivery_id = adapter.delivery().input_data["source_event_id"]
             .as_str()
             .map(str::to_owned);
         let request = receipt_session.as_deref().zip(delivery_id.as_deref()).map(
             |(session_id, envelope_id)| ReceiptRequest {
-                scope: delivery.scope,
+                scope,
                 session_id,
                 envelope_id,
                 execution_num: None,
@@ -276,6 +347,40 @@ impl HookExecution {
             evaluated: tool_decision && session_id.is_some(),
         })
     }
+
+    /// The saved result a local post-tool delivery's notice names, read on the blocking pool
+    /// under a transcript permit. The session is the payload's own: this does not prove that the
+    /// delivery comes from that session.
+    async fn saved_result(&self, scope: EpochScope, input: &Value) -> io::Result<String> {
+        let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
+        let path = spill_path(text("tool_response"), text("session_id"))
+            .filter(|_| scope == EpochScope::Local)
+            .ok_or_else(refused_read)?
+            .to_path_buf();
+        let root = self
+            .context
+            .extension::<ClaudeProjectsRoot>()
+            .and_then(|root| root.0.clone())
+            .ok_or_else(refused_read)?;
+        let permits = self
+            .context
+            .extension::<TranscriptHost>()
+            .map(|transcripts| Arc::clone(transcripts.permits()))
+            .ok_or_else(refused_read)?;
+        let limit = saved_result_limit(&self.context.config_epoch().active_values);
+        let permit = permits.acquire_owned().await.map_err(|_| refused_read())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read_saved_result(&root, &path, limit)
+        })
+        .await
+        .map_err(|_| refused_read())?
+    }
+}
+
+/// The answer that leaves a saved result's notice as it arrived.
+fn refused_read() -> io::Error {
+    ErrorKind::PermissionDenied.into()
 }
 
 impl AdapterExecution for HookExecution {
@@ -289,42 +394,84 @@ impl AdapterExecution for HookExecution {
 
 type NativeError = Box<dyn Error + Send + Sync>;
 
-/// Builds each adapter inside one synchronous call, so no adapter, checkout read or
-/// Codex observation is held across an await.
-struct Translator<'a> {
-    /// Present for a Codex delivery, absent for a Claude one.
-    codex: Option<&'a CodexObservationsPort>,
-    hub: Uuid,
-    /// The delivery's checked session row, when it has one.
-    row: Option<&'a SessionRow>,
+/// What a Codex step reads its session's rollout with.
+struct CodexReads {
+    port: Arc<CodexObservationsPort>,
+    /// The transcript service's permits, which bound every blocking transcript read.
+    permits: Arc<Semaphore>,
+    limits: CodexObservationLimits,
 }
 
-impl Translator<'_> {
-    fn translate(
-        &self,
-        delivery: &AdmittedDelivery,
-    ) -> Result<Option<HookEvent>, AdapterExecutionError> {
-        self.with_adapter(delivery, |native| {
-            native.to_event(&delivery.adapter_delivery())
-        })
+/// One delivery's adapter steps. Each step builds its adapter inside one synchronous call,
+/// so no adapter, checkout read or Codex observation is held across an await. It owns the
+/// delivery apart from its admission, so a Codex step can run on the blocking pool.
+struct Translator {
+    /// The text of the saved result a Claude delivery's notice names, or why it was not read.
+    saved_result: io::Result<String>,
+    envelope: Envelope,
+    admitted_header: Option<String>,
+    live_decision_id: Option<String>,
+    platform_session_id: Option<String>,
+    scope: EpochScope,
+    /// Present for a Codex delivery, absent for a Claude one.
+    codex: Option<CodexReads>,
+    hub: Uuid,
+    /// The delivery's checked session row, when it has one.
+    row: Option<SessionRow>,
+}
+
+impl Translator {
+    fn delivery(&self) -> AdapterDelivery<'_> {
+        self.envelope.delivery(
+            self.admitted_header.as_deref(),
+            self.live_decision_id.as_deref(),
+            self.platform_session_id.as_deref(),
+        )
+    }
+
+    async fn translate(self: &Arc<Self>) -> Result<Option<HookEvent>, AdapterExecutionError> {
+        self.step(|native, delivery| native.to_event(delivery))
+            .await
     }
 
     /// Renders through a fresh adapter; a Codex render builds its observations again.
-    fn render(
-        &self,
-        delivery: &AdmittedDelivery,
+    async fn render(
+        self: &Arc<Self>,
         response: HookResponse,
     ) -> Result<Map<String, Value>, AdapterExecutionError> {
-        self.with_adapter(delivery, |native| native.to_native(response))
+        self.step(|native, _| native.to_native(response)).await
+    }
+
+    /// Runs a Codex step on the blocking pool, because its observations read files. The
+    /// permit moves into the step, so an abandoned delivery frees it when the step ends.
+    /// The caller owns the deadline, so waiting for a permit adds no timeout.
+    async fn step<T: Send + 'static>(
+        self: &Arc<Self>,
+        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError> + Send + 'static,
+    ) -> Result<T, AdapterExecutionError> {
+        let Some(codex) = &self.codex else {
+            return self.with_adapter(step);
+        };
+        let permit = Arc::clone(&codex.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| failed("the transcript service is closed"))?;
+        let translator = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            translator.with_adapter(step)
+        })
+        .await
+        .map_err(|_| failed("the Codex adapter step did not finish"))?
     }
 
     fn with_adapter<T>(
         &self,
-        delivery: &AdmittedDelivery,
-        step: impl FnOnce(&dyn Native) -> Result<T, NativeError>,
+        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError>,
     ) -> Result<T, AdapterExecutionError> {
-        let hook_type = delivery.envelope.hook_type.as_str();
-        let cwd = delivery
+        let delivery = self.delivery();
+        let hook_type = self.envelope.hook_type.as_str();
+        let cwd = self
             .envelope
             .input_data
             .get("cwd")
@@ -332,22 +479,24 @@ impl Translator<'_> {
             .unwrap_or("");
         let local = LocalCheckout::default();
         let mut backend = UnboundCheckoutBackend;
-        let mut reads = CheckoutReads::new(delivery.scope, cwd, &local, &mut backend);
-        let result = match self.codex {
-            Some(port) => {
-                let observations = (port.0)(delivery.scope, self.hub, self.row);
-                step(&CodexAdapter::new(
-                    hook_type,
-                    delivery.scope,
-                    &mut reads,
-                    observations.as_ref(),
-                ))
+        let mut reads = CheckoutReads::new(self.scope, cwd, &local, &mut backend);
+        let result = match &self.codex {
+            Some(codex) => {
+                let observations =
+                    (codex.port.0)(self.scope, self.hub, self.row.as_ref(), codex.limits);
+                step(
+                    &CodexAdapter::new(hook_type, self.scope, &mut reads, observations.as_ref()),
+                    &delivery,
+                )
             }
-            // The adapter's default reader is unbounded and follows links. Until a contained
-            // one is bound, a saved result's notice stays as it arrived.
             None => step(
-                &ClaudeAdapter::new(hook_type, delivery.scope, &mut reads)
-                    .with_spill_reader(&|_| Err(ErrorKind::PermissionDenied.into())),
+                &ClaudeAdapter::new(hook_type, self.scope, &mut reads).with_spill_reader(&|_| {
+                    match &self.saved_result {
+                        Ok(text) => Ok(text.clone()),
+                        Err(error) => Err(error.kind().into()),
+                    }
+                }),
+                &delivery,
             ),
         };
         result.map_err(|error| failed(error.to_string()))
@@ -413,8 +562,7 @@ impl HookProjectReads for BindingReads<'_> {
         Box::pin(async { None })
     }
 
-    /// Python's `find_active_by_external_id`, without its live-status filter until a
-    /// session reader carries it.
+    /// Python's `find_active_by_external_id`: an ended session names no project here.
     fn active_session<'a>(
         &'a self,
         external_id: &'a str,
@@ -423,7 +571,7 @@ impl HookProjectReads for BindingReads<'_> {
         Box::pin(async move {
             let row = self
                 .rows
-                .find_by_external_id_any_project(external_id, source, Some("terminal"))
+                .find_active_by_external_id(external_id, source, "terminal")
                 .await;
             owned(row.ok().flatten())
         })

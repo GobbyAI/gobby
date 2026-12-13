@@ -56,6 +56,7 @@ pub(crate) mod mid_spawn;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;
+pub mod pydantic_int;
 pub mod pyyaml;
 pub mod session_credential;
 pub mod startup_step;
@@ -127,6 +128,8 @@ pub mod capability_signing_key;
 pub mod capability_token;
 #[cfg(feature = "route-family")]
 pub mod family;
+#[cfg(feature = "route-family")]
+pub mod periodic;
 #[cfg(feature = "route-family")]
 pub mod recovery_step;
 #[cfg(feature = "route-family")]

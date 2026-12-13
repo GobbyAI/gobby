@@ -6,6 +6,7 @@ pub mod agent_model;
 mod agent_store;
 mod definition_reads;
 mod definition_request;
+mod definition_resolution;
 mod definition_store;
 mod definition_writes;
 pub mod http;
@@ -20,6 +21,10 @@ mod yaml;
 
 pub use agent_identity::{
     AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision, AgentRuleSelectorData,
+};
+pub use definition_resolution::{
+    Definition, DefinitionReadError, ResolvedDefinition, current_session_definition_choices,
+    resolve_definition,
 };
 
 /// Family key shared by routing and native work admission.

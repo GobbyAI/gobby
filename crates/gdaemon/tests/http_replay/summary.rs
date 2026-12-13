@@ -271,7 +271,7 @@ async fn summary_json_has_the_documented_fields() {
     );
     assert_eq!(json["recorded"]["health"]["match"], 4);
     let excluded = json["excluded"].as_array().expect("excluded cases");
-    assert_eq!(excluded.len(), 23);
+    assert_eq!(excluded.len(), 25);
     assert_eq!(excluded.len(), run.excluded.len());
     for (case, expected) in excluded.iter().zip(&run.excluded) {
         assert_eq!(case["case"], expected.case);

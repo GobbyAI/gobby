@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use gobby_core::route_family::BoxFut;
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -30,6 +30,8 @@ pub struct DriverInput<'a> {
     /// Verified internal session identity. Absence permits no session writes.
     pub session_id: Option<Uuid>,
     pub project: PassProject,
+    /// Machine scope verified at admission, independent of the hook payload.
+    pub checkout_origin: EpochScope,
     pub tool_classes: &'a ToolClassPolicy,
     pub deadline: Instant,
     pub admission: &'a mut dyn AdmissionRelease,

@@ -13,10 +13,10 @@ use crate::event::HookResponse;
 
 use super::super::driver::DriverError;
 use super::super::effects::provider_native_input_updates;
-use super::super::native_driver::{PassMode, PassRunner};
+use super::super::native_driver::{LifecycleContext, PassMode, PassRunner};
 use super::super::pass::{BlockGate, DeferredProxyHook};
 use super::state::State;
-use super::{ProxyHooks, ProxyResult, ToolEnforcement};
+use super::{EnforcementInput, ProxyHooks, ProxyResult, ToolEnforcement};
 
 pub(super) enum Recheck {
     /// Neither a rewrite nor a proxy change: the first pass stands.
@@ -31,6 +31,7 @@ pub(super) enum Recheck {
 
 /// The seams and pass inputs the recheck reuses from the first pass.
 pub(super) struct Rewrite<'s> {
+    pub(super) context: &'s LifecycleContext<'s>,
     pub(super) enforcement: &'s dyn ToolEnforcement,
     pub(super) proxies: &'s dyn ProxyHooks,
     pub(super) triggers: &'s [RuleTriggerEvent],
@@ -83,11 +84,14 @@ impl Rewrite<'_> {
         }
 
         // core.py:746-781: agent enforcement without the admission, then step enforcement.
-        if let Some(response) = self.enforcement.agent(data, &state.vars, false).await? {
-            return Ok(Recheck::EnforcementBlocked(response));
+        let input = EnforcementInput::new(self.context, data, &state.vars);
+        if let Some(denial) = self.enforcement.agent(input, false).await? {
+            return Ok(Recheck::EnforcementBlocked(denial.into_response()));
         }
-        if let Some(response) = self.enforcement.step(data, &state.vars).await? {
-            return Ok(Recheck::EnforcementBlocked(response));
+        let verdict = self.enforcement.step(input).await?;
+        state.absorb(verdict.changes);
+        if let Some(denial) = verdict.denial {
+            return Ok(Recheck::EnforcementBlocked(denial.into_response()));
         }
 
         // core.py:783-788.

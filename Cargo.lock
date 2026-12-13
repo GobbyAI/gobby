@@ -3069,6 +3069,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-tasks",
+ "gobby-templates",
  "gobby-test-support",
  "httpdate",
  "libc",
@@ -3216,11 +3217,14 @@ name = "gobby-workflows"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "chrono",
+ "chrono-tz",
  "fancy-regex",
  "gobby-assets",
  "gobby-core",
  "gobby-runtime",
  "gobby-sessions",
+ "gobby-tasks",
  "gobby-templates",
  "gobby-test-support",
  "gobby-workflows",

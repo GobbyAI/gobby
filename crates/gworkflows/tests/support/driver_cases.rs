@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::future::{Future, pending, ready};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gobby_core::route_family::BoxFut;
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture,
@@ -14,9 +15,10 @@ use gobby_workflows::condition::rule_queries::{
 use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::compiled::{CompiledRuleSource, RevisionVector};
 use gobby_workflows::engine::driver::{
-    AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
+    AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject,
 };
-use gobby_workflows::engine::native_driver::NativeRuleDriver;
+use gobby_workflows::engine::eval_context::ProjectRecord;
+use gobby_workflows::engine::native_driver::{BaseMergeBranches, NativeRuleDriver};
 pub use gobby_workflows::engine::native_driver::{
     BlockAuditRow, ClaimMerge, DriverLifecycle, DriverStore, LifecycleContext, PassMode, PassRunner,
 };
@@ -39,8 +41,10 @@ type DefinitionAnswer = Result<Option<Result<DefinitionRecord, InvalidDefinition
 
 #[derive(Default)]
 pub struct Probe {
+    pub base_merge_branches: Mutex<HashMap<(Uuid, Uuid, PathBuf), BaseMergeBranches>>,
     pub seen: Mutex<Vec<Seen>>,
     pub loads: AtomicUsize,
+    pub block_audit: Mutex<Vec<(String, String)>>,
     // Green binds subject() to a single in-memory implementation of the native
     // session-variable and audit store seam, reading and writing this map.
     pub persisted: Mutex<Map<String, Value>>,
@@ -49,6 +53,10 @@ pub struct Probe {
     pub definitions: Mutex<HashMap<String, DefinitionAnswer>>,
     /// Names and project IDs requested by the driver, in order.
     pub named: Mutex<Vec<(String, Option<String>)>>,
+    /// The scripted project answer. Unset has no row.
+    pub project: Mutex<Option<Result<Option<ProjectRecord>, DriverError>>>,
+    /// Project IDs requested by the driver, in order.
+    pub project_reads: Mutex<Vec<Uuid>>,
 }
 
 impl Probe {
@@ -65,6 +73,7 @@ pub struct ObserveNote {
     pub probe: Arc<Probe>,
     pub triggers: Vec<RuleTriggerEvent>,
     pub facts: Map<String, Value>,
+    pub mode: PassMode,
 }
 
 impl ObserveNote {
@@ -73,6 +82,7 @@ impl ObserveNote {
             probe,
             triggers: vec![RuleTriggerEvent::TurnEnd],
             facts: Map::new(),
+            mode: PassMode::Full,
         }
     }
 }
@@ -102,7 +112,7 @@ impl DriverLifecycle for ObserveNote {
                     &context.event.data,
                     context.variables,
                     &self.facts,
-                    PassMode::Full,
+                    self.mode,
                 )
                 .await?;
             Ok(DriverOutcome {
@@ -153,6 +163,7 @@ pub fn input<'a>(
         event,
         session_id,
         project: PassProject::GlobalOnly,
+        checkout_origin: EpochScope::Local,
         tool_classes: classes,
         deadline: Instant::now() + Duration::from_secs(5),
         admission,
@@ -221,10 +232,35 @@ impl CompiledRuleSource for Source {
     }
 }
 
-/// The one in-memory store: session variables are `probe.persisted`; audit keeps nothing.
+/// The in-memory driver store and block audit probe.
 pub struct ProbeStore(pub Arc<Probe>);
 
 impl DriverStore for ProbeStore {
+    fn base_merge_branches<'a>(
+        &'a self,
+        session_id: Uuid,
+        project_id: Uuid,
+        checkout_root: &'a Path,
+    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
+        let branches = self
+            .0
+            .base_merge_branches
+            .lock()
+            .expect("fixture merge authority")
+            .remove(&(session_id, project_id, checkout_root.to_owned()));
+        Box::pin(ready(branches))
+    }
+
+    fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        self.0
+            .project_reads
+            .lock()
+            .expect("fixture project reads")
+            .push(project_id);
+        let answer = self.0.project.lock().expect("fixture project").clone();
+        Box::pin(ready(answer.unwrap_or(Ok(None))))
+    }
+
     fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
         Box::pin(ready(Ok(self.0.variables())))
     }
@@ -245,10 +281,18 @@ impl DriverStore for ProbeStore {
     fn audit<'a>(
         &'a self,
         _session_id: Uuid,
-        _step: &'a str,
+        step: &'a str,
         _tool_name: &'a str,
-        _rows: &'a [BlockAuditRow<'a>],
+        rows: &'a [BlockAuditRow<'a>],
     ) -> BoxFut<'a, ()> {
+        self.0
+            .block_audit
+            .lock()
+            .expect("fixture block audit")
+            .extend(
+                rows.iter()
+                    .map(|row| (row.rule_name.to_owned(), step.to_owned())),
+            );
         Box::pin(ready(()))
     }
 }
@@ -257,7 +301,7 @@ pub fn subject(
     rows: Vec<StoredRule>,
     probe: Arc<Probe>,
     lifecycle: Arc<dyn DriverLifecycle>,
-) -> impl RuleDriver {
+) -> NativeRuleDriver<impl CompiledRuleSource, ProbeStore> {
     subject_with_store(rows, probe.clone(), lifecycle, ProbeStore(probe))
 }
 
@@ -293,7 +337,7 @@ pub fn subject_with_store<T: DriverStore>(
     probe: Arc<Probe>,
     lifecycle: Arc<dyn DriverLifecycle>,
     store: T,
-) -> impl RuleDriver {
+) -> NativeRuleDriver<impl CompiledRuleSource, T> {
     let definitions_probe = Arc::clone(&probe);
     NativeRuleDriver::new(
         Source { rows, probe },

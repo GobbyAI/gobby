@@ -93,6 +93,7 @@ fn compaction_dispatch_checks_each_replay_skips_failed_and_prepends_start_contex
             AdmittedDelivery {
                 event: &mut delivery,
                 scope: EpochScope::Local,
+                caller: Some(HookCallerScope::Operator),
                 received_at: OffsetDateTime::UNIX_EPOCH,
                 deadline: script.deadline,
                 admission: &mut release,
