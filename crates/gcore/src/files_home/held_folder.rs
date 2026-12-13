@@ -37,6 +37,26 @@ impl HeldFolder {
     pub fn names(&self) -> Result<Vec<OsString>, FilesHomeError> {
         self.0.names()
     }
+
+    /// Holds the folder `name` in this folder, creating it when it is absent.
+    pub fn create_folder(&self, _name: &OsStr) -> Result<Self, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    /// Creates the private file `name` in this folder. A taken name is refused.
+    pub fn create(&self, _name: &OsStr) -> Result<File, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    /// Renames `from` to `to` in this folder. A taken name is refused.
+    pub fn rename_new(&self, _from: &OsStr, _to: &OsStr) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    /// Removes the file `name` from this folder.
+    pub fn remove(&self, _name: &OsStr) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
