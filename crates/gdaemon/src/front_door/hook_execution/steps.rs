@@ -1,0 +1,309 @@
+//! One delivery's adapter steps: the translation in and the rendering out.
+
+use std::cell::RefCell;
+use std::error::Error;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gobby_core::hook_ledger::EpochScope;
+use gobby_ingress::adapter_execution::AdapterExecutionError;
+use gobby_ingress::adapters::claude::ClaudeAdapter;
+use gobby_ingress::adapters::codex::CodexAdapter;
+use gobby_ingress::adapters::degradation::ContextError;
+use gobby_ingress::adapters::droid::DroidAdapter;
+use gobby_ingress::adapters::grok::{GrokAdapter, GrokSpillReader};
+use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
+use gobby_ingress::adapters::{Adapter, AdapterKind};
+use gobby_ingress::encodes_denial;
+use gobby_ingress::envelope::{AdapterDelivery, Envelope};
+use gobby_sessions::model::SessionRow;
+use gobby_workflows::event::{HookEvent, HookEventType, HookResponse};
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
+use serde_json::{Map, Value};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
+
+use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
+use crate::nodes::hooks::codex_observations::CodexObservationLimits;
+
+type NativeError = Box<dyn Error + Send + Sync>;
+
+/// What a Codex step reads its session's rollout with.
+pub(super) struct CodexReads {
+    pub(super) port: Arc<CodexObservationsPort>,
+    /// The transcript service's permits, which bound every blocking transcript read.
+    pub(super) permits: Arc<Semaphore>,
+    pub(super) limits: CodexObservationLimits,
+}
+
+/// What a Grok delivery's overflow file is read with: the sessions root and the proven session.
+pub(super) struct GrokOverflow {
+    pub(super) root: PathBuf,
+    pub(super) session: String,
+}
+
+/// One delivery's adapter steps. Each step builds its adapter inside one synchronous call,
+/// so no adapter, checkout read or Codex observation is held across an await. It owns the
+/// delivery apart from its admission, so a step that reads files can run on the blocking pool.
+pub(super) struct Translator {
+    pub(super) kind: AdapterKind,
+    /// The text of the saved result a Claude delivery's notice names, or why it was not read.
+    pub(super) saved_result: io::Result<String>,
+    /// Present only for a Grok delivery whose overflow file may be read.
+    pub(super) overflow: Option<GrokOverflow>,
+    pub(super) envelope: Envelope,
+    pub(super) admitted_header: Option<String>,
+    pub(super) live_decision_id: Option<String>,
+    pub(super) platform_session_id: Option<String>,
+    pub(super) scope: EpochScope,
+    /// Present only for a Codex delivery.
+    pub(super) codex: Option<CodexReads>,
+    pub(super) hub: Uuid,
+    /// The delivery's checked session row, when it has one.
+    pub(super) row: Option<SessionRow>,
+}
+
+impl Translator {
+    pub(super) fn delivery(&self) -> AdapterDelivery<'_> {
+        self.envelope.delivery(
+            self.admitted_header.as_deref(),
+            self.live_decision_id.as_deref(),
+            self.platform_session_id.as_deref(),
+        )
+    }
+
+    /// `overflow` is the permit of a Grok delivery's overflow read.
+    pub(super) async fn translate(
+        self: &Arc<Self>,
+        overflow: Option<OwnedSemaphorePermit>,
+    ) -> Result<Option<HookEvent>, AdapterExecutionError> {
+        let permit = match overflow {
+            None => self.codex_permit().await?,
+            held => held,
+        };
+        self.step(permit, |native, delivery| native.to_event(delivery))
+            .await
+    }
+
+    /// Renders through a fresh adapter; a Codex render builds its observations again.
+    pub(super) async fn render(
+        self: &Arc<Self>,
+        response: HookResponse,
+    ) -> Result<Map<String, Value>, AdapterExecutionError> {
+        let permit = self.codex_permit().await?;
+        self.step(permit, |native, _| native.to_native(response))
+            .await
+    }
+
+    /// Renders the pass's answer, and whether its context went with it. A denial whose
+    /// context cannot be carried is rendered again without it, so the tool stays blocked.
+    /// Any other answer keeps the error.
+    pub(super) async fn render_decision(
+        self: &Arc<Self>,
+        response: HookResponse,
+    ) -> Result<(Map<String, Value>, bool), AdapterExecutionError> {
+        let bare = HookResponse {
+            decision: response.decision,
+            reason: response.reason.clone(),
+            permission_decision: response.permission_decision,
+            ..HookResponse::default()
+        };
+        let permit = self.codex_permit().await?;
+        self.step(permit, move |native, _| {
+            let error = match native.to_native(response) {
+                Err(error) if error.is::<ContextError>() => error,
+                rendered => return rendered.map(|rendered| (rendered, true)),
+            };
+            match native.to_native(bare) {
+                Ok(denial) if encodes_denial(&denial) => {
+                    // hooks.py:868-872. The error names context parts, never their text.
+                    tracing::warn!("hook execution failed: {error}");
+                    Ok((denial, false))
+                }
+                _ => Err(error),
+            }
+        })
+        .await
+    }
+
+    /// The permit of a Codex step, whose observations read files. The caller owns the
+    /// deadline, so waiting for a permit adds no timeout.
+    async fn codex_permit(&self) -> Result<Option<OwnedSemaphorePermit>, AdapterExecutionError> {
+        let Some(codex) = &self.codex else {
+            return Ok(None);
+        };
+        let permit = Arc::clone(&codex.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| failed("the transcript service is closed"))?;
+        Ok(Some(permit))
+    }
+
+    /// Runs a step that reads files, one with a permit, on the blocking pool. The permit
+    /// moves into the step, so an abandoned delivery frees it when the step ends.
+    async fn step<T: Send + 'static>(
+        self: &Arc<Self>,
+        permit: Option<OwnedSemaphorePermit>,
+        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError> + Send + 'static,
+    ) -> Result<T, AdapterExecutionError> {
+        let Some(permit) = permit else {
+            return self.with_adapter(step);
+        };
+        let translator = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            translator.with_adapter(step)
+        })
+        .await
+        .map_err(|_| failed("the adapter step did not finish"))?
+    }
+
+    fn with_adapter<T>(
+        &self,
+        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError>,
+    ) -> Result<T, AdapterExecutionError> {
+        let delivery = self.delivery();
+        let hook_type = self.envelope.hook_type.as_str();
+        let cwd = self
+            .envelope
+            .input_data
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let local = LocalCheckout::default();
+        let mut backend = UnboundCheckoutBackend;
+        let mut reads = CheckoutReads::new(self.scope, cwd, &local, &mut backend);
+        let result = match &self.codex {
+            Some(codex) => {
+                let observations =
+                    (codex.port.0)(self.scope, self.hub, self.row.as_ref(), codex.limits);
+                step(
+                    &CodexAdapter::new(hook_type, self.scope, &mut reads, observations.as_ref()),
+                    &delivery,
+                )
+            }
+            None => match self.kind {
+                AdapterKind::Grok => step(
+                    &GrokStep {
+                        hook_type,
+                        scope: self.scope,
+                        overflow: self.overflow.as_ref(),
+                        reads: RefCell::new(&mut reads),
+                    },
+                    &delivery,
+                ),
+                AdapterKind::Droid => step(
+                    &DroidStep {
+                        hook_type,
+                        scope: self.scope,
+                        reads: RefCell::new(&mut reads),
+                    },
+                    &delivery,
+                ),
+                _ => step(
+                    &ClaudeAdapter::new(hook_type, self.scope, &mut reads).with_spill_reader(
+                        &|_| match &self.saved_result {
+                            Ok(text) => Ok(text.clone()),
+                            Err(error) => Err(error.kind().into()),
+                        },
+                    ),
+                    &delivery,
+                ),
+            },
+        };
+        result.map_err(|error| failed(error.to_string()))
+    }
+}
+
+/// The two adapter steps the binding runs, over any adapter.
+trait Native {
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError>;
+    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError>;
+}
+
+impl<A> Native for A
+where
+    A: Adapter<Event = HookEvent, Response = HookResponse, Error = NativeError>,
+{
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
+        self.translate_to_hook_event(delivery)
+    }
+
+    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
+        self.translate_from_hook_response(response)
+    }
+}
+
+/// Grok's steps. A root that cannot be held reads no overflow, so the result keeps its text.
+struct GrokStep<'a, 'checkout> {
+    hook_type: &'a str,
+    scope: EpochScope,
+    overflow: Option<&'a GrokOverflow>,
+    reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+}
+
+impl Native for GrokStep<'_, '_> {
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
+        let mut reads = self.reads.borrow_mut();
+        let reader = self
+            .overflow
+            .and_then(|overflow| GrokSpillReader::new(&overflow.root, &overflow.session).ok());
+        Ok(GrokAdapter::new(self.scope).translate_event(delivery, &mut reads, reader.as_ref())?)
+    }
+
+    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
+        Ok(GrokAdapter::new(self.scope).translate_response(self.hook_type, response)?)
+    }
+}
+
+/// Droid's steps. No transcript reader is bound, so it takes the no-transcript outcome.
+struct DroidStep<'a, 'checkout> {
+    hook_type: &'a str,
+    scope: EpochScope,
+    reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+}
+
+impl Native for DroidStep<'_, '_> {
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
+        let mut reads = self.reads.borrow_mut();
+        let event = DroidAdapter::new(self.scope, &UnboundHelp).translate_event(
+            delivery,
+            &mut reads,
+            None::<&mut io::Empty>,
+        )?;
+        // droid.py:131-138, key names only.
+        if let Some(event) = &event
+            && event.event_type == HookEventType::SessionStart
+            && event.session_id.is_empty()
+        {
+            let mut keys: Vec<_> = delivery
+                .input_data
+                .as_object()
+                .into_iter()
+                .flat_map(Map::keys)
+                .collect();
+            keys.sort();
+            tracing::warn!(input_data_keys = ?keys, "Droid SessionStart missing session id");
+        }
+        Ok(event)
+    }
+
+    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
+        Ok(DroidAdapter::new(self.scope, &UnboundHelp)
+            .translate_response(self.hook_type, response)?)
+    }
+}
+
+/// Help routing until HOOK-2 supplies the installed policy: every prompt stays as sent.
+struct UnboundHelp;
+
+impl HelpRouting for UnboundHelp {
+    fn help_prefix(&self, _prompt: &str) -> Option<String> {
+        None
+    }
+
+    fn rewrite_skill_expansion(&self, _expansion: &SkillExpansion<'_>) -> Option<String> {
+        None
+    }
+}
