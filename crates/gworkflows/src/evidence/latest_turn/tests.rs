@@ -9,17 +9,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::read_latest_turn;
-use crate::evidence::TranscriptHandle;
+use crate::evidence::{TranscriptHandle, hex};
 
 const PATH: &str = "/fixture/live-transcript.jsonl";
-
-fn hex(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut encoded, "{byte:02x}").expect("writing to String is infallible");
-    }
-    encoded
-}
 
 #[derive(Deserialize)]
 struct Case {
