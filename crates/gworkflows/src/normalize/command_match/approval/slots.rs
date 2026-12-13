@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::git::{after_flags, alias_stage, global_option_words};
-use super::subjects::Subject;
+use super::git::{after_flags, alias_stage, configured_stage, global_option_words};
+use super::subjects::{Setup, Subject};
 use super::words::{WordSyntax, basename_is, has_active, slot_hazard, word_syntax};
 use super::{Guarded, MAX_DEPTH, Unreadable, unwrapped};
 use crate::normalize::command_match::uv::uv_run_argvs;
@@ -98,13 +98,13 @@ struct Stage<'a> {
 }
 
 /// Whether an expansion sits where it could choose a command of the protected CLI
-/// (`_command_slots`). `strict` drops what shell setup in the same command can invalidate.
-pub(super) fn command_slots(subject: &Subject, strict: bool) -> Guarded<bool> {
+/// (`_command_slots`). `setup` is what the whole command sets up for this subject.
+pub(super) fn command_slots(subject: &Subject, setup: Setup) -> Guarded<bool> {
     let text = ShellText::new(&subject.text);
     let mut stage = Stage::default();
     for (token, &(start, end)) in subject.scan.tokens.iter().zip(&subject.scan.spans) {
         if separator(token) {
-            if std::mem::take(&mut stage).hazard(strict)? {
+            if std::mem::take(&mut stage).hazard(setup)? {
                 return Ok(true);
             }
         } else {
@@ -112,7 +112,7 @@ pub(super) fn command_slots(subject: &Subject, strict: bool) -> Guarded<bool> {
             stage.raw.push(text.slice(start, end));
         }
     }
-    stage.hazard(strict)
+    stage.hazard(setup)
 }
 
 impl Stage<'_> {
@@ -168,12 +168,20 @@ impl Stage<'_> {
     }
 
     /// `_stage_slots`.
-    fn hazard(&self, strict: bool) -> Guarded<bool> {
+    fn hazard(&self, setup: Setup) -> Guarded<bool> {
         if alias_stage(&self.words) && self.any_hazard()? {
             return Ok(true);
         }
+        if setup.git_configured && configured_stage(&self.words) {
+            // A brace on its own opens a group and expands to nothing else.
+            for raw in self.raw.iter().filter(|raw| **raw != "{") {
+                if slot_hazard(raw, true)? {
+                    return Ok(true);
+                }
+            }
+        }
         // Shell setup can replace ordinary command heads with argv launchers.
-        if strict && self.cli_slots(0)? {
+        if setup.strict && self.cli_slots(0)? {
             return Ok(true);
         }
         let mut pending = vec![(self.words.clone(), 0)];
