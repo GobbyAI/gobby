@@ -898,37 +898,41 @@ async fn invalid_rule(enabled: bool) -> Result<Fixture> {
 
 #[tokio::test]
 async fn invalid_rule_can_be_disabled() -> Result<()> {
+    assert_invalid_rule_can_be_disabled(DETAIL).await
+}
+
+#[tokio::test]
+async fn invalid_rule_can_be_toggled_off() -> Result<()> {
+    assert_invalid_rule_can_be_disabled(TOGGLE).await
+}
+
+async fn assert_invalid_rule_can_be_disabled(uri: &str) -> Result<()> {
     let fixture = invalid_rule(true).await?;
     let mut revisions = fixture.watch_revisions().await?;
-    for uri in [DETAIL, TOGGLE] {
-        fixture.pool.get().await?.execute(
-            "UPDATE rule_definitions SET enabled = true, enabled_pinned = false WHERE name = $1", &[&PROBE],
-        ).await?;
-        let before = stored(&fixture).await?;
-        let reply = fixture
-            .send(Method::PUT, uri, &json!({"enabled": false}), None)
-            .await?;
-        status(&reply, 200, uri);
-        let after = stored(&fixture).await?;
-        assert_eq!(after["rules"][0]["enabled"], false);
-        assert_eq!(after["rules"][0]["enabled_pinned"], true);
-        assert_eq!(
-            after["rules"][0]["definition_json"],
-            before["rules"][0]["definition_json"]
-        );
-        assert_eq!(
-            after["revision"].as_i64(),
-            before["revision"].as_i64().map(|revision| revision + 1)
-        );
-        assert_ne!(
-            after["rules"][0]["updated_at"],
-            before["rules"][0]["updated_at"]
-        );
-        assert_eq!(
-            revisions.through_fence().await?,
-            [format!("rules:{}", after["revision"])]
-        );
-    }
+    let before = stored(&fixture).await?;
+    let reply = fixture
+        .send(Method::PUT, uri, &json!({"enabled": false}), None)
+        .await?;
+    status(&reply, 200, uri);
+    let after = stored(&fixture).await?;
+    assert_eq!(after["rules"][0]["enabled"], false);
+    assert_eq!(after["rules"][0]["enabled_pinned"], true);
+    assert_eq!(
+        after["rules"][0]["definition_json"],
+        before["rules"][0]["definition_json"]
+    );
+    assert_eq!(
+        after["revision"].as_i64(),
+        before["revision"].as_i64().map(|revision| revision + 1)
+    );
+    assert_ne!(
+        after["rules"][0]["updated_at"],
+        before["rules"][0]["updated_at"]
+    );
+    assert_eq!(
+        revisions.through_fence().await?,
+        [format!("rules:{}", after["revision"])]
+    );
     Ok(())
 }
 
@@ -936,25 +940,38 @@ async fn invalid_rule_can_be_disabled() -> Result<()> {
 async fn invalid_rule_cannot_be_enabled() -> Result<()> {
     let fixture = invalid_rule(false).await?;
     let before = stored(&fixture).await?;
-    for (uri, body) in [
-        (DETAIL, json!({"enabled": true})),
-        (TOGGLE, json!({"enabled": true})),
-        (DETAIL, json!({"name": "synthetic-renamed-rule"})),
-        (
-            DETAIL,
-            json!({"definition": before["rules"][0]["definition_json"]}),
-        ),
+    for body in [
+        json!({"enabled": true}),
+        json!({"name": "synthetic-renamed-rule"}),
+        json!({"definition": before["rules"][0]["definition_json"]}),
     ] {
-        let reply = fixture.send(Method::PUT, uri, &body, None).await?;
-        status(&reply, 400, uri);
-        assert!(
-            reply.body["detail"]
-                .as_str()
-                .context("invalid rule diagnostic")?
-                .contains("when")
-        );
-        assert_eq!(stored(&fixture).await?, before);
+        assert_invalid_rule_edit_refused(&fixture, DETAIL, &body, &before).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_rule_cannot_be_toggled_on() -> Result<()> {
+    let fixture = invalid_rule(false).await?;
+    let before = stored(&fixture).await?;
+    assert_invalid_rule_edit_refused(&fixture, TOGGLE, &json!({"enabled": true}), &before).await
+}
+
+async fn assert_invalid_rule_edit_refused(
+    fixture: &Fixture,
+    uri: &str,
+    body: &Value,
+    before: &Value,
+) -> Result<()> {
+    let reply = fixture.send(Method::PUT, uri, body, None).await?;
+    status(&reply, 400, uri);
+    assert!(
+        reply.body["detail"]
+            .as_str()
+            .context("invalid rule diagnostic")?
+            .contains("when")
+    );
+    assert_eq!(&stored(fixture).await?, before);
     Ok(())
 }
 
