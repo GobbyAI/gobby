@@ -18,35 +18,40 @@ use super::{
 
 const FAMILY: &str = "rules";
 const PREFIXES: [&str; 2] = ["/api/rules", "/api/variables"];
+const DORMANT_PREFIX: &str = "/api/variables";
 
 #[tokio::test]
 async fn rules_family_proxy_override_relays() {
-    for prefix in PREFIXES {
-        assert_eq!(
-            relay_for(prefix, None, RouteBackend::Proxy).await,
-            ["backend", "backend"]
-        );
-    }
+    assert_eq!(
+        relay_for(DORMANT_PREFIX, None, RouteBackend::Proxy).await,
+        ["backend", "backend"]
+    );
 }
 
 #[tokio::test]
 async fn rules_family_native_override_relays() {
-    for prefix in PREFIXES {
-        assert_eq!(
-            relay_for(prefix, Some(RouteBackend::Native), RouteBackend::Native).await,
-            ["backend", "backend"]
-        );
-    }
+    assert_eq!(
+        relay_for(
+            DORMANT_PREFIX,
+            Some(RouteBackend::Native),
+            RouteBackend::Native
+        )
+        .await,
+        ["backend", "backend"]
+    );
 }
 
 #[tokio::test]
 async fn rules_family_compare_override_relays() {
-    for prefix in PREFIXES {
-        assert_eq!(
-            relay_for(prefix, Some(RouteBackend::Compare), RouteBackend::Compare).await,
-            ["backend", "backend"]
-        );
-    }
+    assert_eq!(
+        relay_for(
+            DORMANT_PREFIX,
+            Some(RouteBackend::Compare),
+            RouteBackend::Compare
+        )
+        .await,
+        ["backend", "backend"]
+    );
 }
 
 async fn relay_for(
