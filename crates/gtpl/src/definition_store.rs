@@ -632,13 +632,13 @@ pub(crate) async fn edit<T: Send>(
 }
 
 /// Replaces a live definition's step program, or clears it for null, and leaves the parent row
-/// alone (`set_step_workflow`, `:811-847`).
+/// alone (`set_step_workflow`, `:811-847`). Returns the row as `get` reads it.
 pub(crate) async fn set_step_workflow(
     pool: &Pool,
     id: &str,
     extract: RegexExtractor,
     step_workflow: &Value,
-) -> Result<(), WriteFailed> {
+) -> Result<StoredRow, WriteFailed> {
     pool.transaction(Some(&DefinitionMutation(id)), async |txn| {
         let live = txn
             .query_opt(
@@ -651,7 +651,8 @@ pub(crate) async fn set_step_workflow(
             return Err(WriteFailed::NotFound(format!("{WHAT} {id} not found")));
         };
         let name: String = live.try_get(0)?;
-        write_step_workflow(txn, id, &name, step_workflow, extract).await
+        write_step_workflow(txn, id, &name, step_workflow, extract).await?;
+        hydrated(txn, id).await
     })
     .await
 }

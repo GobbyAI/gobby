@@ -255,7 +255,7 @@ async fn patched(
     change: impl FnOnce(&mut Map<String, Value>) -> Result<Value, WriteFailed> + Send,
 ) -> Response<Body> {
     match edit_body(&services.pool, id, services.extract, change).await {
-        Ok(answer) => json_answer(StatusCode::OK, &json!({"status": "success", key: answer})),
+        Ok((_, answer)) => json_answer(StatusCode::OK, &json!({"status": "success", key: answer})),
         Err(WriteFailed::NotFound(text) | WriteFailed::Invalid(text)) => {
             detail(StatusCode::NOT_FOUND, &text)
         }
@@ -264,14 +264,15 @@ async fn patched(
     }
 }
 
-/// Edits a live row's body under the definition's mutation lock. Returns what `change` returned.
+/// Edits a live row's body under the definition's mutation lock. Returns the written row and what
+/// `change` returned.
 pub(crate) async fn edit_body(
     pool: &Pool,
     id: &str,
     extract: RegexExtractor,
     change: impl FnOnce(&mut Map<String, Value>) -> Result<Value, WriteFailed> + Send,
-) -> Result<Value, WriteFailed> {
-    let (_, answer) = definition_store::edit(pool, id, extract, move |row| {
+) -> Result<(StoredRow, Value), WriteFailed> {
+    definition_store::edit(pool, id, extract, move |row| {
         let mut body = row.body.clone();
         let answer = change(&mut body)?;
         let edit = Edit {
@@ -280,8 +281,7 @@ pub(crate) async fn edit_body(
         };
         Ok((edit, answer))
     })
-    .await?;
-    Ok(answer)
+    .await
 }
 
 /// The body's `workflows`, added empty when it has none. Python fails on any other type with

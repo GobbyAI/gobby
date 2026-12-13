@@ -4,6 +4,7 @@ pub mod agent_descriptors;
 mod agent_identity;
 pub mod agent_model;
 mod agent_store;
+mod auto_export;
 mod definition_reads;
 mod definition_request;
 mod definition_resolution;

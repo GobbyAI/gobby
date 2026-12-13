@@ -6,8 +6,7 @@
 //! key, a refusal as a failed answer, and an exception as an execution error. The call's project
 //! scopes every lookup by name. The family is dormant: no production registry contributes it.
 //!
-//! The writes do not export the row to YAML yet, so the two export arguments are declared and
-//! read by nothing.
+//! [`crate::auto_export`] writes and removes the YAML files of the rows these tools change.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +22,7 @@ use uuid::Uuid;
 use crate::agent_model::{
     AgentDefinitionBody, InputMode, ValidationIssue, normalized_step_workflow,
 };
+use crate::auto_export::{self, ExportArgs};
 use crate::definition_store::{self, Edit, ReadFailed, StoredRow, WriteFailed};
 use crate::definition_writes::{
     BODY, edit_body, edit_rules, edit_variables, new_row, validation_text,
@@ -33,15 +33,20 @@ use crate::sync::BUNDLED_TAG;
 const STEP_WORKFLOW: &str = "AgentStepWorkflowBody";
 
 /// The tools over `pool`. `extract` reads the regexes a definition's strings carry, for the
-/// writes' length cap. `_home` is the Gobby home the exports will go to.
-pub fn family(pool: Arc<Pool>, extract: RegexExtractor, _home: PathBuf) -> Box<dyn ToolFamily> {
-    Box::new(AgentTools { pool, extract })
+/// writes' length cap. `home` is the Gobby home, which a template is exported to.
+pub fn family(pool: Arc<Pool>, extract: RegexExtractor, home: PathBuf) -> Box<dyn ToolFamily> {
+    Box::new(AgentTools {
+        pool,
+        extract,
+        home,
+    })
 }
 
 #[derive(Clone)]
 struct AgentTools {
     pool: Arc<Pool>,
     extract: RegexExtractor,
+    home: PathBuf,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -64,11 +69,12 @@ struct GetArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[schemars(transform = exported)]
 struct CreateArgs {
     name: String,
     #[schemars(schema_with = "object")]
     definition: Map<String, Value>,
+    #[serde(flatten)]
+    export: ExportArgs,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -85,7 +91,6 @@ struct DeleteArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[schemars(transform = exported)]
 struct RulesArgs {
     name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -94,10 +99,11 @@ struct RulesArgs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "array")]
     remove: Vec<Value>,
+    #[serde(flatten)]
+    export: ExportArgs,
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[schemars(transform = exported)]
 struct VariablesArgs {
     name: String,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
@@ -106,10 +112,11 @@ struct VariablesArgs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "array")]
     remove: Vec<Value>,
+    #[serde(flatten)]
+    export: ExportArgs,
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[schemars(transform = exported)]
 struct StepWorkflowArgs {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +124,8 @@ struct StepWorkflowArgs {
     step_workflow: Option<Value>,
     #[serde(default)]
     clear_step_workflow: bool,
+    #[serde(flatten)]
+    export: ExportArgs,
 }
 
 /// Python's schema of a `list`, which names no item type.
@@ -127,17 +136,6 @@ fn array(_: &mut SchemaGenerator) -> Schema {
 /// Python's schema of a `dict`.
 fn object(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "object"})
-}
-
-/// Declares the two arguments of the writes that export their row.
-fn exported(schema: &mut Schema) {
-    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
-        properties.insert("project_path".to_owned(), json!({"type": "string"}));
-        properties.insert(
-            "make_template".to_owned(),
-            json!({"type": "boolean", "default": false}),
-        );
-    }
 }
 
 impl AgentTools {
@@ -197,6 +195,11 @@ impl AgentTools {
     ) -> Result<Option<StoredRow>, ToolError> {
         let project_id = context.project_id.as_deref();
         Ok(definition_store::get_by_name(&self.pool, name, project_id).await?)
+    }
+
+    /// Exports a row its write has committed.
+    async fn export(&self, row: &StoredRow, args: ExportArgs) {
+        auto_export::export(&self.pool, &self.home, row, args).await;
     }
 }
 
@@ -414,6 +417,7 @@ async fn create(tools: AgentTools, _: ToolContext, args: CreateArgs) -> Result<V
     let CreateArgs {
         name,
         mut definition,
+        export,
     } = args;
     definition.insert("name".to_owned(), json!(name));
     let definition = Value::Object(definition);
@@ -434,7 +438,10 @@ async fn create(tools: AgentTools, _: ToolContext, args: CreateArgs) -> Result<V
     }
     let row = new_row(&body, None, Some(vec!["user".to_owned()]));
     match definition_store::create_only(&tools.pool, row, tools.extract).await {
-        Ok(row) => shown(&row),
+        Ok(row) => {
+            tools.export(&row, export).await;
+            shown(&row)
+        }
         Err(WriteFailed::Conflict(_)) => Ok(taken()),
         Err(error) => Err(error.into()),
     }
@@ -477,6 +484,7 @@ async fn delete(
             "Failed to delete agent definition '{name}'"
         )));
     }
+    auto_export::remove(&tools.home, &row).await;
     Ok(json!({"deleted": {"id": row.id, "name": row.name}}))
 }
 
@@ -488,10 +496,11 @@ async fn update_rules(
     let Some(row) = tools.find(&context, &args.name).await? else {
         return Ok(not_found(&args.name));
     };
-    let rules = edit_body(&tools.pool, &row.id, tools.extract, move |body| {
+    let (row, rules) = edit_body(&tools.pool, &row.id, tools.extract, move |body| {
         edit_rules(body, &args.add, &args.remove)
     })
     .await?;
+    tools.export(&row, args.export).await;
     Ok(json!({"rules": rules}))
 }
 
@@ -503,10 +512,11 @@ async fn update_variables(
     let Some(row) = tools.find(&context, &args.name).await? else {
         return Ok(not_found(&args.name));
     };
-    let variables = edit_body(&tools.pool, &row.id, tools.extract, move |body| {
+    let (row, variables) = edit_body(&tools.pool, &row.id, tools.extract, move |body| {
         edit_variables(body, args.set_vars, &args.remove)
     })
     .await?;
+    tools.export(&row, args.export).await;
     Ok(json!({"variables": variables}))
 }
 
@@ -521,6 +531,7 @@ async fn update_step_workflow(
         name,
         step_workflow,
         clear_step_workflow,
+        export,
     } = args;
     let sent = step_workflow.filter(|_| !clear_step_workflow);
     if sent.is_none() && !clear_step_workflow {
@@ -536,7 +547,9 @@ async fn update_step_workflow(
             return Ok(refused(format!("Validation failed: {text}")));
         }
     };
-    definition_store::set_step_workflow(&tools.pool, &row.id, tools.extract, &program).await?;
+    let row =
+        definition_store::set_step_workflow(&tools.pool, &row.id, tools.extract, &program).await?;
+    tools.export(&row, export).await;
     let count = program["steps"].as_array().map_or(0, Vec::len);
     Ok(json!({"step_workflow": program, "step_count": count}))
 }
