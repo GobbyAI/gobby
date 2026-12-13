@@ -242,24 +242,126 @@ async fn record_link(
 mod tests;
 
 #[cfg(test)]
+async fn locked_commit_links(
+    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    task_id: &str,
+) -> Result<Vec<String>, CommitError> {
+    let row = tx
+        .query_one(
+            "SELECT COALESCE(commits, '[]'::jsonb) FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+            &[&task_id],
+        )
+        .await?;
+    let value: Value = row.try_get(0)?;
+    serde_json::from_value(value)
+        .map_err(|error| CommitError::Git(format!("Invalid stored task commits: {error}")))
+}
+
+#[cfg(test)]
+async fn write_commit_links(
+    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    task_id: &str,
+    links: &[String],
+) -> Result<(), CommitError> {
+    let value = (!links.is_empty()).then(|| serde_json::json!(links));
+    tx.execute(
+        "UPDATE tasks SET commits = $2, updated_at = now() WHERE id = $1::text::uuid",
+        &[&task_id, &value],
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+async fn is_ancestor(git: &DaemonGit, checkout: &std::path::Path, base: &str, tip: &str) -> bool {
+    let args = ["merge-base", "--is-ancestor", "--", base, tip];
+    matches!(
+        git.run(GitRequest::new(checkout, args, GIT_TIMEOUT)).await,
+        GitOutcome::Exited { code: 0, .. }
+    )
+}
+
+#[cfg(test)]
 async fn persist_admitted_link(
-    _tx: &gobby_core::postgres_pool::Transaction<'_>,
-    _task_id: &str,
-    _sha: &str,
-    _declared_candidate: bool,
-    _checkout: &std::path::Path,
-    _git: &DaemonGit,
+    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    task_id: &str,
+    sha: &str,
+    declared_candidate: bool,
+    checkout: &std::path::Path,
+    git: &DaemonGit,
 ) -> Result<Value, CommitError> {
-    Ok(Value::Null)
+    use super::history::same_commit;
+
+    let mut links = locked_commit_links(tx, task_id).await?;
+    let linked = links.iter().any(|link| same_commit(link, sha));
+    if declared_candidate {
+        for other in links.iter().filter(|link| !same_commit(link, sha)) {
+            if !is_ancestor(git, checkout, other, sha).await {
+                return Err(CommitError::Git(
+                    "Declared candidate must descend from every other linked commit.".into(),
+                ));
+            }
+        }
+        if !linked {
+            links.push(sha.to_owned());
+            write_commit_links(tx, task_id, &links).await?;
+        } else if links.last().is_some_and(|tip| !same_commit(tip, sha)) {
+            links.sort_by_key(|link| same_commit(link, sha));
+            write_commit_links(tx, task_id, &links).await?;
+        }
+    } else {
+        let keep_tip = match links.last() {
+            Some(tip) if !same_commit(tip, sha) && is_ancestor(git, checkout, sha, tip).await => {
+                Some(tip.clone())
+            }
+            _ => None,
+        };
+        if !linked {
+            links.push(sha.to_owned());
+        }
+        let mut changed = !linked;
+        if let Some(tip) = keep_tip {
+            let matches_tip = |link: &String| same_commit(link, &tip);
+            if !links.is_sorted_by_key(matches_tip) {
+                links.sort_by_key(matches_tip);
+                changed = true;
+            }
+        }
+        if changed {
+            write_commit_links(tx, task_id, &links).await?;
+        }
+    }
+    Ok(serde_json::json!({
+        "task_id": task_id,
+        "commits": links,
+        "declared_candidate": declared_candidate.then_some(sha),
+    }))
 }
 
 #[cfg(test)]
 async fn persist_admitted_unlink(
-    _tx: &gobby_core::postgres_pool::Transaction<'_>,
-    _task_id: &str,
-    _sha: &str,
-    _reason: &str,
-    _actor: &str,
+    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    task_id: &str,
+    sha: &str,
+    reason: &str,
+    actor: &str,
 ) -> Result<Value, CommitError> {
-    Ok(Value::Null)
+    let mut links = locked_commit_links(tx, task_id).await?;
+    let prior_len = links.len();
+    links.retain(|linked| !super::history::same_commit(linked, sha));
+    if links.len() == prior_len {
+        return Err(CommitError::Git(format!(
+            "Commit {sha} is not linked to task {task_id}"
+        )));
+    }
+
+    write_commit_links(tx, task_id, &links).await?;
+    let reason = format!("Unlinked {sha}: {reason}");
+    tx.execute(
+        "INSERT INTO task_lifecycle_events (task_id, from_state, to_state, reason, by_actor)
+         VALUES ($1::text::uuid, 'commit:linked', 'commit:unlinked', $2, $3)",
+        &[&task_id, &reason, &actor],
+    )
+    .await?;
+    Ok(serde_json::json!({"task_id": task_id, "commits": links, "unlinked": sha}))
 }
