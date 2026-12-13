@@ -1,6 +1,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gobby_agents::capture::{
+    CapturedOutput, EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure,
+    StoppedTerminal, capture_then_stop, terminate_run,
+};
+use gobby_agents::effects::EffectFailure;
 use gobby_agents::runs::{
     RunReadError, RunStatus, TerminalAction,
     completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult},
@@ -2008,4 +2013,823 @@ fn the_terminal_is_locked_between_the_run_and_its_session() {
         }
     );
     assert_eq!(state, json!("exited"));
+}
+
+const RIVAL_SLOT: &str = "synthetic rival capture";
+const TERMINATE_REASON: &str = "synthetic termination";
+
+#[derive(Clone, Copy)]
+enum StopReply {
+    /// The terminal goes, and the host confirms it.
+    Kills,
+    /// The terminal goes, but the host does not confirm it.
+    GoesUnconfirmed,
+    Stays,
+    Fails,
+}
+
+/// A terminal that records the effects asked of it.
+struct FakeTerminal {
+    present: std::sync::atomic::AtomicBool,
+    presence_fails: bool,
+    output: Result<Option<CapturedOutput>, EffectFailure>,
+    gone_after_capture: bool,
+    stop: StopReply,
+    /// The effect during which another connection runs a statement on the database.
+    meanwhile: Option<(&'static str, String, String)>,
+    effects: Mutex<Vec<&'static str>>,
+}
+
+fn host_failure() -> EffectFailure {
+    EffectFailure {
+        code: "synthetic_host_failure".to_owned(),
+        stage: None,
+    }
+}
+
+fn captured_output(text: &str) -> CapturedOutput {
+    CapturedOutput {
+        text: text.to_owned(),
+        truncated: false,
+        dropped_bytes: Some(0),
+        total_bytes: None,
+    }
+}
+
+impl FakeTerminal {
+    fn live() -> Self {
+        Self {
+            present: std::sync::atomic::AtomicBool::new(true),
+            presence_fails: false,
+            output: Ok(Some(captured_output("synthetic output"))),
+            gone_after_capture: false,
+            stop: StopReply::Kills,
+            meanwhile: None,
+            effects: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn meanwhile(mut self, fixture: &Fixture, effect: &'static str, statement: String) -> Self {
+        self.meanwhile = Some((effect, fixture.database.url().to_owned(), statement));
+        self
+    }
+
+    fn leave(&self) {
+        self.present
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn begin(&self, effect: &'static str) {
+        self.effects.lock().expect("effect recorder").push(effect);
+        let Some((during, url, statement)) = &self.meanwhile else {
+            return;
+        };
+        if *during != effect {
+            return;
+        }
+        // The blocking client cannot run on a runtime thread.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mut client =
+                        connect_readwrite_without_grant(url).expect("rival connection");
+                    assert_eq!(client.execute(statement, &[]).expect("rival write"), 1);
+                })
+                .join()
+                .expect("rival writer");
+        });
+    }
+
+    fn effects(&self) -> Vec<&'static str> {
+        self.effects.lock().expect("effect recorder").clone()
+    }
+}
+
+impl RunTerminal for FakeTerminal {
+    fn present(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+        Box::pin(async move {
+            if self.presence_fails {
+                return Err(host_failure());
+            }
+            Ok(self.present.load(std::sync::atomic::Ordering::SeqCst))
+        })
+    }
+
+    fn capture(&self) -> BoxFut<'_, Result<Option<CapturedOutput>, EffectFailure>> {
+        Box::pin(async move {
+            self.begin("capture");
+            if self.gone_after_capture {
+                self.leave();
+            }
+            self.output.clone()
+        })
+    }
+
+    fn stop(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+        Box::pin(async move {
+            self.begin("stop");
+            match self.stop {
+                StopReply::Kills => {
+                    self.leave();
+                    Ok(true)
+                }
+                StopReply::GoesUnconfirmed => {
+                    self.leave();
+                    Ok(false)
+                }
+                StopReply::Stays => Ok(false),
+                StopReply::Fails => Err(host_failure()),
+            }
+        })
+    }
+}
+
+fn intent(run_id: Uuid, action: TerminalAction) -> TerminationIntent<'static> {
+    TerminationIntent {
+        run_id,
+        action,
+        reason: Some(TERMINATE_REASON),
+        result_prefix: None,
+    }
+}
+
+fn stop_with(
+    pool: &Pool,
+    terminal: &FakeTerminal,
+    intent: &TerminationIntent<'_>,
+) -> Result<StoppedTerminal, StopFailure> {
+    runtime().block_on(capture_then_stop(pool, terminal, intent))
+}
+
+fn terminate(
+    fixture: &Fixture,
+    terminal: &FakeTerminal,
+    request: &RunTermination<'_>,
+) -> Result<EndedRun, StopFailure> {
+    let pool = fixture.armed_pool("gobby-gdaemon-terminate-candidate");
+    runtime().block_on(terminate_run(
+        &pool,
+        terminal,
+        ignore_transitions(),
+        request,
+    ))
+}
+
+fn termination(run_id: Uuid, action: TerminalAction) -> RunTermination<'static> {
+    RunTermination {
+        intent: intent(run_id, action),
+        sandbox_violations: None,
+        held_terminals: &[],
+    }
+}
+
+fn stored_run(fixture: &Fixture, run_id: Uuid) -> Value {
+    fixture.stored(READ_ROW, run_id)
+}
+
+/// The slot that follows the seeded result, with the id the run was given.
+fn result_with_slot(run: &Value, text: &str) -> Value {
+    let capture_id = run["capture_id"].as_str().unwrap_or_default();
+    json!(format!(
+        "{STORED_RESULT}\n\n{}",
+        slot("TERMINAL", capture_id, PLAIN_META, text)
+    ))
+}
+
+#[track_caller]
+fn assert_done<T: std::fmt::Debug + PartialEq>(outcome: &Result<T, StopFailure>, expected: &T) {
+    assert_eq!(outcome.as_ref().ok(), Some(expected), "{outcome:?}");
+}
+
+/// Makes storage refuse an update of `table` when `condition` holds.
+fn refuse_updates(fixture: &Fixture, name: &str, table: &str, condition: &str) {
+    connect_readwrite_without_grant(fixture.database.url())
+        .expect("fault connection")
+        .batch_execute(&format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RAISE EXCEPTION 'synthetic storage failure'; END $$;
+             CREATE TRIGGER {name} BEFORE UPDATE ON {table}
+               FOR EACH ROW WHEN ({condition}) EXECUTE FUNCTION {name}();"
+        ))
+        .expect("make storage fail");
+}
+
+/// `src/gobby/agents/capture.py:508-521`.
+#[test]
+fn competing_capture_preserves_winner_and_stops_nothing() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let terminal = FakeTerminal::live().meanwhile(
+        &fixture,
+        "capture",
+        format!(
+            "UPDATE agent_runs SET result = '{RIVAL_SLOT}', capture_id = '{CAPTURE_ID}',
+                 capture_revision = 1
+             WHERE id = '{RUN}'"
+        ),
+    );
+    let pool = fixture.armed_pool("gobby-gdaemon-stop-candidate");
+    let outcome = stop_with(&pool, &terminal, &intent(RUN, TerminalAction::Fail));
+    drop(pool);
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert!(
+        matches!(outcome, Err(StopFailure::CaptureConflict)),
+        "{outcome:?}"
+    );
+    assert_eq!(terminal.effects(), ["capture"]);
+    assert_eq!(run["result"], json!(RIVAL_SLOT));
+    assert_eq!(run["capture_id"], json!(CAPTURE_ID));
+    assert_eq!(run["capture_revision"], json!(1));
+    assert_eq!(run["status"], json!("running"));
+    assert_eq!(run["pending_terminal_action"], json!("fail"));
+}
+
+/// `src/gobby/agents/capture.py:471-482` for the intent and `:500-513` for the capture.
+#[test]
+fn persist_failure_prevents_stop() {
+    let cases = [
+        (
+            "NEW.pending_terminal_action IS NOT NULL",
+            &[][..],
+            Value::Null,
+        ),
+        (
+            "NEW.capture_revision <> OLD.capture_revision",
+            &["capture"][..],
+            json!("fail"),
+        ),
+    ]
+    .map(|(condition, effects, pending)| {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, "running", None);
+        refuse_updates(&fixture, "refuse_run_write", "agent_runs", condition);
+        let terminal = FakeTerminal::live();
+        let pool = fixture.armed_pool("gobby-gdaemon-stop-candidate");
+        let outcome = stop_with(&pool, &terminal, &intent(RUN, TerminalAction::Fail));
+        drop(pool);
+        let run = stored_run(&fixture, RUN);
+        fixture.teardown();
+        (outcome, terminal.effects(), run, effects, pending)
+    });
+    for (outcome, seen, run, effects, pending) in cases {
+        assert!(
+            matches!(
+                outcome,
+                Err(StopFailure::Storage(RunReadError::Transaction(_)))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(seen, effects);
+        assert_eq!(run["status"], json!("running"));
+        assert_eq!(run["result"], json!(STORED_RESULT));
+        assert_eq!(run["pending_terminal_action"], pending);
+    }
+}
+
+/// Rust only: Python has no fence epoch on this path.
+#[test]
+fn lost_fence_authority_prevents_stop() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let unarmed_terminal = FakeTerminal::live();
+    let unarmed = fixture.pool("gobby-gdaemon-stop-unarmed");
+    let refused = stop_with(
+        &unarmed,
+        &unarmed_terminal,
+        &intent(RUN, TerminalAction::Fail),
+    );
+    drop(unarmed);
+    let terminal = FakeTerminal::live().meanwhile(
+        &fixture,
+        "capture",
+        "UPDATE deployment_runtime SET fencing_epoch = 2".to_owned(),
+    );
+    let pool = fixture.armed_pool("gobby-gdaemon-stop-superseded");
+    let superseded = stop_with(&pool, &terminal, &intent(RUN, TerminalAction::Fail));
+    drop(pool);
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert!(
+        matches!(
+            refused,
+            Err(StopFailure::Storage(RunReadError::Transaction(
+                TransactionError::Unfenced
+            )))
+        ),
+        "{refused:?}"
+    );
+    assert!(unarmed_terminal.effects().is_empty());
+    assert!(
+        matches!(
+            superseded,
+            Err(StopFailure::Storage(RunReadError::Transaction(
+                TransactionError::Stale(_)
+            )))
+        ),
+        "{superseded:?}"
+    );
+    assert_eq!(terminal.effects(), ["capture"]);
+    assert_eq!(run["result"], json!(STORED_RESULT));
+}
+
+/// `src/gobby/agents/capture.py:486-488`. Only a completion with a result skips the capture.
+#[test]
+fn the_capture_is_stored_before_the_stop_unless_a_completion_has_a_result() {
+    let fixture = Fixture::new();
+    let second = Uuid::from_u128(RUN.as_u128() + 1);
+    let third = Uuid::from_u128(RUN.as_u128() + 2);
+    for run_id in [RUN, second, third] {
+        fixture.seed_run(run_id, "running", None);
+    }
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET result = ' ' WHERE id = '{third}'"
+    ));
+    let pool = fixture.armed_pool("gobby-gdaemon-stop-candidate");
+    let outcomes = [
+        (RUN, TerminalAction::Complete),
+        (second, TerminalAction::Cancel),
+        (third, TerminalAction::Complete),
+    ]
+    .map(|(run_id, action)| {
+        let terminal = FakeTerminal::live();
+        let outcome = stop_with(&pool, &terminal, &intent(run_id, action));
+        (outcome, terminal.effects(), stored_run(&fixture, run_id))
+    });
+    drop(pool);
+    fixture.teardown();
+    let [
+        (kept, kept_effects, kept_run),
+        (cancelled, cancelled_effects, cancelled_run),
+        (blank, blank_effects, blank_run),
+    ] = outcomes;
+    let stopped = |captured: Option<&str>| StoppedTerminal {
+        effect: StopEffect::Killed,
+        captured: captured.map(str::to_owned),
+    };
+    assert_done(&kept, &stopped(None));
+    assert_eq!(kept_effects, ["stop"]);
+    assert_eq!(kept_run["result"], json!(STORED_RESULT));
+    assert_eq!(kept_run["capture_id"], Value::Null);
+    assert_done(&cancelled, &stopped(Some("synthetic output")));
+    assert_eq!(cancelled_effects, ["capture", "stop"]);
+    assert_eq!(
+        cancelled_run["result"],
+        result_with_slot(&cancelled_run, "synthetic output")
+    );
+    assert_eq!(cancelled_run["capture_revision"], json!(1));
+    assert_done(&blank, &stopped(Some("synthetic output")));
+    assert_eq!(blank_effects, ["capture", "stop"]);
+    for run in [kept_run, cancelled_run, blank_run] {
+        assert_eq!(run["status"], json!("running"));
+        assert_ne!(run["pending_terminal_action"], Value::Null);
+    }
+}
+
+/// `src/gobby/agents/capture.py:489-500`.
+#[test]
+fn a_failed_capture_is_noted_and_the_terminal_still_stops() {
+    let fixture = Fixture::new();
+    let second = Uuid::from_u128(RUN.as_u128() + 1);
+    let pool = fixture.armed_pool("gobby-gdaemon-stop-candidate");
+    let cases = [
+        (
+            RUN,
+            Err(host_failure()),
+            "[capture failed: synthetic_host_failure]",
+        ),
+        (
+            second,
+            Ok(None),
+            "[capture failed: capture-pane returned no output]",
+        ),
+    ]
+    .map(|(run_id, output, note)| {
+        fixture.seed_run(run_id, "running", None);
+        let terminal = FakeTerminal {
+            output,
+            ..FakeTerminal::live()
+        };
+        let outcome = stop_with(&pool, &terminal, &intent(run_id, TerminalAction::Fail));
+        (
+            outcome,
+            terminal.effects(),
+            stored_run(&fixture, run_id),
+            note,
+        )
+    });
+    drop(pool);
+    fixture.teardown();
+    for (outcome, effects, run, note) in cases {
+        assert_done(
+            &outcome,
+            &StoppedTerminal {
+                effect: StopEffect::Killed,
+                captured: Some(note.to_owned()),
+            },
+        );
+        assert_eq!(effects, ["capture", "stop"]);
+        assert_eq!(run["result"], result_with_slot(&run, note));
+    }
+}
+
+/// `src/gobby/agents/capture.py:498-500`. A retry keeps the capture it already has.
+#[test]
+fn a_failed_capture_of_a_gone_terminal_keeps_the_stored_one() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let stored = format!(
+        "{STORED_RESULT}\n\n{}",
+        slot("TERMINAL", CAPTURE_ID, PLAIN_META, "first output")
+    );
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET result = '{stored}', capture_id = '{CAPTURE_ID}',
+             capture_revision = 1
+         WHERE id = '{RUN}'"
+    ));
+    let terminal = FakeTerminal {
+        output: Err(host_failure()),
+        gone_after_capture: true,
+        ..FakeTerminal::live()
+    };
+    let pool = fixture.armed_pool("gobby-gdaemon-stop-candidate");
+    let outcome = stop_with(&pool, &terminal, &intent(RUN, TerminalAction::Fail));
+    drop(pool);
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert!(
+        matches!(&outcome, Ok(stopped) if stopped.effect == StopEffect::AlreadyAbsent),
+        "{outcome:?}"
+    );
+    assert_eq!(terminal.effects(), ["capture"]);
+    assert_eq!(run["result"], json!(stored));
+    assert_eq!(run["capture_revision"], json!(1));
+}
+
+/// `src/gobby/agents/capture.py:523-546`. Only an absent terminal counts as stopped.
+#[test]
+fn the_stop_is_judged_by_whether_the_terminal_is_gone() {
+    let fixture = Fixture::new();
+    let pool = fixture.armed_pool("gobby-gdaemon-stop-candidate");
+    let cases = [
+        (true, StopReply::GoesUnconfirmed),
+        (false, StopReply::Kills),
+        (true, StopReply::Stays),
+        (true, StopReply::Fails),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, (present, stop)) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
+        fixture.seed_run(run_id, "running", None);
+        let terminal = FakeTerminal {
+            present: std::sync::atomic::AtomicBool::new(present),
+            stop,
+            ..FakeTerminal::live()
+        };
+        let outcome = stop_with(&pool, &terminal, &intent(run_id, TerminalAction::Complete));
+        actual.push((outcome, terminal.effects(), stored_run(&fixture, run_id)));
+    }
+    let unreadable = FakeTerminal {
+        presence_fails: true,
+        ..FakeTerminal::live()
+    };
+    let unknown = stop_with(&pool, &unreadable, &intent(RUN, TerminalAction::Complete));
+    drop(pool);
+    fixture.teardown();
+    let absent = StoppedTerminal {
+        effect: StopEffect::AlreadyAbsent,
+        captured: None,
+    };
+    assert!(
+        matches!(&actual[0].0, Ok(stopped) if *stopped == absent),
+        "{:?}",
+        actual[0].0
+    );
+    assert_eq!(actual[0].1, ["stop"]);
+    assert!(
+        matches!(&actual[1].0, Ok(stopped) if *stopped == absent),
+        "{:?}",
+        actual[1].0
+    );
+    assert!(actual[1].1.is_empty());
+    assert!(
+        matches!(actual[2].0, Err(StopFailure::Stop(None))),
+        "{:?}",
+        actual[2].0
+    );
+    assert!(
+        matches!(&actual[3].0, Err(StopFailure::Stop(Some(failure))) if *failure == host_failure()),
+        "{:?}",
+        actual[3].0
+    );
+    for (_, _, run) in &actual {
+        assert_eq!(run["status"], json!("running"));
+        assert_eq!(run["pending_terminal_action"], json!("complete"));
+    }
+    assert!(
+        matches!(&unknown, Err(StopFailure::Presence(failure)) if *failure == host_failure()),
+        "{unknown:?}"
+    );
+    assert!(unreadable.effects().is_empty());
+}
+
+/// `_intent_rejected`, `src/gobby/agents/capture.py:269-282`.
+#[test]
+fn an_inactive_run_is_neither_captured_nor_stopped() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "cancelled", None);
+    let before = stored_run(&fixture, RUN);
+    let terminal = FakeTerminal::live();
+    let outcome = terminate(&fixture, &terminal, &termination(RUN, TerminalAction::Fail));
+    let after = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert!(
+        matches!(
+            outcome,
+            Err(StopFailure::NotActive {
+                status: RunStatus::Cancelled
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert!(terminal.effects().is_empty());
+    assert_eq!(after, before);
+}
+
+/// `_intent_rejected`, `src/gobby/agents/capture.py:269-272`.
+#[test]
+fn a_missing_run_is_neither_captured_nor_stopped() {
+    let fixture = Fixture::new();
+    let terminal = FakeTerminal::live();
+    let outcome = terminate(&fixture, &terminal, &termination(RUN, TerminalAction::Fail));
+    fixture.teardown();
+    assert!(matches!(outcome, Err(StopFailure::NotFound)), "{outcome:?}");
+    assert!(terminal.effects().is_empty());
+}
+
+/// `_default_terminalize` and `_terminal_error`, `src/gobby/agents/capture.py:197-223`, over
+/// `complete`, `fail`, `timeout` and `cancel` in `src/gobby/storage/agents/_lifecycle.py`.
+#[test]
+fn each_action_writes_its_own_ending() {
+    let fixture = Fixture::new();
+    let output: Vec<String> = (1..=25).map(|line| format!("line {line}")).collect();
+    let with_tail = format!(
+        "{TERMINATE_REASON}\n\n--- Last 20 lines of terminal output ---\n{}\n\
+         [full capture in agent_runs.result]",
+        output[5..].join("\n")
+    );
+    let output = output.join("\n");
+    let cases = [
+        (
+            TerminalAction::Complete,
+            RunStatus::Success,
+            "success",
+            Value::Null,
+            Value::Null,
+            [0, 0],
+        ),
+        (
+            TerminalAction::Fail,
+            RunStatus::Error,
+            "error",
+            json!(with_tail),
+            Value::Null,
+            [0, 0],
+        ),
+        (
+            TerminalAction::Timeout,
+            RunStatus::Timeout,
+            "timeout",
+            json!(with_tail),
+            Value::Null,
+            [0, 0],
+        ),
+        (
+            TerminalAction::Cancel,
+            RunStatus::Cancelled,
+            "cancelled",
+            json!("prior synthetic error"),
+            json!("user_cancelled"),
+            [1, 2],
+        ),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, case) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
+        let terminal = FakeTerminal {
+            output: Ok(Some(captured_output(&output))),
+            ..FakeTerminal::live()
+        };
+        let mut request = termination(run_id, case.0);
+        if case.0 == TerminalAction::Cancel {
+            request.intent.reason = Some("user_cancelled");
+        }
+        let outcome = terminate(&fixture, &terminal, &request);
+        let run = stored_run(&fixture, run_id);
+        let states = [
+            fixture.stored(TERMINAL_ROW, terminal_for(run_id))["state"].take(),
+            fixture.stored(SESSION_ROW, session_for(run_id))["status"].take(),
+        ];
+        actual.push((case, outcome, run, states));
+    }
+    fixture.teardown();
+    for ((action, status, text, error, reason, counters), outcome, run, states) in actual {
+        assert_done(
+            &outcome,
+            &EndedRun {
+                status,
+                effect: StopEffect::Killed,
+            },
+        );
+        assert_eq!(run["status"], json!(text));
+        assert_eq!(run["error"], error, "{action:?}");
+        assert_eq!(run["terminal_reason"], reason, "{action:?}");
+        assert_eq!(
+            [&run["tool_calls_count"], &run["turns_used"]],
+            [&json!(counters[0]), &json!(counters[1])],
+            "{action:?}"
+        );
+        let result = match action {
+            TerminalAction::Complete => json!(STORED_RESULT),
+            _ => result_with_slot(&run, &output),
+        };
+        assert_eq!(run["result"], result, "{action:?}");
+        for column in [
+            "pending_terminal_action",
+            "pending_terminal_reason",
+            "termination_requested_at",
+            "pid",
+        ] {
+            assert_eq!(run[column], Value::Null, "{action:?}: {column}");
+        }
+        assert_ne!(run["completed_at"], Value::Null, "{action:?}");
+        assert_eq!(states, [json!("exited"), json!("expired")], "{action:?}");
+    }
+}
+
+/// `src/gobby/storage/agents/_lifecycle.py:62-98`.
+#[test]
+fn the_ending_keeps_a_held_terminal_and_stores_the_violation_count() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET resume_metadata_json = '{{\"sandbox\": {{}}}}' WHERE id = '{RUN}'"
+    ));
+    let held = [terminal_for(RUN)];
+    let outcome = terminate(
+        &fixture,
+        &FakeTerminal::live(),
+        &RunTermination {
+            sandbox_violations: Some(COUNTED),
+            held_terminals: &held,
+            ..termination(RUN, TerminalAction::Fail)
+        },
+    );
+    let run = stored_run(&fixture, RUN);
+    let state = fixture.stored(TERMINAL_ROW, terminal_for(RUN))["state"].take();
+    fixture.teardown();
+    assert_done(
+        &outcome,
+        &EndedRun {
+            status: RunStatus::Error,
+            effect: StopEffect::Killed,
+        },
+    );
+    assert_eq!(state, json!("live"));
+    assert_eq!(
+        run["resume_metadata_json"]["sandbox"],
+        json!({
+            "violation_count": COUNTED.count,
+            "violation_count_truncated": COUNTED.truncated,
+        })
+    );
+}
+
+/// `src/gobby/agents/capture.py:563-571`. The first ending wins.
+#[test]
+fn a_run_ended_during_the_stop_keeps_that_ending() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let terminal = FakeTerminal::live().meanwhile(
+        &fixture,
+        "stop",
+        format!(
+            "UPDATE agent_runs SET status = 'success', error = NULL,
+                 pending_terminal_action = NULL, completed_at = to_timestamp(42)
+             WHERE id = '{RUN}'"
+        ),
+    );
+    let outcome = terminate(&fixture, &terminal, &termination(RUN, TerminalAction::Fail));
+    let run = stored_run(&fixture, RUN);
+    fixture.teardown();
+    assert_done(
+        &outcome,
+        &EndedRun {
+            status: RunStatus::Success,
+            effect: StopEffect::Killed,
+        },
+    );
+    assert_eq!(run["status"], json!("success"));
+    assert_eq!(run["error"], Value::Null);
+    assert_eq!(run["completed_at"], json!("1970-01-01T00:00:42+00:00"));
+}
+
+/// `src/gobby/agents/capture.py:548-562`. The stored intent lets a later pass end the run.
+#[test]
+fn a_failed_ending_keeps_the_intent_of_the_stopped_run() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    refuse_updates(
+        &fixture,
+        "refuse_expiry",
+        "sessions",
+        "NEW.status = 'expired'",
+    );
+    let terminal = FakeTerminal::live();
+    let outcome = terminate(&fixture, &terminal, &termination(RUN, TerminalAction::Fail));
+    let run = stored_run(&fixture, RUN);
+    let state = fixture.stored(TERMINAL_ROW, terminal_for(RUN))["state"].take();
+    fixture.teardown();
+    assert!(
+        matches!(outcome, Err(StopFailure::Ending(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(terminal.effects(), ["capture", "stop"]);
+    assert_eq!(run["status"], json!("running"));
+    assert_eq!(run["pending_terminal_action"], json!("fail"));
+    assert_eq!(state, json!("live"));
+}
+
+/// `src/gobby/agents/capture.py:508-546`. Each failure returns before the terminal transition.
+#[test]
+fn a_run_does_not_end_while_its_terminal_may_remain() {
+    let fixture = Fixture::new();
+    let cases = [
+        FakeTerminal {
+            stop: StopReply::Stays,
+            ..FakeTerminal::live()
+        },
+        FakeTerminal {
+            stop: StopReply::Fails,
+            ..FakeTerminal::live()
+        },
+        FakeTerminal {
+            presence_fails: true,
+            ..FakeTerminal::live()
+        },
+        FakeTerminal::live().meanwhile(
+            &fixture,
+            "capture",
+            format!(
+                "UPDATE agent_runs SET capture_id = '{CAPTURE_ID}', capture_revision = 1
+                 WHERE id = '{}'",
+                Uuid::from_u128(RUN.as_u128() + 3)
+            ),
+        ),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, terminal) in (RUN.as_u128()..).map(Uuid::from_u128).zip(cases) {
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
+        let outcome = terminate(
+            &fixture,
+            &terminal,
+            &termination(run_id, TerminalAction::Fail),
+        );
+        let states = [
+            stored_run(&fixture, run_id)["status"].take(),
+            stored_run(&fixture, run_id)["pending_terminal_action"].take(),
+            fixture.stored(TERMINAL_ROW, terminal_for(run_id))["state"].take(),
+            fixture.stored(SESSION_ROW, session_for(run_id))["status"].take(),
+        ];
+        actual.push((outcome, states));
+    }
+    fixture.teardown();
+    let outcomes: Vec<_> = actual.iter().map(|(outcome, _)| outcome).collect();
+    assert!(
+        matches!(
+            outcomes[..],
+            [
+                Err(StopFailure::Stop(None)),
+                Err(StopFailure::Stop(Some(_))),
+                Err(StopFailure::Presence(_)),
+                Err(StopFailure::CaptureConflict),
+            ]
+        ),
+        "{outcomes:?}"
+    );
+    for (outcome, states) in actual {
+        assert_eq!(
+            states,
+            [
+                json!("running"),
+                json!("fail"),
+                json!("live"),
+                json!("active")
+            ],
+            "{outcome:?}"
+        );
+    }
 }
