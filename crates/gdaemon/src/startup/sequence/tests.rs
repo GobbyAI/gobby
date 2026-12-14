@@ -572,7 +572,7 @@ async fn epoch_is_read_before_any_start_hook() {
             Ok(())
         });
 
-        let result = rig.start(form, RunnerMode::Python, family).await;
+        let result = rig.start(form, RunnerMode::Rust, family).await;
 
         assert!(
             rig.log.entries().contains(&"epoch reads 1".to_owned()),
@@ -595,11 +595,14 @@ async fn fatal_hook_refuses_or_exits_as_its_form_says() {
                 })
             });
 
-            let result = rig.start(form, RunnerMode::Python, family).await;
+            let result = rig.start(form, RunnerMode::Rust, family).await;
 
             if relaunch_could_clear {
-                assert!(
-                    result.is_err(),
+                assert_eq!(
+                    result.as_ref().err().map(ToString::to_string),
+                    Some(format!(
+                        "family {FAMILY} failed to start: the fixture refuses to start"
+                    )),
                     "{form:?}: a fatal hook a relaunch could clear exits: {}",
                     describe(&result)
                 );
@@ -625,7 +628,7 @@ async fn a_refused_hook_refuses_with_its_public_reason() {
             })
         });
 
-        let result = rig.start(form, RunnerMode::Python, family).await;
+        let result = rig.start(form, RunnerMode::Rust, family).await;
 
         assert_eq!(
             describe(&result),
@@ -662,7 +665,7 @@ async fn the_start_form_reaches_the_family_context() {
             prepare.extensions.insert(other);
 
             let result = rig
-                .start_over(form, RunnerMode::Python, prepare, &rig.content)
+                .start_over(form, RunnerMode::Rust, prepare, &rig.content)
                 .await;
 
             let in_context = match &result {
