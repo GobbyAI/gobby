@@ -12,7 +12,6 @@ use crate::condition::value::{Builtin, Value as PythonValue, call_builtin};
 const TABLE: &str = "session_variable_defaults";
 const COLUMNS: &str = "id::text, name, description, enabled, default_value::text, source, \
     tags::text, project_id::text";
-#[cfg(feature = "test-support")]
 const TIMESTAMPS: &str = "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), \
     to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), \
     to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US')";
@@ -44,7 +43,6 @@ impl VariableRow {
     }
 }
 
-#[cfg(feature = "test-support")]
 pub(super) struct DefinitionRow {
     pub variable: VariableRow,
     pub created_at: String,
@@ -74,7 +72,6 @@ impl From<serde_json::Error> for StoreError {
     }
 }
 
-#[cfg(feature = "test-support")]
 fn iso_time(raw: &str) -> String {
     let value = raw.strip_suffix(".000000").unwrap_or(raw);
     format!("{value}+00:00")
@@ -161,7 +158,6 @@ pub(super) async fn global_by_name(
     row.as_ref().map(|row| variable_row!(row)).transpose()
 }
 
-#[cfg(feature = "test-support")]
 macro_rules! definition_row {
     ($row:expr) => {{
         let row = $row;
@@ -175,7 +171,6 @@ macro_rules! definition_row {
     }};
 }
 
-#[cfg(feature = "test-support")]
 pub(super) async fn list_definitions(
     txn: &Transaction<'_>,
     project: Option<&str>,
@@ -212,6 +207,20 @@ pub(super) async fn lock_by_ref(
         .await?
         .ok_or(StoreError::NotFound)?;
     variable_row!(&row)
+}
+
+#[cfg(feature = "test-support")]
+pub(super) async fn delete_locked(txn: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    let sql = format!(
+        "UPDATE {TABLE}
+         SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+         WHERE id = $1::text::uuid AND deleted_at IS NULL"
+    );
+    if txn.execute(&sql, &[&id]).await? == 0 {
+        return Err(StoreError::NotFound);
+    }
+    touch_revision_in_pool(txn, "variables").await?;
+    Ok(())
 }
 
 #[cfg(feature = "test-support")]
