@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::assets::{BASELINE_CHECKSUM, BASELINE_VERSION, EmbeddedMigration, MIGRATIONS};
 use super::error::SchemaError;
 use super::external::{ExternalPostgresObjectKind, gcode_postgres_objects};
-use super::runner::{SchemaRunner, auth_schema_for, render_sql_for_schema};
+use super::runner::{SchemaRunner, auth_schema_for, catalog_lock_retry, render_sql_for_schema};
 
 static RECOVERY_MIGRATION: EmbeddedMigration = EmbeddedMigration {
     version: 421,
@@ -2835,6 +2835,35 @@ fn baseline_catalog_lock_wait_outlasts_one_attempt() -> anyhow::Result<()> {
     let timeout: String = second.query_one("SHOW lock_timeout", &[])?.get(0);
     assert_eq!(timeout, "20s");
     Ok(())
+}
+
+#[test]
+fn baseline_catalog_lock_retry_follows_no_attempt_that_covered_the_budget() {
+    let ms = StdDuration::from_millis;
+    // The production default: one 30 s attempt, even when it ended with
+    // milliseconds of the budget left.
+    assert_eq!(
+        catalog_lock_retry(ms(30_000), ms(30_000), ms(30_000) - ms(2)),
+        None
+    );
+    // A caller's shorter lock_timeout is the whole budget of one attempt.
+    assert_eq!(
+        catalog_lock_retry(ms(30_000), ms(100), ms(100) - ms(2)),
+        None
+    );
+}
+
+#[test]
+fn baseline_catalog_lock_retry_starts_nothing_without_a_millisecond_left() {
+    let ms = StdDuration::from_millis;
+    let us = StdDuration::from_micros;
+    assert_eq!(
+        catalog_lock_retry(ms(100), ms(300), ms(300) - us(400)),
+        None
+    );
+    assert_eq!(catalog_lock_retry(ms(100), ms(300), ms(300)), None);
+    assert_eq!(catalog_lock_retry(ms(100), ms(300), ms(250)), Some(ms(50)));
+    assert_eq!(catalog_lock_retry(ms(100), ms(300), ms(100)), Some(ms(100)));
 }
 
 #[test]

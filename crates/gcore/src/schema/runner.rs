@@ -427,6 +427,17 @@ fn acquire_baseline_catalog_lock(
     Ok(())
 }
 
+/// The wait for the next catalog lock attempt after one timed out, `elapsed`
+/// into a `total` budget, or `None` when no attempt is left.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn catalog_lock_retry(
+    attempt: Duration,
+    total: Duration,
+    elapsed: Duration,
+) -> Option<Duration> {
+    (elapsed < total).then(|| attempt.min(total - elapsed).max(Duration::from_millis(1)))
+}
+
 /// Name of the agent-auth schema that serves the hub living in `schema`.
 ///
 /// The auth functions are SECURITY DEFINER bodies that name hub tables
