@@ -15,9 +15,11 @@ const UNRESOLVABLE: &str = "unresolvable_claimed_task_extra_skills";
 /// The categories whose deliverable is source (:32).
 const SOURCE_WORK: [&str; 3] = ["code", "refactor", "test"];
 
-/// Read the optional TDD skill name from the host's active workflow configuration.
-pub fn tdd_skill_from_config(_values: &Map<String, Value>) -> Option<String> {
-    None
+/// Read the optional TDD skill name from the host's flat active configuration values.
+pub fn tdd_skill_from_config(values: &Map<String, Value>) -> Option<String> {
+    let declared = values.get("workflow.tdd_skill")?.as_str()?;
+    let (name, is_reference) = instruction_identity(declared)?;
+    (!is_reference).then_some(name)
 }
 
 /// `refresh_claimed_task_extra_skills` (:99-106) over `claimed`, the `claimed_tasks` value after
