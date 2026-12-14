@@ -4463,3 +4463,48 @@ fn a_run_without_a_stored_result_answers_from_its_row() {
         assert_eq!(outcome, expected, "{status} {reason} {metadata}");
     }
 }
+
+#[test]
+fn a_structured_ending_replaces_metadata_python_cannot_read() {
+    let result = json!({
+        "status": "success",
+        "run_id": RUN.to_string(),
+        "dirty_paths": [],
+    });
+    for (stored, kept) in [
+        ("'[1]'", json!({})),
+        ("'7'", json!({})),
+        ("to_jsonb('{\"kept\": 1}'::text)", json!({"kept": 1})),
+        ("to_jsonb('{\"lost\": \"\\u0000\"}'::text)", json!({})),
+    ] {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, "running", None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET resume_metadata_json = {stored}::jsonb WHERE id = '{RUN}'"
+        ));
+        let (outcome, _) = end_structured(
+            &fixture,
+            None,
+            &structured(RUN, clean_exit(RUN).0),
+            [false, false],
+        );
+        let run = stored_run(&fixture, RUN);
+        let outcomes = run_outcomes(&fixture, &[RUN]);
+        fixture.teardown();
+        assert_done(
+            &outcome,
+            &EndedRun {
+                effect: StopEffect::AlreadyAbsent,
+                ..ENDED_HERE
+            },
+        );
+        let mut expected = kept;
+        expected["completion"] = result.clone();
+        assert_eq!(run["resume_metadata_json"], expected, "{stored}");
+        assert_eq!(
+            outcomes,
+            [DurableCompletion::Settled(result.clone())],
+            "{stored}"
+        );
+    }
+}
