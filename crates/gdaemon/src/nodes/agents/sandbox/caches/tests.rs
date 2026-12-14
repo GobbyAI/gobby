@@ -23,6 +23,7 @@ fn fixture() -> Result<Fixture> {
         cargo_target: shared_cache.join("cargo-target").join("checkout"),
         build_sandbox: shared_cache.clone(),
         shared_cache,
+        zig_system_dir: None,
     };
     Ok(Fixture { dir, layout })
 }
@@ -234,6 +235,7 @@ fn synthetic_layout(gobby_home: &Path) -> RunLayout {
         cargo_target: build_sandbox.join("cargo-target").join("checkout"),
         build_sandbox,
         shared_cache,
+        zig_system_dir: None,
     }
 }
 
