@@ -58,10 +58,6 @@ fn row(id: u128, seconds: u64, status: RunStatus, child: Option<u128>) -> AgentR
         pending_terminal_action: None,
         pending_terminal_reason: None,
         termination_requested_at: None,
-        child_status: None,
-        wait_kind: None,
-        blocked_on_parent: None,
-        last_progress_at: None,
     }
 }
 
