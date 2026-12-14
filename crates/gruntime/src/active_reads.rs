@@ -71,9 +71,21 @@ async fn read(
             let (status, body) = hub_unavailable();
             Err(Box::new(json_response(status, body)))
         }
-        // A row that does not parse is a native read failure (R18).
+        // A row that does not parse is a native read failure (R18). A parse error's text can
+        // quote the rejected stored value, so only its position is logged.
         Err(error) => {
-            tracing::error!(target: "gobby.runtime", "config active state read failed: {error}");
+            match error.downcast_ref::<serde_json::Error>() {
+                Some(parse) => tracing::error!(
+                    target: "gobby.runtime",
+                    "config active state read failed: stored state does not parse at line {} column {}",
+                    parse.line(),
+                    parse.column(),
+                ),
+                None => tracing::error!(
+                    target: "gobby.runtime",
+                    "config active state read failed: {error}"
+                ),
+            }
             Err(Box::new(json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"detail": failed_detail}),
@@ -205,23 +217,25 @@ fn public_projection(values: &Map<String, Value>) -> (Vec<(String, Json)>, BTree
 }
 
 /// `voice_secrets.mask_structured_references`: each object item of a list has its set
-/// reference fields masked; anything else is returned as it is.
+/// reference fields masked. A stored value that is not a list, or a list item that is not an
+/// object, could hold an unmasked reference, so it is served as `null` (fail closed).
 fn mask_structured_references(value: &Value, fields: &[String]) -> Json {
-    let mut masked = Json::from(value);
-    if let Json::Array(items) = &mut masked {
-        for item in items {
-            let Json::Object(entries) = item else {
-                continue;
-            };
-            for (name, field) in entries.iter_mut() {
-                let set = !matches!(field, Json::Null) && *field != Json::Str(String::new());
-                if set && fields.iter().any(|wanted| wanted == name) {
-                    *field = Json::Str(MASKED_SECRET.to_owned());
-                }
+    let Json::Array(mut items) = Json::from(value) else {
+        return Json::Null;
+    };
+    for item in &mut items {
+        let Json::Object(entries) = item else {
+            *item = Json::Null;
+            continue;
+        };
+        for (name, field) in entries.iter_mut() {
+            let set = !matches!(field, Json::Null) && *field != Json::Str(String::new());
+            if set && fields.iter().any(|wanted| wanted == name) {
+                *field = Json::Str(MASKED_SECRET.to_owned());
             }
         }
     }
-    masked
+    Json::Array(items)
 }
 
 /// `config_store.unflatten_config`: dotted keys nested in (depth, key) order; `None` when a
