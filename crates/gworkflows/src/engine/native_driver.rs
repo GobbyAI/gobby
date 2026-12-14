@@ -83,6 +83,10 @@ pub trait PassRunner: Send {
         Box::pin(async { Ok(None) })
     }
 
+    fn task_commits(&mut self, _task: Uuid) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         triggers: &'a [RuleTriggerEvent],
@@ -504,6 +508,13 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         match self.project {
             PassProject::GlobalOnly => Box::pin(async { Ok(None) }),
             PassProject::Project(id) => self.driver.store.project(id),
+        }
+    }
+
+    fn task_commits(&mut self, task: Uuid) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        match self.project {
+            PassProject::GlobalOnly => Box::pin(async { Ok(None) }),
+            PassProject::Project(id) => self.driver.store.target_task_commit_presence(id, task),
         }
     }
 

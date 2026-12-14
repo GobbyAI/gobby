@@ -2,12 +2,17 @@
 //! config switches, the session's project, the survey flag and the facts.
 
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::driver::{DriverError, PassProject};
-use super::lifecycle::truthy;
+use super::facts::target_task_has_edits;
+use super::lifecycle::{is_gobby_call_tool, tool_identity, truthy};
 use super::native_driver::{LifecycleContext, PassRunner};
+use super::observers::target_task_id_for_ref;
+use super::selection::tool_input;
 use crate::event::HookEventType;
 use crate::normalize::pyre::py_strip;
+use crate::normalize::tool_input_error;
 
 /// The variable the feedback survey rules read (session_feedback_survey.py).
 pub(super) const SURVEY_ACTIVE: &str = "_gobby_feedback_survey_active";
@@ -32,7 +37,7 @@ const FACT_NAMES: [&str; 21] = [
     "has_dirty_files",
     "has_target_task_dirty_files",
     "session_owned_reviewable_paths",
-    "target_task_has_edits",
+    TARGET_TASK_EDITS,
     "terminal_validation_failure",
     "terminal_validation_failure_commands",
     "unclaimed_found_work",
@@ -43,13 +48,57 @@ pub(super) fn is_fact_name(name: &str) -> bool {
     FACT_NAMES.contains(&name)
 }
 
-/// The variables Python rewrites before every pass (hooks.py:534-557) and nothing native writes
-/// yet. A condition or template reads the stricter value here, whatever is stored or written.
-/// These values are never stored.
-pub(super) const OWED_VARIABLES: [(&str, bool); 2] = [
-    ("target_task_has_commits", false),
-    ("target_task_has_edits", true),
-];
+pub(super) const TARGET_TASK_EDITS: &str = "target_task_has_edits";
+pub(super) const TARGET_TASK_COMMITS: &str = "target_task_has_commits";
+
+/// Detached and replay passes use these defaults until supplied with a target proof.
+pub(super) const TASK_VARIABLE_DEFAULTS: [(&str, bool); 2] =
+    [(TARGET_TASK_COMMITS, false), (TARGET_TASK_EDITS, true)];
+
+/// Compute the two delivery-local task answers from the post-observer ledger.
+pub(super) async fn project_target_task(
+    context: &LifecycleContext<'_>,
+    pass: &mut dyn PassRunner,
+    data: &Map<String, Value>,
+    variables: &Map<String, Value>,
+    facts: &mut Map<String, Value>,
+) -> Result<(), DriverError> {
+    let target = task_ref(data).and_then(|task_ref| target_task_id_for_ref(variables, task_ref));
+    let edits = target_task_has_edits(variables, target.as_deref());
+    let commits = if edits
+        && context.event.event_type == HookEventType::BeforeTool
+        && matches!(context.project, PassProject::Project(_))
+        && matches!(
+            tool_identity(data).as_str(),
+            "gobby-tasks:close_task" | "gobby-tasks:de_escalate_task"
+        )
+        && let Some(task) = target.and_then(|id| Uuid::parse_str(&id).ok())
+    {
+        pass.task_commits(task).await?.unwrap_or(false)
+    } else {
+        false
+    };
+    facts.insert(TARGET_TASK_EDITS.into(), edits.into());
+    facts.insert(TARGET_TASK_COMMITS.into(), commits.into());
+    Ok(())
+}
+
+fn task_ref(data: &Map<String, Value>) -> Option<&Value> {
+    if tool_input_error(data).is_some() {
+        return None;
+    }
+    let input = tool_input(data)?;
+    let name = data
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let arguments = if is_gobby_call_tool(name) {
+        input.get("arguments")?.as_object()?
+    } else {
+        input
+    };
+    arguments.get("task_id")
+}
 
 /// Which sessions get the session feedback survey (session_feedback_survey.py:15-35).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

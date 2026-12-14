@@ -97,6 +97,10 @@ impl Rewrite<'_> {
 
         // core.py:783-788. Both admissions were proved on the original input.
         let mut facts = self.facts.clone();
+        // Target facts describe the original input. Replay keeps the conservative defaults
+        // until it can verify the target of the rewritten input.
+        facts.remove(crate::engine::eval_context::TARGET_TASK_EDITS);
+        facts.remove(crate::engine::eval_context::TARGET_TASK_COMMITS);
         facts.insert("base_merge_write".to_owned(), Value::Bool(false));
         if !self.only_launched(data) {
             facts.insert("base_merge_git_step".to_owned(), Value::Bool(false));

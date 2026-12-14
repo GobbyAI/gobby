@@ -315,7 +315,8 @@ impl NativeLifecycle {
         }
 
         // core.py:697-702.
-        let facts = eval_context::facts(&context);
+        let mut facts = eval_context::facts(&context);
+        eval_context::project_target_task(&context, pass, &data, &state.vars, &mut facts).await?;
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
