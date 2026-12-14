@@ -48,7 +48,8 @@ use crate::event::HookEvent;
 use super::native_driver::PassRunner;
 
 pub use reads::{
-    ContextConfig, ObserverReads, Read, SessionRow, TaskLink, TaskRow, VariableMutator,
+    ContextConfig, ObserverRead, ObserverReads, Read, SessionRow, TaskLink, TaskRow,
+    VariableMutator,
 };
 
 /// The observer dispatch kinds: the six ordinary observers and the dispatcher's other five.

@@ -3,12 +3,17 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use gobby_core::files_home::{FilesHomeError, held_folder::HeldFolder};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{gzip_seek::GzipReader, paths::find_supplemental_transcripts, reader::universal_line};
+use super::gzip_seek::GzipReader;
+use super::index::file_identity;
+use super::paths::{droid_parents, is_subagent_name};
+use super::reader::universal_line;
 use crate::model::SessionRow;
 
 pub const REVERSE_BLOCK_BYTES: usize = 65_536;
@@ -210,6 +215,53 @@ pub struct TranscriptRoots<'a> {
     pub archive_dir: &'a Path,
 }
 
+/// A transcript to read, and the folder held for it when a session row resolved it. With a
+/// folder, the transcript and the files beside it open by name in that folder, so every open
+/// reads what was resolved. Without one they open by path.
+#[derive(Clone, Copy)]
+pub(crate) struct TranscriptFile<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) folder: Option<&'a Arc<HeldFolder>>,
+}
+
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for TranscriptFile<'a> {
+    fn from(path: &'a P) -> Self {
+        Self {
+            path: path.as_ref(),
+            folder: None,
+        }
+    }
+}
+
+impl TranscriptFile<'_> {
+    pub(crate) fn open(self) -> io::Result<File> {
+        self.open_beside(self.path)
+    }
+
+    /// Opens `path`, a file in the transcript's own folder.
+    pub(crate) fn open_beside(self, path: &Path) -> io::Result<File> {
+        match self.folder {
+            Some(folder) => open_held(folder, path).map_err(held_error),
+            None => open_regular_io(path),
+        }
+    }
+}
+
+/// Opens the file `path` names in `folder`, whatever folder `path` itself would reach.
+fn open_held(folder: &HeldFolder, path: &Path) -> Result<File, FilesHomeError> {
+    folder.open(path.file_name().ok_or(FilesHomeError::InvalidPath)?)
+}
+
+pub(crate) fn held_error(error: FilesHomeError) -> io::Error {
+    match error {
+        FilesHomeError::Io(error) => error,
+        FilesHomeError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),
+        error => io::Error::new(io::ErrorKind::InvalidInput, error),
+    }
+}
+
+/// A session's transcript as its row resolved it. The primary's folder stays held, so
+/// [`Self::open_primary`] keeps reading that folder wherever its path leads later.
 #[derive(Debug)]
 pub struct TranscriptReference {
     pub primary: PathBuf,
@@ -217,6 +269,7 @@ pub struct TranscriptReference {
     pub archive_candidate: Option<PathBuf>,
     pub archive_mtime: Option<SystemTime>,
     pub local_machine_id: Uuid,
+    folder: Arc<HeldFolder>,
 }
 
 #[derive(Debug)]
@@ -226,6 +279,139 @@ pub enum TranscriptReferenceError {
     ForeignMachine,
     Missing,
     Unreadable(io::Error),
+}
+
+/// The transcript roots, resolved.
+struct ConfiningRoots(Vec<PathBuf>);
+
+impl ConfiningRoots {
+    /// Takes every root that is a folder. One that is itself a link is left out.
+    fn new(roots: &[PathBuf]) -> Self {
+        Self(
+            roots
+                .iter()
+                .filter_map(|root| resolve_root(root).ok().flatten())
+                .collect(),
+        )
+    }
+
+    fn confine(&self, resolved: &Path) -> Result<(), TranscriptReferenceError> {
+        if self.0.iter().any(|root| resolved.starts_with(root)) {
+            Ok(())
+        } else {
+            Err(TranscriptReferenceError::OutsideRoots)
+        }
+    }
+
+    /// Holds the folder `resolved`, a path with no link left in it, when it is inside a root.
+    fn hold(&self, resolved: &Path) -> Result<HeldFolder, TranscriptReferenceError> {
+        self.confine(resolved)?;
+        HeldFolder::hold(resolved).map_err(|error| reference_error(held_error(error)))
+    }
+}
+
+/// `root` resolved, or `None` when it names a link or no folder. Links above it are followed.
+pub(crate) fn resolve_root(root: &Path) -> io::Result<Option<PathBuf>> {
+    // Rebuilt from its components, since a trailing separator makes the stat follow a link.
+    let named = root.components().collect::<PathBuf>().symlink_metadata()?;
+    let resolved = root.canonicalize()?;
+    let same = file_identity(&named) == file_identity(&resolved.symlink_metadata()?);
+    Ok((named.is_dir() && same).then_some(resolved))
+}
+
+/// A transcript that resolved inside a transcript root, its folder held.
+pub(crate) struct ConfinedPrimary {
+    path: PathBuf,
+    roots: ConfiningRoots,
+    folder: Arc<HeldFolder>,
+}
+
+impl ConfinedPrimary {
+    pub(crate) fn new(path: PathBuf, roots: &[PathBuf]) -> Result<Self, TranscriptReferenceError> {
+        let roots = ConfiningRoots::new(roots);
+        roots.confine(&resolve_path(&path)?)?;
+        let folder = Arc::new(roots.hold(&resolve_parent(&path)?)?);
+        Ok(Self {
+            path,
+            roots,
+            folder,
+        })
+    }
+
+    pub(crate) fn file(&self) -> TranscriptFile<'_> {
+        TranscriptFile {
+            path: &self.path,
+            folder: Some(&self.folder),
+        }
+    }
+
+    pub(crate) fn open(&self) -> Result<File, TranscriptReferenceError> {
+        self.file().open().map_err(reference_error)
+    }
+
+    /// Whether the name is a regular file with one link. One that cannot be read still is.
+    pub(crate) fn is_live(&self) -> bool {
+        self.file().open().map_or_else(
+            |error| {
+                !matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                )
+            },
+            |_| true,
+        )
+    }
+
+    /// The primary's supplementals, found through its held folder and confined to the same
+    /// roots.
+    fn supplementals(&self, source: &str) -> Result<Vec<PathBuf>, TranscriptReferenceError> {
+        if self.path.extension().is_none_or(|suffix| suffix != "jsonl") {
+            return Ok(Vec::new());
+        }
+        match source {
+            "claude" => self.subagents(),
+            "droid" => Ok(droid_parents(self.file()).unwrap_or_default()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn subagents(&self) -> Result<Vec<PathBuf>, TranscriptReferenceError> {
+        let session = self.path.with_extension("");
+        let directory = session.join("subagents");
+        let held = session
+            .file_name()
+            .ok_or(FilesHomeError::InvalidPath)
+            .and_then(|name| self.folder.folder(name))
+            .and_then(|session| session.folder("subagents".as_ref()));
+        let folder = match held {
+            Ok(folder) => folder,
+            // A linked folder is read where it leads, when that is inside a root.
+            Err(FilesHomeError::Symlink) => {
+                let Ok(resolved) = directory.canonicalize() else {
+                    return Ok(Vec::new());
+                };
+                match self.roots.hold(&resolved) {
+                    Ok(folder) => folder,
+                    Err(error @ TranscriptReferenceError::OutsideRoots) => return Err(error),
+                    Err(_) => return Ok(Vec::new()),
+                }
+            }
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut names = folder.names().unwrap_or_default();
+        names.retain(|name| is_subagent_name(name));
+        names.sort_unstable();
+        names
+            .into_iter()
+            .map(|name| {
+                let path = directory.join(&name);
+                if let Err(FilesHomeError::Symlink) = folder.open(&name) {
+                    self.roots.confine(&resolve_path(&path)?)?;
+                }
+                Ok(path)
+            })
+            .collect()
+    }
 }
 
 impl TranscriptReference {
@@ -247,25 +433,9 @@ impl TranscriptReference {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => return Err(TranscriptReferenceError::NoTranscript),
         };
-        let resolved_roots = roots
-            .transcript_roots
-            .iter()
-            .filter_map(|root| root.canonicalize().ok())
-            .collect::<Vec<_>>();
-        let confine = |path: &Path| {
-            let resolved = resolve_path(path)?;
-            if resolved_roots.iter().any(|root| resolved.starts_with(root)) {
-                Ok(())
-            } else {
-                Err(TranscriptReferenceError::OutsideRoots)
-            }
-        };
-        // Supplemental discovery reads the primary, so the primary is confined first.
-        confine(&primary)?;
-        let supplementals = find_supplemental_transcripts(&row.source, &primary);
-        for path in &supplementals {
-            confine(path)?;
-        }
+        let confined = ConfinedPrimary::new(primary, roots.transcript_roots)?;
+        let supplementals = confined.supplementals(&row.source)?;
+        let primary = confined.path;
         let archive_candidate =
             archive_file_name(&row.external_id).map(|name| roots.archive_dir.join(name));
         let archive_mtime = match archive_candidate.as_deref().map(std::fs::symlink_metadata) {
@@ -285,11 +455,29 @@ impl TranscriptReference {
             archive_candidate,
             archive_mtime,
             local_machine_id,
+            folder: confined.folder,
         })
     }
 
+    fn file(&self) -> TranscriptFile<'_> {
+        TranscriptFile {
+            path: &self.primary,
+            folder: Some(&self.folder),
+        }
+    }
+
+    /// The live transcript, or `None` when its name is absent, a link or not a regular file.
+    pub(crate) fn live(&self) -> io::Result<Option<TranscriptFile<'_>>> {
+        match open_held(&self.folder, &self.primary) {
+            Ok(_) => Ok(Some(self.file())),
+            Err(FilesHomeError::Symlink | FilesHomeError::NotRegular) => Ok(None),
+            Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(held_error(error)),
+        }
+    }
+
     pub fn open_primary(&self) -> Result<File, TranscriptReferenceError> {
-        open_regular(&self.primary)
+        self.file().open().map_err(reference_error)
     }
 
     pub fn open_archive(&self) -> Result<File, TranscriptReferenceError> {
@@ -312,21 +500,23 @@ fn resolve_path(path: &Path) -> Result<PathBuf, TranscriptReferenceError> {
     if path.symlink_metadata().is_ok() {
         return Err(TranscriptReferenceError::OutsideRoots);
     }
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+    let Some(name) = path.file_name() else {
         return Err(TranscriptReferenceError::OutsideRoots);
     };
+    Ok(resolve_parent(path)?.join(name))
+}
+
+/// Resolve links in the folder that holds `path`.
+fn resolve_parent(path: &Path) -> Result<PathBuf, TranscriptReferenceError> {
+    let parent = path
+        .parent()
+        .ok_or(TranscriptReferenceError::OutsideRoots)?;
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")
     } else {
         parent
     };
-    match parent.canonicalize() {
-        Ok(resolved) => Ok(resolved.join(name)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Err(TranscriptReferenceError::Missing)
-        }
-        Err(error) => Err(TranscriptReferenceError::Unreadable(error)),
-    }
+    parent.canonicalize().map_err(reference_error)
 }
 
 /// The archive file name for a session, when its external id names one file.
@@ -343,10 +533,14 @@ pub(crate) fn regular_file_metadata(path: &Path) -> Option<Metadata> {
 
 /// Open a file for reading and admit it only when the handle is a regular file.
 pub(crate) fn open_regular(path: &Path) -> Result<File, TranscriptReferenceError> {
-    open_regular_io(path).map_err(|error| match error.kind() {
+    open_regular_io(path).map_err(reference_error)
+}
+
+fn reference_error(error: io::Error) -> TranscriptReferenceError {
+    match error.kind() {
         io::ErrorKind::NotFound => TranscriptReferenceError::Missing,
         _ => TranscriptReferenceError::Unreadable(error),
-    })
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -399,3 +593,6 @@ fn not_regular() -> io::Error {
         "transcript is not a regular file",
     )
 }
+
+#[cfg(all(test, unix))]
+mod tests;

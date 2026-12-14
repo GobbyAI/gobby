@@ -71,6 +71,7 @@ pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
         || dirty_paths::claims(parts)
         || terminal_binding::claims(parts)
         || transcripts::claims(parts)
+        || session_artifacts::claims(parts)
         || crate::messages::claims(parts)
 }
 

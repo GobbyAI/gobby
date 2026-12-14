@@ -6,6 +6,7 @@ use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
+use gobby_tasks::detail::{ReadError, read_rule_task};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -15,6 +16,7 @@ use super::{BlockAuditRow, ClaimMerge, DriverError, DriverStore, ProjectRecord, 
 pub struct HubDriverStore<'p> {
     pool: &'p Pool,
     machine_id: Option<Uuid>,
+    task_commit_presence_bound: bool,
 }
 
 impl<'p> HubDriverStore<'p> {
@@ -22,7 +24,14 @@ impl<'p> HubDriverStore<'p> {
         Self {
             pool,
             machine_id: None,
+            task_commit_presence_bound: false,
         }
+    }
+
+    /// Bind the task-commit read for callers that explicitly enable it.
+    pub fn with_task_commit_presence(mut self) -> Self {
+        self.task_commit_presence_bound = true;
+        self
     }
 
     /// Name the machine whose checkout roots the project read returns. Without one, no project
@@ -149,6 +158,32 @@ const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, ev
 impl DriverStore for HubDriverStore<'_> {
     fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
         Box::pin(project::read(self.pool, self.machine_id, project_id))
+    }
+
+    fn target_task_commit_presence(
+        &self,
+        project_id: Uuid,
+        task_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        Box::pin(async move {
+            if !self.task_commit_presence_bound {
+                return Ok(None);
+            }
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            let task = read_rule_task(&client, &task_id.to_string(), Some(project_id))
+                .await
+                .map_err(|error| match error {
+                    ReadError::Database(error) => {
+                        statement_error(error.code().map(|code| code.code()))
+                    }
+                    _ => DriverError::SeamUnavailable,
+                })?;
+            Ok(task.map(|task| task.has_linked_commits))
+        })
     }
 
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {

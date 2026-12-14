@@ -2,7 +2,7 @@
 //! groups, bounded per call and resumed through an opaque cursor.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
@@ -120,12 +120,13 @@ impl Search {
             return Ok(Err(error));
         }
         let (host, config) = transcripts.host().ok_or_else(|| failed(NO_READER))?;
-        let archive = host.archive_root(config.as_ref());
+        let config = config.as_ref();
+        let (live, archive) = (host.transcript_roots(config), host.archive_root(config));
         let query = self.query.clone();
         let remaining = self.limit.saturating_sub(self.results.len());
         let budget = self.budget;
         let scanned = host
-            .blocking(move || scan(&row, &archive, start, budget, &query, remaining))
+            .blocking(move || scan(&row, &live, &archive, start, budget, &query, remaining))
             .await
             .map_err(failed)?;
         match scanned {
@@ -154,6 +155,7 @@ impl Search {
 /// Page one snapshot's groups head first from `start` within `budget`, matching each.
 fn scan(
     row: &SessionRow,
+    live: &[PathBuf],
     archive: &Path,
     start: usize,
     budget: usize,
@@ -165,7 +167,7 @@ fn scan(
         budget,
         resume: None,
     };
-    let Some(snapshot) = Snapshot::open(row, archive)? else {
+    let Some(snapshot) = Snapshot::open(row, live, archive)? else {
         return Ok(scanned);
     };
     let session = row.id.to_string();

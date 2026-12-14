@@ -7,7 +7,8 @@
 use serde_json::{Map, Value};
 
 use super::mcp_skills::instruction_identity;
-use super::{ObserverReads, Read, TaskRow};
+use super::reads::ReadDeadline;
+use super::{ObserverRead, ObserverReads, TaskRow};
 use crate::normalize::pyre::{py_strip, py_word_char};
 
 const UNRESOLVABLE: &str = "unresolvable_claimed_task_extra_skills";
@@ -20,7 +21,7 @@ pub(super) async fn refresh(
     reads: &dyn ObserverReads,
     variables: &Map<String, Value>,
     claimed: Option<&Value>,
-) -> Map<String, Value> {
+) -> Result<Map<String, Value>, ReadDeadline> {
     let declared = reads.tdd_skill();
     let mut extras: Vec<String> = Vec::new();
     let mut requires_tdd = false;
@@ -28,7 +29,7 @@ pub(super) async fn refresh(
     let claimed = claimed.and_then(Value::as_object);
     for task_id in claimed.into_iter().flat_map(Map::keys) {
         // `_load_task` (:127-142) logs a task that is gone or a store raise, and skips it.
-        let Read::Available(task) = reads.task(task_id).await else {
+        let ObserverRead::Available(task) = reads.task(task_id).await.check_deadline()? else {
             continue;
         };
         let skills = string_list(task.additional_skills.as_ref());
@@ -57,7 +58,7 @@ pub(super) async fn refresh(
     merge.insert(UNRESOLVABLE.into(), unresolvable.into());
     merge.insert("claimed_task_requires_tdd".into(), requires_tdd.into());
     merge.insert("claimed_task_is_source_work".into(), is_source_work.into());
-    merge
+    Ok(merge)
 }
 
 /// `task_requires_tdd` (:36-51).
