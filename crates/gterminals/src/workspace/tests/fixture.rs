@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -19,7 +20,7 @@ const SEED_LAYOUT: &str =
 
 pub(super) struct Fixture {
     schema: Schema,
-    pub pool: Pool,
+    pub pool: Arc<Pool>,
 }
 
 struct Schema {
@@ -86,11 +87,15 @@ impl Fixture {
             setup.batch_execute(&format!(
                 "GRANT USAGE ON SCHEMA {} TO gobby_daemon_runtime;
                  GRANT UPDATE ON machines TO gobby_daemon_runtime;
-                 GRANT SELECT ON machines, projects, worktrees, terminals TO gobby_daemon_runtime;",
+                 GRANT SELECT ON machines, projects, worktrees, terminals TO gobby_daemon_runtime;
+                 GRANT UPDATE (unresolved_writes, updated_at) ON terminals TO gobby_daemon_runtime;",
                 schema.name,
             ))?;
             setup.commit()?;
-            Ok(Self { schema, pool })
+            Ok(Self {
+                schema,
+                pool: Arc::new(pool),
+            })
         })
         .await?
     }

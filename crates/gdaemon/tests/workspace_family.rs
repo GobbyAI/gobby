@@ -662,7 +662,7 @@ async fn workspace_mcp_principal_matrix_fails_closed() {
         ),
         (
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::unbound(),
             }),
             None,
             Some("operator"),
@@ -670,9 +670,7 @@ async fn workspace_mcp_principal_matrix_fails_closed() {
         ),
         (
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Bound {
-                    user_id: Some(USER.into()),
-                },
+                launcher: LauncherScope::bound(Some(USER.into())),
             }),
             Some(SESSION),
             Some(SESSION),
@@ -680,7 +678,7 @@ async fn workspace_mcp_principal_matrix_fails_closed() {
         ),
         (
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Bound { user_id: None },
+                launcher: LauncherScope::bound(None),
             }),
             None,
             Some("operator"),

@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::repository::{self as terminals, State, Terminal};
+use crate::write::Coordinator;
+use crate::write::verified_submit::{ComposerProbe, VerifiedSubmitOutcome};
 
 use super::{model, repository};
 
@@ -124,6 +126,20 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
             ));
         }
         Ok(terminal)
+    }
+
+    /// Submits text for a pane after the caller's terminal admission check.
+    pub async fn submit_text(
+        &self,
+        pane: &str,
+        _text: &str,
+        _idempotency_key: &str,
+        _coordinator: &Coordinator,
+        _probe: &dyn ComposerProbe,
+        admits: impl AsyncFn(&Terminal) -> bool,
+    ) -> Result<VerifiedSubmitOutcome, PaneIoError> {
+        self.terminal(pane, admits).await?;
+        Err(PaneIoError::new("terminal_failed", "Pane write failed"))
     }
 
     pub async fn read(

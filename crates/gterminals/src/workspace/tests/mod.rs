@@ -2,6 +2,7 @@ mod arrangement;
 mod fixture;
 mod lifecycle;
 mod pane_io;
+mod pane_submit;
 
 use anyhow::Context;
 use gobby_core::postgres_pool::Pool;
