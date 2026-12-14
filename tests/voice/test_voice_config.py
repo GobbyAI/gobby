@@ -14,8 +14,7 @@ class TestVoiceConfig:
     def test_defaults(self):
         config = VoiceConfig()
         assert config.enabled is False
-        assert config.tts_provider == "chatterbox"
-        assert config.tts_chatterbox_max_generation_tokens == 1000
+        assert config.tts_provider == "crane"
         assert config.tts_clause_max_chars == 180
         assert config.tts_reference_text is None
         assert config.stt_enabled is True
@@ -30,12 +29,10 @@ class TestVoiceConfig:
         config = VoiceConfig(
             enabled=True,
             whisper_model_size="small",
-            tts_chatterbox_max_generation_tokens=144,
             tts_clause_max_chars=220,
         )
         assert config.enabled is True
         assert config.whisper_model_size == "small"
-        assert config.tts_chatterbox_max_generation_tokens == 144
         assert config.tts_clause_max_chars == 220
 
     def test_stt_only(self):
@@ -59,13 +56,11 @@ class TestVoiceConfig:
             voice={
                 "enabled": True,
                 "whisper_model_size": "medium",
-                "tts_chatterbox_max_generation_tokens": 144,
                 "tts_clause_max_chars": 220,
             }
         )
         assert config.voice.enabled is True
         assert config.voice.whisper_model_size == "medium"
-        assert config.voice.tts_chatterbox_max_generation_tokens == 144
         assert config.voice.tts_clause_max_chars == 220
 
     @pytest.mark.parametrize(
@@ -205,11 +200,6 @@ class TestVoiceConfig:
         with pytest.raises(ValidationError, match=match):
             VoiceConfig(openai_compatible_audio=bindings)
 
-    @pytest.mark.parametrize("value", [0, 1001])
-    def test_generation_token_bounds_validation(self, value: int):
-        with pytest.raises(ValidationError):
-            VoiceConfig(tts_chatterbox_max_generation_tokens=value)
-
     @pytest.mark.parametrize("value", [79, 401])
     def test_clause_max_chars_bounds_validation(self, value: int):
         with pytest.raises(ValidationError):
@@ -219,9 +209,3 @@ class TestVoiceConfig:
     def test_transcription_timeout_bounds_validation(self, value: float):
         with pytest.raises(ValidationError):
             VoiceConfig(transcription_timeout_seconds=value)
-
-    def test_mps_memory_limit_default_and_bounds(self):
-        assert VoiceConfig().tts_mps_memory_limit_gb == 12.0
-        assert VoiceConfig(tts_mps_memory_limit_gb=4.0).tts_mps_memory_limit_gb == 4.0
-        with pytest.raises(ValidationError):
-            VoiceConfig(tts_mps_memory_limit_gb=0.0)

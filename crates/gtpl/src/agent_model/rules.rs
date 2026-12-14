@@ -51,20 +51,25 @@ pub(super) fn pre(pre: ModelPre, data: &mut Map<String, Value>) -> Result<(), St
     match pre {
         ModelPre::AgentBody => {
             reject_legacy_keys(data)?;
-            for field in ["checkout_mode", "provider"] {
-                if let Some(value) = data.get_mut(field)
-                    && value.as_str() == Some("")
-                {
-                    *value = Value::from("inherit");
-                }
-            }
-            if let Some(value) = data.get_mut("surfaces")
-                && value.as_str() == Some("")
-            {
-                *value = Value::from(vec!["spawn"]);
-            }
+            replace_empty_strings(data);
             Ok(())
         }
+    }
+}
+
+/// `normalize_empty_strings` (agent_models.py:159-170).
+pub(super) fn replace_empty_strings(data: &mut Map<String, Value>) {
+    for field in ["checkout_mode", "provider"] {
+        if let Some(value) = data.get_mut(field)
+            && value.as_str() == Some("")
+        {
+            *value = Value::from("inherit");
+        }
+    }
+    if let Some(value) = data.get_mut("surfaces")
+        && value.as_str() == Some("")
+    {
+        *value = Value::from(vec!["spawn"]);
     }
 }
 

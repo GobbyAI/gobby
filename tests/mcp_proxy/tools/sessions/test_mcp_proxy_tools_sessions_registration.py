@@ -11,6 +11,7 @@ from gobby.mcp_proxy.registries import setup_internal_registries
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 from gobby.mcp_proxy.tools.sessions import create_session_messages_registry
 from gobby.runner_init.helpers import ensure_machine_identity
+from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.machines import MachineNotRegisteredError
 from gobby.storage.sessions import SessionManager
 from gobby.storage.sessions._update_sentinel import UNSET
@@ -52,6 +53,17 @@ def test_sessions_registry_keeps_memory_resolver_out_of_handoff_dispatch() -> No
 
 
 pytestmark = pytest.mark.unit
+
+
+def test_only_terminal_registrations_declare_terminal_control(temp_db: HubDatabase) -> None:
+    registry = create_session_messages_registry(session_manager=SessionManager(temp_db), db=temp_db)
+    flagged = set()
+    for entry in registry.list_tools():
+        tool = registry.get_tool_metadata(entry["name"])
+        assert tool is not None
+        if tool.terminal_control:
+            flagged.add(tool.name)
+    assert flagged == {"send_keys", "capture_output"}
 
 
 def _make_registry(

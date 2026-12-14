@@ -1,0 +1,40 @@
+{"ledger_key":"HTTP GET /api/admin/config","cases":["obs_admin_config_none","obs_admin_config_operator"]}
+{"ledger_key":"HTTP GET /api/admin/metrics","cases":["obs_admin_metrics_metrics_off","obs_admin_metrics_none","obs_admin_metrics_operator","obs_admin_metrics_prometheus_off"]}
+{"ledger_key":"HTTP GET /api/admin/stats","cases":["obs_admin_stats_days_out_of_range","obs_admin_stats_none","obs_admin_stats_project","obs_gap_admin_stats"]}
+{"ledger_key":"HTTP GET /api/admin/status","cases":["obs_admin_status_invalid_bearer_garbage","obs_admin_status_none","obs_admin_status_operator"]}
+{"ledger_key":"HTTP GET /api/admin/tokens/timeseries","cases":["obs_gap_tokens_timeseries","obs_tokens_timeseries_bad_granularity","obs_tokens_timeseries_half_hour","obs_tokens_timeseries_hourly","obs_tokens_timeseries_none"]}
+{"ledger_key":"HTTP GET /api/admin/usage","cases":["obs_gap_usage","obs_usage_fallback_malformed_project","obs_usage_hours_out_of_range","obs_usage_none","obs_usage_project"]}
+{"ledger_key":"HTTP GET /api/admin/usage/ledger","cases":["obs_gap_ledger_agent_refused","obs_gap_ledger_unverified","obs_usage_ledger_both_scopes","obs_usage_ledger_browser_foreign_session","obs_usage_ledger_browser_foreign_task","obs_usage_ledger_browser_own_session","obs_usage_ledger_malformed_cursor","obs_usage_ledger_no_scope","obs_usage_ledger_none","obs_usage_ledger_scoped_foreign_session","obs_usage_ledger_scoped_own_session","obs_usage_ledger_session","obs_usage_ledger_session_not_uuid","obs_usage_ledger_session_paged","obs_usage_ledger_session_ref_operator","obs_usage_ledger_task"]}
+{"ledger_key":"HTTP GET /api/feedback/entries","cases":["obs_gap_feedback_entries","obs_mcp_feedback_entries_bad_kind","obs_mcp_feedback_entries_bad_limit","obs_mcp_feedback_entries_filtered","obs_mcp_feedback_entries_none","obs_mcp_feedback_entries_seeded"]}
+{"ledger_key":"HTTP GET /api/feedback/review/latest","cases":["obs_gap_feedback_latest","obs_mcp_feedback_latest_empty","obs_mcp_feedback_latest_none","obs_mcp_feedback_latest_seeded"]}
+{"ledger_key":"HTTP GET /api/feedback/review/{run_id}","cases":["obs_gap_feedback_run","obs_mcp_feedback_run_by_id","obs_mcp_feedback_run_none","obs_mcp_feedback_run_unknown"]}
+{"ledger_key":"HTTP GET /api/feedback/review/{run_id}/observations","cases":["obs_gap_feedback_observations","obs_mcp_feedback_observations_bad_limit","obs_mcp_feedback_observations_first_page","obs_mcp_feedback_observations_last_page","obs_mcp_feedback_observations_none","obs_mcp_feedback_observations_unknown_run"]}
+{"ledger_key":"HTTP GET /api/feedback/review/{run_id}/results","cases":["obs_gap_feedback_results","obs_mcp_feedback_results_completed","obs_mcp_feedback_results_none","obs_mcp_feedback_results_partial","obs_mcp_feedback_results_unknown_run"]}
+{"ledger_key":"HTTP GET /api/feedback/runs","cases":["obs_gap_feedback_runs","obs_mcp_feedback_runs_bad_limit","obs_mcp_feedback_runs_none","obs_mcp_feedback_runs_seeded"]}
+{"ledger_key":"HTTP GET /api/feedback/status","cases":["obs_gap_feedback_status","obs_mcp_feedback_status_none","obs_mcp_feedback_status_seeded"]}
+{"ledger_key":"HTTP GET /api/metrics/current","cases":["obs_gap_current","obs_metrics_current_none","obs_metrics_current_operator"]}
+{"ledger_key":"HTTP GET /api/metrics/snapshots","cases":["obs_gap_snapshots","obs_metrics_snapshots_hours_zero","obs_metrics_snapshots_limit_over","obs_metrics_snapshots_none","obs_metrics_snapshots_oldest"]}
+{"ledger_key":"HTTP GET /api/observations/unmodeled","cases":["obs_observations_limit_zero","obs_observations_none","obs_observations_source","obs_observations_source_kind"]}
+{"ledger_key":"HTTP GET /api/traces","cases":["obs_gap_traces_list","obs_traces_by_session","obs_traces_empty","obs_traces_limit_zero","obs_traces_list","obs_traces_list_error_status","obs_traces_list_project","obs_traces_none"]}
+{"ledger_key":"HTTP GET /api/traces/{trace_id}","cases":["obs_gap_traces_detail","obs_trace_detail","obs_trace_missing","obs_trace_none"]}
+{"ledger_key":"HTTP POST /api/feedback/review","cases":["obs_gap_feedback_post","obs_mcp_feedback_review_dry_run_prompt_missing","obs_mcp_feedback_review_dry_run_reviewer_unset","obs_mcp_feedback_review_no_rows","obs_mcp_feedback_review_none","obs_mcp_feedback_review_prompt_missing","obs_mcp_feedback_review_reviewer_unset","obs_mcp_feedback_review_run_in_progress"]}
+{"ledger_key":"MCP HTTP gobby:status","cases":["obs_mcp_status_operator"]}
+{"ledger_key":"MCP gobby-feedback:get_review_observations","cases":["obs_gap_feedback_get_review_observations","obs_mcp_feedback_tool_observations_seeded","obs_mcp_feedback_tool_observations_unknown_run"]}
+{"ledger_key":"MCP gobby-feedback:get_review_results","cases":["obs_gap_feedback_get_review_results","obs_mcp_feedback_tool_results_completed","obs_mcp_feedback_tool_results_partial"]}
+{"ledger_key":"MCP gobby-feedback:submit_review","cases":["obs_gap_feedback_submit_review","obs_mcp_feedback_tool_submit_no_session","obs_mcp_feedback_tool_submit_unknown_run"]}
+{"ledger_key":"MCP gobby-hub:hub_stats","cases":["obs_hub_stats_operator","obs_hub_stats_unknown_argument"]}
+{"ledger_key":"MCP gobby-metrics:cleanup_old_metrics","cases":["obs_mcp_metrics_cleanup_old_metrics","obs_mcp_metrics_cleanup_old_metrics_zero_days"]}
+{"ledger_key":"MCP gobby-metrics:get_failing_tools","cases":["obs_gap_get_failing_tools","obs_mcp_metrics_failing_tools_threshold","obs_mcp_metrics_failing_tools_unknown_argument"]}
+{"ledger_key":"MCP gobby-metrics:get_metrics_timeseries","cases":["obs_gap_get_metrics_timeseries","obs_mcp_metrics_timeseries_bad_argument","obs_mcp_metrics_timeseries_rule_blocks","obs_mcp_metrics_timeseries_tool_calls"]}
+{"ledger_key":"MCP gobby-metrics:get_provider_capacity","cases":["obs_mcp_metrics_provider_capacity_missing_provider","obs_mcp_metrics_provider_capacity_unknown"]}
+{"ledger_key":"MCP gobby-metrics:get_retention_stats","cases":["obs_mcp_metrics_retention_stats_empty","obs_mcp_metrics_retention_stats_seeded","obs_mcp_metrics_retention_stats_unknown_argument"]}
+{"ledger_key":"MCP gobby-metrics:get_rule_metrics","cases":["obs_gap_get_rule_metrics","obs_mcp_metrics_rule_metrics_session","obs_mcp_metrics_rule_metrics_unknown_argument"]}
+{"ledger_key":"MCP gobby-metrics:get_session_tools","cases":["obs_gap_get_session_tools","obs_mcp_metrics_session_tools_missing_session","obs_mcp_metrics_session_tools_seeded"]}
+{"ledger_key":"MCP gobby-metrics:get_skill_metrics","cases":["obs_gap_get_skill_metrics","obs_mcp_metrics_skill_metrics_session","obs_mcp_metrics_skill_metrics_unknown_argument"]}
+{"ledger_key":"MCP gobby-metrics:get_tool_metrics","cases":["obs_gap_get_tool_metrics","obs_mcp_metrics_tool_metrics_project","obs_mcp_metrics_tool_metrics_unknown_argument"]}
+{"ledger_key":"MCP gobby-metrics:get_tool_success_rate","cases":["obs_gap_get_tool_success_rate","obs_mcp_metrics_success_rate_hit","obs_mcp_metrics_success_rate_miss","obs_mcp_metrics_success_rate_no_project","obs_mcp_metrics_success_rate_unknown_argument"]}
+{"ledger_key":"MCP gobby-metrics:get_top_tools","cases":["obs_gap_get_top_tools","obs_mcp_metrics_top_tools_by_success","obs_mcp_metrics_top_tools_unknown_argument"]}
+{"ledger_key":"MCP gobby-metrics:get_usage_ledger","cases":["obs_mcp_metrics_usage_ledger_bad_cursor","obs_mcp_metrics_usage_ledger_both_refs","obs_mcp_metrics_usage_ledger_foreign_session","obs_mcp_metrics_usage_ledger_no_project","obs_mcp_metrics_usage_ledger_session"]}
+{"ledger_key":"MCP gobby-metrics:get_usage_report","cases":["obs_mcp_metrics_usage_report_seeded","obs_mcp_metrics_usage_report_unknown_argument"]}
+{"ledger_key":"MCP gobby-metrics:reset_metrics","cases":["obs_mcp_metrics_reset_metrics_by_tool","obs_mcp_metrics_reset_metrics_no_filter","obs_mcp_metrics_reset_metrics_no_project","obs_mcp_metrics_reset_metrics_project_argument"]}
+{"ledger_key":"MCP gobby-metrics:reset_tool_metrics","cases":["obs_mcp_metrics_reset_tool_metrics_no_project","obs_mcp_metrics_reset_tool_metrics_project_wide"]}

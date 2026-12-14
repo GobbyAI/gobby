@@ -115,16 +115,29 @@ impl LineError {
 pub(crate) fn detail(errors: &[LineError]) -> String {
     errors
         .iter()
-        .map(|error| {
-            if error.loc.is_empty() {
-                error.kind.to_string()
-            } else {
-                let path: Vec<String> = error.loc.iter().map(Loc::to_string).collect();
-                format!("{}: {}", path.join("."), error.kind)
-            }
+        .map(|error| match location(error) {
+            Some(path) => format!("{path}: {}", error.kind),
+            None => error.kind.to_string(),
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// Each error apart: its dotted location, empty for a root error, and its message.
+pub(crate) fn located(errors: &[LineError]) -> Vec<(String, String)> {
+    errors
+        .iter()
+        .map(|error| (location(error).unwrap_or_default(), error.kind.to_string()))
+        .collect()
+}
+
+/// The dotted location, or `None` for a root error. A non-root location can still print
+/// empty, as a `""` dict key.
+fn location(error: &LineError) -> Option<String> {
+    (!error.loc.is_empty()).then(|| {
+        let path: Vec<String> = error.loc.iter().map(Loc::to_string).collect();
+        path.join(".")
+    })
 }
 
 /// pydantic-core's expected list: each value's repr, `", "` between them and `" or "`

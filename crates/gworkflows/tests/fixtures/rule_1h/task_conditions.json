@@ -1,0 +1,910 @@
+[
+  {
+    "label": "no_commits_integer",
+    "name": "task_has_no_commits",
+    "positional": [
+      17
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "task",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "no_commits_bool",
+    "name": "task_has_no_commits",
+    "positional": [
+      true
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "#True"
+      ]
+    ]
+  },
+  {
+    "label": "no_commits_list",
+    "name": "task_has_no_commits",
+    "positional": [
+      [
+        "#17"
+      ]
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "['#17']"
+      ]
+    ]
+  },
+  {
+    "label": "no_commits_linked",
+    "name": "task_has_no_commits",
+    "positional": [
+      "linked"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "linked"
+      ]
+    ]
+  },
+  {
+    "label": "no_commits_empty",
+    "name": "task_has_no_commits",
+    "positional": [
+      ""
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "no_commits_missing",
+    "name": "task_has_no_commits",
+    "positional": [
+      "missing"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "missing"
+      ]
+    ]
+  },
+  {
+    "label": "no_commits_error",
+    "name": "task_has_no_commits",
+    "positional": [
+      "unavailable"
+    ],
+    "keywords": [],
+    "python": {
+      "error": "ReadError"
+    },
+    "calls": [
+      [
+        "task",
+        "unavailable"
+      ]
+    ]
+  },
+  {
+    "label": "no_commits_arity",
+    "name": "task_has_no_commits",
+    "positional": [
+      17,
+      "extra"
+    ],
+    "keywords": [],
+    "python": {
+      "error": "TypeError"
+    },
+    "calls": []
+  },
+  {
+    "label": "all_labels_skip_none",
+    "name": "all_tasks_have_label",
+    "positional": [
+      [
+        17,
+        null,
+        "linked"
+      ],
+      "Ready"
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "task",
+        "#17"
+      ],
+      [
+        "task",
+        "linked"
+      ]
+    ]
+  },
+  {
+    "label": "all_labels_dict_keys",
+    "name": "all_tasks_have_label",
+    "positional": [
+      {
+        "#17": 1
+      },
+      "Ready"
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "task",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "all_labels_float_ref",
+    "name": "all_tasks_have_label",
+    "positional": [
+      1.5,
+      "Ready"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "all_labels_nontext_label",
+    "name": "all_tasks_have_label",
+    "positional": [
+      17,
+      5
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "all_labels_exact",
+    "name": "all_tasks_have_label",
+    "positional": [],
+    "keywords": [
+      [
+        "label",
+        "ready"
+      ],
+      [
+        "task_id_or_ids",
+        [
+          17
+        ]
+      ]
+    ],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "all_labels_empty",
+    "name": "all_tasks_have_label",
+    "positional": [
+      [],
+      "Ready"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "all_labels_empty_label",
+    "name": "all_tasks_have_label",
+    "positional": [
+      17,
+      ""
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "all_labels_missing",
+    "name": "all_tasks_have_label",
+    "positional": [
+      [
+        "missing",
+        "unavailable"
+      ],
+      "Ready"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "missing"
+      ]
+    ]
+  },
+  {
+    "label": "all_labels_error",
+    "name": "all_tasks_have_label",
+    "positional": [
+      [
+        17,
+        "unavailable"
+      ],
+      "Ready"
+    ],
+    "keywords": [],
+    "python": {
+      "error": "ReadError"
+    },
+    "calls": [
+      [
+        "task",
+        "#17"
+      ],
+      [
+        "task",
+        "unavailable"
+      ]
+    ]
+  },
+  {
+    "label": "all_labels_arity",
+    "name": "all_tasks_have_label",
+    "positional": [
+      17
+    ],
+    "keywords": [],
+    "python": {
+      "error": "TypeError"
+    },
+    "calls": []
+  },
+  {
+    "label": "human_review_escalated",
+    "name": "task_needs_human_review",
+    "positional": [
+      "review"
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "task",
+        "review"
+      ]
+    ]
+  },
+  {
+    "label": "human_review_open",
+    "name": "task_needs_human_review",
+    "positional": [
+      17
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "human_review_empty",
+    "name": "task_needs_human_review",
+    "positional": [
+      null
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "human_review_missing",
+    "name": "task_needs_human_review",
+    "positional": [
+      "missing"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "missing"
+      ]
+    ]
+  },
+  {
+    "label": "human_review_error",
+    "name": "task_needs_human_review",
+    "positional": [
+      "unavailable"
+    ],
+    "keywords": [],
+    "python": {
+      "error": "ReadError"
+    },
+    "calls": [
+      [
+        "task",
+        "unavailable"
+      ]
+    ]
+  },
+  {
+    "label": "human_review_arity",
+    "name": "task_needs_human_review",
+    "positional": [],
+    "keywords": [],
+    "python": {
+      "error": "TypeError"
+    },
+    "calls": []
+  },
+  {
+    "label": "state_trimmed",
+    "name": "task_state_in",
+    "positional": [
+      "review",
+      " open ",
+      null,
+      " ESCALATED "
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "task",
+        "review"
+      ]
+    ]
+  },
+  {
+    "label": "state_empty",
+    "name": "task_state_in",
+    "positional": [
+      "",
+      "open"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "state_missing",
+    "name": "task_state_in",
+    "positional": [
+      "missing",
+      "open"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "missing"
+      ]
+    ]
+  },
+  {
+    "label": "state_error",
+    "name": "task_state_in",
+    "positional": [
+      "unavailable",
+      "open"
+    ],
+    "keywords": [],
+    "python": {
+      "error": "ReadError"
+    },
+    "calls": [
+      [
+        "task",
+        "unavailable"
+      ]
+    ]
+  },
+  {
+    "label": "state_no_values",
+    "name": "task_state_in",
+    "positional": [
+      17
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "state_nontext_value",
+    "name": "task_state_in",
+    "positional": [
+      17,
+      null
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "state_arity",
+    "name": "task_state_in",
+    "positional": [],
+    "keywords": [],
+    "python": {
+      "error": "TypeError"
+    },
+    "calls": []
+  },
+  {
+    "label": "type_trimmed_after_miss",
+    "name": "task_type_in",
+    "positional": [
+      [
+        "missing",
+        null,
+        17
+      ],
+      " BUG ",
+      null
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "task",
+        "missing"
+      ],
+      [
+        "task",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "type_empty",
+    "name": "task_type_in",
+    "positional": [
+      [],
+      "bug"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "type_missing",
+    "name": "task_type_in",
+    "positional": [
+      "missing",
+      "bug"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "task",
+        "missing"
+      ]
+    ]
+  },
+  {
+    "label": "type_error",
+    "name": "task_type_in",
+    "positional": [
+      [
+        "unavailable",
+        17
+      ],
+      "bug"
+    ],
+    "keywords": [],
+    "python": {
+      "error": "ReadError"
+    },
+    "calls": [
+      [
+        "task",
+        "unavailable"
+      ]
+    ]
+  },
+  {
+    "label": "type_no_values",
+    "name": "task_type_in",
+    "positional": [
+      17
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "type_nontext_value",
+    "name": "task_type_in",
+    "positional": [
+      17,
+      null
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "type_float_ref",
+    "name": "task_type_in",
+    "positional": [
+      1.5,
+      "bug"
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "type_arity",
+    "name": "task_type_in",
+    "positional": [],
+    "keywords": [],
+    "python": {
+      "error": "TypeError"
+    },
+    "calls": []
+  },
+  {
+    "label": "label_update_allowed",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "#17",
+        "labels": [
+          "Ready"
+        ]
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "label_update_allowed",
+        "caller",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "label_update_empty_list",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "#17",
+        "labels": []
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "label_update_allowed",
+        "caller",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "label_update_null_extra",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "#17",
+        "labels": [
+          "Ready"
+        ],
+        "title": null
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "label_update_allowed",
+        "caller",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "label_update_false_extra",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "#17",
+        "labels": [
+          "Ready"
+        ],
+        "extra": false
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "label_update_empty_extra",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "#17",
+        "labels": [
+          "Ready"
+        ],
+        "title": ""
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "label_update_routing_keys",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "#17",
+        "labels": [
+          "Ready"
+        ],
+        "server_name": "fixture",
+        "tool_name": "fixture"
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": true
+    },
+    "calls": [
+      [
+        "label_update_allowed",
+        "caller",
+        "#17"
+      ]
+    ]
+  },
+  {
+    "label": "label_update_missing",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "missing",
+        "labels": []
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "label_update_allowed",
+        "caller",
+        "missing"
+      ]
+    ]
+  },
+  {
+    "label": "label_update_error",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "unavailable",
+        "labels": []
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": [
+      [
+        "label_update_allowed",
+        "caller",
+        "unavailable"
+      ]
+    ]
+  },
+  {
+    "label": "label_update_integer_ref",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": 17,
+        "labels": []
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "label_update_nonobject",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      5
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "label_update_missing_labels",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "#17"
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "label_update_nontext_label",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller",
+      {
+        "task_id": "#17",
+        "labels": [
+          null
+        ]
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "label_update_empty_session",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "",
+      {
+        "task_id": "#17",
+        "labels": [
+          "Ready"
+        ]
+      }
+    ],
+    "keywords": [],
+    "python": {
+      "value": false
+    },
+    "calls": []
+  },
+  {
+    "label": "label_update_arity",
+    "name": "task_label_update_allowed",
+    "positional": [
+      "caller"
+    ],
+    "keywords": [],
+    "python": {
+      "error": "TypeError"
+    },
+    "calls": []
+  }
+]
