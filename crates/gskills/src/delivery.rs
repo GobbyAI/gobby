@@ -230,7 +230,7 @@ fn entry(
         |chunk, start, end, complete, next| match view {
             View::Brief => json!({
                 "view": view.as_str(),
-                "skill": {"name": skill.name, "content": chunk},
+                "skill": brief_skill(skill, chunk),
                 "page": {"complete": complete, "next_cursor": next},
                 "references": references,
             }),
@@ -239,8 +239,20 @@ fn entry(
                 "skill": {
                     "id": skill.id.to_string(),
                     "name": skill.name,
+                    "description": skill.description,
                     "content": chunk,
+                    "version": skill.version,
+                    "license": skill.license,
+                    "compatibility": skill.compatibility,
+                    "allowed_tools": skill.allowed_tools,
                     "metadata": metadata,
+                    "enabled": skill.enabled,
+                    "source": {
+                        "scope": skill.source_scope,
+                        "type": skill.source_type,
+                        "path": skill.source_path,
+                        "ref": skill.source_ref,
+                    },
                 },
                 "page": {
                     "start_byte": start,
@@ -262,6 +274,22 @@ fn entry(
         }]);
     }
     Ok(success(result))
+}
+
+/// Python `_brief_skill` omits empty compatibility and tool fields independently.
+fn brief_skill(skill: &DeliveryDocument, content: &str) -> Value {
+    let mut projected = json!({"name": skill.name, "content": content});
+    if let Some(compatibility) = skill
+        .compatibility
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        projected["compatibility"] = json!(compatibility);
+    }
+    if !skill.allowed_tools.is_empty() {
+        projected["allowed_tools"] = json!(skill.allowed_tools);
+    }
+    projected
 }
 
 /// Python `get_skill_file` (`get_skill.py:592-730`).
