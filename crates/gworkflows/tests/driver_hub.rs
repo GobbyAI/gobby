@@ -75,7 +75,7 @@ fn isolated_target_task_commit_presence_is_project_scoped() {
         drop(client);
 
         let unbound = HubDriverStore::new(&pool);
-        let bound = HubDriverStore::new(&pool);
+        let bound = HubDriverStore::new(&pool).with_task_commit_presence();
         assert_eq!(
             unbound.target_task_commit_presence(project, linked).await,
             Ok(None)
@@ -112,7 +112,7 @@ fn isolated_target_task_commit_presence_surfaces_read_failure() {
             .await
             .expect("make the tasks table unavailable in the isolated database");
 
-        let bound = HubDriverStore::new(&pool);
+        let bound = HubDriverStore::new(&pool).with_task_commit_presence();
         assert_eq!(
             bound
                 .target_task_commit_presence(Uuid::from_u128(45), Uuid::from_u128(222))
