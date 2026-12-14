@@ -28,7 +28,7 @@ use crate::lifecycle::{
     },
     worker_ops::WorkerOps,
     worker_phases::{
-        RecoveryFailure, WorkerStartError, initialize_phases_with_native_templates,
+        RecoveryFailure, WorkerStartError, initialize_phases_with_native_owners,
         public_refusal_reason,
     },
 };
@@ -179,12 +179,18 @@ impl BackendSupervisor {
         session: &mut WorkerSession,
         progress: &StartupProgress,
     ) -> Result<(), WorkerStartError> {
-        initialize_phases_with_native_templates(
+        let cron_handlers = self
+            .owners
+            .as_deref()
+            .map(|owners| owners.native_cron_handlers())
+            .unwrap_or_default();
+        initialize_phases_with_native_owners(
             channel,
             session,
             CONTENT_STEPS,
             progress,
             self.native_templates.as_ref(),
+            &cron_handlers,
         )
         .await
     }

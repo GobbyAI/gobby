@@ -2,7 +2,6 @@
 
 import logging
 from collections.abc import Iterator
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -504,7 +503,7 @@ class TestCronRunNow:
     def test_run_now_native_owned_is_conflict(
         self, client: TestClient, cron_scheduler: MagicMock
     ) -> None:
-        code = cast(CronRunRejectionCode, "cron_job_native_owned")
+        code: CronRunRejectionCode = "cron_job_native_owned"
         message = "Cron handler is owned by the native runtime"
         cron_scheduler.run_now.side_effect = CronRunRejected(code, message)
         response = client.post("/api/cron/jobs/cj-abc123/run")

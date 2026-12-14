@@ -7,13 +7,14 @@ import contextvars
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from gobby.config.cron import CronConfig
 from gobby.config.runtime import RuntimeActiveBundle
 from gobby.scheduler.executor import CronExecutor
-from gobby.storage.cron import CronJobStorage
+from gobby.storage.cron import CronJobStorage, cron_handler_is_native_owned
 from gobby.storage.cron_job_policy import is_removed_automation_job
 from gobby.storage.cron_models import CronJob, CronRun
 from gobby.storage.cron_schedule import compute_next_run
@@ -30,7 +31,10 @@ from gobby.utils.session_context import reset_session_context, set_session_conte
 
 logger = logging.getLogger(__name__)
 CronRunRejectionCode = Literal[
-    "cron_job_already_running", "cron_max_concurrent_jobs", "cron_job_retired"
+    "cron_job_already_running",
+    "cron_max_concurrent_jobs",
+    "cron_job_retired",
+    "cron_job_native_owned",
 ]
 
 
@@ -40,6 +44,13 @@ class CronRunRejected(RuntimeError):
     def __init__(self, code: CronRunRejectionCode, message: str):
         super().__init__(message)
         self.code = code
+
+
+class CronHandlerNativeOwned(CronRunRejected):
+    """The native scheduler owns this job's handler."""
+
+    def __init__(self) -> None:
+        super().__init__("cron_job_native_owned", "Cron handler is owned by the native runtime")
 
 
 class _ScheduledRunNotAdmitted(RuntimeError):
@@ -66,6 +77,7 @@ class CronScheduler:
         self.storage = storage
         self.executor = executor
         self._capture_bundle = capture_bundle
+        self._native_owned_handlers = native_owned_handlers
         self._running = False
         self._check_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
@@ -75,6 +87,10 @@ class CronScheduler:
         self._scheduler_owner = str(uuid.uuid4())
         self._run_db_callback = run_db
         self.on_run_complete: Callable[[CronJob, CronRun], Awaitable[None]] | None = None
+
+    def handler_is_native_owned(self, job: CronJob) -> bool:
+        """Check the handler against this scheduler's startup ownership snapshot."""
+        return cron_handler_is_native_owned(job, self._native_owned_handlers)
 
     async def _run_db(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Run synchronous scheduler storage work outside the event loop."""
@@ -204,9 +220,13 @@ class CronScheduler:
             return None
         next_run = compute_next_run(job)
         try:
-            with self.storage.db.transaction_immediate(lock=CronRunAdmission()):
+            with self.storage.db.transaction_immediate(lock=CronRunAdmission()) as conn:
                 if self.storage.count_running(self._machine_id) >= config.max_concurrent_jobs:
                     return None
+                if self._native_owned_handlers:
+                    current = self.storage.lock_job_for_admission(conn, job.id)
+                    if current is None or self.handler_is_native_owned(current):
+                        return None
                 claimed = self.storage.claim_due_job(
                     job.id,
                     expected_next_run_at=job.next_run_at,
@@ -331,6 +351,9 @@ class CronScheduler:
                         job.id,
                         job.name,
                     )
+                    continue
+
+                if self.handler_is_native_owned(job):
                     continue
 
                 # Check backoff for consecutive failures
@@ -487,6 +510,29 @@ class CronScheduler:
             return self.storage.update_system_job_bookkeeping(job.id, **fields)
         return self.storage.update_job(job.id, **fields)
 
+    def _create_manual_run(
+        self, job_id: str, config: CronConfig
+    ) -> tuple[CronRun | None, int, bool]:
+        admission = (
+            self.storage.db.transaction_immediate(lock=CronRunAdmission())
+            if self._native_owned_handlers
+            else nullcontext()
+        )
+        with admission as conn:
+            if conn is not None:
+                current = self.storage.lock_job_for_admission(conn, job_id)
+                if current is None:
+                    return None, 0, False
+                if self.handler_is_native_owned(current):
+                    raise CronHandlerNativeOwned()
+            # The storage admission reuses this transaction and its CronRunAdmission lock.
+            return self.storage.create_run_if_admitted(
+                job_id,
+                machine_id=self._machine_id,
+                max_concurrent_jobs=config.max_concurrent_jobs,
+                scheduler_owner=self._scheduler_owner,
+            )
+
     async def run_now(self, job_id: str) -> CronRun | None:
         """Trigger immediate execution of a job (bypasses schedule).
 
@@ -501,6 +547,8 @@ class CronScheduler:
             raise CronRunRejected(
                 "cron_job_retired", f"Cron job {job.name!r} targets retired automation"
             )
+        if self.handler_is_native_owned(job):
+            raise CronHandlerNativeOwned()
 
         config = self._capture_config()
         await self._run_db(self._sweep_stale_running_runs, config)
@@ -508,13 +556,7 @@ class CronScheduler:
 
         run, running_count, already_running = cast(
             tuple[CronRun | None, int, bool],
-            await self._run_db(
-                self.storage.create_run_if_admitted,
-                job.id,
-                machine_id=self._machine_id,
-                max_concurrent_jobs=config.max_concurrent_jobs,
-                scheduler_owner=self._scheduler_owner,
-            ),
+            await self._run_db(self._create_manual_run, job.id, config),
         )
         if run is None and already_running:
             return None

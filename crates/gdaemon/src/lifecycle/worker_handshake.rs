@@ -55,13 +55,14 @@ const ENVELOPE_KEYS: [&str; 5] = [
 ];
 /// The handshake result's `commands`, sorted (contract 5.5).
 const HANDSHAKE_COMMANDS: [&str; 3] = [HANDSHAKE, INITIALIZE, INVOKE];
+const RUNTIME_SERVICES_PHASE: &str = "runtime_services";
 /// The initialize phases in declaration order (contract 5.4).
 pub(crate) const INIT_PHASES: [&str; 5] = [
     "storage_and_config",
     "content_refusal",
     "startup_content",
     "config_runtime",
-    "runtime_services",
+    RUNTIME_SERVICES_PHASE,
 ];
 /// The keys of an initialize result. All five are always present.
 const PHASE_REPLY_KEYS: [&str; 5] = ["phase", "status", "next_phase", "message", "error_type"];
@@ -182,6 +183,7 @@ pub struct WorkerSession {
     generation: u64,
     next_seq: u64,
     last_op: Option<String>,
+    cron_install_generation: Option<u64>,
 }
 
 impl WorkerSession {
@@ -194,6 +196,7 @@ impl WorkerSession {
             generation,
             next_seq: 1,
             last_op: None,
+            cron_install_generation: None,
         })
     }
 
@@ -209,7 +212,7 @@ impl WorkerSession {
 
     /// Generation whose runtime-services phase installed native cron ownership.
     pub fn cron_install_generation(&self) -> Option<u64> {
-        None
+        self.cron_install_generation
     }
 
     pub fn generation(&self) -> u64 {
@@ -452,11 +455,29 @@ pub async fn perform_initialize<C: WorkerChannel>(
     phase: &str,
     steps: ContentSteps,
 ) -> Result<PhaseReply, WorkerCallError> {
+    perform_initialize_with_cron_handlers(channel, session, phase, steps, &[]).await
+}
+
+pub(super) async fn perform_initialize_with_cron_handlers<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    phase: &str,
+    steps: ContentSteps,
+    cron_handlers: &[&str],
+) -> Result<PhaseReply, WorkerCallError> {
+    let mut body = initialize_body(phase, steps);
+    let installs_cron = phase == RUNTIME_SERVICES_PHASE && !cron_handlers.is_empty();
+    if phase == RUNTIME_SERVICES_PHASE {
+        session.cron_install_generation = None;
+    }
+    if installs_cron {
+        body["native_cron_handlers"] = json!(cron_handlers);
+    }
     let (call, reply) = exchange(
         channel,
         session,
         INITIALIZE,
-        initialize_body(phase, steps),
+        body,
         MAX_WORKER_REQUEST_BYTES,
         MAX_WORKER_REPLY_BYTES,
         Some(COMMAND_REPLY_DEADLINE),
@@ -465,6 +486,9 @@ pub async fn perform_initialize<C: WorkerChannel>(
     let value = into_result(&call, reply)?;
     let reply = decode_phase_reply(value).map_err(|violation| call.violation(violation))?;
     check_phase_reply(&reply, phase).map_err(|violation| call.violation(violation))?;
+    if installs_cron && reply.status == "ready" {
+        session.cron_install_generation = Some(session.generation());
+    }
     Ok(reply)
 }
 

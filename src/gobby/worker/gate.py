@@ -110,6 +110,12 @@ def should_check_bundled_content() -> bool:
     return gate is None or gate.check_bundled_content
 
 
+def current_native_cron_handlers() -> frozenset[str]:
+    """Read the native cron exclusions installed for runtime services."""
+    gate = _ACTIVE.get()
+    return frozenset() if gate is None else gate.native_cron_handlers
+
+
 def worker_gate_active() -> bool:
     """Whether a worker phase gate is active in the current context."""
     return _ACTIVE.get() is not None
