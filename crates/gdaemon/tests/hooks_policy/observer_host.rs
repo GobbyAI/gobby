@@ -18,7 +18,10 @@ use uuid::Uuid;
 
 use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
 
-use super::{Frames, context, context_with_config, run, seams, seed_rule, session_variables};
+use super::{
+    Frames, context, context_with_config, run, seams, seams_with_config, seed_rule,
+    session_variables,
+};
 
 async fn session(hub: &Hub) -> Result<SessionRow> {
     let session_id = uuid(SESSION)?;
@@ -268,7 +271,11 @@ fn composed_observers_feed_terminal_and_context_facts_into_the_rule_pass() -> Re
             ("context_handoff.block_tokens".to_owned(), json!(150000)),
         ])),
     });
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        seams_with_config(&hub, config.1.clone()),
+    );
     let port = adapter_execution(context_with_config(
         &hub,
         &Arc::new(Frames::default()),
@@ -341,7 +348,7 @@ fn composed_observers_feed_the_admitted_transcript_into_the_rule_pass() -> Resul
             "effects": [{"type": "set_variable", "variable": "fixture_observer_interrupt_seen", "value": true}],
         }),
     )?;
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
     let port = adapter_execution(context(
         &hub,
         &Arc::new(Frames::default()),

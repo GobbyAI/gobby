@@ -1,5 +1,4 @@
-//! The native rule pass the hook door runs, composed from the hub's services. The seams in
-//! [`PolicySeams`] have no production owner yet; the caller supplies them.
+//! The dormant native rule pass, composed from the hub's services and the caller's policy seams.
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -22,7 +21,7 @@ use gobby_workflows::engine::lifecycle::{
 use gobby_workflows::engine::native_driver::{
     BaseMergeBranches, BlockAuditRow, ClaimMerge, DriverStore, HubDriverStore, NativeRuleDriver,
 };
-use gobby_workflows::engine::observers::{NativeObservers, ObserverReads};
+use gobby_workflows::engine::observers::NativeObservers;
 use gobby_workflows::engine::pass::HelperHost;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::SessionSource;
@@ -31,12 +30,13 @@ use uuid::Uuid;
 
 use super::super::hook_execution::{HookExecution, RulePass};
 use super::gateway::GatewayPolicy;
+use super::observer_host::{ComposedObserverReads, ObserverHost};
 use crate::mcp::dispatch::PreDispatch;
 
-/// The rule pass's collaborators that no production owner provides yet.
+/// Inputs supplied by the caller when building the dormant rule pass.
 pub struct PolicySeams {
     pub proxies: Arc<dyn ProxyHooks>,
-    pub observer_reads: Arc<dyn ObserverReads>,
+    pub observer_host: ObserverHost,
     pub registrations: Arc<dyn ToolRegistrations>,
     pub helpers: Arc<dyn HelperHost>,
     pub runs: Arc<dyn RunTermination>,
@@ -66,7 +66,7 @@ pub struct RulePasses {
 pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     let PolicySeams {
         proxies,
-        observer_reads,
+        observer_host,
         registrations,
         helpers,
         runs,
@@ -80,8 +80,9 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         Arc::clone(&definitions),
         runs,
     );
+    let observer_reads = ComposedObserverReads::new(Arc::clone(&pool), hub, observer_host);
     let lifecycle = NativeLifecycle::new(
-        Arc::new(NativeObservers::new(observer_reads)),
+        Arc::new(NativeObservers::new(Arc::new(observer_reads))),
         Arc::new(enforcement),
         proxies,
         Arc::new(EngineProcess),
