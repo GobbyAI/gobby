@@ -1,28 +1,58 @@
 //! Tests against the terminal family's registry and isolated public WS bridge.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use gobby_core::admission::Caller;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::family::FamilyContext;
 use gobby_core::family::websocket::WsSchedule;
+use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::websocket::registry::{ClaimMatch, RegisteredClaim};
+use gobby_terminals::{WorkspaceOpError, WorkspaceOpService, WorkspaceOperation, WorkspaceOps};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::terminal_family_ws::terminal_bridge;
+use crate::mcp_runtime::ContextHandles;
 
 const TERMINAL_FAMILY: &str = "terminal_ws";
 const WORKSPACE_OP: &str = "workspace_op";
 const READ_TYPES: [&str; 2] = ["workspace_attach", "workspace_snapshot"];
 const WELCOME: &str = r#"{"type":"welcome"}"#;
 
-fn routes(backend: RouteBackend) -> RouteTable {
-    let state = FrontDoorState::new(
+#[derive(Default)]
+struct RecordingWorkspaceOps(Mutex<Vec<WorkspaceOperation>>);
+
+impl WorkspaceOpService for RecordingWorkspaceOps {
+    fn execute<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        operation: WorkspaceOperation,
+    ) -> BoxFut<'a, Result<Value, WorkspaceOpError>> {
+        Box::pin(async move {
+            let name = operation.name;
+            self.0.lock().unwrap().push(operation);
+            match name {
+                "workspace.list" => Ok(json!([])),
+                _ => Err(WorkspaceOpError::unavailable()),
+            }
+        })
+    }
+}
+
+fn fixture_context(service: Arc<RecordingWorkspaceOps>) -> Arc<FamilyContext> {
+    let mut extensions = Extensions::new();
+    extensions.insert(WorkspaceOps::new(service));
+    Arc::new(ContextHandles::new(None, ConfigEpoch::unpublished()).context(extensions))
+}
+
+fn routes(backend: RouteBackend, context: Arc<FamilyContext>) -> RouteTable {
+    let mut state = FrontDoorState::new(
         ([127, 0, 0, 1], 1).into(),
         BackendState::Down,
         Arc::new(
@@ -30,6 +60,7 @@ fn routes(backend: RouteBackend) -> RouteTable {
                 .expect("fixture auth"),
         ),
     );
+    state.context = context;
     RouteTable::new(
         FAMILIES,
         &BTreeMap::from([(TERMINAL_FAMILY.to_owned(), backend)]),
@@ -47,10 +78,15 @@ fn workspace_claim(table: &RouteTable) -> &RegisteredClaim {
 
 #[tokio::test]
 async fn workspace_attach_and_snapshot_remain_unclaimed_in_production() {
-    let native = routes(RouteBackend::Native);
-    let proxy = routes(RouteBackend::Proxy);
-    let compare = routes(RouteBackend::Compare);
-    for table in [&native, &proxy, &compare] {
+    let context = fixture_context(Arc::new(RecordingWorkspaceOps::default()));
+    let native = routes(RouteBackend::Native, Arc::clone(&context));
+    let unbound = routes(
+        RouteBackend::Native,
+        Arc::new(FamilyContext::unconfigured()),
+    );
+    let proxy = routes(RouteBackend::Proxy, Arc::clone(&context));
+    let compare = routes(RouteBackend::Compare, context);
+    for table in [&native, &unbound, &proxy, &compare] {
         for kind in READ_TYPES {
             assert!(
                 matches!(table.websocket().lookup(kind), ClaimMatch::Unclaimed),
@@ -58,7 +94,7 @@ async fn workspace_attach_and_snapshot_remain_unclaimed_in_production() {
             );
         }
     }
-    for table in [&proxy, &compare] {
+    for table in [&unbound, &proxy, &compare] {
         assert!(matches!(
             table.websocket().lookup(WORKSPACE_OP),
             ClaimMatch::Unclaimed
@@ -95,7 +131,10 @@ async fn workspace_dotted_op_dispatch_matrix() {
         ("pane.rename", json!({"pane":"p", "label":null})),
         ("pane.close", json!({"pane":"p"})),
     ];
-    let table = routes(RouteBackend::Native);
+    let table = routes(
+        RouteBackend::Native,
+        fixture_context(Arc::new(RecordingWorkspaceOps::default())),
+    );
     let schedule = workspace_claim(&table).claim.schedule;
     let WsSchedule::OffLoop { chain_key } = schedule(&workspace_op("workspace.list", json!({})))
     else {
@@ -133,8 +172,8 @@ fn workspace_op(op: &str, mut args: Value) -> Value {
 
 #[tokio::test]
 async fn workspace_op_preserves_recorded_wire_refusals() {
-    let (mut bridge, authorization) =
-        terminal_bridge(Arc::new(FamilyContext::unconfigured())).await;
+    let service = Arc::new(RecordingWorkspaceOps::default());
+    let (mut bridge, authorization) = terminal_bridge(fixture_context(Arc::clone(&service))).await;
     let (mut public, mut leg) = bridge
         .open(&[("authorization", &authorization)], false, Some(WELCOME))
         .await;
@@ -161,6 +200,55 @@ async fn workspace_op_preserves_recorded_wire_refusals() {
         let actual: Value = serde_json::from_str(&response).expect("workspace refusal JSON");
         assert_eq!(actual, expected, "{}", case["name"]);
     }
+
+    for (op, args, reason) in [
+        (
+            "workspace.set_focus_hints",
+            json!({"workspace":"w", "tab":null, "pane":null}),
+            "Missing field: project_id",
+        ),
+        (
+            "pane.read",
+            json!({"pane":"p", "lines":true}),
+            "Field lines must be int",
+        ),
+        (
+            "tab.create",
+            json!({"workspace":"w", "project_id":"p", "terminal_theme":"invalid"}),
+            "Field terminal_theme must be dict or null",
+        ),
+    ] {
+        let mut request = workspace_op(op, args);
+        request["request_id"] = json!("invalid-fields");
+        public.send(Message::text(request.to_string())).await;
+        let reply: Value =
+            serde_json::from_str(&public.text("workspace invalid fields").await).unwrap();
+        assert_eq!(
+            reply,
+            json!({"type":"workspace_error", "request_id":"invalid-fields", "code":"invalid_op", "reason":reason})
+        );
+    }
+
+    let list =
+        json!({"type": WORKSPACE_OP, "op": "workspace.list", "request_id": "list", "node": null});
+    public.send(Message::text(list.to_string())).await;
+    let reply: Value = serde_json::from_str(&public.text("workspace list result").await).unwrap();
+    assert_eq!(
+        reply,
+        json!({"type": WORKSPACE_OP, "op": "workspace.list", "request_id": "list", "result": []})
+    );
+    let calls = service.0.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].name, "pane.split");
+    assert_eq!(
+        Value::Object(calls[0].arguments.clone()),
+        json!({"pane": "p", "axis": "horizontal"})
+    );
+    assert_eq!(calls[1].name, "workspace.list");
+    assert_eq!(
+        Value::Object(calls[1].arguments.clone()),
+        json!({"node": null})
+    );
 }
 
 #[tokio::test]
@@ -177,4 +265,7 @@ async fn workspace_attach_and_snapshot_reach_the_existing_bridge() {
         public.send(request.clone()).await;
         assert_eq!(leg.next("workspace read stays proxied").await, request);
     }
+    let request = Message::text(workspace_op("workspace.list", json!({})).to_string());
+    public.send(request.clone()).await;
+    assert_eq!(leg.next("workspace service is unbound").await, request);
 }

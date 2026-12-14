@@ -8,6 +8,7 @@ pub(crate) mod occupancy;
 mod ops;
 pub mod pane_io;
 mod repository;
+pub(crate) mod ws;
 
 #[cfg(test)]
 #[path = "tests/mod.rs"]
