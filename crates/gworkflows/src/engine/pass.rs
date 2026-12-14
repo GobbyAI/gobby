@@ -14,7 +14,7 @@ use crate::condition::helpers::{
     sessions::{HelperQueries, Reads},
 };
 use crate::condition::regex_specs::NativeCompiler;
-use crate::condition::rule_queries::QueryFuture;
+use crate::condition::rule_queries::{QueryFuture, TaskQueries};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
@@ -236,11 +236,12 @@ pub enum PassMode {
 }
 
 /// How far one rule loop goes.
-pub(super) struct LoopScope<'q> {
+pub(super) struct LoopScope<'q, 't> {
     pub(super) mode: PassMode,
     /// When false, the first blocking rule ends the loop.
     pub(super) aggregate_blocks: bool,
     pub(super) session_queries: Option<&'q mut (dyn HelperQueries + Send + 'q)>,
+    pub(super) _task_queries: Option<&'t mut (dyn TaskQueries + Send + 't)>,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -271,6 +272,7 @@ impl PassDriver {
         input: &PassInput<'_>,
         reads: &mut CheckoutReads<'_, B>,
         session_queries: Option<&mut (dyn HelperQueries + Send)>,
+        task_queries: Option<&mut (dyn TaskQueries + Send)>,
     ) -> Result<PassOutcome, PassError> {
         let mut data = input.data.clone();
         normalize_tool_fields(reads, &mut data, input.can_rewrite_input)
@@ -283,6 +285,7 @@ impl PassDriver {
             mode: PassMode::Full,
             aggregate_blocks: true,
             session_queries,
+            _task_queries: task_queries,
         };
         self.evaluate_normalized(source, input, &Map::new(), reads, scope, None)
             .await
@@ -298,7 +301,7 @@ impl PassDriver {
         input: &PassInput<'_>,
         facts: &Map<String, Json>,
         reads: &mut CheckoutReads<'_, B>,
-        scope: LoopScope<'_>,
+        scope: LoopScope<'_, '_>,
         mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
         let load = self.load(source, input.event, input.project_id).await?;

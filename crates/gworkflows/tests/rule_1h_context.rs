@@ -32,6 +32,8 @@ mod path_dispatch;
 mod projected_definition_pins;
 #[path = "support/session_dispatch.rs"]
 mod session_dispatch;
+#[path = "support/task_dispatch.rs"]
+mod task_dispatch;
 #[path = "support/wrapped_validation_command.rs"]
 mod wrapped_validation_command;
 
@@ -133,7 +135,7 @@ async fn observed(data: Value, project_path: Option<&str>) -> Vec<Value> {
         can_rewrite_input: false,
     };
     driver
-        .evaluate(&rows(), &input, &mut reads, None)
+        .evaluate(&rows(), &input, &mut reads, None, None)
         .await
         .expect("the pass completes");
     host.0.into_inner().unwrap()
@@ -236,7 +238,7 @@ async fn context_pass(
         can_rewrite_input: false,
     };
     driver
-        .evaluate(&Rows(rules), &input, &mut reads, None)
+        .evaluate(&Rows(rules), &input, &mut reads, None, None)
         .await
         .expect("rule fixture pass completes")
 }
@@ -426,7 +428,7 @@ async fn time_window_expression(
         can_rewrite_input: false,
     };
     let pass = driver
-        .evaluate(&definitions, &input, &mut reads, None)
+        .evaluate(&definitions, &input, &mut reads, None, None)
         .await
         .expect("time-window rule pass completes");
     let answer = pass

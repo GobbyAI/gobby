@@ -133,21 +133,12 @@ const WORKSPACE_DISPATCH_PENDING: &[&str] = &[
     "agent_workspace_write_violation",
 ];
 
-// Task lookup dispatch awaits per-pass TaskQueries.
-const TASK_DISPATCH_PENDING: &[&str] = &[
-    "all_tasks_have_label",
-    "task_has_no_commits",
-    "task_label_update_allowed",
-    "task_needs_human_review",
-    "task_state_in",
-    "task_type_in",
-];
-
 // Names that are answered: the language's builtins, the helper dispatchers, and
 // `is_operator_tool`, which the RULE-1B rule pass answers itself.
 const ANSWERED: &[&str] = &[
     "agent_workspace_write_dirs",
     "all",
+    "all_tasks_have_label",
     "any",
     "approval_command_word_expansion",
     "assistant_response_matches_any",
@@ -215,7 +206,12 @@ const ANSWERED: &[&str] = &[
     "spawner_admitted",
     "str",
     "task_commit_project_path_allowlist_violation",
+    "task_has_no_commits",
+    "task_label_update_allowed",
     "task_mutation_requires_tasks_skill",
+    "task_needs_human_review",
+    "task_state_in",
+    "task_type_in",
     "temp_scratchpad_write",
     "temp_write_admitted_dirs",
     "time_in_windows",
@@ -306,7 +302,6 @@ fn every_inventory_name_has_one_disposition() {
             + DORMANT.len()
             + UNWIRED.len()
             + WORKSPACE_DISPATCH_PENDING.len()
-            + TASK_DISPATCH_PENDING.len()
             + ANSWERED.len(),
         inventory.len(),
     );
@@ -317,7 +312,6 @@ fn every_inventory_name_has_one_disposition() {
             .chain(DORMANT.iter().copied())
             .chain(UNWIRED.iter().copied())
             .chain(WORKSPACE_DISPATCH_PENDING.iter().copied())
-            .chain(TASK_DISPATCH_PENDING.iter().copied())
             .chain(ANSWERED.iter().copied())
             .filter(|&entry| entry == name)
             .count();

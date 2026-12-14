@@ -227,7 +227,7 @@ pub async fn applied_notes(
         can_rewrite_input: false,
     };
     PassDriver::new(compiler())
-        .evaluate(rows, &input, &mut reads, None)
+        .evaluate(rows, &input, &mut reads, None, None)
         .await
         .expect("an observational pass over valid notes")
         .matched

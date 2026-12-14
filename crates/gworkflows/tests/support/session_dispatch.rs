@@ -248,7 +248,7 @@ async fn run_pass(
     );
     let reader = with_reader.then_some(queries as &mut (dyn HelperQueries + Send));
     let outcome = driver
-        .evaluate(&Rows(vec![rule]), &input, &mut reads, reader)
+        .evaluate(&Rows(vec![rule]), &input, &mut reads, reader, None)
         .await
         .expect("session helper fixture pass completes");
     assert!(host.0.into_inner().unwrap().is_empty());
