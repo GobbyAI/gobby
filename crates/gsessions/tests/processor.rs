@@ -2927,10 +2927,19 @@ impl MirrorFixture {
 }
 
 fn mirror_record(role: &str, id: &str, texts: &[&str]) -> String {
-    let content: Vec<_> = texts
-        .iter()
-        .map(|text| json!({"type":"text","text":text}))
-        .collect();
+    let mut content = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        if role == "assistant" && index != 0 {
+            // Consecutive text merges unless a tool chain separates it.
+            content.push(json!({
+                "type": "tool_use",
+                "id": format!("{id}-read-{index}"),
+                "name": "Read",
+                "input": {"file_path": "notes.txt"},
+            }));
+        }
+        content.push(json!({"type":"text","text":text}));
+    }
     format!(
         "{}\n",
         json!({
