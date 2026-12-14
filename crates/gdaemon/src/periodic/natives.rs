@@ -272,3 +272,87 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cut(DEFINITION_PURGE_CUT, definition_purge_cut_active),
 ];
+
+#[cfg(test)]
+mod chat_attachment_cleanup_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use gobby_core::family::ConfigEpoch;
+    use serde_json::json;
+
+    use super::{NATIVE_STEPS, NativeEntry};
+    use crate::periodic::registry::{GroupOrigin, SegmentSpec};
+    use crate::periodic::steps::groups;
+
+    const GROUP: &str = "chat-attachment-cleanup";
+    const STEP: &str = "chat-attachment-sweep";
+
+    fn registrations() -> impl Iterator<Item = &'static NativeEntry> {
+        NATIVE_STEPS.iter().filter(|entry| entry.step == STEP)
+    }
+
+    #[test]
+    fn registers_the_chat_sweep_once_for_its_cut() {
+        let entries: Vec<_> = registrations()
+            .map(|entry| {
+                let cut = entry.cut.as_ref().map(|cut| cut.id);
+                (entry.group, entry.family, cut)
+            })
+            .collect();
+
+        assert_eq!(entries, [(GROUP, Some("chat"), Some("CP-WAVE3-CUT"))]);
+    }
+
+    #[test]
+    fn reads_the_sweep_delay_from_each_captured_config_epoch() {
+        let cadence = registrations().find_map(|entry| entry.cadence);
+        let epoch = |revision, minutes| ConfigEpoch {
+            revision,
+            active_values: Arc::new(serde_json::Map::from_iter([(
+                "chat.attachment_gc_interval_minutes".into(),
+                json!(minutes),
+            )])),
+        };
+        let first = epoch(1, 7);
+        let later = epoch(2, 19);
+
+        assert_eq!(
+            cadence.map(|delay| (delay(&first), delay(&later), delay(&first))),
+            Some((
+                (Duration::from_secs(7 * 60), None),
+                (Duration::from_secs(19 * 60), None),
+                (Duration::from_secs(7 * 60), None),
+            ))
+        );
+        assert_eq!(
+            cadence.map(|delay| delay(&ConfigEpoch::unpublished())),
+            Some((Duration::from_secs(60 * 60), None))
+        );
+    }
+
+    #[test]
+    fn overlays_the_single_hub_worker_step() {
+        let rows: Vec<_> = groups()
+            .into_iter()
+            .filter(|row| row.group == GROUP)
+            .collect();
+        let [row] = rows.as_slice() else {
+            panic!("expected one worker row, got {}", rows.len());
+        };
+        assert_eq!(row.origin, GroupOrigin::WorkerRow);
+        assert!(row.hub_only);
+        assert_eq!(row.cadence.first_run, Duration::ZERO);
+        assert_eq!(
+            row.segments,
+            [SegmentSpec::Python {
+                steps: vec![STEP.to_owned()],
+            }]
+        );
+
+        let overlays: Vec<_> = registrations()
+            .map(|entry| (entry.hub_only, entry.spec.is_none()))
+            .collect();
+        assert_eq!(overlays, [(true, true)]);
+    }
+}
