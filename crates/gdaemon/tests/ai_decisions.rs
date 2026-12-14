@@ -1,0 +1,222 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, Request, Uri};
+use axum::{Router, routing::post};
+use gobby_ai::AiState;
+use gobby_ai::config::{AiConfigSnapshot, SecretSource};
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
+};
+use gobby_core::route_family::BoxFut;
+use gobby_runtime::config::ActiveState;
+use gobby_runtime::secrets::SecretError;
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::TokioExecutor;
+use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+
+const RECORDING: &str =
+    include_str!("../../../tests/contracts/v3/catalog_ai_decisions_type_routing.json");
+const MANIFEST: &str = include_str!("../../../tests/contracts/v3/manifest.json");
+
+struct LoopbackHost {
+    client: Client<HttpConnector, Full<Bytes>>,
+    authorities: Vec<String>,
+}
+
+impl AiHost for LoopbackHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            let uri: Uri = request.url.parse().expect("fixture request URI");
+            assert!(
+                uri.authority().is_some_and(|authority| self
+                    .authorities
+                    .iter()
+                    .any(|a| a == authority.as_str())),
+                "request must target a test responder: {uri}"
+            );
+            let mut call = Request::new(Full::new(request.body));
+            *call.method_mut() = request.method;
+            *call.uri_mut() = uri;
+            *call.headers_mut() = request.headers;
+            let reply = self
+                .client
+                .request(call)
+                .await
+                .map_err(|error| TransportError::Other(error.to_string()))?;
+            let (parts, body) = reply.into_parts();
+            let body = body
+                .collect()
+                .await
+                .map_err(|error| TransportError::Other(error.to_string()))?
+                .to_bytes();
+            Ok(HostResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body,
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        Box::pin(async { panic!("decision routing must not start a process") })
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+struct NoSecrets;
+
+impl SecretSource for NoSecrets {
+    fn open_sealed<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        Box::pin(async { panic!("ordinary decision routing must not open a sealed value") })
+    }
+
+    fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn decision_type_routing_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(RECORDING).expect("v3 type-routing recording");
+    let manifest: Value = serde_json::from_str(MANIFEST).expect("v3 catalog manifest");
+    let group = &manifest["groups"]["catalog_ai"]["llm_dec_split"];
+    let (seen, mut requests) = mpsc::unbounded_channel();
+    let mut authorities = BTreeMap::new();
+    for name in ["decision", "noul", "score"] {
+        let reply = &group["loopback_fakes"][name]["replies"][0];
+        let path = reply["path"].as_str().expect("loopback route");
+        let body = reply["body"].to_string();
+        let seen = seen.clone();
+        let responder = Router::new().route(
+            path,
+            post(move |headers: HeaderMap, request: Bytes| async move {
+                let content_type = headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok());
+                let request: Value =
+                    serde_json::from_slice(&request).expect("decision request JSON");
+                seen.send((name, json!({"content_type": content_type, "body": request})))
+                    .expect("test still collecting requests");
+                ([(CONTENT_TYPE, "application/json")], body)
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind responder");
+        authorities.insert(
+            name,
+            listener
+                .local_addr()
+                .expect("responder address")
+                .to_string(),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, responder)
+                .await
+                .expect("serve fixture")
+        });
+    }
+    let active_values: Map<String, Value> = group["config"]
+        .as_object()
+        .expect("recorded group config")
+        .iter()
+        .filter(|(key, _)| key.starts_with("ai.decisions."))
+        .map(|(key, value)| {
+            let value = value
+                .as_str()
+                .and_then(|value| value.strip_prefix("@loopback:")?.strip_suffix('@'))
+                .map_or_else(
+                    || value.clone(),
+                    |name| json!(format!("http://{}", authorities[name])),
+                );
+            (key.clone(), value)
+        })
+        .collect();
+    let document = serde_json::from_value(json!({
+        "active_values": active_values,
+        "active_bindings": {},
+        "desired_values": {},
+        "desired_bindings": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+    }))
+    .expect("active state document");
+    let snapshot = AiConfigSnapshot::from_active(
+        ActiveState {
+            revision: 41,
+            document,
+        },
+        "decision-type-routing",
+    )
+    .expect("recorded decision configuration");
+    let (_, config) = watch::channel(Some(Arc::new(snapshot)));
+    let host = LoopbackHost {
+        client: Client::builder(TokioExecutor::new()).build_http(),
+        authorities: authorities.into_values().collect(),
+    };
+    let ai = AiState::new(config, Arc::new(NoSecrets), Arc::new(host));
+    let arguments = &recording["invocation"]["arguments"];
+    let questions: Vec<_> = ["selection", "binary", "ranking"]
+        .into_iter()
+        .map(|name| (name.to_owned(), arguments["questions"][name].clone()))
+        .collect();
+    let expected_answers = &recording["response"]["result"]["answers"];
+    let expected: Vec<_> = questions
+        .iter()
+        .map(|(name, _)| (name.clone(), expected_answers[name].clone()))
+        .collect();
+
+    let answers = tokio::time::timeout(
+        Duration::from_secs(5),
+        gobby_ai::decisions::evaluate(&ai, &arguments["state"], &questions),
+    )
+    .await
+    .expect("decision evaluation completed");
+    assert_eq!(
+        answers, expected,
+        "answers must follow original question order"
+    );
+
+    let mut actual_requests = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        actual_requests.push(request);
+    }
+    actual_requests.sort_by_key(|(name, _)| *name);
+    let mut expected_requests: Vec<_> = recording["side_effects"]
+        .as_array()
+        .expect("recorded side effects")
+        .iter()
+        .map(|effect| {
+            let request = &effect["recorded"][0];
+            (
+                request["fake"].as_str().expect("recorded responder"),
+                json!({"content_type": request["content_type"], "body": request["body"]}),
+            )
+        })
+        .collect();
+    expected_requests.sort_by_key(|(name, _)| *name);
+    assert_eq!(
+        actual_requests, expected_requests,
+        "one request per endpoint"
+    );
+}

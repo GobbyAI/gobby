@@ -65,6 +65,8 @@ mod admission_wiring;
 #[cfg(unix)]
 mod ag4_checkouts_admission;
 
+#[path = "ai_decisions.rs"]
+mod ai_decisions;
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 
