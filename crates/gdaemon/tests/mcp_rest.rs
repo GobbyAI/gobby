@@ -1295,6 +1295,103 @@ fn an_unmarked_call_offloads_and_a_cli_internal_per_tool_call_stays_inline() {
     );
 }
 
+#[test]
+fn ordinary_same_project_mcp_claim_has_one_completion_and_claim_link() -> anyhow::Result<()> {
+    const TASK_ID: &str = "4b000000-0000-4000-8000-000000000099";
+    const TITLE: &str = "ordinary claim fixture";
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let client = hub.pool.get().await?;
+        client
+            .execute(
+                "WITH fixture_user AS (
+                    INSERT INTO users (id, email, name, password_hash)
+                    VALUES (gen_random_uuid(), 'claim-fixture@example.invalid', 'fixture', 'unused')
+                    RETURNING id
+                 ), fixture_machine AS (
+                    INSERT INTO machines (id, owner_user_id)
+                    SELECT $1::text::uuid, id FROM fixture_user RETURNING id
+                 )
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 SELECT $2::text::uuid, 'claim-fixture', id, 'claude', $3::text::uuid, 1, 'active'
+                 FROM fixture_machine",
+                &[&AGENT_MACHINE, &AGENT_SESSION, &CALLER_PROJECT],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, path_cache)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, 1, '1')",
+                &[&TASK_ID, &CALLER_PROJECT, &TITLE],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ('claim-fixture', 1, 'fixture')",
+                &[],
+            )
+            .await?;
+
+        let fixture = Fixture::claiming(&hub).await;
+        fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+        let args = json!({"task_id": "#1"});
+        fixture.decide(allow(
+            "gobby-tasks",
+            "claim_task",
+            args.clone(),
+            json!({"effective_session_id": AGENT_SESSION, "dispatch_project_id": CALLER_PROJECT}),
+        ));
+        let reply = fixture
+            .send(&Req::per_tool("gobby-tasks", "claim_task", args).agent())
+            .await;
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {
+                "task_id": TASK_ID, "ref": "#1", "title": TITLE, "review_fail_count": 0
+            }})),
+            "the dormant candidate handles the ordinary claim"
+        );
+
+        assert_eq!(fixture.log.phases(), ["before", "after"]);
+        let ops = fixture.log.ops();
+        assert_eq!(ops[1]["effective_session_id"], AGENT_SESSION);
+        assert_eq!(ops[1]["dispatch_project_id"], CALLER_PROJECT);
+        assert_eq!(
+            ops[1]["final"],
+            json!({"server_name": "gobby-tasks", "tool_name": "claim_task", "arguments": {"task_id": "#1"}})
+        );
+
+        let owner: Option<String> = client
+            .query_one(
+                "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1::text::uuid",
+                &[&TASK_ID],
+            )
+            .await?
+            .get(0);
+        assert_eq!(owner.as_deref(), Some(AGENT_SESSION));
+        let links = client
+            .query(
+                "SELECT session_id::text, action FROM session_tasks WHERE task_id = $1::text::uuid",
+                &[&TASK_ID],
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect::<Vec<_>>();
+        assert_eq!(links, [(AGENT_SESSION.to_owned(), "claimed".to_owned())]);
+        let assignments: i64 = client
+            .query_one(
+                "SELECT count(*) FROM inter_session_messages WHERE message_type = 'task_assignment'",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert_eq!(assignments, 0);
+        Ok(())
+    })
+}
+
 /// An agent bearer's call runs both phases, and the handler is given the decided scope's
 /// session and dispatch project. Each phase's authority is the verified credential's, whole:
 /// the before phase carries the call context's, and the after phase carries the completion

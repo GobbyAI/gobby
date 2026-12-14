@@ -180,6 +180,11 @@ pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
     ]
 }
 
+/// The dormant claim candidate, separate from the production registry until activation.
+pub fn claim_candidate_fragments(_pool: Arc<Pool>) -> Vec<Fragment> {
+    Vec::new()
+}
+
 /// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no
 /// production listing composes them; each admits only the operator.
 pub fn operator_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
