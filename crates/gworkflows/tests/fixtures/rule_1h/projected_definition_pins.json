@@ -35,6 +35,54 @@
       ]
     },
     {
+      "label": "empty context tool uses arguments",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {},
+      "event_data": {
+        "arguments": {
+          "file_path": "tests/test_projection_oracle.py",
+          "content": "agent = 'oracle-amber-notation'\n"
+        }
+      },
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "null tool uses arguments after empty context tool",
+      "expression": "projected_definition_pins(None)",
+      "project": true,
+      "tool_input": {},
+      "event_data": {
+        "arguments": {
+          "file_path": "tests/test_projection_oracle.py",
+          "content": "agent = 'oracle-amber-notation'\n"
+        }
+      },
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "empty context tool ignores non-object arguments",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {},
+      "event_data": {
+        "arguments": "invalid"
+      },
+      "python": []
+    },
+    {
+      "label": "empty context tool without arguments admits",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {},
+      "event_data": null,
+      "python": []
+    },
+    {
       "label": "keyword null tool uses context",
       "expression": "projected_definition_pins(tool_input=None)",
       "project": true,

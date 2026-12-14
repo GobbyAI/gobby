@@ -306,9 +306,10 @@ async fn projected_definition_pins_renders_new_pins_and_admits_clean_content() {
         (
             Outcome::Block,
             [expected_reason.as_str()].as_slice(),
-            Outcome::Mutating
+            Outcome::MatchedAllow
         ),
     );
+    assert_eq!(clean.eager_changes.get(ANSWER), Some(&json!([])));
 }
 
 #[tokio::test]
