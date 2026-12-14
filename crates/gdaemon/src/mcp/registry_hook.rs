@@ -13,6 +13,9 @@ use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::composer::ComposerReleasePort;
 use gobby_tasks::mcp::{Fragment, Slot, compose, read_fragments, write_fragments};
+use gobby_workflows::condition::rule_queries::QueryFuture;
+use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
 
 use crate::front_door::sessions;
 #[cfg(unix)]
@@ -32,6 +35,21 @@ use crate::mcp::intercept::NativeTools;
 pub struct NativeToolsSlot(Arc<OnceLock<Weak<NativeTools>>>);
 
 impl NativeToolsSlot {
+    /// Read the gateway's operator tool classification for a hook pass.
+    pub fn tool_class_policy(&self) -> ToolClassPolicy {
+        let Some(tools) = self.get() else {
+            return ToolClassPolicy::default();
+        };
+        let registry = tools.registry();
+        ToolClassPolicy::new(
+            registry
+                .servers()
+                .flat_map(|(server, _)| registry.tools(server))
+                .filter(|tool| tool.terminal_control())
+                .map(|tool| tool.name()),
+        )
+    }
+
     /// The filled tools, while serve still holds them.
     pub fn get(&self) -> Option<Arc<NativeTools>> {
         self.0.get()?.upgrade()
@@ -41,6 +59,19 @@ impl NativeToolsSlot {
     pub fn fill(&self, tools: &Arc<NativeTools>) {
         // A second fill is refused by design, so its returned value carries nothing.
         let _ = self.0.set(Arc::downgrade(tools));
+    }
+}
+
+impl ToolRegistrations for NativeToolsSlot {
+    fn is_read_only<'a>(&'a self, server: &'a str, tool: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(self.get().is_some_and(|tools| {
+                tools
+                    .registry()
+                    .tool(server, tool)
+                    .is_some_and(|registration| registration.read_only())
+            }))
+        })
     }
 }
 

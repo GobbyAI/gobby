@@ -500,15 +500,13 @@ async fn agent_definition_tools_preserve_caller_scope_and_network_authority() {
         ToolCaller::ApiKey { user_id: user_id() },
         ToolCaller::Browser { user_id: user_id() },
         ToolCaller::DaemonOwned {
-            launcher: LauncherScope::Unbound,
+            launcher: LauncherScope::unbound(),
         },
         ToolCaller::DaemonOwned {
-            launcher: LauncherScope::Bound { user_id: None },
+            launcher: LauncherScope::bound(None),
         },
         ToolCaller::DaemonOwned {
-            launcher: LauncherScope::Bound {
-                user_id: Some(user_id()),
-            },
+            launcher: LauncherScope::bound(Some(user_id())),
         },
     ]
     .into_iter()
