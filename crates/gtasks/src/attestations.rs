@@ -63,10 +63,10 @@ async fn persist_attestation(
 }
 
 async fn attestation_history(
-    _tx: &Transaction<'_>,
-    _task_id: &str,
+    tx: &Transaction<'_>,
+    task_id: &str,
 ) -> Result<Vec<Value>, crate::detail::ReadError> {
-    Ok(Vec::new())
+    crate::detail::attestations_in(tx, task_id).await
 }
 
 mod tests {

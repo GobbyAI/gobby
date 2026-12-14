@@ -10,7 +10,7 @@ use std::fmt;
 use gobby_core::admission::py_strip;
 use gobby_core::session_ref::{py_int, py_isdigit};
 use serde_json::{Map, Value, json};
-use tokio_postgres::{Client, Error, Row};
+use tokio_postgres::{Client, Error, GenericClient, Row};
 use uuid::Uuid;
 
 use crate::model::{task_projections, timestamp};
@@ -531,6 +531,14 @@ pub(crate) async fn close_receipts(client: &Client, task_id: &str) -> Result<Val
 /// (`tasks/attestations.py:73-202`). Bodies are stored `model_dump_json()` output, so each
 /// record is its stored body with absent defaults filled, in the model's field order.
 pub(crate) async fn attestations(client: &Client, task_id: &str) -> Result<Vec<Value>, ReadError> {
+    attestations_in(client, task_id).await
+}
+
+/// Read attestation history through the supplied client or task transaction.
+pub(crate) async fn attestations_in(
+    client: &impl GenericClient,
+    task_id: &str,
+) -> Result<Vec<Value>, ReadError> {
     let rows = client
         .query(
             "SELECT id::text, task_id::text, author, body FROM task_comments
