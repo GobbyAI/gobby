@@ -689,9 +689,9 @@ async fn http_variable_put_distinguishes_absent_null_and_value() -> Result<()> {
     let fixture = Fixture::open().await?;
     let initial = json!({"flag": true});
     let id = seed(&fixture, NAME, None, &initial, "custom", false).await?;
-    let revision = stored(&fixture).await?["revision"]
-        .as_i64()
-        .unwrap_or_default();
+    let before = stored(&fixture).await?;
+    assert_eq!(before["rows"][0]["enabled_pinned"], false);
+    let revision = before["revision"].as_i64().unwrap_or_default();
     let mut revisions = fixture.watch_revisions().await?;
     let by_id = format!("{VARIABLES}/{id}");
     let by_name = format!("{VARIABLES}/{NAME}");
@@ -700,13 +700,14 @@ async fn http_variable_put_distinguishes_absent_null_and_value() -> Result<()> {
         .send(
             Method::PUT,
             &by_id,
-            &json!({"description": "Updated."}),
+            &json!({"description": "Updated.", "enabled": false}),
             None,
         )
         .await?;
     assert_status(&omitted, 200, "HTTP update by id with omitted value");
     assert_eq!(omitted.body["variable"]["value"], initial);
     assert_eq!(omitted.body["variable"]["description"], "Updated.");
+    assert_eq!(stored(&fixture).await?["rows"][0]["enabled_pinned"], true);
 
     let explicit_null = fixture
         .send(Method::PUT, &by_name, &json!({"value": null}), None)
@@ -717,10 +718,9 @@ async fn http_variable_put_distinguishes_absent_null_and_value() -> Result<()> {
         "HTTP update by name with explicit null",
     );
     assert_eq!(explicit_null.body["variable"]["value"], Value::Null);
-    assert_eq!(
-        stored(&fixture).await?["rows"][0]["default_value"],
-        Value::Null
-    );
+    let after_null = stored(&fixture).await?;
+    assert_eq!(after_null["rows"][0]["default_value"], Value::Null);
+    assert_eq!(after_null["rows"][0]["enabled_pinned"], true);
 
     let supplied = fixture
         .send(Method::PUT, &by_id, &json!({"value": false}), None)
@@ -877,37 +877,26 @@ async fn variable_file_effects_stay_under_verified_root() -> Result<()> {
 }
 
 #[tokio::test]
-async fn variable_s10_update_and_s16_mutations_relay() -> Result<()> {
+async fn variable_s16_mcp_mutations_relay_without_local_effects() -> Result<()> {
     let fixture = Fixture::open().await?;
     let path = file_probe(&fixture)?;
     let before = stored(&fixture).await?;
     let mut revisions = fixture.watch_revisions().await?;
-    for (method, uri, args) in [
+    for (uri, args) in [
         (
-            Method::PUT,
-            format!("{VARIABLES}/{NAME}"),
-            json!({"value": null}),
-        ),
-        (
-            Method::POST,
             format!("{TOOLS}/create_variable"),
             json!({"name": NAME, "value": true}),
         ),
         (
-            Method::POST,
             format!("{TOOLS}/update_variable"),
             json!({"name": NAME, "value": null}),
         ),
-        (
-            Method::POST,
-            format!("{TOOLS}/delete_variable"),
-            json!({"name": NAME}),
-        ),
+        (format!("{TOOLS}/delete_variable"), json!({"name": NAME})),
     ] {
-        let reply = fixture.send(method, &uri, &args, None).await?;
+        let reply = fixture.send(Method::POST, &uri, &args, None).await?;
         assert_eq!(reply.body, json!({"backend": "proxy"}), "{uri}");
     }
-    assert_eq!(fixture.relays(), 4);
+    assert_eq!(fixture.relays(), 3);
     assert_eq!(stored(&fixture).await?, before);
     assert!(revisions.through_fence().await?.is_empty());
     assert_eq!(fs::read(&path)?, b"existing fixture\n");
