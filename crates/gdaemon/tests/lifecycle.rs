@@ -1895,6 +1895,30 @@ struct Runtime {
     home: TempDir,
 }
 
+impl Runtime {
+    async fn wait_for_worker_attachment(&self, previous: Option<u64>) -> Result<u64> {
+        timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(client) = self.worker.current()
+                    && Some(client.generation()) != previous
+                {
+                    return client.generation();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("waiting for a marked worker attachment")
+    }
+
+    async fn wait_for_terminal_restart(&self) -> Result<()> {
+        let first = self.wait_for_worker_attachment(None).await?;
+        fs::write(self.home.path().join("release-terminal-restart"), "")?;
+        self.wait_for_worker_attachment(Some(first)).await?;
+        Ok(())
+    }
+}
+
 /// Starts `RuntimeState::run` with one family built from the lease's watch,
 /// a 100 ms heartbeat and a `TERM_GRACE` drain unless `tune` changes them.
 async fn start_runtime(
@@ -2006,19 +2030,32 @@ async fn start_runtime_serving(
     })
 }
 
-/// Counts its starts in `starts`. The first start announces a restart of the terminals (the
-/// marker of `terminal_drain_marker_reaches_runtime_owner`) and exits; every later start writes
-/// `ready` and waits for the supervisor's EOF. The marker stays on disk, and the next
-/// lifetime's pre-spawn snapshot makes it inert, so only the first start announces.
-const RESTARTS_TERMINALS_ONCE: &str = r#"import os,pathlib,json,time
-home=pathlib.Path(os.environ['GOBBY_HOME']); p=home/'starts'
-n=len(p.read_text())+1 if p.exists() else 1
-p.write_text('a'*n)
-if n==1:
-    (home/'shutdown_intent_active.json').write_text(json.dumps({'intent':'restart','timestamp':time.time(),'details':{'drain_terminals':True}}))
-    raise SystemExit(0)
-(home/'ready').write_text('ready')
-open(int(os.environ['GOBBY_SUPERVISOR_FD']),'rb').read()
+/// Counts its starts in `starts`. After the first worker attaches, the test releases it to
+/// announce a terminal restart and exit. Later workers stay attached until the supervisor
+/// closes their channel. The next lifetime's pre-spawn snapshot makes the old marker inert.
+const RESTARTS_TERMINALS_ONCE: &str = r#"import asyncio
+import os
+from pathlib import Path
+
+home = Path(os.environ['GOBBY_HOME'])
+with (home / 'starts').open('a') as starts:
+    starts.write('a')
+(home / 'fixture.json').write_text('{"exit_on_spawn_marker":true}')
+
+import recovery_worker as worker
+from gobby.shutdown_intent import write_shutdown_intent
+
+async def restart_after_attachment(spawn):
+    if spawn != 1:
+        return
+    while not (home / 'release-terminal-restart').exists():
+        await asyncio.sleep(worker.POLL_SECONDS)
+    write_shutdown_intent('test', 'restart', os.getpid(), home=home,
+                          details={'drain_terminals': True})
+    os._exit(0)
+
+worker._exit_on_spawn_marker = restart_after_attachment
+worker.main()
 "#;
 
 #[tokio::test]
@@ -2116,13 +2153,7 @@ async fn a_promote_after_the_lease_is_released_and_before_the_services_stop_is_r
         )
         .await?;
         let _abort = AbortOnDrop(runtime.task.abort_handle());
-        timeout(Duration::from_secs(60), async {
-            while runtime.worker.current().is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .context("waiting for the marked worker attachment before stop")?;
+        runtime.wait_for_worker_attachment(None).await?;
         runtime.stop.send(true)?;
         timeout(Duration::from_secs(30), deactivating.notified())
             .await
@@ -2353,8 +2384,8 @@ async fn a_restart_of_the_terminals_hands_the_lease_to_the_next_lifetime_at_the_
         let runtime = start_runtime(
             db,
             "restart-owner",
-            (RESTARTS_TERMINALS_ONCE, RunnerMode::Python),
-            |_| {},
+            (RESTARTS_TERMINALS_ONCE, RunnerMode::Rust),
+            marked_worker_environment()?,
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
                     at_deactivate: hook_seen,
@@ -2380,8 +2411,7 @@ async fn a_restart_of_the_terminals_hands_the_lease_to_the_next_lifetime_at_the_
             }
         });
         let _counter = AbortOnDrop(counter.abort_handle());
-        // Only the second start writes `ready`.
-        wait_for_file(&runtime.home.path().join("ready")).await?;
+        runtime.wait_for_terminal_restart().await?;
 
         // Every assertion but the last is made before the stop, whose release publishes.
         assert_eq!(
@@ -2430,15 +2460,14 @@ async fn a_restart_of_the_terminals_keeps_the_sockets_open_until_the_stop() -> R
         let runtime = start_runtime_serving(
             db,
             "restart-sockets-owner",
-            (RESTARTS_TERMINALS_ONCE, RunnerMode::Python),
+            (RESTARTS_TERMINALS_ONCE, RunnerMode::Rust),
             (None, Some(socket.native())),
-            |_| {},
+            marked_worker_environment()?,
             |lease| Box::leak(Box::new(PausesHooks::new(lease))),
         )
         .await?;
         let _abort = AbortOnDrop(runtime.task.abort_handle());
-        // Only the second start writes `ready`.
-        wait_for_file(&runtime.home.path().join("ready")).await?;
+        runtime.wait_for_terminal_restart().await?;
         socket.relays().await;
         runtime.stop.send(true)?;
         timeout(Duration::from_secs(30), runtime.task).await???;
