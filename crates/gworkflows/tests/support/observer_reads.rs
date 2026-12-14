@@ -127,6 +127,11 @@ impl Default for ScriptedReads {
 }
 
 /// The scripted outcome of a store call that did not go through.
+pub fn deadline_read<T>() -> Read<T> {
+    // The current seam can only return ordinary unavailability for a timed-out read.
+    Read::Unavailable
+}
+
 fn refused<T>(outcome: &Read<()>) -> Option<Read<T>> {
     match outcome {
         Read::Available(()) => None,
