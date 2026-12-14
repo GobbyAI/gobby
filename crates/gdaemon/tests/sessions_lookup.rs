@@ -610,6 +610,60 @@ fn hook_rule_task_queries_refuse_ambiguous_and_out_of_scope_refs() {
     });
 }
 
+#[test]
+fn hook_rule_task_id_resolves_only_in_the_admitted_project() {
+    let seed = format!(
+        "INSERT INTO tasks (id, project_id, title, seq_num)
+         VALUES ('{HOME_TASK}', '{PROJECT}', 'Home', 9),
+                ('{AWAY_TASK}', '{AWAY}', 'Away', 9);"
+    );
+    seeded(&seed, async |pool| {
+        let scope = ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID"));
+        let mut confined = HookRuleTaskQueries::new(&pool, scope);
+        let mut unconfined = HookRuleTaskQueries::new(&pool, ProjectScope::Unconfined);
+        let actual = [
+            confined.task_id("#9").await,
+            confined.task_id("9").await,
+            confined.task_id("lookup-home#9").await,
+            confined.task_id(HOME_TASK).await,
+            confined.task_id("lookup-away#9").await,
+            confined.task_id(AWAY_TASK).await,
+            confined.task_id("#99").await,
+            confined.task_id("not-a-task").await,
+            unconfined.task_id("#9").await,
+            unconfined.task_id(HOME_TASK).await,
+        ];
+        let home = Ok(Some(HOME_TASK.to_owned()));
+        assert_eq!(
+            actual,
+            [
+                home.clone(),
+                home.clone(),
+                home.clone(),
+                home,
+                Ok(None),
+                Ok(None),
+                Ok(None),
+                Ok(None),
+                Ok(None),
+                Ok(None),
+            ]
+        );
+    });
+}
+
+#[test]
+fn hook_rule_task_id_reports_an_owner_read_error() {
+    seeded(
+        "ALTER TABLE tasks RENAME TO lookup_fault_fixture",
+        async |pool| {
+            let scope = ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID"));
+            let mut queries = HookRuleTaskQueries::new(&pool, scope);
+            assert_eq!(queries.task_id("#9").await, Err(HelperError::Seam));
+        },
+    );
+}
+
 fn seeded(seed: &str, test: impl AsyncFnOnce(Arc<Pool>)) {
     let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
