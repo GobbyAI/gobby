@@ -21,8 +21,7 @@ use gobby_workflows::engine::native_driver::CheckoutRoots;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, SessionSource};
 use gobby_workflows::seams::{
-    CheckoutFacts, NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
-    PathFact, PathKind,
+    NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -124,10 +123,11 @@ impl DriverStore for RowStore {
     }
 }
 
-/// A node that knows which of its paths are directories and where each git worktree tops out.
+/// A node that knows where each git worktree tops out. The directory test before `rev-parse`
+/// is the hub's own (git_utils.py:388), so the node is never asked for path facts; only the
+/// `rev-parse` goes to the node (daemon_git.py:460-519).
 #[derive(Clone, Default)]
 struct NodeTree {
-    dirs: Vec<String>,
     toplevels: HashMap<String, String>,
     /// Directories whose `rev-parse` times out.
     slow: Vec<String>,
@@ -136,30 +136,11 @@ struct NodeTree {
 impl NodeCheckoutBackend for NodeTree {
     fn read(&mut self, _machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
         match request {
-            NodeRequest::Files { paths, .. } => Ok(NodeReply::Files(CheckoutFacts {
-                root: "/synthetic/node".into(),
-                project_id: PROJECT.to_string(),
-                home: "/synthetic/node/home".into(),
-                temp_dir: "/synthetic/node/tmp".into(),
-                files: paths
-                    .into_iter()
-                    .map(|path| PathFact {
-                        kind: if self.dirs.contains(&path) {
-                            PathKind::Dir
-                        } else {
-                            PathKind::Missing
-                        },
-                        resolved: path.clone(),
-                        path,
-                        checkout_root: None,
-                        git_common_dir: None,
-                        project_root: None,
-                        project_id: None,
-                        data: None,
-                        truncated: false,
-                    })
-                    .collect(),
-            })),
+            NodeRequest::Files { paths, .. } => {
+                panic!(
+                    "the worktree root's directory test is hub-local, not a node read: {paths:?}"
+                )
+            }
             NodeRequest::Git { cwd, args, .. } => {
                 let toplevel = args.iter().any(|arg| arg == "--show-toplevel");
                 let result = if toplevel && self.slow.contains(&cwd) {
@@ -317,10 +298,9 @@ async fn hub_cwd_in_the_primary_checkout_resolves_the_primary_row() {
     let seen = deliver(delivery).await;
     assert!(seen.result.is_ok());
     assert_eq!(seen.path, resolved(&text(&repo)));
-    assert_eq!(
-        seen.asked,
-        vec![(EpochScope::Local, PROJECT, Some(toplevel(&repo)))]
-    );
+    // The overlay is asked for only when the worktree is not the primary
+    // (hook_project_path.py:102-109).
+    assert_eq!(seen.asked, vec![(EpochScope::Local, PROJECT, None)]);
 }
 
 /// Row 1b: the hub branch compares resolved paths (hook_project_path.py:102), so a cwd
@@ -336,6 +316,7 @@ async fn hub_primary_comparison_follows_links() {
     delivery.rows.primary.insert("local".into(), text(&link));
     let seen = deliver(delivery).await;
     assert_eq!(seen.path, resolved(&text(&link)));
+    assert_eq!(seen.asked, vec![(EpochScope::Local, PROJECT, None)]);
 }
 
 /// Row 2: a worktree registered for the project answers its registered spelling.
@@ -391,38 +372,43 @@ async fn checkout_free_project_reads_no_row() {
     assert!(seen.asked.is_empty());
 }
 
-/// Rows 6 and 12: a node delivery resolves on the node, through the node machine's row,
-/// though none of its paths exists on the hub. The row matches by normpath
-/// (hook_project_path.py:75-80).
+/// A plain hub directory under `temp`. A node path is a worktree candidate only when it is a
+/// directory on the hub too (git_utils.py:388); its `rev-parse` then runs on the node.
+fn hub_dir(temp: &Path, name: &str) -> String {
+    let path = temp.join(name);
+    std::fs::create_dir_all(&path).expect("fixture dir");
+    text(&path)
+}
+
+/// Rows 6 and 12: a node delivery takes its worktree root from the node's `rev-parse` and
+/// compares it with the node machine's row by normpath (hook_project_path.py:75-80).
 #[tokio::test]
 async fn node_row_matching_by_normpath_resolves_on_the_node() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "repo/sub");
+    let root = text(&temp.path().join("repo"));
+    let row = format!("{}/./repo/", text(temp.path()));
     let node = NodeTree {
-        dirs: vec!["/synthetic/node/repo/sub".into()],
-        toplevels: HashMap::from([(
-            "/synthetic/node/repo/sub".into(),
-            "/synthetic/node/repo".into(),
-        )]),
+        toplevels: HashMap::from([(cwd.clone(), root)]),
         slow: Vec::new(),
     };
-    let mut delivery = Delivery::remote(node, "/synthetic/node/repo/sub");
-    delivery
-        .rows
-        .primary
-        .insert(NODE.to_string(), "/synthetic/node/./repo/".into());
+    let mut delivery = Delivery::remote(node, &cwd);
+    delivery.rows.primary.insert(NODE.to_string(), row.clone());
     let seen = deliver(delivery).await;
-    assert_eq!(seen.path, resolved("/synthetic/node/./repo/"));
+    assert_eq!(seen.path, resolved(&row));
     assert_eq!(seen.asked, vec![(EpochScope::Remote(NODE), PROJECT, None)]);
 }
 
 /// Row 6: a node row that names another checkout leaves the worktree root.
 #[tokio::test]
 async fn node_row_for_another_checkout_keeps_the_worktree_root() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "repo");
     let node = NodeTree {
-        dirs: vec!["/synthetic/node/repo".into()],
-        toplevels: HashMap::from([("/synthetic/node/repo".into(), "/synthetic/node/repo".into())]),
+        toplevels: HashMap::from([(cwd.clone(), "/synthetic/node/repo".into())]),
         slow: Vec::new(),
     };
-    let mut delivery = Delivery::remote(node, "/synthetic/node/repo");
+    let mut delivery = Delivery::remote(node, &cwd);
     delivery
         .rows
         .primary
@@ -431,13 +417,17 @@ async fn node_row_for_another_checkout_keeps_the_worktree_root() {
     assert_eq!(seen.path, resolved("/synthetic/node/repo"));
 }
 
-/// Row 6c: on a node with no worktree root, the node machine's row stands
+/// Row 6c: a node cwd that is no directory on the hub gives no worktree root, though the
+/// node would answer its `rev-parse`, so the node machine's row stands
 /// (hook_project_path.py:76-77).
 #[tokio::test]
 async fn node_row_stands_without_a_worktree_root() {
     let node = NodeTree {
-        dirs: vec!["/synthetic/node/plain".into()],
-        ..NodeTree::default()
+        toplevels: HashMap::from([(
+            "/synthetic/node/plain".into(),
+            "/synthetic/node/plain".into(),
+        )]),
+        slow: Vec::new(),
     };
     let mut delivery = Delivery::remote(node, "/synthetic/node/plain");
     delivery
@@ -450,29 +440,21 @@ async fn node_row_stands_without_a_worktree_root() {
 
 /// Row 6b: the node branch compares by normpath only, so a row naming a link to the
 /// worktree does not match it.
+#[cfg(unix)]
 #[tokio::test]
 async fn node_row_is_not_compared_through_links() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "repo");
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&cwd, &alias).expect("fixture link");
     let node = NodeTree {
-        dirs: vec![
-            "/synthetic/node/repo".into(),
-            "/synthetic/node/alias".into(),
-        ],
-        toplevels: HashMap::from([
-            ("/synthetic/node/repo".into(), "/synthetic/node/repo".into()),
-            (
-                "/synthetic/node/alias".into(),
-                "/synthetic/node/repo".into(),
-            ),
-        ]),
+        toplevels: HashMap::from([(cwd.clone(), cwd.clone())]),
         slow: Vec::new(),
     };
-    let mut delivery = Delivery::remote(node, "/synthetic/node/repo");
-    delivery
-        .rows
-        .primary
-        .insert(NODE.to_string(), "/synthetic/node/alias".into());
+    let mut delivery = Delivery::remote(node, &cwd);
+    delivery.rows.primary.insert(NODE.to_string(), text(&alias));
     let seen = deliver(delivery).await;
-    assert_eq!(seen.path, resolved("/synthetic/node/repo"));
+    assert_eq!(seen.path, resolved(&cwd));
 }
 
 /// Row 7: a cwd outside any checkout, no metadata path and no row resolve nothing and write
@@ -539,19 +521,15 @@ async fn non_string_metadata_path_is_ignored() {
 /// (git_utils.py:407-413).
 #[tokio::test]
 async fn git_timeout_on_the_cwd_falls_through_to_the_metadata_path() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let slow = hub_dir(temp.path(), "slow");
+    let sub = hub_dir(temp.path(), "repo/sub");
     let node = NodeTree {
-        dirs: vec![
-            "/synthetic/node/slow".into(),
-            "/synthetic/node/repo/sub".into(),
-        ],
-        toplevels: HashMap::from([(
-            "/synthetic/node/repo/sub".into(),
-            "/synthetic/node/repo".into(),
-        )]),
-        slow: vec!["/synthetic/node/slow".into()],
+        toplevels: HashMap::from([(sub.clone(), "/synthetic/node/repo".into())]),
+        slow: vec![slow.clone()],
     };
-    let mut delivery = Delivery::remote(node, "/synthetic/node/slow");
-    delivery.metadata_path = Some(json!("/synthetic/node/repo/sub"));
+    let mut delivery = Delivery::remote(node, &slow);
+    delivery.metadata_path = Some(json!(sub));
     let seen = deliver(delivery).await;
     assert!(seen.result.is_ok());
     assert_eq!(seen.path, resolved("/synthetic/node/repo"));
