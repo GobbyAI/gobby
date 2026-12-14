@@ -1,9 +1,9 @@
-//! Persistence for the Sessions stop signal.
+//! Persistence for the Sessions stop signal and reads for coordination holds.
 
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, TransactionError};
-use tokio_postgres::Row;
+use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
 const SELECT_SIGNAL: &str = "SELECT session_id, source, reason, requested_at, acknowledged_at
@@ -54,6 +54,47 @@ pub async fn get_signal(pool: &Pool, session_id: &str) -> Result<Option<StopSign
         .await
         .and_then(|row| row.as_ref().map(stop_signal).transpose())
         .map_err(DomainError::internal)
+}
+
+/// Read a signal only if the session belongs to the project in the same snapshot.
+pub async fn get_signal_scoped(
+    pool: &Pool,
+    session_id: &str,
+    project_id: Uuid,
+) -> Result<Option<StopSignal>, DomainError> {
+    let client = pool.get().await.map_err(DomainError::internal)?;
+    client
+        .query_opt(
+            "SELECT signal.session_id, signal.source, signal.reason,
+                    signal.requested_at, signal.acknowledged_at
+             FROM session_stop_signals AS signal
+             JOIN sessions AS session_row ON session_row.id = signal.session_id
+             WHERE signal.session_id = $1::text::uuid AND session_row.project_id = $2",
+            &[&session_id, &project_id],
+        )
+        .await
+        .and_then(|row| row.as_ref().map(stop_signal).transpose())
+        .map_err(DomainError::internal)
+}
+
+/// Count the unresolved coordination waits that hold an admitted session's stop.
+pub async fn count_active_waits(
+    client: &Client,
+    waiter_session_id: Uuid,
+) -> Result<u64, tokio_postgres::Error> {
+    let row = client
+        .query_one(
+            "SELECT COUNT(*) FROM coordination_waits AS wait
+             JOIN sessions AS owner ON owner.id = wait.owner_session_id
+             WHERE wait.waiter_session_id = $1 AND wait.outcome = 'waiting'
+               AND wait.expires_at > clock_timestamp()
+               AND owner.status NOT IN ('completed', 'cancelled', 'closed', 'expired', 'deleted')",
+            &[&waiter_session_id],
+        )
+        .await?;
+    let count: i64 = row.try_get(0)?;
+    // PostgreSQL COUNT(*) returns a nonnegative bigint.
+    Ok(count as u64)
 }
 
 pub async fn acknowledge(

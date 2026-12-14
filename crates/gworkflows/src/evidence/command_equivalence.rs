@@ -5,7 +5,7 @@
 
 use std::sync::LazyLock;
 
-use gobby_runtime::classifier::shlex::ParsedShellCommand;
+use gobby_runtime::classifier::shlex::{self, ParsedShellCommand};
 use gobby_runtime::classifier::{ValidationDetectionConfig, classify_validation_command};
 use gobby_runtime::pystr::strip;
 use regex::Regex;
@@ -225,4 +225,97 @@ fn trailing_output_command(parsed: &ParsedShellCommand) -> Option<&'static str> 
         "printf" => Some("printf"),
         _ => None,
     }
+}
+
+static QUOTED_LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\\.|'[^']*'|"(?:\\.|[^"\\])*""#).expect("valid shell literal pattern")
+});
+
+/// Compare literal argv and exit-preserving redirects without changing meaning.
+pub(crate) fn canonical_command(command: &str) -> Option<String> {
+    if QUOTED_LITERAL
+        .replace_all(command, "")
+        .contains(['*', '?', '[', ']', '{', '}', '~'])
+    {
+        return None;
+    }
+    let command = normalize_validation_evidence_command(command, None);
+    let parsed = parse_validation_shell(&command);
+    if parsed.segments.is_empty()
+        || parsed.segments.len() != parsed.operators.len() + 1
+        || parsed.operators.iter().any(|operator| operator != "&&")
+    {
+        return None;
+    }
+    let segments: Vec<_> = parsed
+        .segments
+        .into_iter()
+        .map(|tokens| shlex::join(cargo_arguments(tokens)))
+        .collect();
+    Some(segments.join(" && "))
+}
+
+fn cargo_arguments(mut tokens: Vec<String>) -> Vec<String> {
+    let start = if matches!(tokens.as_slice(), [uv, run, ..] if uv == "uv" && run == "run") {
+        2
+    } else {
+        0
+    };
+    if tokens.get(start).is_none_or(|token| token != "cargo") {
+        return tokens;
+    }
+    if tokens.get(start + 1).is_some_and(|token| token == "fmt")
+        && matches!(tokens.as_slice(), [.., separator, check] if separator == "--" && check == "--check")
+    {
+        tokens.remove(tokens.len() - 2);
+    }
+    let arguments = tokens.split_off((start + 2).min(tokens.len()));
+    let mut forwarded = false;
+    for token in arguments {
+        if token == "--" {
+            forwarded = true;
+        }
+        if !forwarded {
+            if let Some(package) = token.strip_prefix("-p") {
+                tokens.push("--package".into());
+                if !package.is_empty() {
+                    tokens.push(package.into());
+                }
+                continue;
+            }
+            if let Some((option, value)) = token.split_once('=')
+                && matches!(option, "--package" | "--manifest-path" | "--target")
+            {
+                tokens.extend([option.into(), value.into()]);
+                continue;
+            }
+        } else if let Some(prefix) = token.get(..2)
+            && matches!(prefix, "-D" | "-A" | "-W" | "-F")
+            && token.len() > 2
+            && !token.contains('\n')
+        {
+            tokens.extend([prefix.into(), token[2..].into()]);
+            continue;
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+/// A file or directory covers its descendants. A node id covers only itself.
+pub(crate) fn target_covers(success: &str, failure: &str) -> bool {
+    if success == failure {
+        return true;
+    }
+    if success.starts_with('-') || failure.starts_with('-') || success.contains("::") {
+        return false;
+    }
+    let path = failure.split_once("::").map_or(failure, |(path, _)| path);
+    if success == "." {
+        return path != ".." && !path.starts_with('/') && !path.starts_with("../");
+    }
+    path == success
+        || path
+            .strip_prefix(success.trim_end_matches('/'))
+            .is_some_and(|remainder| remainder.starts_with('/'))
 }

@@ -56,6 +56,7 @@ pub(crate) mod mid_spawn;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;
+pub mod pydantic_int;
 pub mod pyyaml;
 pub mod session_credential;
 pub mod startup_step;
@@ -65,7 +66,7 @@ pub mod token_budget;
 pub mod tool_error_text;
 pub mod tool_outcomes;
 pub mod tool_results;
-mod workflow_export;
+pub mod workflow_export;
 pub mod write_fence;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.
@@ -127,6 +128,8 @@ pub mod capability_signing_key;
 pub mod capability_token;
 #[cfg(feature = "route-family")]
 pub mod family;
+#[cfg(feature = "route-family")]
+pub mod periodic;
 #[cfg(feature = "route-family")]
 pub mod recovery_step;
 #[cfg(feature = "route-family")]

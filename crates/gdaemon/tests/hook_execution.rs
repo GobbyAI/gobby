@@ -2,13 +2,19 @@
 //! adapter, its project and session bind the admitted machine, and the rule pass decides.
 //! Every case runs on a migrated run database on the isolated test hub.
 
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use gobby_core::admission::AgentClaims;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
     config_channel,
@@ -19,8 +25,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
-    CodexObservationsPort, CwdMarkerCheckouts, HookExecution, HookStatusSink, ReceiptStore,
-    RulePass, UnboundCheckoutBackend, project_error,
+    ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, GrokSessionsRoot, HookExecution,
+    HookStatusSink, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
+    session_codex_observations,
 };
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -38,8 +45,10 @@ use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, Rece
 use gobby_ingress::project::ProjectError;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::seams::HandlerError;
+use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use gobby_workflows::definitions::PermissionDecision;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
     RuleDriver,
@@ -47,13 +56,15 @@ use gobby_workflows::engine::driver::{
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookDecision, HookResponse};
+use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::fixture_database::migrated_database;
-use crate::hooks_ingress::{Home, PEER, delivery, live_post, observe, scripted_door};
+use crate::hooks_ingress::{
+    Home, PEER, delivery, hook_post, live_post, observe, scripted_door, session_post,
+};
 
 const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
@@ -61,6 +72,7 @@ const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
 const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
 const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
 const SESSION: &str = "11111111-2222-4333-8444-555555555555";
+const DROID_SESSION: &str = "44444444-5555-4666-8777-888888888888";
 const EXTERNAL: &str = "claude-external-1";
 const DENY_REASON: &str = "blocked by a synthetic rule";
 const ENVELOPE: &str = "n-1767225600000-door";
@@ -74,6 +86,8 @@ struct Hub {
     project_dir: String,
     database: RunDatabase,
     pool: Arc<Pool>,
+    /// The transcript service whose permits bound every blocking read.
+    transcripts: TranscriptHost,
 }
 
 impl Hub {
@@ -114,12 +128,14 @@ impl Hub {
             project.path().join(".gobby/project.json"),
             json!({"id": PROJECT, "name": "hook-execution-hub"}).to_string(),
         )?;
+        let home_path = home.path().to_path_buf();
         Ok(Self {
-            home: home.path().to_path_buf(),
+            home: home_path.clone(),
             _home: home,
             project_dir: project.path().to_string_lossy().into_owned(),
             _project: project,
             database,
+            transcripts: TranscriptHost::new(Arc::clone(&pool), home_path),
             pool,
         })
     }
@@ -139,6 +155,41 @@ impl Hub {
         ))?;
         Ok(())
     }
+
+    /// Records `path` as the session's transcript.
+    fn transcript(&self, id: &str, path: &Path) -> Result<()> {
+        let mut admin = connect_readwrite_without_grant(self.database.url())?;
+        admin.batch_execute(&format!(
+            "UPDATE sessions SET transcript_path = '{}' WHERE id = '{id}';",
+            path.display()
+        ))?;
+        Ok(())
+    }
+}
+
+/// A private OS home whose `relative` rollout records high reasoning effort, and that
+/// rollout's path. Its directories are owner-only on Unix; other platforms keep the default.
+fn codex_home(relative: &str) -> Result<(tempfile::TempDir, PathBuf)> {
+    let home = tempfile::tempdir()?;
+    let rollout = home.path().join(relative);
+    let mut directory = home.path().to_path_buf();
+    #[cfg(unix)]
+    std::fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
+    for part in Path::new(relative)
+        .parent()
+        .iter()
+        .flat_map(|parent| parent.iter())
+    {
+        directory.push(part);
+        std::fs::create_dir(&directory)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
+    }
+    std::fs::write(
+        &rollout,
+        "{\"type\":\"turn_context\",\"payload\":{\"effort\":\"high\"}}\n",
+    )?;
+    Ok((home, rollout))
 }
 
 /// What the rule pass saw of one delivery.
@@ -150,6 +201,9 @@ struct Seen {
     deadline: Instant,
     tool_response: Option<Value>,
     tool_output: Option<Value>,
+    completeness: Option<Value>,
+    reference: Option<Value>,
+    effort: Option<Value>,
 }
 
 type Reply = fn() -> Result<DriverOutcome, DriverError>;
@@ -199,6 +253,9 @@ impl RuleDriver for Recorder {
                 deadline: input.deadline,
                 tool_response: input.event.data.get("tool_response").cloned(),
                 tool_output: input.event.data.get("tool_output").cloned(),
+                completeness: input.event.data.get("tool_output_completeness").cloned(),
+                reference: input.event.data.get("tool_output_reference").cloned(),
+                effort: input.event.data.get("effort").cloned(),
             });
         }
         let reply = (self.reply)();
@@ -231,10 +288,6 @@ fn deny() -> Result<DriverOutcome, DriverError> {
         reason: Some(DENY_REASON.to_owned()),
         ..HookResponse::default()
     }))
-}
-
-fn past_deadline() -> Result<DriverOutcome, DriverError> {
-    Err(DriverError::DeadlineExceeded)
 }
 
 fn staged() -> StagedEffects {
@@ -378,7 +431,7 @@ type Built = Arc<Mutex<Vec<(EpochScope, Uuid, Option<(Uuid, Uuid)>)>>>;
 
 fn codex_port(built: &Built) -> CodexObservationsPort {
     let built = Arc::clone(built);
-    CodexObservationsPort(Arc::new(move |scope, hub, row| {
+    CodexObservationsPort(Arc::new(move |scope, hub, row, _limits| {
         if let Ok(mut built) = built.lock() {
             built.push((scope, hub, row.map(|row| (row.id, row.machine_id))));
         }
@@ -387,22 +440,30 @@ fn codex_port(built: &Built) -> CodexObservationsPort {
 }
 
 /// The handles a binding is built over; each case removes the one it tests.
-struct Parts {
+struct Parts<D = Recorder> {
     pool: bool,
-    pass: Option<Arc<Recorder>>,
+    pass: Option<Arc<D>>,
     sink: bool,
     codex: Option<CodexObservationsPort>,
+    projects: Option<ClaudeProjectsRoot>,
+    grok_sessions: Option<GrokSessionsRoot>,
+    transcripts: bool,
+    config: ConfigEpoch,
     checkouts: Option<Arc<Checkouts>>,
     receipts: Option<Arc<dyn ReceiptPreparation>>,
 }
 
-impl Parts {
-    fn with(pass: &Arc<Recorder>) -> Self {
+impl<D> Parts<D> {
+    fn with(pass: &Arc<D>) -> Self {
         Self {
             pool: true,
             pass: Some(Arc::clone(pass)),
             sink: true,
             codex: None,
+            projects: None,
+            grok_sessions: None,
+            transcripts: true,
+            config: ConfigEpoch::unpublished(),
             checkouts: Some(Checkouts::new(admitted)),
             receipts: None,
         }
@@ -416,7 +477,7 @@ fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
     }
 }
 
-fn binding(hub: &Hub, parts: Parts) -> HookExecution {
+fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution {
     let mut extensions = ContextExtensions::new();
     if let Some(driver) = parts.pass {
         extensions.insert(RulePass {
@@ -430,13 +491,22 @@ fn binding(hub: &Hub, parts: Parts) -> HookExecution {
     if let Some(port) = parts.codex {
         extensions.insert(port);
     }
+    if let Some(root) = parts.projects {
+        extensions.insert(root);
+    }
+    if let Some(root) = parts.grok_sessions {
+        extensions.insert(root);
+    }
+    if parts.transcripts {
+        extensions.insert(hub.transcripts.clone());
+    }
     if let Some(checkouts) = parts.checkouts {
         extensions.insert(CwdMarkerCheckouts(checkouts));
     }
     if let Some(receipts) = parts.receipts {
         extensions.insert(ReceiptStore(receipts));
     }
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let (config_publisher, config) = config_channel(parts.config);
     HookExecution::new(FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
@@ -458,6 +528,7 @@ struct Delivery {
     hook_type: &'static str,
     scope: EpochScope,
     header: Option<String>,
+    agent: Option<AgentClaims>,
     envelope: Option<String>,
     live: Option<String>,
     input: Value,
@@ -472,6 +543,7 @@ impl Delivery {
             hook_type,
             scope,
             header: None,
+            agent: None,
             envelope: None,
             live: None,
             input,
@@ -510,6 +582,7 @@ impl Delivery {
             admitted_header: self.envelope.clone(),
             live_decision_id: self.live.clone(),
             platform_session_id: self.header.clone(),
+            verified_agent: self.agent.clone(),
             scope: self.scope,
             deadline: self.deadline,
             admission: Box::new(Released(Arc::clone(&self.released))),
@@ -544,10 +617,15 @@ fn run(
 
 /// Claude's own rendering of `response` for a before-tool hook.
 fn claude_render(response: HookResponse) -> Map<String, Value> {
+    claude_render_for("pre-tool-use", response)
+}
+
+/// Claude's own rendering of `response` for `hook_type`.
+fn claude_render_for(hook_type: &str, response: HookResponse) -> Map<String, Value> {
     let local = LocalCheckout::default();
     let mut backend = UnboundCheckoutBackend;
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut backend);
-    let adapter = ClaudeAdapter::new("pre-tool-use", EpochScope::Local, &mut reads);
+    let adapter = ClaudeAdapter::new(hook_type, EpochScope::Local, &mut reads);
     adapter
         .translate_from_hook_response(response)
         .unwrap_or_default()
@@ -595,6 +673,9 @@ fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
             deadline: delivery.deadline,
             tool_response: None,
             tool_output: None,
+            completeness: None,
+            reference: None,
+            effort: None,
         })
     );
     Ok(())
@@ -636,6 +717,735 @@ fn a_saved_result_notice_is_not_read_back_from_disk() -> Result<()> {
         Some((notice.clone(), notice))
     );
     Ok(())
+}
+
+/// Reading a saved result back. Claude's notice names a slash path, so these run on Unix.
+#[cfg(unix)]
+mod saved_results {
+    use std::os::unix::fs::symlink;
+
+    use futures_util::future::join_all;
+    use gobby_daemon::front_door::hook_execution::claude_projects_root;
+    use gobby_ingress::adapters::capabilities::provider_capabilities;
+
+    use super::*;
+
+    const PROJECTS: &str = ".claude/projects";
+    const FOLDER: &str = ".claude/projects/-srv-app";
+    const FILE: &str = "tool-results/mcp-tracker-list_tasks-1.txt";
+    const TEXT: &str = "the saved result text";
+
+    /// An OS home whose Claude projects directory is owner-only, as Claude makes it.
+    fn claude_home() -> Result<(tempfile::TempDir, PathBuf)> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().canonicalize()?;
+        std::fs::create_dir_all(path.join(PROJECTS))?;
+        std::fs::set_permissions(path.join(PROJECTS), Permissions::from_mode(0o700))?;
+        Ok((home, path))
+    }
+
+    /// Writes `bytes` as the saved result of `session` (a path below `home`), at the modes
+    /// Claude gives its folders and files.
+    fn save(home: &Path, session: &str, bytes: impl AsRef<[u8]>) -> Result<PathBuf> {
+        let mut directory = home.to_path_buf();
+        for part in Path::new(session).join("tool-results").iter() {
+            directory.push(part);
+            if !directory.exists() {
+                std::fs::create_dir(&directory)?;
+                std::fs::set_permissions(&directory, Permissions::from_mode(0o755))?;
+            }
+        }
+        let file = home.join(session).join(FILE);
+        std::fs::write(&file, bytes)?;
+        std::fs::set_permissions(&file, Permissions::from_mode(0o644))?;
+        Ok(file)
+    }
+
+    /// A hub that holds the Claude session `EXTERNAL` as `SESSION`.
+    fn claude_hub() -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+        Ok(hub)
+    }
+
+    /// The claims of a session token minted on `machine`.
+    pub(super) fn claims(session: &str, machine: &str) -> AgentClaims {
+        AgentClaims {
+            kind: "session".to_owned(),
+            session_id: session.to_owned(),
+            project_id: PROJECT.to_owned(),
+            machine_id: machine.to_owned(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 0,
+            exp: i64::MAX,
+        }
+    }
+
+    fn own_session() -> String {
+        format!("{FOLDER}/{EXTERNAL}")
+    }
+
+    fn notice(saved: &Path) -> Value {
+        Value::String(format!(
+            "Error: result (120,000 characters) exceeds maximum allowed tokens. \
+             Output has been saved to {}.",
+            saved.display()
+        ))
+    }
+
+    fn post_tool(scope: EpochScope, cwd: &str, saved: &Path) -> Delivery {
+        let machine = if scope == EpochScope::Local {
+            HUB
+        } else {
+            NODE
+        };
+        let input = json!({
+            "session_id": EXTERNAL,
+            "cwd": cwd,
+            "machine_id": machine,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__tracker__list_tasks",
+            "tool_input": {"status": "open"},
+            "tool_response": notice(saved),
+        });
+        Delivery {
+            agent: Some(claims(SESSION, machine)),
+            ..Delivery::claude("post-tool-use", scope, input)
+        }
+    }
+
+    fn parts(pass: &Arc<Recorder>, home: &Path) -> Parts {
+        Parts {
+            projects: Some(claude_projects_root(Some(home))),
+            ..Parts::with(pass)
+        }
+    }
+
+    /// The tool response the rule pass sees for `delivery`, after checking that the pass's
+    /// tool output is the same.
+    fn response(hub: &Hub, parts: Parts, delivery: &Delivery) -> Result<Value> {
+        let pass = parts.pass.clone().context("a rule pass is bound")?;
+        let outcome = run(&binding(hub, parts), delivery)?;
+        ensure!(outcome.is_ok(), "{outcome:?}");
+        let seen = pass.seen().context("the rule pass ran")?;
+        ensure!(seen.tool_output == seen.tool_response, "{seen:?}");
+        seen.tool_response.context("a tool response")
+    }
+
+    /// `response` for a local delivery naming `saved`, under `home`'s projects directory.
+    fn read_back(hub: &Hub, home: &Path, saved: &Path) -> Result<Value> {
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, saved);
+        response(hub, parts(&Recorder::new(allow), home), &delivery)
+    }
+
+    /// Python opens the file as text, so CRLF and CR line ends arrive as LF.
+    #[test]
+    fn a_sessions_own_saved_result_replaces_its_notice() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        for (saved, expected) in [(TEXT, TEXT), ("a\r\nb\rc\n", "a\nb\nc\n")] {
+            let path = save(&home, &own_session(), saved)?;
+            assert_eq!(read_back(&hub, &home, &path)?, json!(expected), "{saved:?}");
+        }
+        Ok(())
+    }
+
+    /// Python's text read fails the hook on bytes that are not UTF-8.
+    #[test]
+    fn a_saved_result_that_is_not_utf8_fails_the_hook() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), b"text \xff\xfe")?;
+        let pass = Recorder::new(allow);
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &saved);
+        let outcome = run(&binding(&hub, parts(&pass, &home)), &delivery)?;
+        assert!(
+            matches!(outcome, Err(AdapterExecutionError::Failed { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(pass.seen(), None);
+        Ok(())
+    }
+
+    /// `read_back` with the configured limit set to `limit`.
+    fn read_within(hub: &Hub, home: &Path, saved: &Path, limit: &Value) -> Result<Value> {
+        let parts = Parts {
+            config: ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(Map::from_iter([(
+                    "hooks.claude_saved_result_bytes".to_owned(),
+                    limit.clone(),
+                )])),
+            },
+            ..parts(&Recorder::new(allow), home)
+        };
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, saved);
+        response(hub, parts, &delivery)
+    }
+
+    #[test]
+    fn the_configured_limit_is_inclusive() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        for (limit, expected) in [(TEXT.len(), json!(TEXT)), (TEXT.len() - 1, notice(&saved))] {
+            let seen = read_within(&hub, &home, &saved, &json!(limit))?;
+            assert_eq!(seen, expected, "{limit}");
+        }
+        Ok(())
+    }
+
+    /// A limit that is not a positive integer means the 16 MiB default, never no limit.
+    #[test]
+    fn an_unusable_limit_means_the_default() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let oversized = saved.with_file_name("mcp-oversized-1.txt");
+        std::fs::File::create(&oversized)?.set_len(16 * 1024 * 1024 + 1)?;
+        for limit in [json!(null), json!(0), json!(-1), json!(1.5), json!("many")] {
+            let seen = read_within(&hub, &home, &saved, &limit)?;
+            assert_eq!(seen, json!(TEXT), "{limit}");
+            let seen = read_within(&hub, &home, &oversized, &limit)?;
+            assert!(
+                seen == notice(&oversized),
+                "{limit} read the oversized file"
+            );
+        }
+        Ok(())
+    }
+
+    /// The read holds one of the transcript service's permits, so the delivery waits while
+    /// none is free.
+    #[test]
+    fn a_saved_result_is_read_under_a_transcript_permit() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let permits = Arc::clone(hub.transcripts.permits());
+        let free = permits.available_permits();
+        let held = Arc::clone(&permits).try_acquire_many_owned(u32::try_from(free)?)?;
+        let pass = Recorder::new(allow);
+        let binding = binding(&hub, parts(&pass, &home));
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &saved);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let outcome = runtime.block_on(async {
+            let mut execution = binding.execute(delivery.admitted());
+            let early = tokio::time::timeout(Duration::from_secs(1), &mut execution).await;
+            ensure!(early.is_err(), "the delivery did not wait: {early:?}");
+            drop(held);
+            Ok(execution.await)
+        })?;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(
+            pass.seen().and_then(|seen| seen.tool_response),
+            Some(json!(TEXT))
+        );
+        assert_eq!(permits.available_permits(), free);
+        Ok(())
+    }
+
+    /// With no permit free, a delivery that would read the file waits. Every other Claude
+    /// hook, and an unknown one, finishes although its payload carries the same notice.
+    #[test]
+    fn only_post_tool_hooks_reach_for_a_saved_result() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let permits = Arc::clone(hub.transcripts.permits());
+        let free = u32::try_from(permits.available_permits())?;
+        let _held = permits.try_acquire_many_owned(free)?;
+        let deliveries: Vec<Delivery> = provider_capabilities("claude")
+            .context("Claude's capabilities")?
+            .hook_aliases
+            .iter()
+            .flat_map(|(alias, hook)| [*alias, *hook])
+            .chain(["unknown-hook"])
+            .map(|hook_type| Delivery {
+                hook_type,
+                ..post_tool(EpochScope::Local, &hub.project_dir, &saved)
+            })
+            .collect();
+        let binding = binding(&hub, parts(&Recorder::new(allow), &home));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let waited = runtime.block_on(async {
+            join_all(deliveries.iter().map(|delivery| {
+                tokio::time::timeout(Duration::from_secs(5), binding.execute(delivery.admitted()))
+            }))
+            .await
+        });
+        let waiting: Vec<&str> = deliveries
+            .iter()
+            .zip(&waited)
+            .filter(|(_, outcome)| outcome.is_err())
+            .map(|(delivery, _)| delivery.hook_type)
+            .collect();
+        assert_eq!(
+            waiting,
+            [
+                "PostToolUse",
+                "post-tool-use",
+                "PostToolUseFailure",
+                "post-tool-use-failure"
+            ]
+        );
+        Ok(())
+    }
+
+    /// A saved result is read only for the session a token minted on the hub proves. With no
+    /// permit free, a delivery that reaches for the file waits; every one here finishes with
+    /// its notice, although the payload names a real hub session.
+    #[test]
+    fn a_saved_result_needs_a_proven_session_on_the_hub() -> Result<()> {
+        const ON_NODE: &str = "22222222-2222-4333-8444-555555555555";
+        const CODEX: &str = "33333333-2222-4333-8444-555555555555";
+        const OTHER: &str = "44444444-2222-4333-8444-555555555555";
+        const UNKNOWN: &str = "55555555-2222-4333-8444-555555555555";
+        let hub = claude_hub()?;
+        hub.session(ON_NODE, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+        hub.session(CODEX, EXTERNAL, HUB, "codex", PROJECT)?;
+        hub.session(OTHER, "claude-external-other", HUB, "claude", PROJECT)?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let permits = Arc::clone(hub.transcripts.permits());
+        let free = u32::try_from(permits.available_permits())?;
+        let _held = permits.try_acquire_many_owned(free)?;
+        let cases: Vec<_> = [
+            ("no verified token", None),
+            ("a token minted on a node", Some(claims(SESSION, NODE))),
+            ("a token that names no machine", Some(claims(SESSION, ""))),
+            ("a session without a row", Some(claims(UNKNOWN, HUB))),
+            ("a session on a node", Some(claims(ON_NODE, HUB))),
+            ("another CLI's session", Some(claims(CODEX, HUB))),
+            ("another Claude session", Some(claims(OTHER, HUB))),
+        ]
+        .into_iter()
+        .map(|(case, agent)| {
+            let pass = Recorder::new(allow);
+            let delivery = Delivery {
+                agent,
+                ..post_tool(EpochScope::Local, &hub.project_dir, &saved).header(SESSION)
+            };
+            (case, binding(&hub, parts(&pass, &home)), pass, delivery)
+        })
+        .collect();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let outcomes = runtime.block_on(async {
+            join_all(cases.iter().map(|(_, binding, _, delivery)| {
+                tokio::time::timeout(Duration::from_secs(5), binding.execute(delivery.admitted()))
+            }))
+            .await
+        });
+        let reached: Vec<&str> = cases
+            .iter()
+            .zip(&outcomes)
+            .filter(|(_, outcome)| outcome.is_err())
+            .map(|((case, ..), _)| *case)
+            .collect();
+        assert_eq!(reached, [""; 0]);
+        for (case, _, pass, _) in &cases {
+            let seen = pass.seen().context("the rule pass ran")?;
+            assert_eq!(seen.tool_response, Some(notice(&saved)), "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_that_is_not_the_sessions_own_saved_result_keeps_its_notice() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let own = own_session();
+        let outside = format!(".claude/projects-old/-srv-app/{EXTERNAL}");
+        save(&home, &own, TEXT)?;
+        let folder = home.join(&own).join("tool-results/mcp-folder-1.txt");
+        std::fs::create_dir(&folder)?;
+        for (case, path) in [
+            ("outside the root", save(&home, &outside, TEXT)?),
+            (
+                "too shallow",
+                save(&home, &format!("{PROJECTS}/{EXTERNAL}"), TEXT)?,
+            ),
+            (
+                "too deep",
+                save(&home, &format!("{FOLDER}/nested/{EXTERNAL}"), TEXT)?,
+            ),
+            (
+                "another session",
+                save(&home, &format!("{FOLDER}/{EXTERNAL}-other"), TEXT)?,
+            ),
+            (
+                "a parent part inside the root",
+                home.join(format!("{FOLDER}/../-srv-app/{EXTERNAL}/{FILE}")),
+            ),
+            (
+                "a parent part that leaves the root",
+                home.join(format!(
+                    "{PROJECTS}/../projects-old/-srv-app/{EXTERNAL}/{FILE}"
+                )),
+            ),
+            ("a directory", folder),
+            (
+                "a missing file",
+                home.join(&own).join("tool-results/mcp-missing-1.txt"),
+            ),
+        ] {
+            assert_eq!(read_back(&hub, &home, &path)?, notice(&path), "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_saved_result_keeps_its_notice() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let results = home.join(own_session()).join("tool-results");
+        let symlinked = results.join("mcp-symlink-1.txt");
+        symlink(&saved, &symlinked)?;
+        let twice = results.join("mcp-twice-1.txt");
+        std::fs::write(&twice, TEXT)?;
+        std::fs::hard_link(&twice, results.join("mcp-twice-2.txt"))?;
+        let linked = home.join(PROJECTS).join("-srv-linked");
+        std::fs::create_dir(&linked)?;
+        symlink(home.join(own_session()), linked.join(EXTERNAL))?;
+        for (case, path) in [
+            ("a symlinked file", symlinked),
+            ("a hard-linked file", twice),
+            ("a symlinked folder", linked.join(EXTERNAL).join(FILE)),
+        ] {
+            assert_eq!(read_back(&hub, &home, &path)?, notice(&path), "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_root_open_to_other_users_keeps_the_notice() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        std::fs::set_permissions(home.join(PROJECTS), Permissions::from_mode(0o755))?;
+        assert_eq!(read_back(&hub, &home, &saved)?, notice(&saved));
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_result_without_a_transcript_service_keeps_its_notice() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let parts = Parts {
+            transcripts: false,
+            ..parts(&Recorder::new(allow), &home)
+        };
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &saved);
+        assert_eq!(response(&hub, parts, &delivery)?, notice(&saved));
+        Ok(())
+    }
+
+    /// A node's path names a file on the node, so the hub never opens it.
+    #[test]
+    fn a_node_saved_result_keeps_its_notice() -> Result<()> {
+        let hub = claude_hub()?;
+        let (_guard, home) = claude_home()?;
+        let saved = save(&home, &own_session(), TEXT)?;
+        let delivery = post_tool(node()?, "/srv/node-app", &saved);
+        let parts = parts(&Recorder::new(allow), &home);
+        assert_eq!(response(&hub, parts, &delivery)?, notice(&saved));
+        Ok(())
+    }
+}
+
+/// Grok cuts a large MCP result short in the hook and names the file that holds all of it
+/// (Python's `_spilled_mcp_output`, grok.py:44-60).
+mod grok_overflow {
+    use std::os::unix::fs::symlink;
+
+    use gobby_daemon::front_door::hook_execution::grok_sessions_root;
+
+    use super::saved_results::claims;
+    use super::*;
+
+    const SESSIONS: &str = ".grok/sessions";
+    const FOLDER: &str = "%2Fsrv%2Fapp";
+    const OTHER_SESSION: &str = "grok-external-other";
+    const CALL: &str = "call_7";
+
+    /// Creates `path` and each missing folder above it at `mode`.
+    fn folder(path: &Path, mode: u32) -> Result<()> {
+        if path.exists() {
+            return Ok(());
+        }
+        folder(path.parent().context("a parent folder")?, mode)?;
+        std::fs::create_dir(path)?;
+        std::fs::set_permissions(path, Permissions::from_mode(mode))?;
+        Ok(())
+    }
+
+    /// An OS home whose Grok sessions folder is owner-only, as Grok makes it.
+    fn grok_home() -> Result<(tempfile::TempDir, PathBuf)> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().canonicalize()?;
+        folder(&path.join(SESSIONS), 0o700)?;
+        Ok((home, path))
+    }
+
+    /// Writes a whole result as `<session>/<leaf>/<call>.json` at Grok's modes: the session is
+    /// owner-only, and the folder in it is open to other users.
+    fn spill(session: &Path, leaf: &str, call: &str) -> Result<String> {
+        folder(session, 0o700)?;
+        folder(&session.join(leaf), 0o755)?;
+        let file = session.join(leaf).join(format!("{call}.json"));
+        std::fs::write(&file, r#"{"complete":true}"#)?;
+        std::fs::set_permissions(&file, Permissions::from_mode(0o644))?;
+        Ok(file.display().to_string())
+    }
+
+    fn own_session(home: &Path) -> PathBuf {
+        home.join(SESSIONS).join(FOLDER).join(EXTERNAL)
+    }
+
+    fn notice(path: &str) -> String {
+        format!(
+            "partial\n\n[MCP output truncated: 10 of 20 bytes shown. \
+             Full output written to: {path}. The full output is valid JSON]"
+        )
+    }
+
+    /// A post-tool delivery in Grok's own spelling of its keys.
+    fn post_tool(scope: EpochScope, cwd: &str, path: &str) -> Delivery {
+        let machine = if scope == EpochScope::Local {
+            HUB
+        } else {
+            NODE
+        };
+        let input = json!({
+            "sessionId": EXTERNAL,
+            "cwd": cwd,
+            "machine_id": machine,
+            "hookEventName": "post_tool_use",
+            "toolName": "mcp__tracker__list_tasks",
+            "toolUseId": CALL,
+            "toolInput": {"status": "open"},
+            "toolResult": {"type": "MCP", "output": {"OkayOutput": notice(path)}},
+        });
+        Delivery {
+            source: "grok",
+            agent: Some(claims(SESSION, machine)),
+            ..Delivery::claude("post_tool_use", scope, input)
+        }
+    }
+
+    /// The tool output the rule pass sees, its completeness and its reference.
+    type Output = (Option<Value>, Option<Value>, Option<Value>);
+
+    fn whole() -> Output {
+        (
+            Some(json!({"complete": true})),
+            Some(json!("complete")),
+            None,
+        )
+    }
+
+    fn truncated(path: &str) -> Output {
+        (
+            Some(json!(notice(path))),
+            Some(json!("incomplete")),
+            Some(json!(path)),
+        )
+    }
+
+    fn parts(pass: &Arc<Recorder>, home: &Path) -> Parts {
+        Parts {
+            grok_sessions: Some(grok_sessions_root(Some(home))),
+            ..Parts::with(pass)
+        }
+    }
+
+    fn seen(pass: &Recorder) -> Result<Output> {
+        let seen = pass.seen().context("the rule pass ran")?;
+        Ok((seen.tool_output, seen.completeness, seen.reference))
+    }
+
+    fn output(hub: &Hub, parts: Parts, delivery: &Delivery) -> Result<Output> {
+        let pass = parts.pass.clone().context("a rule pass is bound")?;
+        let outcome = run(&binding(hub, parts), delivery)?;
+        ensure!(outcome.is_ok(), "{outcome:?}");
+        seen(&pass)
+    }
+
+    /// A hub that holds the Grok session `EXTERNAL` as `SESSION`.
+    fn grok_hub() -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "grok", PROJECT)?;
+        Ok(hub)
+    }
+
+    /// A managed run names the file through its own Grok home, whose sessions folder links to
+    /// the real one (grok_sandbox_home.py).
+    #[test]
+    fn a_sessions_own_overflow_replaces_its_truncated_output() -> Result<()> {
+        let hub = grok_hub()?;
+        let (_guard, home) = grok_home()?;
+        let direct = spill(&own_session(&home), "mcp", CALL)?;
+        let managed = format!(
+            "/srv/gobby/run/sandbox/run-1/cache/grok-home/sessions/{FOLDER}/{EXTERNAL}/mcp/{CALL}.json"
+        );
+        let mut wrong = Vec::new();
+        for (case, path) in [("its own path", direct), ("a managed run's path", managed)] {
+            let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+            let seen = output(&hub, parts(&Recorder::new(allow), &home), &delivery)?;
+            if seen != whole() {
+                wrong.push((case, seen));
+            }
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
+
+    /// The read holds one of the transcript service's permits, so the delivery waits while
+    /// none is free.
+    #[test]
+    fn an_overflow_is_read_under_a_transcript_permit() -> Result<()> {
+        let hub = grok_hub()?;
+        let (_guard, home) = grok_home()?;
+        let path = spill(&own_session(&home), "mcp", CALL)?;
+        let permits = Arc::clone(hub.transcripts.permits());
+        let free = permits.available_permits();
+        let held = Arc::clone(&permits).try_acquire_many_owned(u32::try_from(free)?)?;
+        let pass = Recorder::new(allow);
+        let binding = binding(&hub, parts(&pass, &home));
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let outcome = runtime.block_on(async {
+            let mut execution = binding.execute(delivery.admitted());
+            let early = tokio::time::timeout(Duration::from_secs(1), &mut execution).await;
+            ensure!(early.is_err(), "the delivery did not wait: {early:?}");
+            drop(held);
+            Ok(execution.await)
+        })?;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(seen(&pass)?, whole());
+        assert_eq!(permits.available_permits(), free);
+        Ok(())
+    }
+
+    #[test]
+    fn an_overflow_needs_a_proven_session_on_the_hub() -> Result<()> {
+        const ON_NODE: &str = "22222222-2222-4333-8444-555555555555";
+        const CODEX: &str = "33333333-2222-4333-8444-555555555555";
+        const OTHER: &str = "44444444-2222-4333-8444-555555555555";
+        const UNKNOWN: &str = "55555555-2222-4333-8444-555555555555";
+        let hub = grok_hub()?;
+        hub.session(ON_NODE, EXTERNAL, NODE, "grok", NODE_PROJECT)?;
+        hub.session(CODEX, EXTERNAL, HUB, "codex", PROJECT)?;
+        hub.session(OTHER, OTHER_SESSION, HUB, "grok", PROJECT)?;
+        let (_guard, home) = grok_home()?;
+        let path = spill(&own_session(&home), "mcp", CALL)?;
+        let local = |agent| Delivery {
+            agent,
+            ..post_tool(EpochScope::Local, &hub.project_dir, &path).header(SESSION)
+        };
+        let mut wrong = Vec::new();
+        for (case, delivery) in [
+            ("no verified token", local(None)),
+            (
+                "a token minted on a node",
+                local(Some(claims(SESSION, NODE))),
+            ),
+            (
+                "a token that names no machine",
+                local(Some(claims(SESSION, ""))),
+            ),
+            ("a session without a row", local(Some(claims(UNKNOWN, HUB)))),
+            ("a session on a node", local(Some(claims(ON_NODE, HUB)))),
+            ("another CLI's session", local(Some(claims(CODEX, HUB)))),
+            ("another Grok session", local(Some(claims(OTHER, HUB)))),
+            (
+                "a node delivery",
+                post_tool(node()?, "/srv/node-app", &path),
+            ),
+        ] {
+            let seen = output(&hub, parts(&Recorder::new(allow), &home), &delivery)?;
+            if seen != truncated(&path) {
+                wrong.push((case, seen));
+            }
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
+
+    /// Every path here but the missing one leads to a real file, so only the refusal keeps the
+    /// truncated output.
+    #[test]
+    fn a_path_that_is_not_this_calls_overflow_keeps_the_truncated_output() -> Result<()> {
+        let hub = grok_hub()?;
+        let (_guard, home) = grok_home()?;
+        let sessions = home.join(SESSIONS);
+        let root = sessions.display();
+        let own = own_session(&home);
+        let path = spill(&own, "mcp", CALL)?;
+        let tail = format!("{EXTERNAL}/mcp/{CALL}.json");
+        spill(&sessions.join(EXTERNAL), "mcp", CALL)?;
+        spill(&home.join(".grok").join(EXTERNAL), "mcp", CALL)?;
+        symlink(sessions.join(FOLDER), sessions.join("linked"))?;
+        let twice = sessions.join("twice").join(EXTERNAL);
+        let hard_linked = spill(&twice, "mcp", CALL)?;
+        std::fs::hard_link(&hard_linked, twice.join("mcp/call_9.json"))?;
+        let bound = || parts(&Recorder::new(allow), &home);
+        let mut wrong = Vec::new();
+        for (case, path) in [
+            (
+                "another session",
+                spill(&sessions.join(FOLDER).join(OTHER_SESSION), "mcp", CALL)?,
+            ),
+            ("another call", spill(&own, "mcp", "call_8")?),
+            ("a folder that is not mcp", spill(&own, "other", CALL)?),
+            ("an empty project part", format!("{root}//{tail}")),
+            ("a dot as the project", format!("{root}/./{tail}")),
+            ("a parent part as the project", format!("{root}/../{tail}")),
+            ("a linked project folder", format!("{root}/linked/{tail}")),
+            ("a hard-linked file", hard_linked),
+            ("a missing file", format!("{root}/%2Fsrv%2Fgone/{tail}")),
+        ] {
+            let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+            let seen = output(&hub, bound(), &delivery)?;
+            if seen != truncated(&path) {
+                wrong.push((case, seen));
+            }
+        }
+
+        let delivery = post_tool(EpochScope::Local, &hub.project_dir, &path);
+        let unbound = Parts::with(&Recorder::new(allow));
+        let unserved = Parts {
+            transcripts: false,
+            ..bound()
+        };
+        for (case, parts) in [
+            ("no root is bound", unbound),
+            ("no transcript service is bound", unserved),
+        ] {
+            let seen = output(&hub, parts, &delivery)?;
+            if seen != truncated(&path) {
+                wrong.push((case, seen));
+            }
+        }
+        std::fs::set_permissions(&sessions, Permissions::from_mode(0o755))?;
+        let seen = output(&hub, bound(), &delivery)?;
+        if seen != truncated(&path) {
+            wrong.push(("a root open to other users", seen));
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
 }
 
 #[test]
@@ -789,6 +1599,35 @@ fn a_node_delivery_never_binds_a_hub_owned_session() -> Result<()> {
     Ok(())
 }
 
+/// Python's `find_active_by_external_id` (storage/sessions/_discovery.py:74-103) passes over
+/// an ended session, however recent.
+#[test]
+fn a_live_session_names_the_project_over_a_newer_ended_one() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let ended = "22222222-3333-4444-8555-666666666666";
+    hub.session(SESSION, EXTERNAL, HUB, "claude", NODE_PROJECT)?;
+    hub.session(ended, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.batch_execute(&format!(
+        "UPDATE sessions SET status = 'active', updated_at = now() - interval '1 hour'
+             WHERE id = '{SESSION}';
+         UPDATE sessions SET status = 'closed', updated_at = now() WHERE id = '{ended}';"
+    ))?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(
+        pass.seen().map(|seen| seen.project),
+        Some(PassProject::Project(uuid(NODE_PROJECT)?))
+    );
+    Ok(())
+}
+
 /// Declared pin: the driver-not-called assert passes in red; the outcome assert fails first.
 #[test]
 fn a_skipped_project_allows_without_the_pass() -> Result<()> {
@@ -923,22 +1762,409 @@ fn an_unparseable_project_id_fails() -> Result<()> {
     Ok(())
 }
 
+/// How one failed rule pass is answered.
+enum Failing {
+    Retries,
+    Continues,
+    /// Blocks for this reason, with one audit row under this rule id and tool name.
+    Blocks(&'static str, &'static str, &'static str),
+}
+
+/// Every audit row written since the last call: session, step, kind, rule, result, tool,
+/// condition and reason.
+fn taken_audit_rows(hub: &Hub) -> Result<Vec<[Option<String>; 8]>> {
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let rows = admin.query(
+        "DELETE FROM workflow_audit_log RETURNING session_id::text, step, event_type, rule_id,
+             result, tool_name, condition, reason",
+        &[],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|row| std::array::from_fn(|column| row.get(column)))
+        .collect())
+}
+
+/// Python's answer to each rule pass failure (rule_evaluator.py:185-203, workflows/hooks.py:385-405):
+/// a timeout is retried except on Stop and StopFailure, any other failure blocks a tool
+/// decision, unread session variables block Stop, and every other hook continues. A block
+/// is audited under the bound session.
 #[test]
-fn a_rule_pass_error_fails() -> Result<()> {
+fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
+    const SAFETY: &str = "hook-before-tool-safety";
+    const DEFINITIONS: &str =
+        "Workflow evaluation failed; blocking tool call for safety: DefinitionsUnavailable";
+    const INPUT: &str =
+        "Workflow evaluation failed; blocking tool call for safety: InputUnavailable";
+    const SEAM: &str = "Workflow evaluation failed; blocking tool call for safety: SeamUnavailable";
+    let deadline: Reply = || Err(DriverError::DeadlineExceeded);
+    let definitions: Reply = || Err(DriverError::DefinitionsUnavailable);
+    let input: Reply = || Err(DriverError::InputUnavailable);
+    let seam: Reply = || Err(DriverError::SeamUnavailable);
+    let stop_load: Reply = || Err(DriverError::StopLoadFailure);
+    let read = json!({"tool_name": "Read", "tool_input": {"file_path": "README.md"}});
+    let proxied = json!({
+        "tool_name": "mcp__gobby__call_tool",
+        "tool_input": {"server_name": "synthetic", "tool_name": "probe", "arguments": {}},
+    });
+    let prompt = json!({"prompt": "hello"});
+    let none = json!({});
+    let tool = ("pre-tool-use", "PreToolUse", &read);
+    let proxy = ("pre-tool-use", "PreToolUse", &proxied);
+    let permission = ("permission-request", "PermissionRequest", &read);
+    let submit = ("user-prompt-submit", "UserPromptSubmit", &prompt);
+    let stop = ("stop", "Stop", &none);
+    let stop_failure = ("stop-failure", "StopFailure", &none);
+
     let hub = Hub::new(Some(HUB))?;
-    let pass = Recorder::new(past_deadline);
-    let delivery = Delivery::claude(
-        "pre-tool-use",
-        EpochScope::Local,
-        hub_tool_call(&hub.project_dir),
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut expected = Vec::new();
+    let mut observed = Vec::new();
+    for (name, (hook_type, event_name, fields), reply, bound, failing) in [
+        ("tool deadline", tool, deadline, true, Failing::Retries),
+        (
+            "tool definitions",
+            tool,
+            definitions,
+            true,
+            Failing::Blocks(DEFINITIONS, SAFETY, "Read"),
+        ),
+        (
+            "tool input",
+            tool,
+            input,
+            true,
+            Failing::Blocks(INPUT, SAFETY, "Read"),
+        ),
+        (
+            "tool seam",
+            tool,
+            seam,
+            true,
+            Failing::Blocks(SEAM, SAFETY, "Read"),
+        ),
+        (
+            "proxied tool seam",
+            proxy,
+            seam,
+            true,
+            Failing::Blocks(SEAM, SAFETY, "synthetic:probe"),
+        ),
+        (
+            "unbound tool seam",
+            tool,
+            seam,
+            false,
+            Failing::Blocks(SEAM, SAFETY, "Read"),
+        ),
+        (
+            "permission deadline",
+            permission,
+            deadline,
+            true,
+            Failing::Retries,
+        ),
+        (
+            "permission seam",
+            permission,
+            seam,
+            true,
+            Failing::Blocks(SEAM, SAFETY, "Read"),
+        ),
+        ("prompt deadline", submit, deadline, true, Failing::Retries),
+        ("prompt seam", submit, seam, true, Failing::Continues),
+        ("stop deadline", stop, deadline, true, Failing::Continues),
+        ("stop seam", stop, seam, true, Failing::Continues),
+        (
+            "stop load",
+            stop,
+            stop_load,
+            true,
+            Failing::Blocks(
+                "Could not load session state. Try again.",
+                "variable-load-failure",
+                "-",
+            ),
+        ),
+        (
+            "stop failure deadline",
+            stop_failure,
+            deadline,
+            true,
+            Failing::Continues,
+        ),
+        (
+            "stop failure seam",
+            stop_failure,
+            seam,
+            true,
+            Failing::Continues,
+        ),
+    ] {
+        let mut body = json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": event_name,
+        });
+        if let (Some(body), Some(fields)) = (body.as_object_mut(), fields.as_object()) {
+            body.extend(fields.clone());
+        }
+        let mut delivery = Delivery::claude(hook_type, EpochScope::Local, body);
+        if bound {
+            delivery = delivery.header(SESSION);
+        }
+        let outcome = run(
+            &binding(&hub, Parts::with(&Recorder::new(reply))),
+            &delivery,
+        )?;
+        observed.push((name, outcome, taken_audit_rows(&hub)?));
+
+        let answered = |response| {
+            Ok(AdapterOutcome {
+                response: claude_render_for(hook_type, response),
+                evaluated: bound && matches!(hook_type, "pre-tool-use" | "permission-request"),
+            })
+        };
+        expected.push(match failing {
+            Failing::Retries => (
+                name,
+                Err(AdapterExecutionError::EvaluationTimedOut {
+                    message: "DeadlineExceeded".to_owned(),
+                }),
+                Vec::new(),
+            ),
+            Failing::Continues => (name, answered(HookResponse::default()), Vec::new()),
+            Failing::Blocks(reason, rule, tool_name) => (
+                name,
+                answered(HookResponse {
+                    decision: HookDecision::Block,
+                    reason: Some(reason.to_owned()),
+                    ..HookResponse::default()
+                }),
+                bound
+                    .then(|| {
+                        [
+                            SESSION,
+                            "-",
+                            "rule_eval",
+                            rule,
+                            "block",
+                            tool_name,
+                            "-",
+                            reason,
+                        ]
+                        .map(|column| Some(column.to_owned()))
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
+        });
+    }
+    let wrong: Vec<_> = observed
+        .iter()
+        .zip(&expected)
+        .filter(|(observed, expected)| observed != expected)
+        .collect();
+    assert!(wrong.is_empty(), "(observed, expected): {wrong:#?}");
+    Ok(())
+}
+
+/// Context that needs two pages.
+fn two_pages() -> String {
+    "synthetic context line\n".repeat(600)
+}
+
+/// `outcome` with `context` in its response.
+fn carrying(
+    outcome: Result<DriverOutcome, DriverError>,
+    context: String,
+) -> Result<DriverOutcome, DriverError> {
+    let mut outcome = outcome?;
+    outcome.response.context = Some(context);
+    Ok(outcome)
+}
+
+/// A denial whose context fits no single page still reaches the CLI with its reason. The
+/// binding has no carried queue, so that context is not shown, and the pass's staged effects
+/// go with it: a receipt must not mark unseen messages delivered. Python keeps such a denial
+/// only for a session whose queue it can read (degradation.py:168-221) and otherwise lets the
+/// tool run (degradation.py:197-200, hooks.py:863-882). An allow keeps that answer.
+#[test]
+fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
+    const CODEX_SESSION: &str = "22222222-3333-4444-8555-666666666666";
+    let denial: Reply = || carrying(staging_deny(), two_pages());
+    let unbroken: Reply = || carrying(staging_deny(), "x".repeat(10_000));
+    let refused_permission: Reply = || {
+        let mut outcome = carrying(staging(), two_pages())?;
+        outcome.response.permission_decision = Some(PermissionDecision::Deny);
+        Ok(outcome)
+    };
+    let allowed: Reply = || carrying(staging(), two_pages());
+
+    let claude_prompt = claude_render_for(
+        "user-prompt-submit",
+        HookResponse {
+            decision: HookDecision::Deny,
+            reason: Some(DENY_REASON.to_owned()),
+            ..HookResponse::default()
+        },
     );
-    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
-    assert_eq!(
-        outcome,
-        Err(AdapterExecutionError::Failed {
-            message: "rule pass failed: DeadlineExceeded".to_owned(),
-        })
-    );
+    let claude_permission = claude_render(HookResponse {
+        permission_decision: Some(PermissionDecision::Deny),
+        ..HookResponse::default()
+    });
+    let codex_tool = json!({
+        "decision": "block",
+        "reason": DENY_REASON,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": DENY_REASON,
+        },
+    });
+    let codex_permission = json!({
+        "continue": true,
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "deny", "message": DENY_REASON},
+        },
+    });
+    let proceeds = json!({
+        "continue": true,
+        "systemMessage": "Gobby hook error (non-fatal): cannot carry context without a readable \
+                          queue: response.context (page 1/2), response.context (page 2/2). Tool \
+                          execution will proceed normally.",
+    });
+
+    let claude_tool = ("claude", "pre-tool-use", "PreToolUse");
+    let claude_submit = ("claude", "user-prompt-submit", "UserPromptSubmit");
+    let codex_pre = ("codex", "PreToolUse", "PreToolUse");
+    let codex_ask = ("codex", "PermissionRequest", "PermissionRequest");
+    let droid_pre = ("droid", "PreToolUse", "PreToolUse");
+    let droid_submit = ("droid", "UserPromptSubmit", "UserPromptSubmit");
+    let claude = Some(SESSION);
+    let codex = Some(CODEX_SESSION);
+    let droid = Some(DROID_SESSION);
+
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(CODEX_SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    hub.session(DROID_SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
+    let home = Home::new(Some(HUB));
+    let peer: SocketAddr = PEER.parse()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut wrong = Vec::new();
+    for (name, (source, hook_type, event_name), session, reply, want) in [
+        (
+            "claude tool",
+            claude_tool,
+            claude,
+            denial,
+            json!(rendered_deny()),
+        ),
+        (
+            "claude tool unbound",
+            claude_tool,
+            None,
+            denial,
+            json!(rendered_deny()),
+        ),
+        (
+            "claude tool unbroken context",
+            claude_tool,
+            claude,
+            unbroken,
+            json!(rendered_deny()),
+        ),
+        (
+            "claude tool permission decision",
+            claude_tool,
+            claude,
+            refused_permission,
+            json!(claude_permission),
+        ),
+        (
+            "claude prompt",
+            claude_submit,
+            claude,
+            denial,
+            json!(claude_prompt),
+        ),
+        ("codex tool", codex_pre, codex, denial, codex_tool.clone()),
+        ("codex tool unbound", codex_pre, None, denial, codex_tool),
+        (
+            "codex permission",
+            codex_ask,
+            codex,
+            denial,
+            codex_permission,
+        ),
+        ("droid tool", droid_pre, droid, denial, droid_tool_deny()),
+        (
+            "droid tool unbound",
+            droid_pre,
+            None,
+            denial,
+            droid_tool_deny(),
+        ),
+        (
+            "droid prompt",
+            droid_submit,
+            droid,
+            denial,
+            json!({"continue": true, "decision": "block", "reason": DENY_REASON}),
+        ),
+        (
+            "claude tool allow",
+            claude_tool,
+            claude,
+            allowed,
+            proceeds.clone(),
+        ),
+    ] {
+        let receipts = Receipts::new(no_receipt);
+        let execution = binding(
+            &hub,
+            Parts {
+                codex: Some(codex_port(&Built::default())),
+                ..with_receipts(&Recorder::new(reply), &receipts)
+            },
+        );
+        let door = scripted_door(&home.path, Arc::new(execution), json!({}));
+        let mut input = hub_tool_call(&hub.project_dir);
+        input["hook_event_name"] = json!(event_name);
+        input["prompt"] = json!("hello");
+        let body = delivery(source, hook_type, input);
+        let envelope_id = format!("n-1767225600000-{}", name.replace(' ', "-"));
+        let request = match session {
+            Some(session) => session_post(&envelope_id, &body, session),
+            None => hook_post(&envelope_id, &body, None),
+        };
+        let answer =
+            runtime.block_on(async { observe(door.handle(request, peer, false).await).await });
+
+        let asks = session
+            .filter(|_| want != proceeds)
+            .map(|session| {
+                asked(
+                    session,
+                    &envelope_id,
+                    json!(StagedEffects::default()),
+                    event_name != "UserPromptSubmit",
+                )
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        let observed = (answer, receipts.seen());
+        let expected = (json!({"status": 200, "body": want}), asks);
+        if observed != expected {
+            wrong.push((name, observed, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
     Ok(())
 }
 
@@ -1346,25 +2572,769 @@ fn a_node_tool_call_fails_closed_on_the_unbound_checkout() -> Result<()> {
     Ok(())
 }
 
+/// Grok and Droid deliveries run the path Claude's do: the pass sees the checked session and
+/// the project, and its answer renders in the CLI's own shape.
+#[test]
+fn grok_and_droid_run_the_pass_and_render_its_answer() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "grok", PROJECT)?;
+    hub.session(DROID_SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
+    let proceeds = json!({"continue": true});
+    let grok_deny = json!({"continue": true, "decision": "deny", "reason": DENY_REASON});
+    let droid_deny = droid_tool_deny();
+    let block = json!({"continue": true, "decision": "block", "reason": DENY_REASON});
+    let (grok, droid) = (Some(SESSION), Some(DROID_SESSION));
+    let grok_tool = ("grok", "pre_tool_use");
+    let droid_tool = ("droid", "PreToolUse");
+    let (local, remote) = (EpochScope::Local, node()?);
+    let (allow, deny): (Reply, Reply) = (allow, deny);
+
+    let mut wrong = Vec::new();
+    for (name, (source, hook_type), scope, session, reply, want) in [
+        ("grok allow", grok_tool, local, grok, allow, &proceeds),
+        ("grok deny", grok_tool, local, grok, deny, &grok_deny),
+        (
+            "grok deny unbound",
+            grok_tool,
+            local,
+            None,
+            deny,
+            &grok_deny,
+        ),
+        ("grok stop", ("grok", "stop"), local, grok, deny, &block),
+        ("grok node", grok_tool, remote, None, deny, &grok_deny),
+        ("droid allow", droid_tool, local, droid, allow, &proceeds),
+        ("droid deny", droid_tool, local, droid, deny, &droid_deny),
+        (
+            "droid deny unbound",
+            droid_tool,
+            local,
+            None,
+            deny,
+            &droid_deny,
+        ),
+        ("droid stop", ("droid", "Stop"), local, droid, deny, &block),
+        ("droid node", droid_tool, remote, None, deny, &droid_deny),
+    ] {
+        let (cwd, machine, project) = if scope == EpochScope::Local {
+            (hub.project_dir.as_str(), HUB, PROJECT)
+        } else {
+            ("/srv/node-app", NODE, NODE_PROJECT)
+        };
+        let mut input = hub_tool_call(cwd);
+        input["hook_event_name"] = json!(hook_type);
+        input["machine_id"] = json!(machine);
+        let mut delivery = Delivery::claude(hook_type, scope, input);
+        delivery.source = source;
+        delivery.header = session.map(str::to_owned);
+        let pass = Recorder::new(reply);
+        let answer = run(&binding(&hub, Parts::with(&pass)), &delivery)?
+            .map(|outcome| (json!(outcome.response), outcome.evaluated));
+        let observed = (
+            answer,
+            pass.seen().map(|seen| (seen.session_id, seen.project)),
+        );
+        let decides = !hook_type.eq_ignore_ascii_case("stop");
+        let expected = (
+            Ok((want.clone(), decides && session.is_some())),
+            Some((
+                session.map(uuid).transpose()?,
+                PassProject::Project(uuid(project)?),
+            )),
+        );
+        if observed != expected {
+            wrong.push((name, observed, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+    Ok(())
+}
+
+/// Droid's answer to a denied tool call.
+fn droid_tool_deny() -> Value {
+    json!({
+        "continue": true,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": DENY_REASON,
+        },
+    })
+}
+
+/// One warning names the delivery's keys, sorted, and none of its values (droid.py:131-138).
+#[test]
+fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let binding = binding(&hub, Parts::with(&Recorder::new(allow)));
+    let mut unnamed = Delivery::claude(
+        "SessionStart",
+        EpochScope::Local,
+        json!({"source": "synthetic-value", "machine_id": HUB, "cwd": hub.project_dir}),
+    );
+    unnamed.source = "droid";
+    let mut named = Delivery::claude("SessionStart", EpochScope::Local, unnamed.input.clone());
+    named.source = "droid";
+    named.input["session_id"] = json!(EXTERNAL);
+
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let outcomes = tracing::subscriber::with_default(subscriber, || {
+        [run(&binding, &unnamed), run(&binding, &named)]
+    });
+    for outcome in outcomes {
+        let outcome = outcome?;
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+    let warned: Vec<String> = logs
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("Droid SessionStart missing session id"))
+        .collect();
+    let [line] = warned.as_slice() else {
+        anyhow::bail!("expected one warning: {warned:?}");
+    };
+    assert!(line.contains("WARN"), "{line}");
+    assert!(
+        line.contains(r#"input_data_keys=["cwd", "machine_id", "source"]"#),
+        "{line}"
+    );
+    for value in ["synthetic-value", HUB, hub.project_dir.as_str()] {
+        assert!(!line.contains(value), "{line}");
+    }
+    Ok(())
+}
+
+/// AGY deliveries. Every PreInvocation runs a synthesized start pass and then its own, and
+/// answers both in one response (src/gobby/adapters/agy.py:127-204).
+mod agy {
+    use super::*;
+
+    /// What one rule pass saw. `released` counts the admission's releases when it began.
+    #[derive(Debug, PartialEq)]
+    struct Pass {
+        event: HookEventType,
+        synthetic: bool,
+        session_id: Option<Uuid>,
+        project: PassProject,
+        released: usize,
+    }
+
+    /// A rule pass that answers a session start with `start` and any other event with
+    /// `original`, and frees its admission when it ends, as the native driver does.
+    struct Passes {
+        seen: Mutex<Vec<Pass>>,
+        start: Reply,
+        original: Reply,
+        released: Arc<AtomicUsize>,
+    }
+
+    impl RuleDriver for Passes {
+        fn evaluate<'a>(
+            &'a self,
+            input: DriverInput<'a>,
+        ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+            let event = input.event.event_type;
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(Pass {
+                    event,
+                    synthetic: input
+                        .event
+                        .metadata
+                        .contains_key("_synthetic_session_start"),
+                    session_id: input.session_id,
+                    project: input.project,
+                    released: self.released.load(Ordering::SeqCst),
+                });
+            }
+            input.admission.release();
+            let reply = if event == HookEventType::SessionStart {
+                (self.start)()
+            } else {
+                (self.original)()
+            };
+            Box::pin(async move { reply })
+        }
+
+        fn outcome_snapshot(&self) -> OutcomeSnapshot {
+            OutcomeSnapshot::new()
+        }
+    }
+
+    /// The rendered response and whether it is a verdict.
+    type Answer = Result<(Value, bool), AdapterExecutionError>;
+
+    /// One delivery's answer, its passes, and its admission's releases at the end.
+    type Run = (Answer, Vec<Pass>, usize);
+
+    /// Runs `delivery` with `start` and `original` as its passes' answers.
+    fn run_passes(
+        hub: &Hub,
+        delivery: &Delivery,
+        (start, original): (Reply, Reply),
+        receipts: Option<Arc<dyn ReceiptPreparation>>,
+    ) -> Result<Run> {
+        let passes = Arc::new(Passes {
+            seen: Mutex::default(),
+            start,
+            original,
+            released: Arc::clone(&delivery.released),
+        });
+        let parts = Parts {
+            receipts,
+            ..Parts::with(&passes)
+        };
+        let answer = run(&binding(hub, parts), delivery)?
+            .map(|outcome| (json!(outcome.response), outcome.evaluated));
+        let seen = passes
+            .seen
+            .lock()
+            .map(|mut seen| std::mem::take(&mut *seen))
+            .unwrap_or_default();
+        Ok((answer, seen, delivery.released.load(Ordering::SeqCst)))
+    }
+
+    /// A hub that holds the AGY session `EXTERNAL` as `SESSION`.
+    fn agy_hub() -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+        Ok(hub)
+    }
+
+    /// A hub delivery of the bound session in AGY's own payload keys, with `fields` added.
+    fn agy(hub: &Hub, hook_type: &'static str, fields: Value) -> Delivery {
+        let mut input = json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [hub.project_dir],
+            "machine_id": HUB,
+        });
+        if let (Some(input), Value::Object(fields)) = (input.as_object_mut(), fields) {
+            input.extend(fields);
+        }
+        let mut delivery = Delivery::claude(hook_type, EpochScope::Local, input)
+            .header(SESSION)
+            .envelope(ENVELOPE);
+        delivery.source = "agy";
+        delivery
+    }
+
+    fn read_call() -> Value {
+        json!({"toolCall": {"name": "view_file", "args": {"file_path": "README.md"}}})
+    }
+
+    /// A pass of the bound session that begins while the admission is still held.
+    fn bound_pass(event: HookEventType, synthetic: bool) -> Result<Pass> {
+        Ok(Pass {
+            event,
+            synthetic,
+            session_id: Some(uuid(SESSION)?),
+            project: PassProject::Project(uuid(PROJECT)?),
+            released: 0,
+        })
+    }
+
+    /// `response` with the receipt `counted` prepares.
+    fn receipted(mut response: Value) -> Value {
+        response["_gobby_delivery_receipt"] = json!({
+            "receipt_id": "r-door-1",
+            "original_envelope_id": ENVELOPE,
+            "delivery_generation": 2,
+        });
+        response
+    }
+
+    fn counted(count: u32) -> Result<Option<PreparedReceipt>, DispatchError> {
+        Ok(prepared()?.map(|receipt| PreparedReceipt {
+            force_continue_count: Some(count),
+            ..receipt
+        }))
+    }
+
+    /// AGY's answer to a denied PostInvocation.
+    fn forced() -> Value {
+        json!({
+            "terminationBehavior": "force_continue",
+            "injectSteps": [{"ephemeralMessage": DENY_REASON}],
+        })
+    }
+
+    /// The same answer without its marker: the turn ends, and the reason is still shown.
+    fn unforced() -> Value {
+        json!({"injectSteps": [{"ephemeralMessage": DENY_REASON}]})
+    }
+
+    /// The failure of an answer whose `contributors` contexts need two pages in all.
+    fn uncarried(contributors: &str) -> Answer {
+        Err(AdapterExecutionError::Failed {
+            message: format!("cannot carry context without a readable queue: {contributors}"),
+        })
+    }
+
+    const TWO_PAGES: &str = "response.context (page 1/2), response.context (page 2/2)";
+
+    fn turn_context() -> Result<DriverOutcome, DriverError> {
+        carrying(allow(), "Turn context.".to_owned())
+    }
+
+    /// Every hook but PreInvocation runs one pass and renders AGY's own shape.
+    #[test]
+    fn a_hook_with_one_dispatch_runs_one_pass_and_renders_its_answer() -> Result<()> {
+        use HookEventType::{AfterAgent, AfterTool, BeforeTool, SessionStart, Stop};
+
+        let hub = agy_hub()?;
+        let (local, remote) = (EpochScope::Local, node()?);
+        let bound = Some(SESSION);
+        let nothing = json!({});
+        let denied = json!({"decision": "deny", "reason": DENY_REASON});
+        let continued = json!({"decision": "continue", "reason": DENY_REASON});
+        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        let (allow, deny, context): (Reply, Reply, Reply) = (allow, deny, turn_context);
+
+        let mut wrong = Vec::new();
+        for (name, hook_type, event, scope, session, reply, want) in [
+            (
+                "tool allow",
+                "PreToolUse",
+                BeforeTool,
+                local,
+                bound,
+                allow,
+                &nothing,
+            ),
+            (
+                "tool deny",
+                "PreToolUse",
+                BeforeTool,
+                local,
+                bound,
+                deny,
+                &denied,
+            ),
+            (
+                "tool deny unbound",
+                "PreToolUse",
+                BeforeTool,
+                local,
+                None,
+                deny,
+                &denied,
+            ),
+            (
+                "tool deny node",
+                "PreToolUse",
+                BeforeTool,
+                remote,
+                None,
+                deny,
+                &denied,
+            ),
+            (
+                "tool result",
+                "PostToolUse",
+                AfterTool,
+                local,
+                bound,
+                deny,
+                &nothing,
+            ),
+            ("stop allow", "Stop", Stop, local, bound, allow, &nothing),
+            ("stop deny", "Stop", Stop, local, bound, deny, &continued),
+            (
+                "turn end",
+                "PostInvocation",
+                AfterAgent,
+                local,
+                bound,
+                context,
+                &shown,
+            ),
+            (
+                "session start",
+                "SessionStart",
+                SessionStart,
+                local,
+                bound,
+                context,
+                &shown,
+            ),
+        ] {
+            let mut delivery = agy(&hub, hook_type, read_call());
+            delivery.scope = scope;
+            delivery.header = session.map(str::to_owned);
+            let mut project = PROJECT;
+            if scope != local {
+                project = NODE_PROJECT;
+                delivery.input["workspacePaths"] = json!(["/srv/node-app"]);
+                delivery.input["machine_id"] = json!(NODE);
+            }
+            let observed = run_passes(&hub, &delivery, (reply, reply), None)?;
+            let expected: Run = (
+                Ok((want.clone(), event == BeforeTool && session.is_some())),
+                vec![Pass {
+                    event,
+                    synthetic: false,
+                    session_id: session.map(uuid).transpose()?,
+                    project: PassProject::Project(uuid(project)?),
+                    released: 0,
+                }],
+                1,
+            );
+            if observed != expected {
+                wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A denied PostInvocation forces another turn only with a counted receipt of at most ten
+    /// (receipt_redelivery.py:102-154). Python also keeps the marker on a receipt without a
+    /// count; nothing would cap that one, so it is stripped here.
+    #[test]
+    fn force_continue_needs_a_counted_receipt_within_its_budget() -> Result<()> {
+        let hub = agy_hub()?;
+        let bound = Some(SESSION);
+        let rows: [(_, Option<Prepare>, _, _); 8] = [
+            ("first", Some(|| counted(1)), bound, receipted(forced())),
+            ("tenth", Some(|| counted(10)), bound, receipted(forced())),
+            (
+                "eleventh",
+                Some(|| counted(11)),
+                bound,
+                receipted(unforced()),
+            ),
+            ("uncounted", Some(prepared), bound, receipted(unforced())),
+            ("no receipt", Some(no_receipt), bound, unforced()),
+            ("store error", Some(receipt_store_down), bound, unforced()),
+            ("no store", None, bound, unforced()),
+            ("no session", Some(|| counted(1)), None, unforced()),
+        ];
+        let mut wrong = Vec::new();
+        for (name, prepare, session, want) in rows {
+            let mut delivery = agy(&hub, "PostInvocation", json!({"executionNum": 7}));
+            delivery.header = session.map(str::to_owned);
+            let receipts = prepare.map(Receipts::new);
+            let store = receipts
+                .clone()
+                .map(|store| store as Arc<dyn ReceiptPreparation>);
+            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), store)?;
+            let asks = receipts.map(|receipts| receipts.seen());
+            let expected_asks = prepare.map(|_| {
+                session
+                    .map(|session| Prepared {
+                        execution_num: Some(7),
+                        ..asked(session, ENVELOPE, json!({}), false)
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            });
+            let observed = (answer, asks);
+            let expected = (Ok((want, false)), expected_asks);
+            if observed != expected {
+                wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// The hub's own store counts one execution's continuations across deliveries.
+    #[test]
+    fn the_hub_store_ends_an_execution_after_ten_continuations() -> Result<()> {
+        let hub = agy_hub()?;
+        let mut forced = Vec::new();
+        for (turn, execution) in (1..=11).map(|turn| (turn, 7)).chain([(12, 8)]) {
+            let delivery = agy(&hub, "PostInvocation", json!({"executionNum": execution}))
+                .envelope(&format!("n-1767225600000-agy-{turn}"));
+            let store =
+                HubReceiptPreparation::new(Arc::clone(&hub.pool), Arc::new(chrono::Utc::now));
+            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), Some(Arc::new(store)))?;
+            let (response, _) = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            assert_eq!(response["injectSteps"], unforced()["injectSteps"]);
+            forced.push(response["terminationBehavior"] == json!("force_continue"));
+        }
+        let mut expected = vec![true; 12];
+        expected[10] = false;
+        assert_eq!(forced, expected);
+        Ok(())
+    }
+
+    /// agy_contract.py:55-70, and hooks.py:284: only a forced continuation spends budget.
+    #[test]
+    fn only_a_forced_continuation_asks_with_its_execution_number() -> Result<()> {
+        let hub = agy_hub()?;
+        let (allow, deny): (Reply, Reply) = (allow, deny);
+        let turn_end = "PostInvocation";
+        let mut wrong = Vec::new();
+        for (name, hook_type, fields, reply, want) in [
+            (
+                "integer",
+                turn_end,
+                json!({"executionNum": 7}),
+                deny,
+                Some(7),
+            ),
+            (
+                "text",
+                turn_end,
+                json!({"executionNum": "7"}),
+                deny,
+                Some(7),
+            ),
+            (
+                "padded",
+                turn_end,
+                json!({"executionNum": " 7 "}),
+                deny,
+                Some(7),
+            ),
+            (
+                "negative",
+                turn_end,
+                json!({"executionNum": "-3"}),
+                deny,
+                Some(-3),
+            ),
+            (
+                "canonical key first",
+                turn_end,
+                json!({"execution_num": 4, "executionNum": 7}),
+                deny,
+                Some(4),
+            ),
+            (
+                "boolean",
+                turn_end,
+                json!({"executionNum": true}),
+                deny,
+                None,
+            ),
+            ("float", turn_end, json!({"executionNum": 7.0}), deny, None),
+            (
+                "word",
+                turn_end,
+                json!({"executionNum": "seven"}),
+                deny,
+                None,
+            ),
+            ("absent", turn_end, json!({}), deny, None),
+            ("allowed", turn_end, json!({"executionNum": 7}), allow, None),
+            ("stop", "Stop", json!({"executionNum": 7}), deny, None),
+        ] {
+            let receipts = Receipts::new(no_receipt);
+            let delivery = agy(&hub, hook_type, fields);
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (reply, reply), Some(receipts.clone()))?;
+            ensure!(answer.is_ok(), "{name}: {answer:?}");
+            let observed: Vec<_> = receipts
+                .seen()
+                .into_iter()
+                .map(|ask| ask.execution_num)
+                .collect();
+            if observed != [want] {
+                wrong.push((name, observed, want));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A denied PostInvocation stands without the context it cannot carry, and that pass's
+    /// staged effects go with the context. Every other answer keeps the error, so the
+    /// fallback never turns into an allow.
+    #[test]
+    fn only_a_denied_post_invocation_stands_without_its_context() -> Result<()> {
+        let hub = agy_hub()?;
+        let allowed: Reply = || carrying(staging(), two_pages());
+        let denied: Reply = || carrying(staging_deny(), two_pages());
+        let mut wrong = Vec::new();
+        for (name, hook_type, reply, want) in [
+            (
+                "denied turn end",
+                "PostInvocation",
+                denied,
+                Ok((receipted(forced()), false)),
+            ),
+            (
+                "allowed turn end",
+                "PostInvocation",
+                allowed,
+                uncarried(TWO_PAGES),
+            ),
+            (
+                "denied turn start",
+                "PreInvocation",
+                denied,
+                uncarried(TWO_PAGES),
+            ),
+        ] {
+            let receipts = Receipts::new(|| counted(1));
+            let delivery = agy(&hub, hook_type, json!({"executionNum": 7}));
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (allow, reply), Some(receipts.clone()))?;
+            let asks = want
+                .is_ok()
+                .then(|| Prepared {
+                    execution_num: Some(7),
+                    ..asked(SESSION, ENVELOPE, json!({}), false)
+                })
+                .into_iter()
+                .collect::<Vec<_>>();
+            let observed = (answer, receipts.seen());
+            let expected = (want, asks);
+            if observed != expected {
+                wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// Both passes run on the delivery's one admission: the start pass leaves it held, and
+    /// the original pass frees it. One receipt carries both passes' effects and the start's
+    /// cleared help deferral (agy.py:178-187). Python clears it at once, receipt or none.
+    #[test]
+    fn a_pre_invocation_runs_a_start_pass_and_then_its_own() -> Result<()> {
+        let hub = agy_hub()?;
+        let start: Reply = || carrying(staging(), "Start context.".to_owned());
+        let original: Reply = || {
+            let mut outcome = turn_context()?;
+            outcome.staged_effects.pending_message_ids = Some(json!(["m-2"]));
+            Ok(outcome)
+        };
+        for (fields, event) in [
+            (json!({}), HookEventType::BeforeAgent),
+            (json!({"invocationNum": 0}), HookEventType::BeforeAgent),
+            (json!({"invocationNum": 3}), HookEventType::BeforeModel),
+        ] {
+            let receipts = Receipts::new(prepared);
+            let delivery = agy(&hub, "PreInvocation", fields);
+            let observed = run_passes(&hub, &delivery, (start, original), Some(receipts.clone()))?;
+            let merged = json!({
+                "injectSteps": [{"ephemeralMessage": "Start context.\n\nTurn context."}],
+            });
+            let passes = vec![
+                bound_pass(HookEventType::SessionStart, true)?,
+                bound_pass(event, false)?,
+            ];
+            let effects = json!({
+                "pending_message_ids": ["m-1", "m-2"],
+                "session_variables": {"_help_deferred_activation": false},
+            });
+            assert_eq!(
+                (observed, receipts.seen()),
+                (
+                    (Ok((receipted(merged), false)), passes, 1),
+                    vec![asked(SESSION, ENVELOPE, effects, false)],
+                )
+            );
+        }
+        Ok(())
+    }
+
+    /// agy.py:178-182: only an allowed start that shows context clears the help deferral.
+    #[test]
+    fn a_start_without_shown_context_leaves_the_help_deferral() -> Result<()> {
+        let hub = agy_hub()?;
+        let silent: Reply = allow;
+        let denied: Reply = || carrying(deny(), "Start context.".to_owned());
+        for (name, start) in [("no context", silent), ("denied", denied)] {
+            let receipts = Receipts::new(no_receipt);
+            let delivery = agy(&hub, "PreInvocation", json!({}));
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (start, allow), Some(receipts.clone()))?;
+            ensure!(answer.is_ok(), "{name}: {answer:?}");
+            assert_eq!(
+                receipts.seen(),
+                vec![asked(SESSION, ENVELOPE, json!({}), false)],
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Both passes look up the session themselves; a miss leaves both without one, and the
+    /// merged answer still renders, with no receipt.
+    #[test]
+    fn an_unbound_pre_invocation_runs_both_passes_without_a_session() -> Result<()> {
+        let hub = agy_hub()?;
+        let receipts = Receipts::new(prepared);
+        let mut delivery = agy(&hub, "PreInvocation", json!({}));
+        delivery.header = None;
+        let observed = run_passes(
+            &hub,
+            &delivery,
+            (turn_context, allow),
+            Some(receipts.clone()),
+        )?;
+        let passes = [
+            bound_pass(HookEventType::SessionStart, true)?,
+            bound_pass(HookEventType::BeforeAgent, false)?,
+        ]
+        .map(|pass| Pass {
+            session_id: None,
+            ..pass
+        });
+        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        assert_eq!(
+            (observed, receipts.seen()),
+            ((Ok((shown, false)), Vec::from(passes), 1), Vec::new())
+        );
+        Ok(())
+    }
+
+    /// A start pass past its deadline ends the run: the original never starts, and the
+    /// admission stays held for the worker's end to free. Any other start failure continues
+    /// (rule_evaluator.py:185-203), so the original pass runs.
+    #[test]
+    fn a_failed_start_pass_stops_the_original_only_on_its_deadline() -> Result<()> {
+        let hub = agy_hub()?;
+        let late: Reply = || Err(DriverError::DeadlineExceeded);
+        let broken: Reply = || Err(DriverError::SeamUnavailable);
+
+        let delivery = agy(&hub, "PreInvocation", json!({}));
+        assert_eq!(
+            run_passes(&hub, &delivery, (late, turn_context), None)?,
+            (
+                Err(AdapterExecutionError::EvaluationTimedOut {
+                    message: "DeadlineExceeded".to_owned(),
+                }),
+                vec![bound_pass(HookEventType::SessionStart, true)?],
+                0,
+            )
+        );
+
+        let delivery = agy(&hub, "PreInvocation", json!({}));
+        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        assert_eq!(
+            run_passes(&hub, &delivery, (broken, turn_context), None)?,
+            (
+                Ok((shown, false)),
+                vec![
+                    bound_pass(HookEventType::SessionStart, true)?,
+                    bound_pass(HookEventType::BeforeAgent, false)?,
+                ],
+                1,
+            )
+        );
+        Ok(())
+    }
+}
+
 #[test]
 fn other_clis_are_unavailable() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let pass = Recorder::new(allow);
-    let binding = binding(&hub, Parts::with(&pass));
-    let mut answers = Vec::new();
-    for source in ["droid", "grok", "agy", "git"] {
-        let mut delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call("/"));
-        delivery.source = source;
-        answers.push(run(&binding, &delivery)?);
-    }
+    let mut delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call("/"));
+    delivery.source = "git";
     assert_eq!(
-        answers,
-        vec![
-            unavailable("no adapter execution for droid"),
-            unavailable("no adapter execution for grok"),
-            unavailable("no adapter execution for agy"),
-            unavailable("no adapter execution for git"),
-        ]
+        run(&binding(&hub, Parts::with(&pass)), &delivery)?,
+        unavailable("no adapter execution for git")
     );
     Ok(())
 }
@@ -1372,11 +3342,15 @@ fn other_clis_are_unavailable() -> Result<()> {
 #[test]
 fn a_missing_rule_pass_is_unavailable() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
-    let parts = Parts {
+    let parts = Parts::<Recorder> {
         pool: true,
         pass: None,
         sink: true,
         codex: None,
+        projects: None,
+        grok_sessions: None,
+        transcripts: true,
+        config: ConfigEpoch::unpublished(),
         checkouts: Some(Checkouts::new(admitted)),
         receipts: None,
     };
@@ -1584,6 +3558,141 @@ fn codex_observations_get_no_row_that_fails_the_session_check() -> Result<()> {
     Ok(())
 }
 
+/// The effort the pass sees for a checked Codex session whose transcript is `rollout`, under
+/// the production observations of `home`.
+fn observed_effort(
+    hub: &Hub,
+    home: &Path,
+    rollout: &Path,
+    config: ConfigEpoch,
+) -> Result<Option<Value>> {
+    hub.transcript(SESSION, rollout)?;
+    let pass = Recorder::new(allow);
+    let parts = Parts {
+        codex: Some(session_codex_observations(Some(home))),
+        config,
+        ..Parts::with(&pass)
+    };
+    let mut delivery = Delivery::claude(
+        "PreToolUse",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    delivery.source = "codex";
+    let outcome = run(&binding(hub, parts), &delivery)?;
+    ensure!(outcome.is_ok(), "{outcome:?}");
+    let seen = pass.seen().context("the rule pass ran")?;
+    Ok(seen.effort)
+}
+
+/// Only a rollout under the OS home's Codex sessions directory is read. Both cases hold the
+/// same file, so its location alone decides.
+#[test]
+fn a_codex_rollout_is_observed_only_under_the_codex_sessions_directory() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    for (relative, effort) in [
+        (".codex/sessions/2026/rollout.jsonl", Some(json!("high"))),
+        (".codex/elsewhere/rollout.jsonl", None),
+    ] {
+        let (home, rollout) = codex_home(relative)?;
+        let seen = observed_effort(&hub, home.path(), &rollout, ConfigEpoch::unpublished())?;
+        assert_eq!(seen, effort, "{relative}");
+    }
+    Ok(())
+}
+
+/// Eight bytes hold no whole record, so the configured limit hides what the default reads.
+#[test]
+fn codex_observations_read_within_the_active_configurations_limits() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    let (home, rollout) = codex_home(".codex/sessions/rollout.jsonl")?;
+    for (tail_bytes, effort) in [(4096, Some(json!("high"))), (8, None)] {
+        let config = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(Map::from_iter([(
+                "codex_hook_observations.tail_bytes".to_owned(),
+                json!(tail_bytes),
+            )])),
+        };
+        let seen = observed_effort(&hub, home.path(), &rollout, config)?;
+        assert_eq!(seen, effort, "{tail_bytes}");
+    }
+    Ok(())
+}
+
+/// The observations read files, so translation and rendering both run off the async worker
+/// and hold one of the transcript service's permits.
+#[test]
+fn codex_steps_run_on_a_blocking_thread_under_a_transcript_permit() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let permits = Arc::clone(hub.transcripts.permits());
+    let free = permits.available_permits();
+    let steps: Arc<Mutex<Vec<(ThreadId, usize)>>> = Arc::default();
+    let pass = Recorder::new(allow);
+    let parts = Parts {
+        codex: Some(CodexObservationsPort(Arc::new({
+            let (steps, permits) = (Arc::clone(&steps), Arc::clone(&permits));
+            move |_scope, _hub, _row, _limits| {
+                if let Ok(mut steps) = steps.lock() {
+                    steps.push((std::thread::current().id(), permits.available_permits()));
+                }
+                Box::new(Unobserved) as Box<dyn CodexObservations>
+            }
+        }))),
+        ..Parts::with(&pass)
+    };
+    let mut delivery = Delivery::claude(
+        "PreToolUse",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    delivery.source = "codex";
+    let outcome = run(&binding(&hub, parts), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    // `run` blocks this thread on the runtime, so this thread is the async worker.
+    let worker = std::thread::current().id();
+    let steps = steps
+        .lock()
+        .map(|steps| {
+            steps
+                .iter()
+                .map(|(thread, left)| (*thread == worker, *left))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    assert_eq!(steps, [(false, free - 1), (false, free - 1)]);
+    assert_eq!(
+        permits.available_permits(),
+        free,
+        "each step frees its permit"
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_without_the_transcript_service_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let parts = Parts {
+        codex: Some(codex_port(&Built::default())),
+        transcripts: false,
+        ..Parts::with(&pass)
+    };
+    let mut delivery = Delivery::claude(
+        "PreToolUse",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    delivery.source = "codex";
+    let outcome = run(&binding(&hub, parts), &delivery)?;
+    assert_eq!(outcome, unavailable("no transcript service is bound"));
+    assert_eq!(pass.seen(), None);
+    Ok(())
+}
+
 /// Python's find_project_root accepts only .gobby/project.json (project_context.py:67-86):
 /// a gcode.json marker alone names no project.
 #[test]
@@ -1612,7 +3721,8 @@ fn a_gcode_json_marker_alone_is_an_invalid_request() -> Result<()> {
 }
 
 /// Python resolves the cwd before it walks up: a link to a project's subdirectory finds
-/// the project the link's target belongs to.
+/// the project the link's target belongs to. Unix only: the test makes a Unix symlink.
+#[cfg(unix)]
 #[test]
 fn a_symlinked_cwd_resolves_through_its_target() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;

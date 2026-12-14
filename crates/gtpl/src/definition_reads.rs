@@ -22,6 +22,7 @@ use url::form_urlencoded;
 
 use crate::agent_model::{AgentDefinitionBody, AgentRowMetadata, InputMode};
 use crate::definition_store::{self, StoredRow};
+use crate::sync::rule_store::RegexExtractor;
 use crate::yaml;
 
 /// The directory of the bundled agent templates.
@@ -30,20 +31,26 @@ pub(crate) const AGENT_TEMPLATES: &str = "workflows/agents";
 /// Python's catch-all answer (`agents.py:211-213,252-254,277-279`).
 const INTERNAL: &str = "Internal server error";
 
-/// What the routes need: the serve pool, the bundled templates an import copies, and those
-/// templates by declared name, read once.
+/// What the routes need: the serve pool, the bundled templates an import copies, the reader of
+/// the regexes a string carries, and those templates by declared name, read once.
 #[derive(Clone)]
 pub(crate) struct Services {
     pub(crate) pool: Arc<Pool>,
     pub(crate) assets: &'static AssetTree,
+    pub(crate) extract: RegexExtractor,
     templates: Arc<Templates>,
 }
 
 impl Services {
-    pub(crate) fn new(pool: Arc<Pool>, assets: &'static AssetTree) -> Self {
+    pub(crate) fn new(
+        pool: Arc<Pool>,
+        assets: &'static AssetTree,
+        extract: RegexExtractor,
+    ) -> Self {
         Self {
             pool,
             assets,
+            extract,
             templates: Arc::new(Templates::load(assets)),
         }
     }

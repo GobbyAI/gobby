@@ -146,11 +146,15 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 /// - `link_task(session_id, task_id, action)` is `SessionTaskManager.link_task`
 ///   (storage/session_tasks.py:140-171): the session-task link, kept once per action.
 ///   `Unavailable` is a raise.
+/// - `tdd_skill` is the declared name of the skill that a claimed task needing TDD adds to the
+///   session's extra skills, or `None` when none is declared. Python hardcodes it
+///   (workflows/claimed_task_extra_skills.py:33).
 pub trait ObserverReads: Send + Sync {
     fn session<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<SessionRow>>;
     fn terminal_live<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<bool>>;
     fn transcript<'a>(&'a self, path: &'a str, tail: Option<u64>) -> BoxFut<'a, Read<String>>;
     fn context_config(&self) -> Option<ContextConfig>;
+    fn tdd_skill(&self) -> Option<String>;
     fn mutate_variables<'a>(
         &'a self,
         session_id: Uuid,

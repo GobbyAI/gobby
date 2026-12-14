@@ -224,8 +224,8 @@ pub struct SessionActivity {
     pub commit_count: i64,
 }
 
-/// Python's `LIVE_SESSION_STATUS_ORDER`, which `TERMINAL_OWNER_STATUSES` names.
-pub(crate) const TERMINAL_OWNER_STATUSES: [&str; 8] = [
+/// Python's `LIVE_SESSION_STATUS_ORDER`, used for terminal ownership and live delegation.
+pub const TERMINAL_OWNER_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",
@@ -444,7 +444,7 @@ pub(crate) fn text_tail(text: &str) -> String {
 
 /// Python's `datetime.isoformat()` of a UTC value: `+00:00`, with microseconds
 /// only when they are nonzero.
-pub(crate) fn isoformat(time: &DateTime<Utc>) -> String {
+pub fn isoformat(time: &DateTime<Utc>) -> String {
     let precision = if time.timestamp_subsec_nanos() == 0 {
         SecondsFormat::Secs
     } else {

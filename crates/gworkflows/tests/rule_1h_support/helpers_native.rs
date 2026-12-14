@@ -27,7 +27,7 @@ use gobby_workflows::condition::regex_specs::{
 };
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, MessageRecord, QueryFuture, SessionQueries,
-    SessionRecord,
+    SessionRecord, SessionRole,
 };
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError, ParseCause, Parser};
@@ -378,6 +378,10 @@ impl SessionQueries for Scripted<'_> {
         )
     }
 
+    fn has_pending_stop_signal<'a>(&'a mut self, _session_id: &'a str) -> QueryFuture<'a, bool> {
+        unscripted()
+    }
+
     fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64> {
         self.ask(
             Invocation::PendingMessageCount(json!(session_id)),
@@ -385,7 +389,7 @@ impl SessionQueries for Scripted<'_> {
         )
     }
 
-    fn role<'a>(&'a mut self, _session_id: &'a str) -> QueryFuture<'a, Option<Value>> {
+    fn role<'a>(&'a mut self, _session_id: &'a str) -> QueryFuture<'a, SessionRole> {
         unscripted()
     }
 

@@ -9,6 +9,7 @@ use super::posix_glob::full_match;
 use crate::condition::HelperError;
 use crate::condition::rule_queries::{
     AgentDefinitions, DefinitionRecord, InvalidDefinition, SessionQueries, SessionRecord,
+    SessionRole,
 };
 
 /// A named definition read: the row, its invalid body, or `None` for no row.
@@ -28,7 +29,7 @@ pub struct Reads<'q, Q: ?Sized> {
     session_memo: HashMap<(String, Option<String>), Option<SessionRecord>>,
     definition_memo: HashMap<String, Option<DefinitionRecord>>,
     named_memo: HashMap<(String, Option<String>), NamedDefinition>,
-    role_memo: HashMap<String, Option<serde_json::Value>>,
+    role_memo: HashMap<String, SessionRole>,
 }
 
 /// The reads one delivery's helpers need.
@@ -99,10 +100,7 @@ impl<'q, Q: HelperQueries + ?Sized> Reads<'q, Q> {
     /// Whether `ancestor` is in `descendant`'s parent chain; a session is not its own ancestor
     /// and a cycle ends the walk (`_lineage_discovery.py:107-135`).
     /// The session's stored `_agent_type`.
-    pub async fn role(
-        &mut self,
-        session_id: &str,
-    ) -> Result<Option<serde_json::Value>, HelperError> {
+    pub async fn role(&mut self, session_id: &str) -> Result<SessionRole, HelperError> {
         if let Some(found) = self.role_memo.get(session_id) {
             return Ok(found.clone());
         }

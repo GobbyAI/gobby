@@ -289,7 +289,7 @@ async fn dispatch_routed(
     {
         ports.sessions.reconcile(event).await?;
     }
-    let rule = evaluate_rules(ports, event, project.project, deadline, admission).await?;
+    let rule = evaluate_rules(ports, event, project.project, scope, deadline, admission).await?;
     if rule.decision != HookDecision::Allow {
         return complete_response(ports, event, rule, None, true, false).await;
     }
@@ -318,6 +318,7 @@ async fn evaluate_rules(
     ports: &DispatchPorts<'_>,
     event: &mut HookEvent,
     project: PassProject,
+    checkout_origin: EpochScope,
     deadline: Instant,
     admission: &mut dyn AdmissionRelease,
 ) -> Result<HookResponse, DispatchError> {
@@ -331,6 +332,7 @@ async fn evaluate_rules(
             event,
             session_id,
             project,
+            checkout_origin,
             tool_classes: &tool_classes,
             deadline,
             admission,

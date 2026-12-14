@@ -101,6 +101,7 @@ impl NativeStep for Expiry {
             NativeOutcome {
                 ok: outcome.is_ok(),
                 error: outcome.err().map(|error| error.to_string()),
+                next_delay: None,
             }
         })
     }

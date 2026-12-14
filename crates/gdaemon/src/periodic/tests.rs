@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
 use super::*;
-use crate::periodic::registry::NativeIterationFuture;
 
 const GENERATION: u64 = 7;
 const MS: Duration = Duration::from_millis(1);
@@ -406,6 +405,7 @@ impl NativeStep for ProbeNative {
             NativeOutcome {
                 ok: probe.ok,
                 error: (!probe.ok).then(|| format!("{} failed", probe.step)),
+                next_delay: None,
             }
         })
     }
@@ -432,6 +432,7 @@ fn native_in(step: &str, skip_rest_on_error: bool, error_scope: &str) -> Segment
 fn group(name: &str, segments: Vec<SegmentSpec>) -> GroupSpec {
     GroupSpec {
         group: name.to_owned(),
+        origin: GroupOrigin::WorkerRow,
         segments,
         slots: Vec::new(),
         node_slots: None,
@@ -446,11 +447,20 @@ fn group(name: &str, segments: Vec<SegmentSpec>) -> GroupSpec {
 
 fn native_group(name: &str, step: &str, next: Duration) -> GroupSpec {
     GroupSpec {
+        origin: GroupOrigin::GenerationNative,
         cadence: Cadence {
             first_run: Duration::ZERO,
             next,
         },
         ..group(name, vec![native(step, false)])
+    }
+}
+
+/// A native group the lease owns: it starts at lease entry, with no generation attached.
+fn lease_group(name: &str, step: &str, next: Duration) -> GroupSpec {
+    GroupSpec {
+        origin: GroupOrigin::LeaseNative,
+        ..native_group(name, step, next)
     }
 }
 
@@ -679,9 +689,12 @@ async fn start_queued_past_the_iteration_deadline_sends_no_frame_and_skips_the_r
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let registry = Arc::new(Registry::new(vec![GroupSpec {
         iteration_timeout: Some(10 * SECOND),
-        ..group("alpha", vec![python("a1"), python("a2")])
+        ..group("alpha", vec![python("a1"), native("a2", false)])
     }]));
-    let worker = FakeWorker::scheduling(&[("alpha", 0, &["python", "python"])]);
+    let later = ProbeNative::new("a2", SECOND);
+    let _ = registry.bind_native("a2", Arc::new(later.clone()));
+    // A Python segment and the bound native after it, as the worker partitions the row.
+    let worker = FakeWorker::scheduling(&[("alpha", 0, &["python", "native:a2"])]);
     let origin = Instant::now();
     worker.with(|state| state.hold_until = Some(origin + 15 * SECOND));
     let handle = driver(&registry);
@@ -704,6 +717,7 @@ async fn start_queued_past_the_iteration_deadline_sends_no_frame_and_skips_the_r
         worker.starts("alpha").is_empty(),
         "no start frame was written"
     );
+    assert_eq!(later.run_count(), 0, "the later segment never ran");
     let result = last_result(&registry, "alpha");
     assert_eq!(
         result.map(|result| (result.ok, result.timed_out, result.skipped_rest)),
@@ -984,7 +998,8 @@ async fn rotation_sweep_error_reports_ok_and_later_steps_run() {
         database_url: "postgresql://rotation-test@127.0.0.1:1/rotation_test",
         home: home.path(),
         fence: None,
-        serve_pool: None,
+        family: None,
+        clock: None,
     })
     .expect("the rotation step builds");
     let reclassify = ProbeNative::new(RECLASSIFY, SECOND);
@@ -1400,21 +1415,19 @@ async fn command_loop_keeps_native_cadence_while_admission_waits() {
     );
 }
 
+/// A step that implements only `run` and reports a 3 s next delay from its first run.
 struct VariableCadence(ProbeNative);
 
 impl NativeStep for VariableCadence {
     fn run(&self, stop: NativeStop) -> NativeFuture {
-        self.0.run(stop)
-    }
-
-    fn run_iteration(
-        &self,
-        stop: NativeStop,
-        _worker: Option<&dyn WorkerPort>,
-    ) -> NativeIterationFuture {
-        let delay = (self.0.run_count() == 0).then_some(3 * SECOND);
-        let run = self.run(stop);
-        Box::pin(async move { (run.await, delay) })
+        let next_delay = (self.0.run_count() == 0).then_some(3 * SECOND);
+        let run = self.0.run(stop);
+        Box::pin(async move {
+            NativeOutcome {
+                next_delay,
+                ..run.await
+            }
+        })
     }
 }
 
@@ -1422,7 +1435,7 @@ impl NativeStep for VariableCadence {
 async fn native_delay_from_one_iteration_expires_at_the_next_finish() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let ticker = ProbeNative::new("variable-step", SECOND);
-    let registry = Arc::new(Registry::new(vec![native_group(
+    let registry = Arc::new(Registry::new(vec![lease_group(
         "variable",
         "variable-step",
         10 * SECOND,
@@ -1447,8 +1460,8 @@ async fn recovery_gates_both_native_groups_and_the_lease_retains_their_timers() 
     let tick = ProbeNative::new("gated-tick", Duration::ZERO);
     let cleanup = ProbeNative::new("gated-cleanup", Duration::ZERO);
     let mut groups = vec![
-        native_group("tick", "gated-tick", 10 * SECOND),
-        native_group("cleanup", "gated-cleanup", 10 * SECOND),
+        lease_group("tick", "gated-tick", 10 * SECOND),
+        lease_group("cleanup", "gated-cleanup", 10 * SECOND),
     ];
     for spec in &mut groups {
         spec.slots = vec![RecoverySlot::CronScheduler];
@@ -1503,8 +1516,8 @@ async fn native_binding_is_refused_after_start() {
     let early = ProbeNative::new("early-step", Duration::ZERO);
     let late = ProbeNative::new("late-step", Duration::ZERO);
     let registry = Arc::new(Registry::new(vec![
-        native_group("first", "early-step", 10 * SECOND),
-        native_group("second", "late-step", 10 * SECOND),
+        lease_group("first", "early-step", 10 * SECOND),
+        lease_group("second", "late-step", 10 * SECOND),
     ]));
     assert_eq!(
         registry.bind_native("early-step", Arc::new(early.clone())),
@@ -1605,3 +1618,4 @@ async fn lease_loss_starts_nothing_sends_nothing_and_joins_within_five_seconds()
 }
 
 mod drain_by;
+mod native_selection;

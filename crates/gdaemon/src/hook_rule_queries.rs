@@ -1,15 +1,47 @@
 //! Owner reads for the dormant native hook rule pass.
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::refs::{SessionReference, resolve_session_ref};
+use gobby_sessions::stop;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_sessions::transcripts::raw_read::{TranscriptReference, TranscriptRoots};
+use gobby_sessions::variables::effective_agent_role;
+use gobby_tasks::detail::read_rule_task;
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
-    AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord,
+    AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord, SessionRole,
+    TaskQueries, TaskRecord,
 };
+use gobby_workflows::evidence::{EvidenceReadUnavailable, SessionTranscript, TranscriptScope};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+
+/// Bind transcript evidence to the admitted session row.
+pub fn bind_hook_transcript_evidence(
+    scope: ProjectScope,
+    row: &SessionRow,
+    local_machine_id: Uuid,
+    roots: &TranscriptRoots<'_>,
+) -> Result<(TranscriptScope, SessionTranscript), EvidenceReadUnavailable> {
+    if matches!(scope, ProjectScope::Confined(project_id) if project_id != row.project_id) {
+        return Err(EvidenceReadUnavailable);
+    }
+    let transcript = row
+        .transcript_path
+        .as_ref()
+        .ok_or(EvidenceReadUnavailable)?;
+    let reference = TranscriptReference::from_session_row(row, local_machine_id, roots)
+        .map_err(|_| EvidenceReadUnavailable)?;
+    let scope = TranscriptScope {
+        session: row.id.to_string(),
+        transcript: transcript.clone(),
+        provider: row.source.clone(),
+    };
+    let reader = SessionTranscript::new(scope.clone(), reference);
+    Ok((scope, reader))
+}
 
 /// Session helper host for one pass, limited to the admitted caller's scope.
 pub struct HookRuleSessionQueries<'a> {
@@ -75,12 +107,35 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         unavailable()
     }
 
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            let signal = match self.scope {
+                ProjectScope::Unconfined => stop::get_signal(self.pool, session_id).await,
+                ProjectScope::Confined(project) => {
+                    stop::get_signal_scoped(self.pool, session_id, project).await
+                }
+            }
+            .map_err(|_| HelperError::Seam)?;
+            Ok(signal.is_some_and(|signal| signal.acknowledged_at.is_none()))
+        })
+    }
+
     fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
         unavailable()
     }
 
-    fn role<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<Value>> {
-        unavailable()
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
+        Box::pin(async move {
+            let session_id = Uuid::parse_str(session_id).map_err(|_| HelperError::Seam)?;
+            let project_id = match self.scope {
+                ProjectScope::Unconfined => None,
+                ProjectScope::Confined(project) => Some(project),
+            };
+            effective_agent_role(self.pool, session_id, project_id)
+                .await
+                .map(|answer| answer.map_or(SessionRole::Unavailable, SessionRole::Admitted))
+                .map_err(|_| HelperError::Seam)
+        })
     }
 
     fn live_terminal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
@@ -116,6 +171,44 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         _: &'a str,
     ) -> QueryFuture<'a, bool> {
         unavailable()
+    }
+}
+
+/// Task helper host for one pass.
+pub struct HookRuleTaskQueries<'a> {
+    pool: &'a Pool,
+    scope: ProjectScope,
+}
+
+impl<'a> HookRuleTaskQueries<'a> {
+    pub fn new(pool: &'a Pool, scope: ProjectScope) -> Self {
+        Self { pool, scope }
+    }
+}
+
+impl TaskQueries for HookRuleTaskQueries<'_> {
+    fn task<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
+        Box::pin(async move {
+            let project = match self.scope {
+                ProjectScope::Unconfined => None,
+                ProjectScope::Confined(project) => Some(project),
+            };
+            let client = self.pool.get().await.map_err(|_| HelperError::Seam)?;
+            let task = read_rule_task(&client, reference, project)
+                .await
+                .map_err(|_| HelperError::Seam)?;
+            Ok(task.map(|task| TaskRecord {
+                has_linked_commits: task.has_linked_commits,
+                projected_state: task.projected_state,
+                task_type: task.task_type,
+                labels: task.labels,
+            }))
+        })
+    }
+
+    fn label_update_allowed<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
+        // Refuse until the owning managed-team authority read is available.
+        Box::pin(async { Ok(false) })
     }
 }
 

@@ -13,7 +13,7 @@ use gobby_workflows::engine::PassError as EnginePassError;
 use gobby_workflows::engine::compiled::{
     CompiledRuleSource, CompiledRules, FunctionNames, RevisionVector, rule_functions,
 };
-pub use gobby_workflows::engine::pass::BlockGate;
+pub use gobby_workflows::engine::pass::{BlockGate, DeferredProxyHook};
 use gobby_workflows::engine::pass::{
     HelperContext, HelperHost, Outcome as EngineOutcome, PassDriver, PassInput as EnginePassInput,
 };
@@ -133,6 +133,7 @@ pub struct PassResult {
     pub eager_changes: Map<String, Value>,
     pub audit_order: Vec<Uuid>,
     pub gates: Vec<BlockGate>,
+    pub proxy_hooks: Vec<DeferredProxyHook>,
 }
 
 pub trait RulePass {
@@ -157,6 +158,7 @@ pub fn subject() -> impl RulePass {
 }
 
 const FIXTURE_READ: &str = "fixture_read";
+const FIXTURE_READ_CURRENT: &str = "fixture_read_current";
 
 struct EngineRulePass {
     driver: PassDriver,
@@ -220,16 +222,33 @@ impl CompiledRuleSource for RepositorySource<'_> {
 struct FixtureHost(Option<HelperError>);
 
 impl HelperHost for FixtureHost {
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
     fn has_function(&self, name: &str) -> bool {
-        name == FIXTURE_READ
+        matches!(name, FIXTURE_READ | FIXTURE_READ_CURRENT)
     }
 
     fn call<'a>(
         &'a self,
-        _context: HelperContext<'a>,
+        context: HelperContext<'a>,
         name: &'a str,
-        _args: Args,
+        args: Args,
     ) -> HelperFuture<'a> {
+        if name == FIXTURE_READ_CURRENT {
+            return Box::pin(async move {
+                tokio::task::yield_now().await;
+                let [ConditionValue::Str(key)] = args.positional.as_slice() else {
+                    return Err(HelperError::Exception);
+                };
+                let value = context
+                    .variables
+                    .get(key.as_ref())
+                    .ok_or(HelperError::Exception)?;
+                ConditionValue::from_json(value).map_err(|_| HelperError::Exception)
+            });
+        }
         let result = match (name, self.0) {
             (FIXTURE_READ, Some(error)) => Err(error),
             (FIXTURE_READ, None) => Ok(ConditionValue::Bool(true)),
@@ -326,6 +345,7 @@ impl RulePass for EngineRulePass {
             eager_changes: result.eager_changes,
             audit_order: result.audit_order,
             gates: result.gates,
+            proxy_hooks: result.proxy_hooks,
         })
     }
 }

@@ -502,6 +502,49 @@ fn codex_output(id: &str, texts: &[&str]) -> Value {
     codex_item(json!({"type": "custom_tool_call_output", "call_id": id, "output": output}))
 }
 
+#[test]
+fn codex_execution_outcomes_use_the_result_line_timestamp() {
+    let completed = json!({
+        "timestamp": "2026-07-18T21:00:01Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "item": {"type": "CommandExecution", "id": "completed", "command": ["pwd"],
+                     "exit_code": 0, "stdout": "/fixture"},
+        },
+    });
+    let input = r#"const result = await tools.exec_command({cmd:"pwd"}); text(result);"#;
+    let mut resolved = codex_output("resolved", &[r#"{"exit_code":0,"output":"/fixture"}"#]);
+    resolved["timestamp"] = json!("2026-07-18T21:00:02.5Z");
+    let mut unknown = codex_output("unknown", &["Result unavailable"]);
+    unknown["timestamp"] = Value::Null;
+    let records = [
+        completed,
+        codex_call("resolved", "functions.exec", input),
+        resolved,
+        codex_call("unknown", "functions.exec", input),
+        unknown,
+    ];
+    let outcomes: Vec<_> = parser(CliFormat::Codex, None)
+        .parse_events(&json_lines(&records), 0)
+        .into_iter()
+        .flat_map(|event| event.codex_exec_outcomes)
+        .collect();
+    let timestamps: Vec<_> = outcomes
+        .iter()
+        .map(|outcome| (outcome.identity.as_str(), outcome.timestamp.as_str()))
+        .collect();
+    assert_eq!(
+        timestamps,
+        [
+            ("completed:0", "2026-07-18T21:00:01+00:00"),
+            ("resolved:0", "2026-07-18T21:00:02.500000+00:00"),
+            ("unknown:0", "2026-11-23T12:00:00+00:00"),
+        ],
+    );
+    assert_eq!(outcomes[2].result.get("success"), Some(&Value::Null));
+}
+
 fn evidence(parser: &mut TranscriptParser, input: &[Value]) -> Vec<(String, String, Option<i64>)> {
     parser
         .parse_events(&json_lines(input), 0)

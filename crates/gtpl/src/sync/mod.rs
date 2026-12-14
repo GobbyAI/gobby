@@ -10,7 +10,7 @@ pub mod pipelines;
 pub mod prompts;
 pub(crate) mod python_value;
 pub(crate) mod revisions;
-mod rule_store;
+pub(crate) mod rule_store;
 mod rule_sweep;
 pub mod rules;
 pub mod startup;

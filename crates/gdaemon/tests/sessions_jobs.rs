@@ -12,8 +12,8 @@ use gobby_core::write_fence::WriteFence;
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeContext};
 use gobby_daemon::periodic::{
-    self, AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
-    Registry, SegmentSpec, steps,
+    self, AdmissionDeps, Cadence, GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
+    NativeStop, Registry, SegmentSpec, steps,
 };
 use gobby_daemon::sessions_jobs::expiry_steps;
 use gobby_sessions::events::StatusEffects;
@@ -125,7 +125,8 @@ fn native_steps(
         database_url: url,
         home,
         fence: Some(&fence),
-        serve_pool: None,
+        family: None,
+        clock: None,
     };
     let sent = Arc::clone(sent);
     let sink: StatusSink = Arc::new(move |effects| sent.lock().unwrap().push(effects));
@@ -383,6 +384,7 @@ impl NativeStep for LaterScope {
             NativeOutcome {
                 ok: true,
                 error: None,
+                next_delay: None,
             }
         })
     }
@@ -535,6 +537,8 @@ async fn a_failed_expiry_step_skips_only_its_later_siblings() {
         });
         let registry = Arc::new(Registry::new(vec![GroupSpec {
             group: "synthetic-expire".to_owned(),
+            // Starts at lease entry, with no worker schedule to agree with.
+            origin: GroupOrigin::LeaseNative,
             segments,
             slots: Vec::new(),
             node_slots: None,

@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use gobby_tasks::session_refs::{
-    SessionTaskSummary, TaskRefsByRole, claimed_tasks, fetch_task_refs_by_session,
-    session_task_summaries,
+    FoundWorkTaskLink, SessionTaskSummary, TaskRefsByRole, UnclaimedFoundWorkCandidate,
+    claimed_tasks, fetch_task_refs_by_session, found_work_task_links, session_task_summaries,
+    unclaimed_found_work_candidates,
 };
+use serde_json::{Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
@@ -152,6 +154,50 @@ fn session_task_summaries_match_summary_context_rows() -> Result<()> {
 }
 
 #[test]
+fn unclaimed_found_work_keeps_nullable_rows_and_observes_delegate_liveness() -> Result<()> {
+    with_database(async |client| {
+        seed_session_refs(&client).await?;
+        client
+            .batch_execute(&format!(
+                r#"UPDATE sessions SET status = 'awaiting_approval' WHERE id = '{HOME}';
+                   UPDATE sessions SET status = 'expired' WHERE id = '{AWAY}';
+                   INSERT INTO tasks
+                       (id, project_id, seq_num, title, created_in_session_id,
+                        created_at, labels, delegated_to_session_id)
+                   VALUES
+                       (gen_random_uuid(), '{PROJECT}', 101, 'live delegate', '{EMPTY}',
+                        '1970-01-01T00:00:01Z', '[]', '{HOME}'),
+                       (gen_random_uuid(), '{PROJECT}', 102, 'ended delegate', '{EMPTY}',
+                        '1970-01-01T00:00:01Z', '["custom",15]', '{AWAY}'),
+                       (gen_random_uuid(), '{PROJECT}', NULL, 'nullable fields', '{EMPTY}',
+                        '1970-01-01T00:00:01Z', NULL, NULL);"#
+            ))
+            .await?;
+        let results = unclaimed_found_work_candidates(
+            &client,
+            EMPTY,
+            chrono::DateTime::UNIX_EPOCH,
+            &["awaiting_approval"],
+        )
+        .await?;
+        assert_eq!(
+            results,
+            vec![
+                UnclaimedFoundWorkCandidate {
+                    seq_num: Some(102),
+                    labels: json!(["custom", 15]),
+                },
+                UnclaimedFoundWorkCandidate {
+                    seq_num: None,
+                    labels: Value::Null,
+                },
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn session_task_summary_states_follow_python_precedence() -> Result<()> {
     with_database(async |client| {
         seed_session_refs(&client).await?;
@@ -183,6 +229,61 @@ fn session_task_summary_states_follow_python_precedence() -> Result<()> {
                 .collect();
             assert_eq!(states, [state], "{change}");
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn found_work_links_preserve_order_duplicates_and_nullable_fields() -> Result<()> {
+    with_database(async |client| {
+        seed_session_refs(&client).await?;
+        client
+            .batch_execute(&format!(
+                r#"UPDATE tasks SET labels = '["needs-decision", 1, "custom"]',
+                          closed_at = '1970-01-01T00:00:05.123456Z', closed_reason = 'fixture',
+                          closed_in_session_id = '{HOME}', created_at = '1970-01-01T00:00:01Z',
+                          title = 'Linked root', description = 'Validation fixture',
+                          delegated_to_session_id = '{AWAY}' WHERE id = '{ROOT}';
+                   UPDATE tasks SET labels = NULL, created_in_session_id = NULL,
+                          closed_in_session_id = NULL, closed_at = NULL,
+                          created_at = '1970-01-01T00:00:02Z', title = 'Linked child',
+                          description = NULL, delegated_to_session_id = NULL WHERE id = '{CHILD}';"#
+            ))
+            .await?;
+        let link_time = |raw| chrono::DateTime::parse_from_rfc3339(raw).map(|time| time.to_utc());
+        let root = |action: &str, link_created_at| FoundWorkTaskLink {
+            created_in_session_id: Some(HOME),
+            closed_in_session_id: Some(HOME),
+            closed_at: chrono::DateTime::from_timestamp(5, 123_456_000),
+            labels: vec!["needs-decision".into(), "custom".into()],
+            action: action.into(),
+            link_created_at,
+            created_at: chrono::DateTime::from_timestamp_secs(1).expect("fixture timestamp"),
+            title: "Linked root".into(),
+            description: Some("Validation fixture".into()),
+            delegated_to_session_id: Some(AWAY),
+        };
+        let child = FoundWorkTaskLink {
+            created_in_session_id: None,
+            closed_in_session_id: None,
+            closed_at: None,
+            labels: Vec::new(),
+            action: "worked_on".into(),
+            link_created_at: link_time("2026-01-02T00:00:00Z")?,
+            created_at: chrono::DateTime::from_timestamp_secs(2).expect("fixture timestamp"),
+            title: "Linked child".into(),
+            description: None,
+            delegated_to_session_id: None,
+        };
+        assert_eq!(
+            found_work_task_links(&client, HOME).await?,
+            vec![
+                root("closed", link_time("2026-01-03T00:00:00Z")?),
+                child,
+                root("claimed", link_time("2026-01-01T00:00:00Z")?),
+            ]
+        );
+        assert!(found_work_task_links(&client, EMPTY).await?.is_empty());
         Ok(())
     })
 }

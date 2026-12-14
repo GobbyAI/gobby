@@ -1,14 +1,15 @@
-//! Bundled variable publication.
+//! Bundled variable lookup and publication.
 
 use std::collections::HashSet;
 use std::path::Path;
 
-use gobby_assets::BUNDLED;
+use gobby_assets::{AssetTree, BUNDLED};
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio_postgres::error::SqlState;
 
 use crate::agent_model::python::repr;
+use crate::rule_digest::compute_definition_hash;
 use crate::rule_normalization::truthy;
 use crate::yaml;
 
@@ -17,6 +18,52 @@ use super::revisions::pool_database_error;
 use super::variable_store::{self, Publication};
 
 const VARIABLES_ROOT: &str = "workflows/variables";
+
+/// The fields used to restore a bundled variable and detect template drift.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EmbeddedVariableTemplate {
+    pub default_value: Value,
+    pub description: Option<String>,
+    pub definition_hash: String,
+}
+
+/// Looks up an exact variable name in the embedded bundle for restore or drift checks.
+///
+/// The last valid entry in sorted YAML path order wins.
+pub fn embedded_variable_template(name: &str) -> Option<EmbeddedVariableTemplate> {
+    variable_template_from(&BUNDLED, name)
+}
+
+fn variable_template_from(assets: &AssetTree, name: &str) -> Option<EmbeddedVariableTemplate> {
+    let mut files: Vec<_> = assets
+        .under(VARIABLES_ROOT)
+        .filter(|(path, _)| path.ends_with(".yaml"))
+        .collect();
+    // Python sorts Path objects by components, so a directory can sort before a sibling file.
+    files.sort_unstable_by(|(left, _), (right, _)| left.split('/').cmp(right.split('/')));
+    files.into_iter().rev().find_map(|(_, bytes)| {
+        let body = yaml::decode(std::str::from_utf8(bytes).ok()?).ok()?;
+        let entry = body.get("variables")?.get(name)?.as_object()?;
+        let description = variable_description(entry)
+            .ok()?
+            .filter(|description| !description.is_empty());
+        let default_value = entry.get("value").unwrap_or(&Value::Null);
+        let mut projection = json!({"variable": name, "value": default_value});
+        if let Some(description) = description {
+            projection["description"] = json!(description);
+        }
+        let definition_hash = compute_definition_hash(&projection.to_string()).ok()?;
+        Some(EmbeddedVariableTemplate {
+            default_value: default_value.clone(),
+            description: description.map(str::to_owned),
+            definition_hash,
+        })
+    })
+}
+
+#[cfg(test)]
+#[path = "variables/tests.rs"]
+mod tests;
 
 /// One enumerated variable candidate, including any asset read failure.
 pub struct VariableFile<'a> {
@@ -151,20 +198,21 @@ fn prepare<'a>(
     entry: &'a Map<String, Value>,
     tags: &'a Value,
 ) -> Result<VariableTemplate<'a>, &'static str> {
-    let description = match entry.get("description") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(description)) => Some(description.as_str()),
-        _ => {
-            return Err("Invalid variable definition: description: Input should be a valid string");
-        }
-    };
     Ok(VariableTemplate {
         name,
         default_value: entry.get("value").unwrap_or(&Value::Null),
-        description,
+        description: variable_description(entry)?,
         enabled: entry.get("enabled").is_none_or(|value| truthy(Some(value))),
         tags,
     })
+}
+
+fn variable_description(entry: &Map<String, Value>) -> Result<Option<&str>, &'static str> {
+    match entry.get("description") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(description)) => Ok(Some(description)),
+        _ => Err("Invalid variable definition: description: Input should be a valid string"),
+    }
 }
 
 fn file_tags(tags: Option<&Value>) -> Result<Value, &'static str> {

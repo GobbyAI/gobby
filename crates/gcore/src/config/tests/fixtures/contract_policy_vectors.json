@@ -2084,6 +2084,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.claude_saved_result_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.provider_timeout",
       "public": "plain",
       "removed": false

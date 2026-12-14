@@ -9,8 +9,10 @@ pub mod row;
 
 use std::fmt;
 
+use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_terminals::repository::RepositoryError;
 use uuid::Uuid;
 
 pub use row::{AgentRunRow, RunStatus, TerminalAction};
@@ -22,12 +24,18 @@ pub enum RunReadError {
     Transaction(TransactionError),
     /// A stored value does not decode into the row's type.
     Decode { column: &'static str },
+    /// The run's terminal row does not decode.
+    Terminal(serde_json::Error),
+    /// The run's sessions could not be changed.
+    Sessions(DomainError),
 }
 
 impl fmt::Display for RunReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transaction(error) => error.fmt(f),
+            Self::Terminal(_) => f.write_str("the run's terminal row does not decode"),
+            Self::Sessions(error) => error.fmt(f),
             Self::Decode { column } => {
                 write!(
                     f,
@@ -42,6 +50,8 @@ impl std::error::Error for RunReadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Transaction(error) => Some(error),
+            Self::Terminal(error) => Some(error),
+            Self::Sessions(error) => Some(error),
             Self::Decode { .. } => None,
         }
     }
@@ -50,6 +60,21 @@ impl std::error::Error for RunReadError {
 impl From<TransactionError> for RunReadError {
     fn from(error: TransactionError) -> Self {
         Self::Transaction(error)
+    }
+}
+
+impl From<RepositoryError> for RunReadError {
+    fn from(error: RepositoryError) -> Self {
+        match error {
+            RepositoryError::Database(error) => Self::Transaction(error),
+            RepositoryError::Encoding(error) => Self::Terminal(error),
+        }
+    }
+}
+
+impl From<DomainError> for RunReadError {
+    fn from(error: DomainError) -> Self {
+        Self::Sessions(error)
     }
 }
 

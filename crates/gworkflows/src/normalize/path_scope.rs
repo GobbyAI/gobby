@@ -29,7 +29,8 @@ const SCRATCHPAD_PREFIXES: [&str; 4] = [
 ];
 const EXTRA_TEMP_ROOTS: [&str; 2] = ["/tmp", "/private/tmp"];
 /// Each provider's `user_directory` (`providers/registry.py`).
-const AGENT_STATE_HOME_DIRS: [&str; 5] = [".claude", ".codex", ".factory", ".grok", ".gemini"];
+pub(crate) const AGENT_STATE_HOME_DIRS: [&str; 5] =
+    [".claude", ".codex", ".factory", ".grok", ".gemini"];
 
 type Read<T> = Result<T, CheckoutReadError>;
 

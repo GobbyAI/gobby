@@ -691,6 +691,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "startup_progress",
             "templates",
             "terminal_ws",
+            "webhooks",
             "ui",
         ]
     );
@@ -756,7 +757,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
 /// preflights still reach Python. A family that answers its own preflights overrides
 /// `preflight_owned` and changes this list in the same commit.
 #[test]
-fn no_registered_family_owns_its_route_table_preflights() {
+fn only_rules_owns_route_table_preflights() {
     let methods: Vec<Method> = [
         "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY",
     ]
@@ -780,7 +781,7 @@ fn no_registered_family_owns_its_route_table_preflights() {
             }
         }
     }
-    assert_eq!(owning, Vec::<(&str, String, &str)>::new());
+    assert_eq!(owning, [("rules", "GET".to_owned(), "/api/rules")]);
 }
 
 /// Only the families answering a route Python serves to a caller a class B cookie
@@ -804,9 +805,11 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "code_index",
             "health",
             "projects",
+            "rules",
             "sessions",
             "source_control",
             "ui",
+            "webhooks",
             "ws_native"
         ]
     );
@@ -838,6 +841,7 @@ fn families_list_holds_no_surface() {
             "templates",
             "terminal_ws",
             "ui",
+            "webhooks",
         ]
     );
 }
@@ -1344,6 +1348,7 @@ fn activation_plan_excludes_surfaces() {
             "startup_progress",
             "templates",
             "terminal_ws",
+            "webhooks",
             "ui",
         ],
         "no surface is activated"
@@ -1399,6 +1404,7 @@ async fn composition_preserves_startup() {
             "startup_progress",
             "templates",
             "terminal_ws",
+            "webhooks",
             "ui",
         ],
         "projects sits at its sorted place without a pool"
@@ -1439,6 +1445,7 @@ async fn composition_preserves_startup() {
                 "startup_progress",
                 "templates",
                 "terminal_ws",
+                "webhooks",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.
                 "ui",
@@ -1654,6 +1661,14 @@ fn serve_builds_families_through_the_registry_and_shares_the_pool() {
             "serve.rs still composes families with {gone}"
         );
     }
+}
+
+/// A source check: no test can read the context a running serve builds.
+#[test]
+fn serve_binds_the_production_codex_observations_once() {
+    let serve = production_text(include_str!("../src/serve.rs"));
+
+    assert_eq!(serve.matches("session_codex_observations(").count(), 1);
 }
 
 #[test]

@@ -4,7 +4,8 @@
 //! after the first pass's declarative rewrite has been applied to the tool input. A rewrite or
 //! a proxy change sends the transformed input through agent enforcement again without the
 //! base-merge admission (ruling 16), then step enforcement, then a block-effects-only replay
-//! of the pass whose gates replace the first pass's (none, by the entry condition).
+//! of the pass whose gates replace the first pass's (none, by the entry condition). The replay
+//! never sees the write admission, and sees the git step only behind the command launcher.
 
 use serde_json::{Map, Value};
 
@@ -13,24 +14,25 @@ use crate::event::HookResponse;
 
 use super::super::driver::DriverError;
 use super::super::effects::provider_native_input_updates;
-use super::super::native_driver::{PassMode, PassRunner};
+use super::super::native_driver::{LifecycleContext, PassMode, PassRunner};
 use super::super::pass::{BlockGate, DeferredProxyHook};
 use super::state::State;
-use super::{ProxyHooks, ProxyResult, ToolEnforcement};
+use super::{EnforcementDenial, EnforcementInput, ProxyHooks, ProxyResult, ToolEnforcement};
 
 pub(super) enum Recheck {
     /// Neither a rewrite nor a proxy change: the first pass stands.
     Unchanged,
     /// A proxy hook denied (core.py:722-729); an armed edit/write mark stays.
-    ProxyBlocked(HookResponse),
+    ProxyBlocked(Box<HookResponse>),
     /// Enforcement denied the transformed input (core.py:754-781); an armed mark clears.
-    EnforcementBlocked(HookResponse),
+    EnforcementBlocked(EnforcementDenial),
     /// The replay's gates (core.py:783-788).
     Replayed(Vec<BlockGate>),
 }
 
 /// The seams and pass inputs the recheck reuses from the first pass.
 pub(super) struct Rewrite<'s> {
+    pub(super) context: &'s LifecycleContext<'s>,
     pub(super) enforcement: &'s dyn ToolEnforcement,
     pub(super) proxies: &'s dyn ProxyHooks,
     pub(super) triggers: &'s [RuleTriggerEvent],
@@ -65,7 +67,7 @@ impl Rewrite<'_> {
         // core.py:717-744.
         let proxy_changed = match self.proxies.run(proxy_hooks, data).await? {
             ProxyResult::Unchanged => false,
-            ProxyResult::Block(response) => return Ok(Recheck::ProxyBlocked(*response)),
+            ProxyResult::Block(response) => return Ok(Recheck::ProxyBlocked(response)),
             ProxyResult::Changed(tool_input) => {
                 let command = tool_input
                     .get("command")
@@ -83,25 +85,46 @@ impl Rewrite<'_> {
         }
 
         // core.py:746-781: agent enforcement without the admission, then step enforcement.
-        if let Some(response) = self.enforcement.agent(data, &state.vars, false).await? {
-            return Ok(Recheck::EnforcementBlocked(response));
+        let input = EnforcementInput::new(self.context, data, &state.vars);
+        if let Some(denial) = self.enforcement.agent(input, false).await? {
+            return Ok(Recheck::EnforcementBlocked(denial));
         }
-        if let Some(response) = self.enforcement.step(data, &state.vars).await? {
-            return Ok(Recheck::EnforcementBlocked(response));
+        let verdict = self.enforcement.step(input, pass.checkout()).await?;
+        state.absorb(verdict.changes);
+        if let Some(denial) = verdict.denial {
+            return Ok(Recheck::EnforcementBlocked(denial));
         }
 
-        // core.py:783-788.
+        // core.py:783-788. Both admissions were proved on the original input.
+        let mut facts = self.facts.clone();
+        facts.insert("base_merge_write".to_owned(), Value::Bool(false));
+        if !self.only_launched(data) {
+            facts.insert("base_merge_git_step".to_owned(), Value::Bool(false));
+        }
         let replay = pass
             .evaluate(
                 self.triggers,
                 data,
                 &state.vars,
-                self.facts,
+                &facts,
                 PassMode::BlockEffectsOnly,
             )
             .await?;
         state.absorb(replay.eager_changes);
         Ok(Recheck::Replayed(replay.gates))
+    }
+
+    /// Whether the rewrite only put the command launcher before the original command.
+    fn only_launched(&self, data: &Map<String, Value>) -> bool {
+        let original = self.context.event.data.get("tool_input");
+        let Some(mut launched) = original.and_then(Value::as_object).cloned() else {
+            return false;
+        };
+        let Some(Value::String(command)) = launched.get_mut("command") else {
+            return false;
+        };
+        command.insert_str(0, "rtk ");
+        data.get("tool_input").and_then(Value::as_object) == Some(&launched)
     }
 }
 

@@ -102,7 +102,6 @@ const PYTHON_HELPERS: &[&str] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
     Evidence,
-    Claims,
     Gates,
     Ag5,
     Unwired,
@@ -115,28 +114,8 @@ enum Failure {
 
 // Each row records the helper's Python source and its port commit.
 const DEFERRED: &[(&str, u8, Owner)] = &[
-    // Evidence: safe_evaluator.py:734-751; condition_helpers.py:485-487.
-    ("has_open_tool_error", 7, Owner::Evidence),
-    ("is_validation_command", 7, Owner::Evidence),
-    // Task claims: condition_helpers.py:32-66,633-660,730-826;
-    // safe_evaluator.py:562-577,753-788; engine/templating.py:86-91.
-    ("all_tasks_have_label", 11, Owner::Claims),
-    ("task_has_no_commits", 11, Owner::Claims),
-    ("task_needs_human_review", 11, Owner::Claims),
-    ("task_state_in", 11, Owner::Claims),
-    ("task_type_in", 11, Owner::Claims),
-    ("task_label_update_allowed", 11, Owner::Claims),
-    ("claims_without_edit_target", 11, Owner::Claims),
-    ("missing_claimed_task_extra_skills", 11, Owner::Claims),
-    ("first_unloaded_instruction", 11, Owner::Claims),
-    ("context_instructions", 11, Owner::Claims),
-    ("claimed_task_source_code_write", 11, Owner::Claims),
-    ("requires_task_for_any_touched_file", 11, Owner::Claims),
-    ("skill_fetch_batch_directive", 11, Owner::Claims),
-    ("skill_fetch_directive", 11, Owner::Claims),
     // Gates: safe_evaluator.py:610-615,700-713,728-732;
     // condition_helpers.py:490-492.
-    ("has_stop_signal", 13, Owner::Gates),
     ("wrapped_validation_command", 13, Owner::Gates),
     ("projected_monolith_paths", 13, Owner::Gates),
     ("outstanding_monolith_paths", 13, Owner::Gates),
@@ -149,39 +128,11 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 // No module dispatches these yet. Remove a name only when its dispatcher lands.
 // safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
 const UNWIRED: &[&str] = &[
-    "approval_command_word_expansion",
-    "blocks_direct_provider_launch",
-    "command_sets_environment",
-    "get_touched_file_paths",
-    "git_mutating_mcp_call",
-    "has_active_agent_wait",
-    "has_active_coordination_wait",
-    "has_durable_stop_wait",
-    "is_argumentless_proxy_tool",
-    "is_current_plan_artifact",
-    "is_discovery_tool",
-    "is_plan_file",
     "is_tool_unlocked",
-    "mcp_called",
-    "mcp_failed",
-    "mcp_result_has",
-    "mcp_result_is_null",
-    "navigation_requires_index",
-    "normalize_path",
     "paths_written_this_turn",
     "pending_selection_fence_calls",
-    "plan_write_paths_allowed",
     "projected_definition_pins",
     "remote_fetch_execution",
-    "schema_lease_key",
-    "skill_loaded",
-    "task_commit_project_path_allowlist_violation",
-    "task_mutation_requires_tasks_skill",
-    "time_in_windows",
-    "tool_call_failed",
-    "tool_call_succeeded",
-    "touches_claude_memory_path",
-    "touches_ui_design_path",
 ];
 
 // Names that are answered: the language's builtins, the helper dispatchers, and
@@ -191,21 +142,51 @@ const ANSWERED: &[&str] = &[
     "agent_workspace_write_dirs",
     "agent_workspace_write_violation",
     "all",
+    "all_tasks_have_label",
     "any",
+    "approval_command_word_expansion",
     "assistant_response_matches_any",
+    "blocks_direct_provider_launch",
     "bool",
+    "claimed_task_source_code_write",
+    "claims_without_edit_target",
+    "command_sets_environment",
+    "context_instructions",
     "credential_file_access",
     "dict",
+    "first_unloaded_instruction",
+    "get_touched_file_paths",
+    "git_mutating_mcp_call",
+    "has_active_agent_wait",
+    "has_active_coordination_wait",
+    "has_durable_stop_wait",
+    "has_open_tool_error",
     "has_pending_messages",
+    "has_stop_signal",
     "int",
+    "is_argumentless_proxy_tool",
+    "is_current_plan_artifact",
+    "is_discovery_tool",
     "is_message_delivery_tool",
     "is_operator_tool",
+    "is_plan_file",
+    "is_validation_command",
     "isinstance",
     "len",
     "list",
+    "mcp_called",
+    "mcp_failed",
+    "mcp_result_has",
+    "mcp_result_is_null",
+    "missing_claimed_task_extra_skills",
+    "navigation_requires_index",
     "network_override_allowed",
+    "normalize_path",
     "operator_session",
     "pending_message_count",
+    "plan_write_paths_allowed",
+    "requires_task_for_any_touched_file",
+    "schema_lease_key",
     "seat_readiness_completed",
     "send_keys_target_in_scope",
     "send_message_target_allowed",
@@ -217,13 +198,28 @@ const ANSWERED: &[&str] = &[
     "shell_command_consumes_code_review",
     "shell_command_invokes_gcode",
     "shell_command_runs_ocr_review",
+    "skill_fetch_batch_directive",
+    "skill_fetch_directive",
+    "skill_loaded",
     "spawn_capabilities_allowed",
     "spawn_target_allowed",
     "spawner_admitted",
     "str",
+    "task_commit_project_path_allowlist_violation",
+    "task_has_no_commits",
+    "task_label_update_allowed",
+    "task_mutation_requires_tasks_skill",
+    "task_needs_human_review",
+    "task_state_in",
+    "task_type_in",
     "temp_scratchpad_write",
     "temp_write_admitted_dirs",
+    "time_in_windows",
+    "tool_call_failed",
+    "tool_call_succeeded",
+    "touches_claude_memory_path",
     "touches_docker_policy_path",
+    "touches_ui_design_path",
     "write_paths_match",
     "write_paths_within",
 ];
@@ -237,16 +233,11 @@ fn unbound(name: &str) -> Option<Failure> {
         gobby_workflows::condition::helpers::unbound(name).is_some(),
         "{name}: owner without a fail-closed error",
     );
-    let owner = if owner == UnboundOwner::Evidence {
-        Owner::Evidence
-    } else if owner == UnboundOwner::Claims {
-        Owner::Claims
-    } else if owner == UnboundOwner::Gates {
-        Owner::Gates
-    } else if owner == UnboundOwner::Dormant {
-        Owner::Ag5
-    } else {
-        Owner::Unwired
+    let owner = match owner {
+        UnboundOwner::Evidence => Owner::Evidence,
+        UnboundOwner::Gates => Owner::Gates,
+        UnboundOwner::Dormant => Owner::Ag5,
+        UnboundOwner::Unwired => Owner::Unwired,
     };
     Some(Failure::Unbound(owner))
 }
