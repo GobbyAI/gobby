@@ -17,6 +17,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "support/session_row.rs"]
+mod session_row;
+use session_row::row;
+
 // Python background_notices.py:36,173–189, transcript_evidence_snapshots.py:94,133–134,174–228,
 // and transcript_io.py:22–33. Raw receipt SHA-256:
 // 6f3e197374333fe297853e444490176934b49f72192bb93bf7447ea212d8d4b2.
@@ -430,78 +434,6 @@ impl ReferenceFixture {
     }
 }
 
-fn row(machine_id: Uuid, primary: Option<&Path>, external_id: &str) -> SessionRow {
-    SessionRow {
-        id: Uuid::from_u128(1),
-        external_id: external_id.to_owned(),
-        machine_id,
-        source: "claude".to_owned(),
-        project_id: Uuid::from_u128(2),
-        status: None,
-        transcript_path: primary.map(|path| path.to_string_lossy().into_owned()),
-        summary_path: None,
-        summary_markdown: None,
-        handoff_markdown: None,
-        summary_source_context_hash: None,
-        summary_generation_mode: None,
-        summary_generated_at: None,
-        git_branch: None,
-        parent_session_id: None,
-        transcript_processed: None,
-        transcript_processing_failure_count: 0,
-        transcript_processing_last_error_code: None,
-        transcript_processing_last_error: None,
-        transcript_processing_last_failed_at: None,
-        reasoning_effort: None,
-        agent_depth: None,
-        spawned_by_agent_id: None,
-        workflow_name: None,
-        agent_run_id: None,
-        context_injected: None,
-        original_prompt: None,
-        usage_input_tokens: None,
-        usage_output_tokens: None,
-        usage_cache_creation_tokens: None,
-        usage_cache_read_tokens: None,
-        context_window: None,
-        context_used_tokens: None,
-        context_usage_ratio: None,
-        context_usage_source: None,
-        context_usage_confidence: None,
-        context_usage_updated_at: None,
-        last_prompt_input_tokens: None,
-        last_prompt_uncached_input_tokens: None,
-        last_prompt_cache_read_tokens: None,
-        last_prompt_cache_creation_tokens: None,
-        last_completion_output_tokens: None,
-        terminal_context: None,
-        seq_num: None,
-        model: None,
-        // Deliberately varies separately in the ownership test.
-        is_local: false,
-        had_edits: None,
-        chat_mode: None,
-        message_count: None,
-        turn_count: None,
-        tool_call_count: None,
-        last_assistant_content: None,
-        approved_tools_json: None,
-        session_type: "terminal".to_owned(),
-        sandbox_enabled: None,
-        sandbox_policy_hash: None,
-        created_at: DateTime::UNIX_EPOCH,
-        updated_at: DateTime::UNIX_EPOCH,
-        last_activity: DateTime::UNIX_EPOCH,
-        workspace_path: None,
-        workspace_generation: 0,
-        startup_claim_generation: 0,
-        startup_claim_owner: None,
-        startup_claim_state: String::new(),
-        status_line: None,
-        project_name: None,
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum ReferenceFailure {
     Unsupported,
@@ -696,6 +628,79 @@ fn primary_open_reads_a_regular_file_in_roots() -> Result<()> {
     )
     .and_then(|reference| read_opened(reference.open_primary()));
     assert_eq!(opened, Ok(data.to_vec()));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn each_primary_open_reads_what_the_reference_resolved() -> Result<()> {
+    let receipt = reference_cases()?;
+    let fixture = ReferenceFixture::new(&receipt)?;
+    let folder = fixture.transcript_roots[0].join("day");
+    let other = fixture.path("other");
+    for (directory, text) in [(&folder, "first\n"), (&other, "second\n")] {
+        fs::create_dir(directory)?;
+        fs::write(directory.join("session.jsonl"), text)?;
+    }
+    let primary = folder.join("session.jsonl");
+    let session = row(receipt.local, Some(&primary), "session");
+    let reference = from_row(&fixture, &receipt, &session)
+        .map_err(|error| anyhow::anyhow!("resolve the reference: {error:?}"))?;
+    fs::rename(&folder, fixture.path("moved"))?;
+    std::os::unix::fs::symlink(&other, &folder)?;
+
+    let opened = [(); 2].map(|()| read_opened(reference.open_primary()));
+    assert_eq!(opened, [(); 2].map(|()| Ok(b"first\n".to_vec())));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_primary_with_a_second_name_is_unreadable() -> Result<()> {
+    let receipt = reference_cases()?;
+    let fixture = ReferenceFixture::new(&receipt)?;
+    let primary = fixture.transcript_roots[0].join("paired.jsonl");
+    fs::write(&primary, b"{}\n")?;
+    fs::hard_link(&primary, fixture.path("second.jsonl"))?;
+
+    let session = row(receipt.local, Some(&primary), "paired");
+    let opened = from_row(&fixture, &receipt, &session)
+        .and_then(|reference| read_opened(reference.open_primary()));
+    assert_eq!(opened, Err(ReferenceFailure::Unreadable));
+    Ok(())
+}
+
+/// A root that is itself a link holds no transcript, however it or the transcript is named. A
+/// link above a root is still resolved.
+#[cfg(unix)]
+#[test]
+fn a_linked_root_is_refused() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let receipt = reference_cases()?;
+    let mut fixture = ReferenceFixture::new(&receipt)?;
+    let name = fixture.primary.file_name().context("primary name")?;
+    let folder = fixture.transcript_roots[0].clone();
+    let folder_name = folder.file_name().context("root name")?;
+    let linked = fixture.path("linked");
+    symlink(&folder, &linked)?;
+    let above = fixture.path("above");
+    symlink(fixture.directory.path(), &above)?;
+
+    let cases = [
+        (linked.clone(), linked.join(name)),
+        (linked.clone(), folder.join(name)),
+        (linked.join(""), linked.join(name)),
+        (above.join(folder_name), folder.join(name)),
+    ];
+    let mut actual = Vec::new();
+    for (root, primary) in cases {
+        fixture.transcript_roots = [root];
+        let session = row(receipt.local, Some(&primary), "sample");
+        actual.push(from_row(&fixture, &receipt, &session).map(|_| ()));
+    }
+    let refused = || Err(ReferenceFailure::OutsideRoots);
+    assert_eq!(actual, [refused(), refused(), refused(), Ok(())]);
     Ok(())
 }
 

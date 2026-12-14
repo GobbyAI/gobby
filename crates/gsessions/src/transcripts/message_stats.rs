@@ -7,7 +7,7 @@ use super::parser::CliFormat;
 use super::protocol::{ParsedMessage, TranscriptRecord};
 use super::render_blocks::skip_render;
 
-#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, Serialize)]
 pub struct MessageStats {
     pub message_count: usize,
     pub turn_count: usize,
@@ -38,6 +38,16 @@ pub fn compute_message_stats(format: CliFormat, records: &[TranscriptRecord]) ->
 }
 
 impl MessageStats {
+    /// Adds the counts of the records that follow.
+    pub(crate) fn extend(&mut self, next: Self) {
+        self.message_count += next.message_count;
+        self.turn_count += next.turn_count;
+        self.tool_call_count += next.tool_call_count;
+        self.last_assistant_content = next
+            .last_assistant_content
+            .or(self.last_assistant_content.take());
+    }
+
     pub(super) fn record_message(&mut self, message: &ParsedMessage) {
         if message.content_type == "turn_completed" {
             self.turn_count += 1;

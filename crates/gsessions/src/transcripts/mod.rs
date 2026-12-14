@@ -13,6 +13,7 @@ mod index_journal;
 mod index_resume;
 pub mod index_sidecar;
 mod index_sidecar_codec;
+pub(crate) mod last_messages;
 pub mod message_stats;
 pub mod normalize;
 pub mod observations;
