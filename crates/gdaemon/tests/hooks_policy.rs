@@ -16,17 +16,21 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{CwdMarkerCheckouts, UnboundCheckoutBackend};
+use gobby_daemon::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
     PolicySeams, adapter_execution, rule_pass, status_sink,
 };
+use gobby_daemon::hook_rule_queries::HookRuleSessionQueries;
 use gobby_ingress::adapter_execution::{AdapterExecutionPort, AdapterOutcome};
 use gobby_sessions::StatusWorker;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
+use gobby_sessions::ports::ProjectScope;
+use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::helpers::{self, read_path_patterns::HostEnvironment};
 use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::rule_queries::{
-    AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture,
+    AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture, SessionQueries, SessionRole,
 };
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
@@ -140,6 +144,83 @@ fn rule_pass_is_composed_from_real_services() -> Result<()> {
     assert_eq!(calls[0].0, WORKER_OP);
     assert_eq!(calls[0].1["session_id"], json!(SESSION));
     assert_eq!(calls[0].1["status"], json!("paused"));
+    Ok(())
+}
+
+#[test]
+fn helper_queries_read_hub_sessions_and_the_callers_definitions() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, jsonb_build_object('_agent_type', 'fixture-role'::text))",
+        &[&SESSION],
+    )?;
+    let definition = DefinitionRecord {
+        name: "fixture-definition".to_owned(),
+        enabled: true,
+        ..DefinitionRecord::default()
+    };
+    let mut queries = HookRuleHelperQueries::new(
+        HookRuleSessionQueries::new(&hub.pool, ProjectScope::Unconfined),
+        Box::new(OneDefinition(definition.clone())),
+    );
+    let reads: &mut (dyn HelperQueries + Send) = &mut queries;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let session = reads.session(SESSION, None).await;
+        assert_eq!(
+            session.map(|found| found.map(|record| record.id)),
+            Ok(Some(SESSION.to_owned())),
+            "the session read is the hub's"
+        );
+        assert_eq!(
+            reads.role(SESSION).await,
+            Ok(SessionRole::Admitted(Some(json!("fixture-role"))))
+        );
+        assert_eq!(
+            reads.session_definition(SESSION).await,
+            Ok(Some(definition.clone())),
+            "the session definition read is the caller's"
+        );
+        assert_eq!(
+            reads
+                .named_definition("fixture-definition", Some(PROJECT))
+                .await,
+            Ok(Some(Ok(definition.clone())))
+        );
+    });
+    Ok(())
+}
+
+#[test]
+fn helper_queries_fail_closed() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let mut queries = HookRuleHelperQueries::new(
+        HookRuleSessionQueries::new(&hub.pool, ProjectScope::Unconfined),
+        Box::new(UnavailableDefinitions),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        assert_eq!(
+            queries.session_definition(SESSION).await,
+            Err(HelperError::UnavailableReader)
+        );
+        assert_eq!(
+            queries.named_definition("fixture-definition", None).await,
+            Err(HelperError::UnavailableReader)
+        );
+        assert_eq!(
+            queries.live_terminal(SESSION).await,
+            Err(HelperError::UnavailableReader),
+            "a read the session owner does not serve stays unavailable"
+        );
+    });
     Ok(())
 }
 
@@ -410,6 +491,46 @@ impl AgentDefinitions for NoDefinitions {
         _: Option<&'a str>,
     ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
         Box::pin(async { Ok(None) })
+    }
+}
+
+/// The caller's definition reads: one fixed definition for every read.
+struct OneDefinition(DefinitionRecord);
+
+impl AgentDefinitions for OneDefinition {
+    fn session_definition<'a>(
+        &'a mut self,
+        _: &'a str,
+    ) -> QueryFuture<'a, Option<DefinitionRecord>> {
+        Box::pin(async { Ok(Some(self.0.clone())) })
+    }
+
+    fn named_definition<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
+        Box::pin(async { Ok(Some(Ok(self.0.clone()))) })
+    }
+}
+
+/// Definition reads that cannot be served.
+struct UnavailableDefinitions;
+
+impl AgentDefinitions for UnavailableDefinitions {
+    fn session_definition<'a>(
+        &'a mut self,
+        _: &'a str,
+    ) -> QueryFuture<'a, Option<DefinitionRecord>> {
+        Box::pin(async { Err(HelperError::UnavailableReader) })
+    }
+
+    fn named_definition<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
+        Box::pin(async { Err(HelperError::UnavailableReader) })
     }
 }
 
