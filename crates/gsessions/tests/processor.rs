@@ -2418,6 +2418,87 @@ fn replaced_registration_never_overwrites_newer_counts() -> anyhow::Result<()> {
 }
 
 #[test]
+fn reregistered_transcript_keeps_current_counts() -> anyhow::Result<()> {
+    let counts = support::with_fixture("active", async |pool, url| {
+        let dir = TempDir::new()?;
+        let cache = dir.path().join("cache");
+        let path = dir.path().join("live.jsonl");
+        fs::write(&path, usage::lines(&[user("user-1", "Read the example")]))?;
+
+        let timeout = Duration::from_secs(10);
+        let first_pool = Pool::build(
+            url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-sessions-replaced-registration-fixture".into(),
+                acquire_timeout: timeout,
+            },
+        )?;
+        let pool = Arc::new(pool);
+        let host = Arc::new(FakeHost {
+            roots: Some(vec![dir.path().to_path_buf()]),
+            ledger: Some((pool.clone(), Windows::default())),
+            first_ledger: Some((first_pool, AtomicUsize::new(0))),
+            ..FakeHost::default()
+        });
+        host.own(support::SESSION, Some(path.clone()), "claude");
+        let processor = Processor::new(host.clone(), cache.clone());
+        processor
+            .register(support::SESSION, &path, "claude")
+            .await?;
+        anyhow::ensure!(processor.process(support::SESSION, false).await?);
+        anyhow::ensure!(
+            !index_sidecars(&cache).is_empty(),
+            "initial index was saved"
+        );
+        anyhow::ensure!(
+            usage::state(&pool).await?["session"]["counts"] == json!([1, 0, 0]),
+            "initial pass stored one message"
+        );
+
+        let mut tool_call = call("read-tool", 10, 0);
+        tool_call["message"]["content"] = json!([
+            {"type": "tool_use", "id": "read-example", "name": "Read",
+                "input": {"file_path": "example.txt"}}
+        ]);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(usage::lines(&[tool_call, call("read-answer", 10, 0)]).as_bytes())?;
+
+        let (first_pool, requests) = host.first_ledger.as_ref().expect("first ledger");
+        let held = [first_pool.get().await?, first_pool.get().await?];
+        requests.store(0, Ordering::Relaxed);
+        let mut pass = std::pin::pin!(processor.process(support::SESSION, false));
+        anyhow::ensure!(
+            tokio::time::timeout(timeout, poll_until_ledger(pass.as_mut(), requests))
+                .await?
+                .is_pending(),
+            "appended pass waits for its ledger"
+        );
+
+        processor.unregister(support::SESSION);
+        let mut register = std::pin::pin!(processor.register(support::SESSION, &path, "claude"));
+        anyhow::ensure!(
+            tokio::time::timeout(timeout, poll_until_ledger(register.as_mut(), requests))
+                .await?
+                .is_pending(),
+            "registration waits for the pass to finish"
+        );
+        drop(held);
+        anyhow::ensure!(tokio::time::timeout(timeout, pass.as_mut()).await??);
+        anyhow::ensure!(
+            usage::state(&pool).await?["session"]["counts"] == json!([3, 1, 1]),
+            "appended pass stored current counts before registration finished"
+        );
+        tokio::time::timeout(timeout, register.as_mut()).await??;
+        Ok(usage::state(&pool).await?["session"]["counts"].clone())
+    })?;
+    assert_eq!(counts, json!([3, 1, 1]));
+    Ok(())
+}
+
+#[test]
 fn subagent_usage_waits_for_a_pass_that_can_store_it() -> anyhow::Result<()> {
     const SUBAGENT: &str = "live/subagents/agent-a1.jsonl";
     let line = |id: &str| format!("{}\n", call(id, 100, 0));
