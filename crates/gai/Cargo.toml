@@ -71,3 +71,7 @@ path = "tests/claude_initialize.rs"
 [[test]]
 name = "cli_isolation"
 path = "tests/cli_isolation.rs"
+
+[[test]]
+name = "generation_json"
+path = "tests/generation_json.rs"
