@@ -31,6 +31,7 @@ pub mod write_api;
 pub mod ws;
 pub mod ws_protocol;
 
+pub use workspace::mcp::{WorkspaceMcp, WorkspaceMcpActor, WorkspaceMcpScope};
 pub use workspace::occupancy::{OWNER_PROBE_BOUND, SpawnOwners, Uncertain};
 pub use workspace::pane_io as workspace_pane_io;
 pub use workspace::ws::{WorkspaceOpError, WorkspaceOpService, WorkspaceOperation, WorkspaceOps};

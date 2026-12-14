@@ -3,17 +3,27 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use gobby_core::admission::Caller;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use gobby_core::admission::{AgentClaims, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::websocket::WsSchedule;
 use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
+use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::FrontDoorState;
+use gobby_daemon::front_door::admission::browser::{
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+};
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::websocket::registry::{ClaimMatch, RegisteredClaim};
-use gobby_terminals::{WorkspaceOpError, WorkspaceOpService, WorkspaceOperation, WorkspaceOps};
+use gobby_terminals::{
+    WorkspaceMcp, WorkspaceMcpActor, WorkspaceMcpScope, WorkspaceOpError, WorkspaceOpService,
+    WorkspaceOperation, WorkspaceOps,
+};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -268,4 +278,532 @@ async fn workspace_attach_and_snapshot_reach_the_existing_bridge() {
     let request = Message::text(workspace_op("workspace.list", json!({})).to_string());
     public.send(request.clone()).await;
     assert_eq!(leg.next("workspace service is unbound").await, request);
+}
+
+const WORKSPACES: &str = "gobby-workspaces";
+const FORBIDDEN: &str = "Workspace tools act only for a session or the operator's local token";
+const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+const PROJECT: &str = "00000000-0000-4000-8000-000000000002";
+const USER: &str = "00000000-0000-4000-8000-000000000003";
+
+struct McpRow {
+    name: &'static str,
+    required: Value,
+    defaults: Value,
+    read_only: bool,
+    held: bool,
+}
+
+fn mcp_rows() -> Vec<McpRow> {
+    [
+        ("list_nodes", json!({}), json!({}), true, false),
+        ("list_workspaces", json!({}), json!({}), true, false),
+        (
+            "get_workspace",
+            json!({"workspace":"w"}),
+            json!({}),
+            true,
+            false,
+        ),
+        (
+            "create_workspace",
+            json!({}),
+            json!({"name":"default"}),
+            false,
+            false,
+        ),
+        (
+            "close_workspace",
+            json!({"workspace":"w"}),
+            json!({}),
+            false,
+            false,
+        ),
+        (
+            "create_tab",
+            json!({"workspace":"w","project_id":"p"}),
+            json!({"worktree_id":null,"title":null,"terminal_id":null}),
+            false,
+            false,
+        ),
+        ("close_tab", json!({"tab":"t"}), json!({}), false, false),
+        (
+            "move_tab",
+            json!({"tab":"t","position":0}),
+            json!({"workspace":null}),
+            false,
+            false,
+        ),
+        (
+            "split_pane",
+            json!({"pane":"p","axis":"horizontal"}),
+            json!({"terminal_id":null}),
+            false,
+            false,
+        ),
+        ("close_pane", json!({"pane":"p"}), json!({}), false, false),
+        (
+            "move_pane",
+            json!({"pane":"p","tab":"t"}),
+            json!({"beside":null,"axis":"horizontal"}),
+            false,
+            false,
+        ),
+        (
+            "swap_panes",
+            json!({"pane":"p","other":"q"}),
+            json!({}),
+            false,
+            false,
+        ),
+        (
+            "rebalance_tab",
+            json!({"tab":"t","rows":24}),
+            json!({"columns":80,"layout":"balanced","workspace":null,"seats":null}),
+            false,
+            false,
+        ),
+        (
+            "rename_workspace_item",
+            json!({"ref":"w"}),
+            json!({"name":null}),
+            false,
+            false,
+        ),
+        (
+            "send_text",
+            json!({"pane":"p","text":"fixture"}),
+            json!({"submit":false,"idempotency_key":null}),
+            false,
+            true,
+        ),
+        (
+            "send_pane_keys",
+            json!({"pane":"p","keys":"enter"}),
+            json!({"literal":true,"idempotency_key":null}),
+            false,
+            true,
+        ),
+        (
+            "read_pane",
+            json!({"pane":"p"}),
+            json!({"lines":50}),
+            true,
+            false,
+        ),
+        (
+            "wait_for_pane_output",
+            json!({"pane":"p","pattern":"ready"}),
+            json!({"timeout_seconds":300.0,"poll_interval_seconds":2.0}),
+            false,
+            true,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, required, mut defaults, read_only, held)| {
+        defaults["node"] = Value::Null;
+        McpRow {
+            name,
+            required,
+            defaults,
+            read_only,
+            held,
+        }
+    })
+    .collect()
+}
+
+#[derive(Default)]
+struct SharedMcpOperations {
+    calls: Mutex<Vec<&'static str>>,
+    scopes: Mutex<Vec<(String, ToolCaller, bool)>>,
+}
+
+impl WorkspaceOpService for SharedMcpOperations {
+    fn execute<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        operation: WorkspaceOperation,
+    ) -> BoxFut<'a, Result<Value, WorkspaceOpError>> {
+        Box::pin(async move {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(operation.name);
+            Ok(json!({"call_count":calls.len()}))
+        })
+    }
+
+    fn execute_mcp<'a>(
+        &'a self,
+        scope: &'a WorkspaceMcpScope,
+        operation: WorkspaceOperation,
+    ) -> BoxFut<'a, Result<Value, WorkspaceOpError>> {
+        Box::pin(async move {
+            let actor = match &scope.actor {
+                WorkspaceMcpActor::Session(id) => format!("session:{id}"),
+                WorkspaceMcpActor::Operator => "operator".to_owned(),
+            };
+            self.scopes
+                .lock()
+                .unwrap()
+                .push((actor, scope.caller.clone(), scope.sweep_dead_panes));
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(operation.name);
+            if operation.arguments.get("node") == Some(&json!("missing")) {
+                return Err(WorkspaceOpError {
+                    code: "not_found",
+                    reason: "Fixture node not found".into(),
+                });
+            }
+            Ok(json!({"call_count":calls.len()}))
+        })
+    }
+}
+
+fn mcp_registry(ops: Option<Arc<WorkspaceOps>>) -> ToolRegistry {
+    ToolRegistry::new(vec![Box::new(WorkspaceMcp::new(ops))]).expect("workspace MCP registry")
+}
+
+fn mcp_context(caller: Option<ToolCaller>, session_id: Option<&str>) -> ToolContext {
+    ToolContext {
+        caller,
+        session_id: session_id.map(str::to_owned),
+        // Context project and run are dispatch metadata, never the verified caller.
+        project_id: Some("dispatch-project".into()),
+        agent_run_id: Some("dispatch-run".into()),
+        ..ToolContext::default()
+    }
+}
+
+fn session_caller() -> ToolCaller {
+    ToolCaller::Session {
+        session_id: SESSION.into(),
+        user_id: Some(USER.into()),
+        project_id: PROJECT.into(),
+    }
+}
+
+fn agent_caller() -> ToolCaller {
+    ToolCaller::Agent {
+        session_id: SESSION.into(),
+        user_id: Some(USER.into()),
+        project_id: PROJECT.into(),
+        agent_run_id: Some("verified-run".into()),
+    }
+}
+
+#[tokio::test]
+async fn workspace_mcp_discovery_and_call_match_all_rows() {
+    let service = Arc::new(SharedMcpOperations::default());
+    let registry = mcp_registry(Some(Arc::new(WorkspaceOps::new(service.clone()))));
+    let rows = mcp_rows();
+    assert_eq!(
+        registry
+            .tools(WORKSPACES)
+            .map(|tool| tool.name())
+            .collect::<Vec<_>>(),
+        rows.iter().map(|row| row.name).collect::<Vec<_>>(),
+        "recorded tools and discovery order"
+    );
+    let mut expected_calls = 0;
+    for row in &rows {
+        let tool = registry.tool(WORKSPACES, row.name).unwrap();
+        assert_eq!(
+            tool.read_only(),
+            row.read_only,
+            "{} read-only classification",
+            row.name
+        );
+        let mut schema = tool.input_schema().clone();
+        let required = schema["required"].as_array_mut().expect("required array");
+        required.sort_unstable_by(|left, right| left.as_str().cmp(&right.as_str()));
+        assert_eq!(
+            schema,
+            recorded_input_schema(row),
+            "{} input schema",
+            row.name
+        );
+        if row.held {
+            continue;
+        }
+        let context = mcp_context(Some(session_caller()), Some(SESSION));
+        let actual = registry
+            .call(WORKSPACES, row.name, context.clone(), row.required.clone())
+            .await
+            .unwrap();
+        expected_calls += 1;
+        assert_eq!(
+            actual,
+            json!({"success":true,"call_count":expected_calls}),
+            "{} wraps success",
+            row.name
+        );
+        let mut missing = row.required.clone();
+        missing["node"] = json!("missing");
+        let actual = registry
+            .call(WORKSPACES, row.name, context, missing)
+            .await
+            .unwrap();
+        expected_calls += 1;
+        assert_eq!(
+            actual,
+            json!({"success":false,"code":"not_found","error":"Fixture node not found"}),
+            "{} wraps service refusal",
+            row.name
+        );
+    }
+    assert_eq!(service.calls.lock().unwrap().len(), expected_calls);
+}
+
+#[tokio::test]
+async fn workspace_mcp_principal_matrix_fails_closed() {
+    let service = Arc::new(SharedMcpOperations::default());
+    let registry = mcp_registry(Some(Arc::new(WorkspaceOps::new(service.clone()))));
+    let denied = json!({"success":false,"code":"forbidden","error":FORBIDDEN});
+    let cases = [
+        (None, Some(SESSION), None, false),
+        (Some(session_caller()), None, None, false),
+        (Some(session_caller()), Some("other"), None, false),
+        (Some(agent_caller()), None, None, false),
+        (Some(agent_caller()), Some("other"), None, false),
+        (Some(agent_caller()), Some(SESSION), Some(SESSION), true),
+        (Some(session_caller()), Some(SESSION), Some(SESSION), false),
+        (
+            Some(ToolCaller::ApiKey {
+                user_id: USER.into(),
+            }),
+            None,
+            Some("operator"),
+            false,
+        ),
+        (
+            Some(ToolCaller::ApiKey {
+                user_id: USER.into(),
+            }),
+            Some(SESSION),
+            Some(SESSION),
+            false,
+        ),
+        (
+            Some(ToolCaller::Browser {
+                user_id: USER.into(),
+            }),
+            None,
+            Some("operator"),
+            false,
+        ),
+        (
+            Some(ToolCaller::Browser {
+                user_id: USER.into(),
+            }),
+            Some(SESSION),
+            Some(SESSION),
+            false,
+        ),
+        (
+            Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Unbound,
+            }),
+            None,
+            Some("operator"),
+            false,
+        ),
+        (
+            Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Bound {
+                    user_id: Some(USER.into()),
+                },
+            }),
+            Some(SESSION),
+            Some(SESSION),
+            false,
+        ),
+        (
+            Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Bound { user_id: None },
+            }),
+            None,
+            Some("operator"),
+            false,
+        ),
+    ];
+    let mut admitted = 0;
+    for row in mcp_rows().into_iter().filter(|row| !row.held) {
+        let inventory = matches!(row.name, "list_nodes" | "list_workspaces" | "get_workspace");
+        for (caller, session, actor, managed) in &cases {
+            let context = mcp_context(caller.clone(), *session);
+            let actual = registry
+                .call(WORKSPACES, row.name, context, row.required.clone())
+                .await
+                .unwrap();
+            if let Some(actor) = actor.filter(|_| !managed || inventory) {
+                admitted += 1;
+                assert_eq!(
+                    actual,
+                    json!({"success":true,"call_count":admitted}),
+                    "{} {caller:?} {session:?}",
+                    row.name
+                );
+                let expected_actor = if actor == "operator" {
+                    actor.to_owned()
+                } else {
+                    format!("session:{actor}")
+                };
+                assert_eq!(
+                    service.scopes.lock().unwrap().last(),
+                    Some(&(expected_actor, caller.clone().unwrap(), !managed)),
+                    "{} service scope",
+                    row.name
+                );
+            } else {
+                assert_eq!(actual, denied, "{} {caller:?} {session:?}", row.name);
+                assert_eq!(
+                    service.scopes.lock().unwrap().len(),
+                    admitted,
+                    "denial reached service"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspace_mcp_and_ws_share_one_bag_service() {
+    let service = Arc::new(SharedMcpOperations::default());
+    let mut extensions = Extensions::new();
+    extensions.insert(WorkspaceOps::new(service.clone()));
+    let context =
+        Arc::new(ContextHandles::new(None, ConfigEpoch::unpublished()).context(extensions));
+    let ops = context
+        .extension::<WorkspaceOps>()
+        .expect("composed WorkspaceOps");
+    let registry = mcp_registry(Some(ops));
+    let operator = mcp_context(
+        Some(ToolCaller::ApiKey {
+            user_id: USER.into(),
+        }),
+        None,
+    );
+    let unbound = mcp_registry(None)
+        .call(WORKSPACES, "list_workspaces", operator.clone(), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        unbound,
+        json!({"success":false,"code":"terminal_failed","error":"Workspace ops are not configured"})
+    );
+    assert!(service.calls.lock().unwrap().is_empty());
+    let mcp = registry
+        .call(WORKSPACES, "list_workspaces", operator, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(mcp, json!({"success":true,"call_count":1}));
+
+    let (mut bridge, authorization) = terminal_bridge(context).await;
+    let (mut public, mut leg) = bridge
+        .open(&[("authorization", &authorization)], false, Some(WELCOME))
+        .await;
+    assert_eq!(public.text("bridged welcome").await, WELCOME);
+    let mut request = workspace_op("workspace.list", json!({}));
+    request["request_id"] = json!("shared-service");
+    public.send(Message::text(request.to_string())).await;
+    let reply = tokio::select! {
+        reply = public.text("shared service reply") => reply,
+        forwarded = leg.next("unexpected Python workspace operation") => panic!("workspace request reached Python: {forwarded:?}"),
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap(),
+        json!({"type":WORKSPACE_OP,"op":"workspace.list","request_id":"shared-service","result":{"call_count":2}})
+    );
+    assert_eq!(
+        *service.calls.lock().unwrap(),
+        ["list_workspaces", "workspace.list"]
+    );
+}
+
+struct LiveFixtureSession;
+
+impl CapabilityLiveness for LiveFixtureSession {
+    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
+#[tokio::test]
+async fn workspace_mcp_confined_cookie_denied_at_door() {
+    let cookies = Arc::new(BrowserTestingRegistry::new());
+    let token = cookies.mint(
+        USER,
+        &AgentClaims {
+            kind: "agent_run".into(),
+            session_id: SESSION.into(),
+            project_id: PROJECT.into(),
+            machine_id: "00000000-0000-4000-8000-000000000004".into(),
+            agent_run_id: Some("00000000-0000-4000-8000-000000000005".into()),
+            managed_execution_id: None,
+            iat: 0,
+            exp: 0,
+        },
+    );
+    let state = FrontDoorState::new(
+        ([127, 0, 0, 1], 1).into(),
+        BackendState::Down,
+        Arc::new(AuthState::new("workspace-fixture".into(), None, Default::default()).unwrap()),
+    )
+    .with_browser_testing(
+        BrowserTestingOwner::Native,
+        cookies,
+        Arc::new(LiveFixtureSession),
+    );
+    let families = GatewayMount::Native.families(FAMILIES);
+    let routes = RouteTable::new(&families, &BTreeMap::new(), &state);
+    let door = FrontDoor::new(state, routes);
+    let request = Request::post("/api/mcp/tools/call")
+        .header("host", "127.0.0.1")
+        .header("cookie", format!("gobby_session={token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"server_name":WORKSPACES,"tool_name":"list_workspaces","arguments":{}})
+                .to_string(),
+        ))
+        .unwrap();
+    let response = door
+        .handle(request, ([127, 0, 0, 1], 50_000).into(), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = to_bytes(response.into_body(), 16_384).await.unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("browser_authority_refused"),
+        "confined request must stop at browser admission"
+    );
+}
+
+// The Python registry publishes scalar Optional types and omits a None default.
+fn recorded_input_schema(row: &McpRow) -> Value {
+    let required = row.required.as_object().unwrap();
+    let defaults = row.defaults.as_object().unwrap();
+    let mut properties = serde_json::Map::new();
+    for (name, sample) in required.iter().chain(defaults) {
+        let kind = match name.as_str() {
+            "seats" => "array",
+            "position" | "rows" | "columns" | "lines" => "integer",
+            "submit" | "literal" => "boolean",
+            "timeout_seconds" | "poll_interval_seconds" => "number",
+            _ => "string",
+        };
+        let mut property = json!({"type":kind});
+        match name.as_str() {
+            "axis" => property["enum"] = json!(["horizontal", "vertical"]),
+            "layout" => property["enum"] = json!(["balanced", "tiled"]),
+            _ => (),
+        }
+        if defaults.contains_key(name) && !sample.is_null() {
+            property["default"] = sample.clone();
+        }
+        properties.insert(name.clone(), property);
+    }
+    let mut required = required.keys().collect::<Vec<_>>();
+    required.sort_unstable();
+    json!({"type":"object","properties":properties,"required":required})
 }

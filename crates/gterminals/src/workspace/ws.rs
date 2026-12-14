@@ -43,6 +43,14 @@ impl WorkspaceOpError {
 }
 
 pub trait WorkspaceOpService: Send + Sync + 'static {
+    fn execute_mcp<'a>(
+        &'a self,
+        _scope: &'a super::mcp::WorkspaceMcpScope,
+        _operation: WorkspaceOperation,
+    ) -> BoxFut<'a, Result<Value, WorkspaceOpError>> {
+        Box::pin(async { Err(WorkspaceOpError::unavailable()) })
+    }
+
     fn execute<'a>(
         &'a self,
         caller: &'a Caller,
