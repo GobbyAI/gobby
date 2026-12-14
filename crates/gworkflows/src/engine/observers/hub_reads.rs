@@ -3,8 +3,10 @@ use std::{borrow::Cow, sync::Arc};
 use chrono::{DateTime, TimeZone};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::session_ref::py_isdigit;
+use gobby_core::session_variables::{SessionVariableError, mutate_in};
 use gobby_sessions::lineage;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_sessions::variables::full_layered_variables;
 use gobby_tasks::detail::load_task;
 use gobby_tasks::query::{ListFilters, list_tasks_snapshot};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
@@ -13,9 +15,9 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::reads::{ObserverRead, SessionRow, TaskLink, TaskRow};
+use super::reads::{ObserverRead, SessionRow, TaskLink, TaskRow, VariableMutator};
 
-/// Hub reads for the native lifecycle observers.
+/// Hub operations for the native lifecycle observers.
 pub struct HubObserverReads {
     pool: Arc<Pool>,
 }
@@ -23,6 +25,47 @@ pub struct HubObserverReads {
 impl HubObserverReads {
     pub fn new(pool: Arc<Pool>) -> Self {
         Self { pool }
+    }
+
+    pub async fn variable_subset(
+        &self,
+        session_id: Uuid,
+        keys: &[&str],
+    ) -> ObserverRead<Map<String, Value>> {
+        let result = self
+            .pool
+            .read_snapshot(async |tx| full_layered_variables(tx, session_id).await)
+            .await;
+        match result {
+            Ok(mut variables) => {
+                variables.retain(|name, _| keys.contains(&name.as_str()));
+                ObserverRead::Available(variables)
+            }
+            Err(SessionVariableError::Transaction(error)) => read_failure(error),
+            Err(_) => ObserverRead::Unavailable,
+        }
+    }
+
+    pub async fn mutate_variables(
+        &self,
+        session_id: Uuid,
+        keys: &[&str],
+        mutator: VariableMutator<'_>,
+    ) -> ObserverRead<()> {
+        match self
+            .pool
+            .transaction(None, async move |tx| {
+                mutate_in(tx, session_id, keys, false, |variables| {
+                    ((), mutator(variables))
+                })
+                .await
+            })
+            .await
+        {
+            Ok(()) => ObserverRead::Available(()),
+            Err(SessionVariableError::Transaction(error)) => read_failure(error),
+            Err(_) => ObserverRead::Unavailable,
+        }
     }
 
     pub async fn is_ancestor(&self, ancestor: Uuid, descendant: Uuid) -> ObserverRead<bool> {

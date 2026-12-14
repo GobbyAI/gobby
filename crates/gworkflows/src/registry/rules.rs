@@ -109,7 +109,7 @@ fn single_segment(name: &str) -> bool {
 }
 
 /// A refusal answer, boxed so every route `Result` stays small.
-type Refused = Box<Response<Body>>;
+pub(super) type Refused = Box<Response<Body>>;
 
 type Reply = Result<Response<Body>, Refused>;
 
@@ -331,7 +331,7 @@ async fn definition_json_body(
     })
 }
 
-fn admit_regexes(definition: &Value) -> Result<(), String> {
+pub(super) fn admit_regexes(definition: &Value) -> Result<(), String> {
     admit_definition_regexes(definition, &parse_expression, &mut NativeCompiler)
         .map_err(regex_refusal)?;
 
@@ -375,6 +375,21 @@ async fn create(
             "Field required",
         ));
     };
+    let (row, body, warnings) = create_row(services, name, definition).await?;
+    publish_created(context, &row.id);
+    let rule = views::detail(
+        &row,
+        body.as_object().expect("prepared rule body is an object"),
+        warnings,
+    );
+    success(Status::CREATED, Map::from_iter([("rule".into(), rule)]))
+}
+
+pub(super) async fn create_row(
+    services: &RuleServices,
+    name: &str,
+    definition: &Value,
+) -> Result<(RuleRow, Value, Vec<Value>), Refused> {
     let parsed = RuleDefinitionBody::parse(definition)
         .map_err(|error| detail(Status::BAD_REQUEST, format!("Validation failed: {error}")))?;
     validation::check_attestation_applicability(&parsed)
@@ -412,13 +427,7 @@ async fn create(
         })
         .await
         .map_err(|failure: CreateFailure| failure.refusal(name))?;
-    publish_created(context, &row.id);
-    let rule = views::detail(
-        &row,
-        body.as_object().expect("prepared rule body is an object"),
-        dry.warnings,
-    );
-    success(Status::CREATED, Map::from_iter([("rule".into(), rule)]))
+    Ok((row, body, dry.warnings))
 }
 
 enum CreateFailure {
