@@ -599,6 +599,83 @@ fn stored_step(hub: &Hub) -> Result<Option<String>> {
     Ok(row.try_get(0)?)
 }
 
+/// The composed pass resolves a session's named agent definition from the hub's stored rows
+/// (`hook_definition_reads`, AG-2 #26002): an enabled row gives the seat its tool authority, so
+/// its before-tool call is allowed and its rules run; once the row is disabled the same call is
+/// refused as unresolved (`definition_binding.rs`; `enforcement_checks.py:378-527`).
+#[test]
+fn rule_pass_resolves_stored_agent_definitions() -> Result<()> {
+    const UNRESOLVED: &str = "[unresolved-agent-definition]";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, jsonb_build_object('_agent_type', 'fixture-seat'::text))",
+        &[&SESSION],
+    )?;
+    admin.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-seat', $2::text::jsonb, true)",
+        &[
+            &PROJECT,
+            &json!({"name": "fixture-seat", "prompts": {"agent": "fixture prompt"},
+                    "workflows": {"rule_selectors": {}}})
+            .to_string(),
+        ],
+    )?;
+    let ran = json!({"event": "before_tool", "effects": [
+        {"type": "set_variable", "variable": "fixture_seat_ran", "value": true},
+    ]});
+    seed_rule(&hub, "fixture-policy-seat-ran", 10, ran)?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let glob = || Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
+
+    let enabled = run(&port, &glob().header(SESSION))?
+        .map_err(|error| anyhow!("the enabled-definition delivery failed: {error:?}"))?;
+    assert!(enabled.evaluated, "the composed pass evaluated the call");
+    let decision = enabled
+        .response
+        .get("hookSpecificOutput")
+        .and_then(|output| output.get("permissionDecision"))
+        .and_then(Value::as_str);
+    assert_ne!(
+        decision,
+        Some("deny"),
+        "the stored enabled definition gives the seat its tool authority: {:?}",
+        enabled.response
+    );
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_seat_ran"),
+        Some(&json!(true)),
+        "the seat's before-tool rules ran"
+    );
+
+    admin.execute(
+        "UPDATE agent_definitions SET enabled = false WHERE name = 'fixture-seat'",
+        &[],
+    )?;
+    drop(admin);
+    let disabled = run(&port, &glob().header(SESSION))?
+        .map_err(|error| anyhow!("the disabled-definition delivery failed: {error:?}"))?;
+    let output = disabled
+        .response
+        .get("hookSpecificOutput")
+        .context("the refusal carries Claude's hook output")?;
+    assert_eq!(output["permissionDecision"], json!("deny"));
+    assert!(
+        output["permissionDecisionReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(UNRESOLVED)
+                && reason.contains("'fixture-seat' is missing or disabled")),
+        "a disabled stored definition is unresolved: {output}"
+    );
+    Ok(())
+}
+
 /// A before-tool delivery of `session` in `source`'s own payload keys.
 fn fifo_delivery(
     hub: &Hub,
