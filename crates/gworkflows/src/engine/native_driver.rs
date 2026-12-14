@@ -387,6 +387,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         };
         let mut runner = Runner {
             driver: self,
+            hook_type: event.event_type.as_str(),
             metadata: &prepared.metadata,
             classes: tool_classes,
             project,
@@ -541,6 +542,8 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
 
 struct Runner<'d, S, T> {
     driver: &'d NativeRuleDriver<S, T>,
+    /// The hook's own event type, which every rule of the pass reads (evaluation.py:580).
+    hook_type: &'static str,
     metadata: &'d Map<String, Value>,
     classes: &'d ToolClassPolicy,
     project: PassProject,
@@ -611,9 +614,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
-            let [trigger] = triggers else {
+            // The lifecycle allows an empty list before any pass (core.py:305).
+            if triggers.is_empty() {
                 return Err(DriverError::InputUnavailable);
-            };
+            }
             let project_id = match self.project {
                 PassProject::GlobalOnly => None,
                 PassProject::Project(id) => Some(id),
@@ -653,7 +657,8 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             normalize_tool_fields(&mut self.checkout, &mut data, self.can_rewrite_input)
                 .map_err(|_| DriverError::InputUnavailable)?;
             let input = PassInput {
-                event: *trigger,
+                triggers,
+                event_type: self.hook_type,
                 project_id,
                 project_path: None,
                 data: &data,
