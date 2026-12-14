@@ -21,6 +21,7 @@ pub mod grant;
 mod json_body;
 mod node;
 mod peer;
+mod run_fact;
 mod selectors;
 
 pub use dispatch::{DispatchAuthority, InProcessDispatch, InProcessDispatchError};
@@ -36,6 +37,7 @@ pub use peer::{
     PeerClaimant, PendingSocketPeer, ProcessStart, SocketPeerProbe, VerifiedCredentialIssuer,
     VerifiedSocketPeer, verified_credential_issuer, verified_socket_peer,
 };
+pub use run_fact::{RUN_LINEAGE_DEPTH_LIMIT, RunFactError, verify_run_fact};
 pub use selectors::{query_pairs, selectors_match};
 
 pub use crate::mcp::LauncherScope;
