@@ -1937,3 +1937,112 @@ async fn grok_catalog_parser_coerces_truthy_id_before_aliases() {
     assert_eq!(models[0]["display_name"], "Numeric ID");
     assert_eq!(models[1]["display_name"], "synthetic-fallback");
 }
+
+type MetadataAliases = BTreeMap<(String, String), String>;
+
+fn context_window_fixture_adapter<'a>(
+    _pool: &'a Pool,
+    _aliases: &'a MetadataAliases,
+    _provider: &'a str,
+    _model: &'a str,
+) -> BoxFut<'a, Option<i32>> {
+    Box::pin(async { None })
+}
+
+async fn insert_context_metadata(pool: &Pool, model: &str, context_length: i32) {
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO model_metadata (model, context_length) VALUES ($1, $2)",
+            &[&model, &context_length],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn context_window_reader_prefers_provider_matrix_alias() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO provider_model_capabilities
+             (provider, canonical_model, display_name, aliases, context_length, generation, provenance)
+             VALUES ('claude', 'synthetic-canonical', 'Synthetic', '[\"synthetic-short\"]', 512000, 1, '{}'),
+                    ('grok', 'synthetic-short', 'Other provider', '[]', 64000, 1, '{}')",
+            &[],
+        )
+        .await
+        .unwrap();
+    insert_context_metadata(&pool, "synthetic-short", 128000).await;
+    let aliases = MetadataAliases::new();
+    assert_eq!(
+        context_window_fixture_adapter(&pool, &aliases, "claude", "synthetic-short").await,
+        Some(512000),
+    );
+    assert_eq!(
+        context_window_fixture_adapter(&pool, &aliases, "claude", "synthetic-canonical").await,
+        Some(512000),
+    );
+}
+
+#[tokio::test]
+async fn context_window_reader_prefers_normalized_exact_metadata() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let model = "endpoint:fast/anthropic/synthetic-exact";
+    insert_model(&pool, "claude", model).await;
+    insert_context_metadata(&pool, "synthetic-exact", 160000).await;
+    insert_context_metadata(&pool, "synthetic-alias-target", 320000).await;
+    let aliases = MetadataAliases::from([(
+        ("claude".into(), model.into()),
+        "anthropic/synthetic-alias-target".into(),
+    )]);
+    assert_eq!(
+        context_window_fixture_adapter(&pool, &aliases, "claude", model).await,
+        Some(160000),
+    );
+}
+
+#[tokio::test]
+async fn context_window_reader_uses_provider_scoped_metadata_alias() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    insert_context_metadata(&pool, "SYNTHETIC-ALIAS", 0).await;
+    insert_context_metadata(&pool, "synthetic-aliased-target", 256000).await;
+    let aliases = MetadataAliases::from([(
+        ("claude".into(), "synthetic-alias".into()),
+        "anthropic/synthetic-aliased-target".into(),
+    )]);
+    let model = " SYNTHETIC-ALIAS ";
+    assert_eq!(
+        context_window_fixture_adapter(&pool, &aliases, "claude", model).await,
+        Some(256000),
+    );
+    assert_eq!(
+        context_window_fixture_adapter(&pool, &aliases, "codex", model).await,
+        None,
+    );
+    assert_eq!(
+        context_window_fixture_adapter(&pool, &aliases, "claude", "synthetic-unknown").await,
+        None,
+    );
+}
