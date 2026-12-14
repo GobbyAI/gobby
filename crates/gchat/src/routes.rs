@@ -1,15 +1,19 @@
 //! GET and DELETE `/api/chat/{conversation_id}/messages`, as Python's chat router serves them.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::header::CONTENT_TYPE;
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Response, StatusCode};
+use gobby_core::bootstrap::DatastoreMode;
 use gobby_core::domain_error::DomainError;
 use gobby_core::domain_error::http::python::internal_500;
+use gobby_projects::files_owner::{FilesOwner, HistoryDeleteError, forward_history_delete};
 use percent_encoding::percent_decode_str;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::family::{Access, ChatFamily};
 use crate::query::{HistoryQuery, read_query};
@@ -17,6 +21,7 @@ use crate::store;
 use crate::{attachment_view, cleanup};
 
 pub(crate) const HISTORY_ROUTE: &str = "/api/chat/{conversation_id}/messages";
+const OWNER_RESPONSE_LIMIT: usize = 1024 * 1024;
 
 /// A history request's decoded conversation ID, for the exact methods and path Python's
 /// `/{conversation_id}/messages` routes serve. `/api/chat/attachments` is never one.
@@ -78,6 +83,8 @@ pub(crate) async fn serve(family: &ChatFamily, request: Request) -> Response<Bod
             Ok(body) => json_response(StatusCode::OK, body),
             Err(error) => internal(error),
         }
+    } else if services.datastore == Some(DatastoreMode::Remote) {
+        remote_delete(services.files_owner.as_deref(), &parts, &conversation).await
     } else {
         let Some(pool) = services.pool.as_ref() else {
             return unavailable();
@@ -103,6 +110,89 @@ pub(crate) async fn serve(family: &ChatFamily, request: Request) -> Response<Bod
             Err(error) => internal(error),
         }
     }
+}
+
+async fn remote_delete(
+    owner: Option<&dyn FilesOwner>,
+    parts: &Parts,
+    conversation: &str,
+) -> Response<Body> {
+    let Some(owner) = owner else {
+        return owner_unavailable();
+    };
+    let query = form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+        .collect::<BTreeMap<_, _>>();
+    let mut target = parts.uri.path().to_owned();
+    if !query.is_empty() {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(query)
+            .finish();
+        target.push('?');
+        target.push_str(&query);
+    }
+    let Ok(target) = target.parse() else {
+        return owner_unavailable();
+    };
+    let response = match forward_history_delete(owner, target, &parts.headers).await {
+        Ok(response) => response,
+        Err(HistoryDeleteError::Unavailable) => return owner_unavailable(),
+        Err(HistoryDeleteError::RepeatedHop) => {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({"detail": {"error": "hop_refused", "message": "repeated files proxy hop"}}),
+            );
+        }
+        Err(HistoryDeleteError::InvalidTarget) => {
+            return json_response(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}));
+        }
+        Err(HistoryDeleteError::TimedOut) => {
+            return owner_failure(format!(
+                "Daemon request timed out: DELETE /api/chat/{conversation}/messages"
+            ));
+        }
+        Err(HistoryDeleteError::Transport | HistoryDeleteError::ResponseTooLarge) => {
+            return owner_failure("Files owner request failed");
+        }
+    };
+    match response.status() {
+        StatusCode::UNAUTHORIZED => json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"detail": "Daemon authentication failed: API key missing or stale; run 'gobby auth login' to provision this machine's bootstrap key"}),
+        ),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED => {
+            let is_json = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("application/json"));
+            if !is_json {
+                return owner_failure("hub returned a non-object JSON body");
+            }
+
+            let Ok(body) = to_bytes(response.into_body(), OWNER_RESPONSE_LIMIT).await else {
+                return owner_failure("Files owner request failed");
+            };
+            match serde_json::from_slice::<Map<String, Value>>(&body) {
+                Ok(object) => json_response(StatusCode::OK, Value::Object(object)),
+                Err(_) => owner_failure("hub returned a non-object JSON body"),
+            }
+        }
+        status => owner_failure(format!(
+            "Daemon returned HTTP {} for the files owner request",
+            status.as_u16()
+        )),
+    }
+}
+
+fn owner_unavailable() -> Response<Body> {
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({"detail": "Internal Server Error"}),
+    )
+}
+
+fn owner_failure(detail: impl AsRef<str>) -> Response<Body> {
+    json_response(StatusCode::BAD_GATEWAY, json!({"detail": detail.as_ref()}))
 }
 
 fn unavailable() -> Response<Body> {

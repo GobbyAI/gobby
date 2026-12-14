@@ -581,7 +581,7 @@ mod local_attachment_delete {
 }
 
 #[tokio::test]
-async fn history_remote_datastore_proxies_delete_and_keeps_native_get() -> Result<()> {
+async fn history_remote_datastore_respects_proxy_delete_and_native_get() -> Result<()> {
     let Some(db) = Fixture::open().await? else {
         return Ok(());
     };
@@ -598,11 +598,7 @@ async fn history_remote_datastore_proxies_delete_and_keeps_native_get() -> Resul
     assert_eq!(db.count(DELETE_KEY).await?, 2);
     assert_eq!(
         harness
-            .call(
-                &[&CHAT],
-                Some(RouteBackend::Native),
-                request(Method::DELETE, DELETE_PATH)?,
-            )
+            .call(&[&CHAT], None, request(Method::DELETE, DELETE_PATH)?)
             .await?,
         (StatusCode::OK, json!(BACKEND_BODY)),
     );
