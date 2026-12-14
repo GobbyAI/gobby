@@ -2,14 +2,18 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use chrono::{TimeDelta, Utc};
+use gobby_chat::sweep::StaleUploads;
+use gobby_core::family::{ConfigEpoch, FamilyContext};
 pub use gobby_core::periodic::NativeContext;
 use gobby_core::postgres_pool::Pool;
 
 use crate::periodic::agent_monitor;
 use crate::periodic::registry::{
-    CapturedCadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop, ReadyReceipt,
+    AttemptContext, CapturedCadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
+    NativeStop, ReadyReceipt,
 };
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
@@ -244,6 +248,86 @@ impl NativeStep for DefinitionPurge {
     }
 }
 
+const CHAT_ATTACHMENT_GROUP: &str = "chat-attachment-cleanup";
+const CHAT_ATTACHMENT_SWEEP: &str = "chat-attachment-sweep";
+
+/// The cut the loop list gives the sweep step.
+const CHAT_ATTACHMENT_CUT: &str = "CP-WAVE3-CUT";
+
+/// Accepts only [`CHAT_ATTACHMENT_CUT`]. It adds no second switch: the chat family's Native
+/// backend activates the cut.
+fn chat_attachment_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == CHAT_ATTACHMENT_CUT
+}
+
+/// The configured interval of each attempt's epoch, for the captured-cadence metadata; a
+/// failed pass waits the same interval.
+fn chat_attachment_cadence(epoch: &ConfigEpoch) -> (Duration, Option<Duration>) {
+    (gobby_chat::sweep::interval(epoch), None)
+}
+
+fn chat_attachment_sweep(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let family = context
+        .family
+        .ok_or_else(|| io::Error::other("the family context is unavailable"))?;
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
+        .map_err(io::Error::other)?
+        .active;
+    if context.fence.is_none() {
+        pool.revoke_fence();
+    }
+    Ok(Arc::new(ChatAttachmentSweep {
+        sweep: Arc::new(StaleUploads::new(Arc::new(pool), family)),
+        family: family.clone(),
+        clock: context.clock.unwrap_or(SystemTime::now),
+    }))
+}
+
+struct ChatAttachmentSweep {
+    sweep: Arc<StaleUploads>,
+    family: FamilyContext,
+    clock: fn() -> SystemTime,
+}
+
+impl NativeStep for ChatAttachmentSweep {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        self.run_attempt(stop, None)
+    }
+
+    /// Retention, the age anchor and the next delay come from the attempt's capture; without
+    /// one, from the family's epoch and the lease's clock at the pass's entry. The pass
+    /// reports that epoch's interval after success and failure alike, so the configured delay
+    /// holds whether or not the lease captures attempts.
+    fn run_attempt(&self, stop: NativeStop, context: Option<&AttemptContext>) -> NativeFuture {
+        let (epoch, anchor) = context.map_or_else(
+            || (self.family.config_epoch(), (self.clock)()),
+            |context| (context.epoch.clone(), context.utc_anchor),
+        );
+        let sweep = Arc::clone(&self.sweep);
+        Box::pin(async move {
+            let next_delay = Some(gobby_chat::sweep::interval(&epoch));
+            let cutoff = gobby_chat::sweep::cutoff(&epoch, anchor);
+            match sweep.sweep(cutoff, &stop).await {
+                Ok(removed) => {
+                    if removed > 0 {
+                        tracing::info!(removed, "removed stale unbound chat attachments");
+                    }
+                    NativeOutcome {
+                        ok: true,
+                        error: None,
+                        next_delay,
+                    }
+                }
+                Err(error) => NativeOutcome {
+                    ok: false,
+                    error: Some(error.to_string()),
+                    next_delay,
+                },
+            }
+        })
+    }
+}
+
 /// Every native step, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
@@ -271,6 +355,15 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         definition_purge,
     )
     .cut(DEFINITION_PURGE_CUT, definition_purge_cut_active),
+    NativeEntry::existing(
+        CHAT_ATTACHMENT_GROUP,
+        CHAT_ATTACHMENT_SWEEP,
+        Some("chat"),
+        true,
+        chat_attachment_sweep,
+    )
+    .cadence(chat_attachment_cadence)
+    .cut(CHAT_ATTACHMENT_CUT, chat_attachment_cut_active),
 ];
 
 #[cfg(test)]
