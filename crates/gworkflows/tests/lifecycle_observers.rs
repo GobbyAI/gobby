@@ -5747,7 +5747,7 @@ fn lineage_calls(tail: Vec<observer_reads::ReadCall>) -> Vec<observer_reads::Rea
     calls
 }
 
-/// The forced claim repair and the claimed link of a preserved claim, then the refresh's read.
+/// The repair request carries the owner from the reconciler's task read.
 fn lineage_repair_request() -> observer_reads::ReadCall {
     observer_reads::ReadCall::ClaimTask {
         id: LINEAGE_TASK.into(),
