@@ -144,6 +144,9 @@ mod http_contracts;
 #[path = "sessions_artifact_dispatch.rs"]
 mod sessions_artifact_dispatch;
 
+#[path = "sessions_jobs.rs"]
+mod sessions_jobs;
+
 #[path = "sessions_message_dispatch.rs"]
 mod sessions_message_dispatch;
 
@@ -374,6 +377,9 @@ mod startup_sequence;
 
 #[path = "tasks_read.rs"]
 mod tasks_read;
+
+#[path = "tasks_write.rs"]
+mod tasks_write;
 
 mod terminal_family_inventory;
 #[cfg(unix)]

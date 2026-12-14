@@ -128,7 +128,7 @@ impl SessionCodexObservations {
     }
 }
 
-enum ReadWindow {
+pub(crate) enum ReadWindow {
     Complete(u64),
     Tail(u64),
 }
@@ -150,28 +150,44 @@ impl LocalSession {
             let relative = RelPath::new(&parts.join("/")).ok()?;
             Some((root, relative))
         })?;
-        let (home, relative) = hold_rollout_root(root, relative)?;
-        let file = home.open_read(&relative).ok()?;
-        let before = file.get().metadata().ok()?;
-        let length = file.len();
-        if before.len() != length {
-            return None;
-        }
-        let offset = match window {
-            ReadWindow::Complete(limit) if length <= limit => 0,
-            ReadWindow::Complete(_) => return None,
-            ReadWindow::Tail(limit) => length.saturating_sub(limit),
-        };
-        let mut bytes = Vec::new();
-        home.read_range(&file, offset..length, &mut bytes).ok()?;
-        let after = home.open_read(&relative).ok()?;
-        if file.identity() != after.identity()
-            || !same_snapshot(&before, &after.get().metadata().ok()?)
-        {
-            return None;
-        }
-        Some((bytes, offset))
+        read_held(root, relative, window, false)
     }
+}
+
+/// The `window` of the file at `relative` below the held `root`, and its start offset in the
+/// file. No part may be a link; the file must be regular with one link and must not change
+/// during the read. A `readable` root may be open to group and other reads and is held in
+/// place; a private one may climb to its private parent.
+pub(crate) fn read_held(
+    root: &Path,
+    relative: RelPath,
+    window: ReadWindow,
+    readable: bool,
+) -> Option<(Vec<u8>, u64)> {
+    let (home, relative) = if readable {
+        (ReadOnlyFilesHome::hold_readable(root).ok()?, relative)
+    } else {
+        hold_rollout_root(root, relative)?
+    };
+    let file = home.open_read(&relative).ok()?;
+    let before = file.get().metadata().ok()?;
+    let length = file.len();
+    if before.len() != length {
+        return None;
+    }
+    let offset = match window {
+        ReadWindow::Complete(limit) if length <= limit => 0,
+        ReadWindow::Complete(_) => return None,
+        ReadWindow::Tail(limit) => length.saturating_sub(limit),
+    };
+    let mut bytes = Vec::new();
+    home.read_range(&file, offset..length, &mut bytes).ok()?;
+    let after = home.open_read(&relative).ok()?;
+    if file.identity() != after.identity() || !same_snapshot(&before, &after.get().metadata().ok()?)
+    {
+        return None;
+    }
+    Some((bytes, offset))
 }
 
 fn hold_rollout_root(root: &Path, relative: RelPath) -> Option<(ReadOnlyFilesHome, RelPath)> {

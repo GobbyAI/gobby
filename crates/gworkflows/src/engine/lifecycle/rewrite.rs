@@ -14,18 +14,19 @@ use crate::event::HookResponse;
 
 use super::super::driver::DriverError;
 use super::super::effects::provider_native_input_updates;
+use super::super::eval_context::{TaskProjection, project_target_task};
 use super::super::native_driver::{LifecycleContext, PassMode, PassRunner};
 use super::super::pass::{BlockGate, DeferredProxyHook};
 use super::state::State;
-use super::{EnforcementInput, ProxyHooks, ProxyResult, ToolEnforcement};
+use super::{EnforcementDenial, EnforcementInput, ProxyHooks, ProxyResult, ToolEnforcement};
 
 pub(super) enum Recheck {
     /// Neither a rewrite nor a proxy change: the first pass stands.
     Unchanged,
     /// A proxy hook denied (core.py:722-729); an armed edit/write mark stays.
-    ProxyBlocked(HookResponse),
+    ProxyBlocked(Box<HookResponse>),
     /// Enforcement denied the transformed input (core.py:754-781); an armed mark clears.
-    EnforcementBlocked(HookResponse),
+    EnforcementBlocked(EnforcementDenial),
     /// The replay's gates (core.py:783-788).
     Replayed(Vec<BlockGate>),
 }
@@ -37,6 +38,7 @@ pub(super) struct Rewrite<'s> {
     pub(super) proxies: &'s dyn ProxyHooks,
     pub(super) triggers: &'s [RuleTriggerEvent],
     pub(super) facts: &'s Map<String, Value>,
+    pub(super) target: TaskProjection,
 }
 
 impl Rewrite<'_> {
@@ -67,7 +69,7 @@ impl Rewrite<'_> {
         // core.py:717-744.
         let proxy_changed = match self.proxies.run(proxy_hooks, data).await? {
             ProxyResult::Unchanged => false,
-            ProxyResult::Block(response) => return Ok(Recheck::ProxyBlocked(*response)),
+            ProxyResult::Block(response) => return Ok(Recheck::ProxyBlocked(response)),
             ProxyResult::Changed(tool_input) => {
                 let command = tool_input
                     .get("command")
@@ -87,16 +89,19 @@ impl Rewrite<'_> {
         // core.py:746-781: agent enforcement without the admission, then step enforcement.
         let input = EnforcementInput::new(self.context, data, &state.vars);
         if let Some(denial) = self.enforcement.agent(input, false).await? {
-            return Ok(Recheck::EnforcementBlocked(denial.into_response()));
+            return Ok(Recheck::EnforcementBlocked(denial));
         }
         let verdict = self.enforcement.step(input, pass.checkout()).await?;
         state.absorb(verdict.changes);
         if let Some(denial) = verdict.denial {
-            return Ok(Recheck::EnforcementBlocked(denial.into_response()));
+            return Ok(Recheck::EnforcementBlocked(denial));
         }
 
         // core.py:783-788. Both admissions were proved on the original input.
         let mut facts = self.facts.clone();
+        project_target_task(self.context, pass, data, &state.vars, Some(self.target))
+            .await?
+            .write_facts(&mut facts);
         facts.insert("base_merge_write".to_owned(), Value::Bool(false));
         if !self.only_launched(data) {
             facts.insert("base_merge_git_step".to_owned(), Value::Bool(false));

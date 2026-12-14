@@ -247,6 +247,29 @@ fn arm_found_work_gate(event: &HookEvent, variables: &Map<String, Value>) -> Map
     delta
 }
 
+/// Resolve a direct ledger key or a claimed alias (task_claim_state.py:320-339).
+pub(in crate::engine) fn target_task_id_for_ref(
+    variables: &Map<String, Value>,
+    task_ref: &Value,
+) -> Option<String> {
+    if task_ref.is_null() {
+        return None;
+    }
+    let raw_ref = py_str(task_ref);
+    if raw_ref.is_empty() {
+        return None;
+    }
+    if variables
+        .get(EDITED_FILES)
+        .and_then(Value::as_object)
+        .and_then(|files| files.get(&raw_ref))
+        .is_some_and(Value::is_array)
+    {
+        return Some(raw_ref);
+    }
+    claimed_task_id_for_ref(variables, task_ref)
+}
+
 /// `_claimed_task_id_for_ref` (observers.py:100-116).
 fn claimed_task_id_for_ref(variables: &Map<String, Value>, task_ref: &Value) -> Option<String> {
     let raw_ref = py_str(task_ref);

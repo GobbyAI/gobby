@@ -62,7 +62,7 @@ pub enum AdapterStyle {
 }
 
 impl AdapterStyle {
-    fn value(self) -> &'static str {
+    pub(crate) fn value(self) -> &'static str {
         match self {
             Self::Acp => "acp",
             Self::Cli => "cli",
@@ -261,7 +261,7 @@ fn binding_model<'a>(provider: &str, model: &'a str) -> &'a str {
     native
 }
 
-fn embedding_binding(config: Option<&AiConfigSnapshot>) -> CapabilityBinding {
+pub(crate) fn embedding_binding(config: Option<&AiConfigSnapshot>) -> CapabilityBinding {
     let Some((config, model, api_base, dim)) = config.and_then(|config| {
         let (model, api_base, dim) = config.embedding_status_fields()?;
         Some((config, model, api_base, dim))
@@ -418,7 +418,7 @@ fn tool_chat_reason(name: &str, endpoint: &GenerationEndpoint) -> Option<String>
     None
 }
 
-fn display_api_base(url: &str) -> String {
+pub(crate) fn display_api_base(url: &str) -> String {
     const INVALID: &str = "[invalid]";
     let input = url.split_once('#').map_or(url, |(input, _)| input);
     let Ok(uri) = input.parse::<Uri>() else {

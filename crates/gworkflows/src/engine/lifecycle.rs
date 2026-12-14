@@ -301,10 +301,7 @@ impl NativeLifecycle {
                 }
             };
             if let Some(denial) = denied {
-                if armed {
-                    recovery::clear_edit_write(&mut state);
-                }
-                return Ok(outcome(denial.into_response(), state, Outcome::Block));
+                return Ok(refuse(denial, pass, &data, state, armed));
             }
         }
 
@@ -315,7 +312,10 @@ impl NativeLifecycle {
         }
 
         // core.py:697-702.
-        let facts = eval_context::facts(&context);
+        let mut facts = eval_context::facts(&context);
+        let target =
+            eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
+        target.write_facts(&mut facts);
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
@@ -335,6 +335,7 @@ impl NativeLifecycle {
                 proxies: self.proxies.as_ref(),
                 triggers: &rule_events,
                 facts: &facts,
+                target,
             };
             match rewrite
                 .run(
@@ -348,13 +349,10 @@ impl NativeLifecycle {
             {
                 Recheck::Unchanged => {}
                 Recheck::ProxyBlocked(denial) => {
-                    return Ok(outcome(denial, state, Outcome::Block));
+                    return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
-                    if armed {
-                        recovery::clear_edit_write(&mut state);
-                    }
-                    return Ok(outcome(denial, state, Outcome::Block));
+                    return Ok(refuse(denial, pass, &data, state, armed));
                 }
                 Recheck::Replayed(replayed) => {
                     if !replayed.is_empty() && armed {
@@ -396,6 +394,22 @@ impl DriverLifecycle for NativeLifecycle {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(self.evaluate(context, pass))
     }
+}
+
+/// End the event on an agent or step refusal. `state` already holds the step check's writes, so
+/// the runner hears the step that the audit row names (evaluation.py:377).
+fn refuse(
+    denial: EnforcementDenial,
+    pass: &mut dyn PassRunner,
+    data: &Map<String, Value>,
+    mut state: State,
+    armed: bool,
+) -> DriverOutcome {
+    if armed {
+        recovery::clear_edit_write(&mut state);
+    }
+    pass.refused(denial.rule_name, data, &state.vars);
+    outcome(denial.into_response(), state, Outcome::Block)
 }
 
 fn outcome(response: HookResponse, mut state: State, outcome: Outcome) -> DriverOutcome {

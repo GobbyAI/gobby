@@ -18,7 +18,6 @@ mod session_tools;
 mod tools;
 mod validation;
 mod variable_store;
-#[cfg(feature = "test-support")]
 mod variables;
 mod views;
 

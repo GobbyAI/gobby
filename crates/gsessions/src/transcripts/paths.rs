@@ -1,16 +1,48 @@
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
+use gobby_core::family::ConfigEpoch;
 use regex::Regex;
 use serde_json::Value;
 
 use super::parser::truthy;
-use super::raw_read::{open_regular_io, regular_file_metadata};
+use super::raw_read::{TranscriptFile, open_regular_io, regular_file_metadata};
+use crate::transcript_service::configured_folder;
 
+/// Each source, the config key that names its transcript folder, and the folder under the user's
+/// home that an unset key means.
+const TRANSCRIPT_FOLDERS: [(&str, &str, &str); 5] = [
+    (
+        "claude",
+        "session_lifecycle.claude_transcript_dir",
+        ".claude/projects",
+    ),
+    (
+        "codex",
+        "session_lifecycle.codex_transcript_dir",
+        ".codex/sessions",
+    ),
+    (
+        "droid",
+        "session_lifecycle.droid_transcript_dir",
+        ".factory/sessions",
+    ),
+    (
+        "grok",
+        "session_lifecycle.grok_transcript_dir",
+        ".grok/sessions",
+    ),
+    (
+        "agy",
+        "session_lifecycle.agy_transcript_dir",
+        ".gemini/antigravity-cli/brain",
+    ),
+];
 const MAX_DROID_PARENTS: usize = 256;
 const MAX_DROID_START_BYTES: usize = 1024 * 1024;
 
@@ -45,8 +77,34 @@ pub struct DiscoveryOptions<'a> {
     pub max_age_days: u32,
 }
 
+/// The folder each source keeps its transcripts in.
+#[derive(Clone, Debug)]
+pub struct TranscriptFolders([(&'static str, PathBuf); 5]);
+
+impl TranscriptFolders {
+    /// The configured folders, with `home`, the user's home, holding the unset ones.
+    pub fn new(home: &Path, config: Option<&ConfigEpoch>) -> Self {
+        Self(TRANSCRIPT_FOLDERS.map(|(source, key, default)| {
+            let folder = configured_folder(config, key).unwrap_or_else(|| home.join(default));
+            (source, folder)
+        }))
+    }
+
+    /// The folders as transcript roots.
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.0.iter().map(|(_, folder)| folder.clone()).collect()
+    }
+
+    fn of(&self, source: &str) -> Option<&Path> {
+        self.0
+            .iter()
+            .find(|(name, _)| *name == source)
+            .map(|(_, folder)| folder.as_path())
+    }
+}
+
 pub fn find_transcript_on_disk(
-    home: &Path,
+    folders: &TranscriptFolders,
     source: &str,
     external_id: &str,
     options: DiscoveryOptions<'_>,
@@ -61,8 +119,11 @@ pub fn find_transcript_on_disk(
             "max_days must be positive",
         ));
     }
+    let Some(folder) = folders.of(source) else {
+        return Ok(None);
+    };
     if matches!(options.context, DiscoveryContext::Hook) {
-        return Ok(hook_candidate(home, source, external_id, options.cwd)
+        return Ok(hook_candidate(folder, source, external_id, options.cwd)
             .filter(|path| readable_file(path)));
     }
 
@@ -77,19 +138,12 @@ pub fn find_transcript_on_disk(
     };
     let filename = format!("{external_id}.jsonl");
     let path = match source {
-        "claude" | "droid" => {
-            let provider = if source == "claude" {
-                ".claude/projects"
-            } else {
-                ".factory/sessions"
-            };
-            children(&home.join(provider))
-                .into_iter()
-                .filter(|path| path.is_dir())
-                .map(|project| project.join(&filename))
-                .find(|path| recent(path))
-        }
-        "codex" => newest_codex_days(&home.join(".codex/sessions"))
+        "claude" | "droid" => children(folder)
+            .into_iter()
+            .filter(|path| path.is_dir())
+            .map(|project| project.join(&filename))
+            .find(|path| recent(path)),
+        "codex" => newest_codex_days(folder)
             .take(days as usize)
             .find_map(|day| {
                 sorted_children(&day, false).into_iter().find(|path| {
@@ -100,18 +154,18 @@ pub fn find_transcript_on_disk(
                         && recent(path)
                 })
             }),
-        "grok" => sorted_children(&home.join(".grok/sessions"), true)
+        "grok" => sorted_children(folder, true)
             .into_iter()
             .map(|project| project.join(external_id).join("updates.jsonl"))
             .find(|path| recent(path)),
-        "agy" => Some(agy_candidate(home, external_id)).filter(|path| recent(path)),
+        "agy" => Some(agy_candidate(folder, external_id)).filter(|path| recent(path)),
         _ => None,
     };
     Ok(path)
 }
 
 fn hook_candidate(
-    home: &Path,
+    folder: &Path,
     source: &str,
     external_id: &str,
     cwd: Option<&Path>,
@@ -121,18 +175,18 @@ fn hook_candidate(
         "claude" => {
             let project = CLAUDE_PROJECT_ESCAPE.replace_all(cwd?, "-");
             Some(
-                home.join(".claude/projects")
+                folder
                     .join(project.as_ref())
                     .join(format!("{external_id}.jsonl")),
             )
         }
         "grok" => Some(
-            home.join(".grok/sessions")
+            folder
                 .join(encode_cwd(cwd?))
                 .join(external_id)
                 .join("updates.jsonl"),
         ),
-        "agy" => Some(agy_candidate(home, external_id)),
+        "agy" => Some(agy_candidate(folder, external_id)),
         _ => None,
     }
 }
@@ -152,8 +206,8 @@ fn encode_cwd(cwd: &str) -> String {
     encoded
 }
 
-fn agy_candidate(home: &Path, external_id: &str) -> PathBuf {
-    home.join(".gemini/antigravity-cli/brain")
+fn agy_candidate(folder: &Path, external_id: &str) -> PathBuf {
+    folder
         .join(external_id)
         .join(".system_generated/logs/transcript_full.jsonl")
 }
@@ -197,34 +251,23 @@ pub fn find_supplemental_transcripts(source: &str, path: &Path) -> Vec<PathBuf> 
     match source {
         "claude" => sorted_children(&path.with_extension("").join("subagents"), false)
             .into_iter()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("agent-") && name.ends_with(".jsonl"))
-            })
+            .filter(|entry| entry.file_name().is_some_and(is_subagent_name))
             .collect(),
-        "droid" => droid_parents(path).unwrap_or_default(),
+        "droid" => droid_parents(path.into()).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
 
-fn droid_parents(path: &Path) -> Option<Vec<PathBuf>> {
-    let parent_dir = path.parent()?;
-    let directory = if parent_dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent_dir
-    }
-    .canonicalize()
-    .ok()?;
-    let primary = path.canonicalize().ok()?;
-    if primary.parent() != Some(&directory) {
-        return None;
-    }
-    let mut start = droid_start(path)?;
-    let mut seen_ids = HashSet::from([path.file_stem()?.to_str()?.to_owned()]);
-    let mut seen_paths = HashSet::from([primary]);
+pub(super) fn is_subagent_name(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with("agent-") && name.ends_with(".jsonl"))
+}
+
+/// A Droid transcript's recorded ancestry, oldest first. Each parent is the file its ID names
+/// beside `file`; a link is refused when it is opened.
+pub(super) fn droid_parents(file: TranscriptFile<'_>) -> Option<Vec<PathBuf>> {
+    let mut start = droid_start(file, file.path)?;
+    let mut seen_ids = HashSet::from([file.path.file_stem()?.to_str()?.to_owned()]);
     let mut ancestry = Vec::new();
     for _ in 0..MAX_DROID_PARENTS {
         let Some(id) = start["parent"].as_str() else {
@@ -233,14 +276,8 @@ fn droid_parents(path: &Path) -> Option<Vec<PathBuf>> {
         if !DROID_PARENT_ID.is_match(id) || seen_ids.contains(id) {
             break;
         }
-        let candidate = parent_dir.join(format!("{id}.jsonl"));
-        let Ok(resolved) = candidate.canonicalize() else {
-            break;
-        };
-        if resolved.parent() != Some(&directory) || !seen_paths.insert(resolved) {
-            break;
-        }
-        let Some(parent_start) = droid_start(&candidate) else {
+        let candidate = file.path.with_file_name(format!("{id}.jsonl"));
+        let Some(parent_start) = droid_start(file, &candidate) else {
             break;
         };
         seen_ids.insert(id.to_owned());
@@ -251,10 +288,10 @@ fn droid_parents(path: &Path) -> Option<Vec<PathBuf>> {
     Some(ancestry)
 }
 
-fn droid_start(path: &Path) -> Option<Value> {
-    let file = open_regular_io(path).ok()?;
+fn droid_start(file: TranscriptFile<'_>, path: &Path) -> Option<Value> {
+    let opened = file.open_beside(path).ok()?;
     let mut line = Vec::new();
-    BufReader::new(file)
+    BufReader::new(opened)
         .take((MAX_DROID_START_BYTES + 1) as u64)
         .read_until(b'\n', &mut line)
         .ok()?;

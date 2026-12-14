@@ -1,13 +1,152 @@
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
+use serde_json::Value;
 use tokio_postgres::{Error, GenericClient, Row};
 use uuid::Uuid;
+
+use crate::model::task_projections;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TaskRefsByRole {
     pub claimed: Vec<i32>,
     pub created: Vec<i32>,
     pub closed: Vec<i32>,
+}
+
+/// The stored sequence and labels used by the found-work policy.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnclaimedFoundWorkCandidate {
+    pub seq_num: Option<i64>,
+    pub labels: Value,
+}
+
+/// The task and session-link fields used for found-work dispositions.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FoundWorkTaskLink {
+    pub created_in_session_id: Option<Uuid>,
+    pub closed_in_session_id: Option<Uuid>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub labels: Vec<String>,
+    pub action: String,
+    pub link_created_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub title: String,
+    pub description: Option<String>,
+    pub delegated_to_session_id: Option<Uuid>,
+}
+
+/// Read linked tasks in the same newest-first order as the session-task store.
+/// Multiple actions on a task retain their separate rows.
+pub async fn found_work_task_links(
+    client: &impl GenericClient,
+    session: Uuid,
+) -> Result<Vec<FoundWorkTaskLink>, Error> {
+    let rows = client
+        .query(
+            "SELECT t.created_in_session_id, t.closed_in_session_id, t.closed_at, t.labels,
+                    st.action, st.created_at, t.created_at, t.title, t.description,
+                    t.delegated_to_session_id
+             FROM session_tasks st
+             JOIN tasks t ON t.id = st.task_id
+             WHERE st.session_id = $1
+             ORDER BY st.created_at DESC",
+            &[&session],
+        )
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            let labels: Option<Value> = row.try_get(3)?;
+            Ok(FoundWorkTaskLink {
+                created_in_session_id: row.try_get(0)?,
+                closed_in_session_id: row.try_get(1)?,
+                closed_at: row.try_get(2)?,
+                labels: labels
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                action: row.try_get(4)?,
+                link_created_at: row.try_get(5)?,
+                created_at: row.try_get(6)?,
+                title: row.try_get(7)?,
+                description: row.try_get(8)?,
+                delegated_to_session_id: row.try_get(9)?,
+            })
+        })
+        .collect()
+}
+
+/// Read open, unclaimed tasks created by the given session after its duty began.
+/// Authored task trees and live delegate assignments are excluded in the same snapshot.
+pub async fn unclaimed_found_work_candidates(
+    client: &impl GenericClient,
+    creator: Uuid,
+    armed_after: DateTime<Utc>,
+    live_statuses: &[&str],
+) -> Result<Vec<UnclaimedFoundWorkCandidate>, Error> {
+    let rows = client
+        .query(
+            "WITH RECURSIVE candidates AS (
+                SELECT id, seq_num, labels, delegated_to_session_id
+                FROM tasks
+                WHERE created_in_session_id = $1
+                  AND created_at > $2
+                  AND closed_at IS NULL
+                  AND claimed_by_session_id IS NULL
+            ), chain AS (
+                SELECT c.id AS candidate_id, t.id AS node_id, t.task_type,
+                       t.created_in_session_id, t.parent_task_id, 0 AS depth
+                FROM candidates c
+                JOIN tasks t ON t.id = c.id
+                UNION ALL
+                SELECT ch.candidate_id, p.id, p.task_type,
+                       p.created_in_session_id, p.parent_task_id, ch.depth + 1
+                FROM chain ch
+                JOIN tasks p ON p.id = ch.parent_task_id
+                WHERE ch.depth < 32
+            )
+            SELECT c.seq_num::bigint, c.labels
+            FROM candidates c
+            WHERE NOT EXISTS (
+                SELECT 1 FROM chain ch
+                WHERE ch.candidate_id = c.id
+                  AND ch.task_type = 'epic'
+                  AND ch.created_in_session_id = $1
+                  AND EXISTS (
+                      SELECT 1 FROM tasks child
+                      WHERE child.parent_task_id = ch.node_id
+                        AND (
+                            child.created_in_session_id = $1
+                            OR EXISTS (
+                                SELECT 1 FROM jsonb_array_elements_text(
+                                    CASE WHEN jsonb_typeof(child.labels) = 'array'
+                                         THEN child.labels ELSE '[]'::jsonb END
+                                ) AS label
+                                WHERE label LIKE 'expansion-run:%'
+                            )
+                        )
+                  )
+            ) AND NOT EXISTS (
+                SELECT 1 FROM sessions delegate
+                WHERE delegate.id = c.delegated_to_session_id
+                  AND delegate.status = ANY($3)
+            )
+            ORDER BY c.seq_num",
+            &[&creator, &armed_after, &live_statuses],
+        )
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(UnclaimedFoundWorkCandidate {
+                seq_num: row.try_get(0)?,
+                labels: row.try_get::<_, Option<Value>>(1)?.unwrap_or(Value::Null),
+            })
+        })
+        .collect()
 }
 
 /// One row per (session, role) for the session IDs in `$1`. Tasks without a sequence
@@ -80,5 +219,59 @@ pub async fn claimed_tasks(
         .await?
         .iter()
         .map(|row| row.try_get(0))
+        .collect()
+}
+
+/// A task linked to a session, as the session summary shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SessionTaskSummary {
+    pub id: Uuid,
+    pub seq_num: Option<i32>,
+    pub title: String,
+    pub description: Option<String>,
+    pub state: String,
+    /// Every task this one depends on through a `blocks` edge, resolved or not.
+    pub blocked_by: Vec<Uuid>,
+}
+
+/// The session's linked tasks, newest link first. Like [`claimed_tasks`], one entry per link.
+///
+/// As in Python, an unresolved dependency does not make the state `blocked`; only a merge hold does.
+pub async fn session_task_summaries(
+    client: &impl GenericClient,
+    session_id: Uuid,
+) -> Result<Vec<SessionTaskSummary>, Error> {
+    // Python leaves the order of blockers, and of links created together, to the database.
+    // The ids fix both, because a summary's stored hash covers this text.
+    client
+        .query(
+            "SELECT t.*, ARRAY(
+                 SELECT d.depends_on
+                 FROM task_dependencies d
+                 WHERE d.task_id = t.id AND d.dep_type = 'blocks'
+                 ORDER BY d.id
+             ) AS blocked_by_ids
+             FROM tasks t
+             JOIN session_tasks st ON t.id = st.task_id
+             WHERE st.session_id = $1
+             ORDER BY st.created_at DESC, st.id DESC",
+            &[&session_id],
+        )
+        .await?
+        .iter()
+        .map(|row| {
+            let (task, _) = task_projections(row)?;
+            Ok(SessionTaskSummary {
+                id: row.try_get("id")?,
+                seq_num: row.try_get("seq_num")?,
+                title: row.try_get("title")?,
+                description: row.try_get("description")?,
+                state: task["state"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                blocked_by: row.try_get("blocked_by_ids")?,
+            })
+        })
         .collect()
 }

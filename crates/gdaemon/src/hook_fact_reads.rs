@@ -11,14 +11,17 @@ use gobby_agents::checkout_reads::{clone_branch_owner, worktree_branch_owner};
 use gobby_agents::run_reads::has_active_agent_wait;
 use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::checkouts_for_machine;
 use gobby_runtime::classifier::ValidationDetectionConfig;
+use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use gobby_sessions::stop::count_active_waits;
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::variables::effective_agent_role;
 use gobby_sessions::{fingerprint, git_blob_sha1};
 use gobby_tasks::detail::read_task_durable_stop_wait;
+use gobby_tasks::session_refs::{found_work_task_links, unclaimed_found_work_candidates};
 use gobby_templates::{DefinitionUnread, enabled_definition};
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::{
@@ -30,6 +33,13 @@ use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend, 
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+mod edit_targets;
+mod scratchpad_scope;
+mod stop_evidence;
+
+use edit_targets::{local_edit_target, local_git_targets, node_edit_target, node_git_targets};
+use stop_evidence::StopEvidence;
 
 #[cfg(test)]
 #[path = "hook_fact_reads_tests.rs"]
@@ -47,6 +57,7 @@ pub struct HookFactReads<B> {
     local_machine: Option<Uuid>,
     deadline: Instant,
     open_node: Arc<dyn Fn() -> B + Send + Sync>,
+    stop_evidence: Option<Arc<StopEvidence>>,
 }
 
 impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
@@ -68,6 +79,7 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             local_machine,
             deadline,
             open_node: Arc::new(open_node),
+            stop_evidence: None,
         }
     }
 
@@ -79,6 +91,16 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             EpochScope::Local => self.local_machine,
             EpochScope::Remote(machine) => Some(machine),
         }
+    }
+
+    async fn found_work_session(&self, id: Uuid) -> Result<Option<SessionRow>, TransactionError> {
+        self.pool
+            .transaction(None, async |txn| {
+                let rows =
+                    session_rows(txn, SessionSelector::SessionIds(&[id]), RowLock::None).await?;
+                Ok(rows.into_iter().next())
+            })
+            .await
     }
 
     async fn with_checkout<T: Send + 'static>(
@@ -474,19 +496,82 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn resolve_edit_target<'a>(
         &'a self,
-        _raw: &'a str,
-        _cwd: Option<&'a str>,
-        _project_id: &'a str,
+        raw: &'a str,
+        cwd: Option<&'a str>,
+        project_id: &'a str,
     ) -> BoxFut<'a, Result<Option<(String, String)>, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(async move {
+            let project = self.project;
+            if project_id.parse::<Uuid>() != Ok(project) {
+                return Err(ownership_unavailable(
+                    "edit project is not the admitted project",
+                ));
+            }
+            let Some(origin) = cwd.or_else(|| Path::new(raw).is_absolute().then_some(raw)) else {
+                return Err(ownership_unavailable("edit target has no absolute origin"));
+            };
+            if !Path::new(origin).is_absolute() {
+                return Err(ownership_unavailable(
+                    "edit inspection needs an absolute origin",
+                ));
+            }
+            let scope = self.scope;
+            let has_cwd = cwd.is_some();
+            let operand = raw.to_owned();
+            self.with_checkout(
+                origin.to_owned(),
+                self.deadline,
+                move |checkout, origin| match scope {
+                    EpochScope::Local => local_edit_target(
+                        checkout,
+                        &operand,
+                        has_cwd.then(|| Path::new(origin)),
+                        project,
+                    ),
+                    EpochScope::Remote(_) => node_edit_target(checkout, origin, operand, project),
+                },
+            )
+            .await
+            .map_err(|error| ownership_unavailable(error.to_string()))?
+        })
     }
 
     fn git_backed_targets<'a>(
         &'a self,
-        _root: &'a str,
-        _paths: &'a BTreeSet<String>,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
     ) -> BoxFut<'a, Result<BTreeSet<String>, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(async move {
+            if paths.is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            if !Path::new(root).is_absolute()
+                || paths
+                    .iter()
+                    .any(|path| path != "." && !is_checkout_relative(path))
+            {
+                return Err(ownership_unavailable(
+                    "invalid checkout-relative Git targets",
+                ));
+            }
+            let scope = self.scope;
+            let project = self.project;
+            let deadline = self.deadline;
+            let operands = paths.clone();
+            Ok(self
+                .with_checkout(
+                    root.to_owned(),
+                    deadline,
+                    move |checkout, root| match scope {
+                        EpochScope::Local => local_git_targets(checkout, root, operands, deadline),
+                        EpochScope::Remote(_) => {
+                            node_git_targets(checkout, root, operands, project)
+                        }
+                    },
+                )
+                .await
+                .unwrap_or_else(|_| paths.clone()))
+        })
     }
 
     fn claimed_task_carriers<'a>(
@@ -508,49 +593,125 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn unclaimed_found_work_candidates<'a>(
         &'a self,
-        _session_id: &'a str,
-        _armed_after: OffsetDateTime,
+        session_id: &'a str,
+        armed_after: OffsetDateTime,
     ) -> BoxFut<'a, Read<Vec<UnclaimedFoundWorkRow>>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            if session_id.parse::<Uuid>() != Ok(self.session) {
+                return Read::Unavailable;
+            }
+            let Some(cutoff) = chrono::DateTime::from_timestamp(
+                armed_after.unix_timestamp(),
+                armed_after.nanosecond(),
+            ) else {
+                return Read::Unavailable;
+            };
+            let Ok(client) = self.pool.get().await else {
+                return Read::Unavailable;
+            };
+            match unclaimed_found_work_candidates(
+                &**client,
+                self.session,
+                cutoff,
+                &TERMINAL_OWNER_STATUSES,
+            )
+            .await
+            {
+                Ok(rows) => Read::Available(
+                    rows.into_iter()
+                        .map(|row| UnclaimedFoundWorkRow {
+                            seq_num: row.seq_num,
+                            labels: row.labels,
+                        })
+                        .collect(),
+                ),
+                Err(_) => Read::Unavailable,
+            }
+        })
     }
 
     fn found_work_assistant_row<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<FoundWorkAssistantRow>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            if session_id.parse::<Uuid>() != Ok(self.session) {
+                return Read::Unavailable;
+            }
+            match self.found_work_session(self.session).await {
+                Ok(Some(row)) => Read::Available(FoundWorkAssistantRow {
+                    last_assistant_content: row.last_assistant_content,
+                    handoff_markdown: row.handoff_markdown,
+                }),
+                Ok(None) => Read::Missing,
+                Err(_) => Read::Unavailable,
+            }
+        })
     }
 
     fn found_work_linked_tasks<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<Vec<FoundWorkLinkedTask>>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            if session_id.parse::<Uuid>() != Ok(self.session) {
+                return Read::Unavailable;
+            }
+            let Ok(client) = self.pool.get().await else {
+                return Read::Unavailable;
+            };
+            let Ok(rows) = found_work_task_links(&**client, self.session).await else {
+                return Read::Unavailable;
+            };
+            let linked = rows
+                .into_iter()
+                .map(|row| {
+                    Ok(FoundWorkLinkedTask {
+                        created_in_session_id: row.created_in_session_id.map(|id| id.to_string()),
+                        closed_in_session_id: row.closed_in_session_id.map(|id| id.to_string()),
+                        closed_at: row.closed_at.map(found_work_timestamp).transpose()?,
+                        labels: row.labels,
+                        action: row.action,
+                        link_created_at: Some(found_work_timestamp(row.link_created_at)?),
+                        created_at: Some(found_work_timestamp(row.created_at)?),
+                        title: row.title,
+                        description: row.description,
+                        delegated_to_session_id: row
+                            .delegated_to_session_id
+                            .map(|id| id.to_string()),
+                    })
+                })
+                .collect::<Result<Vec<_>, time::error::ComponentRange>>();
+            match linked {
+                Ok(rows) => Read::Available(rows),
+                Err(_) => Read::Unavailable,
+            }
+        })
     }
 
     fn found_work_stop_session<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<StopSessionRow>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(self.read_stop_session(session_id))
     }
 
     fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async { self.read_validation_settings() })
     }
 
     fn found_work_project_metadata<'a>(
         &'a self,
-        _project_path: &'a str,
+        project_path: &'a str,
     ) -> BoxFut<'a, Read<Map<String, Value>>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(self.read_project_metadata(project_path))
     }
 
     fn found_work_transcript<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<(TranscriptScope, Box<dyn TranscriptEvidenceReads + Send>)>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(self.read_stop_transcript(session_id))
     }
 
     fn confirm_found_work_shirk<'a>(
@@ -561,17 +722,56 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
         Box::pin(async { Read::Unavailable })
     }
 
-    fn found_work_session_live<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Unavailable })
+    fn found_work_session_live<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async move {
+            let Ok(id) = session_id.parse::<Uuid>() else {
+                return Read::Unavailable;
+            };
+            match self.found_work_session(id).await {
+                Ok(Some(row)) => Read::Available(
+                    row.status
+                        .as_deref()
+                        .is_some_and(|status| TERMINAL_OWNER_STATUSES.contains(&status)),
+                ),
+                Ok(None) => Read::Missing,
+                Err(_) => Read::Unavailable,
+            }
+        })
     }
 
     fn found_work_scratchpad_scope<'a>(
         &'a self,
-        _project_path: Option<&'a str>,
-        _paths: &'a [&'a str],
+        project_path: Option<&'a str>,
+        paths: &'a [&'a str],
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            if !matches!(self.scope, EpochScope::Local) {
+                return Read::Unavailable;
+            }
+            let Some(first) = paths.first() else {
+                return Read::Available(false);
+            };
+            let origin = project_path.unwrap_or(first).to_owned();
+            let project_path = project_path.map(str::to_owned);
+            let paths: Vec<_> = paths.iter().map(|path| (*path).to_owned()).collect();
+            match self
+                .with_checkout(origin, self.deadline, move |checkout, _| {
+                    scratchpad_scope::read_local(checkout, project_path.as_deref(), &paths)
+                })
+                .await
+            {
+                Ok(Ok(scratchpad)) => Read::Available(scratchpad),
+                Ok(Err(_)) | Err(_) => Read::Unavailable,
+            }
+        })
     }
+}
+
+fn found_work_timestamp(
+    timestamp: chrono::DateTime<chrono::Utc>,
+) -> Result<OffsetDateTime, time::error::ComponentRange> {
+    OffsetDateTime::from_unix_timestamp(timestamp.timestamp())?
+        .replace_nanosecond(timestamp.timestamp_subsec_nanos())
 }
 
 fn ownership_unserved() -> OwnershipReadError {

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -34,7 +35,7 @@ pub struct RenderedMessage {
     pub usage: Option<TokenUsage>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RenderState {
     next_group: usize,
     current: Option<(usize, RenderedMessage)>,
@@ -43,6 +44,9 @@ pub struct RenderState {
     pending_counts: HashMap<usize, usize>,
     closed_owners: HashMap<usize, RenderedMessage>,
     resolved: HashSet<String>,
+    /// Where each earlier tool call opened and where the restored group starts, so a late
+    /// result for a call before it is dropped instead of opening a group.
+    restored: Option<Arc<(BTreeMap<String, usize>, usize)>>,
 }
 
 pub fn render_transcript(
@@ -66,9 +70,53 @@ impl RenderState {
         session_id: &str,
         records: &[TranscriptRecord],
     ) -> Vec<RenderedMessage> {
-        self.reduce(session_id, records, None)
+        let restored = self.restored.clone();
+        let pre_window = restored.as_deref().map(|(tools, start)| (tools, *start));
+        self.reduce(session_id, records, pre_window)
             .into_values()
             .collect()
+    }
+
+    /// Resumes inside a group rendered before a restart.
+    pub(super) fn restore(
+        message: RenderedMessage,
+        tool_first_open: BTreeMap<String, usize>,
+        group_start: usize,
+    ) -> Self {
+        let mut state = Self {
+            next_group: 1,
+            restored: Some(Arc::new((tool_first_open, group_start))),
+            ..Self::default()
+        };
+        for (offset, block) in message.content_blocks.iter().enumerate() {
+            for call in block.tool_calls.iter().flatten() {
+                let Some(id) = call["id"].as_str() else {
+                    continue;
+                };
+                if call["status"] == "completed" {
+                    state.resolved.insert(id.to_owned());
+                } else if state.pending.insert(id.to_owned(), (0, offset)).is_none() {
+                    *state.pending_counts.entry(0).or_default() += 1;
+                }
+            }
+        }
+        state.current = Some((0, message));
+        state
+    }
+
+    /// The group still open for more records.
+    pub(crate) fn current(&self) -> Option<&RenderedMessage> {
+        self.current.as_ref().map(|(_, message)| message)
+    }
+
+    /// Closes the open group. A tool call still pending in it keeps its owner.
+    pub(crate) fn close_current(&mut self) -> Option<(usize, RenderedMessage)> {
+        let (group, active) = self.current.take()?;
+        if self.pending_counts.contains_key(&group) {
+            self.closed_owners.insert(group, active.clone());
+        }
+        self.seen.clear();
+        Some((group, active))
     }
 
     pub fn finish(self) -> Option<RenderedMessage> {
@@ -107,13 +155,7 @@ impl RenderState {
                 .as_ref()
                 .is_some_and(|(_, active)| starts_group(&active.role, role))
             {
-                if let Some((group, active)) = self.current.take() {
-                    if self.pending_counts.contains_key(&group) {
-                        self.closed_owners.insert(group, active.clone());
-                    }
-                    completed.insert(group, active);
-                }
-                self.seen.clear();
+                completed.extend(self.close_current());
             }
             let (group, active) = self.current.get_or_insert_with(|| {
                 let group = self.next_group;

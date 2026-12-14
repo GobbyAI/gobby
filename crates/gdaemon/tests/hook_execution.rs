@@ -25,9 +25,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
-    ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, GrokSessionsRoot, HookExecution,
-    HookStatusSink, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
-    session_codex_observations,
+    AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, DroidSessionsRoot,
+    GrokSessionsRoot, HookExecution, HookStatusSink, ReceiptStore, RulePass,
+    UnboundCheckoutBackend, project_error, session_codex_observations,
 };
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -56,7 +56,7 @@ use gobby_workflows::engine::driver::{
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookDecision, HookResponse};
+use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -440,21 +440,23 @@ fn codex_port(built: &Built) -> CodexObservationsPort {
 }
 
 /// The handles a binding is built over; each case removes the one it tests.
-struct Parts {
+struct Parts<D = Recorder> {
     pool: bool,
-    pass: Option<Arc<Recorder>>,
+    pass: Option<Arc<D>>,
     sink: bool,
     codex: Option<CodexObservationsPort>,
     projects: Option<ClaudeProjectsRoot>,
     grok_sessions: Option<GrokSessionsRoot>,
+    droid_sessions: Option<DroidSessionsRoot>,
+    agy_brain: Option<AgyBrainRoot>,
     transcripts: bool,
     config: ConfigEpoch,
     checkouts: Option<Arc<Checkouts>>,
     receipts: Option<Arc<dyn ReceiptPreparation>>,
 }
 
-impl Parts {
-    fn with(pass: &Arc<Recorder>) -> Self {
+impl<D> Parts<D> {
+    fn with(pass: &Arc<D>) -> Self {
         Self {
             pool: true,
             pass: Some(Arc::clone(pass)),
@@ -462,6 +464,8 @@ impl Parts {
             codex: None,
             projects: None,
             grok_sessions: None,
+            droid_sessions: None,
+            agy_brain: None,
             transcripts: true,
             config: ConfigEpoch::unpublished(),
             checkouts: Some(Checkouts::new(admitted)),
@@ -477,7 +481,7 @@ fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
     }
 }
 
-fn binding(hub: &Hub, parts: Parts) -> HookExecution {
+fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution {
     let mut extensions = ContextExtensions::new();
     if let Some(driver) = parts.pass {
         extensions.insert(RulePass {
@@ -495,6 +499,12 @@ fn binding(hub: &Hub, parts: Parts) -> HookExecution {
         extensions.insert(root);
     }
     if let Some(root) = parts.grok_sessions {
+        extensions.insert(root);
+    }
+    if let Some(root) = parts.droid_sessions {
+        extensions.insert(root);
+    }
+    if let Some(root) = parts.agy_brain {
         extensions.insert(root);
     }
     if parts.transcripts {
@@ -2710,23 +2720,631 @@ fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Res
     Ok(())
 }
 
+/// AGY deliveries. Every PreInvocation runs a synthesized start pass and then its own, and
+/// answers both in one response (src/gobby/adapters/agy.py:127-204).
+mod agy {
+    use super::*;
+
+    /// What one rule pass saw. `released` counts the admission's releases when it began.
+    #[derive(Debug, PartialEq)]
+    struct Pass {
+        event: HookEventType,
+        synthetic: bool,
+        session_id: Option<Uuid>,
+        project: PassProject,
+        released: usize,
+    }
+
+    /// A rule pass that answers a session start with `start` and any other event with
+    /// `original`, and frees its admission when it ends, as the native driver does.
+    struct Passes {
+        seen: Mutex<Vec<Pass>>,
+        start: Reply,
+        original: Reply,
+        released: Arc<AtomicUsize>,
+    }
+
+    impl RuleDriver for Passes {
+        fn evaluate<'a>(
+            &'a self,
+            input: DriverInput<'a>,
+        ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+            let event = input.event.event_type;
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(Pass {
+                    event,
+                    synthetic: input
+                        .event
+                        .metadata
+                        .contains_key("_synthetic_session_start"),
+                    session_id: input.session_id,
+                    project: input.project,
+                    released: self.released.load(Ordering::SeqCst),
+                });
+            }
+            input.admission.release();
+            let reply = if event == HookEventType::SessionStart {
+                (self.start)()
+            } else {
+                (self.original)()
+            };
+            Box::pin(async move { reply })
+        }
+
+        fn outcome_snapshot(&self) -> OutcomeSnapshot {
+            OutcomeSnapshot::new()
+        }
+    }
+
+    /// The rendered response and whether it is a verdict.
+    type Answer = Result<(Value, bool), AdapterExecutionError>;
+
+    /// One delivery's answer, its passes, and its admission's releases at the end.
+    type Run = (Answer, Vec<Pass>, usize);
+
+    /// Runs `delivery` with `start` and `original` as its passes' answers.
+    fn run_passes(
+        hub: &Hub,
+        delivery: &Delivery,
+        (start, original): (Reply, Reply),
+        receipts: Option<Arc<dyn ReceiptPreparation>>,
+    ) -> Result<Run> {
+        let passes = Arc::new(Passes {
+            seen: Mutex::default(),
+            start,
+            original,
+            released: Arc::clone(&delivery.released),
+        });
+        let parts = Parts {
+            receipts,
+            ..Parts::with(&passes)
+        };
+        let answer = run(&binding(hub, parts), delivery)?
+            .map(|outcome| (json!(outcome.response), outcome.evaluated));
+        let seen = passes
+            .seen
+            .lock()
+            .map(|mut seen| std::mem::take(&mut *seen))
+            .unwrap_or_default();
+        Ok((answer, seen, delivery.released.load(Ordering::SeqCst)))
+    }
+
+    /// A hub that holds the AGY session `EXTERNAL` as `SESSION`.
+    fn agy_hub() -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+        Ok(hub)
+    }
+
+    /// A hub delivery of the bound session in AGY's own payload keys, with `fields` added.
+    fn agy(hub: &Hub, hook_type: &'static str, fields: Value) -> Delivery {
+        let mut input = json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [hub.project_dir],
+            "machine_id": HUB,
+        });
+        if let (Some(input), Value::Object(fields)) = (input.as_object_mut(), fields) {
+            input.extend(fields);
+        }
+        let mut delivery = Delivery::claude(hook_type, EpochScope::Local, input)
+            .header(SESSION)
+            .envelope(ENVELOPE);
+        delivery.source = "agy";
+        delivery
+    }
+
+    fn read_call() -> Value {
+        json!({"toolCall": {"name": "view_file", "args": {"file_path": "README.md"}}})
+    }
+
+    /// A pass of the bound session that begins while the admission is still held.
+    fn bound_pass(event: HookEventType, synthetic: bool) -> Result<Pass> {
+        Ok(Pass {
+            event,
+            synthetic,
+            session_id: Some(uuid(SESSION)?),
+            project: PassProject::Project(uuid(PROJECT)?),
+            released: 0,
+        })
+    }
+
+    /// `response` with the receipt `counted` prepares.
+    fn receipted(mut response: Value) -> Value {
+        response["_gobby_delivery_receipt"] = json!({
+            "receipt_id": "r-door-1",
+            "original_envelope_id": ENVELOPE,
+            "delivery_generation": 2,
+        });
+        response
+    }
+
+    fn counted(count: u32) -> Result<Option<PreparedReceipt>, DispatchError> {
+        Ok(prepared()?.map(|receipt| PreparedReceipt {
+            force_continue_count: Some(count),
+            ..receipt
+        }))
+    }
+
+    /// AGY's answer to a denied PostInvocation.
+    fn forced() -> Value {
+        json!({
+            "terminationBehavior": "force_continue",
+            "injectSteps": [{"ephemeralMessage": DENY_REASON}],
+        })
+    }
+
+    /// The same answer without its marker: the turn ends, and the reason is still shown.
+    fn unforced() -> Value {
+        json!({"injectSteps": [{"ephemeralMessage": DENY_REASON}]})
+    }
+
+    /// The failure of an answer whose `contributors` contexts need two pages in all.
+    fn uncarried(contributors: &str) -> Answer {
+        Err(AdapterExecutionError::Failed {
+            message: format!("cannot carry context without a readable queue: {contributors}"),
+        })
+    }
+
+    const TWO_PAGES: &str = "response.context (page 1/2), response.context (page 2/2)";
+
+    fn turn_context() -> Result<DriverOutcome, DriverError> {
+        carrying(allow(), "Turn context.".to_owned())
+    }
+
+    /// Every hook but PreInvocation runs one pass and renders AGY's own shape.
+    #[test]
+    fn a_hook_with_one_dispatch_runs_one_pass_and_renders_its_answer() -> Result<()> {
+        use HookEventType::{AfterAgent, AfterTool, BeforeTool, SessionStart, Stop};
+
+        let hub = agy_hub()?;
+        let (local, remote) = (EpochScope::Local, node()?);
+        let bound = Some(SESSION);
+        let nothing = json!({});
+        let denied = json!({"decision": "deny", "reason": DENY_REASON});
+        let continued = json!({"decision": "continue", "reason": DENY_REASON});
+        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        let (allow, deny, context): (Reply, Reply, Reply) = (allow, deny, turn_context);
+
+        let mut wrong = Vec::new();
+        for (name, hook_type, event, scope, session, reply, want) in [
+            (
+                "tool allow",
+                "PreToolUse",
+                BeforeTool,
+                local,
+                bound,
+                allow,
+                &nothing,
+            ),
+            (
+                "tool deny",
+                "PreToolUse",
+                BeforeTool,
+                local,
+                bound,
+                deny,
+                &denied,
+            ),
+            (
+                "tool deny unbound",
+                "PreToolUse",
+                BeforeTool,
+                local,
+                None,
+                deny,
+                &denied,
+            ),
+            (
+                "tool deny node",
+                "PreToolUse",
+                BeforeTool,
+                remote,
+                None,
+                deny,
+                &denied,
+            ),
+            (
+                "tool result",
+                "PostToolUse",
+                AfterTool,
+                local,
+                bound,
+                deny,
+                &nothing,
+            ),
+            ("stop allow", "Stop", Stop, local, bound, allow, &nothing),
+            ("stop deny", "Stop", Stop, local, bound, deny, &continued),
+            (
+                "turn end",
+                "PostInvocation",
+                AfterAgent,
+                local,
+                bound,
+                context,
+                &shown,
+            ),
+            (
+                "session start",
+                "SessionStart",
+                SessionStart,
+                local,
+                bound,
+                context,
+                &shown,
+            ),
+        ] {
+            let mut delivery = agy(&hub, hook_type, read_call());
+            delivery.scope = scope;
+            delivery.header = session.map(str::to_owned);
+            let mut project = PROJECT;
+            if scope != local {
+                project = NODE_PROJECT;
+                delivery.input["workspacePaths"] = json!(["/srv/node-app"]);
+                delivery.input["machine_id"] = json!(NODE);
+            }
+            let observed = run_passes(&hub, &delivery, (reply, reply), None)?;
+            let expected: Run = (
+                Ok((want.clone(), event == BeforeTool && session.is_some())),
+                vec![Pass {
+                    event,
+                    synthetic: false,
+                    session_id: session.map(uuid).transpose()?,
+                    project: PassProject::Project(uuid(project)?),
+                    released: 0,
+                }],
+                1,
+            );
+            if observed != expected {
+                wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A denied PostInvocation forces another turn only with a counted receipt of at most ten
+    /// (receipt_redelivery.py:102-154). Python also keeps the marker on a receipt without a
+    /// count; nothing would cap that one, so it is stripped here.
+    #[test]
+    fn force_continue_needs_a_counted_receipt_within_its_budget() -> Result<()> {
+        let hub = agy_hub()?;
+        let bound = Some(SESSION);
+        let rows: [(_, Option<Prepare>, _, _); 8] = [
+            ("first", Some(|| counted(1)), bound, receipted(forced())),
+            ("tenth", Some(|| counted(10)), bound, receipted(forced())),
+            (
+                "eleventh",
+                Some(|| counted(11)),
+                bound,
+                receipted(unforced()),
+            ),
+            ("uncounted", Some(prepared), bound, receipted(unforced())),
+            ("no receipt", Some(no_receipt), bound, unforced()),
+            ("store error", Some(receipt_store_down), bound, unforced()),
+            ("no store", None, bound, unforced()),
+            ("no session", Some(|| counted(1)), None, unforced()),
+        ];
+        let mut wrong = Vec::new();
+        for (name, prepare, session, want) in rows {
+            let mut delivery = agy(&hub, "PostInvocation", json!({"executionNum": 7}));
+            delivery.header = session.map(str::to_owned);
+            let receipts = prepare.map(Receipts::new);
+            let store = receipts
+                .clone()
+                .map(|store| store as Arc<dyn ReceiptPreparation>);
+            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), store)?;
+            let asks = receipts.map(|receipts| receipts.seen());
+            let expected_asks = prepare.map(|_| {
+                session
+                    .map(|session| Prepared {
+                        execution_num: Some(7),
+                        ..asked(session, ENVELOPE, json!({}), false)
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            });
+            let observed = (answer, asks);
+            let expected = (Ok((want, false)), expected_asks);
+            if observed != expected {
+                wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// The hub's own store counts one execution's continuations across deliveries.
+    #[test]
+    fn the_hub_store_ends_an_execution_after_ten_continuations() -> Result<()> {
+        let hub = agy_hub()?;
+        let mut forced = Vec::new();
+        for (turn, execution) in (1..=11).map(|turn| (turn, 7)).chain([(12, 8)]) {
+            let delivery = agy(&hub, "PostInvocation", json!({"executionNum": execution}))
+                .envelope(&format!("n-1767225600000-agy-{turn}"));
+            let store =
+                HubReceiptPreparation::new(Arc::clone(&hub.pool), Arc::new(chrono::Utc::now));
+            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), Some(Arc::new(store)))?;
+            let (response, _) = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            assert_eq!(response["injectSteps"], unforced()["injectSteps"]);
+            forced.push(response["terminationBehavior"] == json!("force_continue"));
+        }
+        let mut expected = vec![true; 12];
+        expected[10] = false;
+        assert_eq!(forced, expected);
+        Ok(())
+    }
+
+    /// agy_contract.py:55-70, and hooks.py:284: only a forced continuation spends budget.
+    #[test]
+    fn only_a_forced_continuation_asks_with_its_execution_number() -> Result<()> {
+        let hub = agy_hub()?;
+        let (allow, deny): (Reply, Reply) = (allow, deny);
+        let turn_end = "PostInvocation";
+        let mut wrong = Vec::new();
+        for (name, hook_type, fields, reply, want) in [
+            (
+                "integer",
+                turn_end,
+                json!({"executionNum": 7}),
+                deny,
+                Some(7),
+            ),
+            (
+                "text",
+                turn_end,
+                json!({"executionNum": "7"}),
+                deny,
+                Some(7),
+            ),
+            (
+                "padded",
+                turn_end,
+                json!({"executionNum": " 7 "}),
+                deny,
+                Some(7),
+            ),
+            (
+                "negative",
+                turn_end,
+                json!({"executionNum": "-3"}),
+                deny,
+                Some(-3),
+            ),
+            (
+                "canonical key first",
+                turn_end,
+                json!({"execution_num": 4, "executionNum": 7}),
+                deny,
+                Some(4),
+            ),
+            (
+                "boolean",
+                turn_end,
+                json!({"executionNum": true}),
+                deny,
+                None,
+            ),
+            ("float", turn_end, json!({"executionNum": 7.0}), deny, None),
+            (
+                "word",
+                turn_end,
+                json!({"executionNum": "seven"}),
+                deny,
+                None,
+            ),
+            ("absent", turn_end, json!({}), deny, None),
+            ("allowed", turn_end, json!({"executionNum": 7}), allow, None),
+            ("stop", "Stop", json!({"executionNum": 7}), deny, None),
+        ] {
+            let receipts = Receipts::new(no_receipt);
+            let delivery = agy(&hub, hook_type, fields);
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (reply, reply), Some(receipts.clone()))?;
+            ensure!(answer.is_ok(), "{name}: {answer:?}");
+            let observed: Vec<_> = receipts
+                .seen()
+                .into_iter()
+                .map(|ask| ask.execution_num)
+                .collect();
+            if observed != [want] {
+                wrong.push((name, observed, want));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A denied PostInvocation stands without the context it cannot carry, and that pass's
+    /// staged effects go with the context. Every other answer keeps the error, so the
+    /// fallback never turns into an allow.
+    #[test]
+    fn only_a_denied_post_invocation_stands_without_its_context() -> Result<()> {
+        let hub = agy_hub()?;
+        let allowed: Reply = || carrying(staging(), two_pages());
+        let denied: Reply = || carrying(staging_deny(), two_pages());
+        let mut wrong = Vec::new();
+        for (name, hook_type, reply, want) in [
+            (
+                "denied turn end",
+                "PostInvocation",
+                denied,
+                Ok((receipted(forced()), false)),
+            ),
+            (
+                "allowed turn end",
+                "PostInvocation",
+                allowed,
+                uncarried(TWO_PAGES),
+            ),
+            (
+                "denied turn start",
+                "PreInvocation",
+                denied,
+                uncarried(TWO_PAGES),
+            ),
+        ] {
+            let receipts = Receipts::new(|| counted(1));
+            let delivery = agy(&hub, hook_type, json!({"executionNum": 7}));
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (allow, reply), Some(receipts.clone()))?;
+            let asks = want
+                .is_ok()
+                .then(|| Prepared {
+                    execution_num: Some(7),
+                    ..asked(SESSION, ENVELOPE, json!({}), false)
+                })
+                .into_iter()
+                .collect::<Vec<_>>();
+            let observed = (answer, receipts.seen());
+            let expected = (want, asks);
+            if observed != expected {
+                wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// Both passes run on the delivery's one admission: the start pass leaves it held, and
+    /// the original pass frees it. One receipt carries both passes' effects and the start's
+    /// cleared help deferral (agy.py:178-187). Python clears it at once, receipt or none.
+    #[test]
+    fn a_pre_invocation_runs_a_start_pass_and_then_its_own() -> Result<()> {
+        let hub = agy_hub()?;
+        let start: Reply = || carrying(staging(), "Start context.".to_owned());
+        let original: Reply = || {
+            let mut outcome = turn_context()?;
+            outcome.staged_effects.pending_message_ids = Some(json!(["m-2"]));
+            Ok(outcome)
+        };
+        for (fields, event) in [
+            (json!({}), HookEventType::BeforeAgent),
+            (json!({"invocationNum": 0}), HookEventType::BeforeAgent),
+            (json!({"invocationNum": 3}), HookEventType::BeforeModel),
+        ] {
+            let receipts = Receipts::new(prepared);
+            let delivery = agy(&hub, "PreInvocation", fields);
+            let observed = run_passes(&hub, &delivery, (start, original), Some(receipts.clone()))?;
+            let merged = json!({
+                "injectSteps": [{"ephemeralMessage": "Start context.\n\nTurn context."}],
+            });
+            let passes = vec![
+                bound_pass(HookEventType::SessionStart, true)?,
+                bound_pass(event, false)?,
+            ];
+            let effects = json!({
+                "pending_message_ids": ["m-1", "m-2"],
+                "session_variables": {"_help_deferred_activation": false},
+            });
+            assert_eq!(
+                (observed, receipts.seen()),
+                (
+                    (Ok((receipted(merged), false)), passes, 1),
+                    vec![asked(SESSION, ENVELOPE, effects, false)],
+                )
+            );
+        }
+        Ok(())
+    }
+
+    /// agy.py:178-182: only an allowed start that shows context clears the help deferral.
+    #[test]
+    fn a_start_without_shown_context_leaves_the_help_deferral() -> Result<()> {
+        let hub = agy_hub()?;
+        let silent: Reply = allow;
+        let denied: Reply = || carrying(deny(), "Start context.".to_owned());
+        for (name, start) in [("no context", silent), ("denied", denied)] {
+            let receipts = Receipts::new(no_receipt);
+            let delivery = agy(&hub, "PreInvocation", json!({}));
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (start, allow), Some(receipts.clone()))?;
+            ensure!(answer.is_ok(), "{name}: {answer:?}");
+            assert_eq!(
+                receipts.seen(),
+                vec![asked(SESSION, ENVELOPE, json!({}), false)],
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Both passes look up the session themselves; a miss leaves both without one, and the
+    /// merged answer still renders, with no receipt.
+    #[test]
+    fn an_unbound_pre_invocation_runs_both_passes_without_a_session() -> Result<()> {
+        let hub = agy_hub()?;
+        let receipts = Receipts::new(prepared);
+        let mut delivery = agy(&hub, "PreInvocation", json!({}));
+        delivery.header = None;
+        let observed = run_passes(
+            &hub,
+            &delivery,
+            (turn_context, allow),
+            Some(receipts.clone()),
+        )?;
+        let passes = [
+            bound_pass(HookEventType::SessionStart, true)?,
+            bound_pass(HookEventType::BeforeAgent, false)?,
+        ]
+        .map(|pass| Pass {
+            session_id: None,
+            ..pass
+        });
+        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        assert_eq!(
+            (observed, receipts.seen()),
+            ((Ok((shown, false)), Vec::from(passes), 1), Vec::new())
+        );
+        Ok(())
+    }
+
+    /// A start pass past its deadline ends the run: the original never starts, and the
+    /// admission stays held for the worker's end to free. Any other start failure continues
+    /// (rule_evaluator.py:185-203), so the original pass runs.
+    #[test]
+    fn a_failed_start_pass_stops_the_original_only_on_its_deadline() -> Result<()> {
+        let hub = agy_hub()?;
+        let late: Reply = || Err(DriverError::DeadlineExceeded);
+        let broken: Reply = || Err(DriverError::SeamUnavailable);
+
+        let delivery = agy(&hub, "PreInvocation", json!({}));
+        assert_eq!(
+            run_passes(&hub, &delivery, (late, turn_context), None)?,
+            (
+                Err(AdapterExecutionError::EvaluationTimedOut {
+                    message: "DeadlineExceeded".to_owned(),
+                }),
+                vec![bound_pass(HookEventType::SessionStart, true)?],
+                0,
+            )
+        );
+
+        let delivery = agy(&hub, "PreInvocation", json!({}));
+        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        assert_eq!(
+            run_passes(&hub, &delivery, (broken, turn_context), None)?,
+            (
+                Ok((shown, false)),
+                vec![
+                    bound_pass(HookEventType::SessionStart, true)?,
+                    bound_pass(HookEventType::BeforeAgent, false)?,
+                ],
+                1,
+            )
+        );
+        Ok(())
+    }
+}
+
 #[test]
 fn other_clis_are_unavailable() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let pass = Recorder::new(allow);
-    let binding = binding(&hub, Parts::with(&pass));
-    let mut answers = Vec::new();
-    for source in ["agy", "git"] {
-        let mut delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call("/"));
-        delivery.source = source;
-        answers.push(run(&binding, &delivery)?);
-    }
+    let mut delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call("/"));
+    delivery.source = "git";
     assert_eq!(
-        answers,
-        vec![
-            unavailable("no adapter execution for agy"),
-            unavailable("no adapter execution for git"),
-        ]
+        run(&binding(&hub, Parts::with(&pass)), &delivery)?,
+        unavailable("no adapter execution for git")
     );
     Ok(())
 }
@@ -2734,13 +3352,15 @@ fn other_clis_are_unavailable() -> Result<()> {
 #[test]
 fn a_missing_rule_pass_is_unavailable() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
-    let parts = Parts {
+    let parts = Parts::<Recorder> {
         pool: true,
         pass: None,
         sink: true,
         codex: None,
         projects: None,
         grok_sessions: None,
+        droid_sessions: None,
+        agy_brain: None,
         transcripts: true,
         config: ConfigEpoch::unpublished(),
         checkouts: Some(Checkouts::new(admitted)),
@@ -3636,4 +4256,474 @@ fn a_node_delivery_never_registers() -> Result<()> {
         [Err(no_row.clone()), Err(no_row)]
     );
     Ok(())
+}
+
+/// Droid and AGY read their local transcript only through the bound session's own row, under
+/// the provider's folder in the OS home (rulings 38f7bc2c, 9c6d6aa8). Python reads the path
+/// the payload names (droid.py:179-214, agy.py:88-96); the door never does.
+#[cfg(unix)]
+mod transcript_readers {
+    use std::os::unix::fs::symlink;
+
+    use gobby_daemon::front_door::hook_execution::{agy_brain_root, droid_sessions_root};
+    use gobby_workflows::event::{TurnDisposition, WaitKind};
+
+    use super::*;
+
+    const DROID_FOLDER: &str = ".factory/sessions/-srv-app";
+    const AGY_LOGS: &str = ".system_generated/logs/transcript_full.jsonl";
+    const CALL: &str = "toolu_fixture_1";
+    const PROMPT: &str = "fix the flaky build";
+
+    /// What the delivery's own rule pass saw: its wait, its prompt and whether it was a
+    /// user's interrupt.
+    #[derive(Debug, PartialEq)]
+    struct Saw {
+        wait: Option<WaitKind>,
+        prompt: Option<Value>,
+        interrupted: bool,
+    }
+
+    /// A rule pass that records what the last pass other than a start saw, frees its
+    /// admission and allows.
+    #[derive(Default)]
+    struct Watch {
+        saw: Mutex<Option<Saw>>,
+    }
+
+    impl RuleDriver for Watch {
+        fn evaluate<'a>(
+            &'a self,
+            input: DriverInput<'a>,
+        ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+            if input.event.event_type != HookEventType::SessionStart
+                && let Ok(mut saw) = self.saw.lock()
+            {
+                *saw = Some(Saw {
+                    wait: input.event.lifecycle.wait_kind,
+                    prompt: input.event.data.get("prompt").cloned(),
+                    interrupted: input.event.event_type == HookEventType::Interrupt
+                        && input.event.lifecycle.turn_disposition
+                            == TurnDisposition::UserInterrupted,
+                });
+            }
+            input.admission.release();
+            let reply = allow();
+            Box::pin(async move { reply })
+        }
+
+        fn outcome_snapshot(&self) -> OutcomeSnapshot {
+            OutcomeSnapshot::new()
+        }
+    }
+
+    /// Creates `path` and each missing folder above it, owner-only.
+    fn folder(path: &Path) -> Result<()> {
+        if path.exists() {
+            return Ok(());
+        }
+        folder(path.parent().context("a parent folder")?)?;
+        std::fs::create_dir(path)?;
+        std::fs::set_permissions(path, Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    /// Writes `lines` as an owner-only file at `path`, making its folders.
+    fn transcript(path: &Path, lines: &[Value]) -> Result<PathBuf> {
+        folder(path.parent().context("a parent folder")?)?;
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(path, text)?;
+        std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+        Ok(path.to_path_buf())
+    }
+
+    /// A private OS home, by its resolved path.
+    fn os_home() -> Result<(tempfile::TempDir, PathBuf)> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().canonicalize()?;
+        std::fs::set_permissions(&path, Permissions::from_mode(0o700))?;
+        Ok((home, path))
+    }
+
+    fn parts(watch: &Arc<Watch>, home: &Path) -> Parts<Watch> {
+        Parts {
+            droid_sessions: Some(droid_sessions_root(Some(home))),
+            agy_brain: Some(agy_brain_root(Some(home))),
+            ..Parts::with(watch)
+        }
+    }
+
+    /// What the delivery's pass saw, with both roots bound under `home`.
+    fn saw(hub: &Hub, home: &Path, delivery: &Delivery) -> Result<Saw> {
+        let watch = Arc::new(Watch::default());
+        let outcome = run(&binding(hub, parts(&watch, home)), delivery)?;
+        ensure!(outcome.is_ok(), "{outcome:?}");
+        let saw = watch.saw.lock().ok().and_then(|mut saw| saw.take());
+        saw.context("the delivery's own pass ran")
+    }
+
+    /// The Droid record that names `CALL`, as the tool call that waits.
+    fn droid_call() -> Value {
+        json!({"type": "tool_use", "tool_use_id": CALL})
+    }
+
+    /// The bound session's own transcript, in Droid's layout under `home`.
+    fn droid_own(home: &Path) -> PathBuf {
+        home.join(DROID_FOLDER).join(format!("{EXTERNAL}.jsonl"))
+    }
+
+    /// A hub Droid permission wait on `CALL`, from the session `header` names.
+    fn droid_wait(hub: &Hub, header: Option<&str>, payload_path: Option<&Path>) -> Delivery {
+        let mut input = json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+            "tool_use_id": CALL,
+        });
+        if let Some(path) = payload_path {
+            input["transcript_path"] = json!(path.display().to_string());
+        }
+        let mut delivery = Delivery::claude("Notification", EpochScope::Local, input);
+        delivery.source = "droid";
+        delivery.header = header.map(str::to_owned);
+        delivery
+    }
+
+    /// A hub that holds the Droid session `EXTERNAL` as `SESSION`, its transcript at `path`.
+    fn droid_hub(path: Option<&Path>) -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
+        if let Some(path) = path {
+            hub.transcript(SESSION, path)?;
+        }
+        Ok(hub)
+    }
+
+    const NOT_READ: Saw = Saw {
+        wait: None,
+        prompt: None,
+        interrupted: false,
+    };
+
+    /// droid.py:179-206: a wait whose tool call the session's transcript holds is an
+    /// approval wait.
+    #[test]
+    fn a_bound_droid_transcript_confirms_its_permission_wait() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&droid_own(&home), &[droid_call()])?;
+        let hub = droid_hub(Some(&own))?;
+        let observed = saw(&hub, &home, &droid_wait(&hub, Some(SESSION), None))?;
+        assert_eq!(
+            observed,
+            Saw {
+                wait: Some(WaitKind::Approval),
+                prompt: None,
+                interrupted: false,
+            }
+        );
+        Ok(())
+    }
+
+    /// A transcript longer than the reader's tail is read from the file's own offsets: the
+    /// tail drops the line it starts inside, so a call cut out of a longer line confirms
+    /// nothing, while a whole call line inside the tail still does.
+    #[test]
+    fn a_long_droid_transcript_is_read_from_its_own_offsets() -> Result<()> {
+        const TAIL: usize = 262_144;
+        let (_guard, home) = os_home()?;
+        let call = droid_call().to_string();
+        let shell = json!({"type": "note", "text": ""}).to_string();
+        // The tail starts exactly where `call` starts inside the first line.
+        let note = json!({"type": "note", "text": "y".repeat(TAIL - call.len() - shell.len() - 2)});
+        let cut = format!("{}{call}\n{note}\n", "x".repeat(1000));
+        // The whole call line sits inside the tail, after a first line longer than it.
+        let whole = format!("{}\n{call}\n{shell}\n", "x".repeat(TAIL));
+        let mut observed = Vec::new();
+        for text in [cut, whole] {
+            let own = droid_own(&home);
+            folder(own.parent().context("a parent folder")?)?;
+            std::fs::write(&own, text)?;
+            std::fs::set_permissions(&own, Permissions::from_mode(0o600))?;
+            let hub = droid_hub(Some(&own))?;
+            observed.push(saw(&hub, &home, &droid_wait(&hub, Some(SESSION), None))?.wait);
+        }
+        assert_eq!(observed, [None, Some(WaitKind::Approval)]);
+        Ok(())
+    }
+
+    /// A cancelled idle prompt from the session `header` names, in the turn `TURN`.
+    fn droid_idle_cancel(hub: &Hub) -> Delivery {
+        let mut delivery = droid_wait(hub, Some(SESSION), None);
+        delivery.input = json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": "Notification",
+            "notification_type": "idle_prompt",
+            "reason": "cancelled",
+            "turn_id": TURN,
+        });
+        delivery
+    }
+
+    const TURN: &str = "turn-fixture-7";
+
+    /// droid.py:207-222: a cancelled idle prompt is the user's interrupt only when the
+    /// bound session's transcript records that turn's cancellation.
+    #[test]
+    fn a_bound_droid_transcript_confirms_a_cancelled_turn() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let mut observed = Vec::new();
+        for turn in [TURN, "turn-fixture-other"] {
+            let own = transcript(
+                &droid_own(&home),
+                &[json!({"type": "turn_cancelled", "turn_id": turn})],
+            )?;
+            let hub = droid_hub(Some(&own))?;
+            observed.push(saw(&hub, &home, &droid_idle_cancel(&hub))?.interrupted);
+        }
+        assert_eq!(observed, [true, false]);
+        Ok(())
+    }
+
+    /// Every transcript here names the waiting call, yet none is the bound session's own
+    /// under the Droid folder, so the wait stays unconfirmed.
+    #[test]
+    fn a_droid_transcript_outside_the_bound_row_is_not_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let (_elsewhere_guard, elsewhere) = os_home()?;
+        let own = transcript(&droid_own(&home), &[droid_call()])?;
+        let outside = transcript(
+            &elsewhere.join(format!("{EXTERNAL}.jsonl")),
+            &[droid_call()],
+        )?;
+        let other_name = transcript(
+            &home.join(DROID_FOLDER).join("droid-external-other.jsonl"),
+            &[droid_call()],
+        )?;
+        let linked = home
+            .join(".factory/sessions/-srv-linked")
+            .join(format!("{EXTERNAL}.jsonl"));
+        folder(linked.parent().context("a parent folder")?)?;
+        symlink(&outside, &linked)?;
+        let mut wrong = Vec::new();
+        for (case, row, header, payload) in [
+            (
+                "payload path only",
+                None,
+                Some(SESSION),
+                Some(own.as_path()),
+            ),
+            ("no session header", Some(own.as_path()), None, None),
+            (
+                "row outside the root",
+                Some(outside.as_path()),
+                Some(SESSION),
+                None,
+            ),
+            (
+                "another session's name",
+                Some(other_name.as_path()),
+                Some(SESSION),
+                None,
+            ),
+            ("a linked file", Some(linked.as_path()), Some(SESSION), None),
+        ] {
+            let hub = droid_hub(row)?;
+            let observed = saw(&hub, &home, &droid_wait(&hub, header, payload))?;
+            if observed != NOT_READ {
+                wrong.push((case, observed));
+            }
+        }
+        let hub = droid_hub(Some(&own))?;
+        let unrooted = Parts {
+            droid_sessions: None,
+            ..Parts::with(&Arc::new(Watch::default()))
+        };
+        let watch = unrooted.pass.clone().context("a rule pass is bound")?;
+        let outcome = run(
+            &binding(&hub, unrooted),
+            &droid_wait(&hub, Some(SESSION), None),
+        )?;
+        ensure!(outcome.is_ok(), "{outcome:?}");
+        let observed = watch.saw.lock().ok().and_then(|mut saw| saw.take());
+        if observed != Some(NOT_READ) {
+            wrong.push(("no root bound", observed.unwrap_or(NOT_READ)));
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A node's Droid session names its own transcript on the hub's disk; a node delivery
+    /// reads nothing local.
+    #[test]
+    fn a_node_droid_delivery_reads_no_transcript() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&droid_own(&home), &[droid_call()])?;
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, NODE, "droid", NODE_PROJECT)?;
+        hub.transcript(SESSION, &own)?;
+        let mut delivery = droid_wait(&hub, Some(SESSION), None);
+        delivery.scope = node()?;
+        delivery.input["cwd"] = json!("/srv/node-app");
+        delivery.input["machine_id"] = json!(NODE);
+        assert_eq!(saw(&hub, &home, &delivery)?, NOT_READ);
+        Ok(())
+    }
+
+    /// AGY's record of the prompt the user just sent.
+    fn agy_prompt() -> Value {
+        json!({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": format!("<USER_REQUEST>\n{PROMPT}\n</USER_REQUEST>"),
+        })
+    }
+
+    fn agy_own(home: &Path) -> PathBuf {
+        home.join(".gemini/antigravity-cli/brain")
+            .join(EXTERNAL)
+            .join(AGY_LOGS)
+    }
+
+    /// A hub AGY first invocation with no prompt, from the conversation's bound session.
+    fn first_invocation(hub: &Hub, payload_path: Option<&Path>) -> Delivery {
+        let mut input = json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [hub.project_dir],
+            "machine_id": HUB,
+            "invocationNum": 0,
+        });
+        if let Some(path) = payload_path {
+            input["transcript_path"] = json!(path.display().to_string());
+        }
+        let mut delivery = Delivery::claude("PreInvocation", EpochScope::Local, input)
+            .header(SESSION)
+            .envelope(ENVELOPE);
+        delivery.source = "agy";
+        delivery
+    }
+
+    fn agy_hub(path: Option<&Path>) -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+        if let Some(path) = path {
+            hub.transcript(SESSION, path)?;
+        }
+        Ok(hub)
+    }
+
+    /// agy.py:88-96: a first invocation sent without its prompt takes the one the bound
+    /// conversation's transcript ends on.
+    #[test]
+    fn a_bound_agy_transcript_supplies_the_first_prompt() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        let hub = agy_hub(Some(&own))?;
+        let observed = saw(&hub, &home, &first_invocation(&hub, None))?;
+        assert_eq!(
+            observed,
+            Saw {
+                wait: None,
+                prompt: Some(json!(PROMPT)),
+                interrupted: false,
+            }
+        );
+        Ok(())
+    }
+
+    /// The prompt stays empty when the transcript is only named by the payload, lies
+    /// outside the brain folder, or the conversation has no row yet: the read happens before
+    /// the start pass, which is not followed by a second read (a recorded difference).
+    #[test]
+    fn an_agy_transcript_outside_the_bound_row_is_not_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let (_elsewhere_guard, elsewhere) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        let outside = transcript(&elsewhere.join(AGY_LOGS), &[agy_prompt()])?;
+        let mut wrong = Vec::new();
+        for (case, row, payload) in [
+            ("payload path only", None, Some(own.as_path())),
+            ("row outside the root", Some(outside.as_path()), None),
+        ] {
+            let hub = agy_hub(row)?;
+            let observed = saw(&hub, &home, &first_invocation(&hub, payload))?;
+            if observed != NOT_READ {
+                wrong.push((case, observed));
+            }
+        }
+        let hub = Hub::new(Some(HUB))?;
+        let observed = saw(&hub, &home, &first_invocation(&hub, Some(&own)))?;
+        if observed != NOT_READ {
+            wrong.push(("no row yet", observed));
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
+
+    /// Sets each folder from `home` down through `relative` to `mode`.
+    fn open_up(home: &Path, relative: &str, mode: u32) -> Result<()> {
+        let mut path = home.to_path_buf();
+        for part in relative.split('/') {
+            path.push(part);
+            std::fs::set_permissions(&path, Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
+
+    /// The operator's ruling (b8b65b04): AGY's brain folder is read as AGY creates it, open
+    /// to other accounts (0755 with 0755 parents, as seen on the hub).
+    #[test]
+    fn an_agy_brain_folder_others_can_read_is_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        open_up(&home, ".gemini/antigravity-cli/brain", 0o755)?;
+        let hub = agy_hub(Some(&own))?;
+        let observed = saw(&hub, &home, &first_invocation(&hub, None))?;
+        assert_eq!(observed.prompt, Some(json!(PROMPT)));
+        Ok(())
+    }
+
+    /// Others may read AGY's brain folder, never write it. A writable one is refused in
+    /// place, even under private parents: AGY's hold never climbs to a parent.
+    #[test]
+    fn an_agy_brain_folder_others_can_write_is_not_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        let mut read = Vec::new();
+        for mode in [0o775, 0o757] {
+            open_up(&home, ".gemini/antigravity-cli", 0o700)?;
+            std::fs::set_permissions(
+                home.join(".gemini/antigravity-cli/brain"),
+                Permissions::from_mode(mode),
+            )?;
+            let hub = agy_hub(Some(&own))?;
+            let observed = saw(&hub, &home, &first_invocation(&hub, None))?;
+            read.push((mode, observed.prompt.is_some()));
+        }
+        assert_eq!(read, [(0o775, false), (0o757, false)]);
+        Ok(())
+    }
+
+    /// Droid keeps the private hold: a sessions folder others can read is still read through
+    /// its private parent, and is refused once that parent is open too.
+    #[test]
+    fn droid_keeps_the_private_hold_and_its_parent_climb() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&droid_own(&home), &[droid_call()])?;
+        let mut observed = Vec::new();
+        for (factory, sessions) in [(0o700, 0o755), (0o755, 0o755)] {
+            open_up(&home, ".factory", factory)?;
+            std::fs::set_permissions(
+                home.join(".factory/sessions"),
+                Permissions::from_mode(sessions),
+            )?;
+            let hub = droid_hub(Some(&own))?;
+            observed.push(saw(&hub, &home, &droid_wait(&hub, Some(SESSION), None))?.wait);
+        }
+        assert_eq!(observed, [Some(WaitKind::Approval), None]);
+        Ok(())
+    }
 }
