@@ -481,10 +481,10 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             // An unbound daemon-owned call reads no machines row (compat.py:488).
             ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::Unbound { .. },
             } => return true,
             ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Bound { user_id },
+                launcher: LauncherScope::Bound { user_id, .. },
             } => user_id.as_deref(),
         };
         let Some(user) = user else {

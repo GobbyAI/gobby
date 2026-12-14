@@ -478,7 +478,7 @@ fn send_keys_refuses_a_bound_caller_without_a_user_or_machine_row() -> Result<()
         "",
         |context| {
             context.caller = Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Bound { user_id: None },
+                launcher: LauncherScope::bound(None),
             });
         },
     )?;
@@ -514,7 +514,7 @@ fn send_keys_skips_ownership_for_an_unbound_daemon_caller() -> Result<()> {
         "",
         |context| {
             context.caller = Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::unbound(),
             });
         },
     )?
@@ -711,7 +711,7 @@ fn terminate_terminal_runs_a_sessionless_daemon_call_as_the_operator() -> Result
         "",
         |context| {
             context.caller = Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::unbound(),
             });
             context.session_id = None;
             context.project_id = None;

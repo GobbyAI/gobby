@@ -13,18 +13,25 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use gobby_core::admission::{
     Admission, AgentClaims, Caller, Confinement, DispatchAuthority, InProcessDispatch,
-    InProcessDispatchError, LauncherScope,
+    InProcessDispatchError, LauncherScope, RUN_LINEAGE_DEPTH_LIMIT, verify_run_fact,
 };
+use gobby_core::grant::MANAGED_EXECUTION_HEADER;
 use gobby_core::mcp::{
     ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer,
+    VerifiedRunFact,
 };
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_core::schema::SchemaRunner;
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
 
 use super::{BoundDispatch, NativeDispatch, bind_daemon_owned, bind_verified_dispatch};
 use crate::front_door::admission::browser::{
@@ -985,7 +992,7 @@ async fn dispatch_matches_all_five_callers_and_refuses_absence() {
             .last()
             .and_then(|call| call.caller.clone()),
         Some(ToolCaller::DaemonOwned {
-            launcher: LauncherScope::Unbound
+            launcher: LauncherScope::unbound()
         }),
         "the daemon-owned caller"
     );
@@ -1338,6 +1345,435 @@ async fn a_dispatched_reply_must_name_the_call_as_it_ran() {
         );
         assert_eq!(received(&fixture.inbox).len(), 1, "{case}: one request");
     }
+}
+
+/// An isolated run database on the test hub, with the schema applied and two projects.
+struct Hub {
+    client: tokio_postgres::Client,
+    run: RunDatabase,
+    project: Uuid,
+    other_project: Uuid,
+}
+
+impl Hub {
+    /// The hub, or `None` when `DATABASE_URL` is unset.
+    #[allow(
+        clippy::print_stderr,
+        reason = "isolated database tests report when DATABASE_URL is unset"
+    )]
+    async fn open() -> Option<Self> {
+        let url = match database_url_for_tests() {
+            Ok(url) => url,
+            Err(DbUrlError::Unset) => {
+                eprintln!("skipped: DATABASE_URL is not set");
+                return None;
+            }
+            Err(error) => panic!("DATABASE_URL must name the isolated test hub: {error}"),
+        };
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+            .expect("the test hub guard admits the URL");
+        let run = tokio::task::spawn_blocking(move || {
+            let run = start_run_database(&guard).expect("a run database");
+            let mut connection =
+                connect_readwrite_without_grant(run.url()).expect("a schema connection");
+            SchemaRunner::new(&mut connection, "public")
+                .and_then(|mut runner| runner.apply())
+                .expect("the schema applies");
+            run
+        })
+        .await
+        .expect("the run database task");
+        let (client, io) = tokio_postgres::connect(run.url(), tokio_postgres::NoTls)
+            .await
+            .expect("a hub connection");
+        tokio::spawn(async move { io.await.expect("isolated run-fact test connection") });
+        let (project, other_project) = (Uuid::new_v4(), Uuid::new_v4());
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, 'run-fact'), ($2, 'run-fact-foreign')",
+                &[&project, &other_project],
+            )
+            .await
+            .expect("project rows");
+        Some(Self {
+            client,
+            run,
+            project,
+            other_project,
+        })
+    }
+
+    fn url(&self) -> &str {
+        self.run.url()
+    }
+}
+
+/// A pool over the isolated run database `url` names.
+fn hub_pool(url: &str) -> Pool {
+    Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-run-fact-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("a lazy pool builds without connecting")
+}
+
+/// Inserts a running execution `id` of `project` with persisted parent `parent`.
+async fn execution(db: &tokio_postgres::Client, id: Uuid, parent: Option<Uuid>, project: Uuid) {
+    db.execute(
+        "INSERT INTO pipeline_executions (id, project_id, pipeline_name, status, parent_execution_id)
+         VALUES ($1, $2, 'run-fact-fixture', 'running', $3)",
+        &[&id, &project, &parent],
+    )
+    .await
+    .expect("execution row");
+}
+
+/// Inserts a step row for definition step `step_id` on `execution`, in `status`.
+async fn step(db: &tokio_postgres::Client, execution: Uuid, step_id: &str, status: &str) -> i64 {
+    db.query_one(
+        "INSERT INTO step_executions (execution_id, step_id, status)
+         VALUES ($1, $2, $3) RETURNING id::int8",
+        &[&execution, &step_id, &status],
+    )
+    .await
+    .expect("step row")
+    .get(0)
+}
+
+type FactFields = (String, Option<String>, String, String, i64, String);
+
+fn fields(fact: &VerifiedRunFact) -> FactFields {
+    (
+        fact.run_id().to_owned(),
+        fact.parent_execution_id().map(str::to_owned),
+        fact.root_execution_id().to_owned(),
+        fact.project_id().to_owned(),
+        fact.step_row_id(),
+        fact.step_id().to_owned(),
+    )
+}
+
+fn owned_authority(execution: &str, launcher: LauncherScope) -> DaemonOwnedAuthority {
+    let caller = Caller::DaemonOwned {
+        pipeline_execution_id: Some(execution.into()),
+        launcher,
+    };
+    DaemonOwnedAuthority::from_caller(&caller).expect("a daemon-owned caller has authority")
+}
+
+fn wire_text(execution: &str, launcher: LauncherScope) -> String {
+    serde_json::to_string(&owned_authority(execution, launcher).to_wire()).expect("wire text")
+}
+
+/// The legacy wire of the existing fixtures, for execution `execution`.
+fn legacy_wire(execution: &str, launcher_bound: bool) -> String {
+    serde_json::to_string(&json!({
+        "class": "daemon_owned",
+        "pipeline_execution_id": execution,
+        "launcher_bound": launcher_bound,
+        "launcher_user_id": null,
+    }))
+    .expect("wire text")
+}
+
+/// The fact the newest recorded call carried, after checking that the call was recorded.
+fn carried_fact(fixture: &Fixture, recorded: usize, case: &str) -> Option<VerifiedRunFact> {
+    let calls = seen(&fixture.seen);
+    assert_eq!(
+        calls.len(),
+        recorded,
+        "{case}: the call reached the handler"
+    );
+    calls.last().and_then(|call| match &call.caller {
+        Some(ToolCaller::DaemonOwned { launcher }) => launcher.run_fact().cloned(),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn only_the_trusted_pipeline_binding_carries_step_provenance() {
+    let fixture = Fixture::new().await;
+
+    // A bearer claiming the run, the managed-execution header and an argument naming the run
+    // establish nothing: the caller stays an agent and no context fact appears.
+    let claimed = "5e000000-0000-4000-8000-0000000000c1";
+    let mut claims = session_claims("agent_run", Some(claimed));
+    claims.managed_execution_id = Some(claimed.into());
+    let mut parts = admitted(&Caller::Agent(claims));
+    parts
+        .headers
+        .insert(MANAGED_EXECUTION_HEADER, HeaderValue::from_static(claimed));
+    let scope = scope_for(&parts, &fixture.db).await;
+    let bound = match bind_verified_dispatch(&parts, &scope) {
+        Ok(bound) => bound,
+        Err(error) => panic!("the bearer mints a receipt, got {error:?}"),
+    };
+    let result = fixture
+        .call(INNER, "record", json!({"note": claimed}), bound.authority())
+        .await;
+    assert!(result.is_ok(), "bearer dispatch: {result:?}");
+    let last = seen(&fixture.seen)
+        .last()
+        .cloned()
+        .expect("the bearer call ran");
+    assert!(
+        matches!(last.caller, Some(ToolCaller::Agent { .. })),
+        "a bearer never becomes daemon-owned: {:?}",
+        last.caller
+    );
+    assert_eq!(
+        last.agent_run_id, None,
+        "the claimed run is no context fact"
+    );
+
+    // The legacy wire stays byte-identical to the existing fixtures.
+    assert_eq!(
+        wire_text(claimed, LauncherScope::unbound()),
+        legacy_wire(claimed, false),
+        "unbound wire"
+    );
+    assert_eq!(
+        wire_text(claimed, LauncherScope::bound(None)),
+        legacy_wire(claimed, true),
+        "bound-null wire"
+    );
+
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let db = &hub.client;
+    let pool = hub_pool(hub.url());
+    let project = hub.project;
+    let (root, parent, child, other) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    execution(db, root, None, project).await;
+    execution(db, parent, Some(root), project).await;
+    execution(db, child, Some(parent), project).await;
+    execution(db, other, None, project).await;
+    let invoking = step(db, child, "invoke-tool", "running").await;
+
+    // The committed same-project lineage verifies into the whole unbound fact.
+    let verified = verify_run_fact(&pool, &child.to_string(), invoking, &project.to_string())
+        .await
+        .expect("the hub read succeeds");
+    assert_eq!(
+        verified.as_ref().map(fields),
+        Some((
+            child.to_string(),
+            Some(parent.to_string()),
+            root.to_string(),
+            project.to_string(),
+            invoking,
+            "invoke-tool".to_owned(),
+        )),
+        "the whole unbound fact"
+    );
+    let Some(fact) = verified else {
+        unreachable!("the fact was just checked present");
+    };
+
+    // An unbound launch carries it through native dispatch and nested redispatch, intact.
+    let launcher = LauncherScope::unbound().with_run_fact(fact.clone());
+    assert_eq!(
+        launcher.run_fact(),
+        Some(&fact),
+        "the launch holds the fact"
+    );
+    let scope = AuthorizedScope::new(
+        EffectAuthority::daemon_owned(owned_authority(&child.to_string(), launcher)),
+        Some(SESSION.into()),
+        Some(project.to_string()),
+        Some(project.to_string()),
+    );
+    let owned = match bind_daemon_owned(scope) {
+        Ok(bound) => bound,
+        Err(error) => panic!("daemon-owned execution must mint, got {error:?}"),
+    };
+    let before = seen(&fixture.seen).len();
+    let named = json!({"note": other.to_string()});
+    let direct = fixture
+        .call(INNER, "record", named.clone(), owned.authority())
+        .await;
+    assert!(direct.is_ok(), "direct dispatch: {direct:?}");
+    assert_eq!(
+        carried_fact(&fixture, before + 1, "direct"),
+        Some(fact.clone()),
+        "native dispatch carries the fact"
+    );
+    let nested = fixture.call(OUTER, "relay", named, owned.authority()).await;
+    assert!(
+        matches!(&nested, Ok(value) if value.get("nested").is_some()),
+        "nested dispatch: {nested:?}"
+    );
+    assert_eq!(
+        carried_fact(&fixture, before + 2, "nested"),
+        Some(fact.clone()),
+        "redispatch keeps the fact"
+    );
+
+    // A bound launch, here bound with no user, carries the same fact through native dispatch.
+    let bound_launcher = LauncherScope::bound(None).with_run_fact(fact.clone());
+    assert_eq!(
+        bound_launcher.run_fact(),
+        Some(&fact),
+        "the bound launch holds the fact"
+    );
+    let scope = AuthorizedScope::new(
+        EffectAuthority::daemon_owned(owned_authority(&child.to_string(), bound_launcher)),
+        Some(SESSION.into()),
+        Some(project.to_string()),
+        Some(project.to_string()),
+    );
+    let bound_owned = match bind_daemon_owned(scope) {
+        Ok(bound) => bound,
+        Err(error) => panic!("bound daemon-owned execution must mint, got {error:?}"),
+    };
+    let bound_call = fixture
+        .call(INNER, "record", json!({}), bound_owned.authority())
+        .await;
+    assert!(bound_call.is_ok(), "bound dispatch: {bound_call:?}");
+    assert_eq!(
+        carried_fact(&fixture, before + 3, "bound"),
+        Some(fact.clone()),
+        "a bound launch carries the fact"
+    );
+
+    // No other state verifies. A missing ancestor cannot be committed: the parent column is a
+    // foreign key.
+    let completed = step(db, child, "completed-tool", "completed").await;
+    let pending = step(db, child, "pending-tool", "pending").await;
+    let elsewhere = step(db, other, "invoke-tool", "running").await;
+    let (foreign_root, foreign_child) = (Uuid::new_v4(), Uuid::new_v4());
+    execution(db, foreign_root, None, hub.other_project).await;
+    execution(db, foreign_child, Some(foreign_root), project).await;
+    let foreign_step = step(db, foreign_child, "invoke-tool", "running").await;
+    let (cycle_a, cycle_b) = (Uuid::new_v4(), Uuid::new_v4());
+    execution(db, cycle_a, None, project).await;
+    execution(db, cycle_b, Some(cycle_a), project).await;
+    db.execute(
+        "UPDATE pipeline_executions SET parent_execution_id = $2 WHERE id = $1",
+        &[&cycle_a, &cycle_b],
+    )
+    .await
+    .expect("close the cycle");
+    let cycle_step = step(db, cycle_b, "invoke-tool", "running").await;
+    let project_text = project.to_string();
+    for (case, run, step_row, scope_project) in [
+        (
+            "argument-named run",
+            other.to_string(),
+            invoking,
+            project_text.clone(),
+        ),
+        (
+            "another run's step",
+            child.to_string(),
+            elsewhere,
+            project_text.clone(),
+        ),
+        (
+            "missing step row",
+            child.to_string(),
+            invoking + 1_000_000,
+            project_text.clone(),
+        ),
+        (
+            "completed step",
+            child.to_string(),
+            completed,
+            project_text.clone(),
+        ),
+        (
+            "pending step",
+            child.to_string(),
+            pending,
+            project_text.clone(),
+        ),
+        (
+            "foreign project",
+            child.to_string(),
+            invoking,
+            hub.other_project.to_string(),
+        ),
+        (
+            "foreign ancestor",
+            foreign_child.to_string(),
+            foreign_step,
+            project_text.clone(),
+        ),
+        (
+            "cyclic lineage",
+            cycle_b.to_string(),
+            cycle_step,
+            project_text.clone(),
+        ),
+        (
+            "malformed run",
+            "not-a-uuid".to_owned(),
+            invoking,
+            project_text.clone(),
+        ),
+        (
+            "malformed project",
+            child.to_string(),
+            invoking,
+            "not-a-uuid".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            verify_run_fact(&pool, &run, step_row, &scope_project)
+                .await
+                .expect("the hub read succeeds"),
+            None,
+            "{case}"
+        );
+    }
+
+    // The depth limit counts the run and its ancestors: at the limit the lineage verifies,
+    // one past it nothing does.
+    for (length, verifies) in [
+        (RUN_LINEAGE_DEPTH_LIMIT, true),
+        (RUN_LINEAGE_DEPTH_LIMIT + 1, false),
+    ] {
+        let chain: Vec<Uuid> = (0..length).map(|_| Uuid::new_v4()).collect();
+        let mut up = None;
+        for id in &chain {
+            execution(db, *id, up, project).await;
+            up = Some(*id);
+        }
+        let deepest = chain[length - 1];
+        let row = step(db, deepest, "invoke-tool", "running").await;
+        let fact = verify_run_fact(&pool, &deepest.to_string(), row, &project_text)
+            .await
+            .expect("the hub read succeeds");
+        assert_eq!(
+            fact.as_ref()
+                .map(|fact| fact.root_execution_id().to_owned()),
+            verifies.then(|| chain[0].to_string()),
+            "a lineage of {length} executions"
+        );
+    }
+
+    // The fact never reaches the wire.
+    let run = child.to_string();
+    assert_eq!(
+        wire_text(&run, LauncherScope::unbound().with_run_fact(fact.clone())),
+        legacy_wire(&run, false),
+        "unbound wire with the fact"
+    );
+    assert_eq!(
+        wire_text(&run, LauncherScope::bound(None).with_run_fact(fact)),
+        legacy_wire(&run, true),
+        "bound-null wire with the fact"
+    );
 }
 
 #[path = "route_tests.rs"]
