@@ -49,9 +49,10 @@ fn path_scope_vectors_equal() {
         "../../../../tests/contracts/rules/normalize_vectors.json"
     ))
     .expect("valid Python normalization oracle");
-    let rows: Vec<_> = fixture["vectors"]
+    let vectors = fixture["vectors"]
         .as_array()
-        .expect("normalization vectors array")
+        .expect("normalization vectors array");
+    let rows: Vec<_> = vectors
         .iter()
         .filter(|row| {
             row["entry"] == "gobby.hooks._path_scope.apply_path_scope_metadata"
@@ -64,6 +65,16 @@ fn path_scope_vectors_equal() {
     for row in rows {
         assert_eq!(run(&row["input"]), row["expect"], "{}", row["id"]);
     }
+    let id = "contrast-_path_scope.apply_path_scope_metadata";
+    let contrast = vectors.iter().find(|row| row["id"] == id).expect(id);
+    // The oracle records no return value or argument mutation. The probe returns the
+    // metadata argument after the call, so equality proves the argument stayed intact.
+    assert_eq!(contrast["expect"], Value::Null, "{id}");
+    assert_eq!(
+        run(&contrast["input"]),
+        contrast["input"]["args"][1],
+        "{id}"
+    );
 }
 
 #[test]

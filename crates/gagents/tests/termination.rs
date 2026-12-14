@@ -5,10 +5,12 @@ use gobby_agents::capture::{
     CapturedOutput, EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure,
     StoppedTerminal, capture_then_stop, terminate_run,
 };
+use gobby_agents::completion_wait::{CompletionWaiter, DurableCompletion};
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::retry::{
     TerminationCandidate, TerminationRetry, retry_termination, termination_candidates,
 };
+use gobby_agents::run_outcome::{RunOutcomes, get_run_outcome};
 use gobby_agents::runs::{
     RunReadError, RunStatus, TerminalAction,
     completion::{
@@ -4181,4 +4183,328 @@ fn a_queued_run_is_neither_ended_nor_handed_off() {
     }
     assert!(terminal.effects().is_empty());
     assert_eq!(after, before);
+}
+
+/// The rival does not wait for a lock, so a row still locked during an effect fails its write.
+#[test]
+fn serial_worker_entered_after_agent_and_session_locks_release() {
+    for effect in ["capture", "stop"] {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, "running", None);
+        let terminal = FakeTerminal::live().meanwhile(
+            &fixture,
+            effect,
+            format!(
+                "WITH run AS (
+                     SELECT child_session_id FROM agent_runs WHERE id = '{RUN}' FOR UPDATE NOWAIT
+                 ), child AS (
+                     SELECT id FROM sessions WHERE id = (SELECT child_session_id FROM run)
+                     FOR UPDATE NOWAIT
+                 )
+                 UPDATE sessions SET summary_markdown = '{effect}' FROM child WHERE sessions.id = child.id"
+            ),
+        );
+        let outcome = terminate(&fixture, &terminal, &termination(RUN, TerminalAction::Fail));
+        let session = fixture.stored(SESSION_ROW, session_for(RUN));
+        fixture.teardown();
+        assert_done(
+            &outcome,
+            &EndedRun {
+                status: RunStatus::Error,
+                ended_here: true,
+                effect: StopEffect::Killed,
+            },
+        );
+        assert_eq!(terminal.effects(), ["capture", "stop"], "{effect}");
+        assert_eq!(session["summary_markdown"], json!(effect));
+    }
+}
+
+fn run_outcomes(fixture: &Fixture, run_ids: &[Uuid]) -> Vec<DurableCompletion> {
+    runtime().block_on(async {
+        let pool = fixture.pool("gobby-gdaemon-run-outcome");
+        let mut outcomes = Vec::new();
+        for run_id in run_ids {
+            outcomes.push(
+                get_run_outcome(&pool, *run_id)
+                    .await
+                    .expect("read the run's outcome"),
+            );
+        }
+        outcomes
+    })
+}
+
+/// Python's waiters get `notify_result` (`src/gobby/agents/run_completion.py:184-199`). The row
+/// keeps it, because the dirty paths are stored nowhere else.
+#[test]
+fn a_structured_ending_stores_its_waiters_result() {
+    let fixture = Fixture::new();
+    let dirty = paths(&["src/left.py"]);
+    let [second, third, fourth] = [402, 403, 404].map(Uuid::from_u128);
+    let cases = [
+        (
+            RUN,
+            ExitFacts {
+                dirty_paths: Some(&dirty),
+                signoff: Some("approved with notes"),
+                ..ExitFacts::default()
+            },
+            "NULL",
+            json!({"completion": {
+                "status": "incomplete",
+                "run_id": RUN.to_string(),
+                "dirty_paths": ["src/left.py"],
+                "remediation": REMEDIATION,
+                "signoff_message": "approved with notes",
+            }}),
+        ),
+        (
+            second,
+            ExitFacts {
+                early_exit_step: Some("review"),
+                dirty_paths: Some(&dirty),
+                ..ExitFacts::default()
+            },
+            "'null'",
+            json!({"completion": {
+                "status": "incomplete",
+                "run_id": second.to_string(),
+                "dirty_paths": ["src/left.py"],
+                "terminal_reason": "early_exit",
+                "incomplete_step": "review",
+            }}),
+        ),
+        (
+            third,
+            ExitFacts {
+                blocker_handed_off: true,
+                ..ExitFacts::default()
+            },
+            r#"'{"synthetic": true}'"#,
+            json!({"synthetic": true, "completion": {
+                "status": "blocked",
+                "run_id": third.to_string(),
+                "dirty_paths": null,
+                "terminal_reason": "task_blocker",
+            }}),
+        ),
+        (
+            fourth,
+            clean_exit(fourth).0,
+            r#"'{"sandbox": {}}'"#,
+            json!({
+                "sandbox": {"violation_count": 0, "violation_count_truncated": false},
+                "completion": {
+                    "status": "success",
+                    "run_id": fourth.to_string(),
+                    "dirty_paths": [],
+                },
+            }),
+        ),
+    ];
+    let mut actual = Vec::new();
+    for (run_id, facts, metadata, expected) in cases {
+        fixture.seed_run(run_id, "running", None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET resume_metadata_json = {metadata} WHERE id = '{run_id}'"
+        ));
+        let (outcome, _) =
+            end_structured(&fixture, None, &structured(run_id, facts), [false, false]);
+        actual.push((outcome, stored_run(&fixture, run_id), expected));
+    }
+    fixture.teardown();
+    for (outcome, run, expected) in actual {
+        assert_done(
+            &outcome,
+            &EndedRun {
+                effect: StopEffect::AlreadyAbsent,
+                ..ENDED_HERE
+            },
+        );
+        assert_eq!(run["resume_metadata_json"], expected);
+    }
+}
+
+/// A wait that reads the row must not take unfinished work for a success.
+#[test]
+fn a_wait_gets_the_result_its_runs_ending_stored() {
+    let fixture = Fixture::new();
+    let dirty = paths(&["src/left.py"]);
+    fixture.seed_run(RUN, "running", None);
+    let facts = ExitFacts {
+        dirty_paths: Some(&dirty),
+        ..ExitFacts::default()
+    };
+    let (outcome, _) = end_structured(&fixture, None, &structured(RUN, facts), [false, false]);
+    let wait = || {
+        runtime().block_on(async {
+            let pool = fixture.pool("gobby-gdaemon-run-outcome-wait");
+            CompletionWaiter::default()
+                .wait(RUN, Some(Duration::from_secs(4)), &RunOutcomes(&pool))
+                .await
+        })
+    };
+    let ended = wait();
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET status = 'timeout', error = 'later synthetic error'
+         WHERE id = '{RUN}'"
+    ));
+    let replaced = wait();
+    fixture.teardown();
+    assert_done(
+        &outcome,
+        &EndedRun {
+            effect: StopEffect::AlreadyAbsent,
+            ..ENDED_HERE
+        },
+    );
+    let mut expected = json!({
+        "status": "incomplete",
+        "run_id": RUN.to_string(),
+        "dirty_paths": ["src/left.py"],
+        "remediation": REMEDIATION,
+    });
+    assert_eq!(ended, Ok(expected.clone()));
+    expected["status"] = json!("timeout");
+    expected["error"] = json!("later synthetic error");
+    assert_eq!(replaced, Ok(expected));
+}
+
+/// Python merges its own keys into the same column after a run ends
+/// (`src/gobby/storage/agents/_runtime.py:98-106`).
+#[test]
+fn a_later_metadata_merge_keeps_the_stored_result() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let (outcome, _) = end_structured(
+        &fixture,
+        None,
+        &structured(RUN, clean_exit(RUN).0),
+        [false, false],
+    );
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs
+         SET resume_metadata_json =
+                 COALESCE(resume_metadata_json, '{{}}'::jsonb) || '{{\"synthetic\": 1}}'::jsonb
+         WHERE id = '{RUN}'"
+    ));
+    let run = stored_run(&fixture, RUN);
+    let outcomes = run_outcomes(&fixture, &[RUN]);
+    fixture.teardown();
+    assert_done(
+        &outcome,
+        &EndedRun {
+            effect: StopEffect::AlreadyAbsent,
+            ..ENDED_HERE
+        },
+    );
+    let result = json!({
+        "status": "success",
+        "run_id": RUN.to_string(),
+        "dirty_paths": [],
+    });
+    assert_eq!(
+        run["resume_metadata_json"],
+        json!({"synthetic": 1, "completion": result})
+    );
+    assert_eq!(outcomes, [DurableCompletion::Settled(result)]);
+}
+
+/// A run that ended another way has no stored result, so its row answers: Python maps the reason
+/// in `agent_exit_public_status` (`src/gobby/agents/run_completion.py:156-171`).
+#[test]
+fn a_run_without_a_stored_result_answers_from_its_row() {
+    let fixture = Fixture::new();
+    let copied = format!(r#"{{"completion": {{"status": "blocked", "run_id": "{PARENT}"}}}}"#);
+    let requested = r#"{"daemon_stop_orphan_reap_requested_at": "2026-01-01"}"#;
+    let cases = [
+        ("queued", "", "", None),
+        ("pending", "", "", None),
+        ("running", "", "", None),
+        ("cancelled", "daemon_stop", "", None),
+        ("cancelled", "daemon_stop", requested, Some("cancelled")),
+        ("cancelled", "", "", Some("cancelled")),
+        ("error", "", "", Some("error")),
+        ("timeout", "", "", Some("timeout")),
+        ("success", "", "", Some("success")),
+        ("success", "task_blocker", "", Some("blocked")),
+        ("success", "early_exit", "", Some("incomplete")),
+        ("success", "task_completed", "", Some("success")),
+        // A resumed run starts with a copy of the original's metadata.
+        ("success", "", &copied, Some("success")),
+    ];
+    let mut run_ids = Vec::new();
+    for (id, (status, reason, metadata, _)) in (RUN.as_u128()..).zip(cases) {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, status, None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET terminal_reason = NULLIF('{reason}', ''),
+                 resume_metadata_json = NULLIF('{metadata}', '')::jsonb
+             WHERE id = '{run_id}'"
+        ));
+        run_ids.push(run_id);
+    }
+    let missing = Uuid::from_u128(999);
+    run_ids.push(missing);
+    let mut outcomes = run_outcomes(&fixture, &run_ids);
+    fixture.teardown();
+    assert_eq!(outcomes.pop(), Some(DurableCompletion::Missing));
+    for ((outcome, run_id), (status, reason, metadata, answer)) in
+        outcomes.into_iter().zip(run_ids).zip(cases)
+    {
+        let expected = answer.map_or(DurableCompletion::Pending, |answer| {
+            let mut result = json!({"status": answer, "run_id": run_id.to_string()});
+            if status != "success" {
+                result["error"] = json!("prior synthetic error");
+            }
+            DurableCompletion::Settled(result)
+        });
+        assert_eq!(outcome, expected, "{status} {reason} {metadata}");
+    }
+}
+
+#[test]
+fn a_structured_ending_replaces_metadata_python_cannot_read() {
+    let result = json!({
+        "status": "success",
+        "run_id": RUN.to_string(),
+        "dirty_paths": [],
+    });
+    for (stored, kept) in [
+        ("'[1]'", json!({})),
+        ("'7'", json!({})),
+        ("to_jsonb('{\"kept\": 1}'::text)", json!({"kept": 1})),
+        ("to_jsonb('{\"lost\": \"\\u0000\"}'::text)", json!({})),
+    ] {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, "running", None);
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET resume_metadata_json = {stored}::jsonb WHERE id = '{RUN}'"
+        ));
+        let (outcome, _) = end_structured(
+            &fixture,
+            None,
+            &structured(RUN, clean_exit(RUN).0),
+            [false, false],
+        );
+        let run = stored_run(&fixture, RUN);
+        let outcomes = run_outcomes(&fixture, &[RUN]);
+        fixture.teardown();
+        assert_done(
+            &outcome,
+            &EndedRun {
+                effect: StopEffect::AlreadyAbsent,
+                ..ENDED_HERE
+            },
+        );
+        let mut expected = kept;
+        expected["completion"] = result.clone();
+        assert_eq!(run["resume_metadata_json"], expected, "{stored}");
+        assert_eq!(
+            outcomes,
+            [DurableCompletion::Settled(result.clone())],
+            "{stored}"
+        );
+    }
 }

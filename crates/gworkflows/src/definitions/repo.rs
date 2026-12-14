@@ -10,6 +10,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 
 use gobby_core::postgres_pool::Pool;
 use serde_json::Value;
@@ -68,11 +69,11 @@ pub trait RuleDefinitionSource {
 
 /// The hub-backed rule source.
 pub struct RuleRepository {
-    pool: Pool,
+    pool: Arc<Pool>,
 }
 
 impl RuleRepository {
-    pub fn new(pool: Pool) -> Self {
+    pub fn new(pool: Arc<Pool>) -> Self {
         Self { pool }
     }
 
@@ -159,7 +160,9 @@ impl RuleDefinitionSource for RuleRepository {
 /// Python's pool hands an array on as JSON text and a scalar as its value
 /// (src/gobby/storage/hub/postgres_pool.py:703-707), so a JSON string holding list text also
 /// reads as that list.
-fn decode_tags(text: Option<String>) -> Vec<String> {
+/// Floats, integers wider than 64 bits, and nested containers may render differently
+/// from Python's `str()`.
+pub fn decode_tags(text: Option<String>) -> Vec<String> {
     let items = match text.and_then(|text| serde_json::from_str(&text).ok()) {
         Some(Value::Array(items)) => items,
         Some(Value::String(inner)) => match serde_json::from_str(&inner) {

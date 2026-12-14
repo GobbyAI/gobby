@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_ag1_evaluate_spawn_missing",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-agents:evaluate_spawn",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "evaluate_spawn",
+    "arguments": {
+      "agent": "synthetic-missing-agent"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-open-recipient"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

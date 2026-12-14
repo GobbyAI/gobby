@@ -35,6 +35,8 @@ pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FAMILY_DIR = REPO_ROOT / "tests" / "contracts" / "family_policy"
+V3_DIR = REPO_ROOT / "tests" / "contracts" / "v3"
+SPAWN_SEND = ("gobby-agents", "spawn_agent")
 FAMILIES = ("sessions_http", "sessions_mcp", "agents_http", "agents_mcp", "worktrees")
 FAMILY_KEYS = {"family", "cannot_record", "admits", "routes", "tools"}
 # The synthetic recipient definitions the agents MCP family sends between; they are case data,
@@ -483,12 +485,28 @@ def test_tool_inventory_holds_the_registrations_and_no_spawn_send() -> None:
     assert _block_tools(worktree_family, "worktrees") == worktrees, "the worktree tools differ"
     clones = {("gobby-clones", tool) for tool in CLONE_TOOLS}
     assert _block_tools(worktree_family, "clones") == clones, "the clone tools differ"
-    listed = {
-        (entry["server"], entry["tool"])
-        for entries in _effective()["tools"].values()
-        for entry in entries
-    }
-    assert ("gobby-agents", "spawn_agent") not in listed, "an H family lists a spawn_agent send"
+    spawn_blocks = [
+        block
+        for block, entries in _effective()["tools"].items()
+        if any((entry["server"], entry["tool"]) == SPAWN_SEND for entry in entries)
+    ]
+    assert spawn_blocks == ["agents_mcp.agents"], (
+        "only the agents MCP family lists spawn_agent, and only for its recorded refusal"
+    )
+
+
+def test_every_recorded_spawn_agent_send_is_a_refusal() -> None:
+    sends = []
+    for path in sorted(V3_DIR.glob("*.json")):
+        case = json.loads(path.read_text())
+        invocation = case.get("invocation") if isinstance(case, dict) else None
+        if not isinstance(invocation, dict):
+            continue
+        if (invocation.get("server"), invocation.get("tool")) == SPAWN_SEND:
+            sends.append(case)
+    assert sends, "no recorded case sends spawn_agent, so the agents MCP listing is stale"
+    launched = [case["name"] for case in sends if case["response"].get("success") is not False]
+    assert launched == [], f"a recorded spawn_agent send is not a refusal: {launched}"
 
 
 def test_matrix_cells_over_the_inventory_have_the_ruled_counts_and_unique_names() -> None:

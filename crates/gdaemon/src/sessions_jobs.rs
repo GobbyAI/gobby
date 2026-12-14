@@ -1,5 +1,7 @@
-//! The owned session expiry steps as native steps of the hourly expiry pass. Nothing binds
-//! them yet, so Python stays their only owner.
+//! The owned session expiry steps as native steps of the hourly expiry pass. `NATIVE_STEPS`
+//! binds five of them, as one cohort, on a hub or standalone lease whose sessions family is
+//! Native; otherwise Python stays their owner. `expired-session-variables` is never bound:
+//! Python's `expired-session-state` runs that delete with the pending-interaction update.
 
 use std::io;
 use std::path::PathBuf;
@@ -12,6 +14,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::expiry::{HandoffCandidate, ReleasedTerminals};
 use gobby_sessions::jobs::{ExpirySettings, ExpiryStep, run_expiry_step};
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::status_sink;
 use gobby_terminals::session_links::{HandoffTerminal, released_handoff_sessions};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -26,18 +29,7 @@ pub fn expiry_steps(
     config: &watch::Receiver<ConfigEpoch>,
     sink: &StatusSink,
 ) -> io::Result<Vec<(SegmentSpec, Arc<dyn NativeStep>)>> {
-    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
-        .map_err(io::Error::other)?
-        .active;
-    if context.fence.is_none() {
-        pool.revoke_fence();
-    }
-    let pass = Arc::new(Pass {
-        pool,
-        config: config.clone(),
-        home: context.home.to_owned(),
-        sink: Arc::clone(sink),
-    });
+    let pass = pass(context, config.clone(), Arc::clone(sink))?;
     Ok(ExpiryStep::ALL
         .into_iter()
         .map(|step| {
@@ -53,6 +45,65 @@ pub fn expiry_steps(
             (segment, Arc::new(native) as Arc<dyn NativeStep>)
         })
         .collect())
+}
+
+/// The bound steps' (group, step) keys: all of them bind, or Python keeps every one.
+pub const EXPIRY_COHORT: &[(&str, &str)] = &[
+    ("session-expire", "idle-inactive-sessions"),
+    ("session-expire", "expire-orphaned-handoffs"),
+    ("session-expire", "expire-stale-sessions"),
+    ("session-expire", "expire-empty-sessions"),
+    ("session-expire", "prune-empty-sessions"),
+];
+
+pub fn idle_inactive(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    owned(context, ExpiryStep::IdleInactive)
+}
+
+pub fn orphaned_handoffs(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    owned(context, ExpiryStep::OrphanedHandoffs)
+}
+
+pub fn stale_sessions(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    owned(context, ExpiryStep::StaleSessions)
+}
+
+pub fn empty_sessions(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    owned(context, ExpiryStep::EmptySessions)
+}
+
+pub fn prune_empty(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    owned(context, ExpiryStep::PruneEmpty)
+}
+
+/// One bound step. Its thresholds follow the family's configuration and its status changes go
+/// where the family's do, so without the family context it refuses and Python keeps the step.
+fn owned(context: &NativeContext<'_>, step: ExpiryStep) -> io::Result<Arc<dyn NativeStep>> {
+    let family = context
+        .family
+        .ok_or_else(|| io::Error::other("Sessions family context is unavailable"))?;
+    let pass = pass(context, family.subscribe_config(), status_sink(family))?;
+    Ok(Arc::new(Expiry { pass, step }))
+}
+
+/// The pass's pool under the lease's write fence, so a replaced lease commits nothing.
+fn pass(
+    context: &NativeContext<'_>,
+    config: watch::Receiver<ConfigEpoch>,
+    sink: StatusSink,
+) -> io::Result<Arc<Pass>> {
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
+        .map_err(io::Error::other)?
+        .active;
+    if context.fence.is_none() {
+        pool.revoke_fence();
+    }
+    Ok(Arc::new(Pass {
+        pool,
+        config,
+        home: context.home.to_owned(),
+        sink,
+    }))
 }
 
 struct Pass {
@@ -102,6 +153,7 @@ impl NativeStep for Expiry {
                 ok: outcome.is_ok(),
                 error: outcome.err().map(|error| error.to_string()),
                 next_delay: None,
+                count: None,
             }
         })
     }

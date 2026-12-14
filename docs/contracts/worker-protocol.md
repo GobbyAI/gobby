@@ -208,6 +208,13 @@ publishing. It sends `sync_bundled: false` even if a native content kind reports
 Workers that reject the new member fail before native publication or the next phase request.
 When Python owns bundled content, the daemon omits `check_bundled_content`.
 
+An `initialize` body for `runtime_services` may carry `native_cron_handlers`, an array
+of unique nonempty strings from the daemon's active native owner snapshot. The daemon
+omits the member for an empty set. The worker rejects null, non-arrays, invalid elements,
+duplicates and this member on another phase before releasing the phase permit. It installs
+the set before runtime services can register cron handlers. A `ready` reply for that
+request in the same transport generation proves installation.
+
 An `initialize` result has these keys, always present: `phase` (the requested phase),
 `status`, `next_phase`, `message` and `error_type`. Under the additive rule of Versioning, a
 `storage_and_config` result also carries `install_dir`, a string, whatever its status; no

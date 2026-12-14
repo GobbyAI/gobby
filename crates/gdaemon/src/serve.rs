@@ -34,16 +34,14 @@ use crate::front_door::auth::AuthState;
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
 use crate::front_door::compare::CompareLog;
 use crate::front_door::health::BackendState;
-#[cfg(unix)]
-use crate::front_door::internal_call::InternalCaller;
-#[cfg(unix)]
-use crate::front_door::registry::selectable;
 use crate::front_door::routes::{FAMILIES, RouteTable};
 #[cfg(unix)]
 use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
 #[cfg(unix)]
 use crate::front_door::tls;
 use crate::front_door::{FrontDoor, FrontDoorState};
+#[cfg(unix)]
+use crate::front_door::{internal_call::InternalCaller, registry::selectable};
 #[cfg(unix)]
 use crate::lifecycle::pid_file::{InheritedClaimInput, adopt_inherited_claim};
 #[cfg(unix)]
@@ -473,6 +471,11 @@ where
             extensions.insert(progress.clone());
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
+        let delivery = recovery.as_ref().map(|(_, progress)| {
+            let pending = crate::completion_delivery::hub_pending(Arc::clone(&pool));
+            let (ops, progress) = (supervisor.worker_ops(), progress.clone());
+            crate::completion_delivery::serve_completion(&mut extensions, ops, pending, progress)
+        });
         // The admin lifecycle claim is live only when the families see Rust mode here.
         extensions.insert(runner);
         let bin =
@@ -637,6 +640,7 @@ where
         });
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
+            supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
         }
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
@@ -667,6 +671,7 @@ where
             terminals,
             home: home.to_owned(),
             started,
+            delivery,
         };
         let doors = Doors {
             listeners,
@@ -726,6 +731,7 @@ pub(crate) async fn install_mcp_runtime(
         extensions: parts.extensions.clone(),
     });
     // Before admission, so no family dispatches through an empty slot.
+    gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native

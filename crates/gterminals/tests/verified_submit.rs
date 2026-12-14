@@ -1,0 +1,390 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gobby_terminals::leases::Registry;
+use gobby_terminals::repository::{State, Terminal};
+use gobby_terminals::write::verified_submit::{
+    ComposerProbe, ComposerState, VerifiedSubmitOutcome, VerifiedSubmitRequest,
+};
+use gobby_terminals::write::{
+    BoxFuture, Coordinator, Delivery, Kind, Refusal, Runtime, Runtimes, Step, WriteFailure,
+};
+use serde_json::json;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use super::common::{Hub, terminal};
+
+#[derive(Debug)]
+enum Event {
+    Probe,
+    Write(Step, Instant),
+}
+
+struct Script {
+    terminal_id: Uuid,
+    initial_frame: ComposerState,
+    final_frame: ComposerState,
+    events: Mutex<Vec<Event>>,
+    text_delivery: Delivery,
+}
+
+impl Runtime for Script {
+    fn write<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async move {
+            assert_eq!(terminal.id, self.terminal_id);
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Write(step.clone(), Instant::now()));
+            Ok(if step.kind == Kind::Text {
+                self.text_delivery.clone()
+            } else {
+                Delivery::Delivered
+            })
+        })
+    }
+}
+
+impl ComposerProbe for Script {
+    fn read<'a>(&'a self, terminal: &'a Terminal) -> BoxFuture<'a, ComposerState> {
+        Box::pin(async move {
+            assert_eq!(terminal.id, self.terminal_id);
+            let mut events = self.events.lock().unwrap();
+            let entered = events
+                .iter()
+                .any(|event| matches!(event, Event::Write(step, _) if step.kind == Kind::Key));
+            // The first frame after Enter can still be the pre-write empty frame.
+            let frame = if !entered {
+                &self.initial_frame
+            } else if matches!(events.last(), Some(Event::Probe)) {
+                &self.final_frame
+            } else {
+                &ComposerState::Empty
+            };
+            events.push(Event::Probe);
+            match frame {
+                ComposerState::Empty => ComposerState::Empty,
+                ComposerState::Draft(text) => ComposerState::Draft(text.clone()),
+                ComposerState::Unreadable => ComposerState::Unreadable,
+            }
+        })
+    }
+}
+
+async fn fixture(
+    initial_frame: ComposerState,
+    final_frame: ComposerState,
+    text_delivery: Delivery,
+) -> anyhow::Result<(Hub, Coordinator, Arc<Script>)> {
+    let hub = Hub::new().await?;
+    let mut row = terminal();
+    row.state = State::Live;
+    let epoch = "verified-submit-fixture";
+    row.host_epoch = Some(epoch.into());
+    row.locator = Some(json!({"host_terminal_id": row.id.to_string()}));
+    row.locator_key = Some(format!("native:{epoch}:{}", row.id));
+    row.unresolved_writes = json!({});
+    row.automatic_write_quarantined_at = None;
+    row.automatic_write_quarantine_action_key = None;
+    hub.insert(&row).await?;
+    let (leases, _events) = Registry::new(16);
+    let script = Arc::new(Script {
+        terminal_id: row.id,
+        initial_frame,
+        final_frame,
+        events: Mutex::new(Vec::new()),
+        text_delivery,
+    });
+    let coordinator = Coordinator::new(
+        hub.coordinator_pool()?,
+        Arc::new(leases),
+        Runtimes {
+            native: Some(script.clone()),
+        },
+    );
+    Ok((hub, coordinator, script))
+}
+
+const ACTION: &str = "workspace-pane-send:test:attempt";
+const TEXT: &str = "fixture prompt";
+
+fn request(terminal_id: Uuid, text: &str) -> VerifiedSubmitRequest {
+    VerifiedSubmitRequest {
+        terminal_id,
+        action_key: ACTION.into(),
+        idempotency_key: "attempt".into(),
+        text: text.into(),
+    }
+}
+
+async fn run_submit(
+    initial_frame: ComposerState,
+    final_frame: ComposerState,
+) -> anyhow::Result<(VerifiedSubmitOutcome, Arc<Script>)> {
+    let (_hub, coordinator, script) =
+        fixture(initial_frame, final_frame, Delivery::Delivered).await?;
+    let result = coordinator
+        .submit_verified(request(script.terminal_id, TEXT), &*script)
+        .await?;
+    Ok((result, script))
+}
+
+async fn submit(final_frame: ComposerState, expected: VerifiedSubmitOutcome) -> anyhow::Result<()> {
+    let (result, script) = run_submit(ComposerState::Empty, final_frame).await?;
+    assert_eq!(result, expected);
+
+    let events = script.events.lock().unwrap();
+    let [
+        Event::Probe,
+        Event::Write(text, typed_at),
+        Event::Write(enter, entered_at),
+        rest @ ..,
+    ] = events.as_slice()
+    else {
+        panic!("expected composer read, text write and separate Enter: {events:?}");
+    };
+    assert_eq!(text.kind, Kind::Text);
+    assert_eq!(text.payload, "fixture prompt\n");
+    assert!(!text.submit);
+    assert_eq!(enter.kind, Kind::Key);
+    assert_eq!(enter.payload, "enter");
+    assert!(!enter.submit);
+    assert!(entered_at.duration_since(*typed_at) >= Duration::from_millis(1_500));
+    assert!(!rest.is_empty());
+    assert!(rest.iter().all(|event| matches!(event, Event::Probe)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_composer_after_separate_enter_verifies_submission() -> anyhow::Result<()> {
+    submit(ComposerState::Empty, VerifiedSubmitOutcome::Verified).await
+}
+
+#[tokio::test]
+async fn changed_composer_after_enter_stays_unverified() -> anyhow::Result<()> {
+    submit(
+        ComposerState::Draft("different draft".into()),
+        VerifiedSubmitOutcome::Unverified,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn unreadable_composer_after_enter_stays_unverified() -> anyhow::Result<()> {
+    submit(ComposerState::Unreadable, VerifiedSubmitOutcome::Unverified).await
+}
+
+async fn assert_refused(
+    initial_frame: ComposerState,
+    expected: VerifiedSubmitOutcome,
+) -> anyhow::Result<()> {
+    let (result, script) = run_submit(initial_frame, ComposerState::Empty).await?;
+    assert_eq!(result, expected);
+    let events = script.events.lock().unwrap();
+    assert!(matches!(events.as_slice(), [Event::Probe]), "{events:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn occupied_composer_refuses_fresh_submit_without_writing() -> anyhow::Result<()> {
+    assert_refused(
+        ComposerState::Draft("operator draft".into()),
+        VerifiedSubmitOutcome::ComposerOccupied,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn unreadable_composer_refuses_fresh_submit_without_writing() -> anyhow::Result<()> {
+    assert_refused(
+        ComposerState::Unreadable,
+        VerifiedSubmitOutcome::ComposerUnknown,
+    )
+    .await
+}
+
+struct RetryProbe<'a> {
+    script: &'a Script,
+    start: usize,
+    before: ComposerState,
+    pause: Option<(&'a Notify, &'a Notify)>,
+}
+
+impl ComposerProbe for RetryProbe<'_> {
+    fn read<'a>(&'a self, terminal: &'a Terminal) -> BoxFuture<'a, ComposerState> {
+        Box::pin(async move {
+            assert_eq!(terminal.id, self.script.terminal_id);
+            let first = self.script.events.lock().unwrap().len() == self.start;
+            if first && let Some((entered, release)) = self.pause {
+                entered.notify_one();
+                release.notified().await;
+            }
+            let mut events = self.script.events.lock().unwrap();
+            let written = events[self.start..]
+                .iter()
+                .any(|event| matches!(event, Event::Write(_, _)));
+            events.push(Event::Probe);
+            if written {
+                return ComposerState::Empty;
+            }
+            match &self.before {
+                ComposerState::Empty => ComposerState::Empty,
+                ComposerState::Draft(draft) => ComposerState::Draft(draft.clone()),
+                ComposerState::Unreadable => ComposerState::Unreadable,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn exact_held_draft_resumes_under_lock_and_clears_latch() -> anyhow::Result<()> {
+    let (hub, coordinator, script) = fixture(
+        ComposerState::Empty,
+        ComposerState::Unreadable,
+        Delivery::Delivered,
+    )
+    .await?;
+    let id = script.terminal_id;
+    let first = coordinator
+        .submit_verified(request(id, TEXT), &*script)
+        .await?;
+    assert_eq!(first, VerifiedSubmitOutcome::Unverified);
+    assert!(hub.get(id).await?.unresolved_writes.get(ACTION).is_some());
+
+    let entered = Notify::new();
+    let release = Notify::new();
+    let start = script.events.lock().unwrap().len();
+    let retry = RetryProbe {
+        script: &script,
+        start,
+        before: ComposerState::Draft(TEXT.into()),
+        pause: Some((&entered, &release)),
+    };
+    let (resumed, blocked) = tokio::join!(
+        coordinator.submit_verified(request(id, TEXT), &retry),
+        async {
+            let blocked = if timeout(Duration::from_secs(1), entered.notified())
+                .await
+                .is_ok()
+            {
+                timeout(
+                    Duration::from_millis(50),
+                    coordinator.submit_verified(request(id, "different payload"), &*script),
+                )
+                .await
+                .is_err()
+            } else {
+                false
+            };
+            release.notify_one();
+            blocked
+        }
+    );
+    assert_eq!(resumed?, VerifiedSubmitOutcome::Verified);
+    assert!(
+        blocked,
+        "a competing call completed while the retry was probing"
+    );
+    assert!(hub.get(id).await?.unresolved_writes.get(ACTION).is_none());
+    let events = script.events.lock().unwrap();
+    let [Event::Probe, Event::Write(enter, _), proofs @ ..] = &events[start..] else {
+        panic!("expected a probe, one bare Enter, and verification: {events:?}");
+    };
+    assert_eq!(enter.kind, Kind::Key);
+    assert_eq!(enter.payload, "enter");
+    assert!(!proofs.is_empty());
+    assert!(proofs.iter().all(|event| matches!(event, Event::Probe)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_retry_checks_the_entire_draft_and_preserves_conflict() -> anyhow::Result<()> {
+    let (hub, coordinator, script) = fixture(
+        ComposerState::Empty,
+        ComposerState::Unreadable,
+        Delivery::Delivered,
+    )
+    .await?;
+    let id = script.terminal_id;
+    let first = coordinator
+        .submit_verified(request(id, TEXT), &*script)
+        .await?;
+    assert_eq!(first, VerifiedSubmitOutcome::Unverified);
+    let start = script.events.lock().unwrap().len();
+    let conflict = coordinator
+        .submit_verified(request(id, "different payload"), &*script)
+        .await;
+    assert!(matches!(conflict, Err(Refusal::IdempotencyConflict)));
+    assert_eq!(script.events.lock().unwrap().len(), start);
+
+    for before in [
+        ComposerState::Draft(format!("{TEXT} plus operator input")),
+        ComposerState::Unreadable,
+        ComposerState::Empty,
+    ] {
+        let start = script.events.lock().unwrap().len();
+        let probe = RetryProbe {
+            script: &script,
+            start,
+            before,
+            pause: None,
+        };
+        assert_eq!(
+            coordinator
+                .submit_verified(request(id, TEXT), &probe)
+                .await?,
+            VerifiedSubmitOutcome::Unverified
+        );
+        assert!(matches!(
+            &script.events.lock().unwrap()[start..],
+            [Event::Probe]
+        ));
+    }
+    assert!(hub.get(id).await?.unresolved_writes.get(ACTION).is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn indeterminate_text_delivery_cannot_resume_by_enter() -> anyhow::Result<()> {
+    let (hub, coordinator, script) = fixture(
+        ComposerState::Empty,
+        ComposerState::Unreadable,
+        Delivery::Uncertain {
+            detail: "fixture lost text acknowledgement".into(),
+        },
+    )
+    .await?;
+    let id = script.terminal_id;
+    let first = coordinator
+        .submit_verified(request(id, TEXT), &*script)
+        .await?;
+    assert_eq!(first, VerifiedSubmitOutcome::Unverified);
+    let start = {
+        let events = script.events.lock().unwrap();
+        assert!(
+            matches!(events.as_slice(), [Event::Probe, Event::Write(step, _)] if step.kind == Kind::Text)
+        );
+        events.len()
+    };
+    let probe = RetryProbe {
+        script: &script,
+        start,
+        before: ComposerState::Draft(TEXT.into()),
+        pause: None,
+    };
+    assert_eq!(
+        coordinator
+            .submit_verified(request(id, TEXT), &probe)
+            .await?,
+        VerifiedSubmitOutcome::Unverified
+    );
+    assert_eq!(script.events.lock().unwrap().len(), start);
+    assert!(hub.get(id).await?.unresolved_writes.get(ACTION).is_some());
+    Ok(())
+}

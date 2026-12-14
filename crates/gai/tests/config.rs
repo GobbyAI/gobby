@@ -160,7 +160,7 @@ fn decisions_validate_overrides() {
     }
 }
 
-fn isolated_database() -> Option<RunDatabase> {
+pub(super) fn isolated_database() -> Option<RunDatabase> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => {

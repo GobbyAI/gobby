@@ -1,0 +1,328 @@
+//! The MCP gateway's pre-dispatch policy: the before-tool rule pass Python runs for a direct
+//! `call_tool` (`apply_before_tool_enforcement`, mcp_proxy/services/result_handling.py:112-231),
+//! over the driver the hook door's rule pass uses.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
+use gobby_core::route_family::BoxFut;
+use gobby_sessions::model::SessionRow;
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_workflows::engine::driver::{
+    AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
+};
+use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, SessionSource};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::policy::PendingToolContexts;
+use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
+use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
+
+/// The wrapper tool a direct gateway call is evaluated as.
+const CALL_TOOL: &str = "mcp__gobby__call_tool";
+/// `ToolProxyErrorCode.TOOL_BLOCKED`.
+const TOOL_BLOCKED: &str = "TOOL_BLOCKED";
+
+/// The gateway's pre-dispatch policy over the shared rule driver.
+pub(super) struct GatewayPolicy {
+    pub(super) driver: Arc<dyn RuleDriver>,
+    pub(super) tool_classes: ToolClassPolicy,
+    pub(super) pending: Arc<dyn PendingToolContexts>,
+    pub(super) pool: Arc<Pool>,
+    pub(super) hub: Uuid,
+}
+
+impl PreDispatch for GatewayPolicy {
+    /// Python bounds the gateway pass by nothing of its own; the gateway waits as long as for
+    /// preflight.
+    fn deadline(&self) -> std::time::Duration {
+        PREFLIGHT_TIMEOUT
+    }
+
+    fn before<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async move { self.decide(ctx, call).await })
+    }
+}
+
+impl GatewayPolicy {
+    async fn decide(
+        &self,
+        ctx: &CallContext,
+        call: &CanonicalCall,
+    ) -> Result<PolicyOutcome, PolicyError> {
+        let session_id = Uuid::parse_str(&ctx.session_id).map_err(|_| PolicyError::Refused)?;
+        let project = ctx
+            .project_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| PolicyError::Refused)?;
+        // One project for the event and the rule pass: the caller's, else its session's.
+        let row = self.session(session_id).await;
+        let project = project.or(row.as_ref().map(|row| row.project_id));
+        let mut event = self.event(ctx, row.as_ref(), project, call).await;
+
+        // A pending context of the hook that already saw this call marks it a duplicate; a
+        // failed check is only logged (result_handling.py:152-169).
+        match self
+            .pending
+            .has_pending(event.source, session_id, &event.data)
+            .await
+        {
+            Ok(true) => {
+                event
+                    .metadata
+                    .insert("_mcp_proxy_duplicate_before_tool".to_owned(), json!(true));
+            }
+            Ok(false) => {}
+            Err(error) => tracing::debug!(
+                "Failed to check pending tool context for {}/{}: {error:?}",
+                call.server,
+                call.tool
+            ),
+        }
+
+        let pass_project = match project {
+            Some(id) => PassProject::Project(id),
+            None => PassProject::GlobalOnly,
+        };
+        let deadline = ctx
+            .policy_not_after
+            .get()
+            .map(|instant| instant.into_std())
+            .unwrap_or_else(|| Instant::now() + PREFLIGHT_TIMEOUT);
+        let evaluated = self
+            .driver
+            .evaluate(DriverInput {
+                event: &mut event,
+                session_id: Some(session_id),
+                project: pass_project,
+                checkout_origin: EpochScope::Local,
+                tool_classes: &self.tool_classes,
+                deadline,
+                admission: &mut NoAdmission,
+                ownership: None,
+            })
+            .await;
+        let response = match evaluated {
+            Ok(outcome) => outcome.response,
+            Err(error) => return Ok(self.failed(session_id, call, error).await),
+        };
+        if response.decision != HookDecision::Allow {
+            let reason = response
+                .reason
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or_else(|| "Tool call blocked by workflow rules.".to_owned());
+            return Ok(PolicyOutcome::Deny(blocked(call, &reason)));
+        }
+        let Some(modified) = response.modified_input else {
+            return Ok(PolicyOutcome::Allow);
+        };
+        rewrite(call, &modified)
+    }
+
+    /// `build_before_tool_event` (result_handling.py:31-63) with the session context Python
+    /// resolves for it (`resolve_tool_event_context`, session_context.py:89-176).
+    async fn event(
+        &self,
+        ctx: &CallContext,
+        row: Option<&SessionRow>,
+        project: Option<Uuid>,
+        call: &CanonicalCall,
+    ) -> HookEvent {
+        let mut metadata = Map::new();
+        metadata.insert("_platform_session_id".to_owned(), json!(ctx.session_id));
+        let source = row
+            .and_then(|row| SessionSource::from_wire(&row.source))
+            .unwrap_or(SessionSource::Unknown);
+        let cwd = match row {
+            Some(row) => self.checkout(row).await,
+            None => None,
+        };
+        if let Some(external) = row
+            .map(|row| row.external_id.as_str())
+            .filter(|id| !id.is_empty())
+        {
+            metadata.insert("external_id".to_owned(), json!(external));
+        }
+        if let Some(cwd) = &cwd {
+            metadata.insert("project_path".to_owned(), json!(cwd));
+        }
+        metadata.insert("_cli_internal_request".to_owned(), json!(ctx.cli_internal));
+        metadata.insert("_mcp_proxy_direct_before_tool".to_owned(), json!(true));
+        let mut data = Map::new();
+        data.insert("tool_name".to_owned(), json!(CALL_TOOL));
+        data.insert(
+            "tool_input".to_owned(),
+            json!({
+                "server_name": call.server,
+                "tool_name": call.tool,
+                "arguments": call.arguments,
+            }),
+        );
+        HookEvent {
+            event_type: HookEventType::BeforeTool,
+            session_id: ctx.session_id.clone(),
+            source,
+            timestamp: OffsetDateTime::now_utc(),
+            data,
+            machine_id: None,
+            cwd,
+            user_id: None,
+            project_id: project.map(|id| id.to_string()),
+            task_id: None,
+            workflow_id: None,
+            metadata,
+            lifecycle: Default::default(),
+        }
+    }
+
+    /// The caller's session row; a failed read leaves the source unknown, as Python logs and
+    /// goes on (session_context.py:110-118).
+    async fn session(&self, session_id: Uuid) -> Option<SessionRow> {
+        let rows = self
+            .pool
+            .transaction(None, async |tx| {
+                session_rows(
+                    tx,
+                    SessionSelector::SessionIds(&[session_id]),
+                    RowLock::None,
+                )
+                .await
+            })
+            .await;
+        match rows {
+            Ok(rows) => rows.into_iter().next(),
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to load session {session_id} for tool event; source will remain \
+                     unknown: {error}"
+                );
+                None
+            }
+        }
+    }
+
+    /// The session's checkout root on this hub: its project's primary checkout here, when the
+    /// session's workspace is that checkout. Another machine's session has none here.
+    async fn checkout(&self, row: &SessionRow) -> Option<String> {
+        if row.machine_id != self.hub {
+            return None;
+        }
+        let (project, machine) = (row.project_id, self.hub);
+        let root: Option<String> = self
+            .pool
+            .transaction(None, async |tx| {
+                let found = tx
+                    .query_opt(
+                        "SELECT root_path FROM project_checkouts
+                         WHERE machine_id = $1 AND project_id = $2",
+                        &[&machine, &project],
+                    )
+                    .await?;
+                let root = found.map(|found| found.try_get(0)).transpose();
+                root.map_err(|error| TransactionError::from(RowError::from(error)))
+            })
+            .await
+            .ok()
+            .flatten();
+        let root = root?;
+        match row.workspace_path.as_deref() {
+            Some(workspace) if !same_path(workspace, &root) => None,
+            _ => Some(root),
+        }
+    }
+
+    /// Python's answer to a failed pass (result_handling.py:170-197): the failure is audited
+    /// as a block and the call denied.
+    async fn failed(
+        &self,
+        session_id: Uuid,
+        call: &CanonicalCall,
+        error: DriverError,
+    ) -> PolicyOutcome {
+        tracing::warn!(
+            "Workflow evaluation failed for {}/{}: {error:?}",
+            call.server,
+            call.tool
+        );
+        let reason = format!("Workflow evaluation failed: {error:?}");
+        let tool = format!("{}:{}", call.server, call.tool);
+        let row = BlockAuditRow {
+            rule_name: "proxy-evaluation-failure",
+            condition: None,
+            reason: &reason,
+        };
+        HubDriverStore::new(&self.pool)
+            .audit(session_id, "-", &tool, &[row])
+            .await;
+        PolicyOutcome::Deny(blocked(call, &reason))
+    }
+}
+
+/// The deny payload of a blocked gateway call (result_handling.py:199-211).
+fn blocked(call: &CanonicalCall, reason: &str) -> Value {
+    json!({
+        "success": false,
+        "error": reason,
+        "error_code": TOOL_BLOCKED,
+        "server_name": call.server,
+        "tool_name": call.tool,
+    })
+}
+
+/// The call the pass's replacement input names (result_handling.py:213-231). Arguments given
+/// as JSON text are decoded; anything but an object is refused.
+fn rewrite(
+    call: &CanonicalCall,
+    modified: &Map<String, Value>,
+) -> Result<PolicyOutcome, PolicyError> {
+    let text = |key: &str, given: &str| match modified.get(key) {
+        Some(Value::String(value)) => value.clone(),
+        Some(other) => other.to_string(),
+        None => given.to_owned(),
+    };
+    let arguments = match modified.get("arguments") {
+        None => call.arguments.clone(),
+        Some(Value::Object(arguments)) => arguments.clone(),
+        Some(Value::String(text)) => match serde_json::from_str(text) {
+            Ok(Value::Object(arguments)) => arguments,
+            _ => return Err(PolicyError::Refused),
+        },
+        Some(Value::Null) => Map::new(),
+        Some(_) => return Err(PolicyError::Refused),
+    };
+    Ok(PolicyOutcome::Rewrite {
+        server: text("server_name", &call.server),
+        tool: text("tool_name", &call.tool),
+        arguments,
+    })
+}
+
+/// `Path(a).resolve() == Path(b).resolve()`.
+fn same_path(a: &str, b: &str) -> bool {
+    let resolve = |path: &str| {
+        std::fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| Path::new(path).to_path_buf())
+    };
+    resolve(a) == resolve(b)
+}
+
+/// A gateway call holds no hook admission.
+struct NoAdmission;
+
+impl AdmissionRelease for NoAdmission {
+    fn release(&mut self) {}
+}

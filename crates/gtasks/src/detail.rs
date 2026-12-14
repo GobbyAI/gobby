@@ -172,7 +172,7 @@ pub(crate) async fn scoped_reference(
 }
 
 /// Load `Task.to_dict()` with its projected blocking state (`model::task_projections`).
-async fn load_task(client: &Client, id: &str) -> Result<Option<Map<String, Value>>, Error> {
+pub async fn load_task(client: &Client, id: &str) -> Result<Option<Map<String, Value>>, Error> {
     let Ok(id) = Uuid::parse_str(id) else {
         return Ok(None);
     };
@@ -530,7 +530,7 @@ pub(crate) async fn close_receipts(client: &Client, task_id: &str) -> Result<Val
 /// `list_attestations` as `model_dump(mode="json")` records in sequence order
 /// (`tasks/attestations.py:73-202`). Bodies are stored `model_dump_json()` output, so each
 /// record is its stored body with absent defaults filled, in the model's field order.
-async fn attestations(client: &Client, task_id: &str) -> Result<Vec<Value>, ReadError> {
+pub(crate) async fn attestations(client: &Client, task_id: &str) -> Result<Vec<Value>, ReadError> {
     let rows = client
         .query(
             "SELECT id::text, task_id::text, author, body FROM task_comments
