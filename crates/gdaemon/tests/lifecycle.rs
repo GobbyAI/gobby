@@ -12,6 +12,7 @@ use gobby_daemon::{
             crash_delay,
         },
         pid_file::{Role, claim_pid_file},
+        stop::budget,
         worker_handshake::RunnerMode,
     },
 };
@@ -369,7 +370,7 @@ async fn lifecycle_backend_disables_environment_sync() -> Result<()> {
     let script = "import os,pathlib,sys; (pathlib.Path(os.environ['GOBBY_HOME'])/'sync').write_text(os.environ.get('UV_NO_SYNC', 'missing')); sys.exit(78)";
     let argv = serde_json::to_string(&["uv", "run", "--no-sync", "python", "-c", script])?;
     let config = backend_config(home.path(), &argv)?;
-    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust);
     let (_stop, rx) = watch::channel(false);
     assert_eq!(
         timeout(Duration::from_secs(10), supervisor.run(rx)).await??,
@@ -715,6 +716,9 @@ async fn pre_spawn_stop_marker_and_shutdown_in_backoff_do_not_respawn() -> Resul
 /// race and both tests failed with ENOENT reading the marker.
 const TERM_GRACE: Duration = Duration::from_secs(2);
 
+/// The native drain uses the stop budget even when the test config sets a shorter grace.
+const LEASE_LOSS_JOIN_LIMIT: Duration = budget::ESCALATION.saturating_add(Duration::from_secs(5));
+
 const IGNORE_TERM: &str = r#"import os,pathlib,signal,time
 home=pathlib.Path(os.environ['GOBBY_HOME'])
 def term(*args):
@@ -775,7 +779,7 @@ async fn lease_loss_drains_the_backend_before_releasing_pid() -> Result<()> {
             Some(Arc::new(NamedLock::new(lease))),
             claim,
             config,
-            RunnerMode::Python,
+            RunnerMode::Rust,
         );
         let (_tx, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
@@ -790,7 +794,9 @@ async fn lease_loss_drains_the_backend_before_releasing_pid() -> Result<()> {
             .await?;
         assert_eq!(rows.len(), 1);
         assert_eq!(
-            timeout(Duration::from_secs(10), task).await???,
+            timeout(LEASE_LOSS_JOIN_LIMIT, task)
+                .await
+                .context("joining supervisor after lease session loss")???,
             SupervisorExit::LeaseLost
         );
         assert_eq!(fs::read_to_string(home.path().join("term"))?, "TERM");
@@ -1001,7 +1007,8 @@ for candidate in range(3,512):
         if pathlib.Path('/proc/self/fd').is_dir():
             details[str(candidate)]['target']=os.readlink('/proc/self/fd/'+str(candidate))
     except OSError: pass
-(home/'descriptors').write_text(json.dumps({'pid':os.getpid(),'open':opened,'liveness':fd,'details':details,'cargo_makeflags':os.environ.get('CARGO_MAKEFLAGS'),'makeflags':os.environ.get('MAKEFLAGS')}))
+expected=sorted([fd,int(os.environ['GOBBY_WORKER_CHANNEL_FD']),int(os.environ['GOBBY_WORKER_CREDENTIAL_FD'])])
+(home/'descriptors').write_text(json.dumps({'pid':os.getpid(),'open':opened,'expected':expected,'details':details,'cargo_makeflags':os.environ.get('CARGO_MAKEFLAGS'),'makeflags':os.environ.get('MAKEFLAGS')}))
 assert os.read(fd,4096).endswith(b'\n')
 assert os.read(fd,1)==b''
 (home/'eof').write_text('EOF')
@@ -1034,9 +1041,8 @@ async fn supervisor_death_gives_backend_eof() -> Result<()> {
         let report: serde_json::Value =
             serde_json::from_str(&wait_for_file(&home.path().join("descriptors")).await?)?;
         assert_eq!(
-            report["open"],
-            json!([report["liveness"]]),
-            "only liveness read FD survives exec: {report}"
+            report["open"], report["expected"],
+            "only the liveness, worker channel and worker credential FDs survive exec: {report}"
         );
         assert!(claim_pid_file(&home.path().join("gobby.pid"), Role::Maintenance)?.is_none());
         peer.start_kill()?;
@@ -1259,7 +1265,7 @@ async fn front_door_secret_reaches_backend_only_on_its_pipe() -> Result<()> {
     let mut config = backend_config(home.path(), &argv)?;
     config.front_door_secret = Some(FRONT_DOOR_SECRET.into());
     config.drain_timeout = Duration::from_millis(100);
-    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust);
     let (stop, stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move { supervisor.run(stop_rx).await });
     let _abort = AbortOnDrop(task.abort_handle());
@@ -2115,7 +2121,7 @@ async fn a_lease_lock_wait_that_ends_supervision_publishes_the_lease_as_lost() -
             Some(Arc::clone(&lease)),
             claim,
             config,
-            RunnerMode::Python,
+            RunnerMode::Rust,
         );
         let (_stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
@@ -2142,7 +2148,9 @@ async fn a_lease_lock_wait_that_ends_supervision_publishes_the_lease_as_lost() -
         );
         drop(held);
         assert_eq!(
-            timeout(Duration::from_secs(10), task).await???,
+            timeout(LEASE_LOSS_JOIN_LIMIT, task)
+                .await
+                .context("joining supervisor after lease-lock heartbeat failure")???,
             SupervisorExit::LeaseLost
         );
         let mut peer = db.lease("lock-wait-peer")?;
@@ -2419,7 +2427,7 @@ async fn the_supervised_lifetime_spawns_only_after_a_heartbeat_on_the_lease_sess
             .insert("HOME".into(), home.path().as_os_str().to_owned());
         config.heartbeat_interval = Duration::from_secs(3600);
         let mut supervisor =
-            BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Python);
+            BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Rust);
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());

@@ -45,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
         Some(std::sync::Arc::new(NamedLock::new(lease))),
         claim,
         config,
-        RunnerMode::Python,
+        RunnerMode::Rust,
     );
     let (_tx, rx) = tokio::sync::watch::channel(false);
     supervisor.run(rx).await?;
