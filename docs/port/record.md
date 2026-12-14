@@ -155,11 +155,11 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 ### D10: #21564 runbook-seat MCP surfaces admit_team and check_runbook_seats: port or drop? (#25828 removed the third, cold_start_admin, before the cut.)
 
-**Default:** Port them, with get_team and team_progress, in AG-5 after PIPE-2. Per-tool routing (D26) lets the pilot soak gobby-tasks tools while get_team and team_progress stay proxied until AG-5.
+**Default:** Superseded by ruling 47 (2026-12-14): drop them. Rust ports none of admit_team, check_runbook_seats, get_team or team_progress. AG-5 migrates the example pipelines and their dependents off the tools, then removes the providers. Until then the four tools stay proxied to Python (D26). The original default was to port them, with get_team and team_progress, in AG-5 after PIPE-2.
 
-**Rationale:** Bundled team pipelines depend on them, so dropping them breaks runbooks when Python stops serving at CP-PREDELETE-CUT. admit_team runs only from a team pipeline's admit step, so it follows PIPE-2. Admission policy stays declared in YAML (AGENTS rule 16).
+**Rationale:** Ruling 47: teams and team admission are example content, and the engine carries no runbook-specific concept. Migrating the examples first keeps them working when Python stops serving at CP-PREDELETE-CUT.
 
-**Resolved by:** none recorded
+**Resolved by:** Ruling 47 (Josh, 2026-12-14).
 
 ### D11: Owners for POST /api/nodes/report and the node runs rows (#21564 or Stage 4 #25269).
 
@@ -1753,6 +1753,32 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     The grouping in map-v2 is runner, gateway, template, waves 1–3, waves 4–5,
     pre-delete with final, and node with post-clean. Each checkpoint retains its review,
     evidence and approval.
+47. Engine code carries no runbook-specific concept, and teams are removed from the port
+    (Josh, 2026-12-14, through his helper gobby#23326, relayed by the coordinator gobby#23332
+    at 1:32 PM Central). Josh: "The agents still appear to be hardcoding runbook specific
+    concepts in code. Runbooks are custom and specific to user workflows. we provide rhe engine
+    and examples, but concepts like teams and team admission (not Microsoft Teams) need to be
+    further audited and removed. all we care about is whether the engine works and the yaml
+    validates. we have had so many commits addressing this issue and we still have agents
+    doing it. talk to 23332, get it fixed". On timing, earlier the same day at 12:29 PM
+    Central: "1. Rework, but after the rust runner cutover."
+    - Teams, team admission, team managers, plan-review or reviewer slots, seat hierarchy and
+      task-closure policy tied to a roster are example content. None of them belongs in `.rs`
+      or `.py` code, tests or comments, whatever it is named. Ruling 39 named the definitions;
+      this ruling extends it to the concepts they carry.
+    - What stays is generally useful engine operations (cancellation, task links, workspace
+      safety, authorization, lifecycle APIs) and generic validation of every example: syntax,
+      resolved tool and data references, and an engine dry run. Behavior tests use synthetic
+      definitions only.
+    - Every freeze note, static read and port handoff asks: "Would the behavior still make
+      sense if all example workflows, names and roles were absent?" A reader who answers no
+      returns HOLD. A name scan does not answer it.
+    - D10 and AG-5 are superseded (map-v2, "Changed on 2026-12-14"). Rust does not port
+      admit_team, check_runbook_seats, get_team or team_progress. The example pipelines,
+      agents, rules, skill text and fixtures that depend on those tools migrate first. The
+      providers are removed after that.
+    - The removal starts after the Rust runner cutover. Until then, nothing team-specific is
+      added to 0.9.0.
 
 ## Rulings from memory
 
@@ -3937,16 +3963,6 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - kind: `family`
 - depends on: `SRC`, `B0-WRITE`, `REC-SESSIONS-AGENTS`
 - python edits: None.
-- Found Work: cp3, moved from cp2 by coordinator ruling 0e055304: unregistered-path MCP `delete_worktree` and `delete_clone` adoption is bound with read-only inspection, registration and deletion. Path adoption authorizes before disclosing missing checkout context. Worktree reuse requires local inspection and refuses other-machine registration. Clone lookup uses the resolved path, and cleanup tombstones revive with inspected metadata. Activation stays after cp3. The 10-second Python clone origin-query limit and successful-empty-output distinction remain outside the parity-2 fix. The ordinary empty-config fixture passes on the actual Git output.
-- Found Work: cp3, moved from cp2 by coordinator ruling 0e055304: the checkout's Cargo target directory cleanup after a delete (src/gobby/agents/cargo_target.py:155 `cleanup_checkout_cargo_target_dir`, called at src/gobby/worktrees/deletion.py:474 and src/gobby/mcp_proxy/tools/_clones_operations.py:127), red first. Until it lands, native delete leaves the target directory in place. Activation stays after cp3.
-- Found Work: `crates/gdaemon/src/serve.rs` native_routes composition slot: hoist the existing hub node registry construction and insert one checkout MachineEffects handle into ContextParts extensions; the listener and native delete service use the same registry. Pass the existing serve pool into AgentEffects so checkout Cargo cleanup can read its configured build root after readiness.
-- Found Work: `crates/gcore/src/deployment.rs` exposes the existing Python-faithful path resolver (7778128f1d) so the session_port containment lookup reuses it without duplicating filesystem resolution.
-- Found Work: crates/gagents/Cargo.toml declared uuid without its serde feature, so gobby-agents compiled only inside gdaemon's unified feature set and failed standalone (E0277 at family.rs and mcp.rs json! uses from d4919f31); fixed in 2744b50a8a, and every checkpoint now verifies `cargo check -p gobby-agents --all-targets` standalone.
-- Deviation (AG-4 Git hygiene): Python follows a symlinked root, `.gobby` or `project.json` (main or checkout); Rust's no-follow reader treats unreadable or non-regular metadata, in the checkout or in main, as not generated, so the checkout's project.json blocks. This is conservative; missing or invalid regular metadata retains Python's fallback to matching nonempty ids.
-- Deviation (AG-4 Git hygiene): serde_json rejects the NaN/Infinity literals that Python json.loads accepts; main metadata carrying them reads as no id and falls back to id == parent_project_id. That edge is unrealistic for Gobby-written metadata.
-- Deviation (AG-4 Cargo target cleanup): Python reads the restart_required `agent_build.build_root` once at daemon start; Rust reads the stored value once per delete, after Git removal and before cache removal. The roots differ only after an unrestarted config change. A failed read or invalid stored value keeps the deleting row and refuses Cargo cache removal with `cargo_target_cleanup_failed`, without falling back to the default. Filesystem removal errors in Cargo cleanup and clone file deletion use Rust io::Error display (e.g. `Permission denied (os error 13)`) rather than Python's `[Errno 13] Permission denied: ...`; only the prefix is pinned. Python logs a warning when clone status restoration fails after a file-deletion failure; Rust drops that warning and still returns the same two-key body.
-- Deviation (AG-4 worktree adoption): Python logs the `worktree_adopted` lifecycle event, whose daemon-local listener set is empty in production. The native path omits that event and retains the `worktree_deleted` event shape in its deletion reply.
-- Deviation (AG-4 worktree adoption, explicit `project_path`): Python can select the project from caller-supplied marker context. Native accepts an explicit `project_path` for the authorized registered canonical source with a matching guarded marker and refuses another root or project. Inspection and removal use the registered checkout as their source.
 
 #### Owned rows
 
@@ -4198,6 +4214,8 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Unpinned (completion deliverer): a second hand-off for a run already in the set replaces the earlier one, so the latest hand-off is the one dispatched. This was checked by reading only; no test covers it.
 - Found Work: serve.rs runner wiring slot (recovery block) gains the completion deliverer. serve.rs is at 994 lines after the 0.9.0 merge, and the next change that adds a line to serve.rs decomposes it first.
 - Known difference (tool-loop verdict, `tool_loop` in crates/gagents/src/stuck.rs): the pattern key prints string arg keys as Python's list repr for quotes, backslash, tab, newline, carriage return and Cc controls. Non-ASCII non-printable characters (Zs, Zl, Zp, Cf, Co, Cs, Cn) stay unescaped, where Python escapes them. This is unpinned. The key is used only in-process, so the gap changes no stored or sent value (coordinator ruling `de7de225`).
+- Known difference (task-loop verdict, `task_loop` in crates/gagents/src/stuck.rs): when two tasks have equal selection counts, the verdict names the lowest task id. Python orders by count only (`detect_task_loop`, src/gobby/autonomous/stuck_detector.py:169-228), which leaves the tie undefined. Pinned by `the_lowest_task_id_breaks_a_tie` (crates/gagents/tests/task_loop.rs). The caller passes `now`, where Python reads the wall clock. The verdict is dormant until the watchdog sweep binds it.
+- Unpinned (task-loop verdict): at the window edge, selections with equal `selected_at` go to the later stored row (`id DESC`); Python leaves that order undefined. No test covers it.
 <!-- gport:end debt:AG-2 -->
 
 ### CP-WAVE2-REVIEW: Checkpoint review: Stage 2 wave 2 (sessions, agents, ACP clients)
@@ -5009,11 +5027,11 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 <!-- gport:kept debt:PIPE-2 -->
 <!-- gport:end debt:PIPE-2 -->
 
-### AG-5: Teams and runbook seats
+### AG-5: Teams and runbook seats: removal (ruling 47)
 
 - kind: `family`
 - depends on: `PIPE-2`, `AG-3`
-- python edits: None.
+- python edits: Under ruling 47: the example YAML, skill text and tests migrate off the team tools, and the Python team providers and modules are removed.
 
 #### Owned rows
 
@@ -5047,7 +5065,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 <!-- gport:kept debt:NODEHUB -->
 <!-- gport:end debt:NODEHUB -->
 
-### CP-WAVE4-REVIEW: Checkpoint review: Stage 2 wave 4 (hot path, pipelines, teams, node endpoints)
+### CP-WAVE4-REVIEW: Checkpoint review: Stage 2 wave 4 (hot path, pipelines, node endpoints)
 
 - kind: `checkpoint`
 - depends on: `HOOK-3`, `AG-5`, `NODEHUB`, `CP-WAVE3-CUT`
@@ -5978,10 +5996,6 @@ The exception covers the deletions and the rewrites they required, with no other
 - Five rows also have a vector tagged known_bad in `tests/contracts/rules/normalize_vectors.json` (#24177, #24299 x2 and the two uv rows). Only the frozen run_command row tags committed corpus cases; the other rows have empty dependent paths.
 - Retired at record time, not written: #24286 (`xargs -n1 head -n 100 < list`) and #25321 x2 (`xargs -0 cat < list`, `xargs -n1 cat < list`). Python now sets `canonical_code_navigation_broad` to true for all three (re-run at 7ceb0e3077). The fix is 96b56b6c13 or 9639d0b183 (#25602, both 2026-11-03); #24286 is attributed to 96b56b6c13 by its body, and the #25321 rows were not bisected.
 <!-- gport:end known-bad -->
-
-## Task reference parity
-
-- #26234 adds `<project>#N` in both task resolvers. The qualifier must exactly match the current project's name, and the suffix follows each resolver's existing `#N` grammar. Python's refusal names the input and scoped project. The Rust resolver reports its typed `OutsideProject` refusal to its callers.
 
 ## Found Work
 
@@ -7759,6 +7773,7 @@ The exception covers the deletions and the rewrites they required, with no other
 - Plan commits 9 and 10 (isolated task-read activation and backend-loss proof, dormant activation profile) split out (coordinator gobby#23088 ruling d4d462af, 2026-12-07): A1-SECRETS' activation runbook and dormant carrier are not landed (gobby#23069, 382779e2: no default_backend override on RuntimeFamily, no `tests/e2e/test_runtime_family.py`, empty found:A1-SECRETS block on 0.9.0 30ccd0568ad7). B0-READ lands at 5db91fde0d45d43a23db8eb4b9e4813aed8b5536 with commits 1-8 and the Native cases; 9 and 10 follow as their own car once A1-SECRETS P6 lands and names its runbook SHA and path. Task #26146 stays open until that car lands. All 19 owned rows stay `done`: their red and green commits are 1-8, and 9-10 own no ledger row.
 - `crates/gdaemon/src/front_door/registry.rs` (B0-READ commit `172497327e6b8c1b7073ff8ed5a5afb3f96fa895`): registers the Tasks route family in the front-door family table so the Native read implementation is available while the compiled default remains Proxy.
 - `src/gobby/hooks/skill_manager.py` (B0-READ commit `84ed4a1f615aae36313e533a198bfa7e6eb9cafa`, ruling 39): removes the hardcoded per-category reference table from `recommend_skills`; the installed rule supplies the category hints and the Python helper returns only installed always-apply skills, as described above.
+- Task reference parity: #26234 adds `<project>#N` in both task resolvers. The qualifier must exactly match the current project's name, and the suffix follows each resolver's existing `#N` grammar. Python's refusal names the input and scoped project. The Rust resolver reports its typed `OutsideProject` refusal to its callers.
 <!-- gport:end found:B0-READ -->
 
 ### B0-WRITE
@@ -8125,6 +8140,16 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 <!-- gport:kept found:AG-4 -->
 - AG-4 (registration): `crates/gdaemon/src/front_door/registry.rs` gains one FAMILIES line and its `use` for `gobby_agents::CHECKOUTS` (crates/gagents/src/family.rs). Proxy default, no prefixes, no claim rows, no browser scope, no other frozen file changes.
+- Found Work: cp3, moved from cp2 by coordinator ruling 0e055304: unregistered-path MCP `delete_worktree` and `delete_clone` adoption is bound with read-only inspection, registration and deletion. Path adoption authorizes before disclosing missing checkout context. Worktree reuse requires local inspection and refuses other-machine registration. Clone lookup uses the resolved path, and cleanup tombstones revive with inspected metadata. Activation stays after cp3. The 10-second Python clone origin-query limit and successful-empty-output distinction remain outside the parity-2 fix. The ordinary empty-config fixture passes on the actual Git output.
+- Found Work: cp3, moved from cp2 by coordinator ruling 0e055304: the checkout's Cargo target directory cleanup after a delete (src/gobby/agents/cargo_target.py:155 `cleanup_checkout_cargo_target_dir`, called at src/gobby/worktrees/deletion.py:474 and src/gobby/mcp_proxy/tools/_clones_operations.py:127), red first. Until it lands, native delete leaves the target directory in place. Activation stays after cp3.
+- Found Work: `crates/gdaemon/src/serve.rs` native_routes composition slot: hoist the existing hub node registry construction and insert one checkout MachineEffects handle into ContextParts extensions; the listener and native delete service use the same registry. Pass the existing serve pool into AgentEffects so checkout Cargo cleanup can read its configured build root after readiness.
+- Found Work: `crates/gcore/src/deployment.rs` exposes the existing Python-faithful path resolver (7778128f1d) so the session_port containment lookup reuses it without duplicating filesystem resolution.
+- Found Work: crates/gagents/Cargo.toml declared uuid without its serde feature, so gobby-agents compiled only inside gdaemon's unified feature set and failed standalone (E0277 at family.rs and mcp.rs json! uses from d4919f31); fixed in 2744b50a8a, and every checkpoint now verifies `cargo check -p gobby-agents --all-targets` standalone.
+- Deviation (AG-4 Git hygiene): Python follows a symlinked root, `.gobby` or `project.json` (main or checkout); Rust's no-follow reader treats unreadable or non-regular metadata, in the checkout or in main, as not generated, so the checkout's project.json blocks. This is conservative; missing or invalid regular metadata retains Python's fallback to matching nonempty ids.
+- Deviation (AG-4 Git hygiene): serde_json rejects the NaN/Infinity literals that Python json.loads accepts; main metadata carrying them reads as no id and falls back to id == parent_project_id. That edge is unrealistic for Gobby-written metadata.
+- Deviation (AG-4 Cargo target cleanup): Python reads the restart_required `agent_build.build_root` once at daemon start; Rust reads the stored value once per delete, after Git removal and before cache removal. The roots differ only after an unrestarted config change. A failed read or invalid stored value keeps the deleting row and refuses Cargo cache removal with `cargo_target_cleanup_failed`, without falling back to the default. Filesystem removal errors in Cargo cleanup and clone file deletion use Rust io::Error display (e.g. `Permission denied (os error 13)`) rather than Python's `[Errno 13] Permission denied: ...`; only the prefix is pinned. Python logs a warning when clone status restoration fails after a file-deletion failure; Rust drops that warning and still returns the same two-key body.
+- Deviation (AG-4 worktree adoption): Python logs the `worktree_adopted` lifecycle event, whose daemon-local listener set is empty in production. The native path omits that event and retains the `worktree_deleted` event shape in its deletion reply.
+- Deviation (AG-4 worktree adoption, explicit `project_path`): Python can select the project from caller-supplied marker context. Native accepts an explicit `project_path` for the authorized registered canonical source with a matching guarded marker and refuses another root or project. Inspection and removal use the registered checkout as their source.
 <!-- gport:end found:AG-4 -->
 
 ### AG-3
@@ -8341,8 +8366,6 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 ### RULE-1H
 
-- **Activation refusal** (HOOK-1, task #26027, coordinator ruling `e3e9c4fd`). Python `task_label_update_allowed` grants additive labels when the enabled effective agent definition holds `add_team_task_labels` and `managed_task_team` admits the caller for the task. The dormant native host refuses until AG-5 supplies that authority read. The positive grant and its atomic scope check require a separate tests-first binding.
-
 <!-- gport:kept found:RULE-1H -->
 - **Found Work** on the frozen `crates/gcore/src/json.rs` (coordinator ruling 9a345f35): `Json::parse` refuses text nested deeper than `MAX_DEPTH` (128 containers, `[]` counting 1) with a data error, checked by an iterative scan after serde_json validates the text, so the per-level `from_raw` recursion stays within the bound. Pinned by `crates/gcore/tests/json_depth.rs` (red cd2aa1c6ab). Recorded difference below any one surface (D84): native refuses at 128 levels where Python's `json.loads` follows its recursion limit and raises `RecursionError`. The condition-value import (`crates/gworkflows/src/condition/value/json.rs`) now takes its bound from this check.
 - **Documented limitation** (coordinator ruling 236cca53): regex admission reads `regex_search` and `regex_replace` filter patterns with minijinja 3.1.0's parser, where Python reads them with Jinja2's. Where the two grammars can disagree on executable text, admission refuses with a typed error and never skips the carrier: a template minijinja cannot parse refuses as `TemplateRefusal::Syntax`, and a filter pattern literal holding a backslash refuses as `TemplateRefusal::EscapedLiteral`, because minijinja decodes some escapes differently from Python. Python skips an unparsable template and compiles a backslash literal as Jinja2 decodes it. Pinned by `crates/gworkflows/src/condition/regex_specs/tests.rs` (`unreadable_templates_refuse`). Recorded difference below any one surface (D84).
@@ -8548,6 +8571,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Dormant gateway tool policy** (HOOK-1 #26027, `288e33dfd95f`). The hook policy reads operator-tool and read-only flags from the gateway registry. Unknown registrations grant neither classification. The production registry classifies `capture_output` and `send_keys` as operator tools, and only `capture_output` of those two as read-only.
 - **Dormant preparation selections** (HOOK-1 #26027, `c28d1a995256`). The explicit platform identity and exact external identity reads use the Sessions owner and admit only rows from the dispatch machine and project. Exact lookup skips retired rows. Remaining session-owner effects and deferred materialization are owed before activation.
 - **Intermediate dormant merge proof** (HOOK-1 #26027, `ac660783812a`, landed at `96ae8e90be4b`). Order 1990 passed formatting on all ten daemon paths, strict daemon Clippy with zero warnings, and the isolated-hub lib and integration selections (50/50 and 38/38). Both test links emitted the known macOS linker warning. The native hook host remains dormant.
+- **Activation refusal** (HOOK-1, task #26027, coordinator ruling `e3e9c4fd`). Python `task_label_update_allowed` grants additive labels when the enabled effective agent definition holds `add_team_task_labels` and `managed_task_team` admits the caller for the task. The dormant native host refuses until AG-5 supplies that authority read. The positive grant and its atomic scope check require a separate tests-first binding.
 <!-- gport:end found:HOOK-1 -->
 
 ### HOOK-2
@@ -8563,7 +8587,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Grok plan directive before R6 activation (#26028).** HOOK-2 will stage the exact rendered directive in an additive `plan_directive` field on the pending component. Flush will read `plan_mode` and `plan_skill_directive_delivered` to remove stale or duplicate tagged fragments and their staged delivery flag while preserving other context and receipt effects.
   Before activation, the existing Python flush must drain legacy rows that still carry the staged flag without `plan_directive`. The R6 activation pair must verify that zero such rows remain. Coordinator rulings `24c774fa`, `75fdc7c2`, and `11a85ffa`.
-  The native `LoadSkill` effect remains unimplemented in `crates/gworkflows/src/engine/effects.rs::apply`. R6 activation requires a native producer that attributes the exact rendered fragment before it enqueues a marked component. Coordinator ruling `0daf8f2c`.
+  The native `LoadSkill` effect remains unimplemented in `crates/gworkflows/src/engine/effects.rs::apply`. R6 activation requires an authoritative RULE-1B (#26020) producer pin. The producer must attribute the exact rendered fragment before enqueueing a marked component. The activation proof must cover the exact rendered fragment from producer through flush, including stale and duplicate filtering while other context and receipt effects survive. Use a synthetic directive fixture. Coordinator ruling `0daf8f2c`.
+
+- **Dormant Sessions preparation owner (#26028).** The handler reuses the native startup registration and scoped selection owners. Terminal-context backfill and expired-row revival each verify the admitted machine and project under the Sessions row lock inside the write transaction. Session end can backfill context and leaves an expired session expired. The stale-project regressions cover both mutations. RED orders 2302 and 2338 preceded implementation. Merged order 2359 passed formatting, both Clippy scopes, Sessions 5/5 and daemon 3/3. Candidate `00640003dc3ef19cc97e9e3b5ebe9608e3c5df8e` landed at `f1307e0f758873e56530e60727a5778b6dc81867`. Task context, receipt, Codex repair, transcript handling and live composition remain activation work.
 
 <!-- gport:end found:HOOK-2 -->
 

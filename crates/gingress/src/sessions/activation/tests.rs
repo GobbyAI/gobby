@@ -46,6 +46,7 @@ fn deferred_grok_pretool_flush_represents_pending_context_without_acknowledging_
         message_ids: vec!["message-id".into()],
         parts: vec![],
         staged_effects: Default::default(),
+        plan_directive: None,
     };
     let mut state = PendingState::default();
     state.briefing.enqueue(component.clone());
