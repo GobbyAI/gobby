@@ -157,17 +157,45 @@ async fn assert_remaining(client: &Client, rules: &[&str], other: &[&str]) {
 
 async fn purge(database_url: &str, epoch: i64) -> NativeOutcome {
     let fence = WriteFence::new(DEPLOYMENT, epoch);
+    let family = fixture_family(database_url, &fence);
     let context = NativeContext {
         database_url,
-        home: std::path::Path::new("/unused"),
+        home: family.home(),
         fence: Some(&fence),
-        family: None,
+        family: Some(&family),
         clock: None,
     };
     let native =
         (entry().construct)(&context).expect("construct retention against the isolated database");
     let (_stop, receiver) = watch::channel(false);
     native.run(NativeStop(receiver)).await
+}
+
+fn fixture_family(database_url: &str, fence: &WriteFence) -> FamilyContext {
+    let pool = Pool::build(
+        database_url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-tpl-retention-fixture".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("construct the fixture's shared pool")
+    .with_fence(fence.clone());
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::new(pool)),
+        config,
+        home: Default::default(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Default::default(),
+    })
 }
 
 #[tokio::test]
@@ -183,30 +211,7 @@ async fn tpl_retention_uses_the_admitted_pool_without_opening_its_own() {
     assert_remaining(&client, ALL_ROWS, ALL_ROWS).await;
 
     let fence = WriteFence::new(DEPLOYMENT, EPOCH);
-    let pool = Pool::build(
-        database.url(),
-        PoolSettings {
-            max_size: 2,
-            application_name: "gobby-gdaemon-tpl-retention-fixture".into(),
-            acquire_timeout: Duration::from_secs(5),
-        },
-    )
-    .expect("construct the fixture's shared pool")
-    .with_fence(fence.clone());
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
-    let family = FamilyContext::new(ContextParts {
-        publisher: FamilyContext::unconfigured().publisher(),
-        backend: None,
-        lease: None,
-        budget: None,
-        serve_pool: Some(Arc::new(pool)),
-        config,
-        home: Default::default(),
-        degraded: Default::default(),
-        config_publisher,
-        startup: None,
-        extensions: Default::default(),
-    });
+    let family = fixture_family(database.url(), &fence);
     let context = NativeContext {
         database_url: "invalid database URL",
         home: family.home(),
@@ -337,7 +342,22 @@ async fn tpl_retention_stale_lease_leaves_all_kinds_and_revisions_intact() {
     seed(&client).await;
     let before = revisions(&client).await;
 
-    let outcome = purge(database.url(), EPOCH - 1).await;
+    let stale_fence = WriteFence::new(DEPLOYMENT, EPOCH - 1);
+    let family = fixture_family(database.url(), &stale_fence);
+    let context = NativeContext {
+        database_url: database.url(),
+        home: family.home(),
+        fence: Some(&stale_fence),
+        family: Some(&family),
+        clock: None,
+    };
+    let native = (entry().construct)(&context).expect("construct the stale retention owner");
+    family
+        .serve_pool()
+        .expect("the fixture has a shared pool")
+        .rebind_fence(WriteFence::new(DEPLOYMENT, EPOCH));
+    let (_stop, receiver) = watch::channel(false);
+    let outcome = native.run(NativeStop(receiver)).await;
     assert!(
         outcome.ok,
         "a fence refusal leaves the periodic step successful"

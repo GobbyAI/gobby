@@ -555,8 +555,25 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
         assert!(snapshot(&mut database, table)?.is_empty(), "fresh {table}");
     }
 
-    let mut first = boot(&root, "templates-first");
-    assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
+    let start = |name| -> Result<Boot> {
+        let mut boot = boot_with(&root, name, &fixture_path(), |command| {
+            command.arg("--publish-embedded-templates");
+        });
+        assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
+        let completed = root.path().join("embedded-publication-complete");
+        let started = Instant::now();
+        while !completed.exists() {
+            assert!(
+                started.elapsed() < BOOT_WAIT && boot.exited().is_none(),
+                "the isolated boot did not finish embedded publication:\n{}",
+                boot.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::fs::remove_file(completed)?;
+        Ok(boot)
+    };
+    let mut first = start("templates-first")?;
     let mut published = Vec::new();
     for table in registries {
         let rows = snapshot(&mut database, table)?;
@@ -567,8 +584,7 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
     assert!(first.exited().is_none(), "the first boot is still running");
     drop(first);
 
-    let mut second = boot(&root, "templates-second");
-    assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
+    let mut second = start("templates-second")?;
     for (table, before) in registries.into_iter().zip(published) {
         assert_eq!(
             snapshot(&mut database, table)?,
