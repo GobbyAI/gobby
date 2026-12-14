@@ -5,18 +5,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use gobby_ai::providers::health::{ProviderHealth, WebChatHealth};
 use gobby_ai::providers::usage::{
     Clock, ComponentState, Instant, QuotaComponent, QuotaObservation, SupportRecord,
     SupportResolver, TransientFailure, UsageError, UsageReport, UsageReporter, UsageService,
     UsageWindow, component_key,
 };
+use gobby_ai::{AiState, LocalStore, ProvidersFamily};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use serde_json::{Map, Value, json};
+use tower_service::Service;
 
 use super::config::isolated_database;
 use super::quota_signals::{codex_rate_limits, transcript_signal};
+use super::registry::{FixtureHost, state_with_store};
 
 const MACHINE_ID: &str = "dddddddd-dddd-4ddd-8ddd-00000000a1a1";
 const SEED: &str = "
@@ -26,6 +32,122 @@ const SEED: &str = "
     VALUES ('dddddddd-dddd-4ddd-8ddd-00000000a1a1', 'capacity-test',
             'eeeeeeee-eeee-4eee-8eee-00000000a1a1');
 ";
+
+struct UsageRouteHealth;
+
+impl WebChatHealth for UsageRouteHealth {
+    fn health(&self, _: &str) -> ProviderHealth {
+        ProviderHealth {
+            available: true,
+            startup_error: None,
+        }
+    }
+}
+
+async fn usage_route_body(ai: Arc<AiState>, path: &str) -> Value {
+    let family = ProvidersFamily::with_services(Arc::new(UsageRouteHealth), ai);
+    let mut router = <ProvidersFamily as RouteFamily<()>>::router(&family);
+    let request = Request::get(path)
+        .body(Body::empty())
+        .expect("usage request");
+    let (parts, body) = request.into_parts();
+    let claimed = <ProvidersFamily as RouteFamily<()>>::claims(&family, &parts);
+    let response = router
+        .call(Request::from_parts(parts, body))
+        .await
+        .expect("usage response");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "native usage status for {path}"
+    );
+    assert!(claimed, "native family claims {path}");
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("usage response bytes");
+    serde_json::from_slice(&bytes).expect("usage response JSON")
+}
+
+#[tokio::test]
+async fn usage_route_without_capacity_service_matches_python() {
+    let ai = state_with_store(json!({}), Arc::new(FixtureHost::default()), None);
+    assert_eq!(
+        usage_route_body(ai, "/api/providers/CoDeX/usage").await,
+        json!({
+            "provider": "codex",
+            "supported": false,
+            "state": "unknown",
+            "observed_at": null,
+            "windows": [],
+            "reason": "provider capacity service unavailable",
+            "source_version": null,
+            "details": {},
+        }),
+    );
+}
+
+#[tokio::test]
+async fn usage_route_without_reporter_matches_python() {
+    const AT: &str = "2026-01-01T00:00:00+00:00";
+    let Some(database) = tokio::task::spawn_blocking(|| {
+        let database = isolated_database()?;
+        let mut client = connect_readwrite_without_grant(database.url())
+            .expect("isolated usage route seed connection");
+        client
+            .batch_execute(SEED)
+            .expect("seed the fixture machine");
+        let persisted = include_str!(
+            "../../../tests/contracts/v3/seeds/catalog_ai_providers_usage_no_reporter_persisted.sql"
+        )
+        .replace("21000000-0000-4000-8000-000000000002", MACHINE_ID)
+        .replace("now() - interval '2 hours'", &format!("TIMESTAMPTZ '{AT}'"));
+        client
+            .batch_execute(&persisted)
+            .expect("seed the recorded capacity row");
+        Some(database)
+    })
+    .await
+    .expect("usage route seed task") else {
+        return;
+    };
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-ai-usage-route-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("build the isolated fixture pool");
+    let store = LocalStore {
+        pool: Arc::new(pool),
+        machine_id: MACHINE_ID.into(),
+    };
+    let ai = state_with_store(json!({}), Arc::new(FixtureHost::default()), Some(store));
+    let empty: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_providers_usage_no_reporter_empty.json"
+    ))
+    .expect("recorded empty usage response");
+    let mut persisted: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_providers_usage_no_reporter_persisted.json"
+    ))
+    .expect("recorded persisted usage response");
+    let expected = &mut persisted["response"]["body"];
+    assert_eq!(expected["observed_at"], "@mask@");
+    expected["observed_at"] = json!(AT);
+    let source =
+        &mut expected["details"]["components"]["codex:synthetic-daily"]["source_observed_at"];
+    assert_eq!(*source, "@mask@");
+    *source = json!(AT);
+    assert_eq!(
+        usage_route_body(ai.clone(), "/api/providers/CoDeX/usage").await,
+        *expected
+    );
+    let path = empty["request"]["path"]
+        .as_str()
+        .expect("recorded empty usage path");
+    assert_eq!(usage_route_body(ai, path).await, empty["response"]["body"]);
+}
 
 /// The service clock; steps move it.
 struct StepClock(Mutex<Instant>);
