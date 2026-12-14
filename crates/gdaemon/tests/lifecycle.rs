@@ -166,6 +166,27 @@ impl TestDb {
             mode,
         ))
     }
+
+    async fn marked_supervisor_with(
+        &self,
+        home: &Path,
+        script: &str,
+        tune: impl FnOnce(&mut BackendConfig),
+    ) -> Result<BackendSupervisor> {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let pythonpath = std::env::join_paths([
+            crate_dir.join("tests/fixtures"),
+            crate_dir.join("../../src"),
+        ])?;
+        self.supervisor_for_mode(home, script, RunnerMode::Rust, |config| {
+            config.environment.insert("PYTHONPATH".into(), pythonpath);
+            config
+                .environment
+                .insert("GOBBY_TEST_PROTECT".into(), "1".into());
+            tune(config);
+        })
+        .await
+    }
 }
 
 async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<()> {
@@ -1443,22 +1464,20 @@ async fn lease_lock_held_by_another_task_fails_the_supervisor_at_its_bound() -> 
 
 /// While a backend has not exited, the supervisor reports what it waits on at the configured
 /// cadence, so a stuck start is visible in the daemon log instead of silent.
+const IDLE_MARKED_WORKER: &str = "import recovery_worker\nrecovery_worker.main()";
+
 #[tokio::test]
 async fn silent_backend_wait_is_reported_each_interval() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
         let (line_tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
         let mut supervisor = db
-            .supervisor_with(
-                home.path(),
-                "import signal\nwhile True:\n    signal.pause()\n",
-                move |config| {
-                    config.report_interval = Duration::from_millis(100);
-                    config.reporter = Arc::new(move |line: &str| {
-                        let _ = line_tx.send(line.to_owned());
-                    });
-                },
-            )
+            .marked_supervisor_with(home.path(), IDLE_MARKED_WORKER, move |config| {
+                config.report_interval = Duration::from_millis(100);
+                config.reporter = Arc::new(move |line: &str| {
+                    let _ = line_tx.send(line.to_owned());
+                });
+            })
             .await?;
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
@@ -1497,13 +1516,9 @@ async fn silent_backend_wait_writes_progress_to_startup_timings() -> Result<()> 
         std::fs::create_dir_all(timings.parent().context("timings parent")?)?;
         std::fs::write(&timings, "")?;
         let mut supervisor = db
-            .supervisor_with(
-                home.path(),
-                "import signal\nwhile True:\n    signal.pause()\n",
-                |config| {
-                    config.report_interval = Duration::from_millis(100);
-                },
-            )
+            .marked_supervisor_with(home.path(), IDLE_MARKED_WORKER, |config| {
+                config.report_interval = Duration::from_millis(100);
+            })
             .await?;
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
