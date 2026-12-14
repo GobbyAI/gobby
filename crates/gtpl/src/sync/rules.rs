@@ -1,23 +1,28 @@
 //! Rule registry publication and delivery disposition migration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
-use gobby_assets::BUNDLED;
-use gobby_core::postgres_pool::Pool;
+use gobby_assets::{AssetTree, BUNDLED};
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use serde_json::{Map, Value};
-use tokio_postgres::Client;
 
-use crate::rule_digest::resolve_sync_placeholders;
+use crate::rule_digest::{compute_definition_hash, resolve_sync_placeholders};
 use crate::rule_normalization::{
     normalize_rule_yaml_entry, prepare_rule_definition_for_persist, strings, truthy,
 };
 use crate::yaml;
 
 use super::BUNDLED_TAG;
-use super::revisions::database_error;
-use super::rule_store::{self, PreparedRule, Publication, RuleWrite};
+use super::revisions::pool_database_error;
+use super::rule_store::{self, Publication};
 use super::rule_sweep;
+
+pub use super::revisions::touch_revision_in_pool;
+pub use super::rule_store::{
+    PreparedRule, PublishError, RuleWrite, collect_regex_fields, validate_regex_cap_in_pool,
+};
 
 const RULES_ROOT: &str = "workflows/rules";
 
@@ -89,25 +94,23 @@ pub async fn sync_bundled_rules(pool: &Pool, scan: RuleScan<'_>) -> RuleSyncRepo
     sync_scan(pool, scan, RuleSyncReport::default()).await
 }
 
-async fn sync_scan(pool: &Pool, scan: RuleScan<'_>, mut report: RuleSyncReport) -> RuleSyncReport {
-    let mut client = match pool.get().await {
-        Ok(client) => client,
-        Err(error) => {
-            report
-                .errors
-                .push(format!("Failed to open rule registry: {error}"));
-            return report;
-        }
-    };
+async fn sync_scan(pool: &Pool, scan: RuleScan<'_>, report: RuleSyncReport) -> RuleSyncReport {
+    FenceCapture::current()
+        .unwrap_or_else(|| pool.capture_fence())
+        .scope(sync_rules(pool, scan, report))
+        .await
+}
+
+async fn sync_rules(pool: &Pool, scan: RuleScan<'_>, mut report: RuleSyncReport) -> RuleSyncReport {
     let mut on_disk = HashSet::new();
     for file in scan.files {
-        sync_file(&mut client, file, scan.tag, &mut report, &mut on_disk).await;
+        sync_file(pool, file, scan.tag, &mut report, &mut on_disk).await;
     }
     if scan.authoritative
         && !scan.files.is_empty()
         && report.errors.is_empty()
         && let Err(error) = rule_store::retire_missing(
-            &mut client,
+            pool,
             &on_disk,
             scan.tag,
             scan.project_id,
@@ -117,10 +120,10 @@ async fn sync_scan(pool: &Pool, scan: RuleScan<'_>, mut report: RuleSyncReport) 
     {
         report.errors.push(format!(
             "Failed to retire rules: {}",
-            database_error(&error)
+            pool_database_error(error)
         ));
     }
-    let disposition = rule_sweep::run(&mut client).await;
+    let disposition = migrate_rule_delivery_dispositions(pool).await;
     report.disposition_updated = disposition.updated;
     report.errors.extend(disposition.errors);
     report
@@ -147,8 +150,89 @@ fn bundled_rule_files<'a>(
     files
 }
 
+/// Hash of the matching immutable bundled rule document, if one exists.
+pub fn bundled_rule_template_hash(name: &str) -> Option<&'static str> {
+    static HASHES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    HASHES
+        .get_or_init(|| rule_template_hashes(&BUNDLED))
+        .get(name)
+        .map(String::as_str)
+}
+
+fn rule_template_hashes(assets: &AssetTree) -> HashMap<String, String> {
+    let mut hashes = HashMap::new();
+    for (path, bytes) in bundled_rule_files(assets.under(RULES_ROOT)) {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let Ok(Value::Object(file)) = yaml::decode(text) else {
+            continue;
+        };
+        let Some(Value::Object(rules)) = file.get("rules") else {
+            continue;
+        };
+        let dir_group = path
+            .parent()
+            .and_then(|parent| parent.components().next())
+            .map(|component| Value::String(component.as_os_str().to_string_lossy().into_owned()));
+        let file_group = file
+            .get("group")
+            .filter(|value| truthy(Some(value)))
+            .or(dir_group.as_ref());
+        for (name, data) in rules {
+            let Some(data) = data.as_object() else {
+                continue;
+            };
+            let body = template_body(data, file_group, file.get("audience"));
+            match resolve_sync_placeholders(&Value::Object(body).to_string())
+                .and_then(|json| compute_definition_hash(&json))
+            {
+                Ok(hash) => {
+                    hashes.insert(name.clone(), hash);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    hashes
+}
+
+fn template_body(
+    data: &Map<String, Value>,
+    group: Option<&Value>,
+    audience: Option<&Value>,
+) -> Map<String, Value> {
+    let mut body = Map::new();
+    body.insert(
+        "event".into(),
+        data.get("event").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(effects) = data.get("effects") {
+        body.insert("effects".into(), effects.clone());
+    } else if let Some(effect) = data.get("effect") {
+        body.insert("effects".into(), Value::Array(vec![effect.clone()]));
+    }
+    for (key, fallback) in [
+        ("when", None),
+        ("match", None),
+        ("group", group),
+        ("agent_scope", None),
+        ("audience", audience),
+        ("tools", None),
+    ] {
+        if let Some(value) = data
+            .get(key)
+            .or(fallback)
+            .filter(|value| truthy(Some(value)))
+        {
+            body.insert(key.into(), value.clone());
+        }
+    }
+    body
+}
+
 async fn sync_file(
-    client: &mut Client,
+    pool: &Pool,
     file: &RuleFile<'_>,
     tag: &str,
     report: &mut RuleSyncReport,
@@ -230,9 +314,9 @@ async fn sync_file(
             .and_then(Value::as_bool)
             == Some(true);
         let published = async {
-            let collision = rule_store::bundled_collision(client, name, tag)
+            let collision = rule_store::bundled_collision(pool, name, tag)
                 .await
-                .map_err(|error| database_error(&error))?;
+                .map_err(pool_database_error)?;
             if collision && !requested_override {
                 return Ok(Publication::Skipped);
             }
@@ -244,9 +328,9 @@ async fn sync_file(
                 sync_tag: tag,
                 override_bundled: collision && requested_override,
             };
-            rule_store::publish(client, rule)
+            rule_store::publish(pool, rule)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(PublishError::message)
         }
         .await;
         match published {
@@ -328,5 +412,36 @@ mod tests {
                 (Path::new("a-b.yaml"), b"first".as_slice()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod template_hash_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_rule_template_hashes_match_python_projection_and_file_order() {
+        let assets = AssetTree::new(&[
+            ("workflows/rules/omega/last.yaml", b"rules:\n  synthetic-hash-duplicate:\n    event: later\n    effects: []\n    effect: {label: unused}\n"),
+            ("workflows/rules/alpha/first.yaml", b"group: file-group\naudience: synthetic-audience\nrules:\n  synthetic-hash-one:\n    event: synthetic-event\n    effect: {label: example}\n    when: ordinary text\n    match: {}\n    description: ignored\n    group: null\n    tools: [sample]\n  synthetic-hash-duplicate: {event: earlier}\n"),
+            ("workflows/rules/root.yaml", b"audience: file-audience\nrules:\n  synthetic-hash-root:\n    description: only metadata\n    agent_scope: []\n    audience: null\n"),
+            ("workflows/rules/deprecated/archived.yaml", b"rules: {synthetic-hash-deprecated: {event: archived}}\n"),
+        ]);
+        let hashes = rule_template_hashes(&assets);
+        assert_eq!(hashes.len(), 3);
+        assert_eq!(
+            hashes.get("synthetic-hash-one").map(String::as_str),
+            Some("9d3bffadd88eedf99a2dece3e60980007aac23f9d1ae23fc1248f3ffef284888")
+        );
+        assert_eq!(
+            hashes.get("synthetic-hash-duplicate").map(String::as_str),
+            Some("204da30ab631bac3ebb85dd9449877fddb95d43b75b83769e789a2d42f6a8c45")
+        );
+        assert_eq!(
+            hashes.get("synthetic-hash-root").map(String::as_str),
+            Some("a095f8e74799e63e6ae04eccd3049cda97911c4321ddff5c60da0d1278f96e84")
+        );
+        assert!(!hashes.contains_key("synthetic-hash-deprecated"));
+        assert!(!hashes.contains_key("synthetic-hash-missing"));
     }
 }

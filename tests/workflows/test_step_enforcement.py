@@ -605,6 +605,43 @@ async def test_third_denial_terminates_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["session", "step"])
+async def test_refused_write_to_the_counts_leaves_the_third_denial_terminal(
+    db: "HubDatabase",
+    manager: AgentDefinitionManager,
+    instance_mgr: AgentStepInstanceManager,
+    scope: str,
+) -> None:
+    """The runtime refuses a proxied write to its counts and goes on counting."""
+    _setup_step_workflow(db, manager, instance_mgr, current_step="claim")
+    rule_engine, run_manager, run_id = _running_rule_engine(db)
+    denied_event = _make_event(data={"tool_name": "Edit"})
+    write_event = _make_event(
+        data={
+            "tool_name": "mcp__gobby__call_tool",
+            "tool_input": {
+                "server_name": "gobby-workflows",
+                "tool_name": "set_variable",
+                "arguments": {"name": "_enforcement_denial_counts", "value": {}, "scope": scope},
+            },
+        }
+    )
+
+    for event in (denied_event, denied_event, write_event):
+        response = await rule_engine.evaluate(event, session_id=SESSION_ID, variables={})
+        assert response.decision == "block"
+    assert "[workflow-runtime-variable]" in (response.reason or "")
+    active_run = run_manager.get(run_id)
+    assert active_run is not None
+    assert active_run.status == "running"
+
+    await rule_engine.evaluate(denied_event, session_id=SESSION_ID, variables={})
+    blocked_run = run_manager.get(run_id)
+    assert blocked_run is not None
+    assert blocked_run.status == "error"
+
+
+@pytest.mark.asyncio
 async def test_unrelated_allowed_calls_do_not_reset_denial_counter(
     db: "HubDatabase",
     manager: AgentDefinitionManager,

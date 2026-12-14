@@ -298,6 +298,7 @@ def route_node_workspace_tools(
             brief=tool.brief,
             output_schema=tool.output_schema,
             read_only=tool.read_only,
+            terminal_control=tool.terminal_control,
         )
 
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import posixpath
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
@@ -380,14 +380,36 @@ def task_edit_path_covers(parent: str, child: str) -> bool:
 
 
 def overlapping_task_edit_paths(owned: Collection[str], requested: Collection[str]) -> set[str]:
+    """Return owned paths that cover, or are covered by, a requested path.
+
+    This is the pairwise ``task_edit_path_covers`` relation in both directions, computed
+    from prefix sets in time linear in the number of paths instead of owned x requested.
+    """
+    wanted = set(requested)
+    if not wanted:
+        return set()
+    if "." in wanted:
+        return set(owned)
+    # ``other`` covers ``path`` when other.rstrip("/") is a "/"-bounded prefix of ``path``.
+    covering = {other.rstrip("/") for other in wanted}
+    # ``path`` covers ``other`` when path.rstrip("/") is a "/"-bounded prefix of ``other``.
+    covered_prefixes = {prefix for other in wanted for prefix in _slash_prefixes(other)}
     return {
         path
         for path in owned
-        if any(
-            task_edit_path_covers(path, other) or task_edit_path_covers(other, path)
-            for other in requested
-        )
+        if path == "."
+        or path in wanted
+        or path.rstrip("/") in covered_prefixes
+        or any(prefix in covering for prefix in _slash_prefixes(path))
     }
+
+
+def _slash_prefixes(path: str) -> Iterator[str]:
+    """Yield each prefix of ``path`` that ends just before one of its "/" characters."""
+    start = path.find("/")
+    while start != -1:
+        yield path[:start]
+        start = path.find("/", start + 1)
 
 
 def assert_task_edit_paths_available(

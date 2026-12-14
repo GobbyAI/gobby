@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_update_context_spawned",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:18dca76156d3744fdc601deec4af0eb399156722"
+  ],
+  "ledger_key": "MCP gobby-tasks:update_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "update_task",
+    "arguments": {
+      "task_id": "9c51aa15-51d5-5b2b-a44a-9ef94e580001",
+      "title": "Synthetic renamed task"
+    }
+  },
+  "seed": [
+    {
+      "project": {
+        "policy": {
+          "foreign_claims": true
+        }
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "holder",
+        "agent": "synthetic-protected",
+        "fixed_session": true
+      }
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-protected"
+      }
+    },
+    {
+      "sql": "tasks_mcp_update_context_spawned.sql"
+    }
+  ],
+  "response": {
+    "error": "Task mutation refused: task #1 is claimed by session 'badb532f-6283-50ed-aa5e-4b3ddb74fc63'.",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "claimed_by_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

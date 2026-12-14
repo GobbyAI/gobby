@@ -1,0 +1,1334 @@
+{
+  "schema_version": 1,
+  "rows": [
+    {
+      "id": "resolve-empty",
+      "handler": "resolve_rules_for_agent",
+      "request": {
+        "agent": {
+          "name": "fixture-agent",
+          "description": null,
+          "version": null,
+          "sources": null,
+          "surfaces": [
+            "spawn"
+          ],
+          "prompts": {
+            "persona": null,
+            "agent": "fixture prompt"
+          },
+          "execution_mode": "one_shot",
+          "idle_ttl_seconds": null,
+          "provider": "inherit",
+          "model": null,
+          "reasoning_effort": null,
+          "reasoning_required": null,
+          "fallback_agent": null,
+          "fallbacks": [],
+          "api_base": null,
+          "api_token": null,
+          "network": "none",
+          "prewarm_pre_commit_store": true,
+          "checkout_mode": "inherit",
+          "base_branch": "inherit",
+          "timeout": 0.0,
+          "persistent_workspace": false,
+          "read_all_agent_workspaces": false,
+          "workflows": {
+            "pipeline": null,
+            "rules": [],
+            "rule_selectors": {
+              "include": [],
+              "exclude": []
+            },
+            "variable_selectors": null,
+            "skill_selectors": null,
+            "skill_format": null,
+            "variables": {}
+          },
+          "enabled": true,
+          "spawnable_agents": [],
+          "resumable_team_agents": [],
+          "reviews": [],
+          "blocked_tools": [],
+          "blocked_mcp_tools": [],
+          "send_message_targets": [
+            "parent"
+          ],
+          "operator_messaging": false,
+          "communications_admin": false,
+          "capabilities": [],
+          "direct_integration_commit_paths": [],
+          "task_categories": [],
+          "implementation_domains": [],
+          "message_sender_capabilities": [],
+          "spawner_capabilities": [],
+          "monitor_report_recipients": [],
+          "task_attestation_writes": [],
+          "task_attestation_scope": {
+            "task_types": null,
+            "categories": null,
+            "own_claim_only": false,
+            "assigned_only": false
+          },
+          "task_attestation_kinds": {},
+          "task_close_scope": {
+            "task_types": null,
+            "categories": null,
+            "own_claim_only": false,
+            "assigned_only": false
+          },
+          "task_land_scope": {
+            "task_types": null,
+            "categories": null,
+            "own_claim_only": false,
+            "assigned_only": false
+          },
+          "task_claim_scope": {
+            "task_types": null,
+            "categories": null,
+            "own_claim_only": false,
+            "assigned_only": false
+          },
+          "respect_task_protections": false,
+          "supplemental_review": false,
+          "step_workflow": null
+        },
+        "rules": [
+          {
+            "id": "fixture-baseline-id",
+            "name": "fixture-baseline",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "default"
+            ]
+          },
+          {
+            "id": "fixture-mandatory-id",
+            "name": "fixture-mandatory",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ],
+              "mandatory": true
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "example"
+            ]
+          },
+          {
+            "id": "fixture-included-id",
+            "name": "fixture-included",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "example"
+            ]
+          },
+          {
+            "id": "fixture-excluded-id",
+            "name": "fixture-excluded",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "example"
+            ]
+          },
+          {
+            "id": "fixture-explicit-id",
+            "name": "fixture-explicit",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": null
+          },
+          {
+            "id": "fixture-scoped-out-id",
+            "name": "fixture-scoped-out",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ],
+              "agent_scope": [
+                "!fixture-agent"
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "example"
+            ]
+          }
+        ]
+      },
+      "expect": [
+        "fixture-mandatory"
+      ]
+    },
+    {
+      "id": "matches-empty-fixture-baseline",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [],
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-baseline-id",
+              "name": "fixture-baseline",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "default"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": false
+    },
+    {
+      "id": "matches-empty-fixture-mandatory",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [],
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-mandatory-id",
+              "name": "fixture-mandatory",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ],
+                "mandatory": true
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "example"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": true
+    },
+    {
+      "id": "matches-empty-fixture-included",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [],
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-included-id",
+              "name": "fixture-included",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "example"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": false
+    },
+    {
+      "id": "matches-empty-fixture-excluded",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [],
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-excluded-id",
+              "name": "fixture-excluded",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "example"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": false
+    },
+    {
+      "id": "matches-empty-fixture-explicit",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [],
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-explicit-id",
+              "name": "fixture-explicit",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": null
+            }
+          }
+        ]
+      },
+      "expect": false
+    },
+    {
+      "id": "matches-empty-fixture-scoped-out",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [],
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-scoped-out-id",
+              "name": "fixture-scoped-out",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ],
+                "agent_scope": [
+                  "!fixture-agent"
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "example"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": false
+    },
+    {
+      "id": "resolve-configured",
+      "handler": "resolve_rules_for_agent",
+      "request": {
+        "agent": {
+          "name": "fixture-agent",
+          "description": null,
+          "version": null,
+          "sources": null,
+          "surfaces": [
+            "spawn"
+          ],
+          "prompts": {
+            "persona": null,
+            "agent": "fixture prompt"
+          },
+          "execution_mode": "one_shot",
+          "idle_ttl_seconds": null,
+          "provider": "inherit",
+          "model": null,
+          "reasoning_effort": null,
+          "reasoning_required": null,
+          "fallback_agent": null,
+          "fallbacks": [],
+          "api_base": null,
+          "api_token": null,
+          "network": "none",
+          "prewarm_pre_commit_store": true,
+          "checkout_mode": "inherit",
+          "base_branch": "inherit",
+          "timeout": 0.0,
+          "persistent_workspace": false,
+          "read_all_agent_workspaces": false,
+          "workflows": {
+            "pipeline": null,
+            "rules": [
+              "fixture-explicit",
+              "fixture-excluded"
+            ],
+            "rule_selectors": {
+              "include": [
+                "tag:example"
+              ],
+              "exclude": [
+                "name:fixture-excluded",
+                "name:fixture-mandatory"
+              ]
+            },
+            "variable_selectors": null,
+            "skill_selectors": null,
+            "skill_format": null,
+            "variables": {}
+          },
+          "enabled": true,
+          "spawnable_agents": [],
+          "resumable_team_agents": [],
+          "reviews": [],
+          "blocked_tools": [],
+          "blocked_mcp_tools": [],
+          "send_message_targets": [
+            "parent"
+          ],
+          "operator_messaging": false,
+          "communications_admin": false,
+          "capabilities": [],
+          "direct_integration_commit_paths": [],
+          "task_categories": [],
+          "implementation_domains": [],
+          "message_sender_capabilities": [],
+          "spawner_capabilities": [],
+          "monitor_report_recipients": [],
+          "task_attestation_writes": [],
+          "task_attestation_scope": {
+            "task_types": null,
+            "categories": null,
+            "own_claim_only": false,
+            "assigned_only": false
+          },
+          "task_attestation_kinds": {},
+          "task_close_scope": {
+            "task_types": null,
+            "categories": null,
+            "own_claim_only": false,
+            "assigned_only": false
+          },
+          "task_land_scope": {
+            "task_types": null,
+            "categories": null,
+            "own_claim_only": false,
+            "assigned_only": false
+          },
+          "task_claim_scope": {
+            "task_types": null,
+            "categories": null,
+            "own_claim_only": false,
+            "assigned_only": false
+          },
+          "respect_task_protections": false,
+          "supplemental_review": false,
+          "step_workflow": null
+        },
+        "rules": [
+          {
+            "id": "fixture-baseline-id",
+            "name": "fixture-baseline",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "default"
+            ]
+          },
+          {
+            "id": "fixture-mandatory-id",
+            "name": "fixture-mandatory",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ],
+              "mandatory": true
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "example"
+            ]
+          },
+          {
+            "id": "fixture-included-id",
+            "name": "fixture-included",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "example"
+            ]
+          },
+          {
+            "id": "fixture-excluded-id",
+            "name": "fixture-excluded",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "example"
+            ]
+          },
+          {
+            "id": "fixture-explicit-id",
+            "name": "fixture-explicit",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": null
+          },
+          {
+            "id": "fixture-scoped-out-id",
+            "name": "fixture-scoped-out",
+            "enabled": true,
+            "enabled_pinned": false,
+            "priority": 10,
+            "definition_json": {
+              "event": "before_tool",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "fixture"
+                }
+              ],
+              "agent_scope": [
+                "!fixture-agent"
+              ]
+            },
+            "source": "installed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "tags": [
+              "example"
+            ]
+          }
+        ]
+      },
+      "expect": [
+        "fixture-explicit",
+        "fixture-included",
+        "fixture-mandatory"
+      ]
+    },
+    {
+      "id": "matches-configured-fixture-baseline",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [
+                  "fixture-explicit",
+                  "fixture-excluded"
+                ],
+                "rule_selectors": {
+                  "include": [
+                    "tag:example"
+                  ],
+                  "exclude": [
+                    "name:fixture-excluded",
+                    "name:fixture-mandatory"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-baseline-id",
+              "name": "fixture-baseline",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "default"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": false
+    },
+    {
+      "id": "matches-configured-fixture-mandatory",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [
+                  "fixture-explicit",
+                  "fixture-excluded"
+                ],
+                "rule_selectors": {
+                  "include": [
+                    "tag:example"
+                  ],
+                  "exclude": [
+                    "name:fixture-excluded",
+                    "name:fixture-mandatory"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-mandatory-id",
+              "name": "fixture-mandatory",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ],
+                "mandatory": true
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "example"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": true
+    },
+    {
+      "id": "matches-configured-fixture-included",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [
+                  "fixture-explicit",
+                  "fixture-excluded"
+                ],
+                "rule_selectors": {
+                  "include": [
+                    "tag:example"
+                  ],
+                  "exclude": [
+                    "name:fixture-excluded",
+                    "name:fixture-mandatory"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-included-id",
+              "name": "fixture-included",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "example"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": true
+    },
+    {
+      "id": "matches-configured-fixture-excluded",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [
+                  "fixture-explicit",
+                  "fixture-excluded"
+                ],
+                "rule_selectors": {
+                  "include": [
+                    "tag:example"
+                  ],
+                  "exclude": [
+                    "name:fixture-excluded",
+                    "name:fixture-mandatory"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-excluded-id",
+              "name": "fixture-excluded",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "example"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": false
+    },
+    {
+      "id": "matches-configured-fixture-explicit",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [
+                  "fixture-explicit",
+                  "fixture-excluded"
+                ],
+                "rule_selectors": {
+                  "include": [
+                    "tag:example"
+                  ],
+                  "exclude": [
+                    "name:fixture-excluded",
+                    "name:fixture-mandatory"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-explicit-id",
+              "name": "fixture-explicit",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": null
+            }
+          }
+        ]
+      },
+      "expect": true
+    },
+    {
+      "id": "matches-configured-fixture-scoped-out",
+      "handler": "rule_matches_agent",
+      "request": {
+        "entry": "gobby.workflows.selectors.rule_matches_agent",
+        "input": {
+          "args": [
+            null,
+            null
+          ]
+        },
+        "construct": [
+          {
+            "index": 0,
+            "class": "gobby.workflows.agent_models.AgentDefinitionBody",
+            "data": {
+              "name": "fixture-agent",
+              "prompts": {
+                "agent": "fixture prompt"
+              },
+              "workflows": {
+                "rules": [
+                  "fixture-explicit",
+                  "fixture-excluded"
+                ],
+                "rule_selectors": {
+                  "include": [
+                    "tag:example"
+                  ],
+                  "exclude": [
+                    "name:fixture-excluded",
+                    "name:fixture-mandatory"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "index": 1,
+            "class": "gobby.storage.definitions.rules.RuleDefinitionRow",
+            "data": {
+              "id": "fixture-scoped-out-id",
+              "name": "fixture-scoped-out",
+              "enabled": true,
+              "enabled_pinned": false,
+              "priority": 10,
+              "definition_json": {
+                "event": "before_tool",
+                "effects": [
+                  {
+                    "type": "block",
+                    "reason": "fixture"
+                  }
+                ],
+                "agent_scope": [
+                  "!fixture-agent"
+                ]
+              },
+              "source": "installed",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "updated_at": "2026-01-01T00:00:00+00:00",
+              "tags": [
+                "example"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": false
+    },
+    {
+      "id": "mandatory-fixture-baseline",
+      "handler": "is_mandatory_rule",
+      "request": {
+        "rule": {
+          "id": "fixture-baseline-id",
+          "name": "fixture-baseline",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block",
+                "reason": "fixture"
+              }
+            ]
+          },
+          "source": "installed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "tags": [
+            "default"
+          ]
+        }
+      },
+      "expect": false
+    },
+    {
+      "id": "mandatory-fixture-mandatory",
+      "handler": "is_mandatory_rule",
+      "request": {
+        "rule": {
+          "id": "fixture-mandatory-id",
+          "name": "fixture-mandatory",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block",
+                "reason": "fixture"
+              }
+            ],
+            "mandatory": true
+          },
+          "source": "installed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "tags": [
+            "example"
+          ]
+        }
+      },
+      "expect": true
+    },
+    {
+      "id": "binds-absent",
+      "handler": "binds_named_definition",
+      "request": {
+        "agent_type": null
+      },
+      "expect": false
+    },
+    {
+      "id": "binds-empty",
+      "handler": "binds_named_definition",
+      "request": {
+        "agent_type": ""
+      },
+      "expect": false
+    },
+    {
+      "id": "binds-default",
+      "handler": "binds_named_definition",
+      "request": {
+        "agent_type": "default"
+      },
+      "expect": false
+    },
+    {
+      "id": "binds-named",
+      "handler": "binds_named_definition",
+      "request": {
+        "agent_type": "fixture-agent"
+      },
+      "expect": true
+    }
+  ]
+}

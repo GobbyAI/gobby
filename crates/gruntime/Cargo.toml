@@ -23,12 +23,19 @@ icu_casemap = "~2.1.1"
 icu_locale_core = "~2.1.1"
 icu_normalizer = { version = "~2.1.1", default-features = false, features = ["compiled_data"] }
 icu_properties = "~2.1.2"
+nix = { version = "0.29", default-features = false, features = ["signal"] }
 num-bigint = "0.4"
 openssl = { version = "0.10", features = ["vendored"] }
+png = "0.17"
 rand = "0.8"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# The TLS that reqwest builds on, for a verifier of its own; no default features, which would
+# bring a second crypto provider.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-postgres = "0.7.18"
 tracing = "0.1.44"
 axum = { version = "0.8", default-features = false }
@@ -36,6 +43,7 @@ gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres", "p
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
 

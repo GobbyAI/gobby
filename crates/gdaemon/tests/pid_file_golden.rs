@@ -150,14 +150,21 @@ fn a_service_reservation_keeps_the_pid_file() -> anyhow::Result<()> {
 }
 
 /// A child held after its fork and before its exec, which therefore holds a copy of every
-/// descriptor this process has open. Writing to the returned pipe lets it exec `true`.
+/// descriptor this process has open. [`MidSpawnChild::finish`] lets it exec `true` and reaps
+/// it; a drop without `finish`, on an early return or an unwind, does the same.
+///
+/// The child holds its own copy of the go pipe's write end, so closing this process's copy
+/// never wakes it: only the go byte does. Each teardown step is then finite: the byte is
+/// buffered at once, the child reads it and execs, spawn returns once that exec lands, and the
+/// reap waits only on `true`.
 struct MidSpawnChild {
-    go: std::io::PipeWriter,
-    spawner: std::thread::JoinHandle<std::io::Result<std::process::Child>>,
+    go: Option<std::io::PipeWriter>,
+    spawner: Option<std::thread::JoinHandle<std::io::Result<std::process::Child>>>,
 }
 
 impl MidSpawnChild {
-    /// Returns once the child has forked: its pre_exec has written the ready byte.
+    /// Returns once the child has forked: its pre_exec has written the ready byte. The guard
+    /// exists before that handshake, so a failed handshake still releases and reaps the child.
     fn start() -> anyhow::Result<Self> {
         use std::io::Read;
         use std::os::fd::AsRawFd;
@@ -182,17 +189,42 @@ impl MidSpawnChild {
             // A failed fork drops ready_write here, so the wait below sees EOF, never a hang.
             command.spawn()
         });
+        let child = Self {
+            go: Some(go),
+            spawner: Some(spawner),
+        };
         let mut byte = [0_u8];
         anyhow::ensure!(ready_read.read(&mut byte)? == 1, "the child never forked");
-        Ok(Self { go, spawner })
+        Ok(child)
     }
 
+    /// Lets the child exec and reaps it.
     fn finish(mut self) -> anyhow::Result<()> {
+        self.release()
+    }
+
+    fn release(&mut self) -> anyhow::Result<()> {
         use std::io::Write;
-        self.go.write_all(&[1])?;
-        let status = self.spawner.join().expect("spawner thread")?.wait()?;
+        let (Some(mut go), Some(spawner)) = (self.go.take(), self.spawner.take()) else {
+            return Ok(());
+        };
+        // A failed write means no child is reading (the fork failed); the join reports why.
+        let sent = go.write_all(&[1]);
+        drop(go);
+        let spawned = spawner
+            .join()
+            .map_err(|_| anyhow::anyhow!("the spawner thread panicked"))?;
+        let status = spawned?.wait()?;
+        sent?;
         anyhow::ensure!(status.success(), "child exited with {status}");
         Ok(())
+    }
+}
+
+impl Drop for MidSpawnChild {
+    fn drop(&mut self) {
+        // Teardown after an early return or an unwind; the test has its own failure to report.
+        let _ = self.release();
     }
 }
 

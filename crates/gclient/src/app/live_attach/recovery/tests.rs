@@ -3,7 +3,8 @@ use crate::app::{Backend, Pane};
 use crate::daemon::LiveDaemon;
 use crate::frame_source::{AttachLocator, UnixSocketFrameSource};
 use gobby_terminal::protocol::{
-    read_message_async, write_message_async, ClientMessage, ServerMessage, MAX_FRAME_SIZE,
+    read_message_async, write_message_async, ClientMessage, ServerMessage, TerminalFrame,
+    MAX_FRAME_SIZE,
 };
 use serde_json::json;
 use tokio::net::UnixStream;
@@ -11,6 +12,115 @@ use tokio::net::UnixStream;
 async fn retired_direct_attach() -> (Workspace<LiveDaemon>, super::super::DirectAttach) {
     let (workspace, attached, _host) = direct_attach_with_host().await;
     (workspace, attached)
+}
+
+#[tokio::test]
+async fn direct_capacity_defers_only_the_refused_pane() {
+    capacity_defers_only_the_refused_pane(Transport::Direct).await;
+}
+
+#[tokio::test]
+async fn proxy_capacity_defers_only_the_refused_pane() {
+    capacity_defers_only_the_refused_pane(Transport::Proxy).await;
+}
+
+async fn capacity_defers_only_the_refused_pane(transport: Transport) {
+    use crate::app::attach::ATTACH_RETRY_BASE;
+    use crate::frame_source::PaneFrameSource;
+    use crate::mock_daemon::MockDaemon;
+
+    let (mut workspace, (_, attachment, _, source), mut host) = direct_attach_with_host().await;
+    let mock = MockDaemon::start("local-token").await;
+    workspace.daemon = LiveDaemon::connect(mock.url(), "local-token")
+        .await
+        .expect("connect mock daemon");
+    workspace.daemon_ready = true;
+    let generation = workspace.daemon.generation();
+
+    let live = PaneId(1);
+    let pane = workspace.panes.get_mut(&live).expect("live pane");
+    pane.tombstones.clear();
+    pane.install_attachment(
+        attachment,
+        Transport::Direct,
+        generation,
+        0,
+        PaneFrameSource::Direct(source),
+    );
+    let refused = PaneId(2);
+    let mut pane = Pane::new(refused, "terminal-2", Backend::Native, "epoch-1");
+    let request_id = "request-2".to_owned();
+    pane.direct_available = transport == Transport::Direct;
+    pane.begin_attaching(request_id.clone(), transport, generation);
+    pane.fallback_in_flight = true;
+    workspace.panes.insert(refused, pane);
+    workspace.order.extend([live, refused]);
+
+    let terminal_id = "terminal-2".to_owned();
+    let step = match transport {
+        Transport::Direct => RecoveryStep::DirectAttached {
+            terminal_id,
+            request_id,
+            outcome: Err(FrameError::AttachRefused {
+                code: "capacity".into(),
+            }),
+        },
+        Transport::Proxy => RecoveryStep::Attached {
+            terminal_id,
+            request_id,
+            outcome: Ok(ProxyAttachOutcome::Refused {
+                code: "capacity".into(),
+                reason: "capacity reached".into(),
+            }),
+        },
+    };
+    tokio::time::pause();
+    let now = Instant::now();
+    let next = workspace
+        .apply_frame_recovery(Recovery {
+            pane_id: refused,
+            generation,
+            started: now,
+            step,
+        })
+        .expect("capacity is handled locally");
+    assert!(
+        next.is_none(),
+        "capacity must defer without a proxy fallback"
+    );
+    let pane = &workspace.panes[&refused];
+    assert_eq!(pane.attach_retry_at, Some(now + ATTACH_RETRY_BASE));
+    assert!(!pane.fallback_in_flight);
+    assert!(!workspace.attached_generation.contains_key(&refused));
+    assert!(workspace.start_due_attaches(now, false).is_empty());
+    tokio::time::advance(ATTACH_RETRY_BASE).await;
+    assert_eq!(workspace.start_due_attaches(Instant::now(), false).len(), 1);
+    assert!(workspace.panes[&refused].fallback_in_flight);
+    tokio::time::resume();
+
+    let frame = TerminalFrame {
+        seq: 1,
+        width: 80,
+        height: 24,
+        full: true,
+        bytes: b"still rendering".to_vec(),
+    };
+    write_message_async(&mut host, &ServerMessage::Terminal(frame.clone()))
+        .await
+        .expect("send unrelated pane frame");
+    let received = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        workspace.recv_pane_frame(live),
+    )
+    .await
+    .expect("unrelated frame arrived")
+    .expect("live pane frame");
+    assert!(matches!(received, ServerMessage::Terminal(received) if received == frame));
+    assert_eq!(workspace.daemon.generation(), generation);
+    assert_eq!(
+        workspace.panes[&live].attached_generation(),
+        Some(generation)
+    );
 }
 
 async fn direct_attach_with_host() -> (

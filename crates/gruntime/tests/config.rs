@@ -517,6 +517,15 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
                 CallerClass::Agent,
                 CallerClass::AgentRenewal,
             ],
+            // The prompt, secret and preview rows serve the operator: an API key or an
+            // unconfined browser. Confined browsers and agents are refused.
+            "/api/config/prompts"
+            | "/api/config/prompts/{*path}"
+            | "/api/config/secrets"
+            | "/api/config/secrets/{name}"
+            | "/api/config/validation-detection/preview" => {
+                &[CallerClass::ApiKey, CallerClass::Browser]
+            }
             path => panic!("no caller classes pinned for {path}"),
         };
         for caller in admitted_callers() {
@@ -526,7 +535,7 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
             expected.push((format!("{route} {class:?}"), callers.contains(&class)));
         }
         // The grant routes claim a refused admission, so the door answers it (R25).
-        let refusals = row.path != "/api/config/effective";
+        let refusals = ["/api/runtime/config", "/api/runtime/handshake"].contains(&row.path);
         let unadmitted = [
             (
                 "unauthenticated",

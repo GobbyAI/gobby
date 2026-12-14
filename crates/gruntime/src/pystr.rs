@@ -31,6 +31,37 @@ pub fn strip(value: &str) -> &str {
     value.trim_matches(isspace)
 }
 
+/// Python's `format(value, "g")`: six significant digits without trailing zeros.
+pub fn format_g(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_owned();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "inf" } else { "-inf" }.to_owned();
+    }
+    // Rounding to six digits can raise the exponent, so it is read from the rounded text.
+    let rounded = format!("{value:.5e}");
+    let (mantissa, exponent) = rounded
+        .split_once('e')
+        .expect("the exponent format writes an e");
+    let exponent: i32 = exponent.parse().expect("the exponent is an integer");
+    let trimmed = |digits: &str| {
+        digits
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    match usize::try_from(5 - exponent) {
+        // The fixed form always has a point to stop the trimming, except with no decimals.
+        Ok(0) => format!("{value:.0}"),
+        Ok(decimals) if exponent >= -4 => trimmed(&format!("{value:.decimals$}")),
+        _ => {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            format!("{}e{sign}{:02}", trimmed(mantissa), exponent.abs())
+        }
+    }
+}
+
 /// Python's `repr` of a string.
 pub fn repr(value: &str) -> String {
     let quote = if value.contains('\'') && !value.contains('"') {

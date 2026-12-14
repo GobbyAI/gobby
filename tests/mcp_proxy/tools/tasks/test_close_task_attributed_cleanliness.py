@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -184,6 +185,18 @@ def _register_worktree(db: HubDatabase, harness: CloseHarness, path: Path) -> No
         worktree_path=str(path),
         task_id=harness.task.id,
     )
+
+
+def _register_deleting_worktree(db: HubDatabase, harness: CloseHarness, path: Path) -> None:
+    """Register ``path`` with its record already in the deleting state."""
+    worktrees = LocalWorktreeManager(db)
+    worktree = worktrees.create(
+        project_id=harness.task.project_id,
+        branch_name="task-worktree",
+        worktree_path=str(path),
+        task_id=harness.task.id,
+    )
+    assert worktrees.update(worktree.id, status="deleting") is not None
 
 
 def _hold_session_dirt(harness: CloseHarness, *, session_id: str, path: str) -> None:
@@ -660,6 +673,81 @@ async def test_vanished_registered_worktree_fails_gate_three(
     assert result["closed"] is False
     assert result["error"] == "closure_policy"
     assert _clean_facts(result)["unavailable_checkouts"] == [str(vanished)]
+    assert close_harness.manager.get_task(close_harness.task.id).closed_at is None
+
+
+@pytest.mark.asyncio
+async def test_deleting_worktree_absent_from_disk_and_git_worktree_list_does_not_block_gate_three(
+    close_harness: CloseHarness,
+    temp_db: HubDatabase,
+    tmp_path: Path,
+) -> None:
+    deleted = tmp_path / "deleted-worktree"
+    _register_deleting_worktree(temp_db, close_harness, deleted)
+    _attribute_path(
+        close_harness,
+        session_id=close_harness.session_id,
+        task=close_harness.task,
+        path="note.py",
+        root=deleted,
+    )
+
+    result = await _close_task(close_harness)
+
+    assert _clean_facts(result)["task_files_clean"] is True
+    assert _clean_facts(result)["unavailable_checkouts"] == []
+
+
+@pytest.mark.asyncio
+async def test_deleting_worktree_absent_from_disk_but_in_git_worktree_list_fails_gate_three(
+    close_harness: CloseHarness,
+    temp_db: HubDatabase,
+    tmp_path: Path,
+) -> None:
+    listed = tmp_path / "listed-worktree"
+    _git(close_harness.repo_path, "worktree", "add", "-q", "-b", "listed-branch", str(listed))
+    shutil.rmtree(listed)
+    assert str(listed.resolve()) in _git(close_harness.repo_path, "worktree", "list", "--porcelain")
+    _register_deleting_worktree(temp_db, close_harness, listed)
+    _attribute_path(
+        close_harness,
+        session_id=close_harness.session_id,
+        task=close_harness.task,
+        path="note.py",
+        root=listed,
+    )
+
+    result = await _close_task(close_harness)
+
+    assert result["closed"] is False
+    assert result["error"] == "closure_policy"
+    assert _clean_facts(result)["unavailable_checkouts"] == [str(listed)]
+    assert close_harness.manager.get_task(close_harness.task.id).closed_at is None
+
+
+@pytest.mark.asyncio
+async def test_deleting_worktree_still_on_disk_without_git_fails_gate_three(
+    close_harness: CloseHarness,
+    temp_db: HubDatabase,
+    tmp_path: Path,
+) -> None:
+    unreadable = tmp_path / "unreadable-worktree"
+    unreadable.mkdir()
+    (unreadable / "note.py").write_text("DIRTY = True\n", encoding="utf-8")
+    _register_deleting_worktree(temp_db, close_harness, unreadable)
+    _attribute_path(
+        close_harness,
+        session_id=close_harness.session_id,
+        task=close_harness.task,
+        path="note.py",
+        root=unreadable,
+    )
+
+    result = await _close_task(close_harness)
+
+    assert result["closed"] is False
+    assert result["error"] == "closure_policy"
+    assert _clean_facts(result)["unavailable_checkouts"] == [str(unreadable)]
     assert close_harness.manager.get_task(close_harness.task.id).closed_at is None
 
 

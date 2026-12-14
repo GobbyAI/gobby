@@ -2648,7 +2648,7 @@ Consumers unchanged:
 - `tests/test_runner_skill_maintenance.py` — no-edit-reason: it never sets `DaemonConfig.max_active_agents`, so `le=1000` changes nothing it uses.
 - `tests/test_runner_workflow_audit_maintenance.py` — no-edit-reason: it never sets `DaemonConfig.max_active_agents`, so `le=1000` changes nothing it uses.
 - `tests/test_wiki_retirement_contract.py` — no-edit-reason: it never sets `DaemonConfig.max_active_agents`, so `le=1000` changes nothing it uses.
-- `tests/voice/test_tts_chatterbox.py` — no-edit-reason: it never sets `DaemonConfig.max_active_agents`, so `le=1000` changes nothing it uses.
+- Former embedded TTS provider tests — no-edit-reason: they never set `DaemonConfig.max_active_agents`, so `le=1000` changes nothing they use.
 - `tests/voice/test_voice_config.py` — no-edit-reason: it never sets `DaemonConfig.max_active_agents`, so `le=1000` changes nothing it uses.
 - `tests/workflows/test_rule_engine.py` — no-edit-reason: it never sets `DaemonConfig.max_active_agents`, so `le=1000` changes nothing it uses.
 - `tests/workflows/test_rule_engine_aggregate_blocks.py` — no-edit-reason: it never sets `DaemonConfig.max_active_agents`, so `le=1000` changes nothing it uses.

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -126,7 +125,7 @@ class TestVoiceRoutes:
         assert data["stt_warmup_status"] == "idle"
         assert data["transcription_enabled"] is True
         assert data["translation_enabled"] is True
-        assert data["tts_backend_kind"] == "embedded"
+        assert data["tts_backend_kind"] == "external"
 
     def test_status_prefers_websocket_voice_status(
         self, client: TestClient, server_with_voice: MagicMock
@@ -142,14 +141,14 @@ class TestVoiceRoutes:
             "stt_warmup_status": "ready",
             "stt_warmup_error": "",
             "tts_enabled": True,
-            "tts_provider": "chatterbox",
+            "tts_provider": "crane",
             "tts_available": True,
             "tts_reason": "",
-            "tts_backend_kind": "embedded",
+            "tts_backend_kind": "external",
             "tts_capabilities": {
                 "supports_reference_audio": True,
-                "supports_reference_text": False,
-                "supports_streaming": False,
+                "supports_reference_text": True,
+                "supports_streaming": True,
                 "supports_voice_cloning": True,
             },
             "tts_warmup_status": "loading",
@@ -338,55 +337,26 @@ class TestVoiceRoutes:
         assert voice_module._config_signature(config) == "[null]"
         assert voice_module._config_signature(config) == "[null]"
 
-    def test_status_reports_missing_chatterbox_reference_audio(
+    def test_status_reports_missing_crane_reference_audio(
         self, client: TestClient, server_with_voice: MagicMock, tmp_path: Path
     ) -> None:
         server_with_voice.config.voice = VoiceConfig(
             enabled=True,
             tts_enabled=True,
-            tts_provider="chatterbox",
             tts_reference_audio=str(tmp_path / "missing-reference.wav"),
+            tts_reference_text="Reference transcript.",
         )
 
         with patch.dict(
             "sys.modules",
-            {"faster_whisper": MagicMock(), "chatterbox": MagicMock()},
+            {"faster_whisper": MagicMock()},
         ):
             response = client.get("/api/voice/status")
 
         data = response.json()
-        assert data["tts_provider"] == "chatterbox"
+        assert data["tts_provider"] == "crane"
         assert data["tts_available"] is False
-        assert "reference audio not found" in data["tts_reason"]
-
-    def test_status_does_not_import_chatterbox_runtime(
-        self, client: TestClient, server_with_voice: MagicMock, tmp_path: Path
-    ) -> None:
-        reference_audio = tmp_path / "reference.wav"
-        reference_audio.write_bytes(b"RIFF" + b"\x00" * 100)
-        server_with_voice.config.voice = VoiceConfig(
-            enabled=True,
-            tts_enabled=True,
-            tts_provider="chatterbox",
-            tts_reference_audio=str(reference_audio),
-        )
-
-        with (
-            patch("gobby.voice.tts_chatterbox._module_is_available", return_value=True),
-            patch("gobby.voice.tts_chatterbox._auto_device") as auto_device,
-            patch.object(importlib, "import_module", wraps=importlib.import_module) as imports,
-        ):
-            response = client.get("/api/voice/status")
-
-        assert response.status_code == 200
-        assert response.json()["tts_available"] is True
-        auto_device.assert_not_called()
-        runtime_imports = [
-            call.args[0]
-            for call in imports.call_args_list
-            if call.args and call.args[0].startswith(("chatterbox", "torch"))
-        ]
-        assert runtime_imports == []
+        assert data["tts_reason"] == "Crane requires a readable, nonempty WAV reference"
 
     # -----------------------------------------------------------------
     # POST /api/voice/transcribe

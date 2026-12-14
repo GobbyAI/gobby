@@ -484,7 +484,7 @@ async fn implicit_unsets_are_authorized() -> Result<()> {
 async fn no_op_at_max_revision_succeeds() -> Result<()> {
     database_case(async |db| {
         let hub = Hub::at_revision(db, MAX_REVISION).await?;
-        hub.seed("voice.tts_temperature", "1").await?;
+        hub.seed("voice.transcription_timeout_seconds", "1").await?;
         hub.set_secret("bound", "plaintext").await?;
         hub.seed(QDRANT, r#""$secret:bound""#).await?;
         let before = hub.rows().await?;
@@ -493,7 +493,7 @@ async fn no_op_at_max_revision_succeeds() -> Result<()> {
         // absent override, and a secret that already holds the plaintext.
         let mut request = patch(
             &[
-                ("voice.tts_temperature", "1.0"),
+                ("voice.transcription_timeout_seconds", "1.0"),
                 ("logging.backup_count", "5"),
             ],
             &["ui.host"],

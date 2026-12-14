@@ -8,20 +8,52 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-/// An exclusive lock on a file's `.<name>.lock` sidecar, released when dropped.
+/// An exclusive lock on an open file, released when dropped.
+///
+/// The drop unlocks before it closes. A child forked before its exec holds a copy of every open
+/// file description, so a lock released only by the close would stay held until that child execs.
 #[derive(Debug)]
 pub struct FileLock {
-    _file: File,
+    file: File,
+}
+
+impl FileLock {
+    /// Wraps a file whose exclusive lock the caller has just taken.
+    pub fn from_locked(file: File) -> Self {
+        Self { file }
+    }
+
+    /// The locked file.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: `flock` reads only the descriptor, which `self.file` owns and keeps open
+            // here. A failed unlock leaves the close to release the lock, so it is ignored.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 /// Takes the exclusive sidecar lock for `path`: `.<name>.lock` in the same directory, created
 /// 0600, held with `flock(LOCK_EX)` and no timeout, so it interlocks with Python's lock.
 #[cfg(unix)]
 pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
+    exclusive_lock_file(&sibling(path, ".", ".lock")?)
+}
+
+/// Opens the exact lock path at mode 0600 and holds an exclusive flock until drop.
+#[cfg(unix)]
+pub fn exclusive_lock_file(lock_path: &Path) -> io::Result<FileLock> {
     use std::os::fd::AsRawFd as _;
 
-    let lock_path = sibling(path, ".", ".lock")?;
-    fs::create_dir_all(parent_of(path))?;
+    fs::create_dir_all(parent_of(lock_path))?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -33,7 +65,7 @@ pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
     loop {
         // SAFETY: `flock` reads only the descriptor, which `file` owns and keeps open here.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(FileLock { _file: file });
+            return Ok(FileLock::from_locked(file));
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -44,7 +76,13 @@ pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
 
 /// The bootstrap lock is unix-only; every other target refuses before the file is read.
 #[cfg(not(unix))]
-pub fn exclusive_file_lock(_path: &Path) -> io::Result<FileLock> {
+pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
+    exclusive_lock_file(path)
+}
+
+/// Exact-path file locking is unavailable on this platform.
+#[cfg(not(unix))]
+pub fn exclusive_lock_file(_lock_path: &Path) -> io::Result<FileLock> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "the bootstrap lock is not supported on this platform",
