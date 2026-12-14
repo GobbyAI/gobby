@@ -225,7 +225,8 @@ async fn run_pass(
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: None,
         project_path: None,
         data: &Map::new(),

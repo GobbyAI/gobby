@@ -169,6 +169,7 @@ mod sessions_ports;
 
 #[path = "sessions_transcripts.rs"]
 mod sessions_transcripts;
+mod sessions_windows;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;

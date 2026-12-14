@@ -155,7 +155,11 @@ impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
 
 /// One event's verified inputs.
 pub struct PassInput<'a> {
-    pub event: RuleTriggerEvent,
+    /// The resolved trigger list; one pass runs over the union of their rules
+    /// (rule_selection.py:28-64).
+    pub triggers: &'a [RuleTriggerEvent],
+    /// The hook's own event type, which rules read as `event.event_type` (evaluation.py:580).
+    pub event_type: &'a str,
     /// The project the caller verified; never read from the payload.
     pub project_id: Option<Uuid>,
     /// The checkout path the caller verified, if any; never read from a rule variable.
@@ -257,10 +261,10 @@ impl PassDriver {
     pub async fn load<S: CompiledRuleSource>(
         &self,
         source: &S,
-        event: RuleTriggerEvent,
+        triggers: &[RuleTriggerEvent],
         project_id: Option<Uuid>,
     ) -> Result<CompiledLoad, PassError> {
-        self.rules.load(source, event, project_id).await
+        self.rules.load(source, triggers, project_id).await
     }
 
     /// Run the pass. The event data is first normalized with the caller's checkout reads, so
@@ -304,7 +308,7 @@ impl PassDriver {
         scope: LoopScope<'_, '_>,
         mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
-        let load = self.load(source, input.event, input.project_id).await?;
+        let load = self.load(source, input.triggers, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
             input,
@@ -639,7 +643,7 @@ fn named(
                 .collect(),
         ),
         "event" => json!({
-            "event_type": input.event.as_str(),
+            "event_type": input.event_type,
             "data": input.data,
             "metadata": input.metadata,
             "source": null,
