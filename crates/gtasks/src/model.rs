@@ -205,15 +205,19 @@ pub(crate) fn optional<T: FromSqlOwned>(row: &Row, column: &str) -> Result<Optio
 }
 
 pub(crate) fn timestamp(row: &Row, key: &str) -> Result<Value, Error> {
-    Ok(json!(optional::<DateTime<Utc>>(row, key)?.map(|time| {
-        use chrono::Timelike;
-        let precision = if time.nanosecond() == 0 {
-            SecondsFormat::Secs
-        } else {
-            SecondsFormat::Micros
-        };
-        time.to_rfc3339_opts(precision, false)
-    })))
+    Ok(json!(optional::<DateTime<Utc>>(row, key)?.map(isoformat)))
+}
+
+/// Python's `datetime.isoformat()` for a stored timestamp: whole seconds drop
+/// the fraction, anything else keeps microseconds.
+pub(crate) fn isoformat(time: DateTime<Utc>) -> String {
+    use chrono::Timelike;
+    let precision = if time.nanosecond() == 0 {
+        SecondsFormat::Secs
+    } else {
+        SecondsFormat::Micros
+    };
+    time.to_rfc3339_opts(precision, false)
 }
 
 fn task_state(row: &Row, fields: &Fields) -> Result<Value, Error> {

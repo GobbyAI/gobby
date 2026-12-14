@@ -374,6 +374,9 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+#[path = "tasks_write.rs"]
+mod tasks_write;
+
 mod terminal_family_inventory;
 #[cfg(unix)]
 mod terminal_family_tools;
