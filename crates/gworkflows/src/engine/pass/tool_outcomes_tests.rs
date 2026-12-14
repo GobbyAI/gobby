@@ -103,6 +103,7 @@ pub(super) async fn evaluate_with_facts(
         variables,
         reads: &mut reads,
         session_queries: None,
+        task_queries: None,
     };
     Condition::prepare(expression, &rule_functions)
         .expect("test condition prepares")

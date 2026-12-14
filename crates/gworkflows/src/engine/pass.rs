@@ -241,7 +241,7 @@ pub(super) struct LoopScope<'q, 't> {
     /// When false, the first blocking rule ends the loop.
     pub(super) aggregate_blocks: bool,
     pub(super) session_queries: Option<&'q mut (dyn HelperQueries + Send + 'q)>,
-    pub(super) _task_queries: Option<&'t mut (dyn TaskQueries + Send + 't)>,
+    pub(super) task_queries: Option<&'t mut (dyn TaskQueries + Send + 't)>,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -285,7 +285,7 @@ impl PassDriver {
             mode: PassMode::Full,
             aggregate_blocks: true,
             session_queries,
-            _task_queries: task_queries,
+            task_queries,
         };
         self.evaluate_normalized(source, input, &Map::new(), reads, scope, None)
             .await
@@ -311,6 +311,7 @@ impl PassDriver {
             facts,
             reads,
             session_queries: scope.session_queries,
+            task_queries: scope.task_queries,
             mode: scope.mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
@@ -336,12 +337,13 @@ impl PassDriver {
     }
 }
 
-pub(super) struct Run<'p, 'q, 'i, 'c, B: NodeCheckoutBackend> {
+pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     rules: &'p CompiledRules,
     input: &'p PassInput<'i>,
     facts: &'p Map<String, Json>,
     reads: &'p mut CheckoutReads<'c, B>,
     session_queries: Option<&'p mut (dyn HelperQueries + Send + 'q)>,
+    task_queries: Option<&'p mut (dyn TaskQueries + Send + 't)>,
     mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
@@ -350,7 +352,7 @@ pub(super) struct Run<'p, 'q, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) proxy_hooks: Vec<DeferredProxyHook>,
 }
 
-impl<'p, 'q, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 'i, 'c, B> {
+impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, B> {
     /// One rule through the loop; true when it applied an effect or blocked.
     async fn rule_applies(
         &mut self,
@@ -531,13 +533,14 @@ impl<'p, 'q, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 'i, 'c, B> {
         condition.evaluate(&mut self.scope()).await
     }
 
-    fn scope(&mut self) -> PassScope<'_, 'q, 'i, 'c, B> {
+    fn scope(&mut self) -> PassScope<'_, 'q, 't, 'i, 'c, B> {
         PassScope {
             input: self.input,
             facts: self.facts,
             variables: &self.variables,
             reads: self.reads,
             session_queries: self.session_queries.as_deref_mut(),
+            task_queries: self.task_queries.as_deref_mut(),
         }
     }
 
@@ -656,12 +659,13 @@ fn named(
     })
 }
 
-struct PassScope<'s, 'q, 'i, 'c, B: NodeCheckoutBackend> {
+struct PassScope<'s, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     input: &'s PassInput<'i>,
     facts: &'s Map<String, Json>,
     variables: &'s Map<String, Json>,
     reads: &'s mut CheckoutReads<'c, B>,
     session_queries: Option<&'s mut (dyn HelperQueries + Send + 'q)>,
+    task_queries: Option<&'s mut (dyn TaskQueries + Send + 't)>,
 }
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
@@ -685,7 +689,7 @@ const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
 const TOOL_CALL_FAILED: &str = "tool_call_failed";
 const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
-impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, B> {
+impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
         let json = named(self.input, self.facts, self.variables, name)?;
         Value::from_json(&json).ok()
@@ -695,6 +699,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, B> {
         is_checkout_helper(name)
             || helpers::is_path_helper(name)
             || helpers::is_session_helper(name)
+            || helpers::is_task_helper(name)
             || has_helper(self.input.host, name)
     }
 
@@ -724,6 +729,16 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, B> {
             return Box::pin(async move {
                 let mut reads = Reads::new(queries);
                 helpers::call_session_helper(&mut reads, name, &args)
+                    .await
+                    .unwrap_or(Err(HelperError::Exception))
+            });
+        }
+        if helpers::is_task_helper(name) {
+            let Some(queries) = self.task_queries.as_deref_mut() else {
+                return Box::pin(async { Err(HelperError::UnavailableReader) });
+            };
+            return Box::pin(async move {
+                helpers::call_task_helper(queries, name, &args)
                     .await
                     .unwrap_or(Err(HelperError::Exception))
             });

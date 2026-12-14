@@ -26,7 +26,7 @@ pub(crate) mod time_windows;
 pub(crate) mod tool_outcomes;
 pub(crate) mod validation_wrapper;
 
-pub use tasks::call_task_helper;
+pub use tasks::{call_task_helper, is_task_helper};
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]

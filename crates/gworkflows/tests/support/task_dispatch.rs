@@ -1,6 +1,6 @@
 use std::future::ready;
 
-use gobby_workflows::condition::helpers::{INVENTORY, call_task_helper};
+use gobby_workflows::condition::helpers::{INVENTORY, call_task_helper, is_task_helper};
 use gobby_workflows::condition::value::truthy;
 
 use super::{
@@ -145,6 +145,7 @@ async fn task_helpers_with_a_reader_match_direct_dispatch_in_the_rule_pass() {
     let empty_args = Args::default();
     for &name in INVENTORY {
         let expected = cases.iter().any(|(case, _)| *case == name);
+        assert_eq!(is_task_helper(name), expected, "{name} rule registration");
         assert_eq!(
             call_task_helper(&mut direct_queries, name, &empty_args)
                 .await
