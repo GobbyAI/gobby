@@ -128,6 +128,12 @@ fn hub() -> Option<Hub> {
     let run = start_run_database(&guard).expect("start a run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
     SchemaRunner::new(&mut client, "public")
+        .map(|runner| {
+            runner.with_catalog_lock_wait(
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            )
+        })
         .and_then(|mut runner| runner.apply())
         .expect("apply the schema");
     client

@@ -83,6 +83,10 @@ pub trait PassRunner: Send {
         Box::pin(async { Ok(None) })
     }
 
+    fn task_commits(&mut self, _task: Uuid) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Hear of an agent or step refusal, with the event data and variables it was made on.
     fn refused(
         &mut self,
@@ -141,6 +145,16 @@ pub trait DriverStore: Send + Sync {
 
     /// Read a project's name and this machine's checkout root.
     fn project(&self, _project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Verify the task belongs to the admitted project before reading its linked commits.
+    /// A missing task or project mismatch returns `None`.
+    fn target_task_commit_presence(
+        &self,
+        _project_id: Uuid,
+        _task_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -516,6 +530,13 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         match self.project {
             PassProject::GlobalOnly => Box::pin(async { Ok(None) }),
             PassProject::Project(id) => self.driver.store.project(id),
+        }
+    }
+
+    fn task_commits(&mut self, task: Uuid) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        match self.project {
+            PassProject::GlobalOnly => Box::pin(async { Ok(None) }),
+            PassProject::Project(id) => self.driver.store.target_task_commit_presence(id, task),
         }
     }
 
