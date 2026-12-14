@@ -8040,7 +8040,9 @@ mod eval_context {
     use gobby_core::route_family::BoxFut;
     use gobby_workflows::definitions::StoredRule;
     use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
-    use gobby_workflows::engine::eval_context::{ProjectRecord, RuleConfig, SurveyScope};
+    use gobby_workflows::engine::eval_context::{
+        ProjectRecord, ReleaseBounds, RuleConfig, SurveyScope,
+    };
     use gobby_workflows::engine::pass::PassOutcome;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::event::{HookEvent, SessionSource};
@@ -8455,9 +8457,32 @@ mod eval_context {
             enforcement_enabled: true,
             aggregate_blocks: true,
             survey: SurveyScope::Gobby,
+            release_bounds: ReleaseBounds {
+                lock_ms: 1000,
+                statement_ms: 5000,
+            },
         };
         assert_eq!(read(json!({})), defaults);
         assert_eq!(RuleConfig::default(), defaults);
+
+        // Each release bound is a positive integer of milliseconds; anything else keeps its
+        // default.
+        let lock = "workflow.ownership_release_lock_timeout_ms";
+        let statement = "workflow.ownership_release_statement_timeout_ms";
+        assert_eq!(
+            read(json!({lock: 250, statement: 750})).release_bounds,
+            ReleaseBounds {
+                lock_ms: 250,
+                statement_ms: 750,
+            }
+        );
+        for value in [json!(0), json!(-5), json!(2.5), json!("250"), json!(null)] {
+            assert_eq!(
+                read(json!({lock: value, statement: value})),
+                defaults,
+                "{value}"
+            );
+        }
 
         // `is False` and `is not False`: only the literal turns a switch off.
         for value in [

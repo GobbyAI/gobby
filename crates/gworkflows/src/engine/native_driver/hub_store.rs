@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::json::{CANONICAL, Json, dumps};
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 use super::{
     BaseMergeBranches, BlockAuditRow, CheckoutRoots, ClaimMerge, CleanLedgerRelease, DriverError,
-    DriverStore, ProjectRecord, ReleaseError, project,
+    DriverStore, ProjectRecord, ReleaseBounds, ReleaseError, project, release_bounds,
 };
 use crate::engine::observers::{
     MalformedLiveStarts, RELEASE_KEYS, normalize_task_checkout_root, release_session_dirty_files,
@@ -125,8 +126,13 @@ impl<'p> HubDriverStore<'p> {
 
 impl HubDriverStore<'_> {
     /// session_edit_ledger.py:163-221 for one owner. The root is normalized here, off the async
-    /// thread and before the transaction (task_claim_state.py:148-155).
-    async fn release_owner(&self, release: &CleanLedgerRelease) -> Result<(), ReleaseError> {
+    /// thread and before the transaction (task_claim_state.py:148-155). `bounds` are set local
+    /// to the transaction before `mutate_in` waits for the session variable lock.
+    async fn release_owner(
+        &self,
+        release: &CleanLedgerRelease,
+        bounds: ReleaseBounds,
+    ) -> Result<(), ReleaseError> {
         let owner = &release.owner_session_id;
         let Ok(session_id) = Uuid::parse_str(owner) else {
             warn_release(owner, "not a session id");
@@ -139,10 +145,13 @@ impl HubDriverStore<'_> {
             warn_release(owner, "checkout root unavailable");
             return Ok(());
         };
-        let lock = SessionVariableMutation { session_id };
+        let lock_timeout = format!("{}ms", bounds.lock_ms);
+        let statement_timeout = format!("{}ms", bounds.statement_ms);
         let outcome = self
             .pool
-            .transaction(Some(&lock), async |txn| {
+            .transaction(None, async |txn| -> Result<_, SessionVariableError> {
+                txn.execute(SET_RELEASE_BOUNDS, &[&lock_timeout, &statement_timeout])
+                    .await?;
                 mutate_in(txn, session_id, &RELEASE_KEYS, true, |variables| {
                     match release_session_dirty_files(variables, &release.paths, root.as_deref()) {
                         Ok((_, write)) => (Ok(()), write),
@@ -178,16 +187,19 @@ fn warn_release(owner: &str, class: &str) {
     tracing::warn!("Could not release stale clean ledger entries for session {owner:?}: {class}");
 }
 
-/// commit_guard.py:749: a pool acquire timeout or a canceled statement (SQLSTATE 57014) is a
-/// timeout;
-/// any other store error is a database failure.
+/// commit_guard.py:749: a pool acquire timeout, a lock wait past its bound (SQLSTATE 55P03) or
+/// a canceled statement (SQLSTATE 57014) is a timeout; any other store error is a database
+/// failure.
 fn release_error(error: &SessionVariableError) -> ReleaseError {
     match error {
         SessionVariableError::Transaction(TransactionError::Pool(PoolError::AcquireTimeout)) => {
             ReleaseError::TimedOut
         }
         SessionVariableError::Transaction(TransactionError::Server(error))
-            if error.code().map(|code| code.code()) == Some("57014") =>
+            if matches!(
+                error.code().map(|code| code.code()),
+                Some("55P03" | "57014")
+            ) =>
         {
             ReleaseError::TimedOut
         }
@@ -225,6 +237,9 @@ fn merge_error(error: SessionVariableError) -> DriverError {
     }
 }
 
+/// `SET LOCAL lock_timeout` and `SET LOCAL statement_timeout`, with the values bound.
+const SET_RELEASE_BOUNDS: &str = "SELECT set_config('lock_timeout', $1, true), \
+     set_config('statement_timeout', $2, true)";
 const LOAD_VARIABLES: &str =
     "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid";
 /// task_claim_projection.py:53-55. `tasks.id` sorts by uuid; a bare `id` would name the text
@@ -311,11 +326,18 @@ impl DriverStore for HubDriverStore<'_> {
     fn release_clean_ledger<'a>(
         &'a self,
         releases: &'a [CleanLedgerRelease],
+        bounds: ReleaseBounds,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
         Box::pin(async move {
             let mut first = None;
             for release in releases {
-                if let Err(error) = self.release_owner(release).await {
+                // An owner reached with less than a millisecond left opens no transaction.
+                let outcome = match release_bounds::clamp(bounds, deadline, Instant::now()) {
+                    Some(bounds) => self.release_owner(release, bounds).await,
+                    None => Err(ReleaseError::TimedOut),
+                };
+                if let Err(error) = outcome {
                     first.get_or_insert(error);
                 }
             }
@@ -483,8 +505,14 @@ impl DriverStore for OwnedHubDriverStore {
     fn release_clean_ledger<'a>(
         &'a self,
         releases: &'a [CleanLedgerRelease],
+        bounds: ReleaseBounds,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
-        Box::pin(async move { self.store().release_clean_ledger(releases).await })
+        Box::pin(async move {
+            self.store()
+                .release_clean_ledger(releases, bounds, deadline)
+                .await
+        })
     }
 
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
