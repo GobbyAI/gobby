@@ -1,12 +1,264 @@
-use serde_json::Value;
+use std::collections::HashSet;
+
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, HeaderValue, Method};
+use gobby_runtime::json::{Json, dumps};
+use serde_json::{Map, Value, json};
 
 use crate::AiState;
+use crate::config::{DecisionKind, SystemOneEndpoint};
+use crate::host::{HostRequest, HostTimeouts, TransportError};
 
-/// Evaluate the named questions and return the answers in input order.
+mod systemone;
+
+const MAX_QUESTIONS: usize = 64;
+
+struct Question<'a> {
+    index: usize,
+    name: &'a str,
+    payload: Value,
+}
+
+struct Group<'a> {
+    endpoint: SystemOneEndpoint<'a>,
+    questions: Vec<Question<'a>>,
+}
+
+struct Failure {
+    reason: &'static str,
+    detail: String,
+}
+
+impl Failure {
+    fn new(reason: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            detail: detail.into(),
+        }
+    }
+
+    fn outcome(&self, kind: &Value) -> Value {
+        json!({
+            "type": kind,
+            "success": false,
+            "reason": self.reason,
+            "detail": self.detail,
+        })
+    }
+}
+
+/// Evaluate ordinary SystemOne questions and return the answers in input order.
 pub async fn evaluate(
-    _ai: &AiState,
-    _state: &Value,
-    _questions: &[(String, Value)],
+    ai: &AiState,
+    state: &Value,
+    questions: &[(String, Value)],
 ) -> Vec<(String, Value)> {
-    Vec::new()
+    let mut names = HashSet::new();
+    if !state.is_object()
+        || !(1..=MAX_QUESTIONS).contains(&questions.len())
+        || questions.iter().any(|(name, _)| !names.insert(name))
+    {
+        let failure = Failure::new(
+            "invalid_request",
+            "expected a state object and 1 to 64 uniquely named questions",
+        );
+        return questions
+            .iter()
+            .map(|(name, question)| (name.clone(), failure.outcome(&question["type"])))
+            .collect();
+    }
+    let config = ai.config();
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    let mut outcomes = vec![Value::Null; questions.len()];
+    for (index, (name, input)) in questions.iter().enumerate() {
+        let Some((kind, payload)) = prepare_question(name, input) else {
+            outcomes[index] =
+                Failure::new("invalid_request", "invalid question").outcome(&input["type"]);
+            continue;
+        };
+        let Some(endpoint) = config
+            .as_deref()
+            .and_then(|config| config.systemone_decision_endpoint(kind))
+        else {
+            outcomes[index] = Failure::new("unconfigured", "no supported decision endpoint")
+                .outcome(&input["type"]);
+            continue;
+        };
+        let question = Question {
+            index,
+            name,
+            payload,
+        };
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| group.endpoint.same_settings(&endpoint))
+        {
+            group.questions.push(question);
+        } else {
+            groups.push(Group {
+                endpoint,
+                questions: vec![question],
+            });
+        }
+    }
+
+    // Choice, noul and score select at most three distinct SystemOne endpoints.
+    let mut groups = groups.into_iter();
+    let (first, second, third) = tokio::join!(
+        settle(ai, state, groups.next()),
+        settle(ai, state, groups.next()),
+        settle(ai, state, groups.next()),
+    );
+    for (index, outcome) in first.into_iter().chain(second).chain(third) {
+        outcomes[index] = outcome;
+    }
+
+    questions
+        .iter()
+        .map(|(name, _)| name.clone())
+        .zip(outcomes)
+        .collect()
+}
+
+fn prepare_question(name: &str, input: &Value) -> Option<(DecisionKind, Value)> {
+    if !(1..=100).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    {
+        return None;
+    }
+    let kind = input["type"].as_str()?;
+    let instructions = input["instructions"].as_str()?;
+    if instructions.trim().is_empty() {
+        return None;
+    }
+    let mut payload = json!({"type": kind, "instructions": instructions});
+    let kind = match kind {
+        "choice" => {
+            let criteria = &input["criteria"];
+            let options = criteria.as_object()?;
+            if !(2..=255).contains(&options.len()) || !options.values().all(Value::is_string) {
+                return None;
+            }
+            payload["criteria"] = criteria.clone();
+            DecisionKind::Choice
+        }
+        "noul" => DecisionKind::Noul,
+        "score" => {
+            let levels = input["levels"].as_array()?;
+            if !(2..=10).contains(&levels.len())
+                || !levels
+                    .iter()
+                    .all(|level| level.as_str().is_some_and(|text| !text.trim().is_empty()))
+            {
+                return None;
+            }
+            payload["criteria"] = Value::Array(levels.clone());
+            DecisionKind::Score
+        }
+        "box" => DecisionKind::Box,
+        _ => return None,
+    };
+    Some((kind, payload))
+}
+
+async fn settle(ai: &AiState, state: &Value, group: Option<Group<'_>>) -> Vec<(usize, Value)> {
+    let Some(group) = group else {
+        return Vec::new();
+    };
+    match request(ai, state, &group).await {
+        Ok(answers) => answers,
+        Err(failure) => group
+            .questions
+            .into_iter()
+            .map(|question| (question.index, failure.outcome(&question.payload["type"])))
+            .collect(),
+    }
+}
+
+async fn request(
+    ai: &AiState,
+    state: &Value,
+    group: &Group<'_>,
+) -> Result<Vec<(usize, Value)>, Failure> {
+    let endpoint = &group.endpoint;
+    let questions: Map<String, Value> = group
+        .questions
+        .iter()
+        .map(|question| (question.name.to_owned(), question.payload.clone()))
+        .collect();
+    let body = json!({"model": endpoint.model, "state": state, "questions": questions});
+    let estimated = estimate_tokens(&body);
+    if estimated > endpoint.max_input_tokens as usize {
+        return Err(Failure::new(
+            "oversize",
+            format!("~{estimated} tokens exceeds {}", endpoint.max_input_tokens),
+        ));
+    }
+    if let Some(limit) = endpoint
+        .max_question_tokens
+        .filter(|&limit| estimated > limit as usize)
+    {
+        for question in &group.questions {
+            let branch = json!({
+                "model": endpoint.model,
+                "state": state,
+                "questions": {(question.name): question.payload},
+            });
+            if estimate_tokens(&branch) > limit as usize {
+                return Err(Failure::new(
+                    "oversize",
+                    format!("question {} exceeds {limit} tokens", question.name),
+                ));
+            }
+        }
+    }
+    let body = serde_json::to_vec(&body)
+        .map_err(|_| Failure::new("invalid_request", "cannot serialize decision input"))?;
+    if let Some(limit) = endpoint
+        .max_request_bytes
+        .filter(|&limit| body.len() > limit as usize)
+    {
+        return Err(Failure::new(
+            "oversize",
+            format!("{} bytes exceeds {limit}", body.len()),
+        ));
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let request = HostRequest {
+        method: Method::POST,
+        url: format!("{}/v1/systemone", endpoint.base.trim_end_matches('/')),
+        headers,
+        body: body.into(),
+        timeouts: HostTimeouts {
+            connect: endpoint.timeout,
+            read: endpoint.timeout,
+        },
+    };
+    let timeout = || {
+        Failure::new(
+            "timeout",
+            format!("no answer within {}s", endpoint.timeout.as_secs_f64()),
+        )
+    };
+    let response = tokio::time::timeout(endpoint.timeout, ai.host().send(request))
+        .await
+        .map_err(|_| timeout())?
+        .map_err(|error| match error {
+            TransportError::Timeout => timeout(),
+            _ => Failure::new("transport", "decision endpoint request failed"),
+        })?;
+    if !response.status.is_success() {
+        return Err(Failure::new(
+            "http_status",
+            format!("HTTP {}", response.status.as_u16()),
+        ));
+    }
+    systemone::decode(group, &response.body)
+}
+
+fn estimate_tokens(body: &Value) -> usize {
+    dumps(&Json::from(body)).len() / 4
 }
