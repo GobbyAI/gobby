@@ -1,5 +1,10 @@
 //! TPL retention registration and isolated database behavior.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
 use gobby_daemon::periodic::{NativeOutcome, NativeStop, SegmentSpec, steps};
@@ -163,6 +168,60 @@ async fn purge(database_url: &str, epoch: i64) -> NativeOutcome {
         (entry().construct)(&context).expect("construct retention against the isolated database");
     let (_stop, receiver) = watch::channel(false);
     native.run(NativeStop(receiver)).await
+}
+
+#[tokio::test]
+async fn tpl_retention_uses_the_admitted_pool_without_opening_its_own() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
+        .await
+        .unwrap();
+    let task = tokio::spawn(connection);
+    seed(&client).await;
+    assert_remaining(&client, ALL_ROWS, ALL_ROWS).await;
+
+    let fence = WriteFence::new(DEPLOYMENT, EPOCH);
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-tpl-retention-fixture".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("construct the fixture's shared pool")
+    .with_fence(fence.clone());
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let family = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::new(pool)),
+        config,
+        home: Default::default(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Default::default(),
+    });
+    let context = NativeContext {
+        database_url: "invalid database URL",
+        home: family.home(),
+        fence: Some(&fence),
+        family: Some(&family),
+        clock: None,
+    };
+    let native = (entry().construct)(&context)
+        .expect("retention uses the admitted pool and never parses the raw URL");
+    let (_stop, receiver) = watch::channel(false);
+    let outcome = native.run(NativeStop(receiver)).await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_remaining(&client, SURVIVORS, SURVIVORS).await;
+    drop(client);
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
