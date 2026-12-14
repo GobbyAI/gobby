@@ -7748,6 +7748,7 @@ The exception covers the deletions and the rewrites they required, with no other
 
 <!-- gport:kept found:B0-WRITE -->
 - Team claim refusals and the single manager per epic are deferred to #26195. Python retains its existing behavior while these paths are proxied. Native task writes omit `team_manager_required`, `team_seat_required`, and the rule entry point for those checks. The operator directed that team claim scope be rewritten as a rule after the port. Red 5 sections 4.1 and 4.3 and Green 6 omit these team cases.
+- #25971, dormant `gobby-tasks:update_observed_files`, landed at `7db9ff08d1a4b496e8ed663865bbbf0245483302`. The storage export `gobby_tasks::write::observed_files::update_observed_files` derives paths from linked commits in the registered project checkout, rechecks the commit list under the task row lock, and replaces observed annotations while preserving declared ones. The verified local caller binding stays outside the active registry. Order 2255 passed the focused test and all 169 Tasks package tests with zero warnings.
 <!-- gport:end found:B0-WRITE -->
 
 ### B0-CLOSE
