@@ -15,6 +15,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::processor::{ProcessorEvent, ProcessorHost, QuotaSignal};
+use crate::processor_effects::{self, Eligibility, Published};
 use crate::processor_usage::{
     LiveWrite, SubagentCursors, fresh_records, ingest_subagents, observe_quota, plan_live,
     store_counts, store_runs, store_tail, stored_session, write_live,
@@ -70,6 +71,7 @@ pub(crate) struct Completion {
 pub(crate) struct Progress {
     file_state: Option<FileState>,
     pub(crate) mirror_start_offset: u64,
+    pub(crate) mirror_eligibility: Eligibility,
     pub(crate) offset: Option<u64>,
     pub(crate) message_index: Option<usize>,
     parser_state: Option<Value>,
@@ -211,6 +213,7 @@ pub(crate) async fn run_pass(
     let Some((primary, batch)) = opened.await? else {
         return Ok(PassOutcome::IDLE);
     };
+    processor_effects::before_read(host, registration).await;
     let session_id = registration.session_id;
     let format = cli_format(&registration.source);
     let (ledger, now) = (host.ledger(), host.wall_clock());
@@ -283,7 +286,7 @@ pub(crate) async fn run_pass(
     };
     let parsing = registration.clone();
     let started_at = stored.as_ref().map(|(row, _)| row.created_at);
-    let (parsed, metadata, primary) = blocking(move || {
+    let (parsed, metadata, starts, primary) = blocking(move || {
         let text = batch.lines.concat();
         let mut parsed = parse_batch(&parsing, primary.file(), format, &batch.lines, &text);
         if let Some(started_at) = started_at {
@@ -294,9 +297,10 @@ pub(crate) async fn run_pass(
         if was_caught_up && caught_up {
             parsed.quota = fresh_records(&batch, now);
         }
-        (parsed, batch.metadata, primary)
+        (parsed, batch.metadata, batch.starts, primary)
     })
     .await?;
+    let raised_floor = processor_effects::raised_floor(host, registration).await?;
     if let Some(ledger) = &ledger
         && format == CliFormat::Claude
     {
@@ -347,16 +351,33 @@ pub(crate) async fn run_pass(
         progress.message_index = parsed.last_message_index.or(progress.message_index);
         progress.parser_state = Some(parsed.parser_state);
         progress.render = parsed.render;
+        if let Some(raised) = raised_floor {
+            let state = &mut *progress;
+            processor_effects::admit_records(
+                &mut state.mirror_eligibility,
+                &mut state.mirror_start_offset,
+                raised,
+                &parsed.records,
+                &starts,
+                start,
+            );
+        }
         progress.held_interrupt = interrupted && !caught_up;
         progress.stats = stats;
         progress.caught_up = caught_up;
         progress.droid_total_read |= parsed.has_usage;
-        let completed_turn = parsed.closed_assistant && progress.completion.take().is_some();
+        let closed_assistant = parsed
+            .published
+            .closed
+            .iter()
+            .any(|message| message.role == "assistant");
+        let completed_turn = closed_assistant && progress.completion.take().is_some();
         if parsed.has_user_input {
             progress.completion = None;
         }
         completed_turn
     };
+    processor_effects::publish(host, registration, parsed.published).await;
     if end == metadata.len() {
         let (cache, session) = (cache_dir.to_path_buf(), session_id.to_string());
         // Without a current index a restart reads the transcript again.
@@ -443,7 +464,8 @@ struct ParsedBatch {
     /// Records that count as session activity; a title alone does not.
     has_activity: bool,
     has_user_input: bool,
-    closed_assistant: bool,
+    /// The groups this batch closed and the group it leaves open.
+    published: Published,
     /// Whether the last turn marker is an interrupt; `None` without a marker.
     interrupted: Option<bool>,
 }
@@ -494,7 +516,10 @@ fn parse_batch(
                 )
         }),
         has_usage: messages().any(|message| message.usage.as_ref().is_some_and(has_tokens)),
-        closed_assistant: closed.iter().any(|message| message.role == "assistant"),
+        published: Published {
+            closed,
+            open: render.current().cloned(),
+        },
         interrupted: latest_lifecycle_interrupt(Some(format.name()), lines),
         render,
         runs: Vec::new(),

@@ -12,6 +12,7 @@ use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_sessions::mutate::{RunSessionOutcome, StatusSink, transition_run_sessions_in};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_terminals::repository::{exit_run_terminal_in, get_for_update};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ComposedResult};
@@ -177,6 +178,7 @@ async fn settle(
         counters: Some([request.tool_calls_count, request.turns_used]),
         sandbox_violations: request.sandbox_violations,
         held_terminals: request.held_terminals,
+        composed: None,
     };
     store_ending(tx, sessions, &ending).await?;
     Ok(EndedRunOutcome::Terminated { status })
@@ -196,6 +198,8 @@ pub(crate) struct RunEnding<'a> {
     pub counters: Option<[i32; 2]>,
     pub sandbox_violations: Option<SandboxViolations>,
     pub held_terminals: &'a [Uuid],
+    /// What the run's waiters get. It is stored for the waiters that read the row.
+    pub composed: Option<&'a ComposedResult>,
 }
 
 /// Ends the run, its terminal and its sessions, as `_execute_terminal_transition` does in
@@ -210,6 +214,10 @@ pub(crate) async fn store_ending(
     let violations_truncated = violations.map(|violations| violations.truncated);
     let tool_calls_count = ending.counters.map(|[tool_calls, _]| tool_calls);
     let turns_used = ending.counters.map(|[_, turns]| turns);
+    let completion = ending.composed.map_or_else(
+        || json!({}),
+        |composed| json!({ "completion": composed.to_value() }),
+    );
     // The violation count outlives the log it came from. Without a log, a stored count stays
     // only if it is a whole number, as `sandbox_record` judges it in
     // `src/gobby/storage/agents/_sandbox_records.py`.
@@ -256,8 +264,21 @@ pub(crate) async fn store_ending(
                                  'violation_count_truncated', false
                              )
                          END
-                     )
-                 ELSE resume_metadata_json
+                     ) || $10::jsonb
+                 WHEN $10::jsonb = '{}'::jsonb THEN resume_metadata_json
+                 -- Metadata Python cannot read as an object reads as empty there
+                 -- (`normalize_resume_metadata`), so the result replaces it. Text jsonb
+                 -- cannot hold, such as an escaped NUL, also reads as empty here.
+                 WHEN jsonb_typeof(resume_metadata_json) = 'string'
+                     AND pg_input_is_valid(resume_metadata_json #>> '{}', 'jsonb')
+                 THEN CASE
+                     WHEN jsonb_typeof((resume_metadata_json #>> '{}')::jsonb) = 'object'
+                     THEN (resume_metadata_json #>> '{}')::jsonb || $10::jsonb
+                     ELSE $10::jsonb
+                 END
+                 WHEN jsonb_typeof(resume_metadata_json) = 'object'
+                 THEN resume_metadata_json || $10::jsonb
+                 ELSE $10::jsonb
              END,
              completed_at = statement_timestamp(),
              updated_at = statement_timestamp()
@@ -272,6 +293,7 @@ pub(crate) async fn store_ending(
             &violation_count,
             &violations_truncated,
             &ending.terminal_reason,
+            &completion,
         ],
     )
     .await?;

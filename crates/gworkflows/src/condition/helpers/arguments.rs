@@ -7,6 +7,8 @@ mod shell_review;
 
 use gobby_runtime::classifier::classify_validation_command;
 
+pub(crate) use discovery::is_tool_unlocked;
+
 use super::{bind, instruction_requirements, paths};
 use crate::condition::value::{Value, str_value};
 use crate::condition::{Args, HelperError};

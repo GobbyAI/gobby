@@ -434,7 +434,7 @@ fn bounded_prefix_timeout_does_not_hide_later_reads() -> std::io::Result<()> {
 
 #[test]
 fn admitted_local_project_root_rejects_oversized_marker() -> std::io::Result<()> {
-    use crate::condition::helpers::definition_pins::MAX_SOURCE_BYTES;
+    use crate::seams::MAX_SOURCE_BYTES;
 
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
