@@ -520,32 +520,82 @@ async fn terminal_drain_marker_reaches_runtime_owner() -> Result<()> {
 
 #[tokio::test]
 async fn healthy_backend_resets_crash_backoff() -> Result<()> {
+    use gobby_daemon::lifecycle::worker_channel::WORKER_FENCING_EPOCH_ENV;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let home = TempDir::new()?;
     let control = tokio::net::UnixListener::bind(home.path().join("exit.sock"))?;
-    let script = r#"import os,pathlib,socket
-home=pathlib.Path(os.environ['GOBBY_HOME'])
-counter=home/'runs'
-n=int(counter.read_text())+1 if counter.exists() else 1
-counter.write_text(str(n))
-if n==1: raise SystemExit(1)
-control=socket.socket(socket.AF_UNIX)
-control.connect(str(home/'exit.sock'))
-control.sendall(b'ready')
-control.recv(1)
-raise SystemExit(1)
+    let script = r#"import asyncio
+import os
+
+import recovery_worker as worker
+
+async def exit_after_release(spawn):
+    if spawn == 1:
+        while not (worker.HOME / 'exit-first').exists():
+            await asyncio.sleep(worker.POLL_SECONDS)
+    elif spawn == 2:
+        reader, writer = await asyncio.open_unix_connection(worker.HOME / 'exit.sock')
+        writer.write(b'ready')
+        await writer.drain()
+        await reader.readexactly(1)
+    else:
+        return
+    os._exit(1)
+
+worker._exit_on_spawn_marker = exit_after_release
+worker.main()
 "#;
-    let argv = serde_json::to_string(&["uv", "run", "--no-sync", "python", "-c", script])?;
+    std::fs::write(
+        home.path().join("fixture.json"),
+        r#"{"exit_on_spawn_marker":true}"#,
+    )?;
+    let argv = backend_argv(script)?;
     let mut config = backend_config(home.path(), &argv)?;
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    config.environment.insert(
+        "PYTHONPATH".into(),
+        std::env::join_paths([
+            crate_dir.join("tests/fixtures"),
+            crate_dir.join("../../src"),
+        ])?,
+    );
+    // This lease-free integration fixture uses the same epoch as the unit-test supervisor.
+    config
+        .environment
+        .insert(WORKER_FENCING_EPOCH_ENV.into(), "1".into());
+    config
+        .environment
+        .insert("GOBBY_TEST_PROTECT".into(), "1".into());
     config.drain_timeout = Duration::from_millis(100);
     let claim =
         claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("test PID claim")?;
-    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust);
+    let worker = supervisor.worker_ops();
+    let wait_for_attachment = |previous| {
+        let worker = &worker;
+        async move {
+            timeout(Duration::from_secs(60), async {
+                loop {
+                    if let Some(client) = worker.current()
+                        && Some(client.generation()) != previous
+                    {
+                        return client.generation();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("waiting for the next marked worker attachment")
+        }
+    };
     let mut state = supervisor.subscribe();
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(async move { supervisor.run(rx).await });
     let _abort = AbortOnDrop(task.abort_handle());
+    let first_generation = wait_for_attachment(None).await?;
+    std::fs::write(home.path().join("exit-first"), "")?;
     wait_for_status(&mut state, |s| matches!(s, BackendStatus::Backoff { .. })).await?;
+    wait_for_attachment(Some(first_generation)).await?;
     let (mut control, _) = timeout(Duration::from_secs(5), control.accept()).await??;
     let mut ready = [0; 5];
     timeout(Duration::from_secs(5), control.read_exact(&mut ready)).await??;
