@@ -4,7 +4,7 @@
 use serde_json::{Map, Value};
 
 use super::ObserverResult;
-use super::reads::{ObserverReads, Read};
+use super::reads::{ObserverRead, ObserverReads};
 use super::values::Scratch;
 use crate::event::{HookEvent, HookEventType};
 use uuid::Uuid;
@@ -28,9 +28,10 @@ pub(super) async fn observe(
     // never persisted (workflows/hooks.py:838-852), so the early returns write nothing.
     // `session_manager.get(session_id)` is not guarded (:16): a failed read fails the observer.
     let session = match reads.session(session_id).await {
-        Read::Available(session) => session,
-        Read::Missing => return ObserverResult::Unchanged,
-        Read::Unavailable => return ObserverResult::Failed,
+        ObserverRead::Available(session) => session,
+        ObserverRead::Missing => return ObserverResult::Unchanged,
+        ObserverRead::Unavailable => return ObserverResult::Failed,
+        ObserverRead::Deadline => return ObserverResult::Deadline,
     };
     if session.session_type != "terminal" {
         return ObserverResult::Unchanged;
@@ -38,9 +39,10 @@ pub(super) async fn observe(
     let mut scratch = Scratch::new(variables);
     // `resolve_live_for_session(session) is not None` (:18-20).
     let live = match reads.terminal_live(session_id).await {
-        Read::Available(live) => live,
-        Read::Missing => false,
-        Read::Unavailable => return ObserverResult::Failed,
+        ObserverRead::Available(live) => live,
+        ObserverRead::Missing => false,
+        ObserverRead::Unavailable => return ObserverResult::Failed,
+        ObserverRead::Deadline => return ObserverResult::Deadline,
     };
     scratch.set(HOSTED_VARIABLE, live);
     scratch.finish()
