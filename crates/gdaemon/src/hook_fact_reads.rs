@@ -18,6 +18,7 @@ use gobby_runtime::classifier::ValidationDetectionConfig;
 use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_sessions::{fingerprint, git_blob_sha1};
 use gobby_tasks::detail::read_task_durable_stop_wait;
@@ -77,6 +78,15 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             deadline,
             open_node: Arc::new(open_node),
         }
+    }
+
+    /// Supply the daemon's validation settings and trusted transcript roots for this delivery.
+    pub fn with_stop_evidence(
+        self,
+        _settings: ValidationDetectionConfig,
+        _roots: TranscriptRoots<'_>,
+    ) -> Self {
+        self
     }
 
     fn admitted_machine(&self, project: &str) -> Option<Uuid> {

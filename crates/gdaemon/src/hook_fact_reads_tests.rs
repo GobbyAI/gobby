@@ -10,10 +10,13 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_runtime::classifier::ValidationDetectionConfig;
+use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::engine::FactReads;
 use gobby_workflows::engine::observers::Read;
+use gobby_workflows::evidence::ReverseRequest;
 use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
 use uuid::Uuid;
 
@@ -800,6 +803,221 @@ async fn found_work_scratchpad_scope_uses_local_temp_and_checkout_boundaries() -
             Read::Available(false),
             Read::Unavailable
         ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_stop_session_reads_admitted_project_and_creation_time() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET created_at = '1970-01-01T00:00:03.123456Z' WHERE id = $1",
+            &[&SESSION],
+        )
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let bound = reads.found_work_stop_session(&SESSION.to_string()).await;
+    let foreign = reads
+        .found_work_stop_session(&Uuid::from_u128(999).to_string())
+        .await;
+    let admitted = match bound {
+        Read::Available(row) => Some((row.project_id, row.created_at)),
+        Read::Missing | Read::Unavailable => None,
+    };
+    assert_eq!(
+        (admitted, matches!(foreign, Read::Unavailable)),
+        (
+            Some((
+                Some(PROJECT.to_string()),
+                time::OffsetDateTime::from_unix_timestamp_nanos(3_123_456_000)?
+            )),
+            true
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_validation_settings_use_the_typed_daemon_snapshot() -> Result<()> {
+    let settings: ValidationDetectionConfig = serde_json::from_value(serde_json::json!({
+        "builtin_matchers_enabled": false,
+        "recognized_wrappers": ["fixture-run"],
+    }))?;
+    let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+    let unbound = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET).with_stop_evidence(
+        settings.clone(),
+        TranscriptRoots {
+            transcript_roots: &[],
+            archive_dir: Path::new(""),
+        },
+    );
+    assert_eq!(
+        [
+            reads.found_work_validation_settings().await,
+            unbound.found_work_validation_settings().await
+        ],
+        [Read::Available(settings), Read::Unavailable]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_project_metadata_distinguishes_absence_from_admission_refusal() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let temp = tempfile::tempdir()?;
+    let checkout = temp.path().join("assigned");
+    let foreign = temp.path().join("unregistered");
+    std::fs::create_dir_all(checkout.join(".gobby"))?;
+    std::fs::create_dir_all(foreign.join(".gobby"))?;
+    let checkout = checkout.canonicalize()?;
+    let checkout_path = checkout.to_str().expect("UTF-8 fixture");
+    let foreign_path = foreign.to_str().expect("UTF-8 fixture");
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&MACHINE, &PROJECT, &checkout_path],
+        )
+        .await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let remote = host(pool, EpochScope::Remote(REMOTE), Instant::now() + BUDGET);
+    let absent = reads.found_work_project_metadata(checkout_path).await;
+    let metadata = serde_json::json!({"id": PROJECT, "verification": {"test": "fixture verify"}});
+    let encoded = serde_json::to_vec(&metadata)?;
+    let marker = checkout.join(".gobby/project.json");
+    std::fs::write(&marker, &encoded)?;
+    std::fs::write(foreign.join(".gobby/project.json"), &encoded)?;
+    let admitted = reads.found_work_project_metadata(checkout_path).await;
+    let remote = remote.found_work_project_metadata(checkout_path).await;
+    let unregistered = reads.found_work_project_metadata(foreign_path).await;
+    std::fs::write(&marker, b"{")?;
+    let invalid = reads.found_work_project_metadata(checkout_path).await;
+    assert_eq!(
+        [absent, admitted, remote, unregistered, invalid],
+        [
+            Read::Missing,
+            Read::Available(metadata.as_object().expect("object fixture").clone()),
+            Read::Unavailable,
+            Read::Unavailable,
+            Read::Unavailable
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_transcript_reader_is_bound_to_the_local_session_and_scope() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let transcript = root.join("session.jsonl");
+    let path = transcript.to_str().expect("UTF-8 fixture");
+    let contents = "{\"type\":\"fixture\"}\n";
+    std::fs::write(&transcript, contents)?;
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET transcript_path = $2 WHERE id = $1",
+            &[&SESSION, &path],
+        )
+        .await?;
+    let other_session = Uuid::from_u128(999);
+    let other_transcript = root.join("other-session.jsonl");
+    std::fs::write(&other_transcript, contents)?;
+    let other_path = other_transcript.to_str().expect("UTF-8 fixture");
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO sessions
+                 (id, external_id, machine_id, source, project_id, seq_num, status, transcript_path)
+             VALUES ($1, 'fact-other-owner', $2, 'codex', $3, 2, 'active', $4)",
+            &[&other_session, &MACHINE, &PROJECT, &other_path],
+        )
+        .await?;
+    let other_session = other_session.to_string();
+    let roots = [root];
+    let settings: ValidationDetectionConfig = serde_json::from_value(serde_json::json!({}))?;
+    let bind = |origin, transcript_roots| {
+        host(Arc::clone(&pool), origin, Instant::now() + BUDGET).with_stop_evidence(
+            settings.clone(),
+            TranscriptRoots {
+                transcript_roots,
+                archive_dir: temp.path(),
+            },
+        )
+    };
+    let local = bind(EpochScope::Local, &roots);
+    let remote = bind(EpochScope::Remote(REMOTE), &roots);
+    let untrusted = bind(EpochScope::Local, &[]);
+    let session = SESSION.to_string();
+    let transcript = local.found_work_transcript(&session).await;
+    let other = local.found_work_transcript(&other_session).await;
+    let remote = remote.found_work_transcript(&session).await;
+    let untrusted = untrusted.found_work_transcript(&session).await;
+    let actual = match transcript {
+        Read::Available((scope, mut reader)) => {
+            let mut payload = String::new();
+            {
+                let mut handle = reader
+                    .open_reverse(&ReverseRequest {
+                        scope: &scope,
+                        needle: "fixture",
+                        chunk_bytes: 1024,
+                    })
+                    .map_err(|_| anyhow::anyhow!("bound reader refused its scope"))?;
+                std::io::Read::read_to_string(&mut handle, &mut payload)?;
+            }
+            let wrong = gobby_workflows::evidence::TranscriptScope {
+                session: other_session,
+                ..scope.clone()
+            };
+            let refuses_wrong = reader
+                .open_reverse(&ReverseRequest {
+                    scope: &wrong,
+                    needle: "fixture",
+                    chunk_bytes: 1024,
+                })
+                .is_err();
+            Some((
+                scope.session,
+                scope.transcript,
+                scope.provider,
+                payload,
+                refuses_wrong,
+            ))
+        }
+        Read::Missing | Read::Unavailable => None,
+    };
+    assert_eq!(
+        (
+            actual,
+            matches!(other, Read::Unavailable),
+            matches!(remote, Read::Unavailable),
+            matches!(untrusted, Read::Unavailable)
+        ),
+        (
+            Some((
+                session,
+                path.to_owned(),
+                "codex".to_owned(),
+                contents.to_owned(),
+                true
+            )),
+            true,
+            true,
+            true
+        )
     );
     Ok(())
 }
