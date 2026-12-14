@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -24,6 +25,7 @@ from gobby.scheduler.executor import CronExecutor
 from gobby.scheduler.scheduler import CronRunRejected, CronScheduler
 from gobby.storage.cron import CronJobStorage
 from gobby.storage.cron_models import CronJob
+from gobby.storage.hub.protocol import CronRunAdmission
 from gobby.worker import cron_actions, recovery
 from gobby.worker.gate import _ACTIVE, PhaseGate, owner_scope
 from tests.config_runtime_helpers import static_cron_capture
@@ -31,7 +33,7 @@ from tests.config_runtime_helpers import static_cron_capture
 if TYPE_CHECKING:
     from gobby.config.app import DaemonConfig
     from gobby.runner import GobbyRunner
-    from gobby.storage.hub.protocol import HubDatabase
+    from gobby.storage.hub.protocol import HubDatabase, LockTarget, Transaction
 
 pytestmark = pytest.mark.unit
 
@@ -229,6 +231,60 @@ def scheduler(storage: CronJobStorage) -> CronScheduler:
         capture_bundle=static_cron_capture(CronConfig()),
         native_owned_handlers=frozenset({NATIVE}),
     )
+
+
+def _transfer_before_admission(
+    storage: CronJobStorage, job: CronJob, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    open_transaction = storage.db.transaction_immediate
+    transferred = False
+
+    def transaction(lock: LockTarget) -> AbstractContextManager[Transaction]:
+        nonlocal transferred
+        if isinstance(lock, CronRunAdmission) and not transferred:
+            transferred = True
+            storage.update_job(job.id, action_config={"handler": NATIVE})
+        return open_transaction(lock)
+
+    monkeypatch.setattr(storage.db, "transaction_immediate", transaction)
+
+
+def test_due_claim_refuses_handler_transferred_after_selection(
+    storage: CronJobStorage, scheduler: CronScheduler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _job(storage, "synthetic-transfer-due", PYTHON)
+    selected = storage.update_job(job.id, next_run_at=datetime.now(UTC) - timedelta(minutes=5))
+    assert selected is not None
+    _transfer_before_admission(storage, selected, monkeypatch)
+
+    run = scheduler._create_scheduled_run(selected, CronConfig())
+
+    current = storage.get_job(job.id)
+    assert current is not None and current.action_config["handler"] == NATIVE
+    assert (run, current.next_run_at, storage.list_runs(job.id)) == (
+        None,
+        selected.next_run_at,
+        [],
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_admission_refuses_handler_transferred_after_selection(
+    storage: CronJobStorage, scheduler: CronScheduler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _job(storage, "synthetic-transfer-manual", PYTHON)
+    _transfer_before_admission(storage, job, monkeypatch)
+
+    code = None
+    try:
+        await scheduler.run_now(job.id)
+    except CronRunRejected as refusal:
+        code = refusal.code
+    await asyncio.gather(*scheduler._active_tasks)
+
+    current = storage.get_job(job.id)
+    assert current is not None and current.action_config["handler"] == NATIVE
+    assert (code, storage.list_runs(job.id)) == ("cron_job_native_owned", [])
 
 
 @pytest.mark.asyncio
