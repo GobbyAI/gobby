@@ -4,6 +4,8 @@
 //! `tasks/diff_manifest.py`) and the `get_task_diff` tool body
 //! (`mcp_proxy/tools/task_commits.py:113-133,407-458`).
 
+#[cfg(test)]
+pub(crate) mod net_patch;
 mod stream;
 mod views;
 

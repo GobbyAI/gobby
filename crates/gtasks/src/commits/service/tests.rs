@@ -23,6 +23,7 @@ use crate::commits::authority::{
     AuthorizedAutoLink, AuthorizedTask, ClaimActor, TASK_CLAIM_CONFLICT,
 };
 use crate::commits::test_support::{CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
+use crate::diff::net_patch::{NetCommitPaths, collect_net_commit_paths};
 
 const FENCE: &str = "commit-service-fixture";
 const UNLINK_ACTOR: &str = "40000000-0000-4000-8000-000000000001";
@@ -605,6 +606,105 @@ fn link_binding_refuses_an_unresolved_sha_and_stores_nothing() -> Result<()> {
         assert_eq!(links(&client, ROOT).await?, json!([]));
         Ok(())
     })
+}
+
+#[tokio::test]
+async fn net_patch_replays_in_topological_order_and_omits_undelivered_links() -> Result<()> {
+    let repo = Repo::new()?;
+    std::fs::write(repo.cwd.join("restored.txt"), "base\n")?;
+    std::fs::write(repo.cwd.join("removed.txt"), "base\n")?;
+    repo.git(&["add", "--all"], None)?;
+    repo.commit("base", "2026-01-01T00:00:00Z")?;
+
+    repo.git(&["checkout", "-qb", "original"], None)?;
+    std::fs::write(repo.cwd.join("undelivered.txt"), "original\n")?;
+    repo.git(&["add", "--all"], None)?;
+    let original = repo.commit("original", "2026-01-02T00:00:00Z")?;
+    repo.git(&["checkout", "-q", "trunk"], None)?;
+    std::fs::write(repo.cwd.join("restored.txt"), "temporary\n")?;
+    repo.git(&["add", "--all"], None)?;
+    let change = repo.commit("change", "2026-01-02T00:00:00Z")?;
+    std::fs::write(repo.cwd.join("restored.txt"), "base\n")?;
+    std::fs::remove_file(repo.cwd.join("removed.txt"))?;
+    repo.git(&["add", "--all"], None)?;
+    let candidate = repo.commit("restore and delete", "2026-01-02T00:00:00Z")?;
+
+    let links = [candidate.clone(), original.clone(), change];
+    let net = collect_net_commit_paths(&repo.backend(), &repo.cwd, &links, Some(&candidate))
+        .await
+        .expect("linked commits and candidate are locally available");
+    assert_eq!(
+        net,
+        NetCommitPaths {
+            changed: BTreeSet::from(["removed.txt".into()]),
+            deleted: BTreeSet::from(["removed.txt".into()]),
+            undelivered: vec![original],
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn net_patch_excludes_clean_sync_changes_against_the_full_linked_set() -> Result<()> {
+    let repo = Repo::new()?;
+    repo.commit("base", "2026-01-01T00:00:00Z")?;
+    repo.git(&["checkout", "-qb", "feature"], None)?;
+    std::fs::write(repo.cwd.join("feature.txt"), "feature\n")?;
+    repo.git(&["add", "--all"], None)?;
+    let feature = repo.commit("feature", "2026-01-02T00:00:00Z")?;
+    repo.git(&["checkout", "-q", "trunk"], None)?;
+    std::fs::write(repo.cwd.join("foreign.txt"), "integration\n")?;
+    repo.git(&["add", "--all"], None)?;
+    repo.commit("integration", "2026-01-03T00:00:00Z")?;
+    repo.git(&["checkout", "-q", "feature"], None)?;
+    repo.git(
+        &["merge", "-q", "--no-ff", "-m", "sync trunk", "trunk"],
+        Some("2026-01-04T00:00:00Z"),
+    )?;
+    let sync = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+
+    let net = collect_net_commit_paths(&repo.backend(), &repo.cwd, &[feature, sync], None)
+        .await
+        .expect("clean sync merge has an empty authored patch");
+    assert_eq!(
+        net,
+        NetCommitPaths {
+            changed: BTreeSet::from(["feature.txt".into()]),
+            ..NetCommitPaths::default()
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn net_patch_landing_merge_includes_its_second_parent_delivery_once() -> Result<()> {
+    let repo = Repo::new()?;
+    repo.commit("base", "2026-01-01T00:00:00Z")?;
+    repo.git(&["checkout", "-qb", "feature"], None)?;
+    std::fs::write(repo.cwd.join("feature.txt"), "feature\n")?;
+    repo.git(&["add", "--all"], None)?;
+    let feature = repo.commit("feature", "2026-01-02T00:00:00Z")?;
+    repo.git(&["checkout", "-q", "trunk"], None)?;
+    std::fs::write(repo.cwd.join("foreign.txt"), "integration\n")?;
+    repo.git(&["add", "--all"], None)?;
+    repo.commit("integration", "2026-01-03T00:00:00Z")?;
+    repo.git(
+        &["merge", "-q", "--no-ff", "-m", "land feature", "feature"],
+        Some("2026-01-04T00:00:00Z"),
+    )?;
+    let landing = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+
+    let net = collect_net_commit_paths(&repo.backend(), &repo.cwd, &[feature, landing], None)
+        .await
+        .expect("landing merge delivers the linked feature");
+    assert_eq!(
+        net,
+        NetCommitPaths {
+            changed: BTreeSet::from(["feature.txt".into()]),
+            ..NetCommitPaths::default()
+        }
+    );
+    Ok(())
 }
 
 #[test]
