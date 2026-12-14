@@ -1,28 +1,286 @@
-//! Checkout write publication boundary.
+//! Validates and publishes a checkout file write through its held parent directory.
 
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
+use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::path::Path;
 
-use crate::user_document::Refused;
+use axum::body::{Body, to_bytes};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+use gobby_core::admission::{
+    Admission, Caller, Refusal, json_decode_error, json_media_type, json_text, of,
+};
+use gobby_core::route_family::{PathMatch, RouteClaim};
+#[cfg(unix)]
+use rustix::fs::{
+    Access, AtFlags, FileType, Mode, OFlags, Stat, accessat, fchmod, mkdirat, openat, renameat,
+    statat, unlinkat,
+};
+#[cfg(unix)]
+use rustix::io::Errno;
+use serde_json::{Value, json};
+#[cfg(unix)]
+use uuid::Uuid;
 
-fn publish_file(
-    _parent: &OwnedFd,
-    _name: &OsStr,
-    _content: &[u8],
-    _sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
-) -> Result<(), Refused> {
-    Err(Refused::Internal(
-        "checkout publication is unavailable".into(),
+use crate::checkout_files::checkout_root;
+#[cfg(unix)]
+use crate::checkout_paths::{PathError, Target};
+use crate::services::ProjectServices;
+#[cfg(unix)]
+use crate::user_document::{Refused, blocking};
+use crate::user_document::{admitted, claim, reply};
+
+pub(crate) const PATH: &str = "/api/files/write";
+pub(crate) const CLAIMS: &[RouteClaim] = &[claim(Method::POST, PathMatch::Exact(PATH))];
+
+type WriteRefusal = Box<Response<Body>>;
+
+pub(crate) async fn serve(
+    services: Option<&ProjectServices>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let answer = async {
+        let services =
+            admitted(services, &parts).map_err(|refusal| Box::new(refusal.into_response()))?;
+        if matches!(of(&parts), Admission::Admitted(Caller::BrowserConfined(_))) {
+            return Err(Box::new(
+                Refusal::new(StatusCode::FORBIDDEN, Some("browser_route_forbidden"))
+                    .into_response(),
+            ));
+        }
+        let [project, path, content] = read_body(&parts.headers, body).await?;
+        let root = checkout_root(services, &project).await?;
+        let size = content.len();
+        let path = write(root, path, content).await?;
+        Ok(reply(
+            StatusCode::OK,
+            &json!({"success": true, "size": size, "path": path}),
+        ))
+    };
+    answer.await.unwrap_or_else(|refused| *refused)
+}
+
+async fn read_body(headers: &HeaderMap, body: Body) -> Result<[String; 3], WriteRefusal> {
+    let bytes = to_bytes(body, usize::MAX).await.map_err(|_| {
+        Box::new(reply(
+            StatusCode::BAD_REQUEST,
+            &json!({"detail": "There was an error parsing the body"}),
+        ))
+    })?;
+    let value: Value = if bytes.is_empty() {
+        return Err(validation(
+            json!([{"type": "missing", "loc": ["body"], "msg": "Field required", "input": null}]),
+        ));
+    } else if headers
+        .get(CONTENT_TYPE)
+        .is_none_or(|header| json_media_type(header.as_bytes()))
+    {
+        let text = json_text(&bytes).ok_or_else(|| {
+            Box::new(reply(
+                StatusCode::BAD_REQUEST,
+                &json!({"detail": "There was an error parsing the body"}),
+            ))
+        })?;
+        serde_json::from_str(&text).map_err(|error| {
+            let (at, message) = json_decode_error(&text).unwrap_or((error.column().saturating_sub(1), "Invalid JSON"));
+            validation(json!([{"type": "json_invalid", "loc": ["body", at], "msg": "JSON decode error", "input": {}, "ctx": {"error": message}}]))
+        })?
+    } else {
+        Value::String(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let Some(fields) = value.as_object() else {
+        return Err(validation(
+            json!([{"type": "model_attributes_type", "loc": ["body"], "msg": "Input should be a valid dictionary or object to extract fields from", "input": value}]),
+        ));
+    };
+    let mut errors = Vec::new();
+    let fields = ["project_id", "path", "content"].map(|name| match fields.get(name) {
+        Some(Value::String(value)) => value.clone(),
+        Some(value) => {
+            errors.push(json!({"type": "string_type", "loc": ["body", name], "msg": "Input should be a valid string", "input": value}));
+            String::new()
+        }
+        None => {
+            errors.push(json!({"type": "missing", "loc": ["body", name], "msg": "Field required", "input": value}));
+            String::new()
+        }
+    });
+    if errors.is_empty() {
+        Ok(fields)
+    } else {
+        Err(validation(json!(errors)))
+    }
+}
+
+fn validation(errors: Value) -> WriteRefusal {
+    Box::new(reply(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &json!({"detail": errors}),
     ))
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+async fn write(_root: String, _path: String, _content: String) -> Result<String, WriteRefusal> {
+    Err(Box::new(reply(
+        StatusCode::NOT_IMPLEMENTED,
+        &json!({"detail": "checkout files are not supported on this platform"}),
+    )))
+}
+
+#[cfg(unix)]
+async fn write(root: String, path: String, content: String) -> Result<String, WriteRefusal> {
+    blocking(move || {
+        if path.contains('\0') {
+            return Err(Refused::Internal("the path holds a NUL".into()));
+        }
+        let target = Target::resolve(Path::new(&root), &path).map_err(path_refused)?;
+        if target.relative.starts_with(".git") {
+            return Err(Refused::detail(
+                StatusCode::FORBIDDEN,
+                "Cannot write to .git directory",
+            ));
+        }
+        if target.relative.as_os_str().is_empty() {
+            return Err(Refused::Internal("the checkout root is a directory".into()));
+        }
+        let (parent, name) = target.parent().map_err(path_refused)?;
+        publish_file(&parent, &name, content.as_bytes(), |directory| {
+            File::from(directory.try_clone()?).sync_all()
+        })?;
+        Ok(path)
+    })
+    .await
+    .map_err(|refusal| Box::new(refusal.into_response()))
+}
+
+#[cfg(unix)]
+fn path_refused(error: PathError) -> Refused {
+    match error {
+        PathError::Outside => Refused::detail(StatusCode::FORBIDDEN, "Path traversal not allowed"),
+        PathError::Missing => {
+            Refused::detail(StatusCode::NOT_FOUND, "Parent directory does not exist")
+        }
+        PathError::Denied => Refused::detail(StatusCode::FORBIDDEN, "Permission denied"),
+        PathError::Unopened(error) => Refused::Internal(error.to_string()),
+    }
+}
+
+/// Renaming is the commit point. A failed directory sync leaves the complete new file visible.
+#[cfg(unix)]
+fn publish_file(
+    parent: &OwnedFd,
+    name: &OsStr,
+    content: &[u8],
+    sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
+) -> Result<(), Refused> {
+    let previous = existing_file(parent, name)?;
+    if previous.is_some() {
+        accessat(parent, name, Access::WRITE_OK, AtFlags::EACCESS).map_err(io_refused)?;
+    }
+    let stage = format!(".gobby-write-{}.tmp", Uuid::new_v4());
+    mkdirat(parent, stage.as_str(), Mode::RWXU).map_err(io_refused)?;
+    let published = (|| {
+        let staging = openat(
+            parent,
+            stage.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io_refused)?;
+        stage_and_rename(&staging, parent, name, previous, content)
+    })();
+    let cleaned = unlinkat(parent, stage.as_str(), AtFlags::REMOVEDIR);
+    if let Err(error) = cleaned {
+        log::warn!("checkout write staging directory cleanup failed: {error}");
+    }
+    published?;
+    sync_parent(parent)
+        .and(cleaned.map_err(io::Error::from))
+        .map_err(|error| {
+            log::warn!(
+                "checkout file was replaced but publication could not be finalized: {error}"
+            );
+            Refused::detail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "File was replaced but its durability is uncertain",
+            )
+        })
+}
+
+#[cfg(unix)]
+fn stage_and_rename(
+    staging: &OwnedFd,
+    parent: &OwnedFd,
+    name: &OsStr,
+    previous: Option<Stat>,
+    content: &[u8],
+) -> Result<(), Refused> {
+    let mut file = File::from(
+        openat(
+            staging,
+            "file",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map_err(io_refused)?,
+    );
+    let result = (|| {
+        file.write_all(content).map_err(io_refused)?;
+        if let Some(previous) = &previous {
+            fchmod(&file, Mode::from_raw_mode(previous.st_mode & 0o777)).map_err(io_refused)?;
+        }
+        file.sync_all().map_err(io_refused)?;
+        let identity = |stat: Stat| (stat.st_dev, stat.st_ino);
+        if previous.map(identity) != existing_file(parent, name)?.map(identity) {
+            return Err(Refused::detail(
+                StatusCode::CONFLICT,
+                "File changed before publication",
+            ));
+        }
+        renameat(staging, "file", parent, name).map_err(io_refused)
+    })();
+    if result.is_err()
+        && let Err(error) = unlinkat(staging, "file", AtFlags::empty())
+    {
+        log::warn!("checkout write staging file cleanup failed: {error}");
+    }
+    result
+}
+
+#[cfg(unix)]
+fn existing_file(parent: &OwnedFd, name: &OsStr) -> Result<Option<Stat>, Refused> {
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => Ok(Some(stat)),
+            FileType::Symlink => Err(path_refused(PathError::Outside)),
+            _ => Err(Refused::Internal(
+                "checkout write target is not a regular file".into(),
+            )),
+        },
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(io_refused(error)),
+    }
+}
+
+#[cfg(unix)]
+fn io_refused(error: impl std::fmt::Display) -> Refused {
+    Refused::Internal(error.to_string())
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::cell::Cell;
     use std::fs;
-
-    use axum::http::StatusCode;
 
     use super::*;
 
