@@ -556,6 +556,38 @@ fn link_binding_declares_an_unlanded_candidate_after_its_ancestor() -> Result<()
 }
 
 #[test]
+fn link_binding_stores_an_explicit_merge_after_its_linked_feature() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        repo.commit("base", "2026-01-01T00:00:00Z")?;
+        repo.git(&["checkout", "-qb", "feature"], None)?;
+        std::fs::write(repo.cwd.join("feature.txt"), "feature\n")?;
+        repo.git(&["add", "--", "feature.txt"], None)?;
+        let feature = repo.commit("feature", "2026-01-02T00:00:00Z")?;
+        repo.git(&["checkout", "-q", "trunk"], None)?;
+        repo.git(
+            &["merge", "-q", "--no-ff", "-m", "merge feature", "feature"],
+            Some("2026-01-03T00:00:00Z"),
+        )?;
+        let merge = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+
+        let task = admitted_task(&repo);
+        let git = repo.backend();
+        link_authorized(&pool, &task, MACHINE, &feature, false, &git).await?;
+        let result = link_authorized(&pool, &task, MACHINE, &merge, false, &git).await;
+        assert_eq!(
+            outcome(result),
+            Ok(json!({
+                "task_id": ROOT, "commits": [&feature, &merge],
+                "declared_candidate": null,
+            }))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([&feature, &merge]));
+        Ok(())
+    })
+}
+
+#[test]
 fn link_binding_refuses_an_unresolved_sha_and_stores_nothing() -> Result<()> {
     with_service(async |client, pool| {
         let repo = Repo::new()?;
