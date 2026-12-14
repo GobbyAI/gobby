@@ -1,10 +1,12 @@
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
+#[path = "driver_hub/observer_projections.rs"]
+mod observer_projections;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
 mod support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use driver_cases::{
@@ -16,9 +18,10 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
 use gobby_workflows::definitions::{RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::{
+    CleanLedgerRelease,
     driver::{DriverError, DriverOutcome, RuleDriver},
     eval_context::ProjectRecord,
-    native_driver::{DriverStore, HubDriverStore},
+    native_driver::{DriverStore, HubDriverStore, ReleaseError},
     observers::{HubObserverReads, ObserverRead, SessionRow},
     pass::Outcome,
     tool_class::ToolClassPolicy,
@@ -1504,5 +1507,202 @@ fn isolated_project_read_names_this_machines_checkout() {
             .await
             .expect("delete the project");
         assert_eq!(here.project(project).await, found(Some("/synthetic/root")));
+    });
+}
+
+/// Applies each batch of clean-ledger releases through the pass, then runs the note pass.
+struct ReleaseFirst {
+    batches: Vec<Vec<CleanLedgerRelease>>,
+    answers: Mutex<Vec<Result<(), ReleaseError>>>,
+    note: ObserveNote,
+}
+
+impl DriverLifecycle for ReleaseFirst {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            for batch in &self.batches {
+                let answer = pass.release_clean_ledger(batch).await;
+                self.answers.lock().expect("fixture answers").push(answer);
+            }
+            self.note.run(context, pass).await
+        })
+    }
+}
+
+/// commit_guard.py:731-754: each owner is released in its own transaction, a failed owner is
+/// passed over and the rest are still tried, and the first error is answered after the last
+/// owner. The root is normalized before the transaction (task_claim_state.py:148-155). A
+/// missing row writes nothing (state_manager.py:367-395), and malformed live starts leave
+/// their owner's row as stored without a store error.
+#[test]
+fn isolated_clean_ledger_release_continues_past_a_failed_owner() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let caller = Uuid::from_u128(230);
+    seed_step_fixture(db.url(), caller);
+    let refused = Uuid::from_u128(231);
+    let released = Uuid::from_u128(232);
+    let missing = Uuid::from_u128(233);
+    let malformed = Uuid::from_u128(234);
+    let root = "/p4b-fixture-missing/main";
+    let pool = fixture_pool(db.url());
+    let release = |owner: Uuid| CleanLedgerRelease {
+        owner_session_id: owner.to_string(),
+        checkout_root: "/p4b-fixture-missing/x/../main".to_owned(),
+        paths: ["a.py".to_owned()].into(),
+    };
+    let probe = Arc::new(Probe::default());
+    let lifecycle = Arc::new(ReleaseFirst {
+        batches: vec![
+            vec![
+                release(refused),
+                release(released),
+                release(missing),
+                release(malformed),
+            ],
+            vec![release(malformed)],
+        ],
+        answers: Mutex::new(Vec::new()),
+        note: ObserveNote::standard(probe.clone()),
+    });
+    let driver = subject_with_store(
+        vec![note_row()],
+        probe,
+        lifecycle.clone(),
+        HubDriverStore::new(&pool),
+    );
+    let row_text = "SELECT session_variables::text FROM session_variables \
+                    WHERE session_id = $1::text::uuid";
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        for (seq, owner) in [
+            (2_i32, refused),
+            (3, released),
+            (4, missing),
+            (5, malformed),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+                     VALUES ($1::text::uuid, $2, $3::text::uuid, 'codex', $4::text::uuid, $5)",
+                    &[
+                        &owner.to_string(),
+                        &format!("release-fixture-{seq}"),
+                        &Uuid::from_u128(44).to_string(),
+                        &Uuid::from_u128(45).to_string(),
+                        &seq,
+                    ],
+                )
+                .await
+                .expect("seed an owner session");
+        }
+        for (owner, variables) in [
+            (
+                refused,
+                json!({
+                    "session_dirty_files": ["a.py"],
+                    "session_dirty_file_checkouts": {root: ["a.py"]},
+                    "task_live_edit_starts": {},
+                }),
+            ),
+            (
+                released,
+                json!({
+                    "fixture_other": "kept",
+                    "session_dirty_files": ["a.py", "b.py"],
+                    "session_dirty_file_checkouts": {root: ["a.py", "b.py"]},
+                    "task_live_edit_starts": {"t1": {root: {"a.py": 1, "b.py": 2}}},
+                }),
+            ),
+            (
+                malformed,
+                json!({
+                    "session_dirty_files": ["a.py"],
+                    "session_dirty_file_checkouts": {},
+                    "task_live_edit_starts": "x",
+                }),
+            ),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables, updated_at)
+                     VALUES ($1::text::uuid, $2::text::jsonb, CURRENT_TIMESTAMP)",
+                    &[&owner.to_string(), &variables.to_string()],
+                )
+                .await
+                .expect("seed owner variables");
+        }
+        client
+            .batch_execute(&format!(
+                "RESET ROLE;
+                 CREATE FUNCTION fixture_refuse_release() RETURNS trigger LANGUAGE plpgsql
+                 AS $$ BEGIN RAISE EXCEPTION 'fixture release refused'; END $$;
+                 CREATE TRIGGER fixture_refuse_release BEFORE UPDATE ON session_variables
+                 FOR EACH ROW WHEN (OLD.session_id = '{refused}'::uuid)
+                 EXECUTE FUNCTION fixture_refuse_release();"
+            ))
+            .await
+            .expect("refuse one owner's write in the isolated database");
+        let mut before = Vec::new();
+        for owner in [refused, malformed] {
+            let row = client
+                .query_one(row_text, &[&owner.to_string()])
+                .await
+                .expect("read the owner row");
+            before.push(row.get::<_, String>(0));
+        }
+
+        let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+        let mut hook = event(SessionSource::Codex);
+        let mut admission = Admission(0);
+        driver
+            .evaluate(input(&mut hook, Some(caller), &classes, &mut admission))
+            .await
+            .expect("completed fixture pass");
+
+        assert_eq!(
+            *lifecycle.answers.lock().expect("fixture answers"),
+            vec![Err(ReleaseError::Database), Ok(())]
+        );
+        let mut after = Vec::new();
+        for owner in [refused, malformed] {
+            let row = client
+                .query_one(row_text, &[&owner.to_string()])
+                .await
+                .expect("read the owner row");
+            after.push(row.get::<_, String>(0));
+        }
+        assert_eq!(after, before);
+        let variables: String = client
+            .query_one(
+                "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&released.to_string()],
+            )
+            .await
+            .expect("read the released owner")
+            .get(0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&variables).expect("decode the released owner"),
+            json!({
+                "fixture_other": "kept",
+                "session_dirty_files": ["b.py"],
+                "session_dirty_file_checkouts": {root: ["b.py"]},
+                "task_live_edit_starts": {"t1": {root: {"b.py": 2}}},
+            })
+        );
+        let missing_rows: i64 = client
+            .query_one(
+                "SELECT count(*) FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&missing.to_string()],
+            )
+            .await
+            .expect("count the missing owner's rows")
+            .get(0);
+        assert_eq!(missing_rows, 0);
     });
 }

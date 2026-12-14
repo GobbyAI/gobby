@@ -224,4 +224,14 @@ impl LocalCheckout {
         }
         uv::standalone_proof(directory)
     }
+
+    pub(super) fn uv_project_ancestry_absent(&self, directory: &Path) -> LocalProof<()> {
+        for ancestor in directory.ancestors() {
+            match std::fs::symlink_metadata(ancestor.join("pyproject.toml")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return LocalProof::Unproven,
+            }
+        }
+        LocalProof::Proven(())
+    }
 }

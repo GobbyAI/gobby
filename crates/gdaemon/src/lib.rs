@@ -10,6 +10,7 @@ pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
 pub mod hook_fact_reads;
+pub mod hook_preparation_reads;
 pub mod hook_rule_queries;
 pub mod hook_session_end;
 pub mod lease;
