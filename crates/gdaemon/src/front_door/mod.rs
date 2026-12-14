@@ -11,6 +11,7 @@ pub mod cors;
 pub(crate) mod files_owner;
 pub mod health;
 pub mod hook_execution;
+pub mod hook_runtime;
 pub mod internal_call;
 pub(crate) mod peer_identity;
 pub mod pre_proof;

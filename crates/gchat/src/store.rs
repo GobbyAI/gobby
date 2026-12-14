@@ -35,6 +35,21 @@ pub enum StoreError {
     Transaction(#[from] TransactionError),
     #[error("could not read chat history")]
     Read(#[from] tokio_postgres::Error),
+    #[error("could not delete chat history")]
+    Delete(#[source] tokio_postgres::Error),
+}
+
+/// Delete every stored message of one conversation and return how many went, as
+/// Python's `delete_messages` does with one statement.
+pub async fn delete(pool: &Pool, conversation_id: &str) -> Result<u64, StoreError> {
+    let client = pool.get().await?;
+    client
+        .execute(
+            "DELETE FROM chat_messages WHERE conversation_id = $1",
+            &[&conversation_id],
+        )
+        .await
+        .map_err(StoreError::Delete)
 }
 
 /// Append under the conversation's cleanup fence and return the stored message ID.

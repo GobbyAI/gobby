@@ -1,0 +1,187 @@
+use std::time::Duration;
+
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+use super::*;
+use crate::handlers::agent::grok_pending::state::BRIEFING_VARIABLE;
+use crate::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
+
+const MACHINE: &str = "7b300000-0000-4000-8000-000000000002";
+const SESSION: &str = "7b300000-0000-4000-8000-000000000004";
+
+fn database() -> anyhow::Result<RunDatabase> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
+    anyhow::ensure!(
+        guard.mode == GuardMode::TestHub,
+        "use the isolated test hub"
+    );
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.batch_execute(
+        "INSERT INTO users (id, email, name, password_hash) VALUES
+            ('7b300000-0000-4000-8000-000000000001', 'grok-owner@example.invalid', 'Fixture', 'unused');
+         INSERT INTO machines (id, owner_user_id) VALUES
+            ('7b300000-0000-4000-8000-000000000002', '7b300000-0000-4000-8000-000000000001');
+         INSERT INTO projects (id, name) VALUES
+            ('7b300000-0000-4000-8000-000000000003', 'grok-owner-fixture');
+         INSERT INTO sessions (id, external_id, machine_id, project_id, source, status, seq_num) VALUES
+            ('7b300000-0000-4000-8000-000000000004', 'grok-provider-fixture',
+             '7b300000-0000-4000-8000-000000000002', '7b300000-0000-4000-8000-000000000003',
+             'grok', 'active', 1);
+         INSERT INTO session_variables (session_id, variables) VALUES
+            ('7b300000-0000-4000-8000-000000000004', '{\"unrelated\": true}');",
+    )?;
+    Ok(database)
+}
+
+fn event(event_type: HookEventType, envelope: &str) -> HookEvent {
+    let mut event = HookEvent {
+        event_type,
+        session_id: "grok-provider-fixture".into(),
+        source: SessionSource::Grok,
+        timestamp: OffsetDateTime::UNIX_EPOCH,
+        data: [("source_event_id".into(), json!(envelope))]
+            .into_iter()
+            .collect(),
+        machine_id: Some(MACHINE.into()),
+        cwd: None,
+        user_id: None,
+        project_id: None,
+        task_id: None,
+        workflow_id: None,
+        metadata: Default::default(),
+        lifecycle: Default::default(),
+    };
+    assert!(
+        bind_lookup_row(
+            &mut event,
+            EpochScope::Local,
+            MACHINE,
+            Some(BindingRow {
+                id: SESSION.into(),
+                machine_id: Some(MACHINE.into()),
+                session_type: "terminal".into(),
+                terminal_context: None,
+            }),
+            BindingOrigin::Ordinary,
+        )
+        .is_some()
+    );
+    event
+}
+
+async fn variables(pool: &Pool) -> anyhow::Result<Value> {
+    let connection = pool.get().await?;
+    Ok(connection
+        .query_one(
+            "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )
+        .await?
+        .get(0))
+}
+
+#[test]
+fn grok_pending_owner_preserves_briefing_until_receipt() -> anyhow::Result<()> {
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-ingress-grok-pending-owner-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let owner = GrokPendingOwner::new(&pool);
+            let mut prompt = event(HookEventType::BeforeAgent, "live-prompt");
+            owner.mark_briefing_turn(&mut prompt).await?;
+            assert_eq!(prompt.metadata[BRIEFING_TURN], true);
+            let mut start = event(HookEventType::SessionStart, "live-start");
+            let mut passive = HookResponse {
+                context: Some("queued context".into()),
+                ..HookResponse::default()
+            };
+            owner.process_response(&mut start, &mut passive).await?;
+            let queued = variables(&pool).await?;
+            assert_eq!(
+                (
+                    queued[BRIEFING_VARIABLE][0]["text"].as_str(),
+                    passive.context
+                ),
+                (Some("queued context"), None)
+            );
+            assert_eq!(queued["unrelated"], true);
+
+            let mut tool = event(HookEventType::BeforeTool, "live-tool");
+            let mut denied = HookResponse {
+                decision: HookDecision::Deny,
+                ..HookResponse::default()
+            };
+            owner.flush_response(&mut tool, &mut denied).await?;
+            assert!(denied.context.is_none());
+            assert_eq!(variables(&pool).await?, queued);
+
+            let mut allowed = HookResponse::default();
+            owner.flush_response(&mut tool, &mut allowed).await?;
+            assert!(
+                allowed
+                    .context
+                    .as_deref()
+                    .is_some_and(|text| text.contains("queued context"))
+            );
+            assert_eq!(
+                allowed.metadata[STAGED_EFFECTS]["grok_context_ids"],
+                json!([queued[BRIEFING_VARIABLE][0]["id"]])
+            );
+            let prepared = variables(&pool).await?;
+            assert_eq!(prepared[BRIEFING_VARIABLE], queued[BRIEFING_VARIABLE]);
+            assert_eq!(prepared["unrelated"], true);
+
+            let connection = pool.get().await?;
+            let malformed = json!({ (BRIEFING_VARIABLE): {"unexpected": true}, "unrelated": true });
+            connection
+                .execute(
+                    "UPDATE session_variables SET variables = $2 WHERE session_id = $1::text::uuid",
+                    &[&SESSION, &malformed],
+                )
+                .await?;
+            drop(connection);
+            let mut retry_response = HookResponse {
+                context: Some("untouched text".into()),
+                ..HookResponse::default()
+            };
+            let original_response = retry_response.clone();
+            assert!(matches!(
+                owner
+                    .process_response(&mut start, &mut retry_response)
+                    .await,
+                Err(PendingContextError::Storage { .. })
+            ));
+            assert_eq!(retry_response, original_response);
+            assert_eq!(variables(&pool).await?, malformed);
+            Ok(())
+        })
+}

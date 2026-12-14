@@ -27,6 +27,7 @@ use super::pass::{
     Outcome, PassDriver, PassInput, PassOutcome,
 };
 use super::tool_class::ToolClassPolicy;
+use super::{CleanLedgerRelease, FactReads};
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
 use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
@@ -66,6 +67,26 @@ pub struct LifecycleContext<'a> {
     pub config: RuleConfig,
 }
 
+/// The host half of the before-tool ownership facts, bound to one admitted delivery.
+pub struct OwnershipHost<'a> {
+    pub reads: &'a dyn FactReads,
+    /// The checkout path git checks run against (hooks.py:491-497). None or empty computes
+    /// neither fact.
+    pub project_path: Option<String>,
+    /// `effective_tool_cwd(event.cwd, data)` (task_claim_state.py:25-42).
+    pub tool_cwd: Option<String>,
+}
+
+/// Why clean-ledger releases were not applied. Each is logged and the event continues, as
+/// Python passes over OperationalError and PoolTimeout (commit_guard.py:749-754).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseError {
+    /// The release transaction failed in the database.
+    Database,
+    /// The pool or the delivery deadline ran out before the release committed.
+    TimedOut,
+}
+
 /// One rule pass for exactly one trigger.
 pub trait PassRunner: Send {
     /// Read a merge HEAD from the admitted checkout for passive commit observation.
@@ -96,6 +117,20 @@ pub trait PassRunner: Send {
     ) {
     }
 
+    /// Lend the host half of the before-tool ownership facts (hooks.py:586-620). None leaves
+    /// both facts unknown.
+    fn ownership(&mut self) -> BoxFut<'_, Option<OwnershipHost<'_>>> {
+        Box::pin(async { None })
+    }
+
+    /// Apply the clean-ledger releases the ownership facts found (commit_guard.py:731-754).
+    fn release_clean_ledger<'a>(
+        &'a mut self,
+        _releases: &'a [CleanLedgerRelease],
+    ) -> BoxFut<'a, Result<(), ReleaseError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         triggers: &'a [RuleTriggerEvent],
@@ -113,6 +148,11 @@ pub trait DriverLifecycle: Send + Sync {
         context: LifecycleContext<'a>,
         pass: &'a mut dyn PassRunner,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
+
+    /// Whether the lifecycle runs the agent and step tool enforcement seam on a tool event.
+    fn enforces_tools(&self) -> bool {
+        false
+    }
 }
 
 /// The claim inputs of one merge (hooks.py:849-851): the task id a claim observer saw, and
@@ -156,6 +196,15 @@ pub trait DriverStore: Send + Sync {
         _task_id: Uuid,
     ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Apply clean-ledger releases (commit_guard.py:731-754): every owner is tried, and the
+    /// first store error is answered after the last.
+    fn release_clean_ledger<'a>(
+        &'a self,
+        _releases: &'a [CleanLedgerRelease],
+    ) -> BoxFut<'a, Result<(), ReleaseError>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
@@ -278,8 +327,9 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             None => (Map::new(), true),
         };
         // core.py:539-584: named sessions require the agent and step tool enforcement seam
-        // before running a tool. Until it is wired, refuse before reading the definition.
+        // before running a tool. A lifecycle without it refuses before reading the definition.
         if event.event_type == HookEventType::BeforeTool
+            && !self.lifecycle.enforces_tools()
             && snapshot
                 .get("_agent_type")
                 .and_then(Value::as_str)
@@ -343,6 +393,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         };
         let mut runner = Runner {
             driver: self,
+            hook_type: event.event_type.as_str(),
             metadata: &prepared.metadata,
             classes: tool_classes,
             project,
@@ -497,6 +548,8 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
 
 struct Runner<'d, S, T> {
     driver: &'d NativeRuleDriver<S, T>,
+    /// The hook's own event type, which every rule of the pass reads (evaluation.py:580).
+    hook_type: &'static str,
     metadata: &'d Map<String, Value>,
     classes: &'d ToolClassPolicy,
     project: PassProject,
@@ -540,6 +593,13 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         }
     }
 
+    fn release_clean_ledger<'a>(
+        &'a mut self,
+        releases: &'a [CleanLedgerRelease],
+    ) -> BoxFut<'a, Result<(), ReleaseError>> {
+        self.driver.store.release_clean_ledger(releases)
+    }
+
     fn refused(
         &mut self,
         rule_name: &'static str,
@@ -560,9 +620,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
-            let [trigger] = triggers else {
+            // The lifecycle allows an empty list before any pass (core.py:305).
+            if triggers.is_empty() {
                 return Err(DriverError::InputUnavailable);
-            };
+            }
             let project_id = match self.project {
                 PassProject::GlobalOnly => None,
                 PassProject::Project(id) => Some(id),
@@ -602,7 +663,8 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             normalize_tool_fields(&mut self.checkout, &mut data, self.can_rewrite_input)
                 .map_err(|_| DriverError::InputUnavailable)?;
             let input = PassInput {
-                event: *trigger,
+                triggers,
+                event_type: self.hook_type,
                 project_id,
                 project_path: None,
                 data: &data,
@@ -611,7 +673,8 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 is_spawned_agent: self.is_spawned_agent,
                 agent: agent.as_ref(),
                 tool_classes: self.classes,
-                host: &ArgumentHelpers,
+                host: &RuleHelpers,
+                path_host: None,
                 can_rewrite_input: self.can_rewrite_input,
             };
             let outcome = driver
@@ -624,6 +687,8 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                     LoopScope {
                         mode,
                         aggregate_blocks: self.aggregate_blocks,
+                        session_queries: None,
+                        task_queries: None,
                     },
                     Some(&mut self.allow_evaluations),
                 )
@@ -744,12 +809,29 @@ impl NodeCheckoutBackend for DeliveryNode {
     }
 }
 
-/// Admits the shared argument-only helpers to native condition evaluation.
-struct ArgumentHelpers;
+/// The production helper host for the rule pass and the step check: it admits the shared
+/// argument-only helpers, so a handler's `when` sees the rule pass's helper set
+/// (templating.py:292-301). An unbound name fails with `HelperError`.
+#[derive(Debug, Default)]
+pub struct RuleHelpers;
 
-impl HelperHost for ArgumentHelpers {
+impl RuleHelpers {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl HelperHost for RuleHelpers {
+    fn task_id<'a>(
+        &'a self,
+        _reference: &'a str,
+    ) -> crate::condition::rule_queries::QueryFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// `datetime.now(UTC)`, read on each call (`time_windows.py:95`).
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
-        Err(HelperError::UnavailableReader)
+        Ok(chrono::Utc::now())
     }
 
     fn has_function(&self, name: &str) -> bool {

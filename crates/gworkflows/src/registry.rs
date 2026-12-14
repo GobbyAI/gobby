@@ -1,9 +1,10 @@
 //! Shared services for the native rule and workflow tools.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
-use gobby_core::family::Extensions;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::ToolFamily;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -12,6 +13,7 @@ use gobby_templates::rule_digest::compute_definition_hash;
 use gobby_templates::sync::rules::bundled_rule_template_hash;
 
 mod agent_evaluation;
+mod exports;
 mod rule_store;
 pub(crate) mod rules;
 mod session_tools;
@@ -20,6 +22,7 @@ mod validation;
 mod variable_store;
 mod variables;
 mod views;
+mod write_tools;
 
 #[cfg(feature = "test-support")]
 pub use variables::test_support as variable_test_support;
@@ -64,6 +67,8 @@ pub trait AgentMcpInventoryReader: Send + Sync {
 pub struct RuleServices {
     pool: Arc<Pool>,
     agent_mcp_inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
+    export_home: OnceLock<PathBuf>,
+    exports: exports::Coordinator,
 }
 
 impl RuleServices {
@@ -91,6 +96,13 @@ impl RuleServices {
 /// The serve-bag wrapper the route family reads its `RuleServices` from.
 pub(crate) struct RuleServicesBag(pub(crate) Arc<RuleServices>);
 
+/// Bind the export home from the daemon context before the registry accepts calls.
+pub fn bind_export_home(context: &FamilyContext) {
+    if let Some(services) = context.extension::<RuleServicesBag>() {
+        let _ = services.0.export_home.set(context.home().to_path_buf());
+    }
+}
+
 /// The rule registry's contribution to the production gateway: the rule tools, sharing
 /// their services with the routes through `services`.
 pub fn contribute(pool: Arc<Pool>, services: &mut Extensions) -> Box<dyn ToolFamily> {
@@ -106,6 +118,8 @@ pub fn contribute_with_agent_inventory(
     let shared = Arc::new(RuleServices {
         pool,
         agent_mcp_inventory,
+        export_home: OnceLock::new(),
+        exports: exports::Coordinator::default(),
     });
     services.insert(RuleServicesBag(Arc::clone(&shared)));
     Box::new(tools::RuleTools(shared))

@@ -1,0 +1,112 @@
+{
+  "body": {
+    "name": "fixture-step-agent",
+    "prompts": {
+      "agent": "Fixture prompt"
+    },
+    "workflows": {
+      "rule_selectors": {}
+    },
+    "step_workflow": {
+      "variables": {
+        "fixture_ready": false,
+        "fixture_options": {
+          "limit": 3
+        }
+      },
+      "exit_condition": "vars.fixture_complete",
+      "steps": [
+        {
+          "name": "fixture-collect",
+          "description": "Collect the fixture input.",
+          "allowed_tools": [
+            "Read"
+          ],
+          "transitions": [
+            {
+              "to": "fixture-finish",
+              "when": "vars.fixture_ready"
+            }
+          ]
+        },
+        {
+          "name": "fixture-finish",
+          "status_message": "Finishing the fixture.",
+          "mcp_error_policy": "stay"
+        }
+      ]
+    }
+  },
+  "row": {
+    "session_id": "00000000-0000-4000-8000-000000000061",
+    "agent_step_workflow_id": "00000000-0000-4000-8000-000000000062",
+    "agent_name": "fixture-step-agent",
+    "enabled": true,
+    "current_step": "fixture-collect",
+    "step_entered_at": null,
+    "step_action_count": 0,
+    "total_action_count": 0,
+    "variables": {
+      "fixture_ready": false,
+      "fixture_options": {
+        "limit": 3
+      }
+    },
+    "context_injected": false,
+    "snapshot_json": {
+      "variables": {
+        "fixture_ready": false,
+        "fixture_options": {
+          "limit": 3
+        }
+      },
+      "exit_condition": "vars.fixture_complete",
+      "steps": [
+        {
+          "name": "fixture-collect",
+          "description": "Collect the fixture input.",
+          "status_message": null,
+          "idle": false,
+          "on_enter": [],
+          "allowed_tools": [
+            "Read"
+          ],
+          "blocked_tools": [],
+          "allowed_mcp_tools": "all",
+          "blocked_mcp_tools": [],
+          "transitions": [
+            {
+              "to": "fixture-finish",
+              "when": "vars.fixture_ready",
+              "on_transition": []
+            }
+          ],
+          "exit_when": null,
+          "on_exit": [],
+          "on_mcp_before": [],
+          "on_mcp_success": [],
+          "on_mcp_error": [],
+          "mcp_error_policy": null
+        },
+        {
+          "name": "fixture-finish",
+          "description": null,
+          "status_message": "Finishing the fixture.",
+          "idle": false,
+          "on_enter": [],
+          "allowed_tools": "all",
+          "blocked_tools": [],
+          "allowed_mcp_tools": "all",
+          "blocked_mcp_tools": [],
+          "transitions": [],
+          "exit_when": null,
+          "on_exit": [],
+          "on_mcp_before": [],
+          "on_mcp_success": [],
+          "on_mcp_error": [],
+          "mcp_error_policy": "stay"
+        }
+      ]
+    }
+  }
+}

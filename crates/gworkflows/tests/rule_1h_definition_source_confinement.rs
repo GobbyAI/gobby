@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use gobby_workflows::condition::helpers::definition_pins::projection::read_checkout_source;
+use gobby_workflows::seams::read_checkout_source;
 
 const OUTSIDE_BYTES: &[u8] = b"outside = 1\n";
 const INSIDE_BYTES: &[u8] = b"inside = 2\n";

@@ -530,6 +530,14 @@ impl BackendSupervisor {
         self
     }
 
+    pub(crate) fn with_worker_owners<S>(
+        self,
+        ctx: &FamilyContext,
+        activation: &[ActivationEntry<S>],
+    ) -> Result<Self, super::OwnerTableError> {
+        self.with_owner_table(crate::lifecycle::ownership::OWNER_TABLE, activation, ctx)
+    }
+
     /// Binds each lease's family-gated periodic natives for the families `activation`
     /// resolves to Native. Without it, or for a family under Proxy or Compare, such a step
     /// stays unbound and the worker keeps running it.

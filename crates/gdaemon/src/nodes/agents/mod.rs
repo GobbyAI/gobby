@@ -16,15 +16,15 @@ pub mod repair;
 pub mod reports;
 pub mod sandbox;
 pub mod state;
+pub mod state_store;
 pub mod trust;
 pub mod workspace;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use state::AgentState;
+use state_store::{FileRunStateStore, RunStateStore};
 use std::{
     collections::HashMap,
-    fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -60,20 +60,7 @@ struct Preparing {
 
 impl NodeAgents {
     pub fn open(home: &Path) -> Result<Self> {
-        let path = home.join("node/agents.json");
-        let mut state = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<AgentState>(&bytes).with_context(|| {
-                format!(
-                    "cannot parse node agent state {}; move it aside to reset",
-                    path.display()
-                )
-            })?,
-            Err(error) if error.kind() == ErrorKind::NotFound => AgentState::default(),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("cannot read node agent state {}", path.display()));
-            }
-        };
+        let mut state = FileRunStateStore::new(home).load()?;
         state.recover_after_restart();
         let changed = Notify::new();
         // No handle has escaped yet; recovery is persisted before consumers

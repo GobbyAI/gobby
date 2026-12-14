@@ -387,7 +387,7 @@ fn contains_gobby_hook(node: &Value) -> bool {
     }
 }
 
-fn shell_quote(value: &str) -> String {
+pub(super) fn shell_quote(value: &str) -> String {
     let safe = !value.is_empty()
         && value
             .chars()

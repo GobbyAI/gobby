@@ -2048,3 +2048,40 @@ async fn context_window_reader_uses_provider_scoped_metadata_alias() {
         None,
     );
 }
+
+#[tokio::test]
+async fn context_window_reader_casefolds_sharp_s_in_alias_provider() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    insert_context_metadata(&pool, "synthetic-aliased-target", 256000).await;
+    let aliases = MetadataAliases::from([(
+        ("strasse".into(), "synthetic-alias".into()),
+        "anthropic/synthetic-aliased-target".into(),
+    )]);
+    let window =
+        context_window_fixture_adapter(&pool, &aliases, " Straße ", "synthetic-alias").await;
+    assert_eq!(window, Some(256000));
+}
+
+#[tokio::test]
+async fn context_window_reader_casefolds_final_sigma_in_alias_model() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    insert_context_metadata(&pool, "synthetic-aliased-target", 256000).await;
+    let aliases = MetadataAliases::from([(
+        ("claude".into(), "synthetic-σ".into()),
+        "anthropic/synthetic-aliased-target".into(),
+    )]);
+    let window = context_window_fixture_adapter(&pool, &aliases, "claude", " synthetic-ς ").await;
+    assert_eq!(window, Some(256000));
+}

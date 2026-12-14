@@ -227,6 +227,74 @@ pub(super) fn session_caller(session: &str, project: &str) -> ToolCaller {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn checkout_root_normalization_matches_filesystem_order() -> Result<()> {
+    let root = temp_dir("path-normalization")?;
+    let archive = root.join("archive");
+    let current = archive.join("current");
+    std::fs::create_dir_all(&current)?;
+    let alias = root.join("latest");
+    std::os::unix::fs::symlink(&current, &alias)?;
+
+    let reference = alias.join("..");
+    let existing = std::fs::canonicalize(&reference)?;
+    let normalized = normalize_checkout_root(reference.to_str().expect("fixture path is UTF-8"));
+    let missing = root.join("future").join("checkout");
+    let normalized_missing =
+        normalize_checkout_root(missing.to_str().expect("fixture path is UTF-8"));
+    std::fs::remove_dir_all(root)?;
+
+    assert_eq!(normalized_missing.as_deref(), missing.to_str());
+    assert_eq!(normalized.as_deref(), existing.to_str());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_root_normalization_follows_dangling_symlink() -> Result<()> {
+    let root = temp_dir("path-dangling")?;
+    let target = root.join("gone").join("leaf");
+    std::os::unix::fs::symlink(&target, root.join("dangling"))?;
+
+    let reference = root.join("dangling").join("child");
+    let normalized = normalize_checkout_root(reference.to_str().expect("fixture path is UTF-8"));
+    std::fs::remove_dir_all(root)?;
+
+    assert_eq!(normalized.as_deref(), target.join("child").to_str());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_root_normalization_keeps_symlink_loop_spelling() -> Result<()> {
+    let root = temp_dir("path-loop")?;
+    let (first, second) = (root.join("a"), root.join("b"));
+    std::os::unix::fs::symlink(&second, &first)?;
+    std::os::unix::fs::symlink(&first, &second)?;
+
+    let normalized = normalize_checkout_root(first.to_str().expect("fixture path is UTF-8"));
+    std::fs::remove_dir_all(root)?;
+
+    assert_eq!(normalized.as_deref(), first.to_str());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_root_normalization_reuses_finished_link_resolution() -> Result<()> {
+    let root = temp_dir("path-relink")?;
+    std::os::unix::fs::symlink(Path::new("missing").join("leaf"), root.join("link"))?;
+
+    let reference = root.join("link/../../link/child");
+    let normalized = normalize_checkout_root(reference.to_str().expect("fixture path is UTF-8"));
+    std::fs::remove_dir_all(&root)?;
+
+    let expected = root.join("missing").join("leaf").join("child");
+    assert_eq!(normalized.as_deref(), expected.to_str());
+    Ok(())
+}
+
 fn temp_dir(label: &str) -> Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("gobby-commit-{label}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&path)?;
@@ -523,7 +591,7 @@ fn external_calls_need_a_verified_caller_and_take_no_project_scan() -> Result<()
         // so it is refused before any lane.
         let [key, browser] = operator_kinds();
         let launched = ToolCaller::DaemonOwned {
-            launcher: gobby_core::mcp::LauncherScope::Unbound,
+            launcher: gobby_core::mcp::LauncherScope::unbound(),
         };
         for kind in [key, browser, launched.clone()] {
             let ctx = fx.tool(Some(kind), CALLER);

@@ -76,7 +76,7 @@ impl Failure {
     }
 }
 
-fn check_name(name: &str) -> Result<(), Failure> {
+pub(super) fn check_name(name: &str) -> Result<(), Failure> {
     if RESERVED.contains(&name)
         || RESERVED_PREFIXES
             .iter()
@@ -345,7 +345,18 @@ pub mod test_support {
         }
         let result = pool
             .transaction(None, async |txn| {
-                variable_store::replace(txn, name, value).await
+                variable_store::replace(
+                    txn,
+                    &VariableCreate {
+                        name: name.to_owned(),
+                        project_id: None,
+                        description: None,
+                        enabled: true,
+                        value: value.clone(),
+                        tags: Some(vec!["user".into()]),
+                    },
+                )
+                .await
             })
             .await;
         reply(result.map_err(Failure::from), name)

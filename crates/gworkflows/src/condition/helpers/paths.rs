@@ -10,9 +10,10 @@ use icu_casemap::CaseMapper;
 use regex::Regex;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{AnyNodeRef, ExceptHandler, Expr, Stmt};
+use serde_json::{Map, Value as Json};
 
 use super::read_path_patterns::HostEnvironment;
-use super::{bind, bind_with};
+use super::{bind, bind_with, text};
 use crate::condition::regex_specs::{MatchMode, PatternCompiler, RegexSpec};
 use crate::condition::value::{Dict, Value, truthy};
 use crate::condition::{Args, HelperError};
@@ -124,7 +125,44 @@ pub(super) fn normalize_path(args: &Args) -> Result<Value, HelperError> {
     let [Value::Str(path)] = bind(args, &["p"])? else {
         return Err(HelperError::Exception);
     };
-    Ok(Value::Str(path.replace('\\', "/").into()))
+    Ok(Value::Str(slash_normalize(&path).into()))
+}
+
+pub(crate) fn paths_written_this_turn(
+    variables: &Map<String, Json>,
+    args: &Args,
+) -> Result<Value, HelperError> {
+    let [paths] = bind(args, &["paths"])?;
+    let requested = match &paths {
+        Value::Str(path) => normalized_nonempty_paths([path.as_ref()]),
+        Value::List(paths) | Value::Tuple(paths) => {
+            normalized_nonempty_paths(paths.iter().filter_map(text))
+        }
+        _ => return Ok(Value::Bool(false)),
+    };
+    if requested.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    let written = match variables.get("turn_written_paths") {
+        Some(Json::String(path)) => normalized_nonempty_paths([path.as_str()]),
+        Some(Json::Array(paths)) => {
+            normalized_nonempty_paths(paths.iter().filter_map(Json::as_str))
+        }
+        _ => return Ok(Value::Bool(false)),
+    };
+    Ok(Value::Bool(requested.is_subset(&written)))
+}
+
+fn normalized_nonempty_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    paths
+        .into_iter()
+        .filter(|path| !path.is_empty())
+        .map(slash_normalize)
+        .collect()
+}
+
+fn slash_normalize(path: &str) -> String {
+    path.replace('\\', "/")
 }
 
 pub(super) fn get_touched_file_paths(args: &Args) -> Result<Value, HelperError> {

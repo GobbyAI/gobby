@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+    "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
   ],
   "ledger_key": "MCP gobby-skills:get_skill_file",
   "invocation": {
@@ -52,12 +52,24 @@
         "end_byte": 24,
         "total_bytes": 23124,
         "complete": false,
-        "next_cursor": "@mask@",
+        "next_cursor": {
+          "@b64json": {
+            "content_hash": "7be919ab0e8aaf71c7f72beb13346f9fa7a758f8b14ec0b475c62999ed8783f3",
+            "kind": "file",
+            "level": null,
+            "offset": 24,
+            "path": "references/guide.md",
+            "skill_id": "8eeb3edf-b42b-5d9d-a3f2-ee51d9f94304",
+            "version": 1,
+            "view": "full"
+          }
+        },
         "content_hash": "7be919ab0e8aaf71c7f72beb13346f9fa7a758f8b14ec0b475c62999ed8783f3"
       }
     }
   },
-  "mask": [
+  "b64json_answers": [
     "/response/result/page/next_cursor"
-  ]
+  ],
+  "mask": []
 }
