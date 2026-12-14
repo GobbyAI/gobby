@@ -2577,3 +2577,26 @@ fn production_host_answers_a_handler_condition() {
         (on_rule_helpers(block(unbound)), stopped_by_default(&[])),
     ]);
 }
+
+/// safe_evaluator.py:560, time_windows.py:86-97: a handler's `when` reads the clock through
+/// `time_in_windows`, which takes `datetime.now(UTC)` when no time is given. The two windows
+/// cover the whole day, so the production clock holds at any time it is read.
+#[test]
+fn production_host_reads_the_clock_for_a_handler_condition() {
+    let on_rule_helpers = |handlers: Value| Call {
+        rule_helpers: true,
+        ..erase(handlers)
+    };
+    let all_day = "time_in_windows([{'tz': 'UTC', 'start': '00:00', 'end': '12:00'}, \
+                   {'tz': 'UTC', 'start': '12:00', 'end': '00:00'}])";
+    assert_answers(vec![
+        (
+            on_rule_helpers(json!([{"when": all_day, "variable": "sample_note", "value": 1}])),
+            wrote(&[("sample_note", json!(1))]),
+        ),
+        (
+            on_rule_helpers(json!([{"when": all_day, "action": "block"}])),
+            stopped_by_default(&[]),
+        ),
+    ]);
+}
