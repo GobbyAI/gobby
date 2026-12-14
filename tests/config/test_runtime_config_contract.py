@@ -68,6 +68,21 @@ def test_spawn_cap_default_and_minimum() -> None:
         DaemonConfig(max_active_agents=0)
 
 
+def test_workflow_tdd_skill_default_matches_native_contract() -> None:
+    default = DaemonConfig().workflow.model_dump().get("tdd_skill")
+    assert isinstance(default, str) and default
+    entries = [entry for entry in _entries(_contract()) if entry.get("key") == "workflow.tdd_skill"]
+    assert [entry["default"] for entry in entries] == [default]
+
+
+@pytest.mark.parametrize("declaration", ["fixture-check", None], ids=["override", "null"])
+def test_workflow_tdd_skill_accepts_override_and_null(declaration: str | None) -> None:
+    config = DaemonConfig.model_validate({"workflow": {"tdd_skill": declaration}})
+    values = config.workflow.model_dump()
+    assert "tdd_skill" in values
+    assert values["tdd_skill"] == declaration
+
+
 def test_checked_in_web_codec_vectors_match_registry() -> None:
     """The generated web codec-vector fixture must equal fresh registry output."""
     assert _generated("--stdout-web") == WEB_VECTORS.read_bytes()

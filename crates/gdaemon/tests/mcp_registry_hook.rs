@@ -24,6 +24,11 @@ use serde_json::{Value, json};
 
 use crate::mcp_runtime::ContextHandles;
 
+#[path = "mcp_apply_agent_definition.rs"]
+mod mcp_apply_agent_definition;
+#[path = "mcp_apply_persona.rs"]
+mod mcp_apply_persona;
+
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(
         Pool::build(
@@ -157,7 +162,7 @@ fn session_tool_count() -> usize {
         .sum()
 }
 
-const RULE_WORKFLOW_TOOLS: [&str; 7] = [
+const RULE_WORKFLOW_TOOLS: [&str; 13] = [
     "evaluate_agent",
     "list_rules",
     "get_rule",
@@ -165,6 +170,12 @@ const RULE_WORKFLOW_TOOLS: [&str; 7] = [
     "list_variables",
     "get_variable_definition",
     "export_variable",
+    "create_rule",
+    "update_rule",
+    "delete_rule",
+    "create_variable",
+    "update_variable",
+    "delete_variable",
 ];
 const SESSION_VARIABLE_TOOLS: [&str; 2] = ["get_variable", "set_variable"];
 
@@ -202,6 +213,13 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     expected.push((
         "gobby".to_owned(),
         SESSION_VARIABLE_TOOLS.map(str::to_owned).to_vec(),
+    ));
+    expected.push((
+        "gobby-agents".to_owned(),
+        vec![
+            "apply_persona".to_owned(),
+            "apply_agent_definition".to_owned(),
+        ],
     ));
     assert_eq!(fragments, expected);
 
@@ -245,6 +263,47 @@ fn the_production_registry_serves_the_python_sessions_description() {
     );
 }
 
+#[test]
+fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    assert_eq!(
+        registry.servers().find(|(name, _)| *name == "gobby-agents"),
+        Some((
+            "gobby-agents",
+            "Agent spawning - start, monitor, and manage subagents"
+        ))
+    );
+    assert!(
+        registry
+            .tools("gobby-agents")
+            .map(|tool| tool.name())
+            .eq(["apply_persona", "apply_agent_definition"])
+    );
+    let backends = BackendTable::compiled_default(&registry);
+    for (name, recorded) in [
+        (
+            "apply_persona",
+            include_str!("../../../tests/contracts/v3/agents_mcp_schema_apply_persona.json"),
+        ),
+        (
+            "apply_agent_definition",
+            include_str!(
+                "../../../tests/contracts/v3/agents_mcp_schema_apply_agent_definition.json"
+            ),
+        ),
+    ] {
+        let recording: Value = serde_json::from_str(recorded).expect("agent tool recording");
+        let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+        let tool = registry.tool("gobby-agents", name).expect("agent tool");
+        assert_eq!(Some(tool.name()), expected["name"].as_str());
+        assert_eq!(Some(tool.description()), expected["description"].as_str());
+        assert_eq!(tool.input_schema(), &expected["inputSchema"]);
+        assert!(!tool.read_only());
+        assert_eq!(backends.backend("gobby-agents", name), Backend::Proxy);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_production_hook_registers_terminal_tools_without_activating_them() {
@@ -252,7 +311,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len() + 3
+        task_fragments().len() + session_fragments().len() + 4
     );
     let registry = production_registry(&mut deps).expect("registry");
     let terminal_tools = [
@@ -305,6 +364,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
             + terminal_tools.len()
             + RULE_WORKFLOW_TOOLS.len()
             + SESSION_VARIABLE_TOOLS.len()
+            + 2
     );
     assert!(
         table
@@ -372,10 +432,10 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len() + 2
+        task_fragments().len() + session_fragments().len() + 3
     );
     let registry = production_registry(&mut deps).expect("registry");
-    assert_eq!(registry.servers().count(), 6);
+    assert_eq!(registry.servers().count(), 7);
     assert!(
         registry
             .tools("gobby-sessions")
@@ -388,6 +448,7 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
             + session_tool_count()
             + RULE_WORKFLOW_TOOLS.len()
             + SESSION_VARIABLE_TOOLS.len()
+            + 2
     );
 }
 
