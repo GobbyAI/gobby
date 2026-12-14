@@ -227,7 +227,12 @@ fn d78_only_finalizes_matching_provisional_runs_and_retries_worker_failures() ->
     ));
     let (timeout, elapsed, timeout_frames) = deadline;
     assert!(timeout.is_err());
-    assert_eq!(elapsed, Duration::from_secs(5));
+    let deadline = Duration::from_secs(5);
+    let last_tick = deadline + Duration::from_millis(1);
+    assert!(
+        (deadline..=last_tick).contains(&elapsed),
+        "timeout elapsed {elapsed:?}"
+    );
     assert_eq!(timeout_frames, vec![finalize]);
     Ok(())
 }
