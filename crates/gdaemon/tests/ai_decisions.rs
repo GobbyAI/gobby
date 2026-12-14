@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, Request, Uri};
+use axum::http::{HeaderMap, Request, StatusCode, Uri};
 use axum::{Router, routing::post};
 use gobby_ai::AiState;
 use gobby_ai::config::{AiConfigSnapshot, SecretSource};
@@ -22,8 +22,10 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-const RECORDING: &str =
+const TYPE_ROUTING: &str =
     include_str!("../../../tests/contracts/v3/catalog_ai_decisions_type_routing.json");
+const PARTIAL_SUCCESS: &str =
+    include_str!("../../../tests/contracts/v3/catalog_ai_decisions_partial_success.json");
 const MANIFEST: &str = include_str!("../../../tests/contracts/v3/manifest.json");
 
 struct LoopbackHost {
@@ -94,17 +96,23 @@ impl SecretSource for NoSecrets {
     }
 }
 
-#[tokio::test]
-async fn decision_type_routing_matches_recorded_contract() {
-    let recording: Value = serde_json::from_str(RECORDING).expect("v3 type-routing recording");
+type RecordedRequest = (String, Value);
+
+async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<RecordedRequest>) {
     let manifest: Value = serde_json::from_str(MANIFEST).expect("v3 catalog manifest");
-    let group = &manifest["groups"]["catalog_ai"]["llm_dec_split"];
-    let (seen, mut requests) = mpsc::unbounded_channel();
+    let group_name = recording["group"].as_str().expect("recorded group");
+    let group = &manifest["groups"]["catalog_ai"][group_name];
+    let (seen, requests) = mpsc::unbounded_channel();
     let mut authorities = BTreeMap::new();
-    for name in ["decision", "noul", "score"] {
-        let reply = &group["loopback_fakes"][name]["replies"][0];
+    for (name, _) in expected_requests(recording) {
+        let reply = &group["loopback_fakes"][&name]["replies"][0];
         let path = reply["path"].as_str().expect("loopback route");
         let body = reply["body"].to_string();
+        let status = reply["status"].as_u64().map_or(StatusCode::OK, |code| {
+            StatusCode::from_u16(code.try_into().expect("HTTP status range"))
+                .expect("valid HTTP status")
+        });
+        let responder_name = name.clone();
         let seen = seen.clone();
         let responder = Router::new().route(
             path,
@@ -114,9 +122,12 @@ async fn decision_type_routing_matches_recorded_contract() {
                     .and_then(|value| value.to_str().ok());
                 let request: Value =
                     serde_json::from_slice(&request).expect("decision request JSON");
-                seen.send((name, json!({"content_type": content_type, "body": request})))
-                    .expect("test still collecting requests");
-                ([(CONTENT_TYPE, "application/json")], body)
+                seen.send((
+                    responder_name,
+                    json!({"content_type": content_type, "body": request}),
+                ))
+                .expect("test still collecting requests");
+                (status, [(CONTENT_TYPE, "application/json")], body)
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -174,12 +185,62 @@ async fn decision_type_routing_matches_recorded_contract() {
         client: Client::builder(TokioExecutor::new()).build_http(),
         authorities: authorities.into_values().collect(),
     };
-    let ai = AiState::new(config, Arc::new(NoSecrets), Arc::new(host));
-    let arguments = &recording["invocation"]["arguments"];
-    let questions: Vec<_> = ["selection", "binary", "ranking"]
-        .into_iter()
-        .map(|name| (name.to_owned(), arguments["questions"][name].clone()))
+    (
+        AiState::new(config, Arc::new(NoSecrets), Arc::new(host)),
+        requests,
+    )
+}
+
+fn questions(recording: &Value, names: &[&str]) -> Vec<(String, Value)> {
+    let questions = &recording["invocation"]["arguments"]["questions"];
+    names
+        .iter()
+        .map(|name| ((*name).to_owned(), questions[*name].clone()))
+        .collect()
+}
+
+fn expected_requests(recording: &Value) -> Vec<RecordedRequest> {
+    let mut requests: Vec<_> = recording["side_effects"]
+        .as_array()
+        .expect("recorded side effects")
+        .iter()
+        .map(|effect| {
+            let request = &effect["recorded"][0];
+            (
+                request["fake"]
+                    .as_str()
+                    .expect("recorded responder")
+                    .to_owned(),
+                json!({"content_type": request["content_type"], "body": request["body"]}),
+            )
+        })
         .collect();
+    requests.sort_by(|(left, _), (right, _)| left.cmp(right));
+    requests
+}
+
+fn assert_provider_requests(
+    mut requests: mpsc::UnboundedReceiver<RecordedRequest>,
+    recording: &Value,
+) {
+    let mut actual = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        actual.push(request);
+    }
+    actual.sort_by(|(left, _), (right, _)| left.cmp(right));
+    assert_eq!(
+        actual,
+        expected_requests(recording),
+        "one request per endpoint"
+    );
+}
+
+#[tokio::test]
+async fn decision_type_routing_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(TYPE_ROUTING).expect("v3 type-routing recording");
+    let (ai, requests) = fixture(&recording).await;
+    let arguments = &recording["invocation"]["arguments"];
+    let questions = questions(&recording, &["selection", "binary", "ranking"]);
     let expected_answers = &recording["response"]["result"]["answers"];
     let expected: Vec<_> = questions
         .iter()
@@ -197,26 +258,32 @@ async fn decision_type_routing_matches_recorded_contract() {
         "answers must follow original question order"
     );
 
-    let mut actual_requests = Vec::new();
-    while let Ok(request) = requests.try_recv() {
-        actual_requests.push(request);
-    }
-    actual_requests.sort_by_key(|(name, _)| *name);
-    let mut expected_requests: Vec<_> = recording["side_effects"]
-        .as_array()
-        .expect("recorded side effects")
-        .iter()
-        .map(|effect| {
-            let request = &effect["recorded"][0];
-            (
-                request["fake"].as_str().expect("recorded responder"),
-                json!({"content_type": request["content_type"], "body": request["body"]}),
-            )
-        })
-        .collect();
-    expected_requests.sort_by_key(|(name, _)| *name);
+    assert_provider_requests(requests, &recording);
+}
+
+#[tokio::test]
+async fn decision_partial_success_matches_recorded_contract() {
+    let recording: Value =
+        serde_json::from_str(PARTIAL_SUCCESS).expect("v3 partial-success recording");
+    let (ai, requests) = fixture(&recording).await;
+    let questions = questions(&recording, &["selection", "ranking"]);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        gobby_ai::decisions::evaluate_tool(
+            &ai,
+            &recording["invocation"]["arguments"]["state"],
+            &questions,
+        ),
+    )
+    .await
+    .expect("decision evaluation completed");
     assert_eq!(
-        actual_requests, expected_requests,
-        "one request per endpoint"
+        result["answers"], recording["response"]["result"]["answers"],
+        "the failed endpoint must affect only its own question"
+    );
+    assert_provider_requests(requests, &recording);
+    assert_eq!(
+        result["success"], recording["response"]["success"],
+        "the tool succeeds when an endpoint answers"
     );
 }

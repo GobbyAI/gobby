@@ -120,6 +120,12 @@ pub async fn evaluate(
         .collect()
 }
 
+/// Assemble the tool result from the per-question outcomes.
+pub async fn evaluate_tool(ai: &AiState, state: &Value, questions: &[(String, Value)]) -> Value {
+    let answers: Map<String, Value> = evaluate(ai, state, questions).await.into_iter().collect();
+    json!({"answers": answers})
+}
+
 fn prepare_question(name: &str, input: &Value) -> Option<(DecisionKind, Value)> {
     if !(1..=100).contains(&name.len())
         || !name
