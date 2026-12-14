@@ -1,22 +1,38 @@
-use std::time::{Duration, UNIX_EPOCH};
+use std::{
+    sync::Mutex,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use gobby_agents::runs::{AgentRunRow, RunReadError, RunStatus};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{PoolSettings, Transaction};
 use gobby_core::schema::{SchemaRunner, schema_identity};
-use gobby_ingress::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
-use gobby_ingress::sessions::managed::{ManagedDisposition, ManagedIdentity, managed_run_gate};
+use gobby_ingress::{
+    pipeline::ordering::SessionPreparation,
+    sessions::{
+        coordinator::{SessionCoordinator, StartupKey, StartupMark, StartupRegistration},
+        lookup::{BindingOrigin, BindingRow, BoundSession, TerminalChecks, bind_lookup_row},
+        managed::{ManagedDisposition, ManagedIdentity, managed_run_gate},
+        preparation::{
+            CoordinatedPreparation, PreparationEffect, PreparationOwner, SelectedSession,
+            Selection, SessionCandidate,
+        },
+    },
+};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
-use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
+use gobby_workflows::{
+    engine::tool_class::ToolClassPolicy,
+    event::{HookEvent, HookEventType, HookResponse, SessionSource},
+};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
 use super::*;
-use crate::lifecycle::worker_ops::tests::{Answer, rig};
+use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, rig};
 
 const MACHINE: &str = "21000000-0000-4000-8000-0000000000a1";
 const CHILD: &str = "21000000-0000-4000-8000-0000000000a2";
@@ -83,11 +99,8 @@ fn run(metadata: Option<Value>) -> RunReader {
     })
 }
 
-async fn gate(
-    owner: &dyn ManagedRunOwner,
-    supplied_run: &str,
-) -> Result<ManagedDisposition, DispatchError> {
-    let mut event = HookEvent {
+fn terminal_event(supplied_run: &str) -> HookEvent {
+    HookEvent {
         event_type: HookEventType::SessionEnd,
         session_id: "provider".into(),
         source: SessionSource::Codex,
@@ -106,17 +119,28 @@ async fn gate(
         task_id: None,
         workflow_id: None,
         lifecycle: Default::default(),
-    };
+    }
+}
+
+fn child_row() -> BindingRow {
+    BindingRow {
+        id: CHILD.into(),
+        machine_id: Some(MACHINE.into()),
+        session_type: "terminal".into(),
+        terminal_context: None,
+    }
+}
+
+async fn gate(
+    owner: &dyn ManagedRunOwner,
+    supplied_run: &str,
+) -> Result<ManagedDisposition, DispatchError> {
+    let mut event = terminal_event(supplied_run);
     let session = bind_lookup_row(
         &mut event,
         EpochScope::Local,
         MACHINE,
-        Some(BindingRow {
-            id: CHILD.into(),
-            machine_id: Some(MACHINE.into()),
-            session_type: "terminal".into(),
-            terminal_context: None,
-        }),
+        Some(child_row()),
         BindingOrigin::Ordinary,
     )
     .unwrap();
@@ -129,6 +153,164 @@ async fn gate(
         owner,
     )
     .await
+}
+
+struct PreparationFixture<'a> {
+    worker: &'a FakeWorker,
+    effects: Mutex<Vec<(PreparationEffect, usize)>>,
+}
+
+impl StartupRegistration for PreparationFixture<'_> {
+    fn read_mark<'a>(
+        &'a self,
+        _key: StartupKey<'a>,
+    ) -> BoxFut<'a, Result<Option<StartupMark>, DispatchError>> {
+        unreachable!("bound terminal preparation reads no startup mark")
+    }
+
+    fn register<'a>(
+        &'a self,
+        _key: StartupKey<'a>,
+        _event: &'a HookEvent,
+        _mark: Option<StartupMark>,
+    ) -> BoxFut<'a, Result<BindingRow, DispatchError>> {
+        unreachable!("bound terminal preparation registers no session")
+    }
+
+    fn delete_mark<'a>(&'a self, _key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
+        unreachable!("bound terminal preparation deletes no startup mark")
+    }
+}
+
+impl PreparationOwner for PreparationFixture<'_> {
+    fn select<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        scope: EpochScope,
+        how: Selection<'a>,
+    ) -> BoxFut<'a, Result<SelectedSession, DispatchError>> {
+        assert_eq!(scope, EpochScope::Local);
+        assert!(matches!(how, Selection::PlatformId(CHILD)));
+        Box::pin(async {
+            Ok(SelectedSession::Candidate(SessionCandidate {
+                row: child_row(),
+                expected_run_id: Some(RUN.into()),
+            }))
+        })
+    }
+
+    fn effect<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        scope: EpochScope,
+        session: Option<&'a BoundSession>,
+        effect: PreparationEffect,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        assert_eq!(scope, EpochScope::Local);
+        assert_eq!(session.expect("admitted child binding").row().id, CHILD);
+        self.effects
+            .lock()
+            .unwrap()
+            .push((effect, self.worker.frames().len()));
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reconcile<'a>(&'a self, _event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
+        unreachable!("terminal preparation does not dispatch reconciliation")
+    }
+
+    fn tool_classes<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<ToolClassPolicy, DispatchError>> {
+        unreachable!("terminal preparation reads no tool policy")
+    }
+}
+
+impl TerminalChecks for PreparationFixture<'_> {
+    fn recorded_process_is_alive<'a>(&'a self, row: &'a BindingRow) -> BoxFut<'a, bool> {
+        assert_eq!(row.id, CHILD);
+        Box::pin(async { true })
+    }
+
+    fn sender_belongs_to_seat<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        row: &'a BindingRow,
+    ) -> BoxFut<'a, bool> {
+        assert_eq!(row.id, CHILD);
+        Box::pin(async { true })
+    }
+}
+
+async fn assert_preparation(pool: &Pool, provisional: &RunReader) {
+    use PreparationEffect::{BackfillTerminal, EnrichTaskContext, ReviveExpired, SettleReceipts};
+
+    let worker_rig = rig([
+        Answer::Reply(Value::Null),
+        Answer::Error("op_failed", "fixture failure"),
+    ]);
+    let (_current, attached) = watch::channel(Some(worker_rig.ops.clone()));
+    let worker = WorkerOps::new(attached);
+    let managed = ManagedResumeOwner::new(pool, provisional, &worker);
+    let fixture = PreparationFixture {
+        worker: &worker_rig.worker,
+        effects: Mutex::default(),
+    };
+    let coordinator = SessionCoordinator::default();
+    let preparation = CoordinatedPreparation {
+        coordinator: &coordinator,
+        hub_machine: MACHINE,
+        owner: &fixture,
+        terminal: &fixture,
+        managed: &managed,
+        refs: None,
+    };
+    let mut admitted = terminal_event(RUN);
+    admitted
+        .metadata
+        .insert("_platform_session_id".into(), json!(CHILD));
+    let mut retry = admitted.clone();
+    assert!(
+        preparation
+            .prepare(&mut admitted, EpochScope::Local, std::time::Instant::now())
+            .await
+            .expect("admitted provisional session prepares")
+            .is_none()
+    );
+    assert_eq!(admitted.metadata["_platform_session_id"], CHILD);
+    let Err(DispatchError::ManagedRunRetryable { reason }) = preparation
+        .prepare(&mut retry, EpochScope::Local, std::time::Instant::now())
+        .await
+    else {
+        panic!("worker refusal must make preparation retryable");
+    };
+    assert_eq!(reason, "provisional resume finalization failed: op_failed");
+    assert_eq!(
+        *fixture.effects.lock().unwrap(),
+        [
+            (EnrichTaskContext, 0),
+            (BackfillTerminal, 1),
+            (ReviveExpired, 1),
+            (SettleReceipts, 1),
+            (EnrichTaskContext, 1),
+        ]
+    );
+    assert_eq!(
+        worker_rig.worker.frames(),
+        [finalize_frame(), finalize_frame()]
+    );
+}
+
+fn finalize_frame() -> (String, Value) {
+    (
+        "finalize_resume_handoff".into(),
+        json!({
+            "original_run_id": ORIGINAL,
+            "successor_run_id": RUN,
+            "child_session_id": CHILD,
+        }),
+    )
 }
 
 #[test]
@@ -186,6 +368,8 @@ fn d78_only_finalizes_matching_provisional_runs_and_retries_worker_failures() ->
             let failed = gate(&persisted_owner, RUN).await;
             let after_failure = worker_rig.worker.frames();
 
+            assert_preparation(&pool, &runtime_persisted).await;
+
             let timeout_rig = rig([Answer::Wedged]);
             let (_current, attached) = watch::channel(Some(timeout_rig.ops.clone()));
             let worker = WorkerOps::new(attached);
@@ -201,14 +385,7 @@ fn d78_only_finalizes_matching_provisional_runs_and_retries_worker_failures() ->
         })?;
     database.teardown()?;
 
-    let finalize = (
-        "finalize_resume_handoff".to_owned(),
-        json!({
-            "original_run_id": ORIGINAL,
-            "successor_run_id": RUN,
-            "child_session_id": CHILD,
-        }),
-    );
+    let finalize = finalize_frame();
     assert_eq!(
         frames,
         [
