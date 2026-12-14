@@ -13,12 +13,21 @@ use gobby_core::write_fence::WriteFence;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
-use super::{auto_link_authorized, persist_admitted_link, persist_admitted_unlink};
-use crate::commits::authority::{AuthorizedAutoLink, AuthorizedTask, ClaimActor};
+use super::{
+    auto_link_authorized, link_authorized, persist_admitted_link, persist_admitted_unlink,
+    unlink_authorized,
+};
+use crate::commits::CommitError;
+use crate::commits::authority::task_commit::{AuthorizedTaskCommit, COMMIT_SHA, UNLINK_REASON};
+use crate::commits::authority::{
+    AuthorizedAutoLink, AuthorizedTask, ClaimActor, TASK_CLAIM_CONFLICT,
+};
 use crate::commits::test_support::{CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
 
 const FENCE: &str = "commit-service-fixture";
 const UNLINK_ACTOR: &str = "40000000-0000-4000-8000-000000000001";
+const MACHINE: &str = "30000000-0000-4000-8000-000000000001";
+const OTHER_SESSION: &str = "40000000-0000-4000-8000-000000000002";
 
 fn with_service(test: impl AsyncFnOnce(Client, Pool) -> Result<()>) -> Result<()> {
     with_database_url(async move |client, url| {
@@ -466,6 +475,198 @@ fn unlink_storage_clears_the_last_link_and_records_its_audit() -> Result<()> {
             "Unlinked 1111111: replaced link"
         );
         assert_eq!(row.try_get::<_, &str>(2)?, UNLINK_ACTOR);
+        Ok(())
+    })
+}
+
+// --- production link/unlink binding: admitted request, one storage transaction ----------
+
+/// The admission authorize_task_commit returns for the session caller on ROOT.
+fn admitted_task(repo: &Repo) -> AuthorizedTaskCommit {
+    AuthorizedTaskCommit {
+        task_id: ROOT.into(),
+        display_ref: "#1".into(),
+        checkout: repo.cwd.clone(),
+        claim_actor: ClaimActor::Caller(Some(UNLINK_ACTOR.into())),
+        session: Some(UNLINK_ACTOR.into()),
+    }
+}
+
+/// A refusal as its code and message; any other error as its display text.
+fn outcome(result: Result<Value, CommitError>) -> Result<Value, (&'static str, String)> {
+    result.map_err(|error| match error {
+        CommitError::Refused { code, message, .. } => (code, message),
+        other => ("", other.to_string()),
+    })
+}
+
+async fn unlink_events(client: &Client) -> Result<i64> {
+    Ok(client
+        .query_one(
+            "SELECT count(*) FROM task_lifecycle_events
+             WHERE task_id = $1::text::uuid AND to_state = 'commit:unlinked'",
+            &[&ROOT],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+#[test]
+fn link_binding_stores_the_canonical_short_sha() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let sha = repo.commit("bound link", "2026-01-01T00:00:00Z")?;
+        let full = repo.git(&["rev-parse", "HEAD"], None)?;
+        let task = admitted_task(&repo);
+        let result = link_authorized(&pool, &task, MACHINE, &full, false, &repo.backend()).await;
+        assert_eq!(
+            outcome(result),
+            Ok(json!({"task_id": ROOT, "commits": [&sha], "declared_candidate": null}))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([&sha]));
+        Ok(())
+    })
+}
+
+#[test]
+fn link_binding_declares_an_unlanded_candidate_after_its_ancestor() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let ancestor = repo.commit("ancestor", "2026-01-01T00:00:00Z")?;
+        let candidate = repo.commit("candidate", "2026-01-02T00:00:00Z")?;
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([&ancestor])],
+            )
+            .await?;
+        let task = admitted_task(&repo);
+        let result =
+            link_authorized(&pool, &task, MACHINE, &candidate, true, &repo.backend()).await;
+        assert_eq!(
+            outcome(result),
+            Ok(json!({
+                "task_id": ROOT, "commits": [&ancestor, &candidate],
+                "declared_candidate": &candidate,
+            }))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([&ancestor, &candidate]));
+        Ok(())
+    })
+}
+
+#[test]
+fn link_binding_refuses_an_unresolved_sha_and_stores_nothing() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        repo.commit("present", "2026-01-01T00:00:00Z")?;
+        let task = admitted_task(&repo);
+        let result =
+            link_authorized(&pool, &task, MACHINE, "deadbeef", false, &repo.backend()).await;
+        assert_eq!(
+            outcome(result),
+            Err((
+                COMMIT_SHA,
+                "Invalid or unresolved commit SHA: deadbeef".to_owned()
+            ))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([]));
+        Ok(())
+    })
+}
+
+#[test]
+fn link_binding_rechecks_the_claim_under_the_row_lock() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let sha = repo.commit("claimed elsewhere", "2026-01-01T00:00:00Z")?;
+        // Admitted while unclaimed; another session claims ROOT before storage runs.
+        let task = admitted_task(&repo);
+        client
+            .batch_execute(&format!(
+                "WITH owner AS (
+                    INSERT INTO users (id, email, name, password_hash)
+                    VALUES (gen_random_uuid(), 'commit-service@example.invalid', 'service', 'unused')
+                    RETURNING id
+                 )
+                 INSERT INTO machines (id, owner_user_id) SELECT '{MACHINE}'::uuid, id FROM owner;
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 VALUES ('{OTHER_SESSION}', 'other', '{MACHINE}', 'claude', '{PROJECT}', 1, 'active');
+                 UPDATE tasks SET claimed_by_session_id = '{OTHER_SESSION}' WHERE id = '{ROOT}';"
+            ))
+            .await?;
+        let result = link_authorized(&pool, &task, MACHINE, &sha, false, &repo.backend()).await;
+        assert_eq!(
+            outcome(result),
+            Err((
+                TASK_CLAIM_CONFLICT,
+                format!("Cannot link_commit: task #1 is claimed by session '{OTHER_SESSION}'.")
+            ))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([]));
+        Ok(())
+    })
+}
+
+#[test]
+fn unlink_binding_trims_the_reason_and_audits_the_session() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let kept = repo.commit("kept", "2026-01-01T00:00:00Z")?;
+        let spare = repo.commit("spare", "2026-01-02T00:00:00Z")?;
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([&kept, &spare])],
+            )
+            .await?;
+        let full = repo.git(&["rev-parse", "HEAD"], None)?;
+        let task = admitted_task(&repo);
+        let result =
+            unlink_authorized(&pool, &task, MACHINE, &full, "  spare  ", &repo.backend()).await;
+        assert_eq!(
+            outcome(result),
+            Ok(json!({"task_id": ROOT, "commits": [&kept], "unlinked": &spare}))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([&kept]));
+        let row = client
+            .query_one(
+                "SELECT reason, by_actor FROM task_lifecycle_events
+                 WHERE task_id = $1::text::uuid AND to_state = 'commit:unlinked'",
+                &[&ROOT],
+            )
+            .await?;
+        assert_eq!(
+            row.try_get::<_, String>(0)?,
+            format!("Unlinked {spare}: spare")
+        );
+        assert_eq!(row.try_get::<_, &str>(1)?, UNLINK_ACTOR);
+        Ok(())
+    })
+}
+
+#[test]
+fn unlink_binding_refuses_a_blank_reason_and_records_nothing() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let sha = repo.commit("linked", "2026-01-01T00:00:00Z")?;
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([&sha])],
+            )
+            .await?;
+        let task = admitted_task(&repo);
+        let result = unlink_authorized(&pool, &task, MACHINE, &sha, "   ", &repo.backend()).await;
+        assert_eq!(
+            outcome(result),
+            Err((
+                UNLINK_REASON,
+                "A reason is required to unlink a commit.".to_owned()
+            ))
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([&sha]));
+        assert_eq!(unlink_events(&client).await?, 0);
         Ok(())
     })
 }

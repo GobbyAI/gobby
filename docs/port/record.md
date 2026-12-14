@@ -3170,6 +3170,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 <!-- gport:kept debt:B0-CLOSE -->
 - #25972, Tasks HTTP registration. The implemented family stays out of the front-door registry until CP-TEMPLATE-CUT first needs the HTTP Compare leg. That checkpoint reviews registration together with the corpus, admission, and registry changes. The Tasks HTTP corpus stays on Python parity for this landing.
 - #25972, `link_commit` replay. When a proven ancestor is already linked and the prior tip's equivalent SHAs are already at the tail, Rust preserves `updated_at`. Python refreshes `updated_at` through `move_commit_to_tip` even when that replay leaves the order unchanged. Coordinator rulings `97a281d7` and `64240a34` retain the Rust behavior. Order 1498 validates the legacy short/full tip ordering and timestamp-preserving replay.
+- #25972, dormant manual commit binding (`b594dd86e99a`). Native `link_task_commit` and `unlink_task_commit` run reviewed admission and recheck the claim under the task row lock. Unlink stores the audit with the link update and uses the verified session as actor. The Rust entry points have no registered MCP or HTTP caller. Registration and activation remain with their designated checkpoints. Order 1815 passed service 15/15, authority 11/11 and Tasks 153/153.
 <!-- gport:end debt:B0-CLOSE -->
 
 ### CP-TEMPLATE-REVIEW: Checkpoint review: the first route family (A1 and the tasks pilot), with the pilot calibration
