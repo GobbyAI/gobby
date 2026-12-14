@@ -1,8 +1,7 @@
 //! A Rust-mode serve runs the worker start list over the genuine runner, and the front door's
 //! per-generation admission gates every write until the generation opens.
 //!
-//! The serve is `examples/rust_runner_serve_fixture` on the full-daemon harness, and
-//! `examples/python_runner_serve_fixture` for a Python leg. The backend script is
+//! The full-daemon harness serves with `examples/rust_runner_serve_fixture`. The backend script is
 //! `tests/e2e/service_lifecycle_bootstrap.py`, which steers and records the start ops and then
 //! runs `tests/e2e/recovery_park_bootstrap.py` and the genuine runner. Tests print the skip line
 //! and return when `DATABASE_URL` is unset.
