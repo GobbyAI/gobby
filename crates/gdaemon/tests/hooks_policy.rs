@@ -14,8 +14,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::Utc;
 use gobby_core::family::{
-    ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
-    FramePublisher, PublishRefused, config_channel,
+    ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices,
+    Extensions as ContextExtensions, FamilyContext, FramePublisher, PublishRefused, config_channel,
 };
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -56,7 +56,7 @@ use gobby_workflows::event::SessionSource;
 use gobby_workflows::normalize::PROVIDER_USER_DIRECTORIES;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::hook_execution::{
@@ -763,6 +763,22 @@ fn context(
     worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
     pass: RulePass,
 ) -> Result<FamilyContext> {
+    context_with_config(
+        hub,
+        frames,
+        worker,
+        pass,
+        config_channel(ConfigEpoch::unpublished()),
+    )
+}
+
+fn context_with_config(
+    hub: &Hub,
+    frames: &Arc<Frames>,
+    worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
+    (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
     assert_eq!(
         pass.tool_classes,
@@ -779,7 +795,6 @@ fn context(
             calls.push((op, params));
         }
     })));
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Ok(FamilyContext::new(ContextParts {
         publisher: Arc::clone(frames) as Arc<dyn FramePublisher>,
         backend: None,

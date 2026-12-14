@@ -1,18 +1,24 @@
 use std::fs;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use gobby_core::family::{ConfigEpoch, config_channel};
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_daemon::front_door::hook_runtime::observer_host::{
     ObserverTranscripts, checkout_root, context_config, terminal_live,
 };
+use gobby_daemon::front_door::hook_runtime::policy::{adapter_execution, rule_pass};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_workflows::engine::observers::{ContextConfig, ObserverRead};
-use serde_json::json;
+use serde_json::{Map, json};
 use uuid::Uuid;
 
-use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
+use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
+
+use super::{Frames, context, context_with_config, run, seams, seed_rule, session_variables};
 
 async fn session(hub: &Hub) -> Result<SessionRow> {
     let session_id = uuid(SESSION)?;
@@ -217,4 +223,157 @@ fn host_observer_context_projects_active_thresholds() {
             warn_every_tool_calls: Some(7),
         })
     );
+}
+
+#[test]
+fn composed_observers_feed_terminal_and_context_facts_into_the_rule_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "UPDATE sessions SET session_type = 'terminal', context_used_tokens = 120000
+         WHERE id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    admin.execute(
+        "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                project_id, session_id)
+         VALUES (gen_random_uuid(), 'native', 'gobby', 'pending', 'fixture-observer-target',
+                 $1::text::uuid, $2::text::uuid, $3::text::uuid)",
+        &[&HUB, &PROJECT, &SESSION],
+    )?;
+    drop(admin);
+    seed_rule(
+        &hub,
+        "fixture-observer-turn",
+        10,
+        json!({"event": "before_agent", "effects": [{
+            "type": "set_variable", "variable": "fixture_observer_turn_ran", "value": true,
+        }]}),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-observer-active-threshold",
+        20,
+        json!({"event": "before_agent",
+            "when": "variables.get('native_terminal_hosted') == True and \
+                     variables.get('context_compact_mid_turn_pressure_band') == 'warn'",
+            "effects": [{"type": "set_variable", "variable": "fixture_observer_warn_seen", "value": true}],
+        }),
+    )?;
+    let config = config_channel(ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(Map::from_iter([
+            ("context_handoff.warn_tokens".to_owned(), json!(100000)),
+            ("context_handoff.block_tokens".to_owned(), json!(150000)),
+        ])),
+    });
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let port = adapter_execution(context_with_config(
+        &hub,
+        &Arc::new(Frames::default()),
+        &Arc::new(Mutex::new(Vec::new())),
+        passes.hook,
+        config,
+    )?);
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "continue",
+    });
+    run(
+        &port,
+        &Delivery::claude("user-prompt-submit", EpochScope::Local, input).header(SESSION),
+    )?
+    .map_err(|error| anyhow::anyhow!("observer prompt delivery: {error:?}"))?;
+
+    let variables = session_variables(&hub)?;
+    assert_eq!(
+        variables.get("fixture_observer_turn_ran"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        variables.get("fixture_observer_warn_seen"),
+        Some(&json!(true))
+    );
+    assert_eq!(variables.get("native_terminal_hosted"), Some(&json!(true)));
+    assert_eq!(
+        variables.get("context_compact_mid_turn_pressure_band"),
+        Some(&json!("warn"))
+    );
+    Ok(())
+}
+
+#[test]
+fn composed_observers_feed_the_admitted_transcript_into_the_rule_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let root = hub.home.join(".claude/projects/fixture");
+    fs::create_dir_all(&root)?;
+    let filename = root.join("transcript.jsonl");
+    fs::write(
+        &filename,
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#,
+            "\n"
+        ),
+    )?;
+    let path = filename.to_str().context("fixture path is UTF-8")?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE sessions SET transcript_path = $1 WHERE id = $2::text::uuid",
+        &[&path, &SESSION],
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-observer-stop",
+        10,
+        json!({"event": "stop", "effects": [{
+            "type": "set_variable", "variable": "fixture_observer_stop_ran", "value": true,
+        }]}),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-observer-interrupt",
+        20,
+        json!({"event": "stop", "when": "variables.get('turn_interrupt_initiated') == True",
+            "effects": [{"type": "set_variable", "variable": "fixture_observer_interrupt_seen", "value": true}],
+        }),
+    )?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let port = adapter_execution(context(
+        &hub,
+        &Arc::new(Frames::default()),
+        &Arc::new(Mutex::new(Vec::new())),
+        passes.hook,
+    )?);
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "transcript_path": path,
+    });
+    run(
+        &port,
+        &Delivery::claude("stop", EpochScope::Local, input).header(SESSION),
+    )?
+    .map_err(|error| anyhow::anyhow!("observer stop delivery: {error:?}"))?;
+
+    let variables = session_variables(&hub)?;
+    assert_eq!(
+        variables.get("fixture_observer_stop_ran"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        variables.get("fixture_observer_interrupt_seen"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        variables.get("turn_interrupt_initiated"),
+        Some(&json!(true))
+    );
+    Ok(())
 }
