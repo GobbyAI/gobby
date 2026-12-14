@@ -2,10 +2,13 @@
 //! `storage/skills/_metadata.py` and `_files.py`; the registry owns transaction
 //! boundaries and events.
 
+use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use uuid::Uuid;
 
+use crate::delivery::DeliveryDocument;
 use crate::model::SkillSummary;
+use crate::registry::Failure;
 
 /// Python `list_skills`'s default page (`limit: int = 50`).
 pub const LIST_LIMIT: i64 = 50;
@@ -243,6 +246,44 @@ pub async fn by_name(
         id: row.get(0),
         name: row.get(1),
     }))
+}
+
+/// Project the owner selected by `by_name` in the same read snapshot.
+pub(crate) async fn delivery_owner(
+    tx: &Transaction<'_>,
+    skill: SkillSummary,
+) -> Result<DeliveryDocument, Failure> {
+    let row = tx
+        .query_one(
+            "SELECT content, description, version, license, compatibility,
+                    COALESCE(NULLIF(allowed_tools, 'null'::jsonb), '[]'::jsonb)::text AS tools,
+                    COALESCE(metadata, 'null'::jsonb)::text AS metadata,
+                    enabled IS TRUE AS enabled,
+                    CASE WHEN source = 'project' THEN 'project' ELSE 'installed' END AS scope,
+                    source_type, source_path, source_ref
+               FROM skills WHERE id = $1 AND deleted_at IS NULL",
+            &[&skill.id],
+        )
+        .await?;
+    let tools: &str = row.get("tools");
+    let metadata: &str = row.get("metadata");
+    Ok(DeliveryDocument {
+        id: skill.id,
+        name: skill.name,
+        path: None,
+        content: row.get("content"),
+        description: row.get("description"),
+        version: row.get("version"),
+        license: row.get("license"),
+        compatibility: row.get("compatibility"),
+        allowed_tools: serde_json::from_str(tools).map_err(DomainError::internal)?,
+        metadata: serde_json::from_str(metadata).map_err(DomainError::internal)?,
+        enabled: row.get("enabled"),
+        source_scope: row.get("scope"),
+        source_type: row.get("source_type"),
+        source_path: row.get("source_path"),
+        source_ref: row.get("source_ref"),
+    })
 }
 
 /// Python `is_bundled_template_path` (`storage/skills/_bundled.py:25-38`): the

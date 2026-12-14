@@ -5,15 +5,22 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::sessions::coordinator::register_startup;
+use gobby_ingress::sessions::lookup::{BindingOrigin, bind_lookup_row};
+use gobby_ingress::sessions::preparation::{PreparationEffect, PreparationOwner};
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
-use gobby_workflows::event::{HookEventType, SessionSource};
+use gobby_workflows::{
+    engine::driver::PassProject,
+    event::{HookEventType, SessionSource},
+};
 use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::*;
+use crate::hook_preparation::HookPreparationOwner;
 
 const MACHINE: &str = "7c300000-0000-4000-8000-000000000002";
 const PROJECT: &str = "7c300000-0000-4000-8000-000000000003";
@@ -161,5 +168,96 @@ fn startup_registration_commits_durable_pin_before_consuming_own_mark() -> anyho
         )?
         .get(0);
     assert_eq!(foreign_pid, 702);
+    Ok(())
+}
+
+fn prepare_expired_session(kind: HookEventType) -> anyhow::Result<SessionRow> {
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-preparation-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let machine = Uuid::parse_str(MACHINE)?;
+            let project = Uuid::parse_str(PROJECT)?;
+            let id = Uuid::parse_str("7c300000-0000-4000-8000-000000000005")?;
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO sessions
+                         (id, external_id, machine_id, source, project_id, status, terminal_context)
+                     VALUES ($1, $2, $3, 'codex', $4, 'expired', $5)",
+                    &[
+                        &id,
+                        &THREAD,
+                        &machine,
+                        &project,
+                        &json!({"cwd": "/fixture/old"}),
+                    ],
+                )
+                .await?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, machine);
+            let owner =
+                HookPreparationOwner::new(&pool, &rows, machine, PassProject::Project(project));
+            let mut event = event();
+            event.event_type = kind;
+            event
+                .data
+                .insert("terminal_context".into(), json!({"cwd": "/fixture/new"}));
+            let scope = EpochScope::Local;
+            let binding = bind_lookup_row(
+                &mut event,
+                scope,
+                MACHINE,
+                Some(BindingRow {
+                    id: id.to_string(),
+                    machine_id: Some(MACHINE.into()),
+                    session_type: "terminal".into(),
+                    terminal_context: Some(json!({"cwd": "/fixture/old"})),
+                }),
+                BindingOrigin::Ordinary,
+            )
+            .expect("fixture owns the expired row");
+            owner
+                .effect(
+                    &mut event,
+                    scope,
+                    Some(&binding),
+                    PreparationEffect::BackfillTerminal,
+                )
+                .await?;
+            owner
+                .effect(
+                    &mut event,
+                    scope,
+                    Some(&binding),
+                    PreparationEffect::ReviveExpired,
+                )
+                .await?;
+            Ok(rows.get(id).await?.expect("durable prepared row"))
+        })
+}
+
+#[test]
+fn preparation_activity_revives_the_bound_expired_row() -> anyhow::Result<()> {
+    let row = prepare_expired_session(HookEventType::BeforeAgent)?;
+    assert_eq!(row.status.as_deref(), Some("active"));
+    assert_eq!(row.terminal_context, Some(json!({"cwd": "/fixture/new"})));
+    Ok(())
+}
+
+#[test]
+fn preparation_session_end_backfills_without_reviving() -> anyhow::Result<()> {
+    let row = prepare_expired_session(HookEventType::SessionEnd)?;
+    assert_eq!(row.status.as_deref(), Some("expired"));
+    assert_eq!(row.terminal_context, Some(json!({"cwd": "/fixture/new"})));
     Ok(())
 }

@@ -246,6 +246,7 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
         bootstrap,
         home: home.path().to_owned(),
         started: Ok(started),
+        delivery: None,
     };
 
     let key = api_key_format::encode(&[31; 32]);

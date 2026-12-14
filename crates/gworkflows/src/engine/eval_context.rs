@@ -229,6 +229,7 @@ pub struct RuleConfig {
     pub enforcement_enabled: bool,
     pub aggregate_blocks: bool,
     pub survey: SurveyScope,
+    pub release_bounds: ReleaseBounds,
 }
 
 impl Default for RuleConfig {
@@ -237,20 +238,56 @@ impl Default for RuleConfig {
             enforcement_enabled: true,
             aggregate_blocks: true,
             survey: SurveyScope::default(),
+            release_bounds: ReleaseBounds::default(),
         }
     }
 }
 
 impl RuleConfig {
     /// Read the switches from the active config values. Only a literal `false` turns one off.
+    /// A release bound that is not a positive integer keeps its default.
     pub fn from_values(values: &Map<String, Value>) -> Self {
         let on = |key: &str| values.get(key) != Some(&Value::Bool(false));
+        let millis = |key: &str, default: u64| {
+            values
+                .get(key)
+                .and_then(Value::as_u64)
+                .filter(|ms| *ms > 0)
+                .unwrap_or(default)
+        };
+        let defaults = ReleaseBounds::default();
         Self {
             enforcement_enabled: on("rules.enforcement_enabled"),
             aggregate_blocks: on("rules.aggregate_blocks"),
             survey: values
                 .get("session_feedback.survey")
                 .map_or_else(SurveyScope::default, SurveyScope::from_value),
+            release_bounds: ReleaseBounds {
+                lock_ms: millis(
+                    "workflow.ownership_release_lock_timeout_ms",
+                    defaults.lock_ms,
+                ),
+                statement_ms: millis(
+                    "workflow.ownership_release_statement_timeout_ms",
+                    defaults.statement_ms,
+                ),
+            },
+        }
+    }
+}
+
+/// The lock and statement timeouts of one clean-ledger release transaction, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseBounds {
+    pub lock_ms: u64,
+    pub statement_ms: u64,
+}
+
+impl Default for ReleaseBounds {
+    fn default() -> Self {
+        Self {
+            lock_ms: 1000,
+            statement_ms: 5000,
         }
     }
 }

@@ -80,7 +80,9 @@ pub use doors::serve_doors;
 use doors::{shutdown_signal, signal_stop};
 pub use entry::run;
 #[cfg(unix)]
-pub use entry::{run_form, run_form_with_runner};
+pub use entry::{
+    run_form, run_form_with_runner, run_form_with_runner_and_mount, run_template_fixture,
+};
 #[cfg(unix)]
 use owned::{Doors, Owner, serve_owned};
 #[cfg(unix)]
@@ -153,22 +155,6 @@ impl ServeExit {
     }
 }
 
-/// `gdaemon serve` as [`run_form_with_runner`], with the `/mcp` gateway under `mount`.
-/// Production passes the compiled default; isolated harnesses select the native mount.
-#[cfg(unix)]
-pub fn run_form_with_runner_and_mount<P, F>(
-    form: StartForm,
-    runner: RunnerMode,
-    mount: GatewayMount,
-    probes: F,
-) -> Result<ServeExit>
-where
-    P: ReadinessProbes + Send + Sync + 'static,
-    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
-{
-    run_adopting(form, runner, mount, &[], probes, None)
-}
-
 /// Serve's backend table over `registry`: every tool on Proxy except the `native` ones. A
 /// `native` key `registry` does not compose is refused.
 #[cfg(unix)]
@@ -201,7 +187,7 @@ where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
-    run_adopting(form, runner, mount, native_tools, probes, None)
+    run_adopting(form, runner, mount, native_tools, probes, None, None)
 }
 
 /// The serve body. `inherited` is the handoff tuple `main` captured; it is adopted before any
@@ -215,6 +201,7 @@ fn run_adopting<P, F>(
     native_tools: &[ToolKey],
     probes: F,
     inherited: Option<InheritedClaimInput>,
+    template_fixture: Option<fn() -> Result<()>>,
 ) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
@@ -410,11 +397,28 @@ where
         let reader = StoredConfigReader::new(Arc::clone(&pool), secrets)
             .with_startup_diagnostics(diagnostics.clone());
         let probes = probes(Arc::clone(&pool));
+        let native_routes = if bootstrap.mode == RunMode::Hub {
+            NativeRoutes::Hub(Arc::new(crate::nodes::HubNodes {
+                db: Arc::clone(&pool),
+                registry: Default::default(),
+                timing: Default::default(),
+            }))
+        } else {
+            NativeRoutes::Standalone(Some(Arc::clone(&pool)))
+        };
         let mut extensions = InternalCaller::extensions(
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
             Arc::clone(&auth),
             form,
         );
+        extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
+            home.to_owned(),
+            match &native_routes {
+                NativeRoutes::Hub(nodes) => Some(Arc::clone(nodes)),
+                _ => None,
+            },
+            Arc::clone(&pool),
+        )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
         let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
             .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
@@ -471,6 +475,11 @@ where
             extensions.insert(progress.clone());
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
+        let delivery = recovery.as_ref().map(|(_, progress)| {
+            let pending = crate::completion_delivery::hub_pending(Arc::clone(&pool));
+            let (ops, progress) = (supervisor.worker_ops(), progress.clone());
+            crate::completion_delivery::serve_completion(&mut extensions, ops, pending, progress)
+        });
         // The admin lifecycle claim is live only when the families see Rust mode here.
         extensions.insert(runner);
         let bin =
@@ -484,9 +493,18 @@ where
             &pool,
         );
         supervisor = wired;
-        if NATIVE_BUNDLED_CONTENT && form == StartForm::Worker && runner == RunnerMode::Rust {
-            supervisor =
-                supervisor.with_native_templates(native_templates::worker_template_publisher(&pool));
+        if (NATIVE_BUNDLED_CONTENT || template_fixture.is_some()) && runner == RunnerMode::Rust {
+            match form {
+                StartForm::Worker => {
+                    supervisor = supervisor
+                        .with_native_templates(native_templates::worker_template_publisher(&pool));
+                }
+                StartForm::NoWorker => {
+                    extensions.insert(native_templates::no_worker_template_publisher(
+                        &pool, home, template_fixture,
+                    ));
+                }
+            }
         }
         if let Some(ports) = ports {
             extensions.insert(ports);
@@ -563,15 +581,6 @@ where
                 routed.start(started.config_read).await?
             }
             Err(_) => (None, None),
-        };
-        let native_routes = if bootstrap.mode == RunMode::Hub {
-            NativeRoutes::Hub(Arc::new(crate::nodes::HubNodes {
-                db: Arc::clone(&pool),
-                registry: Default::default(),
-                timing: Default::default(),
-            }))
-        } else {
-            NativeRoutes::Standalone(Some(Arc::clone(&pool)))
         };
         let compare_log = Arc::new(CompareLog::open(home).with_context(|| {
             format!(
@@ -666,6 +675,7 @@ where
             terminals,
             home: home.to_owned(),
             started,
+            delivery,
         };
         let doors = Doors {
             listeners,

@@ -43,6 +43,7 @@ impl NativeStep for RotationStep {
                 ok: true,
                 error: None,
                 next_delay: None,
+                count: None,
             }
         })
     }
