@@ -204,6 +204,8 @@ impl NativeLifecycle {
         if let Some(reader) = self.active_step.as_deref() {
             current_step::inject(reader, &context, &mut state).await?;
         }
+        // hooks.py:581-620 builds these facts, and applies their releases, before the observers.
+        let ownership = eval_context::ownership_facts(&context, pass, &data).await;
 
         // Observers run first, each over the variables the previous one left
         // (observer_dispatch.py:74-191). An ordinary failure is recorded and skipped; a
@@ -313,6 +315,7 @@ impl NativeLifecycle {
 
         // core.py:697-702.
         let mut facts = eval_context::facts(&context);
+        facts.extend(ownership);
         let target =
             eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
         target.write_facts(&mut facts);
