@@ -416,6 +416,7 @@ fn mcp_rows() -> Vec<McpRow> {
 #[derive(Default)]
 struct SharedMcpOperations {
     calls: Mutex<Vec<&'static str>>,
+    arguments: Mutex<Vec<serde_json::Map<String, Value>>>,
     scopes: Mutex<Vec<(String, ToolCaller, bool)>>,
 }
 
@@ -447,6 +448,10 @@ impl WorkspaceOpService for SharedMcpOperations {
                 .unwrap()
                 .push((actor, scope.caller.clone(), scope.sweep_dead_panes));
             let mut calls = self.calls.lock().unwrap();
+            self.arguments
+                .lock()
+                .unwrap()
+                .push(operation.arguments.clone());
             calls.push(operation.name);
             if operation.arguments.get("node") == Some(&json!("missing")) {
                 return Err(WorkspaceOpError {
@@ -537,6 +542,21 @@ async fn workspace_mcp_discovery_and_call_match_all_rows() {
             "{} wraps success",
             row.name
         );
+        let mut expected_arguments = row.required.as_object().unwrap().clone();
+        expected_arguments.extend(
+            row.defaults
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, default)| !default.is_null())
+                .map(|(name, default)| (name.clone(), default.clone())),
+        );
+        assert_eq!(
+            service.arguments.lock().unwrap().last(),
+            Some(&expected_arguments),
+            "{} service arguments",
+            row.name
+        );
         let mut missing = row.required.clone();
         missing["node"] = json!("missing");
         let actual = registry
@@ -551,7 +571,48 @@ async fn workspace_mcp_discovery_and_call_match_all_rows() {
             row.name
         );
     }
+    let context = mcp_context(Some(session_caller()), Some(SESSION));
+    let invalid = registry
+        .call(
+            WORKSPACES,
+            "rebalance_tab",
+            context.clone(),
+            json!({"tab":"t","rows":24,"seats":[{"name":"fixture","pane":false}]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        invalid,
+        json!({"success":false,"code":"invalid_ref","error":"Seat 'fixture' needs a pane ref or null"})
+    );
+    let injected = registry
+        .call(
+            WORKSPACES,
+            "list_workspaces",
+            context.clone(),
+            json!({"actor":"operator"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(injected["success"], false);
+    assert_eq!(injected["code"], "invalid_op");
     assert_eq!(service.calls.lock().unwrap().len(), expected_calls);
+    let valid = registry.call(WORKSPACES, "rebalance_tab", context, json!({"tab":"t","rows":24,"seats":[{"name":"left","pane":"p"},{"name":"unplaced","pane":null}]})).await.unwrap();
+    expected_calls += 1;
+    assert_eq!(
+        valid,
+        json!({"success":true,"call_count":expected_calls,"tiled":["left"],"skipped":[{"seat":"unplaced","reason":"pane_missing"}]})
+    );
+    assert_eq!(
+        service
+            .arguments
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .get("seats"),
+        None
+    );
 }
 
 #[tokio::test]
@@ -650,7 +711,14 @@ async fn workspace_mcp_principal_matrix_fails_closed() {
                 };
                 assert_eq!(
                     service.scopes.lock().unwrap().last(),
-                    Some(&(expected_actor, caller.clone().unwrap(), !managed)),
+                    Some(&(
+                        expected_actor,
+                        caller.clone().unwrap(),
+                        !matches!(
+                            caller,
+                            Some(ToolCaller::Session { .. } | ToolCaller::Agent { .. })
+                        )
+                    )),
                     "{} service scope",
                     row.name
                 );

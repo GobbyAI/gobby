@@ -59,7 +59,7 @@ pub trait WorkspaceOpService: Send + Sync + 'static {
 }
 
 /// Typed service shared through the family context. Its absence leaves the route on Python.
-pub struct WorkspaceOps(Arc<dyn WorkspaceOpService>);
+pub struct WorkspaceOps(pub(super) Arc<dyn WorkspaceOpService>);
 
 impl WorkspaceOps {
     pub fn new(service: Arc<dyn WorkspaceOpService>) -> Self {
@@ -331,7 +331,7 @@ impl Operation {
     }
 }
 
-fn op_repr(value: &Value) -> String {
+pub(super) fn op_repr(value: &Value) -> String {
     match value {
         Value::String(value) => python_repr(value),
         Value::Null => "None".into(),
