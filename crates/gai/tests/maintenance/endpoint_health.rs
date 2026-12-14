@@ -2,52 +2,34 @@
 
 use std::time::Duration;
 
+use gobby_ai::providers::endpoint_health::{EndpointHealth, HealthTarget, ProbeSuccess};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{advance, sleep, timeout};
 
-#[derive(Clone)]
-struct HealthTarget {
-    name: String,
-    model: String,
-}
-
-type ProbeResult = (String, usize);
-
-// RED uses a dormant shape until the native coordinator is available.
-struct EndpointHealth;
-
-impl EndpointHealth {
-    fn start(
-        config: watch::Receiver<Vec<HealthTarget>>,
-        probe: impl Fn(HealthTarget) -> BoxFut<'static, Option<ProbeResult>> + Send + Sync + 'static,
-    ) -> Self {
-        drop((config, probe));
-        Self
-    }
-
-    fn snapshot(&self) -> Vec<Value> {
-        vec![]
-    }
-}
-
 struct ProbeCall {
     target: HealthTarget,
-    answer: oneshot::Sender<ProbeResult>,
+    answer: oneshot::Sender<ProbeSuccess>,
 }
 
 impl ProbeCall {
     fn succeed(self) {
-        self.answer
-            .send((self.target.model, 1))
-            .expect("active synthetic probe");
+        assert!(
+            self.answer
+                .send(ProbeSuccess {
+                    served_model: self.target.model,
+                    model_count: 1,
+                })
+                .is_ok(),
+            "active synthetic probe"
+        );
     }
 }
 
 fn held_probe(
     calls: mpsc::UnboundedSender<ProbeCall>,
-) -> impl Fn(HealthTarget) -> BoxFut<'static, Option<ProbeResult>> {
+) -> impl Fn(HealthTarget) -> BoxFut<'static, Option<ProbeSuccess>> {
     move |target| {
         let (answer, response) = oneshot::channel();
         assert!(calls.send(ProbeCall { target, answer }).is_ok());
@@ -60,7 +42,12 @@ fn config(model: &str) -> Vec<HealthTarget> {
         .into_iter()
         .map(|(name, model)| HealthTarget {
             name: name.into(),
+            protocol: "openai-compatible".into(),
+            provider_label: "OpenAI Compatible".into(),
+            wire_api: "chat-completions".into(),
+            api_base: Some("http://127.0.0.1:1/v1".into()),
             model: model.into(),
+            revision: 0,
         })
         .collect()
 }
@@ -123,7 +110,7 @@ async fn next_batch(calls: &mut mpsc::UnboundedReceiver<ProbeCall>, model: &str)
 #[tokio::test(start_paused = true)]
 async fn endpoint_health_rejects_stale_probe_after_epoch_and_coalesces_wakes() {
     let recorded = recorded_epoch();
-    let (changes, config_rx) = watch::channel(config("fixture-a"));
+    let (changes, config_rx) = watch::channel(Some(config("fixture-a")));
     let (probe, mut calls) = mpsc::unbounded_channel();
     let health = EndpointHealth::start(config_rx, held_probe(probe));
     assert_eq!(
@@ -134,8 +121,8 @@ async fn endpoint_health_rejects_stale_probe_after_epoch_and_coalesces_wakes() {
 
     // Both probes start before either response is released.
     let [first, second] = next_batch(&mut calls, "fixture-a").await;
-    changes.send_replace(config("fixture-intermediate"));
-    changes.send_replace(config("fixture-b"));
+    changes.send_replace(Some(config("fixture-intermediate")));
+    changes.send_replace(Some(config("fixture-b")));
     sleep(Duration::from_millis(1)).await;
     let pending = with_stable_endpoint(&recorded["between"], false);
     assert_eq!(json!(health.snapshot()), pending);
