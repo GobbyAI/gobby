@@ -1,6 +1,6 @@
 //! Execution and cadence for one admitted periodic group.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -158,6 +158,8 @@ pub(super) struct GroupTask {
     pub(super) native_stop: watch::Receiver<bool>,
     /// Fences results to the attached generation. Lease-native tasks use their lease's registry.
     pub(super) generation: Option<u64>,
+    /// The next lease-owned due time when the mapped effect must reattach to each generation.
+    pub(super) due: Option<Arc<Mutex<Instant>>>,
 }
 
 impl GroupTask {
@@ -211,7 +213,10 @@ impl GroupTask {
             .map(|worker| worker.generation)
             .or(self.generation);
         self.generation = generation;
-        let mut due = Instant::now() + first_run;
+        let mut due = self.due.as_ref().map_or_else(
+            || Instant::now() + first_run,
+            |saved| *saved.lock().unwrap_or_else(PoisonError::into_inner),
+        );
         let mut seq: u64 = 0;
         loop {
             if !self.sleep_until(due).await {
@@ -248,6 +253,9 @@ impl GroupTask {
                         status.interval = Some(delay);
                     });
                     due = iteration.finish + delay;
+                    if let Some(saved) = &self.due {
+                        *saved.lock().unwrap_or_else(PoisonError::into_inner) = due;
+                    }
                 }
                 Err(Halt::Exit) => return,
                 Err(Halt::Refused(reason)) => {

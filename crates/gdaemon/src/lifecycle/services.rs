@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gobby_core::startup_step::StepOutcome;
 use serde_json::{Value, json};
 
+use super::ownership::OwnerKey;
 use super::recovery::driver::{OrderReport, RecoveryDriver, RecoveryRow};
 use super::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_invoke,
@@ -111,7 +112,13 @@ async fn run_start_list_with_bind<C: WorkerChannel>(
         order: None,
     };
     let mut bm25_ready = false;
+    let owners = driver.and_then(RecoveryDriver::owners);
     for &entry in list {
+        let key = OwnerKey::Start(entry);
+        if owners.is_some_and(|owners| owners.native_owns(key)) {
+            session.record_owner_skip(key);
+            continue;
+        }
         if entry == StartEntry::CodeIndexTasks && !bm25_ready {
             continue;
         }
@@ -150,6 +157,14 @@ async fn run_start_list_with_bind<C: WorkerChannel>(
             StartEntry::HttpServe => {
                 outcome.bound = true;
                 outcome.bound_ms = Some(now_ms());
+                if let Some(owners) = owners {
+                    for &entry in LIFESPAN_START_ORDER {
+                        let key = OwnerKey::Lifespan(entry);
+                        if owners.native_owns(key) && !lifespan.contains(&entry) {
+                            session.record_owner_skip(key);
+                        }
+                    }
+                }
                 on_bound();
                 if let Some(driver) = driver {
                     driver.listener_bound();

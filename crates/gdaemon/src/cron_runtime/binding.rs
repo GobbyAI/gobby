@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -93,10 +93,15 @@ pub(crate) struct CronLease {
     binding: Arc<CronBinding>,
     runtime: Mutex<CronRuntime>,
     stop: StopSignal,
+    worker_proof: Option<SyncMutex<Option<ExchangeClient>>>,
 }
 
 impl CronLease {
-    pub(crate) fn new(binding: Arc<CronBinding>, mut runtime: CronRuntime) -> Arc<Self> {
+    pub(crate) fn new(
+        binding: Arc<CronBinding>,
+        mut runtime: CronRuntime,
+        require_worker_proof: bool,
+    ) -> Arc<Self> {
         if let Some(files) = &binding.output_files {
             runtime.scheduler.set_output_files(files.clone());
         }
@@ -105,7 +110,31 @@ impl CronLease {
             binding,
             runtime: Mutex::new(runtime),
             stop,
+            worker_proof: require_worker_proof.then(|| SyncMutex::new(None)),
         })
+    }
+
+    pub(crate) fn set_worker_proof(&self, client: Option<ExchangeClient>) {
+        if let Some(proof) = &self.worker_proof {
+            *proof.lock().unwrap_or_else(PoisonError::into_inner) = client;
+        }
+    }
+
+    fn require_worker_proof(&self) -> Result<(), DomainError> {
+        if self.worker_proof.as_ref().is_none_or(|proof| {
+            proof
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(ExchangeClient::is_open)
+        }) {
+            Ok(())
+        } else {
+            Err(DomainError::new(
+                Class::Unavailable,
+                "Cron ownership has not been proven",
+            ))
+        }
     }
 
     pub(crate) fn successor(&self, owner_id: Uuid) -> Result<CronRuntime> {
@@ -184,6 +213,7 @@ impl CronLease {
             .await
             .context("acquire cron tick connection")?;
         let mut runtime = self.runtime.lock().await;
+        self.require_worker_proof()?;
         let claimed = runtime
             .tick(&mut db, &settings.scheduler, Utc::now())
             .await?;
@@ -208,6 +238,7 @@ impl CronLease {
             DomainError::new(Class::Unavailable, "Cron scheduler storage is unavailable")
         })?;
         let mut runtime = self.runtime.lock().await;
+        self.require_worker_proof()?;
         let admission = runtime
             .manual(&mut db, project, job, &settings.scheduler, Utc::now())
             .await?;
@@ -451,6 +482,7 @@ impl CronLease {
             .await
             .context("acquire cron history connection")?;
         let mut runtime = self.runtime.lock().await;
+        self.require_worker_proof()?;
         runtime
             .scheduler
             .cleanup(

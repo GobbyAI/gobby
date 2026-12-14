@@ -79,7 +79,7 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
     let runtime = CronRuntime {
         scheduler: Scheduler::new(machine, owner),
     };
-    let lease = CronLease::new(Arc::new(binding), runtime);
+    let lease = CronLease::new(Arc::new(binding), runtime, false);
     assert!(lease.protected_runs().await.is_err());
     let error = lease
         .manual(project, job)
@@ -181,7 +181,7 @@ async fn native_lease(
     let runtime = CronRuntime {
         scheduler: Scheduler::new(machine, Uuid::new_v4()),
     };
-    let lease = CronLease::new(Arc::new(binding), runtime);
+    let lease = CronLease::new(Arc::new(binding), runtime, false);
     lease.recover().await?;
     Ok((lease, Arc::new(settings())))
 }

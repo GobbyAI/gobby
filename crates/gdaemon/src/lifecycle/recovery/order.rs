@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use super::{OrderReport, RecoveryDriver, RecoveryRow, Round};
 use crate::front_door::worker_admission::AdmissionState;
-use crate::lifecycle::ownership::OwnerSelection;
+use crate::lifecycle::ownership::{OwnerKey, OwnerSelection};
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::carry::{
     CallClass, StepRecords, agent_run_params, barrier_complete_params, classify, decode_ready,
@@ -48,6 +48,7 @@ use crate::startup::progress::{PUBLIC_STEP_NAMES, UNNAMED_STEP};
 const BARRIER_DEGRADED: &str = "hook_replay_barrier";
 /// The prefix every recovery op name carries.
 const OP_PREFIX: &str = "recovery.";
+const UNPROVEN_OWNER_SKIP: &str = "native owner skip was not proven in this worker attempt";
 
 /// The barrier as the order holds it once the classification slot is processed.
 struct Carry {
@@ -288,6 +289,17 @@ impl RecoveryDriver {
                 }
                 continue;
             };
+            // The supervisor reaches this pass only with no live predecessor. The immutable
+            // owner decision also reserves any lifespan exclusion for this worker attempt.
+            if self.owners().is_some_and(|owners| {
+                owners
+                    .native_cohort(OwnerKey::Recovery(slot))
+                    .iter()
+                    .any(|key| matches!(key, OwnerKey::Start(_) | OwnerKey::CronHandler(_)))
+            }) {
+                self.fail_slot(round.n, slot, UNPROVEN_OWNER_SKIP);
+                continue;
+            }
             if self.already_done(slot) {
                 self.progress.succeed(round.n, slot);
                 continue;
@@ -336,6 +348,14 @@ impl RecoveryDriver {
         self.progress.begin_spawn(round.n);
         let reached = self.progress.current();
         let failed = if reached.spawn == round.n {
+            for &slot in &reached.succeeded {
+                if slot.pre_spawn()
+                    && matches!(self.owner_for(slot), OwnerSelection::Native(_))
+                    && self.proved_startup_skips(slot, session)
+                {
+                    session.record_owner_skip(OwnerKey::Recovery(slot));
+                }
+            }
             reached.failed
         } else {
             Vec::new()
@@ -386,7 +406,7 @@ impl RecoveryDriver {
                     self.ready_slot(entry, channel, session, &mut order, row)
                         .await?;
                 }
-                _ if self.already_done(slot) => {
+                _ if self.already_done(slot) && self.proved_startup_skips(slot, session) => {
                     self.succeed_slot(order.n, slot, channel, session).await?;
                 }
                 _ => {
@@ -458,6 +478,9 @@ impl RecoveryDriver {
     ) -> Result<(), WorkerStartError> {
         if let Some(fence) = channel.start_fence() {
             return Err(WorkerStartError::from_fence(slot.name(), fence));
+        }
+        if matches!(self.owner_for(slot), OwnerSelection::Native(_)) {
+            session.record_owner_skip(OwnerKey::Recovery(slot));
         }
         self.progress.succeed(generation, slot);
         let opened = self
@@ -556,6 +579,22 @@ impl RecoveryDriver {
         Ok(())
     }
 
+    fn proved_startup_skips(&self, slot: RecoverySlot, session: &WorkerSession) -> bool {
+        self.owners().is_none_or(|owners| {
+            owners
+                .native_cohort(OwnerKey::Recovery(slot))
+                .iter()
+                .copied()
+                .filter(|key| {
+                    matches!(
+                        key,
+                        OwnerKey::Start(_) | OwnerKey::Lifespan(_) | OwnerKey::CronHandler(_)
+                    )
+                })
+                .all(|key| session.proved_owner_skip(key))
+        })
+    }
+
     /// Runs `entry`'s native registration, or else its Python op with `params`.
     async fn run_slot<C: WorkerChannel>(
         &self,
@@ -567,6 +606,9 @@ impl RecoveryDriver {
     ) -> Result<Ran, WorkerStartError> {
         let slot = entry.slot;
         if let Some(registration) = self.registration_for(slot) {
+            if !self.proved_startup_skips(slot, session) {
+                return Ok(Ran::Failed(UNPROVEN_OWNER_SKIP.into()));
+            }
             let outcome = registration.step.run(&self.ctx, input).await;
             if let Some(fence) = channel.start_fence() {
                 return Err(WorkerStartError::from_fence(slot.name(), fence));

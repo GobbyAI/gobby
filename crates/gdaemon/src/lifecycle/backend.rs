@@ -169,6 +169,7 @@ pub struct BackendSupervisor {
     /// The worker start list: the compiled order unless `with_service_list` replaced it. Only a
     /// Rust-mode supervisor reaches it, through `service_list`.
     services: Cow<'static, [StartEntry]>,
+    service_order: &'static [StartEntry],
     lifespan: Cow<'static, [LifespanEntry]>,
     owners: Option<Arc<OwnerSnapshot>>,
 
@@ -237,6 +238,7 @@ impl BackendSupervisor {
             fence: None,
             recovery: None,
             services: Cow::Borrowed(SERVICE_START_ORDER),
+            service_order: SERVICE_START_ORDER,
             lifespan: Cow::Borrowed(LIFESPAN_START_ORDER),
             owners: None,
             native_templates: None,
@@ -290,6 +292,7 @@ impl BackendSupervisor {
 
     /// Replaces the compiled worker start list with `list`. Production keeps the compiled order.
     pub fn with_service_list(mut self, list: &'static [StartEntry]) -> Self {
+        self.service_order = list;
         self.services = Cow::Borrowed(list);
         if let Some(owners) = &self.owners {
             self.services

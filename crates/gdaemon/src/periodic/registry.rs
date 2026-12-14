@@ -1,11 +1,13 @@
 //! The periodic group table, native bindings and group statuses.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use gobby_core::family::ConfigEpoch;
 use gobby_core::recovery_step::RecoverySlot;
+
+use crate::lifecycle::ownership::{OwnerKey, OwnerSelection, OwnerSnapshot};
 
 pub use gobby_core::periodic::{
     AttemptContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
@@ -323,6 +325,7 @@ pub type AttemptCapture = Arc<dyn Fn() -> AttemptContext + Send + Sync>;
 pub struct Registry {
     state: Mutex<RegistryState>,
     capture: Option<AttemptCapture>,
+    owners: OnceLock<Arc<OwnerSnapshot>>,
 }
 
 impl Registry {
@@ -342,7 +345,59 @@ impl Registry {
                 ready_owners: BTreeMap::new(),
             }),
             capture: None,
+            owners: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn install_owners(&self, owners: Arc<OwnerSnapshot>) {
+        let installed = self.owners.get_or_init(|| Arc::clone(&owners));
+        assert!(
+            Arc::ptr_eq(installed, &owners),
+            "periodic owners are already installed"
+        );
+    }
+
+    pub(crate) fn owners(&self) -> Option<&OwnerSnapshot> {
+        self.owners.get().map(Arc::as_ref)
+    }
+
+    pub(crate) fn mapped_steps(&self, spec: &GroupSpec) -> Vec<&'static str> {
+        self.owners()
+            .map(|owners| owners.mapped_periodic_steps(spec))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn worker_keeps_step(&self, step: &str) -> bool {
+        self.owners()
+            .is_some_and(|owners| matches!(owners.periodic_selection(step), OwnerSelection::Python))
+    }
+
+    pub(crate) fn with_unsettled_owner_cohorts(
+        &self,
+        mut unsettled: BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        let Some(owners) = self.owners() else {
+            return unsettled;
+        };
+        if unsettled.is_empty() {
+            return unsettled;
+        }
+        let specs = self.groups();
+        let pending: BTreeSet<&str> = unsettled
+            .iter()
+            .filter_map(|&index| specs.get(index))
+            .flat_map(|spec| self.mapped_steps(spec))
+            .collect();
+        unsettled.extend(specs.iter().enumerate().filter_map(|(index, spec)| {
+            let linked =
+                self.mapped_steps(spec).iter().any(|&step| {
+                    owners.native_cohort(OwnerKey::PeriodicStep(step)).iter().any(|key| {
+                    matches!(key, OwnerKey::PeriodicStep(step) if pending.contains(step))
+                })
+                });
+            linked.then_some(index)
+        }));
+        unsettled
     }
 
     /// Captures one epoch and UTC anchor at the start of every native attempt. Test fixtures

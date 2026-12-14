@@ -297,49 +297,110 @@ async fn malformed_schedule_starts_no_worker_row() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn stale_cron_proof_withholds_the_mapped_periodic_owner() {
-    use crate::lifecycle::ownership::{OwnerKey, OwnerProof};
+const PROOF_CONTROL: &str = "unmapped-control";
+const CRON_PROOF_SLOT: crate::lifecycle::ownership::OwnerKey =
+    crate::lifecycle::ownership::OwnerKey::Recovery(RecoverySlot::CronScheduler);
 
-    const CONTROL: &str = "unmapped-control";
+fn cron_proof_fixture(cadence: Duration) -> (Arc<Registry>, [ProbeNative; 2]) {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::family::lifecycle::ActivationEntry;
+    use gobby_core::route_family::RouteFamily;
+
+    use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot};
+
+    struct ProbeFamily;
+    impl RouteFamily<()> for ProbeFamily {
+        fn name(&self) -> &'static str {
+            "periodic-proof-probe"
+        }
+        fn prefixes(&self) -> &'static [&'static str] {
+            &[]
+        }
+        fn router(&self) -> axum::Router<()> {
+            axum::Router::new()
+        }
+    }
+
     let mut groups = CronRuntime::group_specs(true);
     groups.retain(|group| CRON.contains(&group.group.as_str()));
     for group in &mut groups {
         group.cadence = Cadence {
             first_run: Duration::ZERO,
-            next: 3600 * SECOND,
+            next: cadence,
         };
     }
-    groups.push(group(CONTROL, vec![python("control-step")]));
+    groups.push(group(PROOF_CONTROL, vec![python("control-step")]));
     let registry = Arc::new(Registry::new(groups));
+    registry.install_owners(Arc::new(
+        OwnerSnapshot::resolve(
+            &[OwnerRow {
+                keys: &[
+                    OwnerKey::PeriodicStep("check-due-jobs"),
+                    OwnerKey::PeriodicStep("run-history-cleanup"),
+                    CRON_PROOF_SLOT,
+                ],
+                family: "periodic-proof-probe",
+                cut: |_| true,
+            }],
+            &[ActivationEntry {
+                family: &ProbeFamily,
+                backend: RouteBackend::Native,
+            }],
+            &FamilyContext::unconfigured(),
+        )
+        .unwrap(),
+    ));
     let probes = CRON.map(|step| {
         let probe = ProbeNative::new(step, Duration::ZERO);
         registry.bind_native(step, Arc::new(probe.clone())).unwrap();
         probe
     });
+    (registry, probes)
+}
+
+fn cron_proof_worker() -> FakeWorker {
+    FakeWorker::scheduling(&[
+        (PROOF_CONTROL, 0, &["python"]),
+        (CRON[0], 0, &["native:check-due-jobs"]),
+        (CRON[1], 0, &["native:run-history-cleanup"]),
+    ])
+}
+
+fn attach_cron_proof(
+    handle: &DriverHandle,
+    generation: u64,
+    port: impl WorkerPort + 'static,
+    proof_generation: Option<u64>,
+) {
+    handle.attach(Attachment {
+        generation,
+        port: Arc::new(port),
+        succeeded: BTreeSet::from([RecoverySlot::CronScheduler]),
+        held: BTreeMap::new(),
+        owner_proof: proof_generation.map(|generation| crate::lifecycle::ownership::OwnerProof {
+            generation,
+            keys: [CRON_PROOF_SLOT].into_iter().collect(),
+        }),
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_cron_proof_withholds_the_mapped_periodic_owner() {
+    let (registry, probes) = cron_proof_fixture(3600 * SECOND);
     let handle = driver(&registry);
     let mut counts = Vec::new();
     let mut python_starts = Vec::new();
-    let keys = BTreeSet::from([RecoverySlot::CronScheduler]);
     for (generation, proof_generation) in [
         (GENERATION, GENERATION - 1),
         (GENERATION + 1, GENERATION + 1),
     ] {
-        let worker = FakeWorker::scheduling(&[(CONTROL, 0, &["python"])]);
-        handle.attach(Attachment {
-            generation,
-            port: Arc::new(worker.clone()),
-            succeeded: keys.clone(),
-            held: BTreeMap::new(),
-            owner_proof: Some(OwnerProof {
-                generation: proof_generation,
-                keys: CRON.into_iter().map(OwnerKey::PeriodicStep).collect(),
-            }),
-        });
+        let worker = cron_proof_worker();
+        attach_cron_proof(&handle, generation, worker.clone(), Some(proof_generation));
         sleep(SECOND).await;
         counts.push(probes.each_ref().map(ProbeNative::run_count));
         python_starts.push([
-            worker.starts(CONTROL).len(),
+            worker.starts(PROOF_CONTROL).len(),
             worker.starts(CRON[0]).len(),
             worker.starts(CRON[1]).len(),
         ]);
@@ -352,6 +413,64 @@ async fn stale_cron_proof_withholds_the_mapped_periodic_owner() {
         [[0, 0], [1, 1]],
         "the stale attachment must withhold both mapped owners while the untransferred row runs"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_reply_withholds_native_owner() {
+    struct LostSchedule;
+    impl WorkerPort for LostSchedule {
+        fn request(&self, request: PeriodicRequest) -> PortFuture {
+            assert!(matches!(request, PeriodicRequest::Schedule { .. }));
+            Box::pin(async { Err(PortError::Unknown) })
+        }
+    }
+
+    let (registry, probes) = cron_proof_fixture(10 * SECOND);
+    let counts = || probes.each_ref().map(ProbeNative::run_count);
+    let handle = driver(&registry);
+    let first = cron_proof_worker();
+    attach_cron_proof(&handle, GENERATION, first.clone(), Some(GENERATION));
+    sleep(SECOND).await;
+    let before = counts();
+    attach_cron_proof(&handle, GENERATION + 1, LostSchedule, Some(GENERATION + 1));
+    sleep(12 * SECOND).await;
+    let after_lost_reply = counts();
+    let replacement = cron_proof_worker();
+    attach_cron_proof(
+        &handle,
+        GENERATION + 2,
+        replacement.clone(),
+        Some(GENERATION + 2),
+    );
+    sleep(SECOND).await;
+    let after_proof = counts();
+    handle.drain().await;
+
+    for worker in [&first, &replacement] {
+        assert_eq!(worker.starts(PROOF_CONTROL).len(), 1);
+        assert!(CRON.iter().all(|group| worker.starts(group).is_empty()));
+    }
+    assert_eq!(
+        [before, after_lost_reply, after_proof],
+        [[1, 1], [1, 1], [2, 2]]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_takeover_rejects_prior_proof_with_same_generation() {
+    let mut observed = Vec::new();
+    for proof in [Some(GENERATION), None, Some(GENERATION)] {
+        let (registry, probes) = cron_proof_fixture(3600 * SECOND);
+        let handle = driver(&registry);
+        let worker = cron_proof_worker();
+        attach_cron_proof(&handle, GENERATION, worker.clone(), proof);
+        sleep(SECOND).await;
+        handle.lease_lost().await;
+        assert_eq!(worker.starts(PROOF_CONTROL).len(), 1);
+        assert!(CRON.iter().all(|group| worker.starts(group).is_empty()));
+        observed.push(probes.each_ref().map(ProbeNative::run_count));
+    }
+    assert_eq!(observed, [[1, 1], [0, 0], [1, 1]]);
 }
 
 // Control: lease-native cron timers retain their cadence across worker replacement.

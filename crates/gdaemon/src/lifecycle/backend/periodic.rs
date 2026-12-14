@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
+use gobby_core::recovery_step::RecoverySlot;
 use gobby_core::write_fence::WriteFence;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -22,6 +23,7 @@ use uuid::Uuid;
 
 use super::{BackendSupervisor, SupervisorExit};
 use crate::cron_runtime::{CronBinding, CronLease, CronRuntime};
+use crate::lifecycle::ownership::{OwnerKey, OwnerSelection};
 use crate::lifecycle::stop::budget::{StopBudget, T1_JOBS, T2_LEASE, T3_GUARD, T4_SERVICES};
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
@@ -582,6 +584,12 @@ impl BackendSupervisor {
             self.fence.is_some()
                 && self.recovery.is_some()
                 && matches!(&self.lease_work.source, LeaseSource::Daemon)
+                && !self.owners.as_ref().is_some_and(|owners| {
+                    matches!(
+                        owners.selection(OwnerKey::Recovery(RecoverySlot::CronScheduler)),
+                        OwnerSelection::Python
+                    )
+                })
         });
         let (registry, deps) = match &self.lease_work.source {
             LeaseSource::Daemon => daemon_lease(
@@ -594,6 +602,9 @@ impl BackendSupervisor {
             ),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
+        if let Some(owners) = &self.owners {
+            registry.install_owners(Arc::clone(owners));
+        }
         if let Some(recovery) = &self.recovery {
             agent_monitor::bind(&registry, recovery)?;
             recovery.monitor_readiness.set_registry(&registry);
@@ -612,7 +623,11 @@ impl BackendSupervisor {
                     )
                     .context("native cron requires the active Rust hub lease")?,
                 };
-                let cron = CronLease::new(Arc::clone(binding), runtime);
+                let worker_proof = self
+                    .owners
+                    .as_ref()
+                    .is_some_and(|owners| owners.cron_requires_worker_proof());
+                let cron = CronLease::new(Arc::clone(binding), runtime, worker_proof);
                 cron.bind(&registry)?;
                 recovery.set_cron_lease(Some(Arc::clone(&cron)));
                 *previous = Some(cron);
@@ -632,8 +647,11 @@ impl BackendSupervisor {
     /// spawn's succeeded recovery slots and the runs they held. A child that serves no worker
     /// attaches nothing.
     pub(super) fn attach_generation(&self, worker: WorkerAttachment, flag: StopFlag) {
-        let WorkerAttachment { link, session, .. } = worker;
+        let WorkerAttachment {
+            link, mut session, ..
+        } = worker;
         let generation = session.generation();
+        let owner_proof = session.take_owner_proof();
         // The driver and op client inherit the fence registered before the handshake.
         let (exchange, client) = ExchangeDriver::spawn_fenced(
             link,
@@ -641,6 +659,25 @@ impl BackendSupervisor {
             self.lease_work.retire.clone(),
             flag.clone(),
         );
+        if let Some(cron) = lock(&self.lease_work.cron_lease).as_ref()
+            && let Some(owners) = self
+                .owners
+                .as_ref()
+                .filter(|owners| owners.cron_requires_worker_proof())
+        {
+            let slot = RecoverySlot::CronScheduler;
+            let reconciled = self
+                .recovery_driver()
+                .is_some_and(|driver| driver.succeeded().contains(&slot));
+            let slot_proven = !owners.native_owns(OwnerKey::Recovery(slot))
+                || owner_proof
+                    .as_ref()
+                    .is_some_and(|proof| proof.proves(generation, OwnerKey::Recovery(slot)));
+            let proven = reconciled
+                && slot_proven
+                && owners.cron_handlers_proven(generation, owner_proof.as_ref());
+            cron.set_worker_proof(proven.then(|| client.clone()));
+        }
         // A replaced generation's driver retires as it drops.
         drop(lock(&self.lease_work.attached).replace(exchange));
         self.lease_work.exchange.send_replace(Some(client.clone()));
@@ -659,7 +696,7 @@ impl BackendSupervisor {
                 generation,
                 port: Arc::new(client),
                 succeeded,
-                owner_proof: None,
+                owner_proof,
                 held,
             };
             if let Some((admission, round)) =
@@ -705,6 +742,9 @@ impl BackendSupervisor {
     /// admitted under it.
     pub(super) fn take_for_stop(&self) -> Option<ExchangeDriver> {
         self.stop.retire_admission();
+        if let Some(cron) = lock(&self.lease_work.cron_lease).as_ref() {
+            cron.set_worker_proof(None);
+        }
         lock(&self.lease_work.attached).take()
     }
 

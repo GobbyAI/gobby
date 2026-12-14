@@ -12,7 +12,7 @@ use super::recovery::RECOVERY_ORDER;
 use super::service_inventory::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
 };
-use crate::periodic::{SegmentSpec, natives::NATIVE_STEPS, steps};
+use crate::periodic::{GroupSpec, SegmentSpec, natives::NATIVE_STEPS, steps};
 
 /// A unit of worker work that a native family can replace.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -25,13 +25,16 @@ pub enum OwnerKey {
 }
 
 /// Evidence produced during a single worker attempt.
-#[expect(
-    dead_code,
-    reason = "the tests-first carrier is inert until admission uses it"
-)]
+#[derive(Debug)]
 pub(crate) struct OwnerProof {
     pub(crate) generation: u64,
     pub(crate) keys: HashSet<OwnerKey>,
+}
+
+impl OwnerProof {
+    pub(crate) fn proves(&self, generation: u64, key: OwnerKey) -> bool {
+        self.generation == generation && self.keys.contains(&key)
+    }
 }
 
 /// One cut's atomic claim on the keys it replaces.
@@ -63,10 +66,15 @@ pub enum OwnerSelection {
     Native(&'static str),
 }
 
+struct ResolvedOwner {
+    selection: OwnerSelection,
+    cohort: &'static [OwnerKey],
+}
+
 /// The immutable ownership decision for one daemon process.
 #[derive(Default)]
 pub struct OwnerSnapshot {
-    owners: HashMap<OwnerKey, OwnerSelection>,
+    owners: HashMap<OwnerKey, ResolvedOwner>,
 }
 
 impl OwnerSnapshot {
@@ -82,7 +90,13 @@ impl OwnerSnapshot {
                 validate_key(key)?;
                 if snapshot
                     .owners
-                    .insert(key, OwnerSelection::Python)
+                    .insert(
+                        key,
+                        ResolvedOwner {
+                            selection: OwnerSelection::Python,
+                            cohort: &[],
+                        },
+                    )
                     .is_some()
                 {
                     return Err(OwnerTableError("duplicate key"));
@@ -97,9 +111,13 @@ impl OwnerSnapshot {
                 })
             {
                 for &key in row.keys {
-                    snapshot
-                        .owners
-                        .insert(key, OwnerSelection::Native(row.family));
+                    snapshot.owners.insert(
+                        key,
+                        ResolvedOwner {
+                            selection: OwnerSelection::Native(row.family),
+                            cohort: row.keys,
+                        },
+                    );
                 }
             }
         }
@@ -109,25 +127,98 @@ impl OwnerSnapshot {
     pub fn selection(&self, key: OwnerKey) -> OwnerSelection {
         self.owners
             .get(&key)
-            .copied()
-            .unwrap_or(OwnerSelection::Legacy)
+            .map_or(OwnerSelection::Legacy, |owner| owner.selection)
     }
 
     pub fn native_owns(&self, key: OwnerKey) -> bool {
         matches!(self.selection(key), OwnerSelection::Native(_))
     }
 
+    pub(crate) fn native_cohort(&self, key: OwnerKey) -> &'static [OwnerKey] {
+        self.owners.get(&key).map_or(&[], |owner| owner.cohort)
+    }
+
+    pub(super) fn startup_proven(
+        &self,
+        family: &str,
+        generation: u64,
+        proof: Option<&OwnerProof>,
+    ) -> bool {
+        self.owners
+            .iter()
+            .filter(|(key, owner)| {
+                matches!(key, OwnerKey::Start(_) | OwnerKey::Lifespan(_))
+                    && matches!(owner.selection, OwnerSelection::Native(name) if name == family)
+            })
+            .all(|(&key, _)| proof.is_some_and(|proof| proof.proves(generation, key)))
+    }
+
+    pub(crate) fn periodic_selection(&self, step: &str) -> OwnerSelection {
+        self.owners
+            .iter()
+            .find_map(|(key, owner)| match key {
+                OwnerKey::PeriodicStep(id) if *id == step => Some(owner.selection),
+                _ => None,
+            })
+            .unwrap_or(OwnerSelection::Legacy)
+    }
+
+    pub(crate) fn mapped_periodic_steps(&self, spec: &GroupSpec) -> Vec<&'static str> {
+        let mut mapped: Vec<_> = self
+            .owners
+            .iter()
+            .filter_map(|(key, owner)| {
+                let OwnerKey::PeriodicStep(id) = *key else {
+                    return None;
+                };
+                if !matches!(owner.selection, OwnerSelection::Native(_)) {
+                    return None;
+                }
+                let in_spec = spec.segments.iter().any(|segment| match segment {
+                    SegmentSpec::Python { steps } => steps.iter().any(|step| step == id),
+                    SegmentSpec::Native { step, .. } => step == id,
+                });
+                (in_spec || crate::cron_runtime::legacy_periodic_step(&spec.group) == Some(id))
+                    .then_some(id)
+            })
+            .collect();
+        mapped.sort_unstable();
+        mapped
+    }
+
     pub(super) fn native_cron_handlers(&self) -> Vec<&'static str> {
         let mut handlers: Vec<_> = self
             .owners
             .iter()
-            .filter_map(|(key, owner)| match (key, owner) {
+            .filter_map(|(key, owner)| match (key, owner.selection) {
                 (OwnerKey::CronHandler(handler), OwnerSelection::Native(_)) => Some(*handler),
                 _ => None,
             })
             .collect();
         handlers.sort_unstable();
         handlers
+    }
+
+    pub(super) fn cron_requires_worker_proof(&self) -> bool {
+        self.native_owns(OwnerKey::Recovery(RecoverySlot::CronScheduler))
+            || self.owners.iter().any(|(key, owner)| {
+                matches!(
+                    (key, owner.selection),
+                    (OwnerKey::CronHandler(_), OwnerSelection::Native(_))
+                )
+            })
+    }
+
+    pub(super) fn cron_handlers_proven(&self, generation: u64, proof: Option<&OwnerProof>) -> bool {
+        self.owners
+            .iter()
+            .filter(|(key, owner)| {
+                matches!(
+                    (key, owner.selection),
+                    (OwnerKey::CronHandler(_), OwnerSelection::Native(_))
+                )
+            })
+            .all(|(&key, _)| proof.is_some_and(|proof| proof.proves(generation, key)))
     }
 }
 

@@ -172,6 +172,10 @@ impl RecoveryDriver {
         })
     }
 
+    pub(crate) fn owners(&self) -> Option<&OwnerSnapshot> {
+        self.owners.get().map(Arc::as_ref)
+    }
+
     fn registration_for(&self, slot: RecoverySlot) -> Option<&Registration> {
         let family = match self.owner_for(slot) {
             OwnerSelection::Legacy => None,
@@ -206,11 +210,31 @@ impl RecoveryDriver {
         }
     }
 
-    /// Runs the activation hooks after a generation completes recovery cleanly.
-    pub(crate) async fn run_after_healthy(&self) -> Result<(), StartFailure> {
-        run_after_healthy(&self.entries, &self.ctx)
-            .await
-            .map(|_| ())
+    pub(crate) fn startup_entries(
+        &self,
+        session: &crate::lifecycle::worker_handshake::WorkerSession,
+    ) -> Vec<ActivationEntry<FrontDoorState>> {
+        self.entries
+            .iter()
+            .copied()
+            .filter(|entry| {
+                self.owners().is_none_or(|owners| {
+                    owners.startup_proven(
+                        entry.family.name(),
+                        session.generation(),
+                        session.owner_proof(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Runs the proven activation hooks after a generation completes recovery cleanly.
+    pub(crate) async fn run_after_healthy(
+        &self,
+        entries: &[ActivationEntry<FrontDoorState>],
+    ) -> Result<(), StartFailure> {
+        run_after_healthy(entries, &self.ctx).await.map(|_| ())
     }
 
     /// Marks the row pending, computes and stores the round, and resets this attempt's
