@@ -16,6 +16,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
 use super::config::isolated_database;
+use super::quota_signals::{codex_rate_limits, transcript_signal};
 
 const MACHINE_ID: &str = "dddddddd-dddd-4ddd-8ddd-00000000a1a1";
 const SEED: &str = "
@@ -37,6 +38,78 @@ impl Clock for StepClock {
 
 fn instant(text: &str) -> Instant {
     Instant::parse(text).expect("recorded instant")
+}
+
+#[tokio::test]
+async fn transcript_quota_persists_one_folded_revision() {
+    let Some(database) = tokio::task::spawn_blocking(|| {
+        let database = isolated_database()?;
+        let mut client = connect_readwrite_without_grant(database.url()).unwrap();
+        client.batch_execute(SEED).unwrap();
+        Some(database)
+    })
+    .await
+    .unwrap() else {
+        return;
+    };
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-ai-transcript-quota-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap(),
+    );
+    let time = "2026-12-01T12:00:00Z";
+    let observed_at = instant(time);
+    let service = UsageService::new(Arc::clone(&pool), MACHINE_ID)
+        .with_clock(Arc::new(StepClock(Mutex::new(observed_at))));
+    let initial = codex_rate_limits(json!({
+        "primary": {"used_percent": 100, "window_minutes": 300}
+    }));
+    let later = codex_rate_limits(json!({
+        "primary": {"used_percent": 25, "window_minutes": 300},
+        "secondary": {"used_percent": 40, "window_minutes": 10080}
+    }));
+
+    service
+        .observe_transcript_quota(
+            "codex",
+            "session:8",
+            &[
+                transcript_signal(&initial, time, 100),
+                transcript_signal(&later, time, 200),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let row = pool
+        .get()
+        .await
+        .unwrap()
+        .query_opt(
+            "SELECT (extract(epoch FROM observed_at) * 1000000)::bigint, windows::text
+             FROM provider_capacity_snapshots
+             WHERE machine_id = $1::text::uuid AND provider = 'codex'",
+            &[&MACHINE_ID],
+        )
+        .await
+        .unwrap()
+        .expect("one folded quota observation was written");
+    assert_eq!(row.get::<_, i64>(0), observed_at.micros());
+    let windows: Value = serde_json::from_str(&row.get::<_, String>(1)).unwrap();
+    let mut used: Vec<_> = windows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|window| window["used"].as_f64().unwrap())
+        .collect();
+    used.sort_by(f64::total_cmp);
+    assert_eq!(used, [25.0, 40.0]);
 }
 
 /// Python's harness `_window`.

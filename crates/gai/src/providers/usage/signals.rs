@@ -3,6 +3,24 @@
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use serde_json::{Map, Value};
 
+use super::QuotaObservation;
+
+/// A quota record and its position in the session transcript.
+pub struct TranscriptQuotaSignal<'a> {
+    pub record: &'a Map<String, Value>,
+    pub observed_at: DateTime<Utc>,
+    pub cursor: u64,
+}
+
+/// Folds the quota records from one session pass into one observation.
+pub fn fold_transcript_quota(
+    _provider: &str,
+    _source_key: &str,
+    _signals: &[TranscriptQuotaSignal<'_>],
+) -> Option<QuotaObservation> {
+    None
+}
+
 /// Reports whether a transcript record contains a quota reading for the provider.
 pub fn reads_quota(
     provider: &str,
