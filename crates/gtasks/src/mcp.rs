@@ -13,6 +13,7 @@ mod descriptors;
 mod evidence;
 mod isoformat;
 mod listing;
+mod observed_files;
 mod ops;
 mod scope;
 mod tools;
@@ -23,6 +24,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use gobby_core::daemon_git::DaemonGit;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
@@ -174,6 +176,15 @@ pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
         fragment(Slot::TasksLifecycle, write::lifecycle),
         fragment(Slot::TasksDependency, write::dependency),
     ]
+}
+
+/// The observed-files candidate, separate from the production registry until activation.
+pub fn observed_files_candidate_fragments(
+    pool: Arc<Pool>,
+    git: Arc<DaemonGit>,
+    current_machine: String,
+) -> Vec<Fragment> {
+    vec![observed_files::fragment(pool, git, current_machine)]
 }
 
 /// Dormant task evidence reads for explicit composition.
