@@ -291,7 +291,6 @@ fn start_with(
     runtime.block_on(before_bind(
         StartForm::NoWorker,
         BeforeBind {
-            mode: RunnerMode::Python,
             hub: step,
             config: &TestModeReader,
             probes: &NoProbes,

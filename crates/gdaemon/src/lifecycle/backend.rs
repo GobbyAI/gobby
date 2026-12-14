@@ -297,13 +297,10 @@ impl BackendSupervisor {
         self.mode
     }
 
-    /// The generation source for a spawned worker: Some only in Rust mode, where each spawn
-    /// draws a generation and runs the handshake. Python spawns draw none.
+    /// The generation source for a spawned worker: each spawn draws a generation and runs the
+    /// handshake.
     fn spawn_generations(&self) -> Option<&GenerationSource> {
-        match self.mode {
-            RunnerMode::Python => None,
-            RunnerMode::Rust => Some(&self.generations),
-        }
+        Some(&self.generations)
     }
 
     /// The fencing epoch a spawned worker launches at: the admitted lifetime's. A hub or
