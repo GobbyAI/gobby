@@ -34,6 +34,9 @@ use gobby_test_support::hub_guard::{HubGuard, check_test_hub, database_url_for_t
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "termination/blocked_run.rs"]
+mod blocked_run;
+
 const PARENT: Uuid = Uuid::from_u128(301);
 const RUN: Uuid = Uuid::from_u128(401);
 const SUMMARY: &str = "synthetic summary";

@@ -361,25 +361,18 @@ fn resolved_probe_path(path: &Path) -> std::io::Result<PathBuf> {
 #[cfg(windows)]
 fn ordinary_windows_path(original: &Path, resolved: PathBuf) -> PathBuf {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::path::Prefix;
+
+    use gobby_core::windows_path::ordinary_windows_path_spelling;
 
     if let Some(Component::Prefix(prefix)) = original.components().next()
         && prefix.kind().is_verbatim()
     {
         return resolved;
     }
-    let Some(Component::Prefix(prefix)) = resolved.components().next() else {
+    let resolved_units: Vec<_> = resolved.as_os_str().encode_wide().collect();
+    let Some(spelling) = ordinary_windows_path_spelling(&resolved_units) else {
         return resolved;
     };
-    let (strip, replace) = match prefix.kind() {
-        Prefix::VerbatimDisk(_) => (r"\\?\", ""),
-        Prefix::VerbatimUNC(..) => (r"\\?\UNC\", r"\\"),
-        _ => return resolved,
-    };
-    let spelling: Vec<_> = replace
-        .encode_utf16()
-        .chain(resolved.as_os_str().encode_wide().skip(strip.len()))
-        .collect();
     let ordinary = PathBuf::from(OsString::from_wide(&spelling));
     if ordinary
         .canonicalize()

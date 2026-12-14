@@ -1,13 +1,23 @@
 //! Wire projections and mutation admission for variable definitions.
 
 use gobby_core::json::{Json, PYTHON, Style, dumps};
+#[cfg(feature = "test-support")]
 use gobby_core::postgres_pool::{Pool, TransactionError};
+#[cfg(feature = "test-support")]
 use gobby_sessions::variables::{RESERVED, RESERVED_PREFIXES};
+use gobby_templates::rule_digest::compute_definition_hash;
+use gobby_templates::sync::variables::EmbeddedVariableTemplate;
+#[cfg(feature = "test-support")]
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
+#[cfg(feature = "test-support")]
+use serde_json::Map;
+use serde_json::{Value, json};
 
-use super::variable_store::{self, DefinitionRow, StoreError, VariableUpdate};
+#[cfg(feature = "test-support")]
+use super::variable_store::{self, VariableUpdate};
+use super::variable_store::{DefinitionRow, StoreError};
 
+#[cfg(feature = "test-support")]
 enum Failure {
     Invalid(&'static str),
     EmptyUpdate,
@@ -16,18 +26,21 @@ enum Failure {
     Store(StoreError),
 }
 
+#[cfg(feature = "test-support")]
 impl From<StoreError> for Failure {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
     }
 }
 
+#[cfg(feature = "test-support")]
 impl From<TransactionError> for Failure {
     fn from(error: TransactionError) -> Self {
         Self::Store(error.into())
     }
 }
 
+#[cfg(feature = "test-support")]
 impl Failure {
     fn detail(self, selector: &str) -> (u16, String) {
         match self {
@@ -56,6 +69,7 @@ impl Failure {
     }
 }
 
+#[cfg(feature = "test-support")]
 fn check_name(name: &str) -> Result<(), Failure> {
     if RESERVED.contains(&name)
         || RESERVED_PREFIXES
@@ -67,6 +81,7 @@ fn check_name(name: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
 fn fields(body: Value) -> Result<Map<String, Value>, Failure> {
     match body {
         Value::Object(fields) => Ok(fields),
@@ -74,6 +89,7 @@ fn fields(body: Value) -> Result<Map<String, Value>, Failure> {
     }
 }
 
+#[cfg(feature = "test-support")]
 fn take<T: DeserializeOwned>(
     fields: &mut Map<String, Value>,
     field: &'static str,
@@ -84,6 +100,7 @@ fn take<T: DeserializeOwned>(
         .transpose()
 }
 
+#[cfg(feature = "test-support")]
 fn update_body(body: Value) -> Result<VariableUpdate, Failure> {
     let mut fields = fields(body)?;
     Ok(VariableUpdate {
@@ -94,6 +111,7 @@ fn update_body(body: Value) -> Result<VariableUpdate, Failure> {
     })
 }
 
+#[cfg(feature = "test-support")]
 async fn update(pool: &Pool, selector: &str, body: Value) -> Result<DefinitionRow, Failure> {
     let update = update_body(body)?;
     pool.transaction(None, async |txn| {
@@ -124,11 +142,31 @@ fn definition(row: &DefinitionRow) -> Value {
     Value::Object(fields)
 }
 
+pub(super) fn annotate_definitions<'a>(
+    rows: impl IntoIterator<Item = &'a DefinitionRow>,
+    lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
+) -> Result<Value, StoreError> {
+    let variables = rows
+        .into_iter()
+        .map(|row| {
+            let mut fields = definition(row);
+            let mut has_update = false;
+            if let Some(template) = lookup(&row.variable.name) {
+                let body = fields["definition_json"]
+                    .as_str()
+                    .ok_or(StoreError::InvalidJson)?;
+                has_update = compute_definition_hash(body)? != template.definition_hash;
+            }
+            fields["has_template_update"] = json!(has_update);
+            Ok(fields)
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    Ok(json!({"status": "success", "count": variables.len(), "variables": variables}))
+}
+
+#[cfg(feature = "test-support")]
 pub mod test_support {
     //! Direct access to variable contracts for the isolated replay harness.
-    use gobby_templates::rule_digest::compute_definition_hash;
-    use gobby_templates::sync::variables::EmbeddedVariableTemplate;
-
     use super::*;
 
     fn reply(result: Result<DefinitionRow, Failure>, selector: &str) -> (u16, Value) {
@@ -216,35 +254,12 @@ pub mod test_support {
             })
             .await;
         match rows.and_then(|rows| annotate_definitions(&rows, lookup)) {
-            Ok(variables) => (
-                200,
-                json!({"status": "success", "count": variables.len(), "variables": variables}),
-            ),
+            Ok(body) => (200, body),
             Err(error) => {
                 let (status, detail) = Failure::from(error).detail("");
                 (status, json!({"detail": detail}))
             }
         }
-    }
-
-    fn annotate_definitions(
-        rows: &[DefinitionRow],
-        lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
-    ) -> Result<Vec<Value>, StoreError> {
-        rows.iter()
-            .map(|row| {
-                let mut fields = definition(row);
-                let mut has_update = false;
-                if let Some(template) = lookup(&row.variable.name) {
-                    let body = fields["definition_json"]
-                        .as_str()
-                        .ok_or(StoreError::InvalidJson)?;
-                    has_update = compute_definition_hash(body)? != template.definition_hash;
-                }
-                fields["has_template_update"] = json!(has_update);
-                Ok(fields)
-            })
-            .collect()
     }
 
     /// Exercise tombstone cleanup and publication without binding S16.
