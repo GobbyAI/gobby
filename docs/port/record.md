@@ -8544,6 +8544,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Grok plan directive before R6 activation (#26028).** HOOK-2 will stage the exact rendered directive in an additive `plan_directive` field on the pending component. Flush will read `plan_mode` and `plan_skill_directive_delivered` to remove stale or duplicate tagged fragments and their staged delivery flag while preserving other context and receipt effects.
   Before activation, the existing Python flush must drain legacy rows that still carry the staged flag without `plan_directive`. The R6 activation pair must verify that zero such rows remain. Coordinator rulings `24c774fa`, `75fdc7c2`, and `11a85ffa`.
+  The native `LoadSkill` effect remains unimplemented in `crates/gworkflows/src/engine/effects.rs::apply`. R6 activation requires a native producer that attributes the exact rendered fragment before it enqueues a marked component. Coordinator ruling `0daf8f2c`.
 
 <!-- gport:end found:HOOK-2 -->
 
