@@ -10,6 +10,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_sessions::variables::RESERVED_PREFIXES;
 use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
+use gobby_workflows::engine::RuleHelpers;
 use gobby_workflows::engine::driver::{DriverError, PassProject};
 use gobby_workflows::engine::lifecycle::{DenialRecord, EnforcementDenial, EnforcementInput};
 use gobby_workflows::engine::pass::{CheckoutHelpers, HelperContext, HelperHost};
@@ -55,6 +56,8 @@ struct Call {
     checkout: Option<String>,
     /// Helpers the host binds besides its own, and answers with true.
     bound: &'static [&'static str],
+    /// Check with the production host in place of the fixture's.
+    rule_helpers: bool,
 }
 
 /// A call whose stored state cannot be read, so an answer comes from the call and the step alone.
@@ -69,6 +72,7 @@ fn call(tool: &str, input: Value, rules: StepRules) -> Call {
         variables: [json!({}), json!({})],
         checkout: None,
         bound: &[],
+        rule_helpers: false,
     }
 }
 
@@ -202,9 +206,15 @@ fn runtime_variable(name: &str) -> Answer {
 /// the current `data`.
 fn answer_to(mut call: Call) -> Answer {
     let classes = ToolClassPolicy::new([TERMINAL_TOOL]);
-    let host = HandlerHost {
+    let fixture = HandlerHost {
         failure: call.stored.failures.get("helper").copied(),
         bound: call.bound,
+    };
+    let production = RuleHelpers::new();
+    let host: &dyn HelperHost = if call.rule_helpers {
+        &production
+    } else {
+        &fixture
     };
     let local = LocalCheckout::default();
     let mut node = ScriptedCheckout::default();
@@ -237,7 +247,7 @@ fn answer_to(mut call: Call) -> Answer {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("test runtime")
-        .block_on(check(&mut call.stored, &host, checkout, input, &active))
+        .block_on(check(&mut call.stored, host, checkout, input, &active))
 }
 
 /// A host for the rule helpers of a handler's `when`. `operator_session(name)` is whether the
@@ -2576,6 +2586,56 @@ fn unreadable_step_state_is_a_typed_error() {
         }
     }
     assert_answers(rows);
+}
+
+/// templating.py:292-301, :359-382: a handler's `when` sees the rule pass's helper set, so the
+/// production host answers the argument helpers in the step check as it does in the pass. A name
+/// outside Python's set fails there too: the block runs and the write is skipped (:369-371).
+#[test]
+fn production_host_answers_a_handler_condition() {
+    let on_rule_helpers = |handlers: Value| Call {
+        rule_helpers: true,
+        ..erase(handlers)
+    };
+    let set = |when: &str| json!([{"when": when, "variable": "sample_note", "value": 1}]);
+    let block = |when: &str| json!([{"when": when, "action": "block"}]);
+    let validation = "is_validation_command('pytest')";
+    let other = "is_validation_command('ls')";
+    let unbound = "no_such_helper('#40')";
+    assert_answers(vec![
+        (
+            on_rule_helpers(set(validation)),
+            wrote(&[("sample_note", json!(1))]),
+        ),
+        (on_rule_helpers(set(other)), ADMIT),
+        (on_rule_helpers(block(other)), ADMIT),
+        (on_rule_helpers(block(validation)), stopped_by_default(&[])),
+        (on_rule_helpers(set(unbound)), ADMIT),
+        (on_rule_helpers(block(unbound)), stopped_by_default(&[])),
+    ]);
+}
+
+/// safe_evaluator.py:560, time_windows.py:86-97: a handler's `when` reads the clock through
+/// `time_in_windows`, which takes `datetime.now(UTC)` when no time is given. The two windows
+/// cover the whole day, so the production clock holds at any time it is read.
+#[test]
+fn production_host_reads_the_clock_for_a_handler_condition() {
+    let on_rule_helpers = |handlers: Value| Call {
+        rule_helpers: true,
+        ..erase(handlers)
+    };
+    let all_day = "time_in_windows([{'tz': 'UTC', 'start': '00:00', 'end': '12:00'}, \
+                   {'tz': 'UTC', 'start': '12:00', 'end': '00:00'}])";
+    assert_answers(vec![
+        (
+            on_rule_helpers(json!([{"when": all_day, "variable": "sample_note", "value": 1}])),
+            wrote(&[("sample_note", json!(1))]),
+        ),
+        (
+            on_rule_helpers(json!([{"when": all_day, "action": "block"}])),
+            stopped_by_default(&[]),
+        ),
+    ]);
 }
 
 #[test]

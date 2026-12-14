@@ -1358,4 +1358,193 @@ mod ownership {
         );
         Ok(())
     }
+
+    const LEDGER_TASK: Uuid = Uuid::from_u128(401);
+    const OTHER_LEDGER_TASK: Uuid = Uuid::from_u128(402);
+    const LEDGER_OWNER: Uuid = Uuid::from_u128(302);
+
+    async fn seed_ownership_ledger(pool: &Pool, root: &str) -> Result<()> {
+        use serde_json::json;
+
+        let ended = Uuid::from_u128(303);
+        let remote = Uuid::from_u128(304);
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 VALUES ('{LEDGER_OWNER}', 'ledger-owner', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active'),
+                        ('{ended}', 'ledger-ended', '{MACHINE}', 'codex', '{PROJECT}', 3, 'completed'),
+                        ('{remote}', 'ledger-remote', '{REMOTE}', 'codex', '{PROJECT}', 4, 'active');
+                 INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+                 VALUES ('{LEDGER_TASK}', '{PROJECT}', 'Own', 1, '{SESSION}'),
+                        ('{OTHER_LEDGER_TASK}', '{PROJECT}', 'Other', 2, '{LEDGER_OWNER}');"
+            ))
+            .await?;
+        let own = json!({
+            "session_dirty_files": ["fixture.txt"],
+            "task_edited_checkout_hashes": {
+                (LEDGER_TASK.to_string()): {(root): {
+                    "fixture.txt": HELLO_BLOB, "carried.txt": HELLO_BLOB, "changed.txt": HELLO_BLOB
+                }}
+            },
+            "task_edited_checkout_times": {
+                (LEDGER_TASK.to_string()): {(root): {"fixture.txt": 10.0}}
+            }
+        });
+        let foreign = json!({
+            "claimed_tasks": {(OTHER_LEDGER_TASK.to_string()): "fact-home#2"},
+            "session_dirty_files": ["fixture.txt", "elsewhere.txt", "unselected.txt"],
+            "session_dirty_file_checkouts": {"/fixture/other": ["elsewhere.txt"]},
+            "task_edited_file_checkouts": {
+                (OTHER_LEDGER_TASK.to_string()): {(root): ["fixture.txt"]}
+            },
+            "task_edited_checkout_hashes": {
+                (OTHER_LEDGER_TASK.to_string()): {(root): {"fixture.txt": HELLO_BLOB}}
+            },
+            "task_edited_checkout_times": {
+                (OTHER_LEDGER_TASK.to_string()): {(root): {"fixture.txt": 20.0}}
+            }
+        });
+        let ignored = json!({"session_dirty_files": ["fixture.txt"]});
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables)
+             VALUES ($1, $2), ($3, $4), ($5, $6), ($7, $6)",
+                &[
+                    &SESSION,
+                    &own,
+                    &LEDGER_OWNER,
+                    &foreign,
+                    &ended,
+                    &ignored,
+                    &remote,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_live_path_reads_filter_holders_and_checkout_paths() -> Result<()> {
+        use gobby_workflows::engine::ForeignPathOwner;
+
+        let (_database, pool) = checkout_database().await?;
+        let temp = tempfile::tempdir()?;
+        let checkout = temp.path().canonicalize()?;
+        ownership_checkout(&checkout)?;
+        let root = checkout.to_str().expect("UTF-8 fixture checkout");
+        seed_ownership_ledger(&pool, root).await?;
+        let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+        let paths = BTreeSet::from(["fixture.txt".into(), "elsewhere.txt".into()]);
+        let actual = reads
+            .live_path_owners(root, &SESSION.to_string(), Some(&paths))
+            .await;
+        let expected = BTreeMap::from([(
+            "fixture.txt".into(),
+            vec![ForeignPathOwner {
+                path: "fixture.txt".into(),
+                session_ref: "fact-home#2".into(),
+                task_ref: "fact-home#2".into(),
+                owner_session_id: LEDGER_OWNER.to_string(),
+                owner_task_id: Some(OTHER_LEDGER_TASK.to_string()),
+                ledger_task_id: Some(OTHER_LEDGER_TASK.to_string()),
+                edited_at: Some(20.0),
+            }],
+        )]);
+        assert!(
+            matches!(&actual, Ok(owners) if owners == &expected),
+            "{actual:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_claimed_carriers_require_current_content_and_newest_owner() -> Result<()> {
+        use gobby_workflows::engine::ClaimedTaskCarriers;
+
+        let (_database, pool) = checkout_database().await?;
+        let temp = tempfile::tempdir()?;
+        let checkout = temp.path().canonicalize()?;
+        ownership_checkout(&checkout)?;
+        std::fs::write(checkout.join("carried.txt"), b"hello\n")?;
+        std::fs::write(checkout.join("changed.txt"), b"changed\n")?;
+        let root = checkout.to_str().expect("UTF-8 fixture checkout");
+        seed_ownership_ledger(&pool, root).await?;
+        let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+        let paths = BTreeSet::from([
+            "fixture.txt".into(),
+            "carried.txt".into(),
+            "changed.txt".into(),
+        ]);
+        let actual = reads
+            .claimed_task_carriers(&SESSION.to_string(), root, &paths)
+            .await;
+        let expected = ClaimedTaskCarriers {
+            task_ids: BTreeSet::from([LEDGER_TASK.to_string()]),
+            paths: BTreeSet::from(["carried.txt".into()]),
+        };
+        assert!(
+            matches!(&actual, Ok(carriers) if carriers == &expected),
+            "{actual:?}"
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn ownership_in_flight_filters_persisted_calls() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let ended = Uuid::from_u128(302);
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             VALUES ('{ended}', 'fact-ended', '{MACHINE}', 'codex', '{PROJECT}', 2, 'completed');"
+        ))
+        .await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let foreground = serde_json::json!({
+        "worktree_shell_calls": {
+            "request": {"root": "/fixture/own", "started_at": now},
+            "edit:request:/fixture/own": {"root": "/fixture/own", "started_at": now},
+            "other-request": {"root": "/fixture/foreground", "started_at": now},
+            "stale": {"root": "/fixture/stale", "started_at": 1},
+            "ignored": false
+        }
+    });
+    let background = serde_json::json!({
+        "worktree_shell_calls": {
+            "pending": {"root": "/fixture/pending", "started_at": 1, "pending_receipt": true},
+            "notice": {"root": "/fixture/notice", "started_at": 1, "output_path": "/fixture/output"}
+        }
+    });
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2), ($3, $4)",
+            &[&SESSION, &foreground, &ended, &background],
+        )
+        .await?;
+    drop(client);
+
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let actual = [
+        reads
+            .has_calls_in_flight("/fixture/own", Some("request"))
+            .await,
+        reads.has_calls_in_flight("/fixture/own", None).await,
+        reads
+            .has_calls_in_flight("/fixture/foreground", Some("request"))
+            .await,
+        reads.has_calls_in_flight("/fixture/stale", None).await,
+        reads.has_calls_in_flight("/fixture/pending", None).await,
+        reads.has_calls_in_flight("/fixture/notice", None).await,
+        reads.has_calls_in_flight("/fixture/missing", None).await,
+    ];
+    assert_eq!(
+        actual,
+        [false, true, true, false, true, true, false].map(Read::Available)
+    );
+    Ok(())
 }

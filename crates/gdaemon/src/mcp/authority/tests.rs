@@ -15,7 +15,7 @@ const OTHER_PROJECT: &str = "4e000000-0000-4000-8000-0000000000b3";
 fn scope() -> AuthorizedScope {
     let authority = EffectAuthority::daemon_owned(DaemonOwnedAuthority {
         pipeline_execution_id: None,
-        launcher: LauncherScope::Unbound,
+        launcher: LauncherScope::unbound(),
     });
     AuthorizedScope::new(
         authority,
@@ -84,7 +84,7 @@ fn check_dispatched_treats_an_absent_id_and_an_empty_id_as_equal() {
     let authority = || {
         EffectAuthority::daemon_owned(DaemonOwnedAuthority {
             pipeline_execution_id: None,
-            launcher: LauncherScope::Unbound,
+            launcher: LauncherScope::unbound(),
         })
     };
     let absent = AuthorizedScope::new(authority(), None, None, None);
