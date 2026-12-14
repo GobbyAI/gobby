@@ -1,0 +1,300 @@
+//! Hub storage for admitted delivery receipts.
+//!
+//! The native counterpart of `src/gobby/storage/hook_receipts.py` behind the
+//! `pipeline::receipt::ReceiptPreparation` owner port, with the carry-forward,
+//! skip-empty and session rules of `src/gobby/hooks/receipt_redelivery.py`.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use gobby_core::{
+    postgres_pool::{Pool, Transaction},
+    route_family::BoxFut,
+};
+use gobby_workflows::engine::receipt_effects::StagedEffects;
+use serde_json::Value;
+
+use crate::pipeline::{
+    DispatchError,
+    receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest},
+};
+use crate::seams::HandlerError;
+
+/// Wall-clock source for the redelivery grace and transition timestamps.
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+/// A `prepared` receipt younger than this still has its acknowledgement in flight
+/// (`HOOK_RECEIPT_REDELIVERY_GRACE`), so the next delivery does not presume it lost.
+const REDELIVERY_GRACE: TimeDelta = TimeDelta::seconds(15);
+
+/// Prepares delivery receipts in the hub's `hook_receipt_effects` and
+/// `hook_force_continue_budgets` tables.
+pub struct HubReceiptPreparation {
+    pool: Arc<Pool>,
+    clock: Clock,
+}
+
+impl HubReceiptPreparation {
+    pub fn new(pool: Arc<Pool>, clock: Clock) -> Self {
+        Self { pool, clock }
+    }
+
+    /// `release_and_reprepare_for_session`: in its own transaction, move the session's
+    /// newest undelivered receipt onto `envelope_id` and return its stored payload text.
+    async fn carry_forward(
+        &self,
+        session_id: &str,
+        envelope_id: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<String>> {
+        if envelope_id.starts_with("live-") {
+            return Ok(None);
+        }
+        let at = timestamp(now);
+        let grace = timestamp(now - REDELIVERY_GRACE);
+        self.pool
+            .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
+                let Some(candidate) = txn
+                    .query_opt(
+                        "SELECT receipt_id::text, state FROM hook_receipt_effects
+                         WHERE session_id = $1::text::uuid
+                           AND NOT starts_with(original_envelope_id, 'live-')
+                           AND (state = 'released'
+                                OR (state = 'prepared' AND transition_at < $2::text::timestamptz))
+                           AND current_envelope_id <> $3
+                         ORDER BY created_at DESC, receipt_id DESC
+                         LIMIT 1 FOR UPDATE SKIP LOCKED",
+                        &[&session_id, &grace, &envelope_id],
+                    )
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let receipt_id: String = candidate.try_get(0)?;
+                let state: String = candidate.try_get(1)?;
+                if state == "prepared" {
+                    let released = txn
+                        .query_opt(
+                            "UPDATE hook_receipt_effects
+                             SET state = 'released', transition_at = $1::text::timestamptz
+                             WHERE receipt_id = $2::text::uuid AND state = 'prepared'
+                             RETURNING receipt_id",
+                            &[&at, &receipt_id],
+                        )
+                        .await?;
+                    if released.is_none() {
+                        return Ok(None);
+                    }
+                }
+                let carried = txn
+                    .query_opt(
+                        "UPDATE hook_receipt_effects
+                         SET state = 'prepared', current_envelope_id = $1,
+                             delivery_generation = delivery_generation + 1,
+                             transition_at = $2::text::timestamptz
+                         WHERE receipt_id = $3::text::uuid AND state = 'released'
+                         RETURNING staged_payload::text",
+                        &[&envelope_id, &at, &receipt_id],
+                    )
+                    .await?;
+                Ok(carried.map(|row| row.try_get(0)).transpose()?)
+            })
+            .await
+    }
+
+    /// `prepare_receipt`: return this envelope's receipt, or insert generation 1 and count
+    /// the force-continue budget, in one transaction. `payload` is `None` when the caller
+    /// staged nothing and carried nothing, which leaves a stored payload as it is.
+    async fn prepare_receipt(
+        &self,
+        session_id: &str,
+        envelope_id: &str,
+        payload: Option<&str>,
+        execution_num: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<PreparedReceipt> {
+        let execution = execution_num.map(i32::try_from).transpose()?;
+        let at = timestamp(now);
+        self.pool
+            .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
+                let existing = txn
+                    .query_opt(
+                        "SELECT receipt_id::text, original_envelope_id, delivery_generation, state
+                         FROM hook_receipt_effects
+                         WHERE current_envelope_id = $1 AND state IN ('prepared', 'acknowledged')
+                         ORDER BY created_at ASC LIMIT 1",
+                        &[&envelope_id],
+                    )
+                    .await?;
+                if let Some(existing) = existing {
+                    let receipt_id: String = existing.try_get(0)?;
+                    let state: String = existing.try_get(3)?;
+                    if let (Some(payload), "prepared") = (payload, state.as_str()) {
+                        txn.execute(
+                            "UPDATE hook_receipt_effects SET staged_payload = $1::text::jsonb
+                             WHERE receipt_id = $2::text::uuid AND state = 'prepared'",
+                            &[&payload, &receipt_id],
+                        )
+                        .await?;
+                    }
+                    let count = match execution {
+                        Some(execution) => txn
+                            .query_opt(
+                                "SELECT count FROM hook_force_continue_budgets
+                                 WHERE session_id = $1::text::uuid AND execution_num = $2",
+                                &[&session_id, &execution],
+                            )
+                            .await?
+                            .map(|row| row.try_get::<_, i32>(0))
+                            .transpose()?,
+                        None => None,
+                    };
+                    return receipt(
+                        receipt_id,
+                        existing.try_get(1)?,
+                        existing.try_get(2)?,
+                        count,
+                    );
+                }
+                let count = match execution {
+                    Some(execution) => Some(
+                        txn.query_one(
+                            "INSERT INTO hook_force_continue_budgets
+                               (session_id, execution_num, count, updated_at)
+                             VALUES ($1::text::uuid, $2, 1, now())
+                             ON CONFLICT (session_id, execution_num)
+                             DO UPDATE SET count = hook_force_continue_budgets.count + 1,
+                                           updated_at = now()
+                             RETURNING count",
+                            &[&session_id, &execution],
+                        )
+                        .await?
+                        .try_get::<_, i32>(0)?,
+                    ),
+                    None => None,
+                };
+                let inserted = txn
+                    .query_one(
+                        "INSERT INTO hook_receipt_effects
+                           (receipt_id, original_envelope_id, current_envelope_id, session_id,
+                            delivery_generation, state, staged_payload, transition_at, created_at)
+                         VALUES (gen_random_uuid(), $1, $1, $2::text::uuid, 1, 'prepared',
+                                 $3::text::jsonb, $4::text::timestamptz, $4::text::timestamptz)
+                         RETURNING receipt_id::text",
+                        &[&envelope_id, &session_id, &payload.unwrap_or("{}"), &at],
+                    )
+                    .await?;
+                receipt(inserted.try_get(0)?, envelope_id.to_owned(), 1, count)
+            })
+            .await
+    }
+}
+
+impl ReceiptPreparation for HubReceiptPreparation {
+    fn prepare<'a>(
+        &'a self,
+        request: ReceiptRequest<'a>,
+    ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
+        Box::pin(async move {
+            let Some(session_id) = receipt_session_id(request.session_id) else {
+                return Ok(None);
+            };
+            let now = (self.clock)();
+            let stored = match self
+                .carry_forward(&session_id, request.envelope_id, now)
+                .await
+            {
+                Ok(stored) => stored,
+                Err(_) => {
+                    tracing::warn!(
+                        envelope_id = request.envelope_id,
+                        "Failed to carry undelivered hook receipt forward"
+                    );
+                    None
+                }
+            };
+            let carried = stored.is_some();
+            let payload =
+                staged_payload(stored.as_deref(), request.staged_effects).map_err(store_error)?;
+            if request.skip_empty_receipt
+                && payload.is_none()
+                && !carried
+                && request.execution_num.is_none()
+            {
+                return Ok(None);
+            }
+            self.prepare_receipt(
+                &session_id,
+                request.envelope_id,
+                payload.as_deref(),
+                request.execution_num,
+                now,
+            )
+            .await
+            .map(Some)
+            .map_err(store_error)
+        })
+    }
+}
+
+/// A receipt's session is a UUID in canonical form (`receipt_session_id`); a provider
+/// label never becomes one.
+fn receipt_session_id(session_id: &str) -> Option<String> {
+    uuid::Uuid::parse_str(session_id.trim())
+        .ok()
+        .map(|id| id.hyphenated().to_string())
+}
+
+/// The payload to store. A carried receipt's stored effects, without its pending-message
+/// keys, merge under the decision's (`_carry_forward_staged_effects`). With nothing carried,
+/// empty effects are Python's `staged_payload=None`, which leaves a prepared payload as is.
+fn staged_payload(stored: Option<&str>, staged: &StagedEffects) -> anyhow::Result<Option<String>> {
+    let payload = match stored {
+        Some(stored) => {
+            let mut carried = stored_effects(stored)?;
+            carried.pending_message_ids = None;
+            carried.pending_message_session_id = None;
+            serde_json::to_string(&carried.merge(staged))?
+        }
+        None if *staged == StagedEffects::default() => return Ok(None),
+        None => serde_json::to_string(staged)?,
+    };
+    Ok(Some(payload))
+}
+
+/// A stored payload read as `_payload_dict` (`hook_receipts.py:56-80`) reads it: an object
+/// as is, a string holding an object parsed once, and anything else as empty effects.
+fn stored_effects(stored: &str) -> anyhow::Result<StagedEffects> {
+    let value = match serde_json::from_str(stored)? {
+        Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
+        value => value,
+    };
+    Ok(match value {
+        Value::Object(_) => serde_json::from_value(value)?,
+        _ => StagedEffects::default(),
+    })
+}
+
+fn receipt(
+    receipt_id: String,
+    original_envelope_id: String,
+    delivery_generation: i32,
+    force_continue_count: Option<i32>,
+) -> anyhow::Result<PreparedReceipt> {
+    Ok(PreparedReceipt {
+        receipt_id,
+        original_envelope_id,
+        delivery_generation: u64::try_from(delivery_generation)?,
+        force_continue_count: force_continue_count.map(u32::try_from).transpose()?,
+    })
+}
+
+fn store_error(error: anyhow::Error) -> DispatchError {
+    DispatchError::Handler(HandlerError::Handler {
+        message: format!("hook receipt store: {error:#}"),
+    })
+}
+
+fn timestamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Micros, true)
+}

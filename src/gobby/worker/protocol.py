@@ -173,13 +173,17 @@ class InitializeBody(BaseModel):
 
     ``sync_bundled`` and ``import_landed`` select the optional startup_content steps; an
     absent member runs its step. Either member on another phase is refused.
+    ``check_bundled_content`` selects the dirty-content check on content_refusal only.
+    ``native_cron_handlers`` carries the cron exclusions on runtime_services only.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     phase: str
+    check_bundled_content: bool = True
     sync_bundled: bool = True
     import_landed: bool = True
+    native_cron_handlers: list[str] = Field(default_factory=list)
 
     @field_validator("phase")
     @classmethod
@@ -189,10 +193,21 @@ class InitializeBody(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _members_on_startup_content_only(self) -> InitializeBody:
+    def _phase_members(self) -> InitializeBody:
         members = self.model_fields_set & {"sync_bundled", "import_landed"}
         if members and self.phase != InitPhase.STARTUP_CONTENT:
             raise ValueError("a startup_content member on another phase")
+        if (
+            "check_bundled_content" in self.model_fields_set
+            and self.phase != InitPhase.CONTENT_REFUSAL
+        ):
+            raise ValueError("a content_refusal member on another phase")
+        if "native_cron_handlers" in self.model_fields_set:
+            if self.phase != InitPhase.RUNTIME_SERVICES:
+                raise ValueError("a runtime_services member on another phase")
+            handlers = self.native_cron_handlers
+            if "" in handlers or len(handlers) != len(set(handlers)):
+                raise ValueError("native cron handlers must be nonempty and unique")
         return self
 
 

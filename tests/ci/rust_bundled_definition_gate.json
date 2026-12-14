@@ -1,4 +1,4 @@
 {
   "system_definitions": ["default", "expand-task", "expansion-qa"],
-  "bundled_tree_readers": []
+  "bundled_tree_readers": ["gworkflows/src/condition/helpers/definition_pins.rs"]
 }

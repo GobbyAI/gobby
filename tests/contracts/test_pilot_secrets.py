@@ -55,7 +55,7 @@ from tests.contracts.recorder_v3_redact import (
     placeholder,
 )
 from tests.contracts.secret_dispositions import RULES, SELECTING_RULES, DispositionError
-from tests.fixtures.hub_guard import TEST_HUB_PORT, TEST_HUB_USER
+from tests.fixtures.hub_guard import TEST_HUB_USER
 
 CONTRACTS = Path(__file__).resolve().parent
 REPO_ROOT = CONTRACTS.parents[1]
@@ -102,7 +102,7 @@ NON_TEXT_TYPES = (
 def _run_url() -> str:
     """A run database URL on the isolated hub, built from the guard's constants."""
     return (
-        f"postgresql://{TEST_HUB_USER}:{TEST_HUB_USER}@127.0.0.1:{TEST_HUB_PORT}/"
+        f"postgresql://{TEST_HUB_USER}:{TEST_HUB_USER}@127.0.0.1:60892/"
         f"gobby_harness_1_{secrets.token_hex(6)}"
     )
 

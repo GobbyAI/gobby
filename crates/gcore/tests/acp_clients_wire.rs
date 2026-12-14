@@ -18,3 +18,5 @@ mod provider_contracts;
 #[cfg(unix)]
 #[path = "acp_clients_wire/supervision.rs"]
 mod supervision;
+#[path = "acp_clients_wire/terminal.rs"]
+mod terminal;

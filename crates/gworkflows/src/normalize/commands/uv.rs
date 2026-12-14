@@ -2,12 +2,13 @@
 //! (`_normalization_base_commands.py:61-226,524-561`).
 
 use super::{formatter_mutation, unresolved_execution_metadata, wrapper_options_end};
+use crate::normalize::metadata::path_is_unresolved;
 use crate::normalize::operands::shell_positional_args_after;
 use crate::normalize::paths::rebase_shell_path;
 use crate::normalize::segments::{SegmentKind, ShellSegmentMetadata, truthy};
 use crate::normalize::shell::{ShellDialect, scan_shell_command};
 use crate::seams::{CheckoutReads, LocalProof, NodeCheckoutBackend};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -132,12 +133,22 @@ const UV_FLAG_OPTIONS: &[&str] = &[
 ];
 
 /// Options that pull a package into a runner's environment.
-pub(super) const UV_PACKAGE_OPTIONS: &[&str] =
-    &["--from", "-w", "--with", "--with-editable", "--with-requirements"];
+pub(super) const UV_PACKAGE_OPTIONS: &[&str] = &[
+    "--from",
+    "-w",
+    "--with",
+    "--with-editable",
+    "--with-requirements",
+];
 
 /// uv takes its project root and working directory from these variables as well as
 /// options, so a command that sets one can move the lockfile outside its literal paths.
-const UV_PROJECT_ENV_VARS: [&str; 2] = ["UV_PROJECT", "UV_WORKING_DIR"];
+const UV_PROJECT_ENV_VARS: &[&str] = &[
+    "UV_PROJECT",
+    "UV_WORKING_DIR",
+    "UV_PROJECT_ENVIRONMENT",
+    "UV_CONFIG_FILE",
+];
 
 /// Scripts keep inline metadata in their own file, and `--package` selects another member.
 const UV_UNRESOLVED_TARGET_FLAGS: [&str; 3] = ["--script", "-s", "--package"];
@@ -160,7 +171,7 @@ pub(super) struct UvOptions {
 }
 
 /// `-[qv]+`.
-fn verbosity(word: &str) -> bool {
+pub(super) fn verbosity(word: &str) -> bool {
     word.len() > 1 && word[1..].chars().all(|char| matches!(char, 'q' | 'v'))
 }
 
@@ -280,7 +291,12 @@ pub(crate) fn uv_lockfile_targets<B: NodeCheckoutBackend>(
         return None;
     }
     let base = directory.trim_end_matches('/');
-    Some(outputs.iter().map(|name| format!("{base}/{name}")).collect())
+    Some(
+        outputs
+            .iter()
+            .map(|name| format!("{base}/{name}"))
+            .collect(),
+    )
 }
 
 /// Whether shell text sets a uv project variable, or cannot be parsed to rule one out.
@@ -289,7 +305,10 @@ pub(crate) fn names_uv_project_variable(text: &str) -> bool {
         return true;
     };
     scan.tokens.iter().any(|token| {
-        let name = token.value.split_once('=').map_or(token.value.as_str(), |(name, _)| name);
+        let name = token
+            .value
+            .split_once('=')
+            .map_or(token.value.as_str(), |(name, _)| name);
         UV_PROJECT_ENV_VARS.contains(&name.strip_suffix('+').unwrap_or(name))
     })
 }
@@ -318,19 +337,64 @@ fn write(paths: Vec<String>) -> ShellSegmentMetadata {
     metadata
 }
 
+/// Attribute a plain UV operation to its checkout without claiming individual outputs.
+fn plain_checkout_write<B: NodeCheckoutBackend>(
+    parts: &[String],
+    scope: Option<&str>,
+    reads: &mut CheckoutReads<'_, B>,
+) -> Option<ShellSegmentMetadata> {
+    let [_, operation] = parts else {
+        return None;
+    };
+    if !matches!(operation.as_str(), "lock" | "sync") || reads.node_origin() {
+        return None;
+    }
+    let scope =
+        scope.filter(|path| Path::new(path).is_absolute() && !path_is_unresolved(path, None))?;
+    let directory = reads.checkout_probe(scope).ok()?;
+    let checkout = reads.checkout_root(&directory).ok()??;
+    // Without a standalone project, UV may discover configuration above the checkout.
+    if !uv_project_is_proven(directory.to_str()?, reads)
+        && (directory != checkout
+            || reads.uv_project_ancestry_absent(&directory) != LocalProof::Proven(()))
+    {
+        return None;
+    }
+    if operation == "sync" {
+        let environment = directory.join(".venv");
+        if !reads
+            .checkout_probe(environment.to_str()?)
+            .ok()?
+            .starts_with(&directory)
+        {
+            return None;
+        }
+    }
+    let mut metadata = write(Vec::new());
+    metadata
+        .paths
+        .push(checkout.into_os_string().into_string().ok()?);
+    metadata.extra = Some(Map::from_iter([
+        ("canonical_edit_file_paths".into(), json!([])),
+        ("canonical_dirty_edit_paths".into(), json!([])),
+    ]));
+    Some(metadata)
+}
+
 /// The `uv` branch of `classify_base_command`; None continues to the later branches.
 pub(super) fn classify_uv<B: NodeCheckoutBackend>(
     parts: &[String],
     cwd: Option<&str>,
     scope: Option<&str>,
-    reads: &CheckoutReads<'_, B>,
+    reads: &mut CheckoutReads<'_, B>,
 ) -> Option<ShellSegmentMetadata> {
     let index = wrapper_options_end(parts, 1, UV_VALUE_OPTIONS);
     let operation = parts.get(index).map_or("", String::as_str);
     let has = |words: &[&str]| parts.iter().any(|word| words.contains(&word.as_str()));
     if matches!(operation, "format" | "sync") {
         let format = operation == "format";
-        let value_option = |option: &str| uv_value_option(option) || (format && option == "--version");
+        let value_option =
+            |option: &str| uv_value_option(option) || (format && option == "--version");
         let Some(parsed) = uv_options(
             parts,
             index + 1,
@@ -350,8 +414,19 @@ pub(super) fn classify_uv<B: NodeCheckoutBackend>(
         if format && !flagged(&["--check", "--diff", "--help", "-h"]) {
             return Some(formatter_mutation());
         }
-        if !format && !flagged(&["--locked", "--frozen", "--dry-run", "--check", "--help", "-h"]) {
-            return Some(write(Vec::new()));
+        if !format
+            && !flagged(&[
+                "--locked",
+                "--frozen",
+                "--dry-run",
+                "--check",
+                "--help",
+                "-h",
+            ])
+        {
+            return Some(
+                plain_checkout_write(parts, scope, reads).unwrap_or_else(|| write(Vec::new())),
+            );
         }
     }
     if operation == "init" {
@@ -359,7 +434,10 @@ pub(super) fn classify_uv<B: NodeCheckoutBackend>(
     }
     let lock_check = operation == "lock" && has(&["--check", "--check-exists"]);
     if matches!(operation, "add" | "remove" | "lock") && !lock_check {
-        return Some(write(uv_lockfile_targets(parts, scope, reads).unwrap_or_default()));
+        let metadata = uv_lockfile_targets(parts, scope, reads)
+            .map(write)
+            .or_else(|| plain_checkout_write(parts, scope, reads));
+        return Some(metadata.unwrap_or_else(|| write(Vec::new())));
     }
     if operation == "version" && !has(&["--dry-run"]) {
         let options: BTreeSet<String> = UV_VALUE_OPTIONS
@@ -368,9 +446,11 @@ pub(super) fn classify_uv<B: NodeCheckoutBackend>(
             .map(|option| (*option).to_owned())
             .collect();
         let values = shell_positional_args_after(parts, index + 1, "", Some(&options), None);
-        let bump = parts.get(index + 1..).unwrap_or_default().iter().any(|word| {
-            word.split_once('=').map_or(word.as_str(), |(name, _)| name) == "--bump"
-        });
+        let bump = parts
+            .get(index + 1..)
+            .unwrap_or_default()
+            .iter()
+            .any(|word| word.split_once('=').map_or(word.as_str(), |(name, _)| name) == "--bump");
         if !values.is_empty() || bump {
             return Some(write(Vec::new()));
         }

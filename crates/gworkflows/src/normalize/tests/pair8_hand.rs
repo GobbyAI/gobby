@@ -42,6 +42,7 @@ fn classify(parts: &[String], cwd: &str) -> ShellSegmentMetadata {
         navigation: &mut ReplayNavigation,
         interpreters: &mut ReplayInterpreters,
         bindings: &bindings,
+        apply_scope: crate::normalize::git::apply::ApplyRewriteScope::Denied,
     };
     classify_base_command(parts, Some(cwd), false, None, None, false, &mut inputs)
         .expect("hub-local checkout read")

@@ -24,7 +24,9 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
+use gobby_core::admission::{
+    Admission, AgentClaims, Caller, Confinement, InProcessDispatch, InProcessDispatchError,
+};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
@@ -51,7 +53,8 @@ use serde_json::{Value, json};
 
 use crate::common::rest_fixture::{
     AGENT_MACHINE, BREAK_GLASS, CONFIG_WRITE, Ctx, DISPATCH_PROJECT, Ep, Fixture, Handed, Hub,
-    LARGE, MIB, NATIVE, NATIVE_BRIEF, OTHER_PROJECT, REMOTE, TICKET, allow, door_over, ticketed,
+    LARGE, MIB, NATIVE, NATIVE_BRIEF, OTHER_PROJECT, RELAY, REMOTE, TICKET, allow, door_over,
+    ticketed,
 };
 pub(crate) use crate::common::rest_fixture::{
     AGENT_SESSION, EveryAgentLive, SIGNING_KEY, agent_bearer, credential_home,
@@ -1209,7 +1212,10 @@ fn an_unmarked_api_key_native_call_runs_no_op_and_takes_the_context_scope() {
         let reply = fixture
             .send(&Req::call(NATIVE, "native_tool", json!({"a": 1})))
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {"echo": {"a": 1}}}))
+        );
         assert_eq!(fixture.log.events(), ["context", "native native_tool"]);
         assert_eq!(
             fixture.log.handed(),
@@ -1268,14 +1274,14 @@ fn an_unmarked_call_offloads_and_a_cli_internal_per_tool_call_stays_inline() {
             (
                 offloaded.status,
                 &offloaded.body["success"],
-                &offloaded.body["offloaded"]
+                &offloaded.body["result"]["offloaded"]
             ),
             (200, &json!(true), &json!(true)),
             "{offloaded:?}"
         );
         assert_eq!(
             inline,
-            ok(json!({"success": true, "text": "x".repeat(LARGE)}))
+            ok(json!({"success": true, "result": {"text": "x".repeat(LARGE)}}))
         );
         assert_eq!(fixture.log.phases(), Vec::<String>::new());
     });
@@ -1287,6 +1293,103 @@ fn an_unmarked_call_offloads_and_a_cli_internal_per_tool_call_stays_inline() {
             "large_tool".to_owned()
         ]]
     );
+}
+
+#[test]
+fn ordinary_same_project_mcp_claim_has_one_completion_and_claim_link() -> anyhow::Result<()> {
+    const TASK_ID: &str = "4b000000-0000-4000-8000-000000000099";
+    const TITLE: &str = "ordinary claim fixture";
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let client = hub.pool.get().await?;
+        client
+            .execute(
+                "WITH fixture_user AS (
+                    INSERT INTO users (id, email, name, password_hash)
+                    VALUES (gen_random_uuid(), 'claim-fixture@example.invalid', 'fixture', 'unused')
+                    RETURNING id
+                 ), fixture_machine AS (
+                    INSERT INTO machines (id, owner_user_id)
+                    SELECT $1::text::uuid, id FROM fixture_user RETURNING id
+                 )
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 SELECT $2::text::uuid, 'claim-fixture', id, 'claude', $3::text::uuid, 1, 'active'
+                 FROM fixture_machine",
+                &[&AGENT_MACHINE, &AGENT_SESSION, &CALLER_PROJECT],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, seq_num, path_cache)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, 1, '1')",
+                &[&TASK_ID, &CALLER_PROJECT, &TITLE],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ('claim-fixture', 1, 'fixture')",
+                &[],
+            )
+            .await?;
+
+        let fixture = Fixture::claiming(&hub).await;
+        fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+        let args = json!({"task_id": "#1"});
+        fixture.decide(allow(
+            "gobby-tasks",
+            "claim_task",
+            args.clone(),
+            json!({"effective_session_id": AGENT_SESSION, "dispatch_project_id": CALLER_PROJECT}),
+        ));
+        let reply = fixture
+            .send(&Req::per_tool("gobby-tasks", "claim_task", args).agent())
+            .await;
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {
+                "task_id": TASK_ID, "ref": "#1", "title": TITLE, "review_fail_count": 0
+            }})),
+            "the dormant candidate handles the ordinary claim"
+        );
+
+        assert_eq!(fixture.log.phases(), ["before", "after"]);
+        let ops = fixture.log.ops();
+        assert_eq!(ops[1]["effective_session_id"], AGENT_SESSION);
+        assert_eq!(ops[1]["dispatch_project_id"], CALLER_PROJECT);
+        assert_eq!(
+            ops[1]["final"],
+            json!({"server_name": "gobby-tasks", "tool_name": "claim_task", "arguments": {"task_id": "#1"}})
+        );
+
+        let owner: Option<String> = client
+            .query_one(
+                "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1::text::uuid",
+                &[&TASK_ID],
+            )
+            .await?
+            .get(0);
+        assert_eq!(owner.as_deref(), Some(AGENT_SESSION));
+        let links = client
+            .query(
+                "SELECT session_id::text, action FROM session_tasks WHERE task_id = $1::text::uuid",
+                &[&TASK_ID],
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect::<Vec<_>>();
+        assert_eq!(links, [(AGENT_SESSION.to_owned(), "claimed".to_owned())]);
+        let assignments: i64 = client
+            .query_one(
+                "SELECT count(*) FROM inter_session_messages WHERE message_type = 'task_assignment'",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert_eq!(assignments, 0);
+        Ok(())
+    })
 }
 
 /// An agent bearer's call runs both phases, and the handler is given the decided scope's
@@ -1305,7 +1408,10 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
         let reply = fixture
             .send(&Req::per_tool(NATIVE, "native_tool", json!({"a": 1})).agent())
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {"echo": {"a": 1}}}))
+        );
         assert_eq!(
             fixture.log.events(),
             ["context", "op before", "native native_tool", "op after"]
@@ -1388,7 +1494,7 @@ fn a_rest_native_handler_sees_the_claims_from_owned_agent_tokens() {
                 .set(header, owner);
             assert_eq!(
                 fixture.send(&request).await,
-                ok(json!({"success": true, "echo": arguments})),
+                ok(json!({"success": true, "result": {"echo": arguments}})),
                 "{kind}",
             );
         }
@@ -1454,7 +1560,7 @@ fn a_rest_config_write_runs_for_an_api_key_and_a_class_a_cookie_as_the_operator(
                     .set("cookie", &format!("gobby_session={token}")),
             )
             .await;
-        let written = ok(json!({"success": true, "written": true}));
+        let written = ok(json!({"success": true, "result": {"written": true}}));
         assert_eq!((by_key, by_cookie), (written.clone(), written));
         assert_eq!(
             fixture.log.principals(),
@@ -1602,18 +1708,18 @@ fn a_percent_encoded_intent_is_decoded_and_reaches_the_handler_and_both_completi
         let proxied = fixture
             .send(&at(REMOTE, "remote_tool", "?intent=read%20only"))
             .await;
-        for envelope in [&native, &proxied] {
+        for (envelope, payload) in [(&native, &native.body["result"]), (&proxied, &proxied.body)] {
             assert_eq!(
                 (
                     envelope.status,
-                    &envelope.body["offloaded"],
-                    envelope.body["matches"].is_array()
+                    &payload["offloaded"],
+                    payload["matches"].is_array()
                 ),
                 (200, &json!(true), true),
                 "{envelope:?}"
             );
         }
-        assert_eq!(echoed, ok(json!({"success": true, "echo": {}})));
+        assert_eq!(echoed, ok(json!({"success": true, "result": {"echo": {}}})));
         assert_eq!(
             fixture.log.intents(),
             [Some("read only".to_owned()), Some("read only".to_owned())]
@@ -1698,7 +1804,7 @@ fn a_marked_api_key_call_carries_its_verified_authority_through_both_phases() {
         let reply = fixture
             .send(&Req::call(NATIVE, "native_tool", json!({})).wrapped())
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {}})));
+        assert_eq!(reply, ok(json!({"success": true, "result": {"echo": {}}})));
         let authority = json!({"class": "api_key", "scope_user_id": "user-1"});
         let carried: Vec<Value> = fixture
             .log
@@ -2195,7 +2301,11 @@ fn the_call_route_answers_pythons_server_checks_before_any_pass() {
         let done = ok(json!({"success": true}));
         assert_eq!(
             replies,
-            [done.clone(), ok(json!({"success": true, "echo": {}})), done]
+            [
+                done.clone(),
+                ok(json!({"success": true, "result": {"echo": {}}})),
+                done
+            ]
         );
         let sent: Vec<Value> = fixture
             .log
@@ -2277,7 +2387,10 @@ fn an_unmarked_call_resolved_to_a_native_entry_takes_the_context_pair() {
         let reply = fixture
             .send(&Req::call(&upper, "native_tool", json!({"a": 1})))
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {"echo": {"a": 1}}}))
+        );
         assert_eq!(fixture.log.events(), ["context", "native native_tool"]);
         assert_eq!(
             fixture.log.handed(),
@@ -2557,5 +2670,76 @@ fn a_decision_that_grows_the_request_past_the_bound_answers_too_large_after_the_
         assert!(encoded_len(&outbound) > 16 * MIB);
         assert_eq!(reply, request_too_large(REMOTE, "remote_tool", &outbound));
         assert_eq!(fixture.log.events(), ["context", "op before"]);
+    });
+}
+
+/// On both REST POST forms a Native handler is given the receipt of the verified call it
+/// serves: its nested in-process call runs under the same caller and authorized scope, and
+/// the carrier stops authorizing once the call is answered.
+#[test]
+fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::relaying(&hub).await;
+        let caller = Some(ToolCaller::Session {
+            session_id: AGENT_SESSION.into(),
+            user_id: None,
+            project_id: CALLER_PROJECT.into(),
+        });
+        let form = [
+            Req::per_tool(NATIVE, RELAY, json!({"a": 1})).agent(),
+            Req::call(NATIVE, RELAY, json!({"a": 1})).agent(),
+        ];
+        for (index, request) in form.iter().enumerate() {
+            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            let mut decided = allow(NATIVE, RELAY, json!({"a": 1}), json!({}));
+            decided["effective_session_id"] = json!(AGENT_SESSION);
+            fixture.decide(decided);
+            let reply = fixture.send(request).await;
+            // The internal result loses its `"success": true` (tool_execution.py:760), so the
+            // REST answer wraps it under `result` (execution.py:80-93 via line 228).
+            assert_eq!(
+                reply,
+                ok(json!({"success": true, "result": {"relayed": true}})),
+                "form {index}"
+            );
+            let carrier = fixture
+                .log
+                .carrier(2 * index)
+                .expect("the relay was given a carrier");
+            assert_eq!(
+                fixture
+                    .log
+                    .slot
+                    .call(NATIVE, "native_tool", serde_json::Map::new(), &carrier)
+                    .await,
+                Err(InProcessDispatchError::Unauthorized),
+                "form {index}: the carrier ends with the answer"
+            );
+        }
+        let pair = (
+            Some(AGENT_SESSION.to_owned()),
+            Some(DISPATCH_PROJECT.to_owned()),
+        );
+        let handed = |arguments: Value| (pair.0.clone(), pair.1.clone(), arguments);
+        assert_eq!(
+            fixture.log.handed(),
+            [
+                handed(json!({"a": 1})),
+                handed(json!({"a": "nested"})),
+                handed(json!({"a": 1})),
+                handed(json!({"a": "nested"})),
+            ],
+            "each nested call runs in the scope its relay was authorized for"
+        );
+        assert_eq!(fixture.log.callers(), vec![caller; 4]);
+        assert_eq!(fixture.log.principals(), vec![None; 4]);
+        // The in-process call strips the handler's `"success": true`, as Python's
+        // tool_proxy.call_tool does through tool_execution.call_tool (tool_proxy.py:50-51,
+        // 299; tool_execution.py:760 calling normalize_internal_success_result).
+        assert_eq!(
+            fixture.log.nested(),
+            vec![Ok(json!({"echo": {"a": "nested"}})); 2]
+        );
     });
 }

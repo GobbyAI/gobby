@@ -1,0 +1,485 @@
+{
+  "header": {
+    "normalization": "UUIDs as seeded labels, unknown UUIDs as <uuid>; non-null time-derived values as <time>; the temporary root as <tmp>",
+    "replayed_from_rec": [
+      "agent_capture",
+      "agent_result"
+    ],
+    "storage_layer": {
+      "count_by_session": "no gobby-agents tool returns the per-session status counts"
+    },
+    "tranche": "run reads absent from REC-SESSIONS-AGENTS"
+  },
+  "vectors": {
+    "get_agent_capture.missing_run": {
+      "error": "Agent run missing-run not found",
+      "success": false
+    },
+    "get_agent_capture.no_capture": {
+      "error": "Agent run run-1 has no terminal capture",
+      "error_code": "capture_not_found",
+      "success": false
+    },
+    "get_agent_result.missing": {
+      "error": "Agent run missing-run not found",
+      "success": false
+    },
+    "get_agent_result.with_prompt": {
+      "blocked_on_parent": null,
+      "child_session_id": null,
+      "child_status": null,
+      "completed_at": "<time>",
+      "dirty_paths": [],
+      "error": null,
+      "last_progress_at": "<time>",
+      "live_output": {
+        "available": false,
+        "char_limit": 4096,
+        "line_limit": 200,
+        "ordering": "oldest_to_newest",
+        "reason": "run_terminal",
+        "retrieval_tool": "get_agent_live_output",
+        "source": "terminal_snapshot"
+      },
+      "model": null,
+      "progress_age_seconds": "<time>",
+      "prompt": "synthetic placeholder prompt",
+      "provider": "codex",
+      "recovery_pending": false,
+      "result": "synthetic placeholder result",
+      "result_at": "<time>",
+      "run_id": "run-1",
+      "stall_suspected": false,
+      "started_at": "<time>",
+      "status": "success",
+      "success": true,
+      "terminal_reason": null,
+      "tool_calls_count": 0,
+      "turns_used": 0,
+      "wait_kind": null
+    },
+    "get_agent_result.without_prompt": {
+      "blocked_on_parent": null,
+      "child_session_id": null,
+      "child_status": null,
+      "completed_at": "<time>",
+      "dirty_paths": [],
+      "error": null,
+      "last_progress_at": "<time>",
+      "live_output": {
+        "available": false,
+        "char_limit": 4096,
+        "line_limit": 200,
+        "ordering": "oldest_to_newest",
+        "reason": "run_terminal",
+        "retrieval_tool": "get_agent_live_output",
+        "source": "terminal_snapshot"
+      },
+      "model": null,
+      "progress_age_seconds": "<time>",
+      "provider": "codex",
+      "recovery_pending": false,
+      "result": "synthetic placeholder result",
+      "result_at": "<time>",
+      "run_id": "run-1",
+      "stall_suspected": false,
+      "started_at": "<time>",
+      "status": "success",
+      "success": true,
+      "terminal_reason": null,
+      "tool_calls_count": 0,
+      "turns_used": 0,
+      "wait_kind": null
+    },
+    "get_running_agent.malformed": {
+      "error": "run_id must be a UUID or a hexadecimal prefix of at least 8 characters",
+      "error_code": "INVALID_ARGUMENTS",
+      "run_id": "not-a-run",
+      "status": "error",
+      "success": false
+    },
+    "get_running_agent.missing": {
+      "error": "No running agent found with ID missing-run",
+      "success": false
+    },
+    "get_running_agent.running": {
+      "agent": {
+        "agent_name": null,
+        "blocked_on_parent": false,
+        "capture_id": null,
+        "capture_revision": 0,
+        "child_session_id": "child-2",
+        "child_status": "active",
+        "claimed_session_id": null,
+        "clone_id": null,
+        "completed_at": null,
+        "continuation_prompt": null,
+        "created_at": "<time>",
+        "effective_reasoning_effort": null,
+        "error": null,
+        "id": "run-2",
+        "is_local": false,
+        "last_progress_at": "<time>",
+        "machine_id": "machine",
+        "model": null,
+        "parent_session_id": "parent-1",
+        "pending_terminal_action": null,
+        "pending_terminal_reason": null,
+        "pid": null,
+        "progress_age_seconds": "<time>",
+        "prompt": "synthetic placeholder prompt",
+        "provider": "codex",
+        "reasoning_message": null,
+        "reasoning_required": false,
+        "reasoning_status": "not_requested",
+        "requested_reasoning_effort": null,
+        "result": null,
+        "run_id": "run-2",
+        "sandbox": null,
+        "session_id": "child-2",
+        "stall_suspected": false,
+        "started_at": "<time>",
+        "status": "running",
+        "task_id": null,
+        "terminal_id": null,
+        "terminal_reason": null,
+        "termination_requested_at": null,
+        "timeout_seconds": null,
+        "tool_calls_count": 0,
+        "turns_used": 0,
+        "updated_at": "<time>",
+        "wait_kind": null,
+        "workflow_name": null,
+        "worktree_id": null
+      },
+      "success": true
+    },
+    "get_running_agent.terminal": {
+      "error": "No running agent found with ID run-1",
+      "success": false
+    },
+    "list_agent_runs.all": {
+      "count": 4,
+      "runs": [
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-4",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "cancelled",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        },
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": null,
+          "progress_age_seconds": null,
+          "run_id": "run-3",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": null,
+          "status": "pending",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        },
+        {
+          "agent_name": null,
+          "blocked_on_parent": false,
+          "branch_name": null,
+          "child_status": "active",
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-2",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "running",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        },
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-1",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "success",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        }
+      ],
+      "success": true
+    },
+    "list_agent_runs.limit_2": {
+      "count": 2,
+      "runs": [
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-4",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "cancelled",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        },
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": null,
+          "progress_age_seconds": null,
+          "run_id": "run-3",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": null,
+          "status": "pending",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        }
+      ],
+      "success": true
+    },
+    "list_agent_runs.status_absent": {
+      "count": 0,
+      "runs": [],
+      "success": true
+    },
+    "list_agent_runs.status_before_limit": {
+      "count": 1,
+      "runs": [
+        {
+          "agent_name": null,
+          "blocked_on_parent": false,
+          "branch_name": null,
+          "child_status": "active",
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-2",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "running",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        }
+      ],
+      "success": true
+    },
+    "list_running_agents.all_active": {
+      "agents": [
+        {
+          "agent_name": null,
+          "blocked_on_parent": false,
+          "branch_name": null,
+          "child_status": "active",
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-2",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "running",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        },
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-5",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "running",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        },
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": null,
+          "progress_age_seconds": null,
+          "run_id": "run-3",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": null,
+          "status": "pending",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        }
+      ],
+      "count": 3,
+      "parent_session_id": null,
+      "scope": "all",
+      "status": "active",
+      "success": true,
+      "task_id": null
+    },
+    "list_running_agents.all_pending": {
+      "agents": [
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": null,
+          "progress_age_seconds": null,
+          "run_id": "run-3",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": null,
+          "status": "pending",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        }
+      ],
+      "count": 1,
+      "parent_session_id": null,
+      "scope": "all",
+      "status": "pending",
+      "success": true,
+      "task_id": null
+    },
+    "list_running_agents.all_running": {
+      "agents": [
+        {
+          "agent_name": null,
+          "blocked_on_parent": false,
+          "branch_name": null,
+          "child_status": "active",
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-2",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "running",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        },
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-5",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "running",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        }
+      ],
+      "count": 2,
+      "parent_session_id": null,
+      "scope": "all",
+      "status": "running",
+      "success": true,
+      "task_id": null
+    },
+    "list_running_agents.bad_scope": {
+      "error": "scope must be one of: all, build, build-wide, parent, current",
+      "success": false
+    },
+    "list_running_agents.bad_status": {
+      "error": "status must be one of: active, pending, running",
+      "success": false
+    },
+    "list_running_agents.parent_2": {
+      "agents": [
+        {
+          "agent_name": null,
+          "blocked_on_parent": null,
+          "branch_name": null,
+          "child_status": null,
+          "last_progress_at": "<time>",
+          "progress_age_seconds": "<time>",
+          "run_id": "run-5",
+          "seat": null,
+          "stall_suspected": false,
+          "started_at": "<time>",
+          "status": "running",
+          "task_ref": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "wait_kind": null
+        }
+      ],
+      "count": 1,
+      "parent_session_id": "parent-2",
+      "scope": "parent",
+      "status": "active",
+      "success": true,
+      "task_id": null
+    },
+    "running_agent_stats": {
+      "by_parent_count": 2,
+      "success": true,
+      "total": 3
+    },
+    "storage.count_by_session.parent_1": {
+      "cancelled": 1,
+      "pending": 1,
+      "running": 1,
+      "success": 1
+    },
+    "storage.count_by_session.parent_2": {
+      "running": 1
+    }
+  }
+}

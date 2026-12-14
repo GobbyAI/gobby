@@ -86,7 +86,10 @@ mod tests {
     fn assert_cursor_kept(raw: Json) {
         let expected = ProtocolCursor::try_from(&raw).unwrap();
         let cursor = Cursor::try_from(&raw);
-        assert!(cursor.is_ok(), "canonical cursor {raw:?} must be representable");
+        assert!(
+            cursor.is_ok(),
+            "canonical cursor {raw:?} must be representable"
+        );
         let evidence = TurnEvidence {
             source: "fixture".into(),
             generation: Some(1),

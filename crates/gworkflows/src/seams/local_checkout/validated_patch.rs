@@ -11,6 +11,10 @@ use std::path::{Component, Path};
 
 /// The read is bounded: a larger patch stays an unknown-scope write.
 const MAX_PATCH_BYTES: usize = 1024 * 1024;
+/// Bytes read from the leaf: one past the bound, so an oversized patch is seen.
+pub(super) const READ_LIMIT: usize = MAX_PATCH_BYTES + 1;
+/// A second hard link could name a file outside the root, so only a sole link is read.
+pub(super) const REQUIRE_SINGLE_LINK: bool = true;
 
 pub(super) fn validated_patch_bytes(root: &Path, patch: &Path) -> LocalProof<Vec<u8>> {
     let Some(parts) = relative_parts(root, patch) else {
@@ -75,12 +79,14 @@ fn read_without_following(root: &Path, parts: &[&OsStr]) -> Option<Vec<u8>> {
     let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = openat(&parent, *leaf, leaf_flags, Mode::empty()).ok()?;
     let status = fstat(&file).ok()?;
-    if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile || status.st_nlink != 1 {
+    if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile
+        || (REQUIRE_SINGLE_LINK && status.st_nlink != 1)
+    {
         return None;
     }
     let mut raw = Vec::new();
     std::fs::File::from(file)
-        .take(MAX_PATCH_BYTES as u64 + 1)
+        .take(READ_LIMIT as u64)
         .read_to_end(&mut raw)
         .ok()?;
     Some(raw)

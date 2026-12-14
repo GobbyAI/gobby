@@ -7,6 +7,7 @@
 mod daemon_source;
 mod effective_value;
 mod machine_config;
+pub mod regex_cap;
 mod resolve;
 mod runtime_contract;
 mod types;

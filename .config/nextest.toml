@@ -12,6 +12,15 @@ filter = '''package(gobby-client) & binary(suite) & (
 )'''
 setup = 'gclient-test-gterm'
 
+# The child-process tests launch gobby-core's harness-free test binaries by the paths these
+# variables name. A variable already set overrides its build.
+[scripts.setup.gcore-child-fixtures]
+command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "acp-client,fake-child", "GOBBY_TEST_CHILD_FIXTURE=child_tree_fixture", "GOBBY_TEST_ACP_SUPERVISOR=acp_supervisor_fixture", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
+
+[[profile.default.scripts]]
+filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire))'
+setup = 'gcore-child-fixtures'
+
 [store]
 dir = ".nextest"
 
@@ -134,7 +143,8 @@ test-group = 'gterm-pty'
 # (#24228) leaked in 13 of 80 full-binary iterations, 3 of them on explicit_drain;
 # the same probe leaked 0 of 40 with this group and 0 of 40 for explicit_drain
 # run alone. Group it with the other host_lifecycle module.
-filter = 'package(gobby-terminals) & binary(suite) & test(/^host_lifecycle::/)'
+# Host unit tests also spawn fixture children, so share the same group.
+filter = 'package(gobby-terminals) & ((binary(suite) & test(/^host_lifecycle::/)) | test(/^host::/))'
 test-group = 'gterm-pty'
 
 [[profile.default.overrides]]
@@ -235,7 +245,7 @@ filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
-filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/))'
+filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/) | test(/^terminal_tools::tests::/))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]

@@ -187,3 +187,66 @@ pub fn request_target(request: &Value) -> String {
     }
     format!("{path}?{}", pairs.join("&"))
 }
+
+/// Fixture citations for HTTP cases whose surface is not yet activated (D48 form, D84).
+///
+/// A recorded case may cite a waiver in the committed corpus only once the activation commit
+/// flips its surface. Until then the entry lives in `parity-waivers.json` of this directory and
+/// the citation in its `citations.json`, keyed by case name. A replay that answers the native
+/// side reads both through [`waivers_with_http_cited`] and [`cite_http_fixtures`].
+pub const HTTP_CITED_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/contracts/fixtures/http_cited"
+);
+/// The committed waiver manifest.
+pub const WAIVERS_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../docs/contracts/parity-waivers.json"
+);
+
+/// The fixture citations: case name to its `{waiver, native_response}`.
+pub fn http_cited_citations() -> serde_json::Map<String, Value> {
+    let file = read_json(&Path::new(HTTP_CITED_DIR).join("citations.json"));
+    assert_eq!(file["schema_version"], 1, "http_cited citations version");
+    file["citations"]
+        .as_object()
+        .expect("http_cited citations object")
+        .clone()
+}
+
+/// The committed waiver manifest text with the fixture entries appended, for the
+/// `WaiverManifest` parser, which refuses a duplicate id.
+pub fn waivers_with_http_cited() -> String {
+    let mut committed = read_json(Path::new(WAIVERS_PATH));
+    let fixture = read_json(&Path::new(HTTP_CITED_DIR).join("parity-waivers.json"));
+    assert_eq!(
+        fixture["schema_version"], committed["schema_version"],
+        "http_cited waiver manifest version"
+    );
+    let extra = fixture["waivers"]
+        .as_array()
+        .expect("http_cited waivers")
+        .clone();
+    committed["waivers"]
+        .as_array_mut()
+        .expect("committed waivers")
+        .extend(extra);
+    committed.to_string()
+}
+
+/// Write each fixture citation into its loaded case. A citation that names no case, or a case
+/// that already cites a waiver, panics: the fixture outlives its activation commit.
+pub fn cite_http_fixtures(cases: &mut [Value]) {
+    for (name, citation) in http_cited_citations() {
+        let case = cases
+            .iter_mut()
+            .find(|case| case["name"] == name.as_str())
+            .unwrap_or_else(|| panic!("http_cited citation {name} names no corpus case"));
+        assert!(
+            case.get("waiver").is_none() && case.get("native_response").is_none(),
+            "{name}: the committed case already carries a citation; delete the fixture copy"
+        );
+        case["waiver"] = citation["waiver"].clone();
+        case["native_response"] = citation["native_response"].clone();
+    }
+}

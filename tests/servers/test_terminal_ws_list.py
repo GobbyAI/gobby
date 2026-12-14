@@ -149,6 +149,51 @@ async def test_confined_terminal_list_excludes_global_project(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("confined", "own_project", "refused"),
+    [(True, False, True), (True, True, False), (False, False, False)],
+)
+async def test_attach_reaches_only_a_terminal_the_caller_could_list(
+    server: WebSocketServer,
+    manager: TerminalManager,
+    sample_project: dict[str, Any],
+    project_manager: LocalProjectManager,
+    confined: bool,
+    own_project: bool,
+    refused: bool,
+) -> None:
+    """A confined browser attaches only inside its project, as its list shows (D106)."""
+    other = project_manager.create(name="other")
+    row = seed_pane(manager, sample_project["id"] if own_project else other.id, "%1", "pane")
+    socket = MockWebSocket()
+    claims = AgentApiTokenClaims(
+        "bound-session",
+        sample_project["id"],
+        LOCAL_MACHINE_ID,
+        1,
+        int(time.time()) + 3600,
+        agent_run_id="run",
+    )
+    vars(socket)["browser_session"] = (
+        BrowserSession(OWNER_USER_ID, claims, time.time() + 3600) if confined else None
+    )
+    registry = server._leases()
+    with patch.object(registry, "attach", wraps=registry.attach) as attach:
+        await server._handle_terminal_attach(
+            socket, {"request_id": "r", "terminal_id": row.id, "frame_delivery": "proxy"}
+        )
+    if refused:
+        attach.assert_not_called()
+        reply = socket.last_message()
+        assert reply["type"] == "terminal_attach_result"
+        assert reply["success"] is False
+        assert reply["code"] == "terminal_out_of_scope"
+        assert reply["terminal_id"] == row.id
+    else:
+        attach.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_list_pages_through_the_cursor_it_hands_out(
     server: WebSocketServer, manager: TerminalManager, sample_project: dict[str, Any]
 ) -> None:

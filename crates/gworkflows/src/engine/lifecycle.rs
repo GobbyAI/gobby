@@ -1,0 +1,434 @@
+//! The native rule lifecycle around one rule pass: `RuleEngine.evaluate`'s hardcoded order
+//! (core.py:274-805), with the ordinary observer dispatch that precedes it
+//! (workflows/hooks.py:687-696).
+//!
+//! Green 10 implements the steps the lifecycle contract tests pin: observer dispatch and its
+//! deltas, trigger resolution and the compact bypass, blocked-tool retry accounting, the
+//! edit/write mark, the turn-start reset and initial discovery, agent then step tool
+//! enforcement, the stop overrides, after-tool recovery, the deferred proxy hooks with the
+//! post-rewrite recheck and block-only replay, and response assembly. The rest of the order is
+//! owed and listed in docs/port/record.md (RULE-1B debt, "Lifecycle owed").
+//!
+//! Every seam is constructor-injected; none has a production default.
+
+mod current_step;
+mod recovery;
+mod response;
+mod rewrite;
+mod state;
+mod triggers;
+
+use std::sync::Arc;
+
+use gobby_core::route_family::BoxFut;
+use gobby_sessions::step_instances::ActiveStepInstance;
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::definitions::RuleTriggerEvent;
+use crate::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
+
+use super::driver::{DriverError, DriverOutcome, PassProject};
+use super::eval_context;
+use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
+use super::observers::{ObservationKind, ObserverResult, Observers};
+use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
+use super::tool_class::ToolClassPolicy;
+pub use current_step::HubActiveStepRead;
+pub(super) use current_step::read_error;
+pub use recovery::tool_identity;
+pub(super) use recovery::{gobby_proxy_suffix, is_gobby_call_tool};
+use response::Assembly;
+use rewrite::{Recheck, Rewrite};
+use state::State;
+pub(super) use state::{agent_context_key, truthy};
+
+/// The variable the terminal observer refreshes (observer_terminal_hosting.py:10, :18).
+const TERMINAL_HOSTED: &str = "native_terminal_hosted";
+
+/// One tool call as enforcement sees it. `data` and `variables` are the lifecycle's current
+/// values; `event.data` is the driver's prepared input, which a rewrite leaves stale.
+#[derive(Clone, Copy)]
+pub struct EnforcementInput<'a> {
+    pub event: &'a HookEvent,
+    pub session_id: Option<Uuid>,
+    pub project: PassProject,
+    pub tool_classes: &'a ToolClassPolicy,
+    pub data: &'a Map<String, Value>,
+    pub variables: &'a Map<String, Value>,
+}
+
+impl<'a> EnforcementInput<'a> {
+    fn new(
+        context: &LifecycleContext<'a>,
+        data: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
+    ) -> Self {
+        Self {
+            event: context.event,
+            session_id: context.session_id,
+            project: context.project,
+            tool_classes: context.tool_classes,
+            data,
+            variables,
+        }
+    }
+}
+
+/// An enforcement block: the rule name Python finalizes it under (core.py:543-600) and the
+/// reason the caller reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforcementDenial {
+    pub rule_name: &'static str,
+    pub reason: String,
+    pub record: DenialRecord,
+}
+
+/// What the denial count and the step audit keep of a refusal (enforcement_checks.py:224-267,
+/// enforcement_audit.py:40-58).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DenialRecord {
+    /// The counted rule. Several share one `rule_name`.
+    pub rule: &'static str,
+    pub target: String,
+    /// The `server:tool` a step refusal is audited under. Agent refusals are not audited.
+    pub mcp_key: Option<String>,
+}
+
+impl EnforcementDenial {
+    fn into_response(self) -> HookResponse {
+        HookResponse {
+            decision: HookDecision::Block,
+            reason: Some(self.reason),
+            ..Default::default()
+        }
+    }
+}
+
+/// Load the active step. When supplied, session variables enable a projected binding check.
+pub trait ActiveStepRead: Send + Sync {
+    fn read<'a>(
+        &'a self,
+        session_id: Uuid,
+        session_variables: Option<&'a Map<String, Value>>,
+    ) -> BoxFut<'a, Result<Option<ActiveStepInstance>, DriverError>>;
+}
+
+/// Agent then step tool enforcement on the current input (core.py:541-602, :746-781).
+pub trait ToolEnforcement: Send + Sync {
+    /// The agent-level check, including an unresolved named definition. `base_merge_write`
+    /// admits a base-merge write; the post-rewrite recheck never passes it (ruling 16).
+    fn agent<'a>(
+        &'a self,
+        input: EnforcementInput<'a>,
+        base_merge_write: bool,
+    ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>>;
+    /// `checkout` answers the checkout helpers that a before-call handler's `when` names.
+    fn step<'a>(
+        &'a self,
+        input: EnforcementInput<'a>,
+        checkout: Option<&'a mut dyn CheckoutHelpers>,
+    ) -> BoxFut<'a, Result<StepVerdict, DriverError>>;
+}
+
+/// The step check's answer. Its session variable writes stand on a refusal too
+/// (enforcement_handlers.py:118-198).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StepVerdict {
+    pub denial: Option<EnforcementDenial>,
+    pub changes: Map<String, Value>,
+}
+
+/// The deferred proxy-hook outcome: unchanged, the changed tool input, or a denial.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProxyResult {
+    Unchanged,
+    Changed(Map<String, Value>),
+    Block(Box<HookResponse>),
+}
+
+/// Runs the proxy hooks the first pass deferred (core.py:717-721).
+pub trait ProxyHooks: Send + Sync {
+    fn run<'a>(
+        &'a self,
+        hooks: &'a [DeferredProxyHook],
+        data: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<ProxyResult, DriverError>>;
+}
+
+/// The engine process that owns a pending edit/write mark (event_utils.py:157-160). A mark
+/// another process recorded has lost its outcome and is settled, never inherited.
+pub trait ProcessIdentity: Send + Sync {
+    fn token(&self) -> String;
+}
+
+/// The lifecycle over its injected seams.
+pub struct NativeLifecycle {
+    observers: Arc<dyn Observers>,
+    enforcement: Arc<dyn ToolEnforcement>,
+    proxies: Arc<dyn ProxyHooks>,
+    process: Arc<dyn ProcessIdentity>,
+    active_step: Option<Arc<dyn ActiveStepRead>>,
+}
+
+impl NativeLifecycle {
+    /// Attach the active-step owner to this lifecycle.
+    pub fn with_active_step_read(mut self, reader: Arc<dyn ActiveStepRead>) -> Self {
+        self.active_step = Some(reader);
+        self
+    }
+
+    pub fn new(
+        observers: Arc<dyn Observers>,
+        enforcement: Arc<dyn ToolEnforcement>,
+        proxies: Arc<dyn ProxyHooks>,
+        process: Arc<dyn ProcessIdentity>,
+    ) -> Self {
+        Self {
+            observers,
+            enforcement,
+            proxies,
+            process,
+            active_step: None,
+        }
+    }
+
+    async fn evaluate(
+        &self,
+        context: LifecycleContext<'_>,
+        pass: &mut dyn PassRunner,
+    ) -> Result<DriverOutcome, DriverError> {
+        let event = context.event;
+        let mut data = event.data.clone();
+        let mut state = State::new(context.variables.clone(), &data);
+        if let Some(reader) = self.active_step.as_deref() {
+            current_step::inject(reader, &context, &mut state).await?;
+        }
+        // hooks.py:581-620 builds these facts, and applies their releases, before the observers.
+        let ownership = eval_context::ownership_facts(&context, pass, &data).await;
+
+        // Observers run first, each over the variables the previous one left
+        // (observer_dispatch.py:74-191). An ordinary failure is recorded and skipped; a
+        // deadline ends the event before the pass.
+        for kind in triggers::observation_kinds(event.event_type) {
+            // observer_terminal_hosting.py:10 pops the key before anything can fail, so it is
+            // absent for the rest of the evaluation unless the observer writes it; the pop is
+            // never persisted (ruling 98321e8a).
+            if kind == ObservationKind::Terminal {
+                state.pop(TERMINAL_HOSTED);
+            }
+            let observed = if kind == ObservationKind::Commit {
+                self.observers
+                    .observe_commit(event, &state.vars, context.session_id, pass)
+                    .await
+            } else {
+                self.observers
+                    .observe(kind, event, &state.vars, context.session_id)
+                    .await
+            };
+            match observed {
+                ObserverResult::Changed(delta) => state.absorb(delta),
+                // The observed claim id rides to the persistence fence on every response path
+                // (observers.py:256 sets it in the event metadata; hooks.py:849 reads it).
+                ObserverResult::ClaimObserved { delta, task_id } => {
+                    state.observed_claim = Some(task_id);
+                    state.absorb(delta);
+                }
+                // Writes made in place before a raise are kept (observer_dispatch.py:71-89;
+                // hooks.py:687-700 persists the post-observer diff).
+                ObserverResult::FailedAfter(delta) => state.absorb(delta),
+                ObserverResult::Unchanged | ObserverResult::Failed => {}
+                ObserverResult::Deadline => return Err(DriverError::DeadlineExceeded),
+            }
+        }
+
+        // core.py:280-306.
+        let mut rule_events = triggers::resolve_rule_events(event.event_type, event.source);
+        if event.event_type == HookEventType::PostCompact && event.source == SessionSource::Grok {
+            triggers::default_compact_source(&mut data)?;
+        }
+        triggers::apply_compact_bypass(&mut state, &mut rule_events);
+        if event.event_type == HookEventType::PreCompact && triggers::is_manual_compact(&data) {
+            triggers::arm_compact_bypass(&mut state);
+        }
+        if rule_events.is_empty() {
+            return Ok(outcome(HookResponse::default(), state, Outcome::ZeroMatch));
+        }
+        // core.py:308-330.
+        let stored = state.get("project");
+        if let Some(project) = eval_context::resolve_project(&context, pass, &data, stored).await? {
+            state.set("project", project);
+        }
+        if !context.config.enforcement_enabled {
+            return Ok(outcome(HookResponse::default(), state, Outcome::ZeroMatch));
+        }
+        let survey = context.config.survey.is_active(state.get("project"));
+        state.set(eval_context::SURVEY_ACTIVE, survey.into());
+        let before_tool = event.event_type == HookEventType::BeforeTool;
+        // core.py:316-319 reads the triggers left after the compact bypass.
+        let turn_end = rule_events.contains(&RuleTriggerEvent::TurnEnd);
+        let turn_start = rule_events.contains(&RuleTriggerEvent::TurnStart);
+        let subagent_stop =
+            event.event_type == HookEventType::SubagentStop && state.has_agent_context();
+        let token = self.process.token();
+
+        // core.py:421-479.
+        state.ensure_scope();
+        let mut armed = false;
+        let mut mcp_calls = Vec::new();
+        if before_tool {
+            recovery::charge_retry(&mut state, &data, event.source);
+            if recovery::is_write_like(&data) {
+                armed = recovery::mark_edit_write(&mut state, &token);
+            }
+        } else if event.event_type == HookEventType::PostToolBatch {
+            recovery::close_batch(&mut state);
+        } else if turn_start {
+            mcp_calls.extend(recovery::turn_start(&mut state));
+        }
+
+        // core.py:539-602: agent enforcement carries the base-merge admission; step follows.
+        if before_tool {
+            let input = EnforcementInput::new(&context, &data, &state.vars);
+            let agent = self
+                .enforcement
+                .agent(input, context.base_merge_write)
+                .await?;
+            let denied = match agent {
+                Some(denial) => Some(denial),
+                None => {
+                    let verdict = self.enforcement.step(input, pass.checkout()).await?;
+                    state.absorb(verdict.changes);
+                    verdict.denial
+                }
+            };
+            if let Some(denial) = denied {
+                return Ok(refuse(denial, pass, &data, state, armed));
+            }
+        }
+
+        // core.py:627-669, then evaluation.py:270-291 ahead of the pass (core.py:693-695).
+        let decision = recovery::stop_override(&mut state, turn_end, subagent_stop, &token);
+        if event.event_type == HookEventType::AfterTool {
+            recovery::after_tool(&mut state, &data, &event.metadata);
+        }
+
+        // core.py:697-702.
+        let mut facts = eval_context::facts(&context);
+        facts.extend(ownership);
+        let target =
+            eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
+        target.write_facts(&mut facts);
+        let first = pass
+            .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
+            .await?;
+        state.absorb(first.eager_changes);
+        let mut response = first.response;
+        let mut modified_input = response.modified_input.take();
+        let mut gates = first.gates;
+        // evaluation.py:493-496: a refused write never executes, so it settles its own mark.
+        if !gates.is_empty() && armed {
+            recovery::clear_edit_write(&mut state);
+        }
+
+        if before_tool && gates.is_empty() && !first.proxy_hooks.is_empty() {
+            let rewrite = Rewrite {
+                context: &context,
+                enforcement: self.enforcement.as_ref(),
+                proxies: self.proxies.as_ref(),
+                triggers: &rule_events,
+                facts: &facts,
+                target,
+            };
+            match rewrite
+                .run(
+                    pass,
+                    &mut state,
+                    &mut data,
+                    &first.proxy_hooks,
+                    &mut modified_input,
+                )
+                .await?
+            {
+                Recheck::Unchanged => {}
+                Recheck::ProxyBlocked(denial) => {
+                    return Ok(outcome(*denial, state, Outcome::Block));
+                }
+                Recheck::EnforcementBlocked(denial) => {
+                    return Ok(refuse(denial, pass, &data, state, armed));
+                }
+                Recheck::Replayed(replayed) => {
+                    if !replayed.is_empty() && armed {
+                        recovery::clear_edit_write(&mut state);
+                    }
+                    gates = replayed;
+                }
+            }
+        }
+
+        // core.py:790-805.
+        response.modified_input = modified_input;
+        let tool_name = match recovery::tool_identity(&data) {
+            name if name.is_empty() => "-".to_owned(),
+            name => name,
+        };
+        let (response, result) = response::assemble(
+            response,
+            first.outcome,
+            Assembly {
+                decision,
+                gates: &gates,
+                // evaluation.py:864-866 reads the raw event, not the bypassed triggers.
+                turn_end_event: triggers::is_turn_end(event.event_type),
+                variables: &state.vars,
+                tool_name: &tool_name,
+                mcp_calls,
+            },
+        );
+        Ok(outcome(response, state, result))
+    }
+}
+
+impl DriverLifecycle for NativeLifecycle {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(self.evaluate(context, pass))
+    }
+
+    fn enforces_tools(&self) -> bool {
+        true
+    }
+}
+
+/// End the event on an agent or step refusal. `state` already holds the step check's writes, so
+/// the runner hears the step that the audit row names (evaluation.py:377).
+fn refuse(
+    denial: EnforcementDenial,
+    pass: &mut dyn PassRunner,
+    data: &Map<String, Value>,
+    mut state: State,
+    armed: bool,
+) -> DriverOutcome {
+    if armed {
+        recovery::clear_edit_write(&mut state);
+    }
+    pass.refused(denial.rule_name, data, &state.vars);
+    outcome(denial.into_response(), state, Outcome::Block)
+}
+
+fn outcome(response: HookResponse, mut state: State, outcome: Outcome) -> DriverOutcome {
+    state
+        .eager
+        .retain(|key, value| state.step_baseline.get(key) != Some(value));
+    DriverOutcome {
+        response,
+        eager_changes: state.eager,
+        staged_effects: Default::default(),
+        outcome,
+        audit_records: Vec::new(),
+        observed_claim_task_id: state.observed_claim,
+    }
+}

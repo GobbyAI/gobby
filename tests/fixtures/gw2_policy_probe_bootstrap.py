@@ -21,6 +21,14 @@ and the compatibility endpoint's dispatch project, and appends one JSON line per
   request or a call reaches the compatibility endpoint's gate, before any check of it, so a
   refused one is recorded too. They hold nothing of the request.
 
+What reaches Python at all goes to its own file, ``<home>/gw2-backend.jsonl``, so the policy log
+holds policy events only:
+
+- ``{"event": "request", "method", "path"}`` when the backend receives an HTTP request under
+  ``/api/mcp/``;
+- ``{"event": "internal_call", "server_name", "tool_name"}`` when an internal registry runs a
+  tool.
+
 It also gives the tests what they need to drive the backend directly and to observe it:
 
 - the per-boot front-door secret, written to ``<home>/gw2-front-door-secret``;
@@ -58,6 +66,7 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 LOG = "gw2-policy.jsonl"
+BACKEND_LOG = "gw2-backend.jsonl"
 PROOF_FILE = "gw2-front-door-secret"
 PROBES = "fixture-probes"
 REPAIRED = "fixture-repaired"
@@ -72,8 +81,8 @@ HOLD_SECONDS = 20
 _IN_OP: contextvars.ContextVar[bool] = contextvars.ContextVar("gw2_in_op", default=False)
 
 
-def _append(home: Path, record: dict[str, Any]) -> None:
-    with (home / LOG).open("a", encoding="utf-8") as log:
+def _append(home: Path, record: dict[str, Any], name: str = LOG) -> None:
+    with (home / name).open("a", encoding="utf-8") as log:
         log.write(json.dumps(record) + "\n")
 
 
@@ -142,8 +151,43 @@ async def _replace_target(server_name: str, project_id: Any) -> None:
         raise RuntimeError("the replacement kept the decided id")
 
 
+def _record_backend(home: Path) -> None:
+    """Record the MCP requests the backend receives and the internal tools it runs."""
+    from fastapi import FastAPI
+
+    from gobby.mcp_proxy.tools.internal import InternalToolRegistry
+
+    original_app = FastAPI.__call__
+
+    @functools.wraps(original_app)
+    async def recorded_app(self: Any, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and scope["path"].startswith("/api/mcp/"):
+            _append(
+                home,
+                {"event": "request", "method": scope["method"], "path": scope["path"]},
+                BACKEND_LOG,
+            )
+        await original_app(self, scope, receive, send)
+
+    patch.object(FastAPI, "__call__", recorded_app).start()
+
+    original_internal = InternalToolRegistry.call
+
+    @functools.wraps(original_internal)
+    async def recorded_internal(self: Any, name: str, *args: Any, **kwargs: Any) -> Any:
+        _append(
+            home,
+            {"event": "internal_call", "server_name": self.name, "tool_name": name},
+            BACKEND_LOG,
+        )
+        return await original_internal(self, name, *args, **kwargs)
+
+    patch.object(InternalToolRegistry, "call", recorded_internal).start()
+
+
 def install(home: Path) -> None:
     """Wrap the op, the before-tool pass and the dispatch, and add the synthetic probes."""
+    _record_backend(home)
     from gobby.mcp_proxy import registries
     from gobby.mcp_proxy.manager import MCPClientManager
     from gobby.mcp_proxy.services import tool_execution

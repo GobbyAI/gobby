@@ -332,6 +332,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerPort for ExchangeClient<C> {
             NativeOutcome {
                 ok: error.is_none(),
                 error,
+                next_delay: None,
+                count: None,
             }
         })
     }

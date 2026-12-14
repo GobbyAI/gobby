@@ -25,6 +25,7 @@ mod protocol_contract;
 
 #[path = "reconcile.rs"]
 mod reconcile;
+mod verified_submit;
 
 #[path = "write_coordinator.rs"]
 mod write_coordinator;
@@ -34,6 +35,9 @@ mod write_route;
 
 #[path = "write_runtimes.rs"]
 mod write_runtimes;
+
+#[path = "ws_effects.rs"]
+mod ws_effects;
 
 #[path = "ws_golden.rs"]
 mod ws_golden;

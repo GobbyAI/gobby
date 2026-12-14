@@ -238,6 +238,16 @@ def _named() -> dict[str, str]:
             if case == "preflight":
                 row = "HTTP OPTIONS " + row.split(" ", 2)[2]
             named[f"{FAMILY}_http_{route}_{case}"] = row
+    for route in ("list", "search", "stats", "get", "export", "files_list", "file_read"):
+        named[f"{FAMILY}_http_{route}_browser_scope"] = HTTP_ROWS[route]
+    named.update(
+        {
+            f"{FAMILY}_mcp_browser_tool_post_rest_wrapper": "HTTP POST /api/mcp/tools/call",
+            f"{FAMILY}_mcp_browser_tool_post_rest_direct": (
+                "HTTP POST /api/mcp/{server_name}/tools/{tool_name}"
+            ),
+        }
+    )
     named[f"{FAMILY}_mcp_list_tools_gobby_skills"] = LIST_TOOLS_ROW
     named |= {f"{FAMILY}_mcp_schema_{tool}": SCHEMA_ROW for tool in MCP_TOOLS}
     for tool, cases in MCP_BEHAVIOUR.items():
@@ -288,6 +298,23 @@ def test_named_case_is_recorded_under_its_row_and_pinned(name: str) -> None:
     every = pilot_family.pin(None, "ALL") or ()
     assert f"{name}.json" in pinned, f"{name} is not in the {PIN_MODULE} pin module"
     assert f"{name}.json" in every, f"{name} is not in the pinned case list"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        _case_id(f"{FAMILY}_http_{route}_browser")
+        for route, row in HTTP_ROWS.items()
+        if not row.startswith("HTTP GET ")
+    ]
+    + [f"{FAMILY}_mcp_browser_tool_post_{surface}" for surface in ("rest_wrapper", "rest_direct")],
+)
+def test_confined_browser_write_refusal_is_recorded(name: str) -> None:
+    case = CASES[name]
+    assert case["credential"] == "browser:caller"
+    response = case["response"]
+    assert response["status"] == 403
+    assert response["body"] == {"error": "Request rejected", "code": "browser_authority_refused"}
 
 
 @pytest.mark.parametrize("tool", sorted({tool for tool, _ in CONSUMER_SCENARIOS}))

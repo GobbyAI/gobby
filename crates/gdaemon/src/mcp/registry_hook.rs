@@ -11,7 +11,15 @@ use std::sync::{Arc, OnceLock, Weak};
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
+use gobby_sessions::composer::ComposerReleasePort;
+use gobby_tasks::mcp::{Fragment, Slot, compose, read_fragments, write_fragments};
+use gobby_workflows::condition::rule_queries::QueryFuture;
+use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
 
+use crate::front_door::sessions;
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::intercept::NativeTools;
 
 /// The gateway's `NativeTools`, for a family composed before serve builds them.
@@ -27,6 +35,21 @@ use crate::mcp::intercept::NativeTools;
 pub struct NativeToolsSlot(Arc<OnceLock<Weak<NativeTools>>>);
 
 impl NativeToolsSlot {
+    /// Read the gateway's operator tool classification for a hook pass.
+    pub fn tool_class_policy(&self) -> ToolClassPolicy {
+        let Some(tools) = self.get() else {
+            return ToolClassPolicy::default();
+        };
+        let registry = tools.registry();
+        ToolClassPolicy::new(
+            registry
+                .servers()
+                .flat_map(|(server, _)| registry.tools(server))
+                .filter(|tool| tool.terminal_control())
+                .map(|tool| tool.name()),
+        )
+    }
+
     /// The filled tools, while serve still holds them.
     pub fn get(&self) -> Option<Arc<NativeTools>> {
         self.0.get()?.upgrade()
@@ -36,6 +59,19 @@ impl NativeToolsSlot {
     pub fn fill(&self, tools: &Arc<NativeTools>) {
         // A second fill is refused by design, so its returned value carries nothing.
         let _ = self.0.set(Arc::downgrade(tools));
+    }
+}
+
+impl ToolRegistrations for NativeToolsSlot {
+    fn is_read_only<'a>(&'a self, server: &'a str, tool: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(self.get().is_some_and(|tools| {
+                tools
+                    .registry()
+                    .tool(server, tool)
+                    .is_some_and(|registration| registration.read_only())
+            }))
+        })
     }
 }
 
@@ -64,11 +100,43 @@ pub struct ServeDeps<'a> {
     /// only be built after the registry (one that needs the registry itself) goes in as a
     /// holder such as `Arc<OnceLock<Service>>` that serve fills once it exists.
     pub services: &'a mut Extensions,
+    /// The terminal owner shared with the Sessions HTTP routes.
+    pub composer_release: Option<ComposerReleasePort>,
+    #[cfg(unix)]
+    pub worker_ops: WorkerOps,
 }
 
 /// The native tool families of the production gateway, in listing order.
-pub fn production_families(_deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
-    Vec::new()
+pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    // Python registers each write before the reads of its slot (create_task before
+    // get_task, add_dependency before get_dependency_tree).
+    let mut fragments = write_fragments(Arc::clone(&deps.pool));
+    fragments.extend(read_fragments(Arc::clone(&deps.pool)));
+    fragments.push(Fragment {
+        slot: Slot::HubCrossProjectSessions,
+        family: Box::new(sessions::hub_tools(&deps.pool)),
+    });
+    let mut families = compose(fragments);
+    let mut tools = sessions::tools(&deps.pool);
+    if let Some(port) = deps.composer_release.clone() {
+        tools = tools.with_composer_release(port);
+    }
+    families.push(Box::new(tools));
+    #[cfg(unix)]
+    families.push(crate::terminal_tools::family(
+        Arc::clone(&deps.pool),
+        deps.worker_ops.clone(),
+    ));
+    families.push(gobby_workflows::registry::contribute(
+        Arc::clone(&deps.pool),
+        deps.services,
+    ));
+    families.push(gobby_workflows::registry::contribute_session_tools(
+        Arc::clone(&deps.pool),
+        sessions::definition_capabilities(Arc::clone(&deps.pool)),
+    ));
+    families.push(crate::agent_tools::family(Arc::clone(&deps.pool)));
+    families
 }
 
 /// The production registry: an empty `NativeToolsSlot` in the bag, then
