@@ -498,6 +498,23 @@ async fn projected_monolith_lists_only_confined_missing_parent_traversal() {
 }
 
 #[tokio::test]
+async fn projected_monolith_keeps_unavailability_regardless_of_path_order() {
+    let fixture = Fixture::new();
+    fixture.source("source.py", 10);
+    for paths in [
+        ["source.py", "missing/../source.py"],
+        ["missing/../source.py", "source.py"],
+    ] {
+        assert_projected_paths(
+            &fixture,
+            &paths,
+            &["source.py (checkout_read_unavailable: parent_traversal (local))"],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn outstanding_monolith_does_not_list_missing_parent_traversal() {
     let fixture = Fixture::new();
     fixture.expect(&ledger(["missing/../source.py"]), &[]).await;
