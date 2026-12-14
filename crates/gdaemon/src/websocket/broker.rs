@@ -305,6 +305,7 @@ struct Entry {
     confined: bool,
     broadcast_ready: bool,
     state: SubscriptionState,
+    workspace_subscriptions: Vec<WorkspaceSubscription>,
     link: Arc<Link>,
 }
 
@@ -424,6 +425,7 @@ impl BroadcastBroker {
                     confined,
                     broadcast_ready,
                     state: SubscriptionState::new(entry),
+                    workspace_subscriptions: Vec::new(),
                     link: Arc::clone(&registration.link),
                 });
             }
@@ -498,19 +500,23 @@ impl BroadcastBroker {
     /// `filter`, the original message even when the frames are fragments.
     /// Returns once each selected connection has queued it or been retired.
     pub fn publish(&self, filter: &Value, batch: &Batch) {
+        self.publish_selected(batch, |entry| {
+            if entry.confined {
+                entry.state.matches_confined(filter)
+            } else {
+                entry.state.matches_broadcast(filter)
+            }
+        });
+    }
+
+    fn publish_selected(&self, batch: &Batch, selects: impl Fn(&Entry) -> bool) {
         let mut entries = self.entries();
         let overflowed: Vec<ConnectionId> = entries
             .iter()
             .filter(|(_, entry)| {
-                if !entry.broadcast_ready {
-                    return false;
-                }
-                let selected = if entry.confined {
-                    entry.state.matches_confined(filter)
-                } else {
-                    entry.state.matches_broadcast(filter)
-                };
-                selected && entry.link.push(batch.clone(), None).is_err()
+                entry.broadcast_ready
+                    && selects(entry)
+                    && entry.link.push(batch.clone(), None).is_err()
             })
             .map(|(id, _)| *id)
             .collect();
@@ -519,22 +525,37 @@ impl BroadcastBroker {
         }
     }
 
-    /// Registers a workspace selector for an already verified connection.
+    /// Registers a workspace selector supplied by the server after verifying access.
     pub fn subscribe_workspace(
         &self,
-        _registration: &Registration,
-        _subscription: WorkspaceSubscription,
+        registration: &Registration,
+        subscription: WorkspaceSubscription,
     ) -> Result<(), PublishRefused> {
-        Err(PublishRefused)
+        let mut entries = self.entries();
+        let entry = owned(&mut entries, registration).ok_or(PublishRefused)?;
+        if entry.confined != subscription.project_id.is_some() {
+            return Err(PublishRefused);
+        }
+        if !entry.workspace_subscriptions.contains(&subscription) {
+            entry.workspace_subscriptions.push(subscription);
+        }
+        Ok(())
     }
 
     /// Publishes a workspace batch whose scope was determined by the event producer.
+    /// Only server-registered workspace selectors can select the batch.
     pub fn publish_workspace(
         &self,
-        _workspace_id: &str,
-        _scope: WorkspaceEventScope<'_>,
-        _batch: &Batch,
+        workspace_id: &str,
+        scope: WorkspaceEventScope<'_>,
+        batch: &Batch,
     ) {
+        self.publish_selected(batch, |entry| {
+            entry
+                .workspace_subscriptions
+                .iter()
+                .any(|subscription| subscription.selects(workspace_id, scope))
+        });
     }
 
     /// Queues a direct reply on the connection's writer, bypassing the
