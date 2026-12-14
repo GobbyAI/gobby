@@ -10,7 +10,8 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::mutate::{
-    BulkMoveResult, StatusSink, bulk_move_sessions, delete_session_in, update_status_in,
+    BulkMoveResult, RunSessionOutcome, StatusSink, bulk_move_sessions, delete_session_in,
+    transition_run_sessions_in, update_status_in,
 };
 use gobby_sessions::status_line::{TranscriptFlush, set_status_line};
 use gobby_sessions::terminal_kill::{ExpiryTerminal, expire_session};
@@ -74,6 +75,210 @@ async fn status_and_marker(pool: &Pool) -> Result<(String, bool, bool)> {
         )
         .await?;
     Ok((row.get(0), row.get(1), row.get(2)))
+}
+
+const FINISHED_RUN: Uuid = Uuid::from_u128(0x32000000000040008000000000000020);
+const OTHER_RUN: Uuid = Uuid::from_u128(0x32000000000040008000000000000021);
+
+async fn finished_run_fixture(
+    pool: &Pool,
+    at: DateTime<Utc>,
+) -> Result<Vec<(Uuid, &'static str, Uuid)>> {
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt)
+             VALUES ($1, $3, $4, 'codex', 'finished-run fixture'),
+                    ($2, $3, $4, 'codex', 'other-run fixture')",
+            &[&FINISHED_RUN, &OTHER_RUN, &MACHINE, &SESSION],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE sessions SET agent_run_id = $2, updated_at = $3 WHERE id = $1",
+            &[&SESSION, &FINISHED_RUN, &at],
+        )
+        .await?;
+    let mut rows = vec![(SESSION, "active", FINISHED_RUN)];
+    for (offset, (status, run)) in [
+        ("paused", FINISHED_RUN),
+        ("waiting", FINISHED_RUN),
+        ("idle", FINISHED_RUN),
+        ("interrupted", FINISHED_RUN),
+        ("awaiting_input", FINISHED_RUN),
+        ("awaiting_approval", FINISHED_RUN),
+        ("awaiting_handoff", FINISHED_RUN),
+        ("expired", FINISHED_RUN),
+        ("active", OTHER_RUN),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = Uuid::from_u128(0x32000000000040008000000000000030 + offset as u128);
+        let seq_num = i32::try_from(offset)? + 10;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id,
+                                       seq_num, status, agent_run_id, updated_at)
+                 VALUES ($1, $2, $3, 'codex', $4, $5, $6, $7, $8)",
+                &[
+                    &id,
+                    &id.to_string(),
+                    &MACHINE,
+                    &PROJECT,
+                    &seq_num,
+                    &status,
+                    &run,
+                    &at,
+                ],
+            )
+            .await?;
+        rows.push((id, status, run));
+    }
+    Ok(rows)
+}
+
+async fn finished_run_session_state(pool: &Pool, id: Uuid) -> Result<(String, DateTime<Utc>)> {
+    let client = pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT status, updated_at FROM sessions WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1)))
+}
+
+#[test]
+fn finished_run_session_expiry_uses_the_callers_commit() -> Result<()> {
+    with_session("active", async |pool| {
+        let at = "2026-01-01T00:05:00Z".parse()?;
+        let rows = finished_run_fixture(&pool, at).await?;
+        let (effects, sink) = record_status_effects();
+
+        let rollback = pool
+            .transaction(None, async |tx| -> Result<()> {
+                let updated = transition_run_sessions_in(
+                    tx,
+                    FINISHED_RUN,
+                    RunSessionOutcome::Expired,
+                    Arc::clone(&sink),
+                )
+                .await?;
+                ensure!(
+                    updated == 8,
+                    "expected 8 expiry updates inside caller, got {updated}"
+                );
+                assert!(effects.lock().unwrap().is_empty());
+                Err(anyhow!("explicit caller rollback"))
+            })
+            .await;
+        assert_eq!(
+            rollback.unwrap_err().to_string(),
+            "explicit caller rollback"
+        );
+        assert!(effects.lock().unwrap().is_empty());
+        for &(id, previous, _) in &rows {
+            assert_eq!(
+                finished_run_session_state(&pool, id).await?,
+                (previous.into(), at)
+            );
+        }
+
+        let updated = pool
+            .transaction(None, async |tx| -> Result<u64> {
+                tx.query_one(
+                    "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+                    &[&SESSION],
+                )
+                .await?;
+                let updated =
+                    transition_run_sessions_in(tx, FINISHED_RUN, RunSessionOutcome::Expired, sink)
+                        .await?;
+                assert!(effects.lock().unwrap().is_empty());
+                Ok(updated)
+            })
+            .await?;
+        assert_eq!(updated, 8);
+        assert_eq!(
+            status_and_marker(&pool).await?,
+            ("expired".into(), true, true)
+        );
+        let recorded = effects.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 8);
+        for (id, previous, run) in rows {
+            let (status, updated_at) = finished_run_session_state(&pool, id).await?;
+            if run == FINISHED_RUN && previous != "expired" {
+                assert_eq!(status, "expired");
+                assert!(updated_at > at);
+                let effect = recorded
+                    .iter()
+                    .find(|effect| effect.session_id == id)
+                    .unwrap();
+                assert_eq!(effect.event, "");
+                let transition = effect.transition.as_ref().unwrap();
+                assert_eq!(transition.agent_run_id, Some(FINISHED_RUN));
+                assert_eq!(transition.status, "expired");
+                assert_eq!(
+                    transition.transitioned_at.timestamp_micros(),
+                    updated_at.timestamp_micros()
+                );
+            } else {
+                assert_eq!((status.as_str(), updated_at), (previous, at));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn finished_run_session_idle_matches_python_refresh_and_exemptions() -> Result<()> {
+    with_session("active", async |pool| {
+        let at = "2026-01-01T00:05:00Z".parse()?;
+        let rows = finished_run_fixture(&pool, at).await?;
+        let (effects, sink) = record_status_effects();
+        pool.transaction(None, async |tx| -> Result<()> {
+            let missing = transition_run_sessions_in(
+                tx,
+                Uuid::nil(),
+                RunSessionOutcome::Idle,
+                Arc::clone(&sink),
+            )
+            .await?;
+            assert_eq!(missing, 0);
+            let updated =
+                transition_run_sessions_in(tx, FINISHED_RUN, RunSessionOutcome::Idle, sink).await?;
+            assert_eq!(
+                updated, 6,
+                "idle includes the already-idle timestamp refresh"
+            );
+            assert!(effects.lock().unwrap().is_empty());
+            Ok(())
+        })
+        .await?;
+        let recorded = effects.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 5);
+        for (id, previous, run) in rows {
+            let (status, updated_at) = finished_run_session_state(&pool, id).await?;
+            let effect = recorded.iter().find(|effect| effect.session_id == id);
+            if run == FINISHED_RUN && !matches!(previous, "paused" | "interrupted" | "expired") {
+                assert_eq!(status, "idle");
+                assert!(updated_at > at);
+                if previous == "idle" {
+                    assert!(effect.is_none());
+                } else {
+                    let effect = effect.expect("changed status emits one effect");
+                    assert_eq!(effect.event, "");
+                    assert_eq!(effect.transition.as_ref().unwrap().status, "idle");
+                }
+            } else {
+                assert_eq!((status.as_str(), updated_at), (previous, at));
+                assert!(effect.is_none());
+            }
+        }
+        assert_eq!(status_and_marker(&pool).await?, ("idle".into(), true, true));
+        Ok(())
+    })
 }
 
 #[test]

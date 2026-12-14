@@ -462,6 +462,9 @@ where
                 std::env::home_dir().as_deref(),
             ),
         );
+        extensions.insert(crate::front_door::hook_execution::claude_projects_root(
+            std::env::home_dir().as_deref(),
+        ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());

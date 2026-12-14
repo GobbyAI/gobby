@@ -22,11 +22,12 @@ use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
     RuleAuditRecord, RuleDriver, RuleResult,
 };
+use super::eval_context::{ProjectRecord, RuleConfig};
 use super::lifecycle::tool_identity;
 pub use super::pass::PassMode;
 use super::pass::{
-    AllowEvaluation, BlockGate, GATE_HEADER, HelperContext, HelperHost, Outcome, PassDriver,
-    PassInput, PassOutcome,
+    AllowEvaluation, BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope,
+    Outcome, PassDriver, PassInput, PassOutcome,
 };
 use super::tool_class::ToolClassPolicy;
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
@@ -42,6 +43,7 @@ use crate::seams::{
 use crate::templates::Templates;
 
 mod base_merge;
+mod project;
 
 /// The event metadata key rule conditions read the session id from.
 const PLATFORM_SESSION_ID: &str = "_platform_session_id";
@@ -58,6 +60,10 @@ pub struct LifecycleContext<'a> {
     pub deadline: Instant,
     /// Driver-set from the original input; the post-rewrite recheck never carries it.
     pub base_merge_write: bool,
+    /// Driver-set from the original input; the post-rewrite replay keeps it only when the
+    /// rewrite put the command launcher before that command and changed nothing else.
+    pub base_merge_git_step: bool,
+    pub config: RuleConfig,
 }
 
 /// One rule pass for exactly one trigger.
@@ -65,6 +71,16 @@ pub trait PassRunner: Send {
     /// Read a merge HEAD from the admitted checkout for passive commit observation.
     fn authored_merge_head(&mut self, _cwd: &Path) -> Option<String> {
         None
+    }
+
+    /// Lend the delivery's checkout helpers to the step check.
+    fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
+        None
+    }
+
+    /// Read the admitted project.
+    fn project(&mut self) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn evaluate<'a>(
@@ -114,6 +130,11 @@ pub trait DriverStore: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Read a project's name and this machine's checkout root.
+    fn project(&self, _project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
     fn merge<'a>(
         &'a self,
@@ -141,6 +162,7 @@ pub struct BaseMergeBranches {
 }
 
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
+type ReadRuleConfig = Box<dyn Fn() -> RuleConfig + Send + Sync>;
 
 pub struct NativeRuleDriver<S, T> {
     pass: PassDriver,
@@ -149,6 +171,7 @@ pub struct NativeRuleDriver<S, T> {
     definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
+    rule_config: ReadRuleConfig,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     counts: Mutex<OutcomeSnapshot>,
 }
@@ -170,6 +193,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             definitions,
             lifecycle,
             open_node_checkout: None,
+            rule_config: Box::new(RuleConfig::default),
             sessions: Mutex::default(),
             counts: Mutex::default(),
         }
@@ -182,6 +206,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         open: impl Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync + 'static,
     ) -> Self {
         self.open_node_checkout = Some(Box::new(open));
+        self
+    }
+
+    /// Bind the reader of the active rule config. Each event reads it once.
+    pub fn with_rule_config(
+        mut self,
+        read: impl Fn() -> RuleConfig + Send + Sync + 'static,
+    ) -> Self {
+        self.rule_config = Box::new(read);
         self
     }
 
@@ -245,11 +278,11 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             &mut node_checkout,
         );
         let prepared = prepare_event(&mut checkout, event, session_id, can_rewrite_input)?;
-        let base_merge_write = if let (Some(session_id), PassProject::Project(project_id)) =
-            (session_id, project)
+        let (mut base_merge_write, mut base_merge_git_step) = (false, false);
+        if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
         {
-            base_merge::conflicted_write(
+            base_merge_write = base_merge::conflicted_write(
                 &self.store,
                 &mut checkout,
                 &prepared,
@@ -258,10 +291,20 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 deadline,
             )
             .await
-            .is_some()
-        } else {
-            false
-        };
+            .is_some();
+            base_merge_git_step = base_merge::git_step(
+                &self.store,
+                &mut checkout,
+                &prepared,
+                &event.data,
+                session_id,
+                project_id,
+                deadline,
+            )
+            .await
+            .is_some();
+        }
+        let config = (self.rule_config)();
         let context = LifecycleContext {
             event: &prepared,
             session_id,
@@ -272,6 +315,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             is_spawned_agent,
             deadline,
             base_merge_write,
+            base_merge_git_step,
+            config,
         };
         let mut runner = Runner {
             driver: self,
@@ -282,6 +327,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             deadline,
             is_spawned_agent,
             can_rewrite_input,
+            aggregate_blocks: config.aggregate_blocks,
             allow_evaluations: Vec::new(),
             gates: Vec::new(),
             blocked_tool: String::new(),
@@ -425,6 +471,7 @@ struct Runner<'d, S, T> {
     deadline: Instant,
     is_spawned_agent: bool,
     can_rewrite_input: bool,
+    aggregate_blocks: bool,
     allow_evaluations: Vec<AllowEvaluation>,
     gates: Vec<BlockGate>,
     blocked_tool: String,
@@ -437,6 +484,17 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         // Prove the second parent of the commit actually read, even if HEAD moves.
         checkout_revision(&mut self.checkout, cwd, &format!("{head}^2"), self.deadline)?;
         Some(head)
+    }
+
+    fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
+        Some(&mut self.checkout)
+    }
+
+    fn project(&mut self) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        match self.project {
+            PassProject::GlobalOnly => Box::pin(async { Ok(None) }),
+            PassProject::Project(id) => self.driver.store.project(id),
+        }
     }
 
     fn evaluate<'a>(
@@ -459,16 +517,9 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             if mode == PassMode::Full {
                 self.full_pass_step = variables.get("current_step").cloned();
             }
-            // Facts reach conditions only; the pass reports only its own writes.
-            let mut scope = variables.clone();
-            scope.extend(
-                facts
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
             // Resolve selection only when the lifecycle requests a pass, after its observers.
             let driver = self.driver;
-            let definition = match scope.get("_agent_type").and_then(Value::as_str) {
+            let definition = match variables.get("_agent_type").and_then(Value::as_str) {
                 Some(name) if !name.is_empty() => {
                     let mut reader = (driver.definitions)();
                     let definition_project = project_id.map(|id| id.to_string());
@@ -502,7 +553,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 project_path: None,
                 data: &data,
                 metadata: self.metadata,
-                variables: &scope,
+                variables,
                 is_spawned_agent: self.is_spawned_agent,
                 agent: agent.as_ref(),
                 tool_classes: self.classes,
@@ -514,8 +565,12 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 .evaluate_normalized(
                     &driver.source,
                     &input,
+                    facts,
                     &mut self.checkout,
-                    mode,
+                    LoopScope {
+                        mode,
+                        aggregate_blocks: self.aggregate_blocks,
+                    },
                     Some(&mut self.allow_evaluations),
                 )
                 .await
@@ -686,11 +741,22 @@ fn lock<V>(mutex: &Mutex<V>) -> MutexGuard<'_, V> {
 /// The hub store: `session_variables` and block rows in `workflow_audit_log`.
 pub struct HubDriverStore<'p> {
     pool: &'p Pool,
+    machine_id: Option<Uuid>,
 }
 
 impl<'p> HubDriverStore<'p> {
     pub fn new(pool: &'p Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            machine_id: None,
+        }
+    }
+
+    /// Name the machine whose checkout roots the project read returns. Without one, no project
+    /// is read.
+    pub fn with_machine_id(mut self, machine_id: Uuid) -> Self {
+        self.machine_id = Some(machine_id);
+        self
     }
 
     /// task_claim_projection.py:29-113: rewrite the claim keys from the task rows the session
@@ -808,6 +874,10 @@ const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, ev
      VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'block', $4, $5, $6)";
 
 impl DriverStore for HubDriverStore<'_> {
+    fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        Box::pin(project::read(self.pool, self.machine_id, project_id))
+    }
+
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
         Box::pin(async move {
             let client = self

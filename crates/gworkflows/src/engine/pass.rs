@@ -25,6 +25,7 @@ use super::compiled::{
     CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
     CompiledRules,
 };
+use super::eval_context::{OWED_VARIABLES, is_fact_name};
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
 
@@ -33,8 +34,16 @@ use super::tool_class::ToolClassPolicy;
 mod mcp_conditions_tests;
 
 #[cfg(test)]
+#[path = "pass/navigation_conditions_tests.rs"]
+mod navigation_conditions_tests;
+
+#[cfg(test)]
 #[path = "pass/tool_outcomes_tests.rs"]
 mod tool_outcomes_tests;
+
+#[cfg(test)]
+#[path = "pass/wait_facts_tests.rs"]
+mod wait_facts_tests;
 
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
@@ -52,6 +61,8 @@ pub struct HelperContext<'a> {
     pub tool_input: Option<&'a Map<String, Json>>,
     /// The caller's verified checkout path ([`PassInput::project_path`]).
     pub project_path: Option<&'a str>,
+    /// The facts computed before the pass; `None` in a step handler's condition.
+    pub facts: Option<&'a Map<String, Json>>,
 }
 
 /// Helpers the caller binds: everything the pass itself does not answer.
@@ -67,6 +78,71 @@ pub trait HelperHost: Send + Sync {
         name: &'a str,
         args: Args,
     ) -> HelperFuture<'a>;
+}
+
+/// The helpers that read the delivery's checkout, lent to a step handler's `when`.
+pub trait CheckoutHelpers: Send {
+    /// `project_id` is the project the caller verified, and `variables` the handler's, with the
+    /// writes so far.
+    fn call(
+        &mut self,
+        project_id: Option<Uuid>,
+        variables: &Map<String, Json>,
+        name: &str,
+        args: Args,
+    ) -> Result<Value, HelperError>;
+}
+
+/// Whether a helper needs the delivery's checkout reads.
+pub(super) fn is_checkout_helper(name: &str) -> bool {
+    matches!(name, CHECKOUT_WRITE_PATHS_MATCH | NAVIGATION_REQUIRES_INDEX)
+}
+
+impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
+    /// A handler can fill the first argument from text the agent wrote, so that argument supplies
+    /// no directory: they are the delivery's.
+    fn call(
+        &mut self,
+        project_id: Option<Uuid>,
+        variables: &Map<String, Json>,
+        name: &str,
+        mut args: Args,
+    ) -> Result<Value, HelperError> {
+        let matches_paths = name == CHECKOUT_WRITE_PATHS_MATCH;
+        let parameter = if matches_paths { "event_data" } else { "data" };
+        let given = args.positional.first_mut().or_else(|| {
+            args.keywords
+                .iter_mut()
+                .find_map(|(keyword, value)| (**keyword == *parameter).then_some(value))
+        });
+        match given {
+            Some(Value::Dict(data)) => {
+                let cwd = self
+                    .delivery_cwd()
+                    .map_or(Value::None, |cwd| Value::Str(cwd.into()));
+                for (key, value) in [
+                    ("cwd", cwd),
+                    ("project_path", Value::None),
+                    ("tool_input", Value::None),
+                ] {
+                    data.insert(Value::Str(key.into()), value)
+                        .map_err(|_| HelperError::Exception)?;
+                }
+            }
+            // `event_data or {}`: only an empty value stands for an empty dict.
+            Some(data) if matches_paths && truthy(data) => return Err(HelperError::Exception),
+            _ => {}
+        }
+        match name {
+            CHECKOUT_WRITE_PATHS_MATCH => {
+                helpers::call_checkout_write_paths_match(self, project_id, None, &args)
+            }
+            NAVIGATION_REQUIRES_INDEX => {
+                helpers::navigation::navigation_requires_index(self, variables, &args)
+            }
+            _ => Err(HelperError::Exception),
+        }
+    }
 }
 
 /// One event's verified inputs.
@@ -149,6 +225,14 @@ pub enum PassMode {
     BlockEffectsOnly,
 }
 
+/// How far one rule loop goes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LoopScope {
+    pub(super) mode: PassMode,
+    /// When false, the first blocking rule ends the loop.
+    pub(super) aggregate_blocks: bool,
+}
+
 /// The compiled-rule cache and the pass over it.
 pub struct PassDriver {
     rules: CompiledRules,
@@ -184,10 +268,15 @@ impl PassDriver {
             data: &data,
             ..*input
         };
-        self.evaluate_normalized(source, input, reads, PassMode::Full, None)
+        let scope = LoopScope {
+            mode: PassMode::Full,
+            aggregate_blocks: true,
+        };
+        self.evaluate_normalized(source, input, &Map::new(), reads, scope, None)
             .await
     }
 
+    /// `facts` answer bare names ahead of the variables, the writes of earlier rules included.
     pub(super) async fn evaluate_normalized<
         S: CompiledRuleSource,
         B: NodeCheckoutBackend + Send,
@@ -195,20 +284,23 @@ impl PassDriver {
         &self,
         source: &S,
         input: &PassInput<'_>,
+        facts: &Map<String, Json>,
         reads: &mut CheckoutReads<'_, B>,
-        mode: PassMode,
+        scope: LoopScope,
         mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
         let load = self.load(source, input.event, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
             input,
+            facts,
             reads,
-            mode,
+            mode: scope.mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
+            proxy_hooks: Vec::new(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -219,6 +311,10 @@ impl PassDriver {
             {
                 matched.push(rule.id);
             }
+            // evaluation.py:831-835.
+            if !scope.aggregate_blocks && !gates.is_empty() {
+                break;
+            }
         }
         Ok(run.finish(gates, matched))
     }
@@ -227,12 +323,14 @@ impl PassDriver {
 pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
     rules: &'p CompiledRules,
     input: &'p PassInput<'i>,
+    facts: &'p Map<String, Json>,
     reads: &'p mut CheckoutReads<'c, B>,
     mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
+    pub(super) proxy_hooks: Vec<DeferredProxyHook>,
 }
 
 impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
@@ -334,7 +432,7 @@ impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
             audit_order: matched.clone(),
             matched,
             eager_changes: self.eager_changes,
-            proxy_hooks: Vec::new(),
+            proxy_hooks: self.proxy_hooks,
             gates,
         }
     }
@@ -419,6 +517,7 @@ impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
     fn scope(&mut self) -> PassScope<'_, 'i, 'c, B> {
         PassScope {
             input: self.input,
+            facts: self.facts,
             variables: &self.variables,
             reads: self.reads,
         }
@@ -430,7 +529,7 @@ impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
         if !source.contains("{{") && !source.contains("{%") {
             return Ok(source.to_owned());
         }
-        let context = context_map(self.input, &self.variables);
+        let context = context_map(self.input, self.facts, &self.variables);
         let templates = self.rules.shared_templates();
         match templates
             .render_rule_with_scope(source, context, &mut self.scope())
@@ -461,22 +560,55 @@ fn combined_condition(rule: Option<&str>, effect: Option<&str>) -> Option<Json> 
     }
 }
 
-/// The names a condition or template reads: the variables flattened, then `variables`,
-/// `event`, `tool_input`, `source` and `project`.
-fn context_map(input: &PassInput<'_>, variables: &Map<String, Json>) -> Map<String, Json> {
+/// The names a condition or template reads: the variables flattened, then the facts, then the
+/// owed variables, then `variables`, `event`, `tool_input`, `source` and `project`. No variable
+/// answers for a fact.
+fn context_map(
+    input: &PassInput<'_>,
+    facts: &Map<String, Json>,
+    variables: &Map<String, Json>,
+) -> Map<String, Json> {
     let mut context = variables.clone();
+    context.retain(|name, _| !is_fact_name(name));
+    context.extend(
+        facts
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone())),
+    );
+    context.extend(owed_variables());
     for name in ["variables", "event", "tool_input", "source", "project"] {
         context.insert(
             name.to_owned(),
-            named(input, variables, name).unwrap_or(Json::Null),
+            named(input, facts, variables, name).unwrap_or(Json::Null),
         );
     }
     context
 }
 
-fn named(input: &PassInput<'_>, variables: &Map<String, Json>, name: &str) -> Option<Json> {
+fn owed_variables() -> impl Iterator<Item = (String, Json)> {
+    OWED_VARIABLES
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.into()))
+}
+
+/// One name of [`context_map`].
+fn named(
+    input: &PassInput<'_>,
+    facts: &Map<String, Json>,
+    variables: &Map<String, Json>,
+    name: &str,
+) -> Option<Json> {
+    if let Some((_, value)) = OWED_VARIABLES.iter().find(|(owed, _)| *owed == name) {
+        return Some((*value).into());
+    }
     Some(match name {
-        "variables" => Json::Object(variables.clone()),
+        "variables" => Json::Object(
+            variables
+                .clone()
+                .into_iter()
+                .chain(owed_variables())
+                .collect(),
+        ),
         "event" => json!({
             "event_type": input.event.as_str(),
             "data": input.data,
@@ -490,12 +622,17 @@ fn named(input: &PassInput<'_>, variables: &Map<String, Json>, name: &str) -> Op
         ),
         "source" => Json::Null,
         "project" => variables.get("project").cloned().unwrap_or(Json::Null),
-        other => variables.get(other)?.clone(),
+        other => match facts.get(other) {
+            Some(fact) => fact.clone(),
+            None if is_fact_name(other) => return None,
+            None => variables.get(other)?.clone(),
+        },
     })
 }
 
 struct PassScope<'s, 'i, 'c, B: NodeCheckoutBackend> {
     input: &'s PassInput<'i>,
+    facts: &'s Map<String, Json>,
     variables: &'s Map<String, Json>,
     reads: &'s mut CheckoutReads<'c, B>,
 }
@@ -514,15 +651,16 @@ const MCP_RESULT_HAS: &str = "mcp_result_has";
 const HAS_OPEN_TOOL_ERROR: &str = "has_open_tool_error";
 const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
 const TOOL_CALL_FAILED: &str = "tool_call_failed";
+const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
 impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
-        let json = named(self.input, self.variables, name)?;
+        let json = named(self.input, self.facts, self.variables, name)?;
         Value::from_json(&json).ok()
     }
 
     fn has_function(&self, name: &str) -> bool {
-        name == CHECKOUT_WRITE_PATHS_MATCH || has_helper(self.input.host, name)
+        is_checkout_helper(name) || has_helper(self.input.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
@@ -535,12 +673,18 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
             );
             return Box::pin(async move { result });
         }
+        if name == NAVIGATION_REQUIRES_INDEX {
+            let result =
+                helpers::navigation::navigation_requires_index(self.reads, self.variables, &args);
+            return Box::pin(async move { result });
+        }
         let context = HelperContext {
             variables: self.variables,
             data: self.input.data,
             metadata: self.input.metadata,
             tool_input: super::selection::tool_input(self.input.data),
             project_path: self.input.project_path,
+            facts: Some(self.facts),
         };
         call_helper(
             self.input.host,
@@ -549,6 +693,16 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
             name,
             args,
         )
+    }
+}
+
+/// The fact a wait helper answers from (`src/gobby/workflows/engine/templating.py:95-99`).
+fn wait_fact(helper: &str) -> Option<&'static str> {
+    match helper {
+        "has_active_agent_wait" => Some("_has_active_agent_wait"),
+        "has_active_coordination_wait" => Some("_has_active_coordination_wait"),
+        "has_durable_stop_wait" => Some("_has_durable_stop_wait"),
+        _ => None,
     }
 }
 
@@ -568,6 +722,7 @@ pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
         || name == HAS_OPEN_TOOL_ERROR
         || name == TOOL_CALL_SUCCEEDED
         || name == TOOL_CALL_FAILED
+        || wait_fact(name).is_some()
         || host.has_function(name)
 }
 
@@ -578,6 +733,10 @@ pub(super) fn call_helper<'a>(
     name: &'a str,
     args: Args,
 ) -> HelperFuture<'a> {
+    if let Some(fact) = wait_fact(name) {
+        let result = helpers::wait_holds(context.facts, fact, &args);
+        return Box::pin(async move { result });
+    }
     let result = match name {
         IS_OPERATOR_TOOL => tool_classes.call(&args),
         SKILL_LOADED => helpers::skill_loaded(context.variables, &args),

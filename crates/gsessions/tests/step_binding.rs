@@ -8,7 +8,9 @@ use std::sync::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::Pool;
-use gobby_sessions::step_instances::{BindingCheck, active_step_instance, release_lost_binding};
+use gobby_sessions::step_instances::{
+    BindingCheck, active_step_instance, release_lost_binding, save_step_variables,
+};
 use gobby_sessions::variables::StepInstanceMutation;
 use serde_json::{Map, Value, json};
 use tracing::{
@@ -18,6 +20,10 @@ use tracing::{
 use uuid::Uuid;
 
 use support::{PROJECT, SESSION, with_session};
+
+/// A body that is valid under the name its row gives it.
+const VALID_DEFINITION: &str =
+    r#"{"prompts": {"agent": "synthetic"}, "workflows": {"rule_selectors": {}}}"#;
 
 const INSTANCE: Uuid = Uuid::from_u128(601);
 const BOUND: Uuid = Uuid::from_u128(602);
@@ -50,8 +56,8 @@ async fn seed(pool: &Pool, assigned: Value, defaults: Value, working: &str) -> R
     client
         .execute(
             "INSERT INTO agent_definitions (id, project_id, name, definition_json)
-         VALUES (gen_random_uuid(), $1, 'fixture-binding', '{}'::jsonb)",
-            &[&PROJECT],
+         VALUES (gen_random_uuid(), $1, 'fixture-binding', $2::text::jsonb)",
+            &[&PROJECT, &VALID_DEFINITION],
         )
         .await?;
     client
@@ -329,6 +335,69 @@ fn rewind_is_inert_without_an_eligible_step_or_visible_binding() -> Result<()> {
     })
 }
 
+/// `src/gobby/workflows/step_instances.py:149-163`, `:209-234`: a refused installed workflow
+/// leaves the snapshot to decide the rewind, and a refused snapshot leaves nothing to rewind.
+#[test]
+fn rewind_reads_only_workflows_the_agent_model_accepts() -> Result<()> {
+    with_session("active", async |pool| {
+        seed(&pool, json!(BOUND), json!({}), "working").await?;
+        let client = pool.get().await?;
+        let refuse = |mut steps: Value| {
+            steps[0]["allowed_tools"] = json!(7);
+            steps
+        };
+        let installed = step_list("bind", "working");
+        let snapshot = step_list("old-bind", "old-work");
+        let rows = [
+            (
+                "refused installed workflow",
+                refuse(installed.clone()),
+                snapshot.clone(),
+                "old-work",
+            ),
+            ("refused snapshot", installed, refuse(snapshot), "working"),
+        ];
+        let mut answers = Vec::new();
+        for (name, installed, snapshot, step) in rows {
+            client
+                .execute(
+                    "UPDATE agent_step_workflows SET steps_json = $1",
+                    &[&installed],
+                )
+                .await?;
+            client
+                .execute(
+                    "UPDATE agent_step_instances SET snapshot_json = $1, current_step = $2,
+                         variables = $3 WHERE session_id = $4",
+                    &[
+                        &json!({"steps": snapshot}),
+                        &step,
+                        &json!({"assigned_task_id": BOUND}),
+                        &SESSION,
+                    ],
+                )
+                .await?;
+            let rewound = rewind(&pool, json!({}), BindingCheck::Authoritative).await?;
+            let current: String = client
+                .query_one(
+                    "SELECT current_step FROM agent_step_instances WHERE session_id = $1",
+                    &[&SESSION],
+                )
+                .await?
+                .try_get(0)?;
+            answers.push((name, rewound, current));
+        }
+        assert_eq!(
+            answers,
+            [
+                ("refused installed workflow", true, "old-bind".to_owned()),
+                ("refused snapshot", false, "working".to_owned()),
+            ]
+        );
+        Ok(())
+    })
+}
+
 #[derive(Clone, Default)]
 struct StepWarnings(Arc<AtomicUsize>);
 
@@ -350,6 +419,46 @@ impl Subscriber for StepWarnings {
     fn record_follows_from(&self, _: &Id, _: &Id) {}
     fn enter(&self, _: &Id) {}
     fn exit(&self, _: &Id) {}
+}
+
+/// `src/gobby/workflows/step_instances.py`, `_update_mutable`: the map is replaced, so a key left
+/// out of it is gone. Every other column keeps its value.
+#[test]
+fn saved_step_variables_replace_the_map_and_keep_the_other_columns() -> Result<()> {
+    with_session("active", async |pool| {
+        seed(&pool, json!(BOUND), json!({"hue": "red"}), "working").await?;
+        let client = pool.get().await?;
+        let stored = async || -> Result<(Value, Value, DateTime<Utc>)> {
+            let row = client
+                .query_one(
+                    "SELECT variables, to_jsonb(i) - 'variables' - 'updated_at', updated_at
+                     FROM agent_step_instances i WHERE session_id = $1",
+                    &[&SESSION],
+                )
+                .await?;
+            Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+        };
+        let save = async |session_id: Uuid, variables: Value| -> Result<bool> {
+            let variables = variables.as_object().unwrap();
+            let lock = StepInstanceMutation::new(session_id);
+            Ok(pool
+                .transaction(Some(&lock), async |txn| {
+                    save_step_variables(txn, session_id, variables).await
+                })
+                .await?)
+        };
+
+        let (_, columns, seeded_at) = stored().await?;
+        let replacement = json!({"keep": "changed", "added": {"count": 1}});
+        assert!(save(SESSION, replacement.clone()).await?);
+        let (variables, kept, saved_at) = stored().await?;
+        assert_eq!((variables, kept), (replacement.clone(), columns));
+        assert!(saved_at > seeded_at);
+
+        assert!(!save(OTHER_SESSION, json!({})).await?);
+        assert_eq!(stored().await?.0, replacement);
+        Ok(())
+    })
 }
 
 #[test]

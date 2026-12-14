@@ -1,0 +1,734 @@
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::HookFactReads;
+use anyhow::Result;
+use gobby_core::git_child::{GitChildError, GitExit, run_git};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use gobby_workflows::engine::FactReads;
+use gobby_workflows::engine::observers::Read;
+use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
+use uuid::Uuid;
+
+const PROJECT: Uuid = Uuid::from_u128(101);
+const OTHER_PROJECT: Uuid = Uuid::from_u128(102);
+const MACHINE: Uuid = Uuid::from_u128(201);
+const SESSION: Uuid = Uuid::from_u128(301);
+const REMOTE: Uuid = Uuid::from_u128(202);
+const BUDGET: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct UnreachableNode;
+
+impl NodeCheckoutBackend for UnreachableNode {
+    fn read(&mut self, machine: Uuid, _request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        assert_eq!(machine, REMOTE);
+        Err(NodeReadError::TransportClosed)
+    }
+}
+
+fn pool(url: &str) -> Result<Arc<Pool>> {
+    Ok(Arc::new(Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-hook-fact-reads-test".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?))
+}
+
+fn host(pool: Arc<Pool>, scope: EpochScope, deadline: Instant) -> HookFactReads<UnreachableNode> {
+    HookFactReads::new(
+        pool,
+        scope,
+        PROJECT,
+        SESSION,
+        Some(MACHINE),
+        deadline,
+        || UnreachableNode,
+    )
+}
+
+fn checkout_command(path: &Path, args: &[&str]) -> Result<()> {
+    let args: Vec<_> = args.iter().copied().map(OsString::from).collect();
+    let output = run_git(path, &args, None, BUDGET)?;
+    anyhow::ensure!(output.status == GitExit::Code(0), "fixture Git: {output:?}");
+    Ok(())
+}
+
+async fn checkout_database() -> Result<(RunDatabase, Arc<Pool>)> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = tokio::task::spawn_blocking(move || {
+        let identity = schema_identity();
+        start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )
+    })
+    .await??;
+    let pool = pool(database.url())?;
+    pool.get().await?.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash) VALUES
+             ('00000000-0000-0000-0000-000000000001', 'fact-reads@example.test', 'Fixture', 'fixture');
+         INSERT INTO machines (id, hostname, owner_user_id) VALUES
+             ('{MACHINE}', 'fact-local', '00000000-0000-0000-0000-000000000001'),
+             ('{REMOTE}', 'fact-remote', '00000000-0000-0000-0000-000000000001');
+         INSERT INTO projects (id, name) VALUES
+             ('{PROJECT}', 'fact-home'), ('{OTHER_PROJECT}', 'fact-away');
+         INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+             ('{SESSION}', 'fact-owner', '{MACHINE}', 'codex', '{PROJECT}', 1, 'active');"
+    )).await?;
+    Ok((database, pool))
+}
+
+#[tokio::test]
+async fn checkout_root_uses_the_admitted_origin() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let outside = temp.path().canonicalize()?;
+    let root = outside.join("checkout");
+    std::fs::create_dir(&root)?;
+    checkout_command(&root, &["init", "-b", "main"])?;
+    let file = root.join("file");
+    std::fs::write(&file, "fixture")?;
+    let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+    let deadline = Instant::now() + BUDGET;
+    let reads = host(Arc::clone(&pool), EpochScope::Local, deadline);
+    let remote = host(pool, EpochScope::Remote(REMOTE), deadline);
+    let results = [
+        reads.checkout_root(&root.to_string_lossy()).await,
+        reads.checkout_root(&file.to_string_lossy()).await,
+        reads
+            .checkout_root(&root.join("missing/child").to_string_lossy())
+            .await,
+        reads.checkout_root("relative/path").await,
+        reads.checkout_root(&outside.to_string_lossy()).await,
+        remote.checkout_root(&root.to_string_lossy()).await,
+    ];
+    let expected = Read::Available(root.to_string_lossy().into_owned());
+    assert_eq!(
+        results,
+        [
+            expected.clone(),
+            expected.clone(),
+            expected,
+            Read::Missing,
+            Read::Missing,
+            Read::Unavailable
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn git_keeps_completed_failures_and_honors_the_delivery_deadline() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    checkout_command(&root, &["init", "-b", "main"])?;
+    let file = root.join("file");
+    std::fs::write(&file, "fixture")?;
+    let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+    let deadline = Instant::now() + BUDGET;
+    let reads = host(Arc::clone(&pool), EpochScope::Local, deadline);
+    let remote = host(Arc::clone(&pool), EpochScope::Remote(REMOTE), deadline);
+    let expired = host(pool, EpochScope::Local, Instant::now());
+    let cwd = root.to_string_lossy();
+    let good_args = ["rev-parse", "--is-inside-work-tree"];
+    let success = reads.git(&cwd, &good_args, BUDGET).await;
+    assert!(
+        matches!(&success, Ok(output) if output.status == GitExit::Code(0) && output.stdout == b"true\n"),
+        "{success:?}"
+    );
+    let failure = reads
+        .git(
+            &cwd,
+            &["rev-parse", "--verify", "refs/heads/absent"],
+            BUDGET,
+        )
+        .await;
+    assert!(
+        matches!(&failure, Ok(output) if matches!(output.status, GitExit::Code(code) if code != 0) && !output.stderr.is_empty()),
+        "{failure:?}"
+    );
+    assert_eq!(
+        reads.git(&file.to_string_lossy(), &good_args, BUDGET).await,
+        Err(GitChildError::SpawnFailed)
+    );
+    assert_eq!(
+        remote.git(&cwd, &good_args, BUDGET).await,
+        Err(GitChildError::SpawnFailed)
+    );
+    assert_eq!(
+        expired.git(&cwd, &good_args, BUDGET).await,
+        Err(GitChildError::TimedOut)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn branch_owners_keep_distinct_read_outcomes() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    pool.get().await?.batch_execute(&format!(
+        "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path, agent_session_id, status) VALUES
+             (gen_random_uuid(), '{PROJECT}', '{MACHINE}', 'topic', '/fixture/merged', '{SESSION}', 'merged'),
+             (gen_random_uuid(), '{PROJECT}', '{REMOTE}', 'topic', '/fixture/remote', NULL, 'active'),
+             (gen_random_uuid(), '{OTHER_PROJECT}', '{MACHINE}', 'foreign', '/fixture/foreign', '{SESSION}', 'active');
+         INSERT INTO clones (id, project_id, machine_id, branch_name, clone_path, agent_session_id, status) VALUES
+             (gen_random_uuid(), '{PROJECT}', '{MACHINE}', 'unowned', '/fixture/unowned', NULL, 'active'),
+             (gen_random_uuid(), '{PROJECT}', '{MACHINE}', 'cleanup', '/fixture/cleanup', '{SESSION}', 'cleanup'),
+             (gen_random_uuid(), '{PROJECT}', '{MACHINE}', 'duplicate', '/fixture/duplicate-1', '{SESSION}', 'active'),
+             (gen_random_uuid(), '{PROJECT}', '{MACHINE}', 'duplicate', '/fixture/duplicate-2', '{SESSION}', 'active');"
+    )).await?;
+    let deadline = Instant::now() + BUDGET;
+    let reads = host(Arc::clone(&pool), EpochScope::Local, deadline);
+    let remote = host(pool, EpochScope::Remote(REMOTE), deadline);
+    let project = PROJECT.to_string();
+    let results = [
+        reads.worktree_branch_owner(&project, "topic").await,
+        remote.worktree_branch_owner(&project, "topic").await,
+        reads.worktree_branch_owner(&project, "foreign").await,
+        reads
+            .worktree_branch_owner(&OTHER_PROJECT.to_string(), "foreign")
+            .await,
+        reads.clone_branch_owner(&project, "unowned").await,
+        reads.clone_branch_owner(&project, "cleanup").await,
+        reads.clone_branch_owner(&project, "duplicate").await,
+    ];
+    assert_eq!(
+        results,
+        [
+            Read::Available(Some(SESSION.to_string())),
+            Read::Available(None),
+            Read::Missing,
+            Read::Unavailable,
+            Read::Available(None),
+            Read::Missing,
+            Read::Unavailable
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn main_checkout_comes_from_the_registered_worktrees_common_directory() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let primary = base.join("primary");
+    let worktree = base.join("worktree");
+    std::fs::create_dir(&primary)?;
+    checkout_command(&primary, &["init", "-b", "main"])?;
+    checkout_command(
+        &primary,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    )?;
+    checkout_command(
+        &primary,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "topic",
+            &worktree.to_string_lossy(),
+        ],
+    )?;
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&MACHINE, &PROJECT, &worktree.to_string_lossy().as_ref()],
+        )
+        .await?;
+    let deadline = Instant::now() + BUDGET;
+    let reads = host(Arc::clone(&pool), EpochScope::Local, deadline);
+    let remote = host(pool, EpochScope::Remote(REMOTE), deadline);
+    let project = PROJECT.to_string();
+    let registered = reads.main_checkout_target(&project).await;
+    let absent = remote.main_checkout_target(&project).await;
+    checkout_command(&primary, &["checkout", "--detach"])?;
+    let detached = reads.main_checkout_target(&project).await;
+    assert_eq!(
+        [registered, absent, detached],
+        [
+            Read::Available((primary.to_string_lossy().into_owned(), "main".into())),
+            Read::Missing,
+            Read::Missing
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_enabled_definition_cannot_supply_a_capability() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1, '{\"_agent_type\": \"invalid-fact-role\"}')",
+            &[&SESSION],
+        )
+        .await?;
+    client.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1, 'invalid-fact-role',
+                 '{\"name\": \"invalid-fact-role\", \"capabilities\": [\"fixture:*\"], \"description\": {}}', true)",
+        &[&PROJECT],
+    ).await?;
+    drop(client);
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    assert_eq!(
+        reads
+            .session_has_capability(&SESSION.to_string(), "fixture:write")
+            .await,
+        Read::Missing
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_wait_counts_only_live_coordination_for_the_admitted_session() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let owner = Uuid::from_u128(302);
+    let terminal_owner = Uuid::from_u128(303);
+    let client = pool.get().await?;
+    // Preserve stale rows to prove the reader filters them independently of the resolver.
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+                 ('{owner}', 'coordination-owner', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active'),
+                 ('{terminal_owner}', 'finished-owner', '{MACHINE}', 'codex', '{PROJECT}', 3, 'completed');
+             INSERT INTO coordination_waits
+                 (id, waiter_session_id, owner_session_id, condition_key, coordination_key, expires_at, outcome)
+             VALUES
+                 ('live', '{SESSION}', '{owner}', 'live', 'live', now() + interval '1 hour', 'waiting'),
+                 ('expired', '{SESSION}', '{owner}', 'expired', 'expired', now() - interval '1 hour', 'waiting'),
+                 ('released', '{SESSION}', '{owner}', 'released', 'released', now() + interval '1 hour', 'released'),
+                 ('finished', '{SESSION}', '{terminal_owner}', 'finished', 'finished', now() + interval '1 hour', 'waiting'),
+                 ('other', '{owner}', '{SESSION}', 'other', 'other', now() + interval '1 hour', 'waiting');"
+        ))
+        .await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let session = SESSION.to_string();
+    let live = reads.active_coordination_wait_count(&session).await;
+    let outside = reads
+        .active_coordination_wait_count(&owner.to_string())
+        .await;
+    client
+        .execute("DELETE FROM coordination_waits WHERE id = 'live'", &[])
+        .await?;
+    let none = reads.active_coordination_wait_count(&session).await;
+    assert_eq!(
+        [live, outside, none],
+        [Read::Available(1), Read::Unavailable, Read::Available(0)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_wait_counts_only_live_agent_subscriptions_for_the_admitted_session() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let parent = Uuid::from_u128(302);
+    let run = Uuid::from_u128(401);
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) VALUES
+                 ('{parent}', 'observer-run-parent', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt)
+             VALUES ('{run}', '{MACHINE}', '{parent}', 'codex', 'running', 'fixture');
+             INSERT INTO completion_subscribers (completion_id, session_id)
+             VALUES ('{run}', '{parent}'), (gen_random_uuid(), '{SESSION}');"
+        ))
+        .await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let session = SESSION.to_string();
+    let unsubscribed = reads.has_active_agent_wait(&session).await;
+    let outside = reads.has_active_agent_wait(&parent.to_string()).await;
+    client
+        .execute(
+            "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+            &[&run, &SESSION],
+        )
+        .await?;
+    let active = reads.has_active_agent_wait(&session).await;
+    client
+        .execute(
+            "UPDATE agent_runs SET status = 'cancelled' WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    let cancelled = reads.has_active_agent_wait(&session).await;
+    client
+        .execute(
+            "UPDATE agent_runs SET terminal_reason = 'daemon_stop' WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    let recoverable = reads.has_active_agent_wait(&session).await;
+    let mut results = vec![unsubscribed, outside, active, cancelled, recoverable];
+    for key in [
+        "daemon_stop_resume_consumed_at",
+        "daemon_stop_orphan_reap_requested_at",
+        "daemon_stop_orphan_reap_started_at",
+        "daemon_stop_orphan_reaped_at",
+    ] {
+        client
+            .execute(
+                "UPDATE agent_runs SET resume_metadata_json = jsonb_build_object($2::text, 'fixture')
+                 WHERE id = $1",
+                &[&run, &key],
+            )
+            .await?;
+        results.push(reads.has_active_agent_wait(&session).await);
+    }
+    assert_eq!(
+        results,
+        [
+            Read::Available(false),
+            Read::Unavailable,
+            Read::Available(true),
+            Read::Available(false),
+            Read::Available(true),
+            Read::Available(false),
+            Read::Available(false),
+            Read::Available(false),
+            Read::Available(false),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_wait_requires_every_resolved_project_task_to_have_a_durable_wait() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let blocked = Uuid::from_u128(401);
+    let escalated = Uuid::from_u128(402);
+    let ordinary = Uuid::from_u128(403);
+    let blank = Uuid::from_u128(404);
+    let foreign = Uuid::from_u128(405);
+    let external = Uuid::from_u128(406);
+    let internal = Uuid::from_u128(407);
+    let closed = Uuid::from_u128(408);
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            "INSERT INTO tasks (id, project_id, seq_num, title, is_escalated, escalation_reason, closed_at, closed_reason)
+             VALUES
+                 ('{blocked}', '{PROJECT}', 13, 'blocked', false, NULL, NULL, NULL),
+                 ('{escalated}', '{PROJECT}', 14, 'escalated', true, ' awaiting review ', NULL, NULL),
+                 ('{ordinary}', '{PROJECT}', 15, 'ordinary', false, 'reason without flag', NULL, NULL),
+                 ('{blank}', '{PROJECT}', 16, 'blank reason', true, E' \\t ', NULL, NULL),
+                 ('{foreign}', '{OTHER_PROJECT}', 14, 'foreign escalation', true, 'awaiting review', NULL, NULL),
+                 ('{external}', '{PROJECT}', 17, 'external dependency', false, NULL, NULL, NULL),
+                 ('{closed}', '{PROJECT}', 18, 'closed dependency', false, NULL, now(), 'fixture closure');
+             INSERT INTO tasks (id, project_id, seq_num, title, parent_task_id)
+             VALUES ('{internal}', '{PROJECT}', 19, 'internal dependency', '{ordinary}');
+             INSERT INTO task_dependencies (task_id, depends_on, dep_type) VALUES
+                 ('{blocked}', '{external}', 'blocks'),
+                 ('{ordinary}', '{internal}', 'blocks'),
+                 ('{ordinary}', '{closed}', 'blocks');"
+        ))
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let escalated = escalated.to_string();
+    let foreign = foreign.to_string();
+    let mut results = Vec::new();
+    for refs in [
+        &["13", escalated.as_str()][..],
+        &["#13"][..],
+        &["#13", "#15"][..],
+        &["#16"][..],
+        &["#14"][..],
+        &[foreign.as_str()][..],
+        &["#999"][..],
+        &[][..],
+    ] {
+        results.push(reads.all_tasks_have_durable_stop_wait(refs).await);
+    }
+    assert_eq!(
+        results,
+        [true, true, false, false, false, false, false, false].map(Read::Available)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+mod ownership {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use gobby_workflows::engine::OwnershipReadError;
+    use gobby_workflows::seams::{CheckoutFacts, PathFact, PathKind};
+
+    use super::*;
+
+    const REMOTE_CHECKOUT: &str = "/fixture/node-checkout";
+    const HELLO_BLOB: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
+
+    struct OwnershipNode;
+
+    impl NodeCheckoutBackend for OwnershipNode {
+        fn read(
+            &mut self,
+            machine: Uuid,
+            request: NodeRequest,
+        ) -> Result<NodeReply, NodeReadError> {
+            assert_eq!(machine, REMOTE);
+            let NodeRequest::Files {
+                paths, read_limit, ..
+            } = request
+            else {
+                return Err(NodeReadError::TransportClosed);
+            };
+            let files = paths
+                .into_iter()
+                .map(|path| {
+                    let name = path.rsplit('/').next().unwrap_or_default();
+                    let (kind, content, truncated) = match name {
+                        "fixture.txt" => (PathKind::File, Some(b"hello\n".to_vec()), false),
+                        "partial.txt" => (PathKind::File, Some(b"hello".to_vec()), true),
+                        "unreadable.txt" => (PathKind::File, None, false),
+                        "nested" => (PathKind::Dir, None, false),
+                        "dangling" => (PathKind::Other, None, false),
+                        "outside" => (PathKind::Outside, None, false),
+                        _ => (PathKind::Missing, None, false),
+                    };
+                    let resolved = if Path::new(&path).is_absolute() {
+                        path.clone()
+                    } else {
+                        format!("{REMOTE_CHECKOUT}/{path}")
+                    };
+                    let inside = kind != PathKind::Outside;
+                    PathFact {
+                        path,
+                        resolved,
+                        kind,
+                        checkout_root: inside.then(|| REMOTE_CHECKOUT.into()),
+                        git_common_dir: inside.then(|| format!("{REMOTE_CHECKOUT}/.git")),
+                        project_root: inside.then(|| REMOTE_CHECKOUT.into()),
+                        project_id: inside.then(|| PROJECT.to_string()),
+                        data: read_limit.and(content),
+                        truncated: read_limit.is_some() && truncated,
+                    }
+                })
+                .collect();
+            Ok(NodeReply::Files(CheckoutFacts {
+                root: REMOTE_CHECKOUT.into(),
+                project_id: PROJECT.to_string(),
+                home: "/fixture".into(),
+                temp_dir: "/tmp".into(),
+                files,
+            }))
+        }
+    }
+
+    fn ownership_node_host(pool: Arc<Pool>, deadline: Instant) -> HookFactReads<OwnershipNode> {
+        HookFactReads::new(
+            pool,
+            EpochScope::Remote(REMOTE),
+            PROJECT,
+            SESSION,
+            Some(MACHINE),
+            deadline,
+            || OwnershipNode,
+        )
+    }
+
+    fn ownership_checkout(root: &Path) -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        std::fs::create_dir_all(root.join(".gobby"))?;
+        std::fs::write(
+            root.join(".gobby/project.json"),
+            serde_json::json!({"id": PROJECT}).to_string(),
+        )?;
+        checkout_command(root, &["init", "-b", "main"])?;
+        std::fs::write(root.join("fixture.txt"), b"hello\n")?;
+        std::fs::create_dir(root.join("nested"))?;
+        symlink("missing-target", root.join("dangling"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_path_kinds_are_ordered_and_admitted_on_each_origin() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let root = parent.join("checkout");
+        ownership_checkout(&root)?;
+        let outside = parent.join("outside");
+        std::fs::write(&outside, "fixture")?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = ownership_node_host(pool, deadline);
+        let [file, dir, link, absent] = ["fixture.txt", "nested", "dangling", "missing"];
+        let local = local
+            .path_kinds(
+                Some(&root.to_string_lossy()),
+                &[file, dir, link, absent, &outside.to_string_lossy(), file],
+            )
+            .await;
+        let remote = remote
+            .path_kinds(
+                Some(REMOTE_CHECKOUT),
+                &[file, dir, link, absent, "/fixture/outside", file],
+            )
+            .await;
+        let expected = [
+            PathKind::File,
+            PathKind::Dir,
+            PathKind::Other,
+            PathKind::Missing,
+            PathKind::Outside,
+            PathKind::File,
+        ];
+        assert!(
+            matches!(&local, Ok(kinds) if kinds == &expected)
+                && matches!(&remote, Ok(kinds) if kinds == &expected),
+            "expected {expected:?}, local {local:?}, remote {remote:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_fingerprints_distinguish_absent_unreadable_and_truncated_paths() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        ownership_checkout(&root)?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = ownership_node_host(pool, deadline);
+        let paths = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let local = local
+            .file_fingerprints(
+                &root.to_string_lossy(),
+                &paths(&["fixture.txt", "dangling", "missing", "nested"]),
+            )
+            .await;
+        let remote = remote
+            .file_fingerprints(
+                REMOTE_CHECKOUT,
+                &paths(&["fixture.txt", "missing", "partial.txt", "unreadable.txt"]),
+            )
+            .await;
+        let hash = |hash: &str| Read::Available(Some(hash.to_owned()));
+        assert_eq!(
+            [local, remote],
+            [
+                BTreeMap::from([
+                    ("fixture.txt".into(), hash(HELLO_BLOB)),
+                    (
+                        "dangling".into(),
+                        hash("2050c51309015cf65b86e480b4d354ff82237eb7")
+                    ),
+                    ("missing".into(), Read::Available(None)),
+                    ("nested".into(), Read::Unavailable),
+                ]),
+                BTreeMap::from([
+                    ("fixture.txt".into(), hash(HELLO_BLOB)),
+                    ("missing".into(), Read::Available(None)),
+                    ("partial.txt".into(), Read::Unavailable),
+                    ("unreadable.txt".into(), Read::Unavailable),
+                ]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_operation_identity_tracks_marker_precedence_and_incarnation() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        ownership_checkout(&root)?;
+        let git = root.join(".git");
+        std::fs::write(git.join("REBASE_HEAD"), "not an operation marker\n")?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = ownership_node_host(pool, deadline);
+        let root = root.to_string_lossy();
+        let none = local.operation_identity(&root).await;
+        let remote = remote.operation_identity(REMOTE_CHECKOUT).await;
+        let merge = git.join("MERGE_HEAD");
+        std::fs::write(git.join("REVERT_HEAD"), "lower priority\n")?;
+        std::fs::write(&merge, "merge marker\n")?;
+        let expected_identity = |path: &Path| -> Result<serde_json::Value> {
+            let metadata = std::fs::metadata(path)?;
+            Ok(serde_json::json!([
+                path,
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
+                "merge marker\n",
+            ]))
+        };
+        let first_expected = expected_identity(&merge)?;
+        let first = local.operation_identity(&root).await;
+        let replacement = git.join("replacement");
+        std::fs::write(&replacement, "merge marker\n")?;
+        std::fs::rename(&replacement, &merge)?;
+        let second_expected = expected_identity(&merge)?;
+        let second = local.operation_identity(&root).await;
+        let decode = |read: Result<Option<String>, OwnershipReadError>| {
+            read.ok()
+                .flatten()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        };
+        assert_eq!(
+            (
+                matches!(none, Ok(None)),
+                matches!(remote, Err(OwnershipReadError::Unavailable(_))),
+                decode(first),
+                decode(second),
+                first_expected == second_expected,
+            ),
+            (
+                true,
+                true,
+                Some(first_expected),
+                Some(second_expected),
+                false
+            )
+        );
+        Ok(())
+    }
+}

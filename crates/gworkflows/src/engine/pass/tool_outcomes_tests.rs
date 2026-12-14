@@ -68,6 +68,16 @@ pub(super) async fn evaluate(
     metadata: &Map<String, Json>,
     variables: &Map<String, Json>,
 ) -> Result<Value, ConditionError> {
+    evaluate_with_facts(expression, data, metadata, &Map::new(), variables).await
+}
+
+pub(super) async fn evaluate_with_facts(
+    expression: &str,
+    data: &Map<String, Json>,
+    metadata: &Map<String, Json>,
+    facts: &Map<String, Json>,
+    variables: &Map<String, Json>,
+) -> Result<Value, ConditionError> {
     let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let empty = Map::new();
     let input = PassInput {
@@ -88,6 +98,7 @@ pub(super) async fn evaluate(
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let mut scope = PassScope {
         input: &input,
+        facts,
         variables,
         reads: &mut reads,
     };

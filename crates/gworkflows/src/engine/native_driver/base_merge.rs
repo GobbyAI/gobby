@@ -1,6 +1,6 @@
-//! Prove a structured write belongs to a registered, conflicted base merge.
+//! Prove a structured write or a git step belongs to a registered base merge.
 //!
-//! The check reads the prepared event. For a patch or a change list, every file the input names
+//! The checks read the prepared event. For a patch or a change list, every file the input names
 //! must be conflicted, and a path sent beside it must be one of those files. Input that cannot
 //! be read in full is refused.
 
@@ -11,11 +11,15 @@ use std::time::Instant;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::super::git_lone_command::{GitOperation, lone_git_command};
 use super::{CheckoutReads, DeliveryNode, DriverStore, checkout_git, checkout_revision};
 use crate::event::{HookEvent, HookEventType};
 use crate::normalize::pyre::{py_splitlines, py_strip};
 use crate::normalize::{compact_tool_name, original_tool_input_paths, tool_input_error};
 
+/// The adapter's metadata mark for a shell call whose directory it cannot prove.
+const UNPROVEN_SHELL_CWD: &str = "_native_shell_cwd_unproven";
+const COMMAND_FIELDS: [&str; 3] = ["command", "cmd", "CommandLine"];
 const PATCH_TEXT_FIELDS: [&str; 4] = ["patch", "content", "text", "diff"];
 const PATCH_PATH_HEADERS: [&str; 4] = [
     "*** Add File: ",
@@ -46,7 +50,7 @@ pub(super) async fn conflicted_write(
     }
     let input = data.get("tool_input")?;
     let input_fields = input.as_object()?;
-    if ["command", "cmd", "CommandLine"]
+    if COMMAND_FIELDS
         .iter()
         .any(|key| data.contains_key(*key) || input_fields.contains_key(*key))
     {
@@ -63,41 +67,13 @@ pub(super) async fn conflicted_write(
         return None;
     }
 
-    let branches = store
-        .base_merge_branches(session_id, project_id, &root)
-        .await?;
-    let integration = branch_revision(&branches.integration)?;
-    let landing = branch_revision(&branches.landing)?;
+    let branches = branch_revisions(store, session_id, project_id, &root).await?;
     let merge_head = checkout_revision(checkout, &root, "MERGE_HEAD", deadline)?;
-    let integration_tip = checkout_revision(checkout, &root, &integration, deadline)?;
-    let landing_tip = checkout_revision(checkout, &root, &landing, deadline)?;
-    if merge_head != integration_tip && merge_head != landing_tip {
-        return None;
-    }
+    is_branch_tip(checkout, &root, &branches, &merge_head, deadline)?;
 
-    let output = checkout_git(
-        checkout,
-        &root,
-        ["diff", "-z", "--name-only", "--diff-filter=U"],
-        deadline,
-    )?;
-    let conflicted: HashSet<&str> = std::str::from_utf8(&output)
-        .ok()?
-        .strip_suffix('\0')?
-        .split_terminator('\0')
-        .filter(|path| !path.is_empty())
-        .collect();
-    let mut conflicted_file = |path: &str| {
-        let resolved = checkout.resolve_tool_path(path, Some(cwd)).ok().flatten()?;
-        let relative = resolved.strip_prefix(&root).ok()?;
-        if !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return None;
-        }
-        conflicted.get(relative.to_str()?).copied()
-    };
+    let conflicted = conflicted_paths(checkout, &root, deadline)?;
+    let mut conflicted_file =
+        |path: &str| conflicted_file(checkout, &root, &conflicted, path, Some(cwd));
     let targets: HashSet<&str> = targets
         .into_iter()
         .map(&mut conflicted_file)
@@ -107,6 +83,195 @@ pub(super) async fn conflicted_write(
             conflicted_file(path).is_some_and(|file| targets.is_empty() || targets.contains(file))
         })
         .then_some(())
+}
+
+/// Prove a shell call is one git step of a registered base merge: it starts the merge, or
+/// stages, completes or aborts the one in progress. Preparation overwrites a command text sent
+/// beside the input, so `sent` is the event data before it. The checkout is read only for a
+/// command in the closed grammar.
+pub(super) async fn git_step(
+    store: &impl DriverStore,
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    event: &HookEvent,
+    sent: &Map<String, Value>,
+    session_id: Uuid,
+    project_id: Uuid,
+    deadline: Instant,
+) -> Option<()> {
+    let data = &event.data;
+    if event.event_type != HookEventType::BeforeTool
+        || data.get("tool_name").and_then(Value::as_str) != Some("Bash")
+        || tool_input_error(data).is_some()
+        || event.metadata.contains_key(UNPROVEN_SHELL_CWD)
+    {
+        return None;
+    }
+    let input = data.get("tool_input")?.as_object()?;
+    let command = input.get("command")?.as_str()?;
+    if COMMAND_FIELDS
+        .iter()
+        .flat_map(|key| [sent.get(*key), input.get(*key)])
+        .flatten()
+        .any(|text| text.as_str() != Some(command))
+    {
+        return None;
+    }
+    let call = lone_git_command(command)?;
+
+    let cwd = Path::new(event.cwd.as_deref()?);
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let target = Path::new(call.target.unwrap_or("."));
+    let mut resolve = |path: &Path| {
+        checkout
+            .resolve_tool_path(path.to_str()?, Some(cwd))
+            .ok()
+            .flatten()
+    };
+    // The call's own directory never selects the checkout: it must be the event's.
+    if !target.is_absolute() {
+        let event_directory = resolve(cwd)?;
+        for key in ["workdir", "cwd", "Cwd"] {
+            if let Some(directory) = input.get(key)
+                && resolve(Path::new(literal_path(directory.as_str()?)?))? != event_directory
+            {
+                return None;
+            }
+        }
+    }
+    let anchor = resolve(&cwd.join(target))?;
+    let root = checkout.checkout_root(&anchor).ok()??;
+    if !root.is_absolute() {
+        return None;
+    }
+
+    let branches = branch_revisions(store, session_id, project_id, &root).await?;
+    let Some(merge_head) = checkout_revision(checkout, &root, "MERGE_HEAD", deadline) else {
+        let GitOperation::Merge(reference) = call.operation else {
+            return None;
+        };
+        // This name can stand for several commits, and a revision read answers for one.
+        if reference == "FETCH_HEAD" {
+            return None;
+        }
+        let commit = format!("{reference}^{{commit}}");
+        let commit = checkout_revision(checkout, &root, &commit, deadline)?;
+        is_branch_tip(checkout, &root, &branches, &commit, deadline)?;
+        let status = ["status", "--porcelain", "--untracked-files=no"];
+        let status = checkout_git(checkout, &root, status, deadline)?;
+        return status.trim_ascii().is_empty().then_some(());
+    };
+    is_branch_tip(checkout, &root, &branches, &merge_head, deadline)?;
+    match call.operation {
+        GitOperation::Merge(_) => None,
+        GitOperation::MergeAbort => Some(()),
+        GitOperation::MergeContinue | GitOperation::Commit => {
+            let base = ["merge-base", "HEAD", &merge_head];
+            let base = checkout_git(checkout, &root, base, deadline)?;
+            let base = std::str::from_utf8(&base).ok()?.trim();
+            // Without rename detection both paths of a rename are listed.
+            let incoming = [
+                "diff",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                base,
+                &merge_head,
+            ];
+            let incoming = listed_paths(checkout, &root, incoming, deadline)?;
+            let staged = ["diff", "-z", "--name-only", "--no-renames", "--cached"];
+            let staged = listed_paths(checkout, &root, staged, deadline)?;
+            staged.is_subset(&incoming).then_some(())
+        }
+        GitOperation::Add(operands) => {
+            let conflicted = conflicted_paths(checkout, &root, deadline)?;
+            operands
+                .split(' ')
+                .all(|operand| {
+                    anchor.join(operand).to_str().is_some_and(|path| {
+                        conflicted_file(checkout, &root, &conflicted, path, None).is_some()
+                    })
+                })
+                .then_some(())
+        }
+    }
+}
+
+/// The two branches this session may merge into the checkout, as revisions.
+async fn branch_revisions(
+    store: &impl DriverStore,
+    session_id: Uuid,
+    project_id: Uuid,
+    root: &Path,
+) -> Option<[String; 2]> {
+    let branches = store
+        .base_merge_branches(session_id, project_id, root)
+        .await?;
+    Some([
+        branch_revision(&branches.integration)?,
+        branch_revision(&branches.landing)?,
+    ])
+}
+
+/// Both branches must resolve, and one of them must be at `commit`.
+fn is_branch_tip(
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    root: &Path,
+    [integration, landing]: &[String; 2],
+    commit: &str,
+    deadline: Instant,
+) -> Option<()> {
+    let integration = checkout_revision(checkout, root, integration, deadline)?;
+    let landing = checkout_revision(checkout, root, landing, deadline)?;
+    (commit == integration || commit == landing).then_some(())
+}
+
+/// The paths one NUL-separated `git diff` lists, from the checkout root.
+fn listed_paths<const N: usize>(
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    root: &Path,
+    args: [&str; N],
+    deadline: Instant,
+) -> Option<HashSet<String>> {
+    let output = checkout_git(checkout, root, args, deadline)?;
+    let listed = std::str::from_utf8(&output).ok()?;
+    (listed.is_empty() || listed.ends_with('\0')).then(|| {
+        listed
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+/// The paths the merge in progress left conflicted; `None` when there are none.
+fn conflicted_paths(
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    root: &Path,
+    deadline: Instant,
+) -> Option<HashSet<String>> {
+    let args = ["diff", "-z", "--name-only", "--diff-filter=U"];
+    listed_paths(checkout, root, args, deadline).filter(|paths| !paths.is_empty())
+}
+
+/// The conflicted path that `path` names.
+fn conflicted_file<'c>(
+    checkout: &mut CheckoutReads<'_, DeliveryNode>,
+    root: &Path,
+    conflicted: &'c HashSet<String>,
+    path: &str,
+    cwd: Option<&Path>,
+) -> Option<&'c str> {
+    let resolved = checkout.resolve_tool_path(path, cwd).ok().flatten()?;
+    let relative = resolved.strip_prefix(root).ok()?;
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    conflicted.get(relative.to_str()?).map(String::as_str)
 }
 
 /// The files a patch or a change list names; empty only when the input holds neither. `None`
@@ -214,7 +379,7 @@ fn change_targets<'a>(change: &'a Map<String, Value>, targets: &mut Vec<&'a str>
 }
 
 /// A path that the tool and the checkout read the same way. The checkout would expand a leading
-/// `~`, which a patch takes literally.
+/// `~`, which a patch takes literally and a shell tool's directory may.
 fn literal_path(path: &str) -> Option<&str> {
     (!path.is_empty()
         && !path.starts_with('~')

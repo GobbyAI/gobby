@@ -606,3 +606,44 @@ async fn instruction_queue_uses_ledgers_updated_in_the_same_pass() {
         )
     );
 }
+
+#[tokio::test]
+async fn navigation_conditions_see_an_earlier_set_variable_effect() {
+    let dir = tempfile::tempdir().expect("temporary checkout");
+    let root = dir.path().canonicalize().expect("absolute checkout path");
+    let source = root.join("source.rs");
+    std::fs::write(&source, "fn fixture() {}\n").expect("fixture source file");
+    let variables = map(json!({
+        "turn_written_paths": [],
+        "fixture_data": {
+            "canonical_code_navigation_action": "read",
+            "canonical_file_paths": [source],
+            "cwd": root,
+        },
+    }));
+    let rules = vec![
+        skill_rule(
+            1,
+            Some("navigation_requires_index(variables.fixture_data)"),
+            json!([{ "type": "set_variable", "variable": "before_write", "value": true }]),
+        ),
+        skill_rule(
+            2,
+            None,
+            json!([{ "type": "set_variable", "variable": "turn_written_paths", "value": ["source.rs"] }]),
+        ),
+        skill_rule(
+            3,
+            Some("not navigation_requires_index(variables.fixture_data)"),
+            json!([{ "type": "set_variable", "variable": "after_write", "value": true }]),
+        ),
+    ];
+    let outcome = skill_pass(rules, &variables).await;
+    assert_eq!(
+        (
+            outcome.eager_changes.get("before_write"),
+            outcome.eager_changes.get("after_write"),
+        ),
+        (Some(&Value::Bool(true)), Some(&Value::Bool(true))),
+    );
+}

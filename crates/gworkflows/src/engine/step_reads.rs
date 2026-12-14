@@ -1,13 +1,14 @@
 //! The stored state the step tool check is judged on, read in the caller's transaction.
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
+use gobby_sessions::model::isoformat;
 use gobby_sessions::step_instances::stored_step_policy;
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference_with};
-use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::denial_count::CountedRun;
 use super::driver::DriverError;
 use super::lifecycle::read_error;
 use super::step_tools::{ActiveStep, BoundTask, StepRules, ToolList};
@@ -75,53 +76,6 @@ impl From<Step> for StepRules {
     }
 }
 
-/// The step workflow of a definition that is valid as a whole.
-fn validated(definition: Value) -> Option<Workflow> {
-    let body = AgentDefinitionBody::validate(definition, InputMode::IgnoreExtras).ok()?;
-    Workflow::deserialize(&body.normalized()["step_workflow"]).ok()
-}
-
-/// A snapshot is stored without its definition, so a minimal one holds it. Like the
-/// gobby-sessions reads, this also takes a snapshot stored as JSON text.
-fn snapshot_workflow(stored: Value) -> Option<Workflow> {
-    let stored = match stored {
-        Value::String(text) => serde_json::from_str(&text).ok()?,
-        stored => stored,
-    };
-    validated(json!({
-        "name": "stored",
-        "prompts": {"agent": "stored"},
-        "workflows": {"rule_selectors": {}},
-        "step_workflow": stored,
-    }))
-}
-
-/// The installed workflow under the definition that holds it (`agent_resolver.py:89-150`). The
-/// body's own step fields and an empty `skills` map are dropped first, as Python does when it
-/// reads the row (`src/gobby/storage/definitions/agents.py:124-138`, `:258-268`).
-fn installed_workflow(
-    agent_name: &str,
-    definition: Option<Value>,
-    workflow: Value,
-) -> Option<Workflow> {
-    let Some(Value::Object(mut body)) = definition else {
-        return None;
-    };
-    // The model ignores this key, so it is refused here.
-    if body.contains_key("terminal_backend") {
-        return None;
-    }
-    for field in ["steps", "step_variables", "exit_condition"] {
-        body.remove(field);
-    }
-    if body.get("skills") == Some(&json!({})) {
-        body.remove("skills");
-    }
-    body.entry("name").or_insert_with(|| agent_name.into());
-    body.insert("step_workflow".to_owned(), workflow);
-    validated(Value::Object(body))
-}
-
 /// The step the session's enabled instance is on (`enforcement_checks.py:360-376`). `None` when
 /// the session has no enabled instance, or its instance is on no step. A stored snapshot that
 /// does not validate is `InputUnavailable`, so the caller keeps the seat restricted.
@@ -135,22 +89,22 @@ pub async fn active_step(
     else {
         return Ok(None);
     };
-    let snapshot = snapshot_workflow(stored.snapshot).ok_or(DriverError::InputUnavailable)?;
+    let (snapshot, installed) = stored
+        .validated_workflows(session_id)
+        .ok_or(DriverError::InputUnavailable)?;
     let Some(name) = stored.current_step.filter(|name| !name.is_empty()) else {
         return Ok(None);
     };
-    let installed = stored.installed.and_then(|workflow| {
-        let workflow = installed_workflow(&stored.agent_name, stored.definition, workflow);
-        if workflow.is_none() {
-            tracing::warn!(%session_id, "Ignoring invalid installed agent definition");
-        }
-        workflow
-    });
+    let decode =
+        |workflow| Workflow::deserialize(workflow).map_err(|_| DriverError::InputUnavailable);
     // Only an installed workflow's variables are defaults: the instance took the snapshot's when
     // it was created.
     let (steps, mut variables) = match installed {
-        Some(workflow) => (workflow.steps, workflow.variables),
-        None => (snapshot.steps, Map::new()),
+        Some(workflow) => {
+            let workflow = decode(workflow)?;
+            (workflow.steps, workflow.variables)
+        }
+        None => (decode(snapshot)?.steps, Map::new()),
     };
     variables.extend(stored.variables);
     let rules = steps
@@ -171,6 +125,38 @@ pub async fn bound_task(
     session_id: Uuid,
 ) -> Result<Option<BoundTask>, DriverError> {
     newest_run_task(txn, session_id).await.map_err(read_error)
+}
+
+/// The run whose denials are counted: the newest queued, pending or running agent run that names
+/// the session as its child, with the step its instance is on. `None` without a run or without a
+/// step, and when the instance's stored snapshot does not validate
+/// (`enforcement_checks.py:233-243`, `step_instances.py:164-178`).
+pub async fn counted_run(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<CountedRun>, DriverError> {
+    let Some((run_id, interactive)) = newest_run(txn, session_id).await.map_err(read_error)? else {
+        return Ok(None);
+    };
+    let stored = stored_step_policy(txn, session_id)
+        .await
+        .map_err(read_error)?;
+    let Some(stored) = stored.filter(|stored| stored.validated_workflows(session_id).is_some())
+    else {
+        return Ok(None);
+    };
+    let Some(step_name) = stored.current_step.filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(Some(CountedRun {
+        run_id,
+        interactive,
+        instance_id: stored.id.to_string(),
+        agent_name: stored.agent_name,
+        step_name,
+        step_entered_at: stored.step_entered_at.as_ref().map(isoformat),
+        total_action_count: stored.total_action_count.into(),
+    }))
 }
 
 /// The ID of the task a short reference names in a live project, which is given by ID or by name.
@@ -215,6 +201,33 @@ async fn live_project_task(
         ScopedRefResolution::Found(id) => Some(id),
         _ => None,
     })
+}
+
+/// The newest active run's ID, and whether it is interactive. Its metadata is an object or the JSON
+/// text of one (`src/gobby/agents/resume_metadata.py:87-99`).
+async fn newest_run(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<(String, bool)>, TransactionError> {
+    let row = txn
+        .query_opt(
+            "SELECT id::text, resume_metadata_json FROM agent_runs
+             WHERE child_session_id = $1 AND status IN ('queued', 'pending', 'running')
+             ORDER BY created_at DESC LIMIT 1",
+            &[&session_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let metadata = match row.try_get(1).map_err(RowError::from)? {
+        Some(Value::String(text)) => serde_json::from_str(&text).ok(),
+        metadata => metadata,
+    };
+    let interactive = metadata.is_some_and(|metadata: Value| {
+        metadata.get("execution_mode").and_then(Value::as_str) == Some("interactive")
+    });
+    Ok(Some((row.try_get(0).map_err(RowError::from)?, interactive)))
 }
 
 async fn newest_run_task(

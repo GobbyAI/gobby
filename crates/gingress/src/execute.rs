@@ -16,6 +16,7 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use gobby_core::admission::{self as front_door, Caller};
 use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
@@ -89,6 +90,17 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     }
     let hub = read_machine_id_from_home(context.home());
     let caller = context.caller(&parts);
+    let verified_agent = match front_door::of(&parts) {
+        front_door::Admission::Admitted(Caller::Agent(claims)) => Some(claims.clone()),
+        _ => None,
+    };
+    // An agent token carries no key identity, so the scope alone would take its envelope's
+    // word for the hub. Only a token minted on the hub delivers here.
+    if let Some(agent) = &verified_agent
+        && hub.as_deref().ok() != Some(agent.machine_id.as_str())
+    {
+        return answer::machine_mismatch();
+    }
     let scope = match EpochScope::admit(
         envelope.input_data["machine_id"].as_str(),
         caller.as_ref().map(|identity| identity.machine_id.as_str()),
@@ -155,6 +167,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         admitted_header: envelope_header.map(str::to_owned),
         live_decision_id: live.map(str::to_owned),
         platform_session_id: session,
+        verified_agent,
         scope,
         deadline: deadline.into_std(),
         admission: Box::new(AdmissionHandle::of(slot.as_ref())),
@@ -254,6 +267,11 @@ async fn settle(
         Err(AdapterExecutionError::DaemonNotReady { .. }) => {
             release(claim).await;
             answer::backpressure("daemon_not_ready")
+        }
+        Err(AdapterExecutionError::EvaluationTimedOut { message }) => {
+            tracing::warn!(target: LOG, "retrying hook after rule evaluation timeout: {message}");
+            release(claim).await;
+            answer::retry("adapter_timeout")
         }
         Err(
             AdapterExecutionError::InvalidRequest { message }

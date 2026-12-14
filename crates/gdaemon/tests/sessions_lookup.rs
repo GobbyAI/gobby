@@ -15,7 +15,9 @@ use gobby_core::mcp::{ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::cors::CorsPolicy;
-use gobby_daemon::hook_rule_queries::{HookRuleSessionQueries, bind_hook_transcript_evidence};
+use gobby_daemon::hook_rule_queries::{
+    HookRuleSessionQueries, HookRuleTaskQueries, bind_hook_transcript_evidence,
+};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
@@ -24,7 +26,9 @@ use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::condition::HelperError;
-use gobby_workflows::condition::rule_queries::{SessionQueries, SessionRecord};
+use gobby_workflows::condition::rule_queries::{
+    SessionQueries, SessionRecord, SessionRole, TaskQueries, TaskRecord,
+};
 use gobby_workflows::evidence::{ReverseRequest, SuffixRequest, TranscriptEvidenceReads};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -278,10 +282,67 @@ fn hook_rule_session_role_reads_stored_json_within_scope() {
 
         assert_eq!(
             confined.role(SESSION).await,
-            Ok(Some(json!("fixture-role")))
+            Ok(SessionRole::Admitted(Some(json!("fixture-role"))))
         );
-        assert_eq!(confined.role(AWAY_SESSION).await, Ok(None));
-        assert_eq!(unconfined.role(AWAY_SESSION).await, Ok(Some(json!(7))));
+        assert_eq!(
+            confined.role(AWAY_SESSION).await,
+            Ok(SessionRole::Unavailable)
+        );
+        assert_eq!(
+            unconfined.role(AWAY_SESSION).await,
+            Ok(SessionRole::Admitted(Some(json!(7))))
+        );
+    });
+}
+
+#[test]
+fn hook_rule_session_role_is_unavailable_for_an_unknown_session() {
+    fixture(false, async |pool| {
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+
+        assert_eq!(
+            unconfined
+                .role("52000000-0000-4000-8000-0000000000ff")
+                .await,
+            Ok(SessionRole::Unavailable)
+        );
+    });
+}
+
+#[test]
+fn hook_rule_session_role_uses_project_at_read_time() {
+    let seed = format!(
+        "UPDATE sessions SET external_id = 'lookup-away-only' WHERE id = '{AWAY_SESSION}';
+         INSERT INTO session_variables (session_id, variables) VALUES
+         ('{SESSION}', jsonb_build_object('_agent_type', 'fixture-role'::text));"
+    );
+    seeded(&seed, async |pool| {
+        let mut confined = HookRuleSessionQueries::new(
+            &pool,
+            ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
+        );
+        let mut unconfined = HookRuleSessionQueries::new(&pool, ProjectScope::Unconfined);
+        let before_move = confined.session(SESSION, None).await.unwrap().unwrap();
+        assert_eq!(before_move.project_id.as_deref(), Some(PROJECT));
+
+        let moved = pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET project_id = $1::text::uuid, seq_num = 2
+                 WHERE id = $2::text::uuid",
+                &[&AWAY, &SESSION],
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+
+        assert_eq!(
+            unconfined.role(SESSION).await,
+            Ok(SessionRole::Admitted(Some(json!("fixture-role"))))
+        );
+        assert_eq!(confined.role(SESSION).await, Ok(SessionRole::Unavailable));
     });
 }
 
@@ -299,9 +360,12 @@ fn hook_rule_session_role_uses_project_default_until_explicitly_unset() {
             ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
         );
         let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
-        let expected = Some(json!("fixture-default"));
+        let expected = SessionRole::Admitted(Some(json!("fixture-default")));
         assert_eq!(roles, (Ok(expected.clone()), Ok(expected)));
-        assert_eq!(unconfined.role(AWAY_SESSION).await, Ok(None));
+        assert_eq!(
+            unconfined.role(AWAY_SESSION).await,
+            Ok(SessionRole::Admitted(None))
+        );
 
         pool.get()
             .await
@@ -314,7 +378,8 @@ fn hook_rule_session_role_uses_project_default_until_explicitly_unset() {
             .await
             .unwrap();
         let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
-        assert_eq!(roles, (Ok(None), Ok(None)));
+        let expected = SessionRole::Admitted(None);
+        assert_eq!(roles, (Ok(expected.clone()), Ok(expected)));
     });
 }
 
@@ -327,7 +392,8 @@ fn hook_rule_session_role_is_absent_without_stored_value_or_default() {
             ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID")),
         );
         let roles = (unconfined.role(SESSION).await, confined.role(SESSION).await);
-        assert_eq!(roles, (Ok(None), Ok(None)));
+        let expected = SessionRole::Admitted(None);
+        assert_eq!(roles, (Ok(expected.clone()), Ok(expected)));
     });
 }
 
@@ -471,6 +537,76 @@ fn hook_rule_transcript_evidence_refuses_foreign_and_outside_rows_born_passing()
             bind_hook_transcript_evidence(ProjectScope::Unconfined, &row, local_machine_id, &roots)
                 .is_err()
         );
+    });
+}
+
+const HOME_TASK: &str = "55000000-0000-4000-8000-000000000001";
+const AWAY_TASK: &str = "55000000-0000-4000-8000-000000000002";
+
+#[test]
+fn hook_rule_task_queries_read_the_projected_record() {
+    let seed = format!(
+        r#"INSERT INTO tasks
+            (id, project_id, title, seq_num, task_type, labels, commits, blocked_by_merge)
+           VALUES ('{HOME_TASK}', '{PROJECT}', 'Home', 9, 'bug',
+                   '["urgent","fixture"]', '["0123456789abcdef"]', true),
+                  ('{AWAY_TASK}', '{AWAY}', 'Away', 4, NULL, NULL, NULL, false);"#
+    );
+    seeded(&seed, async |pool| {
+        let scope = ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID"));
+        let mut confined = HookRuleTaskQueries::new(&pool, scope);
+        let mut unconfined = HookRuleTaskQueries::new(&pool, ProjectScope::Unconfined);
+        let home = TaskRecord {
+            has_linked_commits: true,
+            projected_state: "blocked".into(),
+            task_type: Some("bug".into()),
+            labels: vec!["urgent".into(), "fixture".into()],
+        };
+        let away = TaskRecord {
+            has_linked_commits: false,
+            projected_state: "open".into(),
+            task_type: None,
+            labels: Vec::new(),
+        };
+        let actual = [
+            confined.task("#9").await,
+            confined.task(HOME_TASK).await,
+            unconfined.task("4").await,
+        ];
+        assert_eq!(
+            actual,
+            [Ok(Some(home.clone())), Ok(Some(home)), Ok(Some(away))]
+        );
+    });
+}
+
+#[test]
+fn hook_rule_task_queries_refuse_ambiguous_and_out_of_scope_refs() {
+    let seed = format!(
+        "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+         VALUES ('{HOME_TASK}', '{PROJECT}', 'Home', 9, '{SESSION}'),
+                ('{AWAY_TASK}', '{AWAY}', 'Away', 9, '{AWAY_SESSION}'),
+                ('55000000-0000-4000-8000-000000000003', '{AWAY}', 'Other', 4, NULL);"
+    );
+    seeded(&seed, async |pool| {
+        let scope = ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID"));
+        let mut confined = HookRuleTaskQueries::new(&pool, scope);
+        let mut unconfined = HookRuleTaskQueries::new(&pool, ProjectScope::Unconfined);
+        let records = [
+            confined.task("#9").await,
+            unconfined.task("9").await,
+            confined.task(AWAY_TASK).await,
+            confined.task("#4").await,
+            unconfined.task("#99").await,
+        ];
+        assert_eq!(records, [Ok(None), Ok(None), Ok(None), Ok(None), Ok(None)]);
+
+        let grants = [
+            confined.label_update_allowed(SESSION, HOME_TASK).await,
+            confined.label_update_allowed(AWAY_SESSION, AWAY_TASK).await,
+            confined.label_update_allowed(SESSION, AWAY_TASK).await,
+        ];
+        assert_eq!(grants, [Ok(false), Ok(false), Ok(false)]);
     });
 }
 

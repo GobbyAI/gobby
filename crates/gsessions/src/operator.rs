@@ -273,15 +273,20 @@ fn checkout_relative(root: &str, path: &str) -> Result<String, String> {
 
 /// Python's `file_fingerprint`: the git blob digest of a regular file's bytes or of a link's
 /// target, and none for an absent path. Anything else is an error.
-fn fingerprint(path: &Path) -> io::Result<Option<String>> {
+pub fn fingerprint(path: &Path) -> io::Result<Option<String>> {
     let content = match content(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         content => content?,
     };
+    Ok(Some(git_blob_sha1(&content)))
+}
+
+/// Return the SHA-1 Git blob digest of complete file or link-target bytes.
+pub fn git_blob_sha1(content: &[u8]) -> String {
     let mut digest = Sha1::new();
     digest.update(format!("blob {}\0", content.len()));
-    digest.update(&content);
-    Ok(Some(format!("{:x}", digest.finalize())))
+    digest.update(content);
+    format!("{:x}", digest.finalize())
 }
 
 fn content(path: &Path) -> io::Result<Vec<u8>> {

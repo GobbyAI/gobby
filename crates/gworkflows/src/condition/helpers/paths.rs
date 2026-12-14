@@ -23,6 +23,7 @@ use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
 
 pub(super) mod plan_write;
 pub(super) mod task_requirement;
+pub(crate) use task_requirement::is_resolved_plan_artifact;
 
 /// `_PROVIDER_TEMP_ROOT`: the per-user macOS temp tree.
 const PROVIDER_TEMP_ROOT: &str = "/private/var/folders";
@@ -912,12 +913,10 @@ fn is_session_transcript(host: &PathHost, path: &Path) -> bool {
         .any(|root| target.starts_with(&format!("{}/", casefold(root))))
 }
 
-/// `PurePath.suffix` (Python 3.13): the last dotted part, never a leading or trailing dot.
+/// `PurePath.suffix` in Python 3.14 ignores leading dots and keeps a trailing dot.
 fn py_suffix(name: &str) -> &str {
-    match name.rfind('.') {
-        Some(index) if index > 0 && index + 1 < name.len() => &name[index..],
-        _ => "",
-    }
+    let basename = name.trim_start_matches('.');
+    basename.rfind('.').map_or("", |index| &basename[index..])
 }
 
 /// `touches_docker_policy_path`: whether any event or tool path names Docker policy.

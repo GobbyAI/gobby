@@ -7,9 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_core::route_family::BoxFut;
+use gobby_workflows::condition::value::Value as ConditionValue;
+use gobby_workflows::condition::{Args, HelperError};
 use gobby_workflows::definitions::{Delivery, RuleDefinitionBody};
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
-use gobby_workflows::engine::pass::{BlockGate, DeferredProxyHook, Outcome, PassOutcome};
+use gobby_workflows::engine::pass::{
+    BlockGate, CheckoutHelpers, DeferredProxyHook, Outcome, PassOutcome,
+};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
 use serde_json::{Map, Value, json};
@@ -85,6 +89,7 @@ impl ToolEnforcement for RecordingEnforcement {
     fn step<'a>(
         &'a self,
         input: EnforcementInput<'a>,
+        _checkout: Option<&'a mut dyn CheckoutHelpers>,
     ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
         Box::pin(async move {
             self.calls
@@ -148,12 +153,30 @@ pub struct PassCall {
     pub tool_input: Value,
 }
 
+/// Checkout helpers that answer every call with true.
+#[derive(Default)]
+struct LentCheckout;
+
+impl CheckoutHelpers for LentCheckout {
+    fn call(
+        &mut self,
+        _project_id: Option<Uuid>,
+        _variables: &Map<String, Value>,
+        _name: &str,
+        _args: Args,
+    ) -> Result<ConditionValue, HelperError> {
+        Ok(ConditionValue::Bool(true))
+    }
+}
+
 /// Returns its scripted results in call order and records each call's mode, input and variables.
+/// It lends checkout helpers.
 #[derive(Default)]
 pub struct ScriptedPasses {
     pub results: VecDeque<PassOutcome>,
     pub calls: Vec<PassCall>,
     pub variables: Vec<Map<String, Value>>,
+    checkout: LentCheckout,
 }
 
 impl ScriptedPasses {
@@ -166,6 +189,10 @@ impl ScriptedPasses {
 }
 
 impl PassRunner for ScriptedPasses {
+    fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
+        Some(&mut self.checkout)
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         _triggers: &'a [gobby_workflows::definitions::RuleTriggerEvent],
@@ -292,6 +319,7 @@ impl ToolEnforcement for AdmitAll {
     fn step<'a>(
         &'a self,
         _input: EnforcementInput<'a>,
+        _checkout: Option<&'a mut dyn CheckoutHelpers>,
     ) -> BoxFut<'a, Result<StepVerdict, DriverError>> {
         Box::pin(async { Ok(StepVerdict::default()) })
     }
@@ -349,6 +377,8 @@ pub async fn run_event(
                 is_spawned_agent: false,
                 deadline: Instant::now() + Duration::from_secs(5),
                 base_merge_write,
+                base_merge_git_step: false,
+                config: Default::default(),
             },
             pass,
         )

@@ -14,7 +14,7 @@
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::claimed_tasks::{ARMED_AT, is_arm_time, isoformat_utc};
+use super::claimed_tasks::{ARMED_AT, arm_time, isoformat_utc};
 use super::commit::{envelope_failed, successful_close_result};
 use super::extra_skills::refresh;
 use super::task_bindings::py_str;
@@ -238,7 +238,7 @@ async fn resolve_ref(
 /// the event time, unless a valid arm is held.
 fn arm_found_work_gate(event: &HookEvent, variables: &Map<String, Value>) -> Map<String, Value> {
     let mut delta = Map::new();
-    if !variables.get(ARMED_AT).is_some_and(is_arm_time) {
+    if variables.get(ARMED_AT).and_then(arm_time).is_none() {
         delta.insert(
             ARMED_AT.into(),
             Value::String(isoformat_utc(event.timestamp)),

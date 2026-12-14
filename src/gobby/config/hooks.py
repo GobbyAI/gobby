@@ -40,7 +40,7 @@ def _require_context_limit_floor(value: int) -> int:
 
 
 class HookTimeoutConfig(BaseModel):
-    """Timeouts and additionalContext budgets for hook execution."""
+    """Timeouts, additionalContext budgets and read limits for hook execution."""
 
     adapter_timeout: float = Field(
         default=26.0,
@@ -70,6 +70,14 @@ class HookTimeoutConfig(BaseModel):
             "Per-provider additionalContext character limits keyed by session "
             "source (claude, grok, codex, droid, agy). Unset providers "
             "use additional_context_limit."
+        ),
+    )
+    claude_saved_result_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        gt=0,
+        description=(
+            "Largest saved Claude MCP result, in bytes, that the native hook door reads "
+            "back in place of its notice. A larger result keeps the notice."
         ),
     )
 

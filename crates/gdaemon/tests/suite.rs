@@ -320,6 +320,15 @@ mod recovery_order;
 #[path = "recovery_serve.rs"]
 mod recovery_serve;
 
+mod rule2_evaluate_agent;
+mod rule2_rules;
+mod rule2_session_variables;
+
+#[path = "rule2/support.rs"]
+mod rule2_support;
+
+mod rule2_variables;
+
 #[path = "release_workflow.rs"]
 mod release_workflow;
 
@@ -373,6 +382,9 @@ mod terminal_family_ws;
 
 #[path = "tpl_agent_http.rs"]
 mod tpl_agent_http;
+
+#[path = "tpl_agent_mcp.rs"]
+mod tpl_agent_mcp;
 
 #[path = "tpl_retention.rs"]
 mod tpl_retention;

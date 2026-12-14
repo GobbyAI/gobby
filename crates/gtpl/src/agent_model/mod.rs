@@ -155,15 +155,36 @@ impl AgentDefinitionBody {
     pub fn declares(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|held| held == capability)
     }
+
+    /// Whether an operator may activate this definition in the current session.
+    pub fn supports_current_session_activation(&self) -> bool {
+        let body = &self.normalized;
+        body["enabled"] == true
+            && body["surfaces"]
+                .as_array()
+                .is_some_and(|surfaces| surfaces.iter().any(|surface| surface == "persona"))
+            && body["workflows"]["pipeline"]
+                .as_str()
+                .is_none_or(str::is_empty)
+    }
 }
 
 /// `AgentWorkflows.model_validate(raw).model_dump()` for a stored body's `workflows` alone.
 pub(crate) fn normalized_workflows(raw: Value) -> Result<Value, Vec<ValidationIssue>> {
+    normalized(&schema::WORKFLOWS, raw)
+}
+
+/// The normalized `AgentStepWorkflowBody` alone, for a write of the step program.
+pub(crate) fn normalized_step_workflow(raw: Value) -> Result<Value, Vec<ValidationIssue>> {
+    normalized(&schema::STEP_WORKFLOW, raw)
+}
+
+fn normalized(model: &schema::Model, raw: Value) -> Result<Value, Vec<ValidationIssue>> {
     let engine = engine::Engine {
         forbid_extras: false,
     };
     let mut issues = Vec::new();
-    match engine.model(&schema::WORKFLOWS, raw, &[], &mut issues) {
+    match engine.model(model, raw, &[], &mut issues) {
         Some(normalized) if issues.is_empty() => Ok(normalized),
         _ => Err(issues),
     }

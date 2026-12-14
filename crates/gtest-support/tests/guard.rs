@@ -256,15 +256,23 @@ fn the_admitted_ports_are_exactly_the_vector_files_test_hub_ports() {
     assert_eq!(admitted, listed);
 }
 
-/// A port beside the pair is refused with the text that names both admitted ports.
 #[test]
-fn a_port_beside_the_pair_is_refused_naming_both_ports() {
-    for port in [60891, 60894] {
+fn third_and_fourth_test_hub_ports_are_admitted() {
+    let admitted = [60894, 60895].map(|port| {
+        let url = test_hub_url_on(port);
+        check_test_hub(Some(&url), &|_| None, None).is_ok()
+    });
+    assert_eq!(admitted, [true, true]);
+}
+
+#[test]
+fn adjacent_ports_are_refused_with_the_test_hub_range() {
+    for port in [60891, 60896] {
         let refused = check_test_hub(Some(&test_hub_url_on(port)), &|_| None, None)
-            .expect_err("a port outside the pair");
+            .expect_err("a port outside the test hub range");
         assert_eq!(
             (refused.rule, refused.detail.as_str()),
-            ("R3", "DATABASE_URL must use port 60892 or 60893"),
+            ("R3", "DATABASE_URL must use a port from 60892 to 60895"),
             "port {port}"
         );
     }

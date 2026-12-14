@@ -3,98 +3,98 @@
   "rows": [
     {
       "row": "HTTP DELETE /api/agents/definitions/{definition_id}",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red fdef0b063c56fa61807cb76167adc62bb6e101d6, green 0a5b7934eb9f3bd56a06791823f4de8f1d343445. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP GET /api/agents/definitions",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red 95778c938cf4eb951fa7ae75de980877dcfbbf62, corrected in a746d1100b981a39b1a7b3147394d4915228930c and a5e134075d56155834aaadda44d7819f24b839b4, green 5a40a3523bf774d1c654307bd656d217cec5ab16. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP GET /api/agents/definitions/{name}",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red 95778c938cf4eb951fa7ae75de980877dcfbbf62, corrected in a746d1100b981a39b1a7b3147394d4915228930c and a5e134075d56155834aaadda44d7819f24b839b4, green 5a40a3523bf774d1c654307bd656d217cec5ab16. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP GET /api/agents/definitions/{name}/export",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red 95778c938cf4eb951fa7ae75de980877dcfbbf62, corrected in a746d1100b981a39b1a7b3147394d4915228930c and a5e134075d56155834aaadda44d7819f24b839b4, green 5a40a3523bf774d1c654307bd656d217cec5ab16. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP PATCH /api/agents/definitions/{definition_id}/rule-selectors",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red 8a813c74d91fa0dcd26f2bdd6708204584b75b8a, corrected in 37cfefc60615913406a69baa875dbd65fccf3384, green 80edc2aaaef2c5ee5b80385eeddfe2d3c0e54d2b. Regex cap inside strings: red 681f2e44173987cc5ed6031632db6f067d0cfa31, green 1ba0e9071cc895e6100f713ee47f1d4b3844c8f0. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP PATCH /api/agents/definitions/{definition_id}/rules",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red 8a813c74d91fa0dcd26f2bdd6708204584b75b8a, corrected in 37cfefc60615913406a69baa875dbd65fccf3384, green 80edc2aaaef2c5ee5b80385eeddfe2d3c0e54d2b. Regex cap inside strings: red 681f2e44173987cc5ed6031632db6f067d0cfa31, green 1ba0e9071cc895e6100f713ee47f1d4b3844c8f0. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP PATCH /api/agents/definitions/{definition_id}/variables",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red 8a813c74d91fa0dcd26f2bdd6708204584b75b8a, corrected in 37cfefc60615913406a69baa875dbd65fccf3384, green 80edc2aaaef2c5ee5b80385eeddfe2d3c0e54d2b. Regex cap inside strings: red 681f2e44173987cc5ed6031632db6f067d0cfa31, green 1ba0e9071cc895e6100f713ee47f1d4b3844c8f0. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP POST /api/agents/definitions",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red fdef0b063c56fa61807cb76167adc62bb6e101d6, green 0a5b7934eb9f3bd56a06791823f4de8f1d343445. Request model: red 42e50c6d1ff6c36ddf87de1361f6105721603121, same green. Step workflow child: red 81e98b55e48c2b1b5b8c304a88cc51e23e3c720c, same green. Regex cap: red 548f11b7aaa650fe09b288d640cf849caceb1c4b, green 7e6f7c5c636e58e5e37e67e9e25843f682bd5e55. Regex cap inside strings: red 681f2e44173987cc5ed6031632db6f067d0cfa31, green 1ba0e9071cc895e6100f713ee47f1d4b3844c8f0. Conditions read as the evaluator does: red 90e527cbeaa9caeba07af6539cc91eeb89935c2b, green c899d08cb95c253d847c1b2a43b522fe031c330f. Stored-body checks: red 16803b6e5f380b4760a1428d6e74d039a163fd3b, green 76ad9c21bf549035ccdfbb279fc465ac834293ad; red af3bffcf2b23a38d4ec9c423d8e7ed19458372cc, green 68eaa5039d4fdab3f45925d45e84b0aa3e9d9e5d. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP POST /api/agents/definitions/import/{name}",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red fdef0b063c56fa61807cb76167adc62bb6e101d6, green 0a5b7934eb9f3bd56a06791823f4de8f1d343445. Step workflow child: red 81e98b55e48c2b1b5b8c304a88cc51e23e3c720c, same green. Regex cap: red 548f11b7aaa650fe09b288d640cf849caceb1c4b, green 7e6f7c5c636e58e5e37e67e9e25843f682bd5e55. Regex cap inside strings: red 681f2e44173987cc5ed6031632db6f067d0cfa31, green 1ba0e9071cc895e6100f713ee47f1d4b3844c8f0. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP POST /api/agents/definitions/{definition_id}/restore",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red fdef0b063c56fa61807cb76167adc62bb6e101d6, green 0a5b7934eb9f3bd56a06791823f4de8f1d343445. Step workflow child: red 81e98b55e48c2b1b5b8c304a88cc51e23e3c720c, same green. Stored-body checks: red 16803b6e5f380b4760a1428d6e74d039a163fd3b, green 76ad9c21bf549035ccdfbb279fc465ac834293ad; red af3bffcf2b23a38d4ec9c423d8e7ed19458372cc, green 68eaa5039d4fdab3f45925d45e84b0aa3e9d9e5d. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "HTTP PUT /api/agents/definitions/{definition_id}",
-      "status": "specced",
-      "evidence": "TPL plan commits 23-24 cover the HTTP route, authority and Python replay."
+      "status": "partial",
+      "evidence": "Built, off by default: the templates family defaults to Proxy, so Python serves the route until activation. Admission gate: red ea8adecf84ad4b17bce46d503c729b448dd07405, green 411b783c882f292030472a4543506937b430e2ea. Route: red 8a813c74d91fa0dcd26f2bdd6708204584b75b8a, corrected in 37cfefc60615913406a69baa875dbd65fccf3384, green 80edc2aaaef2c5ee5b80385eeddfe2d3c0e54d2b. Regex cap inside strings: red 681f2e44173987cc5ed6031632db6f067d0cfa31, green 1ba0e9071cc895e6100f713ee47f1d4b3844c8f0. Stored-body checks: red 16803b6e5f380b4760a1428d6e74d039a163fd3b, green 76ad9c21bf549035ccdfbb279fc465ac834293ad; red af3bffcf2b23a38d4ec9c423d8e7ed19458372cc, green 68eaa5039d4fdab3f45925d45e84b0aa3e9d9e5d. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_http::/)'."
     },
     {
       "row": "MCP gobby-workflows:create_agent_definition",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: the inert descriptors' brief and full description text is a neutral label that differs from Python's tool text; it is resolved to Python's bytes before any descriptor is served."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5, corrected in cfde3505e20a178f282424e10594cdf8c188e5dc, green 72fb71568115ecc70b827f3b9c83ae3508d2d992. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export. Descriptor labels: the native tools carry Python's text. The inert descriptors in agent_descriptors.rs keep their neutral labels until activation."
     },
     {
       "row": "MCP gobby-workflows:delete_agent_definition",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Removal of the exported file: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5, green 72fb71568115ecc70b827f3b9c83ae3508d2d992. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
     },
     {
       "row": "MCP gobby-workflows:get_agent_definition",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     },
     {
       "row": "MCP gobby-workflows:list_agent_definitions",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     },
     {
       "row": "MCP gobby-workflows:toggle_agent_definition",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation, response and Python replay. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)'."
     },
     {
       "row": "MCP gobby-workflows:update_agent_rules",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5, corrected in cfde3505e20a178f282424e10594cdf8c188e5dc, green 72fb71568115ecc70b827f3b9c83ae3508d2d992. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
     },
     {
       "row": "MCP gobby-workflows:update_agent_step_workflow",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5, corrected in cfde3505e20a178f282424e10594cdf8c188e5dc, green 72fb71568115ecc70b827f3b9c83ae3508d2d992. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
     },
     {
       "row": "MCP gobby-workflows:update_agent_variables",
-      "status": "specced",
-      "evidence": "TPL plan commits 25-26 cover the MCP operation and 27-28 cover credential-gated auto-export. Descriptor labels: see row `MCP gobby-workflows:create_agent_definition`."
+      "status": "partial",
+      "evidence": "Built dormant: no production registry contributes the family, so Python serves the tool until activation. Red 234e2861b4f97ad77da64a21a35e046cd4f01c1d, green 8d62e662c336f81ad04d5ba602b370cf11c38eab. Auto-export: red 0eba96da9b1cf7437bb32756c6dab74a1ee376c5, corrected in cfde3505e20a178f282424e10594cdf8c188e5dc, green 72fb71568115ecc70b827f3b9c83ae3508d2d992. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^tpl_agent_mcp::/)' and cargo nextest run -p gobby-templates --test agent_auto_export."
     }
   ]
 }

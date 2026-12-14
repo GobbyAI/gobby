@@ -13,8 +13,11 @@ mod step_verdict;
 
 use std::sync::Arc;
 
+use driver_cases::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
+use gobby_core::route_family::BoxFut;
 use gobby_workflows::definitions::RuleTriggerEvent;
-use gobby_workflows::engine::driver::DriverError;
+use gobby_workflows::engine::driver::{DriverError, DriverOutcome};
+use gobby_workflows::engine::pass::PassOutcome;
 use gobby_workflows::event::{HookDecision, HookEventType};
 use lifecycle_fixtures::{
     NoteGate, ObservationKind as Kind, ObserverResult, ScriptedObservers, ScriptedPass, hook, note,
@@ -286,6 +289,7 @@ async fn observers_keep_declared_order_and_deltas() {
             "fixture_mcp": "ordinary metadata",
             "fixture_found_work": "activity",
             "fixture_context": "last",
+            "_gobby_feedback_survey_active": false,
         }))
     );
 }
@@ -2958,9 +2962,9 @@ fn red9d_merge(
     merged
 }
 
-/// The turn-start reset and initial discovery when no blocked turn end is pending and servers
-/// are not yet listed (core.py:458-479; blocked_tool_recovery.py:208-214;
-/// block_batching.py:126-128).
+/// The survey flag, the turn-start reset and initial discovery when no blocked turn end is
+/// pending and servers are not yet listed (core.py:329 and :458-479;
+/// blocked_tool_recovery.py:208-214; block_batching.py:126-128).
 fn red9d_turn_start(extra: serde_json::Value) -> Map<String, serde_json::Value> {
     red9d_merge(
         json!({
@@ -2974,6 +2978,7 @@ fn red9d_turn_start(extra: serde_json::Value) -> Map<String, serde_json::Value> 
             "stop_attempts": 0,
             "_block_reasons_shown": [],
             "servers_listed": true,
+            "_gobby_feedback_survey_active": false,
         }),
         extra,
     )
@@ -3006,14 +3011,14 @@ async fn turn_start_write_set_is_reported_whole() {
     let lifecycle = seams_subject(Seams::default());
     let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
 
-    // An empty snapshot: all ten writes.
+    // An empty snapshot: all eleven writes.
     let mut pass = ScriptedPass::default();
     let fresh = run_case(&lifecycle, &start, &Map::new(), &mut pass)
         .await
         .expect("completed fixture turn start");
     assert_eq!(fresh.eager_changes, red9d_turn_start(json!({})));
 
-    // A snapshot already holding the nine reset values: still all ten writes.
+    // A snapshot already holding the flag and the nine reset values: still all eleven writes.
     let mut settled = red9d_turn_start(json!({}));
     settled.remove("servers_listed");
     let mut pass = ScriptedPass::default();
@@ -3042,7 +3047,7 @@ async fn turn_start_write_set_is_reported_whole() {
     assert_eq!(held.eager_changes, kept);
     assert_eq!(held.response.metadata.get("mcp_calls"), None);
 
-    // A subagent context with its own scope: the flat ten, and no scope write.
+    // A subagent context with its own scope: the flat eleven, and no scope write.
     let scoped = red9c_vars(json!({
         "_last_blocked_scopes": {"fixture-agent": {
             "consecutive_tool_blocks": 2,
@@ -3079,12 +3084,21 @@ async fn after_tool_success_reset_is_reported_whole() {
     let read = json!({"tool_name": "Read", "tool_output": "fixture"});
     let write = json!({"tool_name": "Write", "canonical_tool_kind": "write", "tool_output": "ok"});
 
+    // Every event with a trigger also writes the survey flag, always flat (core.py:329).
+    let flagged = |mut writes: Map<String, serde_json::Value>| {
+        writes.insert("_gobby_feedback_survey_active".into(), json!(false));
+        writes
+    };
+
     // Flat, on an empty snapshot: the seven reset writes.
     let mut pass = ScriptedPass::default();
     let fresh = run_case(&lifecycle, &succeeded(read.clone()), &Map::new(), &mut pass)
         .await
         .expect("completed fixture success");
-    assert_eq!(fresh.eager_changes, red9d_after_tool_reset(json!({})));
+    assert_eq!(
+        fresh.eager_changes,
+        flagged(red9d_after_tool_reset(json!({})))
+    );
 
     // Flat, already reset: still the seven writes.
     let reset = red9d_after_tool_reset(json!({}));
@@ -3092,7 +3106,7 @@ async fn after_tool_success_reset_is_reported_whole() {
     let again = run_case(&lifecycle, &succeeded(read.clone()), &reset, &mut pass)
         .await
         .expect("completed fixture success");
-    assert_eq!(again.eager_changes, red9d_after_tool_reset(json!({})));
+    assert_eq!(again.eager_changes, flagged(reset.clone()));
 
     // Flat, a successful write also settles the edit/write mark. The flat token pop
     // (event_utils.py:190) emits nothing (pop ruling 09c34504).
@@ -3109,7 +3123,7 @@ async fn after_tool_success_reset_is_reported_whole() {
     let written = run_case(&lifecycle, &succeeded(write.clone()), &pending, &mut pass)
         .await
         .expect("completed fixture write success");
-    assert_eq!(written.eager_changes, settled);
+    assert_eq!(written.eager_changes, flagged(settled.clone()));
 
     // Flat, a non-write success after a failure leaves the mark unwritten.
     let failed_turn = red9c_vars(json!({
@@ -3148,7 +3162,9 @@ async fn after_tool_success_reset_is_reported_whole() {
         .expect("completed fixture subagent write success");
     assert_eq!(
         own.eager_changes,
-        red9c_vars(json!({"_last_blocked_scopes": {"fixture-agent": settled}}))
+        flagged(red9c_vars(
+            json!({"_last_blocked_scopes": {"fixture-agent": settled}})
+        ))
     );
 
     // Scoped, already reset: still one whole `_last_blocked_scopes` write.
@@ -3164,7 +3180,7 @@ async fn after_tool_success_reset_is_reported_whole() {
     )
     .await
     .expect("completed fixture subagent success");
-    assert_eq!(own_again.eager_changes, scoped_reset);
+    assert_eq!(own_again.eager_changes, flagged(scoped_reset));
 }
 
 // Red 9d (ruling 98321e8a, option A). Dispatching the terminal kind removes
@@ -3399,6 +3415,23 @@ async fn driver_observes_merge_history_on_the_admitted_node() {
             &stored,
             0,
         ),
+        // Neither of these records a commit, whatever the output says.
+        (
+            "git -C side merge --abort",
+            "[fixture abc1234] fixture\n",
+            true,
+            false,
+            &stored,
+            0,
+        ),
+        (
+            "git -C side add -- shared.txt",
+            "[fixture abc1234] fixture\n",
+            true,
+            false,
+            &stored,
+            0,
+        ),
     ] {
         let probe = Arc::new(Probe::default());
         probe
@@ -3458,15 +3491,49 @@ async fn driver_observes_merge_history_on_the_admitted_node() {
     }
 }
 
+/// The native pass does not produce deferred proxy hooks yet. Only that output is synthetic.
+struct WithProxyHook<'a>(&'a mut dyn PassRunner);
+
+impl PassRunner for WithProxyHook<'_> {
+    fn evaluate<'a>(
+        &'a mut self,
+        triggers: &'a [RuleTriggerEvent],
+        data: &'a Map<String, serde_json::Value>,
+        variables: &'a Map<String, serde_json::Value>,
+        facts: &'a Map<String, serde_json::Value>,
+        mode: PassMode,
+    ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+        Box::pin(async move {
+            let mut result = self
+                .0
+                .evaluate(triggers, data, variables, facts, mode)
+                .await?;
+            if mode == PassMode::Full {
+                result.proxy_hooks.push(lifecycle_rewrite::proxy_hook());
+            }
+            Ok(result)
+        })
+    }
+}
+
+struct ProxyFixture<L>(L);
+
+impl<L: DriverLifecycle> DriverLifecycle for ProxyFixture<L> {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move { self.0.run(context, &mut WithProxyHook(pass)).await })
+    }
+}
+
 #[tokio::test]
 async fn driver_admits_only_the_original_conflicted_write() {
-    use driver_cases::{
-        Admission, DriverLifecycle, LifecycleContext, PassMode, PassRunner, Probe, input,
-    };
-    use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
-    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
+    use driver_cases::{Admission, Probe, input};
+    use gobby_core::hook_ledger::EpochScope;
+    use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
     use gobby_workflows::engine::native_driver::BaseMergeBranches;
-    use gobby_workflows::engine::pass::PassOutcome;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::event::SessionSource;
     use gobby_workflows::seams::{
@@ -3475,7 +3542,6 @@ async fn driver_admits_only_the_original_conflicted_write() {
     };
     use lifecycle_rewrite::{
         EnforcementCall, ProxyResult, RecordingEnforcement, ScriptedProxy, Seams, object,
-        proxy_hook,
     };
     use observer_reads::event;
     use serde_json::Value;
@@ -3490,43 +3556,6 @@ async fn driver_admits_only_the_original_conflicted_write() {
     const MACHINE: Uuid = Uuid::from_u128(508);
     const SESSION: Uuid = Uuid::from_u128(509);
     const PROJECT: Uuid = Uuid::from_u128(510);
-
-    // The native pass does not produce deferred proxy hooks yet. Only that output is synthetic.
-    struct WithProxyHook<'a>(&'a mut dyn PassRunner);
-
-    impl PassRunner for WithProxyHook<'_> {
-        fn evaluate<'a>(
-            &'a mut self,
-            triggers: &'a [RuleTriggerEvent],
-            data: &'a Map<String, Value>,
-            variables: &'a Map<String, Value>,
-            facts: &'a Map<String, Value>,
-            mode: PassMode,
-        ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
-            Box::pin(async move {
-                let mut result = self
-                    .0
-                    .evaluate(triggers, data, variables, facts, mode)
-                    .await?;
-                if mode == PassMode::Full {
-                    result.proxy_hooks.push(proxy_hook());
-                }
-                Ok(result)
-            })
-        }
-    }
-
-    struct ProxyFixture<L>(L);
-
-    impl<L: DriverLifecycle> DriverLifecycle for ProxyFixture<L> {
-        fn run<'a>(
-            &'a self,
-            context: LifecycleContext<'a>,
-            pass: &'a mut dyn PassRunner,
-        ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-            Box::pin(async move { self.0.run(context, &mut WithProxyHook(pass)).await })
-        }
-    }
 
     struct WriteCheckout(Arc<AtomicUsize>);
 
@@ -7365,7 +7394,10 @@ async fn lifecycle_keeps_a_failed_observer_delta() {
         (seen_later, outcome.eager_changes),
         (
             Some(json!("kept")),
-            red9d_after_tool_reset(json!({"fixture_failed": "kept"}))
+            red9d_after_tool_reset(json!({
+                "fixture_failed": "kept",
+                "_gobby_feedback_survey_active": false,
+            }))
         )
     );
 }
@@ -7776,6 +7808,8 @@ mod event_preparation {
                 is_spawned_agent: false,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
                 base_merge_write: false,
+                base_merge_git_step: false,
+                config: Default::default(),
             },
             &mut pass,
         )
@@ -7886,5 +7920,1466 @@ mod event_preparation {
                 "{kind:?} {data}"
             );
         }
+    }
+}
+
+/// core.py:305-349: the project, the config switches, the survey flag and the facts of one pass.
+mod eval_context {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use driver_cases::{Admission, ObserveNote, PassMode, PassRunner, Probe, input, note_row};
+    use gobby_core::route_family::BoxFut;
+    use gobby_workflows::definitions::StoredRule;
+    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
+    use gobby_workflows::engine::eval_context::{ProjectRecord, RuleConfig, SurveyScope};
+    use gobby_workflows::engine::pass::PassOutcome;
+    use gobby_workflows::engine::tool_class::ToolClassPolicy;
+    use gobby_workflows::event::{HookEvent, SessionSource};
+    use lifecycle_rewrite::{
+        ProxyResult, RecordingEnforcement, ScriptedPasses, ScriptedProxy, Seams, pass, proxy_hook,
+        replay,
+    };
+    use observer_reads::event;
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    const SESSION: Uuid = Uuid::from_u128(530);
+    const PROJECT: Uuid = Uuid::from_u128(531);
+    const SURVEY: &str = "_gobby_feedback_survey_active";
+
+    /// A fact's name and the value that would open a gate.
+    type OwedFact = (&'static str, fn() -> Value);
+
+    /// The facts Python computes before the pass and native does not produce yet.
+    const OWED: [OwedFact; 8] = [
+        ("foreign_dirty_edit_conflict", || json!("")),
+        ("foreign_staged_commit_conflict", || json!("")),
+        ("found_work_shirk", || json!(false)),
+        ("found_work_shirk_confirmed", || json!(false)),
+        ("terminal_validation_failure", || json!(false)),
+        ("terminal_validation_failure_commands", || json!([])),
+        ("unclaimed_found_work", || json!(false)),
+        ("unclaimed_found_work_tasks", || json!([])),
+    ];
+
+    /// The names Python sets before every pass, with no default (hooks.py:739-745,
+    /// core.py:396-399).
+    const OWED_ALWAYS: [OwedFact; 7] = [
+        ("has_dirty_files", || json!(false)),
+        ("has_target_task_dirty_files", || json!(false)),
+        ("target_task_has_edits", || json!(false)),
+        ("_has_active_agent_wait", || json!(false)),
+        ("_has_active_coordination_wait", || json!(false)),
+        ("_active_coordination_wait_count", || json!(0)),
+        ("_has_durable_stop_wait", || json!(false)),
+    ];
+
+    fn rule(id: u128, name: &str, body: Value) -> StoredRule {
+        StoredRule {
+            id: Uuid::from_u128(id),
+            name: name.into(),
+            priority: i32::try_from(id).expect("small fixture priority"),
+            definition: Some(body),
+            ..note_row()
+        }
+    }
+
+    fn block(id: u128, name: &str, when: &str, reason: &str) -> StoredRule {
+        rule(
+            id,
+            name,
+            json!({
+                "event": "turn_end",
+                "mandatory": true,
+                "when": when,
+                "effects": [{"type": "block", "reason": reason}],
+            }),
+        )
+    }
+
+    fn write(id: u128, variable: &str, value: Value) -> StoredRule {
+        rule(
+            id,
+            "fixture-write",
+            json!({
+                "event": "turn_end",
+                "mandatory": true,
+                "effects": [{"type": "set_variable", "variable": variable, "value": value}],
+            }),
+        )
+    }
+
+    /// One turn-end pass of the driver's own runner over scripted facts and stored variables.
+    async fn turn_end(
+        rows: Vec<StoredRule>,
+        stored: Value,
+        facts: Value,
+        mode: PassMode,
+        config: RuleConfig,
+    ) -> (DriverOutcome, Arc<Probe>) {
+        let probe = Arc::new(Probe::default());
+        *probe.persisted.lock().expect("fixture variables") = red9c_vars(stored);
+        let lifecycle = ObserveNote {
+            facts: red9c_vars(facts),
+            mode,
+            ..ObserveNote::standard(probe.clone())
+        };
+        let driver = driver_cases::subject(rows, probe.clone(), Arc::new(lifecycle))
+            .with_rule_config(move || config);
+        let classes = ToolClassPolicy::default();
+        let mut admission = Admission(0);
+        let mut hook = driver_cases::event(SessionSource::Claude);
+        let outcome = driver
+            .evaluate(input(&mut hook, Some(SESSION), &classes, &mut admission))
+            .await
+            .expect("completed fixture pass");
+        (outcome, probe)
+    }
+
+    #[tokio::test]
+    async fn stored_variable_never_answers_for_an_owed_fact() {
+        let mut opened = Vec::new();
+        for (name, falsy) in OWED.into_iter().chain(OWED_ALWAYS) {
+            for mode in [PassMode::Full, PassMode::BlockEffectsOnly] {
+                let stored = Value::Object(Map::from_iter([(name.to_owned(), falsy())]));
+                let rows = vec![block(1, "fixture-gate", name, "Fixture gate")];
+                let (outcome, probe) =
+                    turn_end(rows, stored, json!({}), mode, RuleConfig::default()).await;
+                if outcome.response.decision != HookDecision::Block {
+                    opened.push(format!("{name} {mode:?}"));
+                }
+                // The stored variable itself is left alone.
+                assert_eq!(probe.variables().get(name), Some(&falsy()), "{name}");
+            }
+        }
+        assert!(opened.is_empty(), "{opened:#?}");
+    }
+
+    // evaluation.py:583 and :596-598: a fact name is protected for the whole pass.
+    #[tokio::test]
+    async fn earlier_write_never_answers_for_a_fact() {
+        let mut opened = Vec::new();
+        for (name, falsy) in OWED.into_iter().chain(OWED_ALWAYS) {
+            for facts in [
+                json!({}),
+                Value::Object(Map::from_iter([(name.to_owned(), json!("fixture"))])),
+            ] {
+                let rows = vec![
+                    write(1, name, falsy()),
+                    block(2, "fixture-gate", name, "Fixture gate"),
+                ];
+                let (outcome, probe) = turn_end(
+                    rows,
+                    json!({}),
+                    facts.clone(),
+                    PassMode::Full,
+                    RuleConfig::default(),
+                )
+                .await;
+                if outcome.response.decision != HookDecision::Block {
+                    opened.push(format!("{name} {facts}"));
+                }
+                assert_eq!(probe.variables().get(name), Some(&falsy()), "{name}");
+            }
+        }
+        assert!(opened.is_empty(), "{opened:#?}");
+    }
+
+    // Python rewrites both variables before every pass (hooks.py:534-557 and :734).
+    #[tokio::test]
+    async fn stale_task_variable_never_opens_a_gate() {
+        let mut opened = Vec::new();
+        for (name, stale, not) in [
+            ("target_task_has_edits", json!(false), ""),
+            ("target_task_has_commits", json!(true), "not "),
+        ] {
+            for read in [format!("variables.get('{name}')"), name.to_owned()] {
+                let gate = block(2, "fixture-gate", &format!("{not}{read}"), "Fixture gate");
+                let stored = Value::Object(Map::from_iter([(name.to_owned(), stale.clone())]));
+                for (label, rows, stored, kept) in [
+                    ("absent", vec![gate.clone()], json!({}), None),
+                    ("stored", vec![gate.clone()], stored, Some(&stale)),
+                    (
+                        "written",
+                        vec![write(1, name, stale.clone()), gate.clone()],
+                        json!({}),
+                        Some(&stale),
+                    ),
+                ] {
+                    let (outcome, probe) = turn_end(
+                        rows,
+                        stored,
+                        json!({}),
+                        PassMode::Full,
+                        RuleConfig::default(),
+                    )
+                    .await;
+                    if outcome.response.decision != HookDecision::Block {
+                        opened.push(format!("{label}: {not}{read}"));
+                    }
+                    // The answer is for reading only: it is never stored.
+                    assert_eq!(probe.variables().get(name), kept, "{label}: {read}");
+                }
+            }
+        }
+        assert!(opened.is_empty(), "{opened:#?}");
+    }
+
+    // Stricter than Python until both producers are ported. An unknown name would block here.
+    #[tokio::test]
+    async fn task_variables_answer_with_the_stricter_value() {
+        let rows = vec![block(
+            1,
+            "fixture-gate",
+            "not target_task_has_edits or target_task_has_commits \
+             or not variables.get('target_task_has_edits') \
+             or variables.get('target_task_has_commits')",
+            "Fixture gate",
+        )];
+        let (outcome, _) = turn_end(
+            rows,
+            json!({"target_task_has_edits": false, "target_task_has_commits": true}),
+            json!({}),
+            PassMode::Full,
+            RuleConfig::default(),
+        )
+        .await;
+        assert_eq!(outcome.response.decision, HookDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn variables_map_keeps_the_stored_value_under_a_fact_name() {
+        let rows = vec![block(
+            1,
+            "fixture-gate",
+            "variables.get('base_merge_write') == 'stored' and base_merge_write == 'fact'",
+            "Fixture gate",
+        )];
+        let (outcome, _) = turn_end(
+            rows,
+            json!({"base_merge_write": "stored"}),
+            json!({"base_merge_write": "fact"}),
+            PassMode::Full,
+            RuleConfig::default(),
+        )
+        .await;
+        assert_eq!(outcome.response.decision, HookDecision::Block);
+    }
+
+    #[tokio::test]
+    async fn block_reason_never_shows_a_stored_variable_as_a_fact() {
+        let rows = || {
+            vec![block(
+                1,
+                "fixture-gate",
+                "True",
+                "Fixture [{{ found_work_shirk }}]",
+            )]
+        };
+        let mut shown = Vec::new();
+        for facts in [json!({}), json!({"found_work_shirk": "fact-note"})] {
+            let (outcome, _) = turn_end(
+                rows(),
+                json!({"found_work_shirk": "stored-note"}),
+                facts,
+                PassMode::Full,
+                RuleConfig::default(),
+            )
+            .await;
+            let reason = outcome.response.reason.expect("fixture denial");
+            shown.push((
+                reason.contains("stored-note"),
+                reason.contains("[fact-note]"),
+            ));
+        }
+        assert_eq!(shown, [(false, false), (false, true)]);
+    }
+
+    /// Records the facts each pass receives.
+    struct FactsPass {
+        inner: ScriptedPasses,
+        facts: Vec<Value>,
+    }
+
+    impl FactsPass {
+        fn new(results: impl IntoIterator<Item = PassOutcome>) -> Self {
+            Self {
+                inner: ScriptedPasses::new(results),
+                facts: Vec::new(),
+            }
+        }
+    }
+
+    impl PassRunner for FactsPass {
+        fn evaluate<'a>(
+            &'a mut self,
+            triggers: &'a [RuleTriggerEvent],
+            data: &'a Map<String, Value>,
+            variables: &'a Map<String, Value>,
+            facts: &'a Map<String, Value>,
+            mode: PassMode,
+        ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+            self.facts.push(Value::Object(facts.clone()));
+            self.inner.evaluate(triggers, data, variables, facts, mode)
+        }
+    }
+
+    async fn run(
+        seams: Seams,
+        hook: &HookEvent,
+        variables: Value,
+        config: RuleConfig,
+        base_merge_write: bool,
+        pass: &mut dyn PassRunner,
+    ) -> DriverOutcome {
+        driver_cases::DriverLifecycle::run(
+            &lifecycle_rewrite::subject(seams),
+            driver_cases::LifecycleContext {
+                event: hook,
+                session_id: Some(SESSION),
+                project: PassProject::GlobalOnly,
+                tool_classes: &ToolClassPolicy::default(),
+                variables: &red9c_vars(variables),
+                can_rewrite_input: true,
+                is_spawned_agent: false,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                base_merge_write,
+                base_merge_git_step: false,
+                config,
+            },
+            pass,
+        )
+        .await
+        .expect("completed fixture event")
+    }
+
+    /// Every supplied fact, less the names the event leaves owed.
+    fn facts(base_merge_write: bool, owed: &[&str]) -> Value {
+        let mut facts = red9c_vars(json!({
+            "base_merge_git_step": false,
+            "base_merge_write": base_merge_write,
+            "commit_has_reviewable_paths": true,
+            "commit_records_only_plan_paths": false,
+            "foreign_dirty_edit_conflict": "",
+            "foreign_landing_merge": false,
+            "foreign_staged_commit_conflict": "",
+            "found_work_shirk": false,
+            "found_work_shirk_confirmed": false,
+            "session_owned_reviewable_paths": null,
+            "terminal_validation_failure": false,
+            "terminal_validation_failure_commands": [],
+            "unclaimed_found_work": false,
+            "unclaimed_found_work_tasks": [],
+        }));
+        for name in owed {
+            assert!(facts.remove(*name).is_some(), "{name}");
+        }
+        Value::Object(facts)
+    }
+
+    #[tokio::test]
+    async fn facts_default_only_where_python_computes_none() {
+        use HookEventType::{AfterAgent, AfterTool, BeforeAgent, BeforeTool, Stop};
+
+        let names = OWED.map(|(name, _)| name);
+        let (conflicts, turn_end) = names.split_at(2);
+        for (kind, owed) in [
+            (BeforeTool, conflicts),
+            (AfterTool, &[][..]),
+            (BeforeAgent, &[][..]),
+            (AfterAgent, turn_end),
+            (Stop, turn_end),
+        ] {
+            let mut seen = FactsPass::new([replay(Vec::new())]);
+            run(
+                Seams::default(),
+                &event(kind, SessionSource::Claude, json!({})),
+                json!({}),
+                RuleConfig::default(),
+                false,
+                &mut seen,
+            )
+            .await;
+            assert_eq!(seen.facts, [facts(false, owed)], "{kind:?}");
+        }
+    }
+
+    /// The write admission belongs to the original input.
+    #[tokio::test]
+    async fn replay_reads_the_first_facts_less_the_write_admission() {
+        let changed = red9c_vars(json!({"command": "fixture rewritten"}));
+        let seams = Seams {
+            proxies: Arc::new(ScriptedProxy::new(ProxyResult::Changed(changed))),
+            ..Seams::default()
+        };
+        let mut seen = FactsPass::new([
+            pass(None, vec![proxy_hook()], Vec::new()),
+            replay(Vec::new()),
+        ]);
+        let hook = event(
+            HookEventType::BeforeTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Bash", "tool_input": {"command": "fixture original"}}),
+        );
+        run(
+            seams,
+            &hook,
+            json!({}),
+            RuleConfig::default(),
+            true,
+            &mut seen,
+        )
+        .await;
+        let names = OWED.map(|(name, _)| name);
+        let expected = [true, false].map(|admitted| facts(admitted, &names[..2]));
+        assert_eq!(seen.facts, expected);
+    }
+
+    #[test]
+    fn rule_config_reads_the_active_values() {
+        let read = |values: Value| RuleConfig::from_values(&red9c_vars(values));
+        let defaults = RuleConfig {
+            enforcement_enabled: true,
+            aggregate_blocks: true,
+            survey: SurveyScope::Gobby,
+        };
+        assert_eq!(read(json!({})), defaults);
+        assert_eq!(RuleConfig::default(), defaults);
+
+        // `is False` and `is not False`: only the literal turns a switch off.
+        for value in [
+            json!(true),
+            json!(null),
+            json!(0),
+            json!("false"),
+            json!([]),
+        ] {
+            assert_eq!(
+                read(json!({
+                    "rules.enforcement_enabled": value,
+                    "rules.aggregate_blocks": value,
+                })),
+                defaults,
+                "{value}"
+            );
+        }
+        assert_eq!(
+            read(json!({"rules.enforcement_enabled": false, "rules.aggregate_blocks": false})),
+            RuleConfig {
+                enforcement_enabled: false,
+                aggregate_blocks: false,
+                ..defaults
+            }
+        );
+
+        // session_feedback_survey.py:15-35.
+        for (scope, expected) in [
+            (json!("gobby"), SurveyScope::Gobby),
+            (json!(" Gobby "), SurveyScope::Gobby),
+            (json!(""), SurveyScope::Gobby),
+            (json!("  "), SurveyScope::Gobby),
+            (json!("all"), SurveyScope::All),
+            (json!(" ALL\n"), SurveyScope::All),
+            (json!("off"), SurveyScope::Off),
+            (json!("fixture"), SurveyScope::Off),
+            (json!(null), SurveyScope::Off),
+            (json!(false), SurveyScope::Off),
+            (json!(["all"]), SurveyScope::Off),
+        ] {
+            assert_eq!(
+                read(json!({"session_feedback.survey": scope})).survey,
+                expected,
+                "{scope}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn survey_flag_follows_the_scope_and_the_project_name() {
+        let gobby = json!({"name": "gobby", "id": "fixture", "path": "/synthetic/a"});
+        let other = json!({"name": "harbor", "id": "fixture", "path": "/synthetic/a"});
+        for (survey, project, expected) in [
+            (SurveyScope::All, &other, true),
+            (SurveyScope::All, &Value::Null, true),
+            (SurveyScope::Gobby, &gobby, true),
+            (SurveyScope::Gobby, &other, false),
+            (SurveyScope::Gobby, &json!({"name": "Gobby"}), false),
+            (SurveyScope::Gobby, &json!({"name": null}), false),
+            (SurveyScope::Gobby, &json!("gobby"), false),
+            (SurveyScope::Gobby, &Value::Null, false),
+            (SurveyScope::Off, &gobby, false),
+        ] {
+            let mut pass = ScriptedPasses::new([replay(Vec::new())]);
+            let outcome = run(
+                Seams::default(),
+                &event(HookEventType::AfterTool, SessionSource::Claude, json!({})),
+                json!({"project": project}),
+                RuleConfig {
+                    survey,
+                    ..RuleConfig::default()
+                },
+                false,
+                &mut pass,
+            )
+            .await;
+            assert_eq!(
+                (
+                    outcome.eager_changes.get(SURVEY),
+                    pass.variables[0].get(SURVEY)
+                ),
+                (Some(&json!(expected)), Some(&json!(expected))),
+                "{survey:?} {project}"
+            );
+        }
+    }
+
+    // evaluation.py:831-835.
+    #[tokio::test]
+    async fn one_block_ends_the_pass_when_blocks_are_not_aggregated() {
+        let rows = || {
+            vec![
+                block(1, "fixture-first", "True", "First"),
+                block(2, "fixture-second", "True", "Second"),
+            ]
+        };
+        for mode in [PassMode::Full, PassMode::BlockEffectsOnly] {
+            for (aggregate_blocks, expected) in [
+                (false, &["fixture-first"][..]),
+                (true, &["fixture-first", "fixture-second"]),
+            ] {
+                let config = RuleConfig {
+                    aggregate_blocks,
+                    ..RuleConfig::default()
+                };
+                let (_, probe) = turn_end(rows(), json!({}), json!({}), mode, config).await;
+                let audit = probe.block_audit.lock().expect("fixture block audit");
+                let names: Vec<_> = audit.iter().map(|(name, _)| name.as_str()).collect();
+                assert_eq!(names, expected, "{mode:?} {aggregate_blocks}");
+            }
+        }
+    }
+
+    /// One event through the real driver and lifecycle in the admitted project.
+    struct Drive {
+        rows: Vec<StoredRule>,
+        seams: Seams,
+        stored: Value,
+        project: PassProject,
+        answer: Result<Option<ProjectRecord>, DriverError>,
+        config: RuleConfig,
+    }
+
+    impl Default for Drive {
+        fn default() -> Self {
+            Self {
+                rows: Vec::new(),
+                seams: Seams::default(),
+                stored: json!({}),
+                project: PassProject::Project(PROJECT),
+                answer: Ok(None),
+                config: RuleConfig::default(),
+            }
+        }
+    }
+
+    impl Drive {
+        async fn run(
+            self,
+            hook: &mut HookEvent,
+        ) -> (Result<DriverOutcome, DriverError>, Arc<Probe>, usize) {
+            let probe = Arc::new(Probe::default());
+            *probe.persisted.lock().expect("fixture variables") = red9c_vars(self.stored);
+            *probe.project.lock().expect("fixture project") = Some(self.answer);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let (count, config) = (reads.clone(), self.config);
+            let driver = driver_cases::subject(
+                self.rows,
+                probe.clone(),
+                Arc::new(lifecycle_rewrite::subject(self.seams)),
+            )
+            .with_rule_config(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                config
+            });
+            let classes = ToolClassPolicy::default();
+            let mut admission = Admission(0);
+            let result = driver
+                .evaluate(DriverInput {
+                    project: self.project,
+                    ..input(hook, Some(SESSION), &classes, &mut admission)
+                })
+                .await;
+            (result, probe, reads.load(Ordering::SeqCst))
+        }
+    }
+
+    #[tokio::test]
+    async fn enforcement_off_allows_before_any_gate() {
+        let gate = rule(
+            1,
+            "fixture-gate",
+            json!({
+                "event": "before_tool",
+                "mandatory": true,
+                "effects": [{"type": "block", "reason": "Fixture gate"}],
+            }),
+        );
+        let mut decisions = Vec::new();
+        for enforcement_enabled in [false, true] {
+            let enforcement = Arc::new(RecordingEnforcement::default());
+            let observers = ScriptedObservers::new([(
+                Kind::Interrupt,
+                note("fixture_observed", json!("kept")),
+            )]);
+            let mut hook = event(
+                HookEventType::BeforeTool,
+                SessionSource::Claude,
+                json!({"tool_name": "fixture_tool"}),
+            );
+            hook.cwd = Some("/synthetic/a".into());
+            let (result, probe, config_reads) = Drive {
+                rows: vec![gate.clone()],
+                seams: Seams {
+                    observers: Arc::new(observers),
+                    enforcement: enforcement.clone(),
+                    ..Seams::default()
+                },
+                stored: json!({"tool_block_pending": true, "_last_blocked_tool": "fixture_tool"}),
+                config: RuleConfig {
+                    enforcement_enabled,
+                    ..RuleConfig::default()
+                },
+                ..Drive::default()
+            }
+            .run(&mut hook)
+            .await;
+            let outcome = result.expect("completed fixture event");
+            assert_eq!(config_reads, 1, "one config read per event");
+            decisions.push((
+                outcome.response.decision,
+                enforcement.calls().is_empty(),
+                probe.loads.load(Ordering::SeqCst),
+            ));
+            if !enforcement_enabled {
+                // The observer write and the project persist. No retry is charged and the survey
+                // flag is not reached.
+                assert_eq!(
+                    probe.variables(),
+                    red9c_vars(json!({
+                        "tool_block_pending": true,
+                        "_last_blocked_tool": "fixture_tool",
+                        "fixture_observed": "kept",
+                        "project": {"name": "Unknown", "id": "unknown", "path": "/synthetic/a"},
+                    }))
+                );
+            }
+        }
+        assert_eq!(
+            decisions,
+            [
+                (HookDecision::Allow, true, 0),
+                (HookDecision::Block, false, 1),
+            ]
+        );
+    }
+
+    fn record(root: Option<&str>) -> Result<Option<ProjectRecord>, DriverError> {
+        Ok(Some(ProjectRecord {
+            name: "harbor".into(),
+            root: root.map(Into::into),
+        }))
+    }
+
+    // templating.py:105-113 and :157-213.
+    #[tokio::test]
+    async fn unresolved_project_is_read_once_and_persisted() {
+        let id = PROJECT.to_string();
+        let found = |path: &str| json!({"name": "harbor", "id": id, "path": path});
+        let unknown = |path: &str| json!({"name": "Unknown", "id": "unknown", "path": path});
+        let stored = json!({"name": "old", "id": "unknown", "path": "/synthetic/old", "extra": 1});
+        for (label, variable, answer, cwd, data, expected) in [
+            (
+                "absent",
+                None,
+                record(Some("/synthetic/root")),
+                None,
+                json!({}),
+                found("/synthetic/root"),
+            ),
+            (
+                "unknown id keeps its other keys",
+                Some(stored.clone()),
+                record(Some("/synthetic/root")),
+                None,
+                json!({}),
+                json!({"name": "harbor", "id": id, "path": "/synthetic/root", "extra": 1}),
+            ),
+            (
+                "empty path",
+                Some(found("")),
+                record(Some("/synthetic/root")),
+                None,
+                json!({}),
+                found("/synthetic/root"),
+            ),
+            (
+                "text",
+                Some(json!("harbor")),
+                record(Some("/synthetic/root")),
+                None,
+                json!({}),
+                found("/synthetic/root"),
+            ),
+            (
+                "no checkout keeps the old path",
+                Some(stored.clone()),
+                record(None),
+                Some("/synthetic/a"),
+                json!({}),
+                json!({"name": "harbor", "id": id, "path": "/synthetic/old", "extra": 1}),
+            ),
+            (
+                "no checkout and no path takes the event cwd",
+                None,
+                record(None),
+                Some("/synthetic/a"),
+                json!({"cwd": "/synthetic/b"}),
+                found("/synthetic/a"),
+            ),
+            (
+                "then the payload cwd",
+                None,
+                record(None),
+                Some(""),
+                json!({"cwd": "/synthetic/b"}),
+                found("/synthetic/b"),
+            ),
+            (
+                "no cwd at all",
+                None,
+                record(None),
+                None,
+                json!({}),
+                found(""),
+            ),
+            (
+                "no project row",
+                None,
+                Ok(None),
+                Some("/synthetic/a"),
+                json!({}),
+                unknown("/synthetic/a"),
+            ),
+            (
+                "a failed read keeps the stored project",
+                Some(stored.clone()),
+                Err(DriverError::InputUnavailable),
+                Some("/synthetic/a"),
+                json!({}),
+                stored.clone(),
+            ),
+            (
+                "a failed read with nothing stored",
+                None,
+                Err(DriverError::InputUnavailable),
+                Some("/synthetic/a"),
+                json!({}),
+                unknown("/synthetic/a"),
+            ),
+        ] {
+            let mut hook = event(HookEventType::AfterTool, SessionSource::Claude, data);
+            hook.cwd = cwd.map(Into::into);
+            let (result, probe, _) = Drive {
+                stored: variable.map_or(json!({}), |project| json!({"project": project})),
+                answer,
+                ..Drive::default()
+            }
+            .run(&mut hook)
+            .await;
+            result.expect("completed fixture event");
+            assert_eq!(
+                (
+                    probe.variables().get("project"),
+                    probe
+                        .project_reads
+                        .lock()
+                        .expect("fixture reads")
+                        .as_slice()
+                ),
+                (Some(&expected), &[PROJECT][..]),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn project_read_past_the_deadline_ends_the_event() {
+        let mut hook = event(HookEventType::AfterTool, SessionSource::Claude, json!({}));
+        let (result, probe, _) = Drive {
+            answer: Err(DriverError::DeadlineExceeded),
+            ..Drive::default()
+        }
+        .run(&mut hook)
+        .await;
+        assert_eq!(result.err(), Some(DriverError::DeadlineExceeded));
+        assert_eq!(probe.variables(), Map::new());
+    }
+
+    // Born passing: today nothing reads or writes the project, and an unknown name blocks.
+    #[tokio::test]
+    async fn eval_context_born_passing_controls() {
+        let resolved = json!({"name": "harbor", "id": "fixture", "path": "/synthetic/a"});
+        let no_id = json!({"path": "/synthetic/a"});
+        for (label, kind, stored, project, expected) in [
+            (
+                "resolved",
+                HookEventType::AfterTool,
+                json!({"project": resolved}),
+                PassProject::Project(PROJECT),
+                Some(&resolved),
+            ),
+            (
+                "a path without an id",
+                HookEventType::AfterTool,
+                json!({"project": no_id}),
+                PassProject::Project(PROJECT),
+                Some(&no_id),
+            ),
+            (
+                "global only",
+                HookEventType::AfterTool,
+                json!({}),
+                PassProject::GlobalOnly,
+                None,
+            ),
+            (
+                "an event without a trigger",
+                HookEventType::Interrupt,
+                json!({}),
+                PassProject::Project(PROJECT),
+                None,
+            ),
+        ] {
+            let mut hook = event(kind, SessionSource::Claude, json!({}));
+            let (result, probe, _) = Drive {
+                stored,
+                project,
+                answer: record(Some("/synthetic/root")),
+                ..Drive::default()
+            }
+            .run(&mut hook)
+            .await;
+            result.expect("completed fixture event");
+            assert_eq!(
+                (
+                    probe.variables().get("project"),
+                    probe
+                        .project_reads
+                        .lock()
+                        .expect("fixture reads")
+                        .as_slice()
+                ),
+                (expected, &[][..]),
+                "{label}"
+            );
+        }
+
+        for (name, _) in OWED.into_iter().chain(OWED_ALWAYS) {
+            let rows = vec![block(1, "fixture-gate", name, "Fixture gate")];
+            let (outcome, _) = turn_end(
+                rows,
+                json!({}),
+                json!({}),
+                PassMode::Full,
+                RuleConfig::default(),
+            )
+            .await;
+            assert_eq!(outcome.response.decision, HookDecision::Block, "{name}");
+        }
+    }
+}
+
+/// The git step of an admitted base merge (workflows/base_merge_commits.py:68-128).
+mod base_merge_git_step {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use gobby_core::hook_ledger::EpochScope;
+    use gobby_workflows::engine::driver::{DriverInput, DriverOutcome, PassProject, RuleDriver};
+    use gobby_workflows::engine::native_driver::BaseMergeBranches;
+    use gobby_workflows::engine::tool_class::ToolClassPolicy;
+    use gobby_workflows::event::SessionSource;
+    use gobby_workflows::seams::{
+        CheckoutFacts, NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
+        PathFact, PathKind,
+    };
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    use super::driver_cases::{Admission, Probe, input, note_row};
+    use super::lifecycle_rewrite::{ProxyResult, ScriptedProxy, Seams, object};
+    use super::observer_reads::event;
+    use super::*;
+    use gobby_workflows::definitions::StoredRule;
+
+    const HOME: &str = "/synthetic/node";
+    const ROOT: &str = "/synthetic/node/task-checkout";
+    const OTHER: &str = "/synthetic/node/other-checkout";
+    const INTEGRATION_TIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const LANDING_TIP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const UNRELATED_TIP: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const MERGE_BASE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    /// The adapter's metadata mark for a shell call whose directory it cannot prove.
+    const UNPROVEN: &str = "_native_shell_cwd_unproven";
+    const MACHINE: Uuid = Uuid::from_u128(520);
+    const SESSION: Uuid = Uuid::from_u128(521);
+    const PROJECT: Uuid = Uuid::from_u128(522);
+
+    /// The git state of ROOT. The merge brings in shared.txt and incoming.txt.
+    #[derive(Clone)]
+    struct Checkout {
+        merge_head: Option<&'static str>,
+        status: &'static str,
+        staged: &'static str,
+        conflicted: &'static str,
+        /// The first argument of a git read that fails.
+        failing: Option<&'static str>,
+        reads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Checkout {
+        fn clean() -> Self {
+            Self {
+                merge_head: None,
+                status: "",
+                staged: "",
+                conflicted: "",
+                failing: None,
+                reads: Arc::default(),
+            }
+        }
+
+        /// The conflict is resolved and staged.
+        fn merging() -> Self {
+            Self {
+                merge_head: Some(INTEGRATION_TIP),
+                status: "M  shared.txt\n",
+                staged: "shared.txt\0incoming.txt\0",
+                ..Self::clean()
+            }
+        }
+
+        fn conflicted() -> Self {
+            Self {
+                status: "UU shared.txt\n",
+                staged: "shared.txt\0incoming.txt\0",
+                conflicted: "shared.txt\0",
+                ..Self::merging()
+            }
+        }
+    }
+
+    impl NodeCheckoutBackend for Checkout {
+        fn read(
+            &mut self,
+            machine_id: Uuid,
+            request: NodeRequest,
+        ) -> Result<NodeReply, NodeReadError> {
+            assert_eq!(machine_id, MACHINE);
+            let (cwd, args) = match request {
+                NodeRequest::Files { paths, .. } => {
+                    let files = paths
+                        .into_iter()
+                        .map(|path| {
+                            let resolved = match path.strip_prefix("~/") {
+                                Some(rest) => Path::new(HOME).join(rest),
+                                None => Path::new(ROOT).join(&path),
+                            };
+                            let resolved = resolved.to_string_lossy().into_owned();
+                            let root = if resolved.starts_with(OTHER) {
+                                OTHER
+                            } else {
+                                ROOT
+                            };
+                            PathFact {
+                                kind: if resolved == root {
+                                    PathKind::Dir
+                                } else {
+                                    PathKind::File
+                                },
+                                path,
+                                resolved,
+                                checkout_root: Some(root.into()),
+                                git_common_dir: None,
+                                project_root: Some(root.into()),
+                                project_id: Some(PROJECT.to_string()),
+                                data: None,
+                                truncated: false,
+                            }
+                        })
+                        .collect();
+                    return Ok(NodeReply::Files(CheckoutFacts {
+                        root: ROOT.into(),
+                        project_id: PROJECT.to_string(),
+                        home: HOME.into(),
+                        temp_dir: "/synthetic/tmp".into(),
+                        files,
+                    }));
+                }
+                NodeRequest::Git { cwd, args, .. } => (cwd, args),
+            };
+            assert_eq!(cwd, ROOT);
+            let args: Vec<_> = args
+                .iter()
+                .map(|arg| arg.to_str().expect("fixture argument"))
+                .collect();
+            self.reads
+                .lock()
+                .expect("fixture reads")
+                .push(args.join(" "));
+            let answer = match args.as_slice() {
+                [verb, ..] if self.failing == Some(*verb) => None,
+                ["rev-parse", "--verify", "-q", revision] => match *revision {
+                    "MERGE_HEAD" => self.merge_head,
+                    "refs/heads/fixture-integration^{commit}"
+                    | "integration^{commit}"
+                    | "FETCH_HEAD^{commit}" => Some(INTEGRATION_TIP),
+                    "refs/heads/fixture-landing^{commit}" | "landing^{commit}" => Some(LANDING_TIP),
+                    "feature^{commit}" => Some(UNRELATED_TIP),
+                    _ => None,
+                },
+                ["merge-base", "HEAD", INTEGRATION_TIP] => Some(MERGE_BASE),
+                ["status", "--porcelain", "--untracked-files=no"] => Some(self.status),
+                ["diff", "-z", "--name-only", "--no-renames", "--cached"] => Some(self.staged),
+                ["diff", "-z", "--name-only", "--diff-filter=U"] => Some(self.conflicted),
+                [
+                    "diff",
+                    "-z",
+                    "--name-only",
+                    "--no-renames",
+                    MERGE_BASE,
+                    INTEGRATION_TIP,
+                ] => Some("shared.txt\0incoming.txt\0"),
+                _ => panic!("unexpected read-only Git request {args:?}"),
+            };
+            Ok(NodeReply::Git(NodeGitResult {
+                exit_code: Some(i32::from(answer.is_none())),
+                timed_out: false,
+                stdout: answer.unwrap_or_default().as_bytes().to_vec(),
+                stderr: String::new(),
+                truncated: false,
+            }))
+        }
+    }
+
+    /// Whether a rule condition sees the git step admitted.
+    async fn admitted(checkout: &Checkout, granted: bool, cwd: &str, data: Value) -> bool {
+        let rule = rule(json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "when": "base_merge_git_step",
+            "effects": [{"type": "set_variable", "variable": "fixture_step", "value": true}],
+        }));
+        let lifecycle = Arc::new(lifecycle_rewrite::subject(Seams::default()));
+        let outcome = drive(checkout, granted, cwd, data, vec![rule], lifecycle).await;
+        outcome.eager_changes.get("fixture_step") == Some(&json!(true))
+    }
+
+    fn rule(body: Value) -> StoredRule {
+        StoredRule {
+            id: Uuid::from_u128(523),
+            name: "fixture-git-step".into(),
+            definition: Some(body),
+            ..note_row()
+        }
+    }
+
+    async fn drive(
+        checkout: &Checkout,
+        granted: bool,
+        cwd: &str,
+        data: Value,
+        rules: Vec<StoredRule>,
+        lifecycle: Arc<dyn DriverLifecycle>,
+    ) -> DriverOutcome {
+        let probe = Arc::new(Probe::default());
+        if granted {
+            probe
+                .base_merge_branches
+                .lock()
+                .expect("fixture merge authority")
+                .insert(
+                    (SESSION, PROJECT, PathBuf::from(ROOT)),
+                    BaseMergeBranches {
+                        integration: "fixture-integration".into(),
+                        landing: "fixture-landing".into(),
+                    },
+                );
+        }
+        let backend = checkout.clone();
+        let driver = driver_cases::subject(rules, probe, lifecycle)
+            .with_node_checkout(move || Box::new(backend.clone()));
+        let mut hook = event(HookEventType::BeforeTool, SessionSource::Claude, data);
+        if let Some(mark) = hook.data.remove(UNPROVEN) {
+            hook.metadata.insert(UNPROVEN.into(), mark);
+        }
+        hook.cwd = (!cwd.is_empty()).then(|| cwd.into());
+        let classes = ToolClassPolicy::default();
+        let mut admission = Admission(0);
+        driver
+            .evaluate(DriverInput {
+                project: PassProject::Project(PROJECT),
+                checkout_origin: EpochScope::Remote(MACHINE),
+                ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+            })
+            .await
+            .expect("completed fixture pass")
+    }
+
+    fn shell(command: &str) -> Value {
+        json!({"tool_name": "Bash", "tool_input": {"command": command}})
+    }
+
+    #[tokio::test]
+    async fn admitted_merge_steps_reach_the_rules() {
+        let (clean, merging, conflicted) = (
+            Checkout::clean(),
+            Checkout::merging(),
+            Checkout::conflicted(),
+        );
+        let nothing_staged = Checkout {
+            staged: "",
+            ..Checkout::merging()
+        };
+        let targeted = format!("git -C {ROOT} merge --abort");
+        let side = format!("{ROOT}/side");
+        let mut answers = Vec::new();
+        for (checkout, cwd, command) in [
+            (&clean, ROOT, "git merge integration"),
+            (&clean, ROOT, "git merge --no-ff --no-edit landing"),
+            (&merging, ROOT, "git commit --no-edit"),
+            (
+                &merging,
+                ROOT,
+                "git commit -m 'Merge base: #1 (task/main), fixture.'",
+            ),
+            (&merging, ROOT, "git merge --continue"),
+            (&merging, ROOT, "git merge --abort"),
+            (&nothing_staged, ROOT, "git commit --no-edit"),
+            (&conflicted, ROOT, "git add -- shared.txt"),
+            (&conflicted, ROOT, "git add -- shared.txt ./shared.txt"),
+            (&merging, OTHER, targeted.as_str()),
+            (&merging, side.as_str(), "git merge --abort"),
+        ] {
+            answers.push((command, admitted(checkout, true, cwd, shell(command)).await));
+        }
+        // A call's own directory never selects the root: it equals the event's, or an absolute
+        // `-C` names the root.
+        for (name, command, workdir) in [
+            ("same directory", "git merge --abort", ROOT),
+            ("absolute target", targeted.as_str(), OTHER),
+        ] {
+            let data = json!({
+                "tool_name": "Bash", "tool_input": {"command": command, "workdir": workdir},
+            });
+            answers.push((name, admitted(&merging, true, ROOT, data).await));
+        }
+        let refused: Vec<_> = answers.iter().filter(|(_, admitted)| !admitted).collect();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn other_git_steps_stay_gated() {
+        let (clean, merging, conflicted) = (
+            Checkout::clean(),
+            Checkout::merging(),
+            Checkout::conflicted(),
+        );
+        let foreign = Checkout {
+            merge_head: Some(UNRELATED_TIP),
+            ..Checkout::merging()
+        };
+        let foreign_conflict = Checkout {
+            merge_head: Some(UNRELATED_TIP),
+            ..Checkout::conflicted()
+        };
+        let unclean = Checkout {
+            status: " M task.txt\n",
+            ..Checkout::clean()
+        };
+        let extra_staged = Checkout {
+            staged: "shared.txt\0task.txt\0",
+            ..Checkout::merging()
+        };
+        let failing = |verb| Checkout {
+            failing: Some(verb),
+            ..Checkout::merging()
+        };
+        let (no_base, no_diff) = (failing("merge-base"), failing("diff"));
+        let no_status = Checkout {
+            failing: Some("status"),
+            ..Checkout::clean()
+        };
+        let other = format!("git -C {OTHER} merge --abort");
+        for (name, checkout, command) in [
+            ("ref off the tips", &clean, "git merge feature"),
+            ("unknown ref", &clean, "git merge fixture-unknown"),
+            ("fetched heads", &clean, "git merge FETCH_HEAD"),
+            ("tracked changes", &unclean, "git merge integration"),
+            ("status fails", &no_status, "git merge integration"),
+            ("no merge to commit", &clean, "git commit --no-edit"),
+            ("no merge to continue", &clean, "git merge --continue"),
+            ("no merge to abort", &clean, "git merge --abort"),
+            ("no merge to stage for", &clean, "git add -- shared.txt"),
+            ("merge inside a merge", &merging, "git merge integration"),
+            ("unadmitted merge, commit", &foreign, "git commit --no-edit"),
+            ("unadmitted merge, abort", &foreign, "git merge --abort"),
+            (
+                "unadmitted merge, add",
+                &foreign_conflict,
+                "git add -- shared.txt",
+            ),
+            (
+                "staged path of its own",
+                &extra_staged,
+                "git commit --no-edit",
+            ),
+            ("merge base fails", &no_base, "git commit --no-edit"),
+            ("diff fails", &no_diff, "git commit --no-edit"),
+            ("path not conflicted", &conflicted, "git add -- task.txt"),
+            (
+                "one path not conflicted",
+                &conflicted,
+                "git add -- shared.txt task.txt",
+            ),
+            ("resolved path", &merging, "git add -- shared.txt"),
+            ("other checkout", &merging, other.as_str()),
+        ] {
+            assert!(
+                !admitted(checkout, true, ROOT, shell(command)).await,
+                "{name}"
+            );
+        }
+        assert!(
+            !admitted(&merging, false, ROOT, shell("git merge --abort")).await,
+            "no grant"
+        );
+        let targeted = format!("git -C {ROOT} merge --abort");
+        for (name, data) in [
+            (
+                "own directory elsewhere",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "workdir": OTHER,
+                }}),
+            ),
+            (
+                "unproven directory",
+                json!({"tool_name": "Bash", "tool_input": {"command": "git merge --abort"},
+                    UNPROVEN: true}),
+            ),
+            (
+                "unproven directory, same path",
+                json!({"tool_name": "Bash", UNPROVEN: true, "tool_input": {
+                    "command": "git merge --abort", "workdir": ROOT,
+                }}),
+            ),
+            (
+                "unproven directory, absolute target",
+                json!({"tool_name": "Bash", UNPROVEN: true, "tool_input": {"command": targeted}}),
+            ),
+            (
+                "own directory below the root",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "workdir": format!("{ROOT}/side"),
+                }}),
+            ),
+            (
+                "own directory elsewhere, cwd key",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "cwd": OTHER,
+                }}),
+            ),
+            (
+                "own directory below the root, cwd key",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "cwd": format!("{ROOT}/side"),
+                }}),
+            ),
+            (
+                "own directory under a home mark",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "workdir": "~/task-checkout",
+                }}),
+            ),
+            (
+                "own directory elsewhere, relative target",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git -C . merge --abort", "workdir": OTHER,
+                }}),
+            ),
+            (
+                "not a shell tool",
+                json!({"tool_name": "Read", "tool_input": {
+                    "file_path": "task.txt", "command": "git merge --abort",
+                }}),
+            ),
+            (
+                "two command texts",
+                json!({"tool_name": "Bash", "command": "git status",
+                    "tool_input": {"command": "git merge --abort"}}),
+            ),
+            (
+                "two command texts in the input",
+                json!({"tool_name": "Bash", "tool_input": {
+                    "command": "git merge --abort", "cmd": "git status",
+                }}),
+            ),
+        ] {
+            assert!(!admitted(&merging, true, ROOT, data).await, "{name}");
+        }
+        let borrowed = json!({"tool_name": "Bash", "tool_input": {
+            "command": "git merge --abort", "workdir": ROOT,
+        }});
+        assert!(
+            !admitted(&merging, true, OTHER, borrowed).await,
+            "own directory selects the root"
+        );
+        // An event without a directory, or with a relative one, proves no worktree.
+        for cwd in ["", "task-checkout"] {
+            for command in ["git merge --abort", targeted.as_str()] {
+                assert!(
+                    !admitted(&merging, true, cwd, shell(command)).await,
+                    "directory {cwd:?}, {command}"
+                );
+            }
+        }
+        // Operands resolve against the directory the command runs in (:210-222).
+        assert!(
+            !admitted(
+                &conflicted,
+                true,
+                &format!("{ROOT}/side"),
+                shell("git add -- shared.txt")
+            )
+            .await,
+            "same name in a subdirectory"
+        );
+    }
+
+    // Text outside the closed grammar is refused before any read.
+    #[tokio::test]
+    async fn text_outside_the_grammar_reads_nothing() {
+        for command in [
+            "git merge --ff-only integration",
+            "git merge --no-commit integration",
+            "git merge --quit",
+            "git add shared.txt",
+            "git commit -m \"fixture message\"",
+            "git commit -F message.txt",
+            "git commit --no-edit ",
+            "git commit --no-edit\n",
+            "git commit --no-edit && git status",
+            "git status",
+        ] {
+            let checkout = Checkout::merging();
+            assert!(
+                !admitted(&checkout, true, ROOT, shell(command)).await,
+                "{command:?}"
+            );
+            assert!(
+                checkout.reads.lock().expect("fixture reads").is_empty(),
+                "{command:?}"
+            );
+        }
+    }
+
+    // The gate reads the final command, so it blocks in the replay alone, and only while the
+    // replay still holds the step.
+    #[tokio::test]
+    async fn replay_keeps_the_step_only_behind_the_launcher() {
+        const COMMIT: &str = "git commit --no-edit";
+        let input = |command: &str| json!({"command": command});
+        let mut answers = Vec::new();
+        for (name, updates, proxied, last) in [
+            (
+                "launcher",
+                None,
+                Some(input("rtk git commit --no-edit")),
+                "rtk git commit --no-edit",
+            ),
+            (
+                "launcher, other text",
+                None,
+                Some(input("rtk git merge --abort")),
+                "rtk git merge --abort",
+            ),
+            (
+                "launcher, two spaces",
+                None,
+                Some(input("rtk  git commit --no-edit")),
+                "rtk  git commit --no-edit",
+            ),
+            (
+                "launcher, more text",
+                None,
+                Some(input("rtk git commit --no-edit && git status")),
+                "rtk git commit --no-edit && git status",
+            ),
+            (
+                "launcher, another field",
+                None,
+                Some(json!({"command": "rtk git commit --no-edit", "workdir": OTHER})),
+                "rtk git commit --no-edit",
+            ),
+            (
+                "another admitted form",
+                Some(input("git merge --continue")),
+                None,
+                "git merge --continue",
+            ),
+        ] {
+            let mut rules = vec![rule(json!({
+                "event": "before_tool",
+                "mandatory": true,
+                "when": format!("base_merge_git_step and tool_input.get('command') == '{last}'"),
+                "effects": [{"type": "block", "reason": "fixture"}],
+            }))];
+            if let Some(updates) = updates {
+                rules.push(StoredRule {
+                    id: Uuid::from_u128(524),
+                    name: "fixture-rewrite".into(),
+                    ..rule(json!({
+                        "event": "before_tool",
+                        "mandatory": true,
+                        "effects": [{"type": "rewrite_input", "input_updates": updates}],
+                    }))
+                });
+            }
+            let proxy = Arc::new(ScriptedProxy::new(
+                proxied.map_or(ProxyResult::Unchanged, |input| {
+                    ProxyResult::Changed(object(input))
+                }),
+            ));
+            let lifecycle = Arc::new(ProxyFixture(lifecycle_rewrite::subject(Seams {
+                proxies: proxy.clone(),
+                ..Seams::default()
+            })));
+            let merging = Checkout::merging();
+            let outcome = drive(&merging, true, ROOT, shell(COMMIT), rules, lifecycle).await;
+            assert_eq!(proxy.calls().len(), 1, "{name}");
+            answers.push((name, outcome.response.decision == HookDecision::Block));
+        }
+        assert_eq!(
+            answers,
+            [
+                ("launcher", true),
+                ("launcher, other text", false),
+                ("launcher, two spaces", false),
+                ("launcher, more text", false),
+                ("launcher, another field", false),
+                ("another admitted form", false),
+            ]
+        );
     }
 }
