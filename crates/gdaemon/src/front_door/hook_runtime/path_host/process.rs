@@ -233,6 +233,21 @@ mod tests {
     }
 
     #[test]
+    fn temp_dir_keeps_a_literal_curdir() -> std::io::Result<()> {
+        // `_get_default_tempdir` skips `abspath` for a candidate equal to `os.curdir`
+        // (CPython 3.14.3 Lib/tempfile.py:180-196).
+        let scratch = tempfile::tempdir()?;
+        let cwd = std::fs::canonicalize(scratch.path())?;
+        let env = lookup(vec![("TMPDIR", OsString::from("."))]);
+        assert_eq!(
+            temp_dir(&env, &cwd).as_deref().map(Path::as_os_str),
+            Some(OsStr::new(".")),
+            "TMPDIR='.' is returned as '.'"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn facts_follow_python() -> std::io::Result<()> {
         let scratch = tempfile::tempdir()?;
         let base = std::fs::canonicalize(scratch.path())?;
