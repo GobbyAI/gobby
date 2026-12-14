@@ -9,9 +9,7 @@
 //! resolve the SHA, check a link's paths against the claim holder's other live edits and
 //! read the integration branch, as `link_commit` and `unlink_commit_audited` do.
 //! Persistence belongs to the service, which rechecks the claim under the task row lock.
-//! Only a single non-merge commit's net diff is ported: a merge commit refuses.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
@@ -24,6 +22,7 @@ use super::{
     claim_holder, held_paths_available, named_task, refused, session_provenance, verified,
 };
 use crate::commits::CommitError;
+use crate::diff::net_patch::collect_net_commit_paths;
 use crate::git::CHECKOUT_FREE_PROJECT_IDS;
 
 /// `TaskToolErrorCode.SESSION_REQUIRED` text for an unlink without a session.
@@ -152,7 +151,11 @@ pub(crate) async fn admit_link_commit(
 ) -> Result<AdmittedLink, CommitError> {
     let root = checkout_root(task);
     let sha = normalize_commit_sha(git, &root, commit_sha).await?;
-    let paths = net_commit_paths(git, &root, &sha).await?;
+    // `collect_net_commit_paths_async` over the commit as both the linked set and its candidate.
+    let paths = collect_net_commit_paths(git, &root, std::slice::from_ref(&sha), Some(&sha))
+        .await
+        .map_err(|_| refused(COMMIT_PATHS, NET_DIFF))?
+        .changed;
     if let Some(owner) = claim_holder(tx, &task.task_id).await? {
         held_paths_available(tx, &owner, &task.task_id, &sha, &root, &paths, git).await?;
     }
@@ -208,8 +211,6 @@ pub(crate) async fn admit_unlink_commit(
     }
 }
 
-/// Git's empty tree: a root commit's net change is against it.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// `collect_net_commit_paths_async`'s refusal when the commit cannot be netted.
 const NET_DIFF: &str = "Cannot compute the net diff of the linked commits against their base.";
 const COMMON_DIR: [&str; 3] = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -263,72 +264,6 @@ async fn normalize_commit_sha(
         Ok(short) if !short.trim().is_empty() => Ok(short.trim().to_owned()),
         _ => Err(invalid()),
     }
-}
-
-/// `collect_net_commit_paths_async` for one commit: every path its diff against its parent
-/// (or the empty tree) changes, a rename's source included. A merge commit's net diff is
-/// not ported, so it refuses.
-async fn net_commit_paths(
-    git: &DaemonGit,
-    root: &Path,
-    sha: &str,
-) -> Result<BTreeSet<String>, CommitError> {
-    let net_diff = || refused(COMMIT_PATHS, NET_DIFF);
-    let parents = git_run(git, root, &["rev-list", "--parents", "-n", "1", sha])
-        .await
-        .map_err(|_| net_diff())?;
-    let base = match parents.split_whitespace().count() {
-        1 => EMPTY_TREE.to_owned(),
-        2 => format!("{sha}^1"),
-        _ => return Err(net_diff()),
-    };
-    let listing = git_run(
-        git,
-        root,
-        &[
-            "diff",
-            "--find-renames",
-            "--find-copies",
-            "--name-status",
-            "-z",
-            &base,
-            sha,
-        ],
-    )
-    .await
-    .map_err(|_| net_diff())?;
-    let mut changed = BTreeSet::new();
-    let mut fields = listing.split('\0');
-    while let Some(status) = fields.next() {
-        let Some(kind) = status.trim().chars().next() else {
-            continue;
-        };
-        // Renames and copies name a source then a destination; a copy's source is unchanged.
-        let mut names = vec![fields.next().unwrap_or("")];
-        if matches!(kind, 'R' | 'C') {
-            names.push(fields.next().unwrap_or(""));
-        }
-        if kind == 'C' {
-            names.remove(0);
-        }
-        changed.extend(names.into_iter().filter_map(repo_path));
-    }
-    Ok(changed)
-}
-
-/// `_normalize_git_repo_path`: a repo-relative path, never absolute or escaping.
-fn repo_path(value: &str) -> Option<String> {
-    if value.is_empty() || value.starts_with('/') {
-        return None;
-    }
-    let parts: Vec<&str> = value
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect();
-    if parts.contains(&"..") {
-        return None;
-    }
-    Some(parts.join("/"))
 }
 
 /// Whether `sha` is on the integration branch of this machine's registered main checkout, or

@@ -193,7 +193,6 @@ const LANDED_DATE: &str = "2026-01-01T00:00:00Z";
 const FEATURE_DATE: &str = "2026-01-03T00:00:00Z";
 /// `FEATURE_DATE` as a Unix timestamp.
 const FEATURE_EPOCH: f64 = 1_767_398_400.0;
-const NET_DIFF: &str = "Cannot compute the net diff of the linked commits against their base.";
 
 /// The fixture checkout as a repository: a root commit landed on the integration branch
 /// `trunk`, and an unlanded `feature` commit that edits `src/shared.rs` and deletes
@@ -347,21 +346,6 @@ fn link_refuses_paths_another_held_task_is_editing() -> Result<()> {
         // An edit begun a full second after the commit cannot have contaminated it.
         owner_holds_child(&fx, json!({"src/shared.rs": FEATURE_EPOCH + 1.0})).await?;
         link(&fx, &repo, &feature, false).await?;
-        Ok(())
-    })
-}
-
-#[test]
-fn link_refuses_a_merge_commit_until_its_net_diff_is_ported() -> Result<()> {
-    with_fixture(async |fx| {
-        let Commits { repo, .. } = commits(&fx)?;
-        repo.git(
-            &["merge", "-q", "--no-ff", "-m", "merge feature", "feature"],
-            Some(FEATURE_DATE),
-        )?;
-        let merge = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
-        let (code, message) = refusal(link(&fx, &repo, &merge, false).await);
-        assert_eq!((code, message.as_str()), (COMMIT_PATHS, NET_DIFF));
         Ok(())
     })
 }
