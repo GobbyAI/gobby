@@ -4,7 +4,7 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use uuid::Uuid;
 
-use super::reads::{ObserverRead, SessionRow};
+use super::reads::{ObserverRead, SessionRow, TaskLink, TaskRow};
 
 /// Hub reads for the native lifecycle observers.
 pub struct HubObserverReads {
@@ -14,6 +14,30 @@ pub struct HubObserverReads {
 impl HubObserverReads {
     pub fn new(pool: Arc<Pool>) -> Self {
         Self { pool }
+    }
+
+    pub async fn is_ancestor(&self, _ancestor: Uuid, _descendant: Uuid) -> ObserverRead<bool> {
+        ObserverRead::Available(false)
+    }
+
+    pub async fn task(&self, _task_id: &str) -> ObserverRead<TaskRow> {
+        ObserverRead::Missing
+    }
+
+    pub async fn task_by_ref(
+        &self,
+        _project_id: Option<&str>,
+        _task_ref: &str,
+    ) -> ObserverRead<TaskRow> {
+        ObserverRead::Missing
+    }
+
+    pub async fn claimed_tasks_of(&self, _session_id: Uuid) -> ObserverRead<Vec<TaskRow>> {
+        ObserverRead::Available(Vec::new())
+    }
+
+    pub async fn session_task_links(&self, _session_id: Uuid) -> ObserverRead<Vec<TaskLink>> {
+        ObserverRead::Available(Vec::new())
     }
 
     /// Read the observer fields for the caller's verified session ID.
