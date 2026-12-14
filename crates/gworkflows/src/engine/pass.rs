@@ -95,15 +95,21 @@ pub trait CheckoutHelpers: Send {
     fn call(
         &mut self,
         project_id: Option<Uuid>,
+        project_path: Option<&str>,
         variables: &Map<String, Json>,
         name: &str,
         args: Args,
     ) -> Result<Value, HelperError>;
 }
 
+const OUTSTANDING_MONOLITH_PATHS: &str = "outstanding_monolith_paths";
+
 /// Whether a helper needs the delivery's checkout reads.
 pub(super) fn is_checkout_helper(name: &str) -> bool {
-    matches!(name, CHECKOUT_WRITE_PATHS_MATCH | NAVIGATION_REQUIRES_INDEX)
+    matches!(
+        name,
+        CHECKOUT_WRITE_PATHS_MATCH | NAVIGATION_REQUIRES_INDEX | OUTSTANDING_MONOLITH_PATHS
+    )
 }
 
 impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
@@ -112,10 +118,19 @@ impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
     fn call(
         &mut self,
         project_id: Option<Uuid>,
+        project_path: Option<&str>,
         variables: &Map<String, Json>,
         name: &str,
         mut args: Args,
     ) -> Result<Value, HelperError> {
+        if name == OUTSTANDING_MONOLITH_PATHS {
+            return helpers::monolith_guard::outstanding_monolith_paths(
+                self,
+                project_path,
+                variables,
+                &args,
+            );
+        }
         let matches_paths = name == CHECKOUT_WRITE_PATHS_MATCH;
         let parameter = if matches_paths { "event_data" } else { "data" };
         let given = args.positional.first_mut().or_else(|| {
@@ -715,6 +730,17 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
                 self.input.project_id,
                 self.input.project_path,
                 &args,
+            );
+            return Box::pin(async move { result });
+        }
+        if name == OUTSTANDING_MONOLITH_PATHS {
+            let result = CheckoutHelpers::call(
+                self.reads,
+                self.input.project_id,
+                self.input.project_path,
+                self.variables,
+                name,
+                args,
             );
             return Box::pin(async move { result });
         }

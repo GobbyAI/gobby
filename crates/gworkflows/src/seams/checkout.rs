@@ -349,6 +349,13 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         matches!(self.checkout, Checkout::Remote(_))
     }
 
+    pub(crate) fn node_machine_id(&self) -> Option<Uuid> {
+        match &self.checkout {
+            Checkout::Local(_) => None,
+            Checkout::Remote(node) => Some(node.machine_id()),
+        }
+    }
+
     /// `_checkout_probe` (`_normalization_git.py:338-340`): a hub-local Git cwd resolves
     /// leniently; a node cwd stays as given, since the node resolves its own root. A hub-local
     /// link that loops or cannot be read refuses.

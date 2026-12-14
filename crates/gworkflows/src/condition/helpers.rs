@@ -11,6 +11,7 @@ pub(crate) mod instruction_requirements;
 pub(crate) mod instructions;
 pub(crate) mod mcp_conditions;
 pub mod message_delivery;
+pub(crate) mod monolith_guard;
 pub(crate) mod navigation;
 pub mod paths;
 pub mod posix_glob;
@@ -177,7 +178,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
     use UnboundOwner::{Dormant, Gates, Unwired};
     &[
         ("dev_pod_launch_refusal", Dormant),
-        ("outstanding_monolith_paths", Gates),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
     ]

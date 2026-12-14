@@ -74,6 +74,10 @@ impl<'a, B: NodeCheckoutBackend> LatchedReads<'a, B> {
         }
     }
 
+    pub(super) fn machine_id(&self) -> Uuid {
+        self.machine_id
+    }
+
     /// `path_facts`: only paths the memo lacks are queried; the node fills one reply
     /// budget in request order, so entries it cut are asked again until all are answered.
     pub(super) fn path_facts(
