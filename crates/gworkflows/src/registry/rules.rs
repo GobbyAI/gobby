@@ -12,6 +12,7 @@ use gobby_core::admission::{self, Admission, ListScope, Refusal, json_media_type
 use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::TransactionError;
 use gobby_templates::rule_normalization::prepare_rule_definition_for_persist;
+use gobby_templates::sync::variables::embedded_variable_template;
 use serde_json::{Map, Value, json};
 
 use crate::condition::ParseCause;
@@ -24,7 +25,9 @@ use crate::normalize::python_source::parse_expression;
 use crate::templates::{Templates, ValidationRenderError};
 
 use super::rule_store::{self, BodyFilter, RuleRow};
-use super::{RuleServices, RuleServicesBag, template_update, validation, views};
+use super::{
+    RuleServices, RuleServicesBag, template_update, validation, variable_store, variables, views,
+};
 
 pub(super) mod mutations;
 
@@ -37,6 +40,7 @@ pub(crate) enum Route {
     Groups,
     Tags,
     List,
+    VariablesList,
     CheckCreate,
     Get,
     Delete,
@@ -48,6 +52,7 @@ impl Route {
             (&Method::GET, "/api/rules/groups") => Some(Self::Groups),
             (&Method::GET, "/api/rules/tags") => Some(Self::Tags),
             (&Method::GET, "/api/rules") => Some(Self::List),
+            (&Method::GET, "/api/variables") => Some(Self::VariablesList),
             (&Method::POST, "/api/rules") => Some(Self::CheckCreate),
             (&Method::PUT, "/api/rules/bulk-toggle") => Some(Self::BulkToggle),
             (&Method::PUT, path) if path.strip_suffix("/toggle").is_some_and(named_path) => {
@@ -129,6 +134,7 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
         Route::Groups => facets(&services.0, &parts, Facet::Groups).await,
         Route::Tags => facets(&services.0, &parts, Facet::Tags).await,
         Route::List => list(context, &services.0, &parts, &Query::of(&parts)).await,
+        Route::VariablesList => list_variables(&services.0, &parts, &Query::of(&parts)).await,
         Route::CheckCreate => create(context, &services.0, &parts.headers, body).await,
         Route::Update | Route::Toggle | Route::BulkToggle | Route::Delete => {
             mutations::serve(&services.0, &mut parts, route, body).await
@@ -501,6 +507,40 @@ async fn facets(services: &RuleServices, parts: &Parts, facet: Facet) -> Reply {
 }
 
 /// `list_rules_endpoint`.
+async fn list_variables(services: &RuleServices, parts: &Parts, query: &Query) -> Reply {
+    let enabled = query.flag("enabled")?;
+    let include_deleted = query.flag("include_deleted")?.unwrap_or(false);
+    let selector = query.last("project_id");
+    let rows = admission::scoped_list(parts, move |scope| async move {
+        let project = match &scope {
+            ListScope::Project(project) => Some(project.as_str()),
+            ListScope::All => selector,
+        };
+        let rows = services
+            .pool()
+            .transaction(None, async |txn| {
+                variable_store::list_definitions(txn, project, enabled, include_deleted).await
+            })
+            .await?;
+        Ok::<_, variable_store::StoreError>(
+            rows.into_iter()
+                .map(|row| {
+                    let project = row.variable.project_id.clone();
+                    (row, project)
+                })
+                .collect(),
+        )
+    })
+    .await
+    .map_err(lookup_refusal)?;
+    let body = variables::annotate_definitions(
+        rows.iter().map(admission::Scoped::get),
+        embedded_variable_template,
+    )
+    .map_err(|_| internal_error())?;
+    Ok(json_response(Status::OK, &body))
+}
+
 async fn list(
     context: &FamilyContext,
     services: &RuleServices,
