@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use gobby_core::casefold::casefold;
+use gobby_core::domain_error::{DomainError, http::python::internal_500};
 
 use super::json_response;
-use super::usage::{CapacitySnapshot, UsageService};
+use super::usage::{CapacitySnapshot, UsageError, UsageService};
 
 pub(super) const PATH: &str = "/api/providers/{provider}/usage";
 
@@ -16,16 +16,24 @@ pub(super) fn matches(path: &str) -> bool {
 }
 
 pub(super) async fn response(service: Option<&Arc<UsageService>>, provider: &str) -> Response {
-    let provider = casefold(provider.trim());
+    let provider = casefold(gobby_core::admission::py_strip(provider));
     if provider.is_empty() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return usage_error(UsageError::EmptyProvider);
     }
     let snapshot = match service {
         Some(service) => match service.get(&provider).await {
             Ok(snapshot) => snapshot,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Err(error) => return usage_error(error),
         },
         None => CapacitySnapshot::unknown(&provider, "provider capacity service unavailable"),
     };
     json_response(&snapshot.to_json())
+}
+
+fn usage_error(error: UsageError) -> Response {
+    tracing::error!("Provider usage request failed");
+    let (status, body) = internal_500(&DomainError::internal(error));
+    let mut response = json_response(&body);
+    *response.status_mut() = status;
+    response
 }
