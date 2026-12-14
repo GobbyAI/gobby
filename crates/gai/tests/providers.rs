@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
@@ -606,6 +606,171 @@ async fn local_model_groups_use_current_context_identity() {
         ],
         "catalog discovery should not recollect context",
     );
+}
+
+const ENDPOINT_KEY_A: &str = "synthetic-endpoint-key-a";
+const ENDPOINT_KEY_B: &str = "synthetic-endpoint-key-b";
+const CALLER_TOKEN: &str = "synthetic-caller-token";
+
+/// One outbound discovery request as the host received it.
+struct SentRequest {
+    url: String,
+    authorization: Option<(String, bool)>,
+    other_headers: Vec<String>,
+    debug: String,
+}
+
+#[derive(Default)]
+struct KeyedCatalogHost {
+    sent: Mutex<Vec<SentRequest>>,
+}
+
+impl AiHost for KeyedCatalogHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        let model = match (request.method.as_str(), request.url.as_str()) {
+            ("GET", "http://127.0.0.1:31/v1/models") => "synthetic-keyed-a-chat",
+            ("GET", "http://127.0.0.1:32/v1/models") => "synthetic-keyed-b-chat",
+            ("GET", "http://127.0.0.1:33/v1/models") => "synthetic-keyless-chat",
+            _ => panic!("unexpected catalog discovery request"),
+        };
+        let authorization = request.headers.get(header::AUTHORIZATION).map(|value| {
+            let text = value
+                .to_str()
+                .expect("ASCII authorization value")
+                .to_owned();
+            (text, value.is_sensitive())
+        });
+        let other_headers = request
+            .headers
+            .iter()
+            .filter(|(name, _)| *name != header::AUTHORIZATION)
+            .map(|(name, value)| format!("{name}: {}", String::from_utf8_lossy(value.as_bytes())))
+            .collect();
+        self.sent.lock().unwrap().push(SentRequest {
+            url: request.url.clone(),
+            authorization,
+            other_headers,
+            debug: format!("{request:?}"),
+        });
+        Box::pin(async move {
+            Ok(HostResponse {
+                status: StatusCode::OK,
+                headers: Default::default(),
+                body: serde_json::to_vec(&json!({"data": [{"id": model}]}))
+                    .expect("discovery JSON")
+                    .into(),
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("model catalog must not launch a provider")
+    }
+
+    fn which(&self, _name: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+/// Each configured Chat Completions endpoint's discovery reaches its own bound destination
+/// with its own configured credential, as a sensitive header; a keyless endpoint's request
+/// carries none, and the caller's credential stays at the daemon edge. No credential reaches
+/// the catalog JSON, a request URL, another header or a request's diagnostics.
+#[tokio::test]
+async fn catalog_credentials_are_endpoint_scoped() {
+    let host = Arc::new(KeyedCatalogHost::default());
+    let ai = state(
+        json!({
+            "ai.generation.endpoints.synthetic-keyed-a.api_base": "http://127.0.0.1:31/v1",
+            "ai.generation.endpoints.synthetic-keyed-a.model": "synthetic-keyed-a-chat",
+            "ai.generation.endpoints.synthetic-keyed-a.protocol": "openai-compatible",
+            "ai.generation.endpoints.synthetic-keyed-a.api_key": ENDPOINT_KEY_A,
+            "ai.generation.endpoints.synthetic-keyed-b.api_base": "http://127.0.0.1:32/v1",
+            "ai.generation.endpoints.synthetic-keyed-b.model": "synthetic-keyed-b-chat",
+            "ai.generation.endpoints.synthetic-keyed-b.protocol": "openai-compatible",
+            "ai.generation.endpoints.synthetic-keyed-b.api_key": ENDPOINT_KEY_B,
+            "ai.generation.endpoints.synthetic-keyless.api_base": "http://127.0.0.1:33/v1",
+            "ai.generation.endpoints.synthetic-keyless.model": "synthetic-keyless-chat",
+            "ai.generation.endpoints.synthetic-keyless.protocol": "openai-compatible",
+        }),
+        host.clone(),
+    );
+    let family = ProvidersFamily::with_services(Arc::new(HealthyFixture), ai);
+    let mut router = <ProvidersFamily as RouteFamily<()>>::router(&family);
+    let response = router
+        .call(
+            Request::get("/api/providers/models")
+                .header(header::AUTHORIZATION, format!("Bearer {CALLER_TOKEN}"))
+                .body(Body::empty())
+                .expect("catalog request"),
+        )
+        .await
+        .expect("catalog response");
+    assert_eq!(response.status(), StatusCode::OK, "native catalog status");
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("catalog response bytes");
+    let body: Value = serde_json::from_slice(&bytes).expect("catalog response JSON");
+    for (provider, model) in [
+        ("endpoint:synthetic-keyed-a", "synthetic-keyed-a-chat"),
+        ("endpoint:synthetic-keyed-b", "synthetic-keyed-b-chat"),
+        ("endpoint:synthetic-keyless", "synthetic-keyless-chat"),
+    ] {
+        assert_eq!(
+            catalog_provider(&body, provider)["models"][1]["canonical_id"],
+            model,
+            "{provider} serves its own recorded model",
+        );
+    }
+
+    let sent = host.sent.lock().unwrap();
+    // Labels keep the fixture credentials out of a failure message.
+    let credential = |authorization: &Option<(String, bool)>| match authorization {
+        None => "none",
+        Some((value, true)) if *value == format!("Bearer {ENDPOINT_KEY_A}") => "key A, sensitive",
+        Some((value, true)) if *value == format!("Bearer {ENDPOINT_KEY_B}") => "key B, sensitive",
+        Some(_) => "another or non-sensitive value",
+    };
+    let mut destinations: Vec<_> = sent
+        .iter()
+        .map(|request| (request.url.as_str(), credential(&request.authorization)))
+        .collect();
+    destinations.sort_unstable();
+    assert_eq!(
+        destinations,
+        [
+            ("http://127.0.0.1:31/v1/models", "key A, sensitive"),
+            ("http://127.0.0.1:32/v1/models", "key B, sensitive"),
+            ("http://127.0.0.1:33/v1/models", "none"),
+        ],
+        "each destination carries only its own endpoint's credential",
+    );
+    let catalog_text = String::from_utf8_lossy(&bytes);
+    for (label, secret) in [
+        ("key A", ENDPOINT_KEY_A),
+        ("key B", ENDPOINT_KEY_B),
+        ("caller token", CALLER_TOKEN),
+    ] {
+        assert!(
+            !catalog_text.contains(secret),
+            "catalog JSON carries {label}"
+        );
+        for request in sent.iter() {
+            assert!(
+                !request.url.contains(secret)
+                    && !request.debug.contains(secret)
+                    && !request
+                        .other_headers
+                        .iter()
+                        .any(|value| value.contains(secret)),
+                "{label} leaks outside the Authorization header",
+            );
+        }
+    }
 }
 
 struct UnhealthyCodex;

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,6 +10,12 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::routing::get;
 use bytes::Bytes;
+use gobby_ai::config::{AiConfigSnapshot, SecretSource};
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
+};
+use gobby_ai::providers::health::{ProviderHealth, WebChatHealth};
+use gobby_ai::{AiState, ProvidersFamily};
 use gobby_core::admission::{Admission, AgentClaims, BrowserScope, CallerClass, ObjectScope};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
@@ -30,6 +37,8 @@ use gobby_daemon::front_door::health::{BackendState, SERVED_BY_HEADER};
 use gobby_daemon::front_door::registry::FAMILIES;
 use gobby_daemon::front_door::routes::{RouteTable, unimplemented_families};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_runtime::config::ActiveState;
+use gobby_runtime::secrets::SecretError;
 use gobby_test_support::credentials::mint_session_token;
 #[cfg(unix)]
 use gobby_test_support::credentials::write_capability_signing_key;
@@ -784,5 +793,228 @@ async fn assert_node_relays_ai_paths(backend: SocketAddr, seen: &mut UnboundedRe
         assert_eq!(relayed.uri, *path);
         assert_eq!(relayed.method, baseline_relay.method);
         assert_eq!(relayed.body, baseline_relay.body);
+    }
+}
+
+const CATALOG_ENDPOINT_KEY: &str = "synthetic-catalog-endpoint-key";
+const CATALOG_EXECUTABLE: &str = "/fixture/catalog-bin/codex";
+
+struct CatalogHealth;
+
+impl WebChatHealth for CatalogHealth {
+    fn health(&self, _provider: &str) -> ProviderHealth {
+        ProviderHealth {
+            available: true,
+            startup_error: None,
+        }
+    }
+}
+
+/// Answers the one configured endpoint's model listing; launches nothing.
+struct CatalogHost;
+
+impl AiHost for CatalogHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        assert_eq!(
+            (request.method.as_str(), request.url.as_str()),
+            ("GET", "http://127.0.0.1:34/v1/models"),
+            "catalog discovery destination",
+        );
+        Box::pin(async {
+            Ok(HostResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(br#"{"data":[{"id":"synthetic-catalog-chat"}]}"#),
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("model catalog must not launch a provider")
+    }
+
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        (name == "codex").then(|| PathBuf::from(CATALOG_EXECUTABLE))
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+struct NoSecrets;
+
+impl SecretSource for NoSecrets {
+    fn open_sealed<'a>(
+        &'a self,
+        _token: &'a str,
+        _aad: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        panic!("the catalog fixture has no sealed values");
+    }
+
+    fn secret<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        panic!("the catalog fixture has no secret references");
+    }
+}
+
+fn catalog_family() -> &'static ProvidersFamily {
+    let snapshot = AiConfigSnapshot::from_active(
+        ActiveState {
+            revision: 41,
+            document: serde_json::from_value(serde_json::json!({
+                "desired_values": {},
+                "active_values": {
+                    "ai.generation.endpoints.synthetic-catalog.api_base": "http://127.0.0.1:34/v1",
+                    "ai.generation.endpoints.synthetic-catalog.model": "synthetic-catalog-chat",
+                    "ai.generation.endpoints.synthetic-catalog.protocol": "openai-compatible",
+                    "ai.generation.endpoints.synthetic-catalog.api_key": CATALOG_ENDPOINT_KEY,
+                },
+                "desired_overrides": {},
+                "pending_restart_keys": [],
+                "failed_live_keys": {},
+                "desired_bindings": {},
+                "active_bindings": {},
+            }))
+            .expect("active state document"),
+        },
+        "ai-catalog-door-fixture",
+    )
+    .expect("valid synthetic catalog config");
+    let (_, config) = tokio::sync::watch::channel(Some(Arc::new(snapshot)));
+    let ai = AiState::with_serve_pool(config, Arc::new(NoSecrets), Arc::new(CatalogHost), None);
+    Box::leak(Box::new(ProvidersFamily::with_services(
+        Arc::new(CatalogHealth),
+        ai,
+    )))
+}
+
+/// The shared front door serves a verified project-confined browser the global model
+/// catalog natively: the same ordered provider groups, availability, models and pending
+/// refresh facts the family serves any caller, with no project-keyed row or selector
+/// metadata, no executable path, no endpoint credential and no raw auth header.
+#[tokio::test]
+async fn provider_models_serves_confined_browser() {
+    let family = catalog_family();
+    let mut direct = <ProvidersFamily as RouteFamily<()>>::router(family);
+    let reply = tower_service::Service::call(
+        &mut direct,
+        Request::get("/api/providers/models")
+            .body(Body::empty())
+            .expect("direct catalog request"),
+    )
+    .await
+    .expect("direct catalog response");
+    assert_eq!(reply.status(), StatusCode::OK, "direct catalog status");
+    let global: serde_json::Value = serde_json::from_slice(
+        &reply
+            .into_body()
+            .collect()
+            .await
+            .expect("direct catalog bytes")
+            .to_bytes(),
+    )
+    .expect("direct catalog JSON");
+
+    let (backend, mut seen) = capturing_backend().await;
+    let browsers = Arc::new(BrowserTestingRegistry::new());
+    let callers = callers(&browsers);
+    let browser = callers
+        .iter()
+        .find(|caller| caller.admitted == Some(CallerClass::BrowserConfined))
+        .expect("confined browser caller");
+    let state = state(backend)
+        .with_session_cookies(Arc::new(SessionCookieVerifier::new(pool(1))))
+        .with_browser_testing(
+            BrowserTestingOwner::Native,
+            Arc::clone(&browsers),
+            Arc::new(SyntheticAuthority),
+        );
+    let routes = BTreeMap::from([("providers".to_owned(), RouteBackend::Native)]);
+    let door = door(
+        &state,
+        &[family as &'static dyn RouteFamily<FrontDoorState>],
+        &routes,
+    );
+    let response = door
+        .handle(
+            request(&Method::GET, "/api/providers/models", &browser.headers),
+            SocketAddr::from(([127, 0, 0, 1], 49152)),
+            false,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "confined browser status");
+    assert!(
+        response.headers().contains_key(SERVED_BY_HEADER),
+        "served natively"
+    );
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json")),
+        "JSON content type",
+    );
+    assert!(seen.try_recv().is_err(), "nothing relayed to the backend");
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("confined catalog bytes")
+        .to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("confined catalog JSON");
+    assert_eq!(
+        body, global,
+        "the confined browser reads the global catalog"
+    );
+
+    let recorded: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_providers_models_auth_browser.json"
+    ))
+    .expect("confined browser recording");
+    let cli_rows = |body: &serde_json::Value| -> Vec<serde_json::Value> {
+        body["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .filter(|row| {
+                row["provider"]
+                    .as_str()
+                    .is_some_and(|name| !name.starts_with("endpoint:"))
+            })
+            .map(|row| serde_json::json!([row["provider"], row["refresh"]]))
+            .collect()
+    };
+    assert_eq!(
+        cli_rows(&body),
+        cli_rows(&recorded["response"]["body"]),
+        "recorded provider order and pending refresh",
+    );
+    let endpoint = body["providers"]
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|row| row["provider"] == "endpoint:synthetic-catalog")
+        .expect("configured endpoint group");
+    assert!(
+        endpoint["models"]
+            .as_array()
+            .expect("endpoint models")
+            .iter()
+            .any(|model| model["canonical_id"] == "synthetic-catalog-chat"),
+        "configured endpoint model",
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    for (label, withheld) in [
+        ("endpoint credential", CATALOG_ENDPOINT_KEY),
+        ("executable path", CATALOG_EXECUTABLE),
+        ("project identifier", PROJECT),
+        ("session identifier", SESSION),
+        ("project selector", "project_id"),
+        ("raw auth header", "Bearer"),
+        ("browser cookie", "gobby_session"),
+    ] {
+        assert!(!text.contains(withheld), "confined catalog carries {label}");
     }
 }
