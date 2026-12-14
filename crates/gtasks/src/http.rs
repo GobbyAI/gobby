@@ -11,12 +11,13 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{FromRef, Path, State};
 use axum::http::header::{ALLOW, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
-use axum::routing::get;
+use axum::routing::{delete, get};
 use gobby_core::admission::{self, Admission, Caller, Refusal, py_strip, query_pairs, scoped_get};
+use gobby_core::family::FramePublisher;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::{find_project_root, read_project_id};
 use gobby_core::session_ref::py_isdigit;
@@ -29,22 +30,54 @@ use crate::graph::{DependencyDirection, enriched_dependency_tree};
 use crate::mcp::{sort, task_type_filter_values};
 use crate::query::{ListFilters, count_by_state, hydrate, list_tasks_snapshot};
 
+#[path = "http_write.rs"]
+mod write;
+
 type Reads = Option<Arc<Pool>>;
 
-/// The four read routes. axum answers HEAD from a GET handler, so HEAD is refused by name.
-pub(crate) fn router<S: Clone + Send + Sync + 'static>(pool: Reads) -> Router<S> {
-    let only_get = |route: axum::routing::MethodRouter<Reads>| {
+/// What the start hook took from the context: the serve pool, and the frame publisher
+/// the comment create broadcasts through.
+#[derive(Clone)]
+pub(crate) struct Handles {
+    pub(crate) pool: Reads,
+    pub(crate) publisher: Option<Arc<dyn FramePublisher>>,
+}
+
+impl FromRef<Handles> for Reads {
+    fn from_ref(handles: &Handles) -> Self {
+        handles.pool.clone()
+    }
+}
+
+/// The four read routes and the create, delete, edge and comment writes. axum answers
+/// HEAD from a GET handler, so HEAD is refused by name.
+pub(crate) fn router<S: Clone + Send + Sync + 'static>(handles: Handles) -> Router<S> {
+    let only_get = |route: axum::routing::MethodRouter<Handles>| {
         route.head(method_not_allowed).fallback(method_not_allowed)
     };
     Router::new()
-        .route("/api/tasks", only_get(get(list)))
-        .route("/api/tasks/{task_id}", only_get(get(task)))
-        .route("/api/tasks/{task_id}/comments", only_get(get(comments)))
+        .route("/api/tasks", only_get(get(list).post(write::create)))
+        .route(
+            "/api/tasks/{task_id}",
+            only_get(get(task).delete(write::delete)),
+        )
+        .route(
+            "/api/tasks/{task_id}/comments",
+            only_get(get(comments).post(write::create_comment)),
+        )
+        .route(
+            "/api/tasks/{task_id}/comments/{comment_id}",
+            delete(write::delete_comment).fallback(method_not_allowed),
+        )
         .route(
             "/api/tasks/{task_id}/dependencies",
-            only_get(get(dependencies)),
+            only_get(get(dependencies).post(write::add_edge)),
         )
-        .with_state(pool)
+        .route(
+            "/api/tasks/{task_id}/dependencies/{depends_on_id}",
+            delete(write::remove_edge).fallback(method_not_allowed),
+        )
+        .with_state(handles)
 }
 
 /// Starlette's 405: the GET route is the first registered on each path.
@@ -653,19 +686,26 @@ async fn comments(
         let mut page = task_comments(&client, id(&task), limit, offset)
             .await
             .map_err(internal)?;
-        for comment in page["comments"].as_array_mut().into_iter().flatten() {
-            for field in ["created_at", "updated_at"] {
-                if let Some(utc) = comment[field]
-                    .as_str()
-                    .and_then(|text| text.strip_suffix("+00:00"))
-                {
-                    comment[field] = Value::String(format!("{utc}Z"));
-                }
-            }
-        }
+        page["comments"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .for_each(zulu_comment);
         Ok(page)
     };
     answer(read.await)
+}
+
+/// A comment row's timestamps as FastAPI encodes a UTC datetime: `Z`, not `+00:00`.
+fn zulu_comment(comment: &mut Value) {
+    for field in ["created_at", "updated_at"] {
+        if let Some(utc) = comment[field]
+            .as_str()
+            .and_then(|text| text.strip_suffix("+00:00"))
+        {
+            comment[field] = Value::String(format!("{utc}Z"));
+        }
+    }
 }
 
 async fn dependencies(

@@ -1,10 +1,9 @@
 //! Typed rows and transactions for variable definitions.
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
-#[cfg(feature = "test-support")]
+use gobby_core::presence::Presence;
 use gobby_templates::sync::rules::touch_revision_in_pool;
 use serde_json::{Map, Value, json};
-#[cfg(feature = "test-support")]
 use uuid::Uuid;
 
 use crate::condition::value::{Builtin, Value as PythonValue, call_builtin};
@@ -12,7 +11,6 @@ use crate::condition::value::{Builtin, Value as PythonValue, call_builtin};
 const TABLE: &str = "session_variable_defaults";
 const COLUMNS: &str = "id::text, name, description, enabled, default_value::text, source, \
     tags::text, project_id::text";
-#[cfg(feature = "test-support")]
 const TIMESTAMPS: &str = "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), \
     to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), \
     to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US')";
@@ -44,7 +42,6 @@ impl VariableRow {
     }
 }
 
-#[cfg(feature = "test-support")]
 pub(super) struct DefinitionRow {
     pub variable: VariableRow,
     pub created_at: String,
@@ -56,9 +53,7 @@ pub(super) struct DefinitionRow {
 pub(super) enum StoreError {
     Database,
     InvalidJson,
-    #[cfg(feature = "test-support")]
     Conflict,
-    #[cfg(feature = "test-support")]
     NotFound,
 }
 
@@ -74,7 +69,6 @@ impl From<serde_json::Error> for StoreError {
     }
 }
 
-#[cfg(feature = "test-support")]
 fn iso_time(raw: &str) -> String {
     let value = raw.strip_suffix(".000000").unwrap_or(raw);
     format!("{value}+00:00")
@@ -161,7 +155,6 @@ pub(super) async fn global_by_name(
     row.as_ref().map(|row| variable_row!(row)).transpose()
 }
 
-#[cfg(feature = "test-support")]
 macro_rules! definition_row {
     ($row:expr) => {{
         let row = $row;
@@ -175,7 +168,25 @@ macro_rules! definition_row {
     }};
 }
 
-#[cfg(feature = "test-support")]
+pub(super) async fn list_definitions(
+    txn: &Transaction<'_>,
+    project: Option<&str>,
+    enabled: Option<bool>,
+    include_deleted: bool,
+) -> Result<Vec<DefinitionRow>, StoreError> {
+    let sql = format!(
+        "SELECT {COLUMNS}, {TIMESTAMPS} FROM {TABLE}
+         WHERE ($1 OR deleted_at IS NULL)
+           AND ($2::boolean IS NULL OR enabled = $2)
+           AND ($3::text IS NULL OR project_id IS NULL OR project_id = $3::text::uuid)
+         ORDER BY name"
+    );
+    let rows = txn
+        .query(&sql, &[&include_deleted, &enabled, &project])
+        .await?;
+    rows.iter().map(|row| definition_row!(row)).collect()
+}
+
 pub(super) async fn lock_by_ref(
     txn: &Transaction<'_>,
     selector: &str,
@@ -194,6 +205,19 @@ pub(super) async fn lock_by_ref(
     variable_row!(&row)
 }
 
+pub(super) async fn delete_locked(txn: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    let sql = format!(
+        "UPDATE {TABLE}
+         SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+         WHERE id = $1::text::uuid AND deleted_at IS NULL"
+    );
+    if txn.execute(&sql, &[&id]).await? == 0 {
+        return Err(StoreError::NotFound);
+    }
+    touch_revision_in_pool(txn, "variables").await?;
+    Ok(())
+}
+
 #[cfg(feature = "test-support")]
 pub(super) async fn replace(
     txn: &Transaction<'_>,
@@ -209,15 +233,57 @@ pub(super) async fn replace(
         &[&name],
     )
     .await?;
-    let value = json_column(value);
+    insert(
+        txn,
+        &VariableCreate {
+            name: name.to_owned(),
+            project_id: None,
+            description: None,
+            enabled: true,
+            value: value.clone(),
+            tags: Some(vec!["user".into()]),
+        },
+    )
+    .await
+}
+
+pub(super) struct VariableCreate {
+    pub name: String,
+    pub project_id: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub value: Value,
+    pub tags: Option<Vec<String>>,
+}
+
+pub(super) async fn insert(
+    txn: &Transaction<'_>,
+    request: &VariableCreate,
+) -> Result<DefinitionRow, StoreError> {
+    let value = json_column(&request.value);
+    let tags = request
+        .tags
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let sql = format!(
-        "INSERT INTO {TABLE} (id, name, default_value, tags, source)
-         VALUES (gen_random_uuid(), $1, $2::text::jsonb, '[\"user\"]'::jsonb, 'custom')
+        "INSERT INTO {TABLE} (id, name, project_id, description, enabled, default_value, tags, source)
+         VALUES (gen_random_uuid(), $1, $2::text::uuid, $3, $4, $5::text::jsonb, $6::text::jsonb, 'custom')
          ON CONFLICT (name, project_id) WHERE deleted_at IS NULL DO NOTHING
          RETURNING {COLUMNS}, {TIMESTAMPS}"
     );
     let row = txn
-        .query_opt(&sql, &[&name, &value])
+        .query_opt(
+            &sql,
+            &[
+                &request.name,
+                &request.project_id,
+                &request.description,
+                &request.enabled,
+                &value,
+                &tags,
+            ],
+        )
         .await?
         .ok_or(StoreError::Conflict)?;
     let row = definition_row!(&row)?;
@@ -225,37 +291,37 @@ pub(super) async fn replace(
     Ok(row)
 }
 
-#[cfg(feature = "test-support")]
 fn json_column(value: &Value) -> Option<String> {
     (!value.is_null()).then(|| value.to_string())
 }
 
-#[cfg(feature = "test-support")]
 #[derive(Default)]
 pub(super) struct VariableUpdate {
-    pub value: Option<Value>,
+    pub value: Presence<Value>,
     pub description: Option<Option<String>>,
     pub enabled: Option<Option<bool>>,
     pub tags: Option<Option<Vec<String>>>,
+    pub pin_enabled: bool,
 }
 
-#[cfg(feature = "test-support")]
 impl VariableUpdate {
     pub fn is_empty(&self) -> bool {
-        self.value.is_none()
+        self.value.is_absent()
             && self.description.is_none()
             && self.enabled.is_none()
             && self.tags.is_none()
     }
 }
 
-#[cfg(feature = "test-support")]
 pub(super) async fn update_locked(
     txn: &Transaction<'_>,
     id: &str,
     update: &VariableUpdate,
 ) -> Result<DefinitionRow, StoreError> {
-    let value = update.value.as_ref().and_then(json_column);
+    let value = match &update.value {
+        Presence::Value(value) => json_column(value),
+        Presence::Absent | Presence::Null => None,
+    };
     let description = update.description.as_ref().and_then(Option::as_deref);
     let tags = update
         .tags
@@ -269,7 +335,7 @@ pub(super) async fn update_locked(
          SET default_value = CASE WHEN $2 THEN $3::text::jsonb ELSE default_value END,
              description = CASE WHEN $4 THEN $5 ELSE description END,
              enabled = CASE WHEN $6 THEN $7 ELSE enabled END,
-             enabled_pinned = enabled_pinned OR $6,
+             enabled_pinned = enabled_pinned OR $10,
              tags = CASE WHEN $8 THEN $9::text::jsonb ELSE tags END,
              updated_at = statement_timestamp()
          WHERE id = $1::text::uuid AND deleted_at IS NULL RETURNING {COLUMNS}, {TIMESTAMPS}"
@@ -279,7 +345,7 @@ pub(super) async fn update_locked(
             &sql,
             &[
                 &id,
-                &update.value.is_some(),
+                &!update.value.is_absent(),
                 &value,
                 &update.description.is_some(),
                 &description,
@@ -287,6 +353,7 @@ pub(super) async fn update_locked(
                 &enabled,
                 &update.tags.is_some(),
                 &tags,
+                &update.pin_enabled,
             ],
         )
         .await?;

@@ -196,6 +196,7 @@ async fn restore_session_transcript(
     let Ok(owned) = host.owned(row, config.as_ref()) else {
         return Ok(json!({"error": FOREIGN, "session_id": session_id}));
     };
+    let chosen = target.is_some();
     let Some(destination) = target.or_else(|| {
         owned
             .row
@@ -205,7 +206,13 @@ async fn restore_session_transcript(
     }) else {
         return Ok(json!({"error": "No transcript_path for session", "session_id": session_id}));
     };
-    match owned.restore(&host, PathBuf::from(&destination)).await {
+    let path = PathBuf::from(&destination);
+    let restored = if chosen {
+        owned.restore_chosen(&host, path).await
+    } else {
+        owned.restore_recorded(&host, path).await
+    };
+    match restored {
         Ok(outcome) => Ok(json!({
             "status": "restored",
             "session_id": session_id,

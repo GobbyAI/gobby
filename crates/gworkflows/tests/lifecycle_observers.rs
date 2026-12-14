@@ -8,8 +8,12 @@ pub mod lifecycle_fixtures;
 pub mod lifecycle_rewrite;
 #[path = "support/observer_reads.rs"]
 pub mod observer_reads;
+#[path = "support/refusal_audit.rs"]
+mod refusal_audit;
 #[path = "support/step_verdict.rs"]
 mod step_verdict;
+#[path = "support/target_task_projection.rs"]
+mod target_task_projection;
 
 use std::sync::Arc;
 
@@ -24,6 +28,52 @@ use lifecycle_fixtures::{
     run_case, subject,
 };
 use serde_json::{Map, json};
+
+mod observer_read_deadline {
+    use super::*;
+    use crate::observer_reads::{
+        Read, ReadCall, ScriptedReads, SessionRow, deadline_read, observers,
+    };
+
+    async fn before_agent(
+        session: Read<SessionRow>,
+    ) -> (Result<HookDecision, DriverError>, usize, Vec<ReadCall>) {
+        let reads = Arc::new(ScriptedReads {
+            session,
+            ..Default::default()
+        });
+        let lifecycle = subject(observers(reads.clone()));
+        let mut pass = ScriptedPass::default();
+        let result = run_case(
+            &lifecycle,
+            &hook(HookEventType::BeforeAgent),
+            &Map::new(),
+            &mut pass,
+        )
+        .await;
+        (
+            result.map(|outcome| outcome.response.decision),
+            pass.reads.len(),
+            reads.calls(),
+        )
+    }
+
+    #[tokio::test]
+    async fn native_session_read_deadline_aborts_before_rule_pass() {
+        let (decision, passes, calls) = before_agent(deadline_read()).await;
+        assert_eq!(decision, Err(DriverError::DeadlineExceeded));
+        assert_eq!(passes, 0);
+        assert_eq!(calls, [ReadCall::Session]);
+    }
+
+    #[tokio::test]
+    async fn native_unavailable_session_read_keeps_rule_pass() {
+        let (decision, passes, calls) = before_agent(Read::Unavailable).await;
+        assert_eq!(decision, Ok(HookDecision::Allow));
+        assert_eq!(passes, 1);
+        assert!(calls.contains(&ReadCall::Session));
+    }
+}
 
 #[tokio::test]
 async fn aggregate_benign_denials_are_ordered() {
@@ -3495,6 +3545,15 @@ async fn driver_observes_merge_history_on_the_admitted_node() {
 struct WithProxyHook<'a>(&'a mut dyn PassRunner);
 
 impl PassRunner for WithProxyHook<'_> {
+    fn refused(
+        &mut self,
+        rule_name: &'static str,
+        data: &Map<String, serde_json::Value>,
+        variables: &Map<String, serde_json::Value>,
+    ) {
+        self.0.refused(rule_name, data, variables);
+    }
+
     fn evaluate<'a>(
         &'a mut self,
         triggers: &'a [RuleTriggerEvent],
@@ -8267,6 +8326,8 @@ mod eval_context {
             "found_work_shirk": false,
             "found_work_shirk_confirmed": false,
             "session_owned_reviewable_paths": null,
+            "target_task_has_commits": false,
+            "target_task_has_edits": false,
             "terminal_validation_failure": false,
             "terminal_validation_failure_commands": [],
             "unclaimed_found_work": false,
@@ -8307,7 +8368,7 @@ mod eval_context {
 
     /// The write admission belongs to the original input.
     #[tokio::test]
-    async fn replay_reads_the_first_facts_less_the_write_admission() {
+    async fn replay_reprojects_facts_without_the_write_admission() {
         let changed = red9c_vars(json!({"command": "fixture rewritten"}));
         let seams = Seams {
             proxies: Arc::new(ScriptedProxy::new(ProxyResult::Changed(changed))),
@@ -8332,7 +8393,7 @@ mod eval_context {
         )
         .await;
         let names = OWED.map(|(name, _)| name);
-        let expected = [true, false].map(|admitted| facts(admitted, &names[..2]));
+        let expected = [facts(true, &names[..2]), facts(false, &names[..2])];
         assert_eq!(seen.facts, expected);
     }
 

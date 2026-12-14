@@ -8,10 +8,13 @@ use axum::extract::{Path, Request};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode as Status};
-use gobby_core::admission::{self, Admission, ListScope, Refusal, json_media_type, query_pairs};
+use gobby_core::admission::{
+    self, Admission, Caller, ListScope, Refusal, json_media_type, query_pairs,
+};
 use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::TransactionError;
 use gobby_templates::rule_normalization::prepare_rule_definition_for_persist;
+use gobby_templates::sync::variables::embedded_variable_template;
 use serde_json::{Map, Value, json};
 
 use crate::condition::ParseCause;
@@ -24,7 +27,9 @@ use crate::normalize::python_source::parse_expression;
 use crate::templates::{Templates, ValidationRenderError};
 
 use super::rule_store::{self, BodyFilter, RuleRow};
-use super::{RuleServices, RuleServicesBag, template_update, validation, views};
+use super::{
+    RuleServices, RuleServicesBag, template_update, validation, variable_store, variables, views,
+};
 
 pub(super) mod mutations;
 
@@ -37,9 +42,20 @@ pub(crate) enum Route {
     Groups,
     Tags,
     List,
+    VariablesList,
+    VariableCreate,
+    VariableWrite(VariableMutation),
     CheckCreate,
     Get,
     Delete,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VariableMutation {
+    Update,
+    Toggle,
+    Delete,
+    Restore,
 }
 
 impl Route {
@@ -48,6 +64,24 @@ impl Route {
             (&Method::GET, "/api/rules/groups") => Some(Self::Groups),
             (&Method::GET, "/api/rules/tags") => Some(Self::Tags),
             (&Method::GET, "/api/rules") => Some(Self::List),
+            (&Method::GET, "/api/variables") => Some(Self::VariablesList),
+            (&Method::POST, "/api/variables") => Some(Self::VariableCreate),
+            (&Method::PUT, path) if path.strip_suffix("/toggle").is_some_and(variable_path) => {
+                Some(Self::VariableWrite(VariableMutation::Toggle))
+            }
+            (&Method::POST, path)
+                if path
+                    .strip_suffix("/restore-from-template")
+                    .is_some_and(variable_path) =>
+            {
+                Some(Self::VariableWrite(VariableMutation::Restore))
+            }
+            (&Method::PUT, path) if variable_path(path) => {
+                Some(Self::VariableWrite(VariableMutation::Update))
+            }
+            (&Method::DELETE, path) if variable_path(path) => {
+                Some(Self::VariableWrite(VariableMutation::Delete))
+            }
             (&Method::POST, "/api/rules") => Some(Self::CheckCreate),
             (&Method::PUT, "/api/rules/bulk-toggle") => Some(Self::BulkToggle),
             (&Method::PUT, path) if path.strip_suffix("/toggle").is_some_and(named_path) => {
@@ -62,8 +96,16 @@ impl Route {
 }
 
 fn named_path(path: &str) -> bool {
-    path.strip_prefix("/api/rules/")
-        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+    path.strip_prefix("/api/rules/").is_some_and(single_segment)
+}
+
+fn variable_path(path: &str) -> bool {
+    path.strip_prefix("/api/variables/")
+        .is_some_and(single_segment)
+}
+
+fn single_segment(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/')
 }
 
 /// A refusal answer, boxed so every route `Result` stays small.
@@ -129,6 +171,11 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
         Route::Groups => facets(&services.0, &parts, Facet::Groups).await,
         Route::Tags => facets(&services.0, &parts, Facet::Tags).await,
         Route::List => list(context, &services.0, &parts, &Query::of(&parts)).await,
+        Route::VariablesList => list_variables(&services.0, &parts, &Query::of(&parts)).await,
+        Route::VariableCreate => create_variable(&services.0, &parts, body).await,
+        Route::VariableWrite(mutation) => {
+            write_variable(&services.0, &mut parts, mutation, body).await
+        }
         Route::CheckCreate => create(context, &services.0, &parts.headers, body).await,
         Route::Update | Route::Toggle | Route::BulkToggle | Route::Delete => {
             mutations::serve(&services.0, &mut parts, route, body).await
@@ -147,6 +194,82 @@ pub(crate) async fn serve(context: &FamilyContext, request: Request) -> Response
         },
     };
     reply.unwrap_or_else(|response| *response)
+}
+
+fn variable_writer(parts: &Parts) -> Result<(), Refused> {
+    let refusal = match admission::of(parts) {
+        Admission::Admitted(
+            Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. },
+        ) => {
+            return Ok(());
+        }
+        Admission::Admitted(Caller::BrowserConfined(_)) => {
+            Refusal::new(Status::FORBIDDEN, Some("browser_authority_refused"))
+        }
+        _ => Refusal::new(Status::UNAUTHORIZED, Some("route_not_permitted")),
+    };
+    Err(Box::new(refusal.into_response()))
+}
+
+fn variable_failure(failure: variables::Failure, selector: &str) -> Refused {
+    if matches!(failure, variables::Failure::MissingName) {
+        return unprocessable(&["body", "name"], "missing", "Field required");
+    }
+    let (status, message) = failure.detail(selector);
+    detail(
+        Status::from_u16(status).unwrap_or(Status::INTERNAL_SERVER_ERROR),
+        message,
+    )
+}
+
+async fn create_variable(services: &RuleServices, parts: &Parts, body: Body) -> Reply {
+    variable_writer(parts)?;
+    let body = definition_json_body(&parts.headers, body, "variable").await?;
+    let row = variables::create(services.pool(), body)
+        .await
+        .map_err(|failure| variable_failure(failure, ""))?;
+    Ok(json_response(
+        Status::OK,
+        &variables::definition_reply(&row),
+    ))
+}
+
+async fn write_variable(
+    services: &RuleServices,
+    parts: &mut Parts,
+    mutation: VariableMutation,
+    body: Body,
+) -> Reply {
+    variable_writer(parts)?;
+    let Path(selector) = parts
+        .extract::<Path<String>>()
+        .await
+        .map_err(|_| detail(Status::BAD_REQUEST, "Invalid variable reference"))?;
+    let pool = services.pool();
+    let result = match mutation {
+        VariableMutation::Update => {
+            let body = definition_json_body(&parts.headers, body, "variable").await?;
+            variables::update(pool, &selector, body).await
+        }
+        VariableMutation::Toggle => variables::toggle(pool, &selector).await,
+        VariableMutation::Restore => {
+            variables::restore(pool, &selector, embedded_variable_template).await
+        }
+        VariableMutation::Delete => {
+            variables::delete(pool, &selector)
+                .await
+                .map_err(|failure| variable_failure(failure, &selector))?;
+            return Ok(json_response(
+                Status::OK,
+                &json!({"status": "success", "deleted": true}),
+            ));
+        }
+    };
+    let row = result.map_err(|failure| variable_failure(failure, &selector))?;
+    Ok(json_response(
+        Status::OK,
+        &variables::definition_reply(&row),
+    ))
 }
 
 async fn get(services: &RuleServices, parts: &Parts, name: &str, project: Option<&str>) -> Reply {
@@ -175,6 +298,14 @@ async fn get(services: &RuleServices, parts: &Parts, name: &str, project: Option
 }
 
 async fn json_body(headers: &HeaderMap, body: Body) -> Result<Value, Refused> {
+    definition_json_body(headers, body, "rule").await
+}
+
+async fn definition_json_body(
+    headers: &HeaderMap,
+    body: Body,
+    kind: &str,
+) -> Result<Value, Refused> {
     const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
     if !headers
@@ -186,11 +317,18 @@ async fn json_body(headers: &HeaderMap, body: Body) -> Result<Value, Refused> {
             "Expected a JSON body",
         ));
     }
-    let bytes = to_bytes(body, BODY_LIMIT)
-        .await
-        .map_err(|_| detail(Status::BAD_REQUEST, "Unable to read rule definition body"))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| detail(Status::BAD_REQUEST, "Invalid rule definition JSON"))
+    let bytes = to_bytes(body, BODY_LIMIT).await.map_err(|_| {
+        detail(
+            Status::BAD_REQUEST,
+            format!("Unable to read {kind} definition body"),
+        )
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        detail(
+            Status::BAD_REQUEST,
+            format!("Invalid {kind} definition JSON"),
+        )
+    })
 }
 
 fn admit_regexes(definition: &Value) -> Result<(), String> {
@@ -407,15 +545,21 @@ impl Query {
         let Some(value) = self.last(key) else {
             return Ok(None);
         };
-        match value.to_ascii_lowercase().as_str() {
-            "1" | "true" | "t" | "yes" | "y" | "on" => Ok(Some(true)),
-            "0" | "false" | "f" | "no" | "n" | "off" => Ok(Some(false)),
-            _ => Err(unprocessable(
+        parse_flag(value).map(Some).ok_or_else(|| {
+            unprocessable(
                 &["query", key],
                 "bool_parsing",
                 "Input should be a valid boolean, unable to interpret input",
-            )),
-        }
+            )
+        })
+    }
+}
+
+pub(super) fn parse_flag(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
+        "0" | "false" | "f" | "no" | "n" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -498,6 +642,40 @@ async fn facets(services: &RuleServices, parts: &Parts, facet: Facet) -> Reply {
         Value::Array(numbers.iter().map(PyValue::to_json).collect())
     };
     success(Status::OK, Map::from_iter([(key.into(), values)]))
+}
+
+async fn list_variables(services: &RuleServices, parts: &Parts, query: &Query) -> Reply {
+    let enabled = query.flag("enabled")?;
+    let include_deleted = query.flag("include_deleted")?.unwrap_or(false);
+    let selector = query.last("project_id");
+    let rows = admission::scoped_list(parts, move |scope| async move {
+        let project = match &scope {
+            ListScope::Project(project) => Some(project.as_str()),
+            ListScope::All => selector,
+        };
+        let rows = services
+            .pool()
+            .transaction(None, async |txn| {
+                variable_store::list_definitions(txn, project, enabled, include_deleted).await
+            })
+            .await?;
+        Ok::<_, variable_store::StoreError>(
+            rows.into_iter()
+                .map(|row| {
+                    let project = row.variable.project_id.clone();
+                    (row, project)
+                })
+                .collect(),
+        )
+    })
+    .await
+    .map_err(lookup_refusal)?;
+    let body = variables::annotate_definitions(
+        rows.iter().map(admission::Scoped::get),
+        embedded_variable_template,
+    )
+    .map_err(|_| internal_error())?;
+    Ok(json_response(Status::OK, &body))
 }
 
 /// `list_rules_endpoint`.

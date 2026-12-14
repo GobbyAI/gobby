@@ -1,0 +1,160 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_update_branch_parent",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "group": "open_children",
+  "tags": [
+    "head:18dca76156d3744fdc601deec4af0eb399156722"
+  ],
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/f3988fec-8b81-576d-a6a2-9489a14a0002",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "f3988fec-8b81-576d-a6a2-9489a14a5517"
+    },
+    "body": {
+      "parent_task_id": "f3988fec-8b81-576d-a6a2-9489a14a0004"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_update_branch_parent.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "ref": "#2",
+      "project_id": "f3988fec-8b81-576d-a6a2-9489a14a5517",
+      "title": "Synthetic moved branch",
+      "state": {
+        "name": "open",
+        "hold_state": null,
+        "follow_up_at": null,
+        "owner_session_id": null,
+        "is_claimed": false,
+        "is_closed": false,
+        "is_escalated": false,
+        "is_blocked": false,
+        "closed_at": null,
+        "closed_reason": null,
+        "closed_in_session_id": null,
+        "closed_commit_sha": null,
+        "escalated_at": null,
+        "escalation_reason": null,
+        "assigned_agent": null,
+        "implementation_domain": null,
+        "additional_skills": null
+      },
+      "priority": 2,
+      "task_type": "task",
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "@ts:1@",
+      "description": "Synthetic description",
+      "parent_task_id": "f3988fec-8b81-576d-a6a2-9489a14a0004",
+      "created_in_session_id": null,
+      "claimed_by_session_id": null,
+      "delegated_to_session_id": null,
+      "delegated_by_session_id": null,
+      "delegation_reason": null,
+      "delegated_at": null,
+      "closed_in_session_id": null,
+      "closed_commit_sha": null,
+      "closed_at": null,
+      "labels": [],
+      "closed_reason": null,
+      "review_status": "pending",
+      "review_feedback": null,
+      "category": "docs",
+      "validation_criteria": null,
+      "review_fail_count": 0,
+      "review_epoch": 1,
+      "validation_override_reason": null,
+      "merge_in_progress": false,
+      "blocked_by_merge": false,
+      "commits": null,
+      "escalated_at": null,
+      "escalation_reason": null,
+      "is_escalated": false,
+      "seq_num": 2,
+      "path_cache": "4.2",
+      "start_date": null,
+      "due_date": null,
+      "assigned_agent": null,
+      "implementation_domain": null,
+      "additional_skills": null,
+      "id": "f3988fec-8b81-576d-a6a2-9489a14a0002",
+      "owner_session_ref": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "description",
+        "parent_task_id",
+        "path_cache",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "f3988fec-8b81-576d-a6a2-9489a14a0002"
+            },
+            "column": "parent_task_id",
+            "before": "f3988fec-8b81-576d-a6a2-9489a14a0001",
+            "after": "f3988fec-8b81-576d-a6a2-9489a14a0004"
+          },
+          {
+            "key": {
+              "id": "f3988fec-8b81-576d-a6a2-9489a14a0002"
+            },
+            "column": "path_cache",
+            "before": "1.2",
+            "after": "4.2"
+          },
+          {
+            "key": {
+              "id": "f3988fec-8b81-576d-a6a2-9489a14a0003"
+            },
+            "column": "path_cache",
+            "before": "1.2.3",
+            "after": "4.2.3"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

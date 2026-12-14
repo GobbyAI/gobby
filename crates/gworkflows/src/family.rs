@@ -28,10 +28,13 @@ impl BrowserScope for RulesScope {
             | Route::Update
             | Route::Toggle
             | Route::BulkToggle
-            | Route::Delete => Some(ObjectScope::Refuse),
+            | Route::Delete
+            | Route::VariableCreate
+            | Route::VariableWrite(_) => Some(ObjectScope::Refuse),
             Route::Groups | Route::Tags | Route::List | Route::Get => {
                 Some(ObjectScope::Object { kind: "rule" })
             }
+            Route::VariablesList => Some(ObjectScope::Object { kind: "variable" }),
         }
     }
 }
@@ -60,7 +63,11 @@ where
             .route("/api/rules/groups", handler.clone())
             .route("/api/rules/tags", handler.clone())
             .route("/api/rules/{name}/toggle", handler.clone())
-            .route("/api/rules/{name}", handler)
+            .route("/api/rules/{name}", handler.clone())
+            .route("/api/variables", handler.clone())
+            .route("/api/variables/{reference}", handler.clone())
+            .route("/api/variables/{reference}/toggle", handler.clone())
+            .route("/api/variables/{reference}/restore-from-template", handler)
     }
 
     fn claims(&self, parts: &Parts) -> bool {

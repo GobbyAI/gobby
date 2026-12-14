@@ -152,7 +152,8 @@ async fn raw_answer<S: SessionsHost>(
 }
 
 /// Python's `os.path.isfile` on the live path, then on the archive: a missing or
-/// non-regular file falls through, and any other failure is an error.
+/// non-regular file falls through, and any other failure is an error. A live path outside
+/// the transcript folders falls through too.
 fn find_source(owned: &Owned) -> std::io::Result<Source> {
     let live = owned
         .row
@@ -160,7 +161,11 @@ fn find_source(owned: &Owned) -> std::io::Result<Source> {
         .as_deref()
         .filter(|path| !path.is_empty());
     if let Some(path) = live
-        && let Some(file) = regular(open_regular(std::path::Path::new(path)))?
+        && let Some(file) = regular(
+            owned
+                .confine(std::path::Path::new(path))
+                .and_then(|live| live.open()),
+        )?
     {
         let metadata = file.metadata()?;
         return Ok(Source::Live(file, metadata));
@@ -224,7 +229,7 @@ async fn restore_answer<S: SessionsHost>(
             )
         })?;
     let outcome = owned
-        .restore(&transcripts, PathBuf::from(&destination))
+        .restore_recorded(&transcripts, PathBuf::from(&destination))
         .await
         .map_err(|_| {
             detail(

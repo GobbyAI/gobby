@@ -26,7 +26,7 @@ use super::compiled::{
     CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
     CompiledRules,
 };
-use super::eval_context::{OWED_VARIABLES, is_fact_name};
+use super::eval_context::{TASK_VARIABLE_DEFAULTS, is_fact_name};
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
 
@@ -307,6 +307,7 @@ impl PassDriver {
             eager_changes: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
+            proxy_hooks: Vec::new(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -336,6 +337,7 @@ pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) eager_changes: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
+    pub(super) proxy_hooks: Vec<DeferredProxyHook>,
 }
 
 impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
@@ -437,7 +439,7 @@ impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
             audit_order: matched.clone(),
             matched,
             eager_changes: self.eager_changes,
-            proxy_hooks: Vec::new(),
+            proxy_hooks: self.proxy_hooks,
             gates,
         }
     }
@@ -580,7 +582,7 @@ fn context_map(
             .iter()
             .map(|(name, value)| (name.clone(), value.clone())),
     );
-    context.extend(owed_variables());
+    context.extend(task_variables(facts));
     for name in ["variables", "event", "tool_input", "source", "project"] {
         context.insert(
             name.to_owned(),
@@ -590,10 +592,18 @@ fn context_map(
     context
 }
 
-fn owed_variables() -> impl Iterator<Item = (String, Json)> {
-    OWED_VARIABLES
+fn task_variables(facts: &Map<String, Json>) -> impl Iterator<Item = (String, Json)> + '_ {
+    TASK_VARIABLE_DEFAULTS
         .into_iter()
-        .map(|(name, value)| (name.to_owned(), value.into()))
+        .map(|(name, default)| (name.to_owned(), task_variable(facts, name, default)))
+}
+
+fn task_variable(facts: &Map<String, Json>, name: &str, default: bool) -> Json {
+    facts
+        .get(name)
+        .and_then(Json::as_bool)
+        .unwrap_or(default)
+        .into()
 }
 
 /// One name of [`context_map`].
@@ -603,15 +613,15 @@ fn named(
     variables: &Map<String, Json>,
     name: &str,
 ) -> Option<Json> {
-    if let Some((_, value)) = OWED_VARIABLES.iter().find(|(owed, _)| *owed == name) {
-        return Some((*value).into());
+    if let Some((_, default)) = TASK_VARIABLE_DEFAULTS.iter().find(|(key, _)| *key == name) {
+        return Some(task_variable(facts, name, *default));
     }
     Some(match name {
         "variables" => Json::Object(
             variables
                 .clone()
                 .into_iter()
-                .chain(owed_variables())
+                .chain(task_variables(facts))
                 .collect(),
         ),
         "event" => json!({

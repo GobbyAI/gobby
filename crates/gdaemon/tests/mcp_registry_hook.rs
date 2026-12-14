@@ -58,12 +58,15 @@ impl ToolFamily for Family {
     }
 }
 
-/// The task read fragments `production_families` composes first, in listing order.
+/// The task fragments `production_families` composes first, in listing order.
 fn task_fragments() -> Vec<(String, Vec<String>)> {
-    let expected: [(&str, &[&str]); 9] = [
+    let expected: [(&str, &[&str]); 12] = [
+        ("gobby-tasks", &["create_task"]),
         ("gobby-tasks", &["get_task", "list_tasks"]),
+        ("gobby-tasks", &["delete_task"]),
         ("gobby-tasks", &["get_session_tasks", "get_task_sessions"]),
         ("gobby-tasks", &["search_tasks"]),
+        ("gobby-tasks", &["add_dependency", "remove_dependency"]),
         (
             "gobby-tasks",
             &["get_dependency_tree", "check_dependency_cycles"],
@@ -152,6 +155,17 @@ fn session_tool_count() -> usize {
         .sum()
 }
 
+const RULE_WORKFLOW_TOOLS: [&str; 7] = [
+    "evaluate_agent",
+    "list_rules",
+    "get_rule",
+    "toggle_rule",
+    "list_variables",
+    "get_variable_definition",
+    "export_variable",
+];
+const SESSION_VARIABLE_TOOLS: [&str; 2] = ["get_variable", "set_variable"];
+
 #[test]
 fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     let mut services = Extensions::new();
@@ -179,10 +193,13 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .map(str::to_owned)
         .to_vec(),
     ));
-    expected.push(("gobby-workflows".to_owned(), vec!["list_rules".to_owned()]));
+    expected.push((
+        "gobby-workflows".to_owned(),
+        RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec(),
+    ));
     expected.push((
         "gobby".to_owned(),
-        ["get_variable", "set_variable"].map(str::to_owned).to_vec(),
+        SESSION_VARIABLE_TOOLS.map(str::to_owned).to_vec(),
     ));
     assert_eq!(fragments, expected);
 
@@ -281,7 +298,11 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let table = BackendTable::compiled_default(&registry);
     assert_eq!(
         table.entries().count(),
-        task_tool_count() + session_tool_count() + terminal_tools.len() + 3
+        task_tool_count()
+            + session_tool_count()
+            + terminal_tools.len()
+            + RULE_WORKFLOW_TOOLS.len()
+            + SESSION_VARIABLE_TOOLS.len()
     );
     assert!(
         table
@@ -321,7 +342,10 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     );
     assert_eq!(
         BackendTable::compiled_default(&registry).entries().count(),
-        task_tool_count() + session_tool_count() + 3
+        task_tool_count()
+            + session_tool_count()
+            + RULE_WORKFLOW_TOOLS.len()
+            + SESSION_VARIABLE_TOOLS.len()
     );
 }
 

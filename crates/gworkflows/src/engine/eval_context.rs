@@ -1,13 +1,21 @@
 //! What the lifecycle prepares for a pass besides its variables (core.py:305-349): the rule
 //! config switches, the session's project, the survey flag and the facts.
 
-use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::agent_tools::inner_arguments;
 use super::driver::{DriverError, PassProject};
-use super::lifecycle::truthy;
+use super::facts::target_task_has_edits;
+use super::lifecycle::{is_gobby_call_tool, tool_identity, truthy};
 use super::native_driver::{LifecycleContext, PassRunner};
+use super::observers::target_task_id_for_ref;
+use super::selection::tool_input;
 use crate::event::HookEventType;
 use crate::normalize::pyre::py_strip;
+use crate::normalize::tool_input_error;
 
 /// The variable the feedback survey rules read (session_feedback_survey.py).
 pub(super) const SURVEY_ACTIVE: &str = "_gobby_feedback_survey_active";
@@ -32,7 +40,7 @@ const FACT_NAMES: [&str; 21] = [
     "has_dirty_files",
     "has_target_task_dirty_files",
     "session_owned_reviewable_paths",
-    "target_task_has_edits",
+    TARGET_TASK_EDITS,
     "terminal_validation_failure",
     "terminal_validation_failure_commands",
     "unclaimed_found_work",
@@ -43,13 +51,141 @@ pub(super) fn is_fact_name(name: &str) -> bool {
     FACT_NAMES.contains(&name)
 }
 
-/// The variables Python rewrites before every pass (hooks.py:534-557) and nothing native writes
-/// yet. A condition or template reads the stricter value here, whatever is stored or written.
-/// These values are never stored.
-pub(super) const OWED_VARIABLES: [(&str, bool); 2] = [
-    ("target_task_has_commits", false),
-    ("target_task_has_edits", true),
-];
+pub(super) const TARGET_TASK_EDITS: &str = "target_task_has_edits";
+pub(super) const TARGET_TASK_COMMITS: &str = "target_task_has_commits";
+
+/// Detached passes use these defaults when no lifecycle projection is supplied.
+pub(super) const TASK_VARIABLE_DEFAULTS: [(&str, bool); 2] =
+    [(TARGET_TASK_COMMITS, false), (TARGET_TASK_EDITS, true)];
+
+#[derive(Clone, Copy)]
+struct TaskCommitAnswer {
+    project: Uuid,
+    task: Uuid,
+    linked: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TaskProjection {
+    edits: bool,
+    commits: Option<TaskCommitAnswer>,
+}
+
+enum TaskTarget {
+    Unverified,
+    Selected(Option<String>),
+}
+
+impl TaskProjection {
+    pub(super) fn write_facts(self, facts: &mut Map<String, Value>) {
+        facts.insert(TARGET_TASK_EDITS.into(), self.edits.into());
+        facts.insert(
+            TARGET_TASK_COMMITS.into(),
+            self.commits.is_some_and(|answer| answer.linked).into(),
+        );
+    }
+}
+
+/// Compute the two delivery-local task answers from the post-observer ledger.
+pub(super) async fn project_target_task(
+    context: &LifecycleContext<'_>,
+    pass: &mut dyn PassRunner,
+    data: &Map<String, Value>,
+    variables: &Map<String, Value>,
+    previous: Option<TaskProjection>,
+) -> Result<TaskProjection, DriverError> {
+    let TaskTarget::Selected(target) = target_task_id(data, variables) else {
+        return Ok(TaskProjection {
+            edits: true,
+            commits: None,
+        });
+    };
+    let edits = target_task_has_edits(variables, target.as_deref());
+    let commits = if edits
+        && context.event.event_type == HookEventType::BeforeTool
+        && let PassProject::Project(project) = context.project
+        && is_task_lifecycle_tool(data)
+        && let Some(task) = target.and_then(|id| Uuid::parse_str(&id).ok())
+    {
+        let answer = previous
+            .and_then(|projection| projection.commits)
+            .filter(|answer| answer.project == project && answer.task == task);
+        match answer {
+            Some(answer) => Some(answer),
+            None => Some(TaskCommitAnswer {
+                project,
+                task,
+                linked: pass.task_commits(task).await?.unwrap_or(false),
+            }),
+        }
+    } else {
+        None
+    };
+    Ok(TaskProjection { edits, commits })
+}
+
+fn is_task_lifecycle_tool(data: &Map<String, Value>) -> bool {
+    matches!(
+        tool_identity(data).as_str(),
+        "gobby-tasks:close_task" | "gobby-tasks:de_escalate_task"
+    )
+}
+
+fn wrapper_identity_matches(data: &Map<String, Value>, input: &Map<String, Value>) -> bool {
+    // A rewrite can replace the inner target while the normalized outer identity still
+    // describes the original call. Both must agree before the target can carry authority.
+    [("server_name", "mcp_server"), ("tool_name", "mcp_tool")]
+        .into_iter()
+        .all(|(inner, outer)| {
+            let value = input
+                .get(inner)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            value.is_some() && value == data.get(outer).and_then(Value::as_str)
+        })
+}
+
+fn target_task_id(data: &Map<String, Value>, variables: &Map<String, Value>) -> TaskTarget {
+    let name = data
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let wrapped = is_gobby_call_tool(name);
+    let input = tool_input(data).filter(|_| tool_input_error(data).is_none());
+    let Some(input) = input else {
+        return if wrapped {
+            TaskTarget::Unverified
+        } else {
+            TaskTarget::Selected(None)
+        };
+    };
+    let arguments = if wrapped {
+        if !wrapper_identity_matches(data, input) {
+            return TaskTarget::Unverified;
+        }
+        let Ok(Some(arguments)) = inner_arguments(input) else {
+            return TaskTarget::Unverified;
+        };
+        arguments
+    } else {
+        Cow::Borrowed(input)
+    };
+    let task_ref = arguments.get("task_id");
+    if wrapped
+        && is_task_lifecycle_tool(data)
+        && !task_ref.is_some_and(|reference| {
+            reference.is_u64()
+                || reference
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
+    {
+        return TaskTarget::Unverified;
+    }
+    TaskTarget::Selected(
+        task_ref.and_then(|reference| target_task_id_for_ref(variables, reference)),
+    )
+}
 
 /// Which sessions get the session feedback survey (session_feedback_survey.py:15-35).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

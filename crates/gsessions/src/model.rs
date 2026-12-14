@@ -224,8 +224,8 @@ pub struct SessionActivity {
     pub commit_count: i64,
 }
 
-/// Python's `LIVE_SESSION_STATUS_ORDER`, which `TERMINAL_OWNER_STATUSES` names.
-pub(crate) const TERMINAL_OWNER_STATUSES: [&str; 8] = [
+/// Python's `LIVE_SESSION_STATUS_ORDER`, used for terminal ownership and live delegation.
+pub const TERMINAL_OWNER_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",
@@ -357,12 +357,26 @@ impl McpSession {
 
 /// Python's `Session.ref`: `<project name or ID>#<seq>`, or the ID without a sequence.
 pub(crate) fn session_ref(row: &SessionRow) -> String {
-    let Some(seq) = row.seq_num else {
-        return row.id.to_string();
+    session_ref_text(
+        row.id,
+        row.project_id,
+        row.project_name.as_deref(),
+        row.seq_num,
+    )
+}
+
+pub(crate) fn session_ref_text(
+    id: Uuid,
+    project_id: Uuid,
+    project_name: Option<&str>,
+    seq_num: Option<i32>,
+) -> String {
+    let Some(seq) = seq_num else {
+        return id.to_string();
     };
-    match row.project_name.as_deref().map(str::trim) {
+    match project_name.map(str::trim) {
         Some(name) if !name.is_empty() => format!("{name}#{seq}"),
-        _ => format!("{}#{seq}", row.project_id),
+        _ => format!("{project_id}#{seq}"),
     }
 }
 
@@ -423,7 +437,7 @@ fn sorted(value: &Value) -> Value {
 }
 
 /// Python's `assistant_text_tail`: the last 500 characters.
-fn text_tail(text: &str) -> String {
+pub(crate) fn text_tail(text: &str) -> String {
     let count = text.chars().count();
     text.chars().skip(count.saturating_sub(500)).collect()
 }

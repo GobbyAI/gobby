@@ -107,6 +107,32 @@ fn grok() -> AcpProvider {
     }
 }
 
+/// The text of a successful MCP result in Grok's wrapper.
+fn mcp_text(output: &Value) -> Option<&str> {
+    let output = output.as_object()?;
+    if output.get("type").and_then(Value::as_str) != Some("MCP") {
+        return None;
+    }
+    output
+        .get("output")?
+        .as_object()?
+        .get("OkayOutput")?
+        .as_str()
+}
+
+/// Whether a delivery is a post-tool hook whose MCP result names an overflow file. The caller
+/// asks before it proves a session or takes a permit.
+pub fn names_overflow(hook_type: &str, input: &Value) -> bool {
+    matches!(
+        grok().canonical_hook(hook_type),
+        "post_tool_use" | "post_tool_use_failure"
+    ) && input
+        .get("tool_output")
+        .or_else(|| input.get("toolResult"))
+        .and_then(mcp_text)
+        .is_some_and(|text| spill::notice_path(text).is_some())
+}
+
 /// `_normalize_event_data` before the shared ACP step. `spill` is present only for an
 /// admitted local origin with a caller-bound reader.
 fn grok_data(data: &mut Map<String, Value>, spill: Option<&GrokSpillReader>) {
@@ -136,15 +162,7 @@ fn grok_data(data: &mut Map<String, Value>, spill: Option<&GrokSpillReader>) {
     // MCP results wrap the proxy's JSON text; hand the text to shared normalization.
     let notice = data
         .get("tool_output")
-        .and_then(Value::as_object)
-        .filter(|output| output.get("type").and_then(Value::as_str) == Some("MCP"))
-        .and_then(|output| {
-            output
-                .get("output")?
-                .as_object()?
-                .get("OkayOutput")?
-                .as_str()
-        })
+        .and_then(mcp_text)
         .map(str::to_owned);
     let completeness = notice.and_then(|text| {
         let tool_use_id = data.get("tool_use_id").and_then(Value::as_str);
