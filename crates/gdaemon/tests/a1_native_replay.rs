@@ -1136,6 +1136,7 @@ fn compare(
     observed: &Value,
     db_delta: &[Value],
     side_effects: &[Value],
+    _run_url: &str,
     bodiless: bool,
 ) -> Result<Option<String>, String> {
     let window = open_window();
@@ -1320,7 +1321,14 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
         .map_err(|error| format!("{error:?}"))?;
     let observed = contract_body_placeholders(document, &lengths, &case.b64json_answers);
     Ok(
-        match compare(case, &observed, &db_delta, &side_effects, bodiless)? {
+        match compare(
+            case,
+            &observed,
+            &db_delta,
+            &side_effects,
+            run.run_url,
+            bodiless,
+        )? {
             None => Outcome::Match,
             Some(difference) => Outcome::Diff(difference),
         },
@@ -2133,4 +2141,52 @@ async fn dormant_leg_replays_unchanged() {
         replayed += 1;
     }
     assert!(replayed > 0, "the dormant leg replays the v3 cases");
+}
+
+#[test]
+fn compare_handshake_dsn_uses_the_run_hub_port() {
+    let response = |host, port| {
+        json!({
+            "status": 200,
+            "headers": {},
+            "body": {"grant": {"capabilities": {"postgres": {
+                "dsn": format!("user=fixture password=fixture-only dbname=fixture host={host} port={port}")
+            }}}},
+        })
+    };
+    let case = corpus::parse_case(&json!({
+        "schema_version": 3,
+        "name": "synthetic_handshake_dsn",
+        "kind": "http",
+        "family": "a1_runtime",
+        "backend": "up",
+        "credential": "operator",
+        "ledger_key": "HTTP POST /api/runtime/handshake",
+        "request": {"method": "POST", "path": HANDSHAKE_PATH},
+        "response": response("127.0.0.1", 60892),
+        "db_delta": [],
+        "mask": [],
+    }))
+    .expect("a synthetic handshake recording");
+    let run_url = "postgresql://gobby_test@127.0.0.1:60895/gobby_test";
+    for (host, port) in [("127.0.0.1", 60894), ("localhost", 60895)] {
+        let difference = compare(&case, &response(host, port), &[], &[], run_url, false)
+            .expect("compare a synthetic handshake");
+        assert!(difference.is_some_and(|diff| {
+            diff.starts_with("/response/body/grant/capabilities/postgres/dsn:")
+        }));
+    }
+    let difference = compare(
+        &case,
+        &response("127.0.0.1", 60895),
+        &[],
+        &[],
+        run_url,
+        false,
+    )
+    .expect("compare a synthetic handshake");
+    assert!(
+        difference.is_none(),
+        "the independently selected hub must match"
+    );
 }
