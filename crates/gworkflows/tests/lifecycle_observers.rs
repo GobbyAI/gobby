@@ -8257,7 +8257,7 @@ mod eval_context {
     }
 
     /// Every supplied fact, less the names the event leaves owed.
-    fn facts(base_merge_write: bool, task_projected: bool, owed: &[&str]) -> Value {
+    fn facts(base_merge_write: bool, owed: &[&str]) -> Value {
         let mut facts = red9c_vars(json!({
             "base_merge_git_step": false,
             "base_merge_write": base_merge_write,
@@ -8269,6 +8269,8 @@ mod eval_context {
             "found_work_shirk": false,
             "found_work_shirk_confirmed": false,
             "session_owned_reviewable_paths": null,
+            "target_task_has_commits": false,
+            "target_task_has_edits": false,
             "terminal_validation_failure": false,
             "terminal_validation_failure_commands": [],
             "unclaimed_found_work": false,
@@ -8276,10 +8278,6 @@ mod eval_context {
         }));
         for name in owed {
             assert!(facts.remove(*name).is_some(), "{name}");
-        }
-        if task_projected {
-            facts.insert("target_task_has_commits".into(), json!(false));
-            facts.insert("target_task_has_edits".into(), json!(false));
         }
         Value::Object(facts)
     }
@@ -8307,13 +8305,13 @@ mod eval_context {
                 &mut seen,
             )
             .await;
-            assert_eq!(seen.facts, [facts(false, true, owed)], "{kind:?}");
+            assert_eq!(seen.facts, [facts(false, owed)], "{kind:?}");
         }
     }
 
     /// The write admission belongs to the original input.
     #[tokio::test]
-    async fn replay_drops_the_original_task_projection_and_write_admission() {
+    async fn replay_reprojects_facts_without_the_write_admission() {
         let changed = red9c_vars(json!({"command": "fixture rewritten"}));
         let seams = Seams {
             proxies: Arc::new(ScriptedProxy::new(ProxyResult::Changed(changed))),
@@ -8338,10 +8336,7 @@ mod eval_context {
         )
         .await;
         let names = OWED.map(|(name, _)| name);
-        let expected = [
-            facts(true, true, &names[..2]),
-            facts(false, false, &names[..2]),
-        ];
+        let expected = [facts(true, &names[..2]), facts(false, &names[..2])];
         assert_eq!(seen.facts, expected);
     }
 

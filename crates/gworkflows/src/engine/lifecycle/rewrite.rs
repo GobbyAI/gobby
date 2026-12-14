@@ -14,6 +14,7 @@ use crate::event::HookResponse;
 
 use super::super::driver::DriverError;
 use super::super::effects::provider_native_input_updates;
+use super::super::eval_context::{TaskProjection, project_target_task};
 use super::super::native_driver::{LifecycleContext, PassMode, PassRunner};
 use super::super::pass::{BlockGate, DeferredProxyHook};
 use super::state::State;
@@ -37,6 +38,7 @@ pub(super) struct Rewrite<'s> {
     pub(super) proxies: &'s dyn ProxyHooks,
     pub(super) triggers: &'s [RuleTriggerEvent],
     pub(super) facts: &'s Map<String, Value>,
+    pub(super) target: TaskProjection,
 }
 
 impl Rewrite<'_> {
@@ -97,10 +99,9 @@ impl Rewrite<'_> {
 
         // core.py:783-788. Both admissions were proved on the original input.
         let mut facts = self.facts.clone();
-        // Target facts describe the original input. Replay keeps the conservative defaults
-        // until it can verify the target of the rewritten input.
-        facts.remove(crate::engine::eval_context::TARGET_TASK_EDITS);
-        facts.remove(crate::engine::eval_context::TARGET_TASK_COMMITS);
+        project_target_task(self.context, pass, data, &state.vars, Some(self.target))
+            .await?
+            .write_facts(&mut facts);
         facts.insert("base_merge_write".to_owned(), Value::Bool(false));
         if !self.only_launched(data) {
             facts.insert("base_merge_git_step".to_owned(), Value::Bool(false));
