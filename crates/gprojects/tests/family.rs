@@ -79,14 +79,36 @@ fn dispatch_is_exact() {
     assert_eq!(family.name(), "projects");
     assert_eq!(family.default_backend(), RouteBackend::Proxy);
     let claims = family.route_claims();
-    assert_eq!(claims.len(), 1, "exactly the one admission row");
-    let row = &claims[0];
-    assert_eq!(row.method, Some(Method::POST));
-    assert!(matches!(row.path, PathMatch::Exact("/api/nodes/admission")));
-    assert!(matches!(row.gate, Gate::AfterRefusal));
-    assert!(matches!(row.credential, Credential::AfterAuthenticate));
-    assert!(matches!(row.peer, PeerRule::Any));
-    assert!(matches!(row.kind, Kind::Any));
+    let rows = [
+        (Method::POST, PathMatch::Exact("/api/nodes/admission")),
+        (Method::GET, PathMatch::Exact("/api/files/user-md")),
+        (Method::PUT, PathMatch::Exact("/api/files/user-md")),
+        (
+            Method::GET,
+            PathMatch::Exact("/api/chat/attachments/limits"),
+        ),
+        (Method::POST, PathMatch::Exact("/api/chat/attachments")),
+        (Method::GET, PathMatch::RawPrefix("/api/chat/attachments/")),
+        (
+            Method::DELETE,
+            PathMatch::RawPrefix("/api/chat/attachments/"),
+        ),
+        (Method::GET, PathMatch::Exact("/api/projects")),
+        (Method::GET, PathMatch::RawPrefix("/api/projects/")),
+        (Method::GET, PathMatch::Exact("/api/files/projects")),
+        (Method::GET, PathMatch::Exact("/api/files/tree")),
+        (Method::GET, PathMatch::Exact("/api/files/read")),
+        (Method::GET, PathMatch::Exact("/api/files/image")),
+    ];
+    assert_eq!(claims.len(), rows.len(), "exactly the listed rows");
+    for (row, (method, path)) in claims.iter().zip(rows) {
+        assert_eq!(row.method, Some(method));
+        assert_eq!(row.path, path);
+        assert!(matches!(row.gate, Gate::AfterRefusal));
+        assert!(matches!(row.credential, Credential::AfterAuthenticate));
+        assert!(matches!(row.peer, PeerRule::Any));
+        assert!(matches!(row.kind, Kind::Any));
+    }
 
     let prefixes: BTreeSet<&str> = family.prefixes().iter().copied().collect();
     assert_eq!(

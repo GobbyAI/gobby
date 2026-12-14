@@ -26,8 +26,12 @@ use uuid::Uuid;
 
 const OBSERVE: &str = "observe_context";
 
+#[path = "support/path_dispatch.rs"]
+mod path_dispatch;
 #[path = "support/projected_definition_pins.rs"]
 mod projected_definition_pins;
+#[path = "support/wrapped_validation_command.rs"]
+mod wrapped_validation_command;
 
 struct Rows(Vec<StoredRule>);
 
@@ -123,6 +127,7 @@ async fn observed(data: Value, project_path: Option<&str>) -> Vec<Value> {
         agent: None,
         tool_classes: &tool_classes,
         host: &host,
+        path_host: None,
         can_rewrite_input: false,
     };
     driver
@@ -225,6 +230,7 @@ async fn context_pass(
         agent: None,
         tool_classes: &tool_classes,
         host,
+        path_host: None,
         can_rewrite_input: false,
     };
     driver
@@ -414,6 +420,7 @@ async fn time_window_expression(
         agent: None,
         tool_classes: &tool_classes,
         host: &clock,
+        path_host: None,
         can_rewrite_input: false,
     };
     let pass = driver

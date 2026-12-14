@@ -116,6 +116,7 @@ async fn evaluate(
         agent: None,
         tool_classes: &tool_classes,
         host: &host,
+        path_host: None,
         can_rewrite_input: false,
     };
     let outcome = driver
