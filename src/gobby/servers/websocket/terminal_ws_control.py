@@ -48,7 +48,6 @@ class TerminalControlMixin:
                 "attachment_id": attachment_id,
                 "granted": False,
                 "reason": "stale_attachment",
-                "lease_generation": None,
             },
         )
 

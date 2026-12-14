@@ -1,0 +1,31 @@
+{
+  "kind": "webhook_blocking",
+  "rows": {
+    "fail_closed": {
+      "status": 200,
+      "body": {
+        "continue": true,
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "HTTP 503"
+        }
+      },
+      "attempts": 3
+    },
+    "fail_open": {
+      "status": 200,
+      "body": {
+        "continue": true
+      },
+      "attempts": 3
+    },
+    "allow_with_reason": {
+      "status": 200,
+      "body": {
+        "continue": true
+      },
+      "attempts": 1
+    }
+  }
+}

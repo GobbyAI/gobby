@@ -228,7 +228,7 @@ mod tests {
         };
         let owned = Caller::DaemonOwned {
             pipeline_execution_id: None,
-            launcher: LauncherScope::Unbound,
+            launcher: LauncherScope::unbound(),
         };
         // Both carry this project, so only their caller class refuses them.
         for refused in [

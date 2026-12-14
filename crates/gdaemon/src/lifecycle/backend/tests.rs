@@ -398,7 +398,7 @@ async fn bounded_spawn_never_hands_the_child_a_descriptor_reused_after_the_calle
 }
 
 /// A supervisor in Rust mode over a backend command that exits at once.
-fn rust_mode_supervisor(home: &tempfile::TempDir) -> BackendSupervisor {
+pub(super) fn rust_mode_supervisor(home: &tempfile::TempDir) -> BackendSupervisor {
     let pid_file = home.path().join("gobby.pid");
     let claim = claim_pid_file(&pid_file, Role::Daemon)
         .expect("pid file is writable")
@@ -660,7 +660,7 @@ async fn a_rust_mode_drain_kills_the_descendant_its_worker_left_at_the_worker_s_
     let home = tempfile::tempdir()?;
     let (mut backend, descendant) = spawn_with_descendant(
         &home,
-        r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; trap 'exit 0' TERM; while :; do sleep 0.1; done"]"#,
+        r#"["/bin/sh","-c","trap 'exit 0' TERM; (trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; while :; do sleep 0.1; done"]"#,
         Some(&GenerationSource::default()),
     )
     .await?;

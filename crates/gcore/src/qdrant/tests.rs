@@ -843,9 +843,11 @@ fn healthz_strips_every_trailing_slash_before_joining_the_path() {
     );
 }
 
+/// The proxy variables are set only in a child run of this one test: set in this process, they
+/// would send every concurrent test's HTTP client through the recording proxy.
 #[test]
 fn healthz_bypasses_the_environment_proxy_only_for_a_credential_bearing_http_url() {
-    const ORIGIN_PORT_ENV: &str = "GOBBY_TEST_QDRANT_HEALTHZ_ORIGIN_PORT";
+    const CHILD: &str = "GOBBY_TEST_QDRANT_PROXY_CHILD_ORIGIN_PORT";
     const PROXY_VARS: [&str; 9] = [
         "HTTP_PROXY",
         "http_proxy",
@@ -857,48 +859,44 @@ fn healthz_bypasses_the_environment_proxy_only_for_a_credential_bearing_http_url
         "no_proxy",
         "REQUEST_METHOD",
     ];
-    if let Ok(port) = std::env::var(ORIGIN_PORT_ENV) {
-        let origin_port = port.parse::<u16>().expect("fixture origin port");
+    if let Some(origin_port) = std::env::var_os(CHILD) {
+        let origin_port = origin_port.to_string_lossy();
         let urls = [
             format!("http://sentinel-user:sentinel-pass-91ab@127.0.0.1:{origin_port}/"),
             format!("http://127.0.0.1:{origin_port}/?k=sentinel-query-3d"),
             format!("http://127.0.0.1:{origin_port}/"),
         ];
-        for url in urls {
-            let status = healthz(&url, Duration::from_secs(5)).expect("health probe succeeds");
-            assert_eq!(status, StatusCode::OK);
-        }
-        return;
+        let answered = urls
+            .iter()
+            .all(|url| healthz(url, Duration::from_secs(5)).is_ok_and(|s| s.as_u16() == 200));
+        std::process::exit(if answered { 0 } else { 3 });
     }
-
     let (origin_port, origin) = recording_listener();
     let (proxy_port, proxy) = recording_listener();
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
-    // Other tests construct clients concurrently and read proxy environment variables.
-    let mut child = std::process::Command::new(std::env::current_exe().expect("the test binary"));
-    for name in PROXY_VARS {
-        child.env_remove(name);
-    }
-    let output = child
-        .args([
-            "--exact",
-            "qdrant::tests::healthz_bypasses_the_environment_proxy_only_for_a_credential_bearing_http_url",
-        ])
-        .env(ORIGIN_PORT_ENV, origin_port.to_string())
-        .env("HTTP_PROXY", &proxy_url)
-        .env("http_proxy", &proxy_url)
-        .output()
-        .expect("run the proxy probe in its own process");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-        "isolated proxy probe failed: {}\n{stdout}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr),
-    );
+    let status = std::env::current_exe().and_then(|exe| {
+        let mut child = std::process::Command::new(exe);
+        for name in PROXY_VARS {
+            child.env_remove(name);
+        }
+        child
+            .args([
+                "--exact",
+                "qdrant::tests::healthz_bypasses_the_environment_proxy_only_for_a_credential_bearing_http_url",
+                "--nocapture",
+            ])
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env(CHILD, origin_port.to_string())
+            .status()
+    });
     let origin_requests = recorded(&origin);
     let proxy_requests = recorded(&proxy);
 
+    assert!(
+        status.is_ok_and(|status| status.success()),
+        "each probe in the child answers 200"
+    );
     assert_eq!(
         origin_requests.len(),
         2,

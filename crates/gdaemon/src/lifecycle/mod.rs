@@ -2,12 +2,15 @@
 
 pub mod cron_guard;
 
-#[cfg(unix)]
 pub mod pid_file;
+
+pub mod ownership;
 
 pub mod recovery;
 
 pub mod reexec;
+
+pub mod service_inventory;
 
 pub mod shutdown_intent;
 

@@ -16,7 +16,7 @@ use crate::family_start::{Disposition, disposition};
 use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::{
     recovery::driver::OrderReport,
-    services::{LIFESPAN_START_ORDER, run_worker_start},
+    services::run_worker_start,
     shutdown_intent::{IntentMarker, SpawnMarker},
     stop::budget::NOTICE,
     stop::control::{CommittedStop, StopRequests},
@@ -24,12 +24,15 @@ use crate::lifecycle::{
     worker_exchange::StopFlag,
     worker_handshake::{
         CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerChannel, WorkerHandshake,
-        handshake_outcome,
+        WorkerSession, handshake_outcome,
     },
     worker_ops::WorkerOps,
-    worker_phases::{RecoveryFailure, WorkerStartError, initialize_phases, public_refusal_reason},
+    worker_phases::{
+        RecoveryFailure, WorkerStartError, initialize_phases_with_native_owners,
+        public_refusal_reason,
+    },
 };
-use crate::startup::progress::shared;
+use crate::startup::progress::{StartupProgress, shared};
 
 const READINESS_DEADLINE: Duration = Duration::from_secs(300);
 
@@ -170,6 +173,28 @@ impl BackendSupervisor {
         }
     }
 
+    pub(super) async fn initialize_worker<C: WorkerChannel>(
+        &self,
+        channel: &mut C,
+        session: &mut WorkerSession,
+        progress: &StartupProgress,
+    ) -> Result<(), WorkerStartError> {
+        let cron_handlers = self
+            .owners
+            .as_deref()
+            .map(|owners| owners.native_cron_handlers())
+            .unwrap_or_default();
+        initialize_phases_with_native_owners(
+            channel,
+            session,
+            CONTENT_STEPS,
+            progress,
+            self.native_templates.as_ref(),
+            &cron_handlers,
+        )
+        .await
+    }
+
     async fn start_attachment(
         &self,
         attachment: &mut WorkerAttachment,
@@ -192,12 +217,13 @@ impl BackendSupervisor {
                 WorkerStartError::from_exchange("handshake", error, WorkerStartError::Handshake)
             })?;
         let order = if let WorkerHandshake::Ready(_) = handshake {
-            initialize_phases(&mut channel, session, CONTENT_STEPS, progress).await?;
+            self.initialize_worker(&mut channel, session, progress)
+                .await?;
             run_worker_start(
                 &mut channel,
                 session,
                 self.service_list(),
-                LIFESPAN_START_ORDER,
+                self.lifespan_list(),
                 self.recovery_driver(),
                 &**progress,
                 // The marker found before this spawn is cleared once its listener is bound.

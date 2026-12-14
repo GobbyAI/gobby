@@ -1,0 +1,33 @@
+{
+  "terminal_id": "00000000-0000-0000-0000-000000000001",
+  "attachment_id": "00000000000000000000000000000002",
+  "action_key": "ws:00000000000000000000000000000002:1",
+  "kind": "input",
+  "payload": "\u0003",
+  "terminal": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "backend": "native",
+    "ownership": "gobby",
+    "state": "live",
+    "spawn_key": null,
+    "machine_id": "00000000-0000-0000-0000-000000000003",
+    "project_id": "00000000-0000-0000-0000-000000000004",
+    "session_id": null,
+    "agent_run_id": null,
+    "locator": {"host_terminal_id": "terminal-1"},
+    "locator_key": "test-locator",
+    "title": "test terminal",
+    "host_epoch": "test-epoch",
+    "rows": 24,
+    "cols": 80,
+    "attempt_generation": 1,
+    "attempt_started_at": "2026-12-03T23:00:00Z",
+    "process": null,
+    "unresolved_writes": {},
+    "automatic_write_quarantined_at": null,
+    "automatic_write_quarantine_action_key": null,
+    "created_at": "2026-12-03T23:00:00Z",
+    "updated_at": "2026-12-03T23:00:01Z",
+    "liveness_at": null
+  }
+}

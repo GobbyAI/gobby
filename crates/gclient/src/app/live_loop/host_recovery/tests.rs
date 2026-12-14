@@ -159,6 +159,99 @@ async fn a_native_pane_types_on_its_host_while_the_daemon_is_away() {
     assert!(chrome.alert_log.is_empty());
 }
 
+#[tokio::test]
+async fn host_reconnect_capacity_defers_without_proxy_fallback() {
+    use crate::app::attach::ATTACH_RETRY_BASE;
+    use crate::frame_source::{PaneFrameSource, Transport};
+    use crate::mock_daemon::MockDaemon;
+    use tokio::net::UnixListener;
+
+    let home = tempfile::tempdir_in("/tmp").expect("short socket directory");
+    std::fs::write(home.path().join("bootstrap.yaml"), "api_key: local-token\n")
+        .expect("fixture API key");
+    let socket = home.path().join("host.sock");
+    let listener = UnixListener::bind(&socket).expect("fixture host socket");
+    let host = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("host connection");
+        let _: ClientMessage = read_message_async(&mut stream, MAX_FRAME_SIZE)
+            .await
+            .expect("hello");
+        write_message_async(
+            &mut stream,
+            &ServerMessage::Welcome {
+                host_epoch: "epoch-1".into(),
+            },
+        )
+        .await
+        .expect("welcome");
+        let attach: ClientMessage = read_message_async(&mut stream, MAX_FRAME_SIZE)
+            .await
+            .expect("host attach");
+        assert!(
+            matches!(attach, ClientMessage::AttachTerminal { host_terminal_id, .. }
+            if host_terminal_id == "terminal-1")
+        );
+        write_message_async(
+            &mut stream,
+            &ServerMessage::Error {
+                code: "capacity".into(),
+                message: None,
+            },
+        )
+        .await
+        .expect("capacity reply");
+    });
+
+    let mock = MockDaemon::start("local-token").await;
+    let daemon = LiveDaemon::connect(mock.url(), "local-token")
+        .await
+        .expect("connect mock daemon");
+    let generation = daemon.generation();
+    let mut workspace = Workspace::live(daemon);
+    workspace.daemon_ready = true;
+    workspace.gobby_home = Some(home.path().to_owned());
+    let pane_id = PaneId(1);
+    let mut pane = Pane::new(pane_id, "terminal-1", Backend::Native, "epoch-1");
+    let (source, _previous_host) = restored_source_with_host("epoch-1", "").await;
+    pane.install_attachment(
+        "attachment-1".into(),
+        Transport::Direct,
+        generation,
+        0,
+        PaneFrameSource::Direct(source),
+    );
+    pane.remember_host_locator(&AttachLocator {
+        backend: "native".into(),
+        frame_host_epoch: "epoch-1".into(),
+        host_terminal_id: "terminal-1".into(),
+        frame_socket_path: socket.to_str().expect("fixture socket path").into(),
+    });
+    workspace.panes.insert(pane_id, pane);
+    workspace.attached_generation.insert(pane_id, generation);
+    let (_cancel, recovery) = workspace
+        .begin_host_recovery(pane_id)
+        .expect("host recovery");
+    let recovery = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let recovery = recovery.await;
+        host.await.expect("fixture sent capacity");
+        recovery
+    })
+    .await
+    .expect("host replied within the test deadline");
+
+    tokio::time::pause();
+    let now = Instant::now();
+    assert!(
+        workspace.apply_host_recovery(recovery).is_none(),
+        "host capacity must defer without a proxy fallback"
+    );
+    let pane = &workspace.panes[&pane_id];
+    assert_eq!(pane.attach_retry_at, Some(now + ATTACH_RETRY_BASE));
+    assert!(!pane.fallback_in_flight);
+    assert!(!workspace.attached_generation.contains_key(&pane_id));
+    assert!(!workspace.host_recovering.contains(&pane_id));
+}
+
 fn apply_recovery_and_capture(
     workspace: &mut Workspace<LiveDaemon>,
     recovery: HostRecovery,

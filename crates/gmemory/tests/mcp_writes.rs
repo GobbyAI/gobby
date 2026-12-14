@@ -469,9 +469,7 @@ async fn write_scope_refuses_unverified_caller() {
     // Daemon-owned work has no memory write door yet; a later lane opens it red-first.
     let daemon_owned = ToolContext {
         caller: Some(ToolCaller::DaemonOwned {
-            launcher: LauncherScope::Bound {
-                user_id: Some(USER.into()),
-            },
+            launcher: LauncherScope::bound(Some(USER.into())),
         }),
         ..unverified.clone()
     };

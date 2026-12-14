@@ -153,6 +153,27 @@ class SessionLifecycleConfig(BaseModel):
             "unset uses <GOBBY_HOME>/session_transcripts"
         ),
     )
+    # Only the native daemon reads the five folders below.
+    claude_transcript_dir: str | None = Field(
+        default=None,
+        description="Directory of Claude Code transcripts; unset uses ~/.claude/projects",
+    )
+    codex_transcript_dir: str | None = Field(
+        default=None,
+        description="Directory of Codex transcripts; unset uses ~/.codex/sessions",
+    )
+    droid_transcript_dir: str | None = Field(
+        default=None,
+        description="Directory of Droid transcripts; unset uses ~/.factory/sessions",
+    )
+    grok_transcript_dir: str | None = Field(
+        default=None,
+        description="Directory of Grok transcripts; unset uses ~/.grok/sessions",
+    )
+    agy_transcript_dir: str | None = Field(
+        default=None,
+        description="Directory of AGY transcripts; unset uses ~/.gemini/antigravity-cli/brain",
+    )
 
     @field_validator(
         "active_session_pause_minutes",
@@ -237,7 +258,7 @@ class ContextHandoffConfig(BaseModel):
         description="Warning threshold for standard and unknown context windows",
     )
     block_tokens: int = Field(
-        default=256_000,
+        default=225_000,
         gt=0,
         description="Tool-block threshold for standard and unknown context windows",
     )

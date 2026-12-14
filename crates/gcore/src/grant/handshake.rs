@@ -309,12 +309,13 @@ pub fn http_json(
     extra_headers: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<HttpResponse, GrantError> {
-    let mut request = match method {
-        "GET" => ureq::get(url),
-        "POST" => ureq::post(url),
-        _ => ureq::request(method, url),
-    }
-    .timeout(timeout);
+    // ureq keeps custom headers on a redirect, so following one could send
+    // the grant and identity headers to another origin.
+    let mut request = ureq::AgentBuilder::new()
+        .redirects(0)
+        .build()
+        .request(method, url)
+        .timeout(timeout);
     if let Some(token) = bearer {
         request = request.set(
             crate::local_token::AUTHORIZATION_HEADER,

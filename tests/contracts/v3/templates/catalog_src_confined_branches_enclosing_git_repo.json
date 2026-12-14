@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_confined_branches_enclosing_git_repo",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/source-control/branches",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/branches",
+    "query": {
+      "project_id": "f3b8081b-864b-5beb-8949-faf7431347d5"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "mask": []
+}

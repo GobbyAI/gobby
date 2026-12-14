@@ -1,0 +1,56 @@
+[package]
+name = "gobby-ai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private gdaemon route families for /api/llm, /api/embeddings and /api/providers"
+autotests = false
+
+[lib]
+name = "gobby_ai"
+path = "src/lib.rs"
+
+[features]
+test-seams = []
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+base64 = "0.22"
+bytes = "1"
+chrono = "0.4"
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
+gobby-runtime = { path = "../gruntime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing = "0.1.44"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
+[dev-dependencies]
+gobby-test-support = { path = "../gtest-support" }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["macros", "test-util"] }
+tower-service = "0.3"
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[[test]]
+name = "local_context"
+path = "tests/local_context.rs"
+
+[[test]]
+name = "local_context_keyed"
+path = "tests/local_context_keyed.rs"

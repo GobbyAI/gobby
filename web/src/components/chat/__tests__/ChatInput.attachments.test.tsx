@@ -67,7 +67,7 @@ describe("ChatInput attachments", () => {
       vi
         .fn()
         .mockImplementation(async (input: RequestInfo | URL) =>
-          String(input).includes("/api/chat/attachments/limits")
+          String(input).endsWith("/chat/attachments/limits")
             ? Response.json({ max_file_bytes: 10 * 1024 * 1024 })
             : new Response(null, { status: 200 }),
         ),
@@ -137,6 +137,7 @@ describe("ChatInput attachments", () => {
     );
 
     const xhr = await waitForUpload();
+    expect(xhr.open).toHaveBeenCalledWith("POST", "/api/hub/chat/attachments");
     expect(xhr.requestBody).toBeInstanceOf(FormData);
     expect((xhr.requestBody as FormData).get("project_id")).toBe("proj-1");
     expect(readAsDataURL).not.toHaveBeenCalled();
@@ -147,7 +148,7 @@ describe("ChatInput attachments", () => {
       filename: "note.txt",
       mime_type: "text/plain",
       size_bytes: 5,
-      content_url: "/api/chat/attachments/att-1/content",
+      content_url: "/api/hub/chat/attachments/att-1/content",
     });
 
     await waitFor(() =>
@@ -159,7 +160,10 @@ describe("ChatInput attachments", () => {
       "",
       [
         expect.objectContaining({
-          attachment: expect.objectContaining({ id: "att-1" }),
+          attachment: expect.objectContaining({
+            id: "att-1",
+            content_url: "/api/hub/chat/attachments/att-1/content",
+          }),
           status: "uploaded",
         }),
       ],
@@ -222,7 +226,7 @@ describe("ChatInput attachments", () => {
     unmount();
 
     await waitFor(() => {
-      expect(fetch).toHaveBeenCalledWith("/api/chat/attachments/att-1", {
+      expect(fetch).toHaveBeenCalledWith("/api/hub/chat/attachments/att-1", {
         method: "DELETE",
         credentials: "include",
         signal: expect.any(AbortSignal),
@@ -258,8 +262,8 @@ describe("ChatInput attachments", () => {
     unmount();
 
     expect(fetch).not.toHaveBeenCalledWith(
-      "/api/chat/attachments/att-1",
       expect.anything(),
+      expect.objectContaining({ method: "DELETE" }),
     );
   });
 

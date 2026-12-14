@@ -26,6 +26,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from gobby.worker.decode import (
+    Anything,
     Bool,
     DataclassFields,
     Int,
@@ -68,6 +69,16 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="mcp_tool_policy",
         func="gobby.worker.mcp_policy:mcp_tool_policy",
         params={"request": JsonObject()},
+    ),
+    DomainOp(
+        name="release_composer",
+        func="gobby.worker.terminal_ops:release_composer",
+        params={"session_id": Str(), "caller_session_id": Optional(Str())},
+    ),
+    DomainOp(
+        name="finalize_resume_handoff",
+        func="gobby.worker.hook_ops:finalize_resume_handoff",
+        params={"original_run_id": Str(), "successor_run_id": Str(), "child_session_id": Str()},
     ),
     DomainOp(
         name="recovery.hook_inbox_drain",
@@ -183,6 +194,66 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="services.communications_inbound_open",
         func="gobby.worker.services:communications_inbound_open",
         params={},
+    ),
+    DomainOp(
+        name="communications.session_status_transition",
+        func="gobby.worker.session_status:session_status_transition",
+        params={
+            "session_id": Str(),
+            "project_id": Str(),
+            "agent_run_id": Optional(Str()),
+            "status": Str(),
+            "transitioned_at": Str(),
+            "seq_num": Optional(Int()),
+            "source": Str(),
+            "session_ref": Optional(Str()),
+        },
+    ),
+    DomainOp(
+        name="communications.mirror_session_message",
+        func="gobby.worker.session_transcript_mirror:mirror_session_message",
+        params={
+            "session_id": Str(),
+            "message_id": Str(),
+            "content": Str(),
+            "metadata": Optional(JsonObject()),
+        },
+    ),
+    DomainOp(
+        name="communications.retry_transcript_deliveries",
+        func="gobby.worker.session_transcript_mirror:retry_transcript_deliveries",
+        params={"session_id": Str()},
+    ),
+    DomainOp(
+        name="communications.transcript_mirror_start_offset",
+        func="gobby.worker.session_transcript_mirror:transcript_mirror_start_offset",
+        params={"session_id": Str()},
+    ),
+    DomainOp(
+        name="communications.hold_transcript_message",
+        func="gobby.worker.session_transcript_mirror:hold_transcript_message",
+        params={
+            "session_id": Str(),
+            "message_id": Str(),
+            "content": Str(),
+            "metadata": JsonObject(),
+        },
+    ),
+    DomainOp(
+        name="communications.get_transcript_delivery",
+        func="gobby.worker.session_transcript_mirror:get_transcript_delivery",
+        params={"session_id": Str(), "message_id": Str()},
+    ),
+    # The native completion deliverer's two delivery ops.
+    DomainOp(
+        name="agents.deliver_existing_terminal_run",
+        func="gobby.worker.agent_completion:deliver_existing_terminal_run",
+        params={"run_id": Str(), "message": Optional(Str())},
+    ),
+    DomainOp(
+        name="agents.deliver_composed_terminal_run",
+        func="gobby.worker.agent_completion:deliver_composed_terminal_run",
+        params={"run_id": Str(), "result": Optional(JsonObject()), "message": Str()},
     ),
     DomainOp(
         name="recovery.restart_session_reconciliation",
@@ -317,6 +388,77 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="periodic.poll",
         func="gobby.worker.periodic.runtime:periodic_poll",
         params={"group": Str(), "attempt": Str(), "segment": Int()},
+    ),
+    # Terminal lifecycle ops of the native terminal WebSocket family.
+    DomainOp(
+        name="spawn_web_terminal",
+        func="gobby.worker.terminal_ops:spawn_web_terminal",
+        params={
+            "project_id": Str(),
+            "rows": Int(),
+            "cols": Int(),
+            "cwd": Anything(),
+            "command": StrArray(),
+            "terminal_theme": Optional(JsonObject()),
+        },
+    ),
+    DomainOp(
+        name="terminate_terminal",
+        func="gobby.worker.terminal_ops:terminate_terminal",
+        params={"terminal_id": Str()},
+    ),
+    DomainOp(
+        name="terminal_inventory_processes",
+        func="gobby.worker.terminal_ops:terminal_inventory_processes",
+        params={"pids": JsonObject()},
+    ),
+    DomainOp(
+        name="terminal_operator_write",
+        func="gobby.worker.terminal_ops:terminal_operator_write",
+        params={
+            "terminal_id": Str(),
+            "attachment_id": Str(),
+            "action_key": Str(),
+            "kind": Literal(("input", "paste")),
+            "payload": Str(),
+            "terminal": DataclassFields("gobby.storage.terminals:Terminal"),
+        },
+    ),
+    DomainOp(
+        name="resize_terminal",
+        func="gobby.worker.terminal_ops:resize_terminal",
+        params={
+            "terminal_id": Str(),
+            "host_epoch": Optional(Str()),
+            "attempt_generation": Int(),
+            "rows": Int(),
+            "cols": Int(),
+        },
+    ),
+    DomainOp(
+        name="send_keys_target_refusal",
+        func="gobby.worker.terminal_ops:send_keys_target_refusal",
+        params={
+            "session_id": Str(),
+            "terminal_context": Optional(JsonObject()),
+            "clear_held": Bool(),
+            "composer_gate": Bool(),
+        },
+    ),
+    DomainOp(
+        name="recipient_policy",
+        func="gobby.worker.terminal_ops:recipient_policy",
+        params={"sender_id": Str(), "recipient_ids": StrArray()},
+    ),
+    DomainOp(
+        name="capture_terminal",
+        func="gobby.worker.terminal_ops:capture_terminal",
+        params={"terminal_id": Str(), "lines": Int()},
+    ),
+    DomainOp(
+        name="write_terminal",
+        func="gobby.worker.terminal_ops:write_terminal",
+        params={"request": DataclassFields("gobby.terminals.write_coordinator:WriteRequest")},
     ),
 )
 

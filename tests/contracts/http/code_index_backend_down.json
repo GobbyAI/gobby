@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "name": "code_index_backend_down",
+  "family": "code_index",
+  "backend": "down",
+  "credential": "none",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/graph/path",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "1"
+    },
+    "body": {
+      "status": "unavailable",
+      "backend": {
+        "state": "down",
+        "target": "@mask@"
+      }
+    }
+  },
+  "mask": ["/response/body/backend/target"]
+}
