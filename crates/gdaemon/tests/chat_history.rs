@@ -864,6 +864,130 @@ mod remote_history_owner {
     }
 }
 
+#[cfg(unix)]
+mod node_history_owner {
+    use gobby_core::bootstrap::parse_hub_database_bootstrap;
+    use gobby_daemon::state::NodeServices;
+    use gobby_projects::files_owner::HOP_HEADER;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::common::channel::{KEY, write_bootstrap};
+
+    const QUERY: &str = "filter=first&filter=last";
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct OwnerRequest {
+        method: Method,
+        path: String,
+        query: Option<String>,
+        owner_hop: bool,
+    }
+
+    async fn node_delete(
+        native: bool,
+        authorized: bool,
+    ) -> Result<((StatusCode, Value), OwnerRequest)> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let home = tempfile::tempdir()?;
+        let path = write_bootstrap(home.path(), &origin, None, None);
+        let mut contents = std::fs::read_to_string(&path)?;
+        if native {
+            contents.push_str("front_door:\n  routes:\n    chat: native\n");
+            std::fs::write(&path, &contents)?;
+        }
+        let bootstrap =
+            parse_hub_database_bootstrap(&contents)?.ok_or_else(|| anyhow!("node bootstrap"))?;
+        let (node, _claim) = NodeServices::prepare(&bootstrap, &path, home.path())?
+            .ok_or_else(|| anyhow!("node claim"))?;
+        let door = FrontDoor::node(node, false);
+
+        let (seen, mut observed) = mpsc::unbounded_channel();
+        let hub = Router::new().fallback(move |request: Request<Body>| {
+            let seen = seen.clone();
+            async move {
+                seen.send(OwnerRequest {
+                    method: request.method().clone(),
+                    path: request.uri().path().to_owned(),
+                    query: request.uri().query().map(str::to_owned),
+                    owner_hop: request.headers().contains_key(HOP_HEADER),
+                })
+                .expect("owner request observer");
+                if request.headers().contains_key(header::AUTHORIZATION) {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"deleted":3}"#,
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"detail":"Unauthorized"}"#,
+                    )
+                }
+            }
+        });
+        let request = Request::delete(format!("{DELETE_PATH}?{QUERY}"));
+        let request = if authorized {
+            request.header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        } else {
+            request
+        }
+        .body(Body::empty())?;
+        let peer = SocketAddr::from(([127, 0, 0, 1], 49153));
+        let server = tokio::spawn(async move { axum::serve(listener, hub).await });
+        let response = timeout(TIMEOUT, async {
+            reply(door.handle(request, peer, false).await).await
+        })
+        .await;
+
+        server.abort();
+        let response = response??;
+        let owner_request = observed.try_recv()?;
+        assert!(observed.try_recv().is_err(), "one request at the owner");
+        Ok((response, owner_request))
+    }
+
+    #[tokio::test]
+    async fn admitted_native_history_delete_uses_files_owner() -> Result<()> {
+        let (response, observed) = node_delete(true, true).await?;
+        assert_eq!(response, (StatusCode::OK, json!({"deleted": 3})));
+        assert_eq!(
+            observed,
+            OwnerRequest {
+                method: Method::DELETE,
+                path: DELETE_PATH.to_owned(),
+                query: Some("filter=last".to_owned()),
+                owner_hop: true,
+            },
+            "an admitted native DELETE uses the dedicated files owner request"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_history_delete_keeps_generic_relay() -> Result<()> {
+        let (response, observed) = node_delete(false, true).await?;
+        assert_eq!(response, (StatusCode::OK, json!({"deleted": 3})));
+        assert_eq!(observed.query.as_deref(), Some(QUERY));
+        assert!(!observed.owner_hop);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_delete_without_node_credential_keeps_hub_admission() -> Result<()> {
+        let (response, observed) = node_delete(true, false).await?;
+        assert_eq!(
+            response,
+            (StatusCode::UNAUTHORIZED, json!({"detail": "Unauthorized"}))
+        );
+        assert!(!observed.owner_hop);
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn history_confined_routes_still_proxy() -> Result<()> {
     let harness = Harness::open(
