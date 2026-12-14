@@ -177,7 +177,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
     &[
         ("dev_pod_launch_refusal", Dormant),
         ("outstanding_monolith_paths", Gates),
-        ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
         ("wrapped_validation_command", Gates),
