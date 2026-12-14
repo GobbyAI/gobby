@@ -757,7 +757,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
 /// preflights still reach Python. A family that answers its own preflights overrides
 /// `preflight_owned` and changes this list in the same commit.
 #[test]
-fn no_registered_family_owns_its_route_table_preflights() {
+fn only_rules_owns_route_table_preflights() {
     let methods: Vec<Method> = [
         "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY",
     ]
@@ -781,7 +781,7 @@ fn no_registered_family_owns_its_route_table_preflights() {
             }
         }
     }
-    assert_eq!(owning, Vec::<(&str, String, &str)>::new());
+    assert_eq!(owning, [("rules", "GET".to_owned(), "/api/rules")]);
 }
 
 /// Only the families answering a route Python serves to a caller a class B cookie
@@ -805,6 +805,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "code_index",
             "health",
             "projects",
+            "rules",
             "source_control",
             "ui",
             "webhooks",
