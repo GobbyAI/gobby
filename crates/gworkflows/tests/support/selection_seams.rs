@@ -223,6 +223,7 @@ pub async fn applied_notes(
         agent: selection.as_ref(),
         tool_classes: &tool_classes,
         host: &NoHelpers,
+        path_host: None,
         can_rewrite_input: false,
     };
     PassDriver::new(compiler())

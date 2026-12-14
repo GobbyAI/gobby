@@ -160,7 +160,8 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
                         async move { Ok(service.capture_output(args).await) }
                     },
                 )
-                .read_only(true),
+                .read_only(true)
+                .terminal_control(true),
                 ToolDefinition::new(
                     "send_keys",
                     "Send keystrokes to a session's terminal. This is for terminal control; use \
@@ -177,7 +178,8 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
                         let service = Arc::clone(&keys);
                         async move { Ok(service.send_keys(&ctx, args, false).await) }
                     },
-                ),
+                )
+                .terminal_control(true),
                 ToolDefinition::new(
                     "send_wake",
                     "Wake a session whose agent is stuck at its prompt by typing one fixed line into \

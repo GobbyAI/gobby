@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 const LOOPBACK: &str = "http://127.0.0.1:9";
 
-fn state(values: Value, host: Arc<FixtureHost>) -> Arc<AiState> {
+pub(super) fn state(values: Value, host: Arc<dyn AiHost>) -> Arc<AiState> {
     let snapshot = AiConfigSnapshot::from_active(
         ActiveState {
             revision: 41,
@@ -69,7 +69,7 @@ struct Probe {
 }
 
 #[derive(Default)]
-struct FixtureHost {
+pub(super) struct FixtureHost {
     probe: Mutex<Probe>,
 }
 
@@ -151,7 +151,7 @@ impl Drop for ExecutableFixture {
 #[tokio::test]
 async fn agy_probe_is_once_per_executable_identity() {
     let host = Arc::new(FixtureHost::default());
-    let state = state(json!({}), Arc::clone(&host));
+    let state = state(json!({}), Arc::<FixtureHost>::clone(&host));
     let fixture = ExecutableFixture::new();
 
     assert_eq!(peek(&state).reason, "version probe has not run");

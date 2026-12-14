@@ -91,6 +91,7 @@ pub(super) async fn evaluate_with_facts(
         agent: None,
         tool_classes: &tool_classes,
         host: &NoHostHelpers,
+        path_host: None,
         can_rewrite_input: false,
     };
     let local = LocalCheckout::default();

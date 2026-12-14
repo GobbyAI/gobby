@@ -419,6 +419,20 @@ fn hub_link_loop_leaves_uv_project_unproven() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+#[test]
+fn hub_uv_project_marker_link_loop_is_unproven() {
+    let tree = Tree::new();
+    let project = tree.project();
+    tree.link_loop("project/pyproject.toml", "project/project-marker");
+    for command in ["uv lock", "uv sync"] {
+        assert_eq!(
+            scope(bash_event(command, &project)),
+            unknown_scope(),
+            "{command}"
+        );
+    }
+}
+
 /// Restores a locked directory's mode so the temp tree can be removed.
 struct Unlock(PathBuf);
 
