@@ -8232,6 +8232,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### MEM-1
 
 <!-- gport:kept found:MEM-1 -->
+- **Memory backup default targets (partial parity).** The dormant MEM-1 helper selects `<daemon-home>/backups/<project-uuid>/memories.jsonl` for a supplied project UUID, or `<daemon-working-directory>/.gobby/memories.jsonl` when no project is supplied. Both roots are explicit. Python sources are `src/gobby/sync/memories.py:184,186–203` and `src/gobby/sync/jsonl_io.py:15–17`. Order 2374 reached both expected path assertion failures on `c299271127a6a36b34d4988bee2c5cc76026bfc6`. Order 2385 passed both export/restore round trips and all 78 records tests on `bc843906534989f679cee0ed20e98a0e780de3c4`. Native binding, missing trusted facts and overrides remain outside this slice.
 <!-- gport:end found:MEM-1 -->
 
 ### MEM-2
