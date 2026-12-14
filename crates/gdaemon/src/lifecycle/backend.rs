@@ -11,7 +11,7 @@ use super::{
 };
 use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
-use crate::lifecycle::ownership::{OwnerRow, OwnerSnapshot, OwnerTableError};
+use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot, OwnerTableError};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::lifecycle::services::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
@@ -25,6 +25,7 @@ use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::write_fence::WriteFence;
 use gobby_terminals::write_api::TokenSlot;
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ffi::OsString,
     io::Write as _,
@@ -167,7 +168,10 @@ pub struct BackendSupervisor {
     recovery: Option<Arc<RecoveryDriver>>,
     /// The worker start list: the compiled order unless `with_service_list` replaced it. Only a
     /// Rust-mode supervisor reaches it, through `service_list`.
-    services: &'static [StartEntry],
+    services: Cow<'static, [StartEntry]>,
+    lifespan: Cow<'static, [LifespanEntry]>,
+    owners: Option<Arc<OwnerSnapshot>>,
+
     native_templates: Option<NativeContentSteps>,
     /// The lease's periodic and exchange drivers and the current-client watch.
     lease_work: periodic::LeaseWork,
@@ -232,7 +236,9 @@ impl BackendSupervisor {
             gate: None,
             fence: None,
             recovery: None,
-            services: SERVICE_START_ORDER,
+            services: Cow::Borrowed(SERVICE_START_ORDER),
+            lifespan: Cow::Borrowed(LIFESPAN_START_ORDER),
+            owners: None,
             native_templates: None,
             lease_work: periodic::LeaseWork::new(),
             stop,
@@ -269,6 +275,10 @@ impl BackendSupervisor {
     /// Installs the recovery driver. A Python-mode supervisor never reaches it.
     pub fn with_recovery(mut self, driver: Arc<RecoveryDriver>) -> Self {
         driver.monitor_readiness.set_runner_mode(self.mode);
+        if let Some(owners) = &self.owners {
+            driver.install_owners(Arc::clone(owners));
+        }
+
         self.recovery = Some(driver);
         self
     }
@@ -280,24 +290,42 @@ impl BackendSupervisor {
 
     /// Replaces the compiled worker start list with `list`. Production keeps the compiled order.
     pub fn with_service_list(mut self, list: &'static [StartEntry]) -> Self {
-        self.services = list;
+        self.services = Cow::Borrowed(list);
+        if let Some(owners) = &self.owners {
+            self.services
+                .to_mut()
+                .retain(|&entry| !owners.native_owns(OwnerKey::Start(entry)));
+        }
         self
     }
 
     /// Resolves the table against the daemon's startup activation.
     pub fn with_owner_table<S>(
-        self,
+        mut self,
         table: &[OwnerRow],
         activation: &[ActivationEntry<S>],
         ctx: &FamilyContext,
     ) -> Result<Self, OwnerTableError> {
-        OwnerSnapshot::resolve(table, activation, ctx)?;
+        if self.owners.is_some() {
+            return Err(OwnerTableError("ownership is already resolved"));
+        }
+        let owners = Arc::new(OwnerSnapshot::resolve(table, activation, ctx)?);
+        self.services
+            .to_mut()
+            .retain(|&entry| !owners.native_owns(OwnerKey::Start(entry)));
+        self.lifespan
+            .to_mut()
+            .retain(|&entry| !owners.native_owns(OwnerKey::Lifespan(entry)));
+        if let Some(driver) = &self.recovery {
+            driver.install_owners(Arc::clone(&owners));
+        }
+        self.owners = Some(owners);
         Ok(self)
     }
 
     /// The startup names sent in the worker's HTTP invocation.
     pub fn lifespan_list(&self) -> &[LifespanEntry] {
-        LIFESPAN_START_ORDER
+        &self.lifespan
     }
 
     pub(crate) fn with_native_templates(mut self, templates: NativeContentSteps) -> Self {
@@ -309,7 +337,7 @@ impl BackendSupervisor {
     pub fn service_list(&self) -> &[StartEntry] {
         match self.mode {
             RunnerMode::Python => &[],
-            RunnerMode::Rust => self.services,
+            RunnerMode::Rust => &self.services,
         }
     }
 

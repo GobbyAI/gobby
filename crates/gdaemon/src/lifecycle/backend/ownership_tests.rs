@@ -342,6 +342,25 @@ async fn native_recovery_binding_must_match_family_and_slot() -> anyhow::Result<
         ),
         (0, 0, Vec::new(), false),
     );
+    let matching = Arc::new(RecoveryProbe::default());
+    let (worker, succeeded) = recovery_trace(
+        RouteBackend::Native,
+        active_cut,
+        vec![
+            wrong_family.registration("other-probe", RECOVERY_SLOT),
+            matching.registration(FAMILY, RECOVERY_SLOT),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        (
+            wrong_family.0.load(Ordering::Relaxed),
+            matching.0.load(Ordering::Relaxed),
+            worker,
+            succeeded
+        ),
+        (0, 1, Vec::new(), true)
+    );
     Ok(())
 }
 

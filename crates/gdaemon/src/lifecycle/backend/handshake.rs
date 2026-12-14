@@ -16,7 +16,7 @@ use crate::family_start::{Disposition, disposition};
 use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::{
     recovery::driver::OrderReport,
-    services::{LIFESPAN_START_ORDER, run_worker_start},
+    services::run_worker_start,
     shutdown_intent::{IntentMarker, SpawnMarker},
     stop::budget::NOTICE,
     stop::control::{CommittedStop, StopRequests},
@@ -207,7 +207,7 @@ impl BackendSupervisor {
                 &mut channel,
                 session,
                 self.service_list(),
-                LIFESPAN_START_ORDER,
+                self.lifespan_list(),
                 self.recovery_driver(),
                 &**progress,
                 // The marker found before this spawn is cleared once its listener is bound.
