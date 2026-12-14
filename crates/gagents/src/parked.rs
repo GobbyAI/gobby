@@ -56,10 +56,16 @@ pub async fn has_active_agent_wait(
 /// mark a passive wait reads the durable subscriptions, and a failed read answers not parked.
 /// No other finding is parked. A source is read only when the finding's layer needs it.
 pub async fn parked_on_completion<E>(
-    _layer: &str,
-    _details: &serde_json::Value,
-    _awaiting_in_memory: impl FnOnce() -> bool,
-    _durable: impl Future<Output = Result<bool, E>>,
+    layer: &str,
+    details: &serde_json::Value,
+    awaiting_in_memory: impl FnOnce() -> bool,
+    durable: impl Future<Output = Result<bool, E>>,
 ) -> bool {
-    false
+    match layer {
+        "progress_stagnation" => awaiting_in_memory(),
+        "tool_loop" if details.get("passive_wait") == Some(&serde_json::Value::Bool(true)) => {
+            durable.await.unwrap_or(false)
+        }
+        _ => false,
+    }
 }
