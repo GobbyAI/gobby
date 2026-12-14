@@ -43,6 +43,7 @@ use crate::templates::Templates;
 mod base_merge;
 mod hub_store;
 mod project;
+mod project_path;
 
 pub use hub_store::HubDriverStore;
 
@@ -366,7 +367,22 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             &local_checkout,
             &mut node_checkout,
         );
-        let prepared = prepare_event(&mut checkout, event, session_id, can_rewrite_input)?;
+        let resolved_path = project_path::resolve(
+            &self.store,
+            &mut checkout,
+            checkout_origin,
+            project,
+            event,
+            deadline,
+        )
+        .await?;
+        let prepared = prepare_event(
+            &mut checkout,
+            event,
+            session_id,
+            can_rewrite_input,
+            resolved_path,
+        )?;
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
@@ -720,19 +736,26 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
 }
 
 /// The copy of the event that observers, enforcement and the pass read (workflows/hooks.py:316-325,
-/// core.py:259-278). The verified session id replaces any id that came with the event.
+/// core.py:259-278). The verified session id replaces any id that came with the event, and a
+/// resolved project path replaces the metadata's (hook_project_path.py:62-63).
 fn prepare_event(
     checkout: &mut CheckoutReads<'_, DeliveryNode>,
     event: &HookEvent,
     session_id: Option<Uuid>,
     can_rewrite_input: bool,
+    project_path: Option<String>,
 ) -> Result<HookEvent, DriverError> {
     let mut prepared = event.clone();
+    if let Some(path) = project_path {
+        prepared
+            .metadata
+            .insert("project_path".into(), Value::String(path));
+    }
     prepared
         .data
         .entry("cwd")
         .or_insert_with(|| event.cwd.clone().map_or(Value::Null, Value::String));
-    if let Some(Value::String(path)) = event.metadata.get("project_path")
+    if let Some(Value::String(path)) = prepared.metadata.get("project_path")
         && !path.is_empty()
     {
         prepared

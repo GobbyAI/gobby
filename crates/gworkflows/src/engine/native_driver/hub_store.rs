@@ -2,17 +2,19 @@
 
 use std::collections::BTreeSet;
 
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_tasks::detail::{ReadError, read_rule_task};
+use gobby_tasks::git::{registered_overlay, require_root};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{
-    BlockAuditRow, ClaimMerge, CleanLedgerRelease, DriverError, DriverStore, ProjectRecord,
-    ReleaseError, project,
+    BlockAuditRow, CheckoutRoots, ClaimMerge, CleanLedgerRelease, DriverError, DriverStore,
+    ProjectRecord, ReleaseError, project,
 };
 use crate::engine::observers::{
     MalformedLiveStarts, RELEASE_KEYS, normalize_task_checkout_root, release_session_dirty_files,
@@ -234,6 +236,42 @@ const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, ev
      VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'block', $4, $5, $6)";
 
 impl DriverStore for HubDriverStore<'_> {
+    /// project_checkouts.py:363-423 on the admitted machine: this hub's own for a local
+    /// delivery, the node's for a remote one. A missing or sentinel row answers no primary.
+    fn checkout_roots<'a>(
+        &'a self,
+        origin: EpochScope,
+        project_id: Uuid,
+        overlay: Option<&'a str>,
+    ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
+        Box::pin(async move {
+            let machine = match origin {
+                EpochScope::Local => self.machine_id,
+                EpochScope::Remote(machine) => Some(machine),
+            };
+            let Some(machine) = machine.map(|id| id.to_string()) else {
+                return Ok(CheckoutRoots::default());
+            };
+            let project = project_id.to_string();
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            let primary = require_root(&client, &project, &machine)
+                .await
+                .map_err(|error| statement_error(error.code().map(|code| code.code())))?
+                .ok();
+            let overlay = match overlay {
+                Some(path) => registered_overlay(&client, &machine, &project, path)
+                    .await
+                    .map_err(|error| statement_error(error.code().map(|code| code.code())))?,
+                None => None,
+            };
+            Ok(CheckoutRoots { primary, overlay })
+        })
+    }
+
     fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
         Box::pin(project::read(self.pool, self.machine_id, project_id))
     }
