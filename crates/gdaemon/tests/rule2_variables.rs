@@ -443,6 +443,145 @@ async fn variable_delete_sets_tombstone_and_publishes_one_revision() -> Result<(
 }
 
 #[tokio::test]
+async fn http_variable_list_filters_definitions_and_validates_query() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let global = "synthetic_live_global";
+    let claim = "synthetic_live_claim";
+    let foreign = "synthetic_live_foreign";
+    let deleted = "synthetic_live_deleted";
+    seed(&fixture, global, None, &json!(1), "installed", false).await?;
+    seed(
+        &fixture,
+        foreign,
+        Some(FOREIGN),
+        &json!(2),
+        "project",
+        false,
+    )
+    .await?;
+    let claim_id = seed(&fixture, claim, Some(CLAIM), &json!(3), "project", false).await?;
+    let deleted_id = seed(
+        &fixture,
+        deleted,
+        Some(CLAIM),
+        &Value::Null,
+        "project",
+        true,
+    )
+    .await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE session_variable_defaults SET enabled = false WHERE id IN ($1, $2)",
+            &[&claim_id, &deleted_id],
+        )
+        .await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+
+    let all = fixture
+        .send(Method::GET, VARIABLES, &Value::Null, None)
+        .await?;
+    assert_eq!(all.body["status"], "success", "HTTP list: {}", all.body);
+    assert_status(&all, 200, "HTTP list variable definitions");
+    assert_eq!(all.body["count"], 3);
+    assert_eq!(all.body["variables"][0]["name"], claim);
+    assert_eq!(all.body["variables"][1]["name"], foreign);
+    assert_eq!(all.body["variables"][2]["name"], global);
+    let row = &all.body["variables"][2];
+    assert_eq!(row["source"], "installed");
+    assert_eq!(row["value"], 1);
+    assert_eq!(row["has_template_update"], false);
+
+    let filtered = fixture
+        .send(
+            Method::GET,
+            &format!("{VARIABLES}?project_id={CLAIM}&enabled=false&include_deleted=yes"),
+            &Value::Null,
+            None,
+        )
+        .await?;
+    assert_status(&filtered, 200, "HTTP list with project and boolean filters");
+    assert_eq!(filtered.body["count"], 2);
+    assert_eq!(filtered.body["variables"][0]["id"], claim_id.to_string());
+    assert_eq!(filtered.body["variables"][1]["id"], deleted_id.to_string());
+    assert!(filtered.body["variables"][1]["deleted_at"].is_string());
+
+    for field in ["enabled", "include_deleted"] {
+        let invalid = fixture
+            .send(
+                Method::GET,
+                &format!("{VARIABLES}?{field}=invalid"),
+                &Value::Null,
+                None,
+            )
+            .await?;
+        assert_status(&invalid, 422, "invalid HTTP variable list boolean");
+        assert_eq!(invalid.body["detail"][0]["loc"], json!(["query", field]));
+        assert_eq!(invalid.body["detail"][0]["type"], "bool_parsing");
+    }
+    assert_eq!(fixture.relays(), 0);
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_variable_list_confines_browser_before_counting() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let global = "synthetic_live_global";
+    let project = "synthetic_live_project";
+    let foreign = "synthetic_live_foreign";
+    seed(&fixture, global, None, &json!(1), "installed", false).await?;
+    seed(&fixture, project, Some(CLAIM), &json!(2), "project", false).await?;
+    seed(
+        &fixture,
+        foreign,
+        Some(FOREIGN),
+        &json!(3),
+        "project",
+        false,
+    )
+    .await?;
+    let cookie = fixture.confined_cookie(&CLAIM.to_string());
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    for uri in [
+        VARIABLES.to_owned(),
+        format!("{VARIABLES}?project_id={CLAIM}"),
+    ] {
+        let reply = fixture
+            .send(Method::GET, &uri, &Value::Null, Some(&cookie))
+            .await?;
+        assert_eq!(reply.body["count"], 2, "confined HTTP list: {}", reply.body);
+        assert_status(&reply, 200, "HTTP variable list with confined cookie");
+        let rows = reply.body["variables"]
+            .as_array()
+            .context("variable rows")?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], global);
+        assert_eq!(rows[1]["name"], project);
+    }
+
+    let foreign = fixture
+        .send(
+            Method::GET,
+            &format!("{VARIABLES}?project_id={FOREIGN}"),
+            &Value::Null,
+            Some(&cookie),
+        )
+        .await?;
+    assert_status(&foreign, 403, "foreign variable list project selector");
+    assert_eq!(foreign.body, json!({"error": "Browser project mismatch"}));
+    assert_eq!(fixture.relays(), 0);
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "HTTP variable registration is held by e8fe24c4 and f315b06f"]
 async fn variable_definition_matrix_preserves_presence_and_provenance() -> Result<()> {
     let fixture = Fixture::open().await?;
