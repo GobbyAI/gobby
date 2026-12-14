@@ -192,10 +192,6 @@ fn page(
 
 /// Split one context part into pieces that each fit a delivery: the whole part unpaged
 /// (number 0, total 0) when its text fits the page room, otherwise its numbered pages.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the staged context queue is not wired yet")
-)]
 pub(crate) fn split_context_piece(
     part: &str,
     body: &str,
@@ -214,10 +210,6 @@ pub(crate) fn split_context_piece(
 
 /// One delivery of staged context: the shipped text with its continuation breadcrumb,
 /// and the ids of exactly the pieces it carries.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the staged context queue is not wired yet")
-)]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct StagedContextDelivery {
     pub text: String,
@@ -229,10 +221,6 @@ pub(crate) struct StagedContextDelivery {
 /// never paged again or clipped: the first one that does not fit, with the breadcrumb for
 /// everything after it, defers with every later piece. When no piece fits at all, the
 /// caller keeps its whole queue.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the staged context queue is not wired yet")
-)]
 pub(crate) fn render_staged_context(
     pieces: &[(String, ContextPiece)],
     queued_after: usize,

@@ -3,23 +3,46 @@
 use std::time::Instant;
 
 use gobby_core::route_family::BoxFut;
-use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
+use gobby_workflows::definitions::PermissionDecision;
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::Value;
 
+use crate::adapters::context_delivery::{
+    ADDITIONAL_CONTEXT_LIMIT, render_staged_context, split_context_piece,
+};
 use crate::adapters::degradation::ContextError;
-use crate::handlers::agent::grok_pending::{paging::PreparedFlush, state::PendingState};
+use crate::handlers::agent::grok_pending::{
+    paging::{PreparedFlush, prepare_flush},
+    state::PendingState,
+};
 use crate::seams::{GrokPendingContext, HandlerError, PendingContextError};
 
 #[cfg(test)]
 mod tests;
 
 /// Prepare queued context for an allowed Grok tool response after session materialization.
+/// The caller persists the queued pages and acknowledges represented components on receipt.
 pub fn prepare_deferred_grok_pretool_flush(
-    _event: &HookEvent,
-    _response: &HookResponse,
-    _state: &mut PendingState,
+    event: &HookEvent,
+    response: &HookResponse,
+    state: &mut PendingState,
 ) -> Result<Option<PreparedFlush>, ContextError> {
-    Ok(None)
+    if event.source != SessionSource::Grok
+        || event.event_type != HookEventType::BeforeTool
+        || matches!(response.decision, HookDecision::Block | HookDecision::Deny)
+        || response.permission_decision == Some(PermissionDecision::Deny)
+    {
+        return Ok(None);
+    }
+    prepare_flush(
+        state,
+        ADDITIONAL_CONTEXT_LIMIT,
+        split_context_piece,
+        |pieces, queued_after, limit| {
+            let delivery = render_staged_context(pieces, queued_after, limit)?;
+            Ok((delivery.text, delivery.shipped_ids))
+        },
+    )
 }
 
 /// Owner operations for deferred activation; the admitted manager retains authority.
