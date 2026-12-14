@@ -321,6 +321,101 @@ async fn recovery_trace(
 }
 
 #[tokio::test]
+async fn stale_once_done_does_not_prove_current_skip() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let ctx = FamilyContext::unconfigured();
+    let probe = Arc::new(RecoveryProbe::default());
+    let row = StartupProgress::new();
+    let driver = Arc::new(RecoveryDriver::new(
+        RECOVERY_ORDER,
+        vec![Registration {
+            timing: StepTiming::OncePerProcess,
+            ..probe.registration(FAMILY, RECOVERY_SLOT)
+        }],
+        Vec::new(),
+        ctx.clone(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        0,
+    ));
+    let supervisor = rust_mode_supervisor(&home)
+        .with_service_list(&[StartEntry::HttpServe])
+        .with_owner_table(
+            &[claim(&[
+                OwnerKey::Recovery(RECOVERY_SLOT),
+                OwnerKey::Lifespan(LifespanEntry::SessionLivenessMonitor),
+            ])],
+            &activation(RouteBackend::Native),
+            &ctx,
+        )?
+        .with_recovery(Arc::clone(&driver));
+
+    let mut succeeded = Vec::new();
+    for bound in [true, false, true] {
+        let round = driver.begin_round(&row);
+        driver.note_spawned();
+        let generation = round.n;
+        let mut session = WorkerSession::new(generation).expect("nonzero fixture generation");
+        if bound {
+            let mut channel = ScriptedChannel::replying([Ok(json!({
+                "protocol_version": 1,
+                "generation": generation,
+                "operation_id": format!("{generation}:1"),
+                "result": {"entry": "http_serve", "ran": true, "result": {"bound": true}},
+            })
+            .to_string()
+            .into_bytes())]);
+            let result = run_worker_start(
+                &mut channel,
+                &mut session,
+                supervisor.service_list(),
+                supervisor.lifespan_list(),
+                Some(&driver),
+                &row,
+                &|| {},
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(WorkerStartError::Recovery {
+                    cause: RecoveryFailure::BarrierIncomplete,
+                    ..
+                })
+            ));
+            let start: Value = serde_json::from_slice(&channel.requests[0])?;
+            assert_eq!(
+                start["body"]["params"]["lifespan"],
+                json!([
+                    "pending_interaction_expire",
+                    "interactive_attention_monitor"
+                ])
+            );
+        } else {
+            let mut channel = ScriptedChannel::default();
+            let _ = driver
+                .run_order(&mut channel, &mut session, round, 0, &row)
+                .await;
+            assert!(channel.requests.is_empty());
+        }
+        succeeded.push(driver.succeeded().contains(&RECOVERY_SLOT));
+        driver.note_child_exited(&row);
+        driver.note_worker_reaped();
+    }
+
+    assert_eq!(
+        probe.0.load(Ordering::Relaxed),
+        1,
+        "the native effect is once per process"
+    );
+    assert_eq!(
+        succeeded,
+        [true, false, true],
+        "the once-done result needs a current skip before it can publish success"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_recovery_binding_must_match_family_and_slot() -> anyhow::Result<()> {
     let wrong_family = Arc::new(RecoveryProbe::default());
     let wrong_slot = Arc::new(RecoveryProbe::default());

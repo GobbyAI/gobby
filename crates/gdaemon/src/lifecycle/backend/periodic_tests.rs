@@ -2038,6 +2038,109 @@ fn probe_native(_context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeS
     }))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_bind_failure_withholds_unreached_owner() {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::lifecycle::ActivationEntry;
+
+    use crate::lifecycle::ownership::{OwnerKey, OwnerRow};
+    use crate::lifecycle::service_inventory::StartEntry;
+
+    const GROUP: &str = "mcp-oauth-keepalive";
+    const STEP: &str = "oauth-keepalive";
+    let ctx = FamilyContext::unconfigured();
+    let activation = [ActivationEntry {
+        family: &GATED_FAMILY,
+        backend: RouteBackend::Native,
+    }];
+    let cut = OwnerRow {
+        keys: &[
+            OwnerKey::Start(StartEntry::ExpansionCleanup),
+            OwnerKey::PeriodicStep(STEP),
+        ],
+        family: GATED_FAMILY.0,
+        cut: |_| true,
+    };
+    let mut observed = Vec::new();
+    for failed in [false, true] {
+        let mut mapped = python_group(GROUP, Vec::new());
+        mapped.segments = vec![SegmentSpec::Python {
+            steps: vec![STEP.to_owned()],
+        }];
+        let registry = Arc::new(Registry::new(vec![
+            mapped,
+            python_group(FREE_A, Vec::new()),
+        ]));
+        let runs = Arc::new(AtomicUsize::new(0));
+        registry
+            .bind_native(
+                STEP,
+                Arc::new(ProbeNative {
+                    runs: Arc::clone(&runs),
+                    stubborn: false,
+                    ended: Arc::default(),
+                }),
+            )
+            .expect("bind the mapped native probe");
+        let mut script = json!({SCHEDULE: {"reply": {"groups": [
+            {"group": GROUP, "first_run_ms": 0,
+                "segments": [{"segment": 0, "kind": "native", "step": STEP}]},
+            {"group": FREE_A, "first_run_ms": 0,
+                "segments": [{"segment": 0, "kind": "python"}]}
+        ]}}});
+        if failed {
+            script["services.start.embedding_check"] = json!({"op_failed": "fixture failure"});
+        }
+        let home = tempfile::tempdir().expect("temporary worker home");
+        let build = Arc::clone(&registry);
+        let mut supervisor = BackendSupervisor::with_runner(
+            None,
+            claim(home.path()),
+            fixture_config(home.path(), &script),
+            RunnerMode::Rust,
+        )
+        .with_recovery(recovery_driver(Vec::new()))
+        .with_periodic(move || Arc::clone(&build), HUB)
+        .with_owner_table(std::slice::from_ref(&cut), &activation, &ctx)
+        .expect("valid startup and periodic ownership claim");
+        let settled = supervise(&mut supervisor, async {
+            if !ready_ran(home.path(), 1).await {
+                return false;
+            }
+            wait_until(ADMIT_WAIT, || {
+                started_groups(home.path(), 1).contains(FREE_A)
+                    && registry
+                        .statuses()
+                        .group(GROUP)
+                        .is_some_and(|row| row.last_result.is_some() || row.withheld.is_some())
+            })
+            .await
+        })
+        .await;
+
+        assert!(
+            settled,
+            "the worker control completes admission, failed={failed}"
+        );
+        let ops = records(home.path());
+        assert!(
+            ops.iter()
+                .any(|row| row["name"] == "services.start.http_serve")
+        );
+        assert!(
+            ops.iter()
+                .all(|row| row["name"] != "services.start.expansion_cleanup")
+        );
+        assert!(!started_groups(home.path(), 1).contains(GROUP));
+        observed.push(runs.load(Ordering::SeqCst));
+    }
+    assert_eq!(
+        observed,
+        [1, 0],
+        "a bound listener cannot prove an unreached omission"
+    );
+}
+
 /// The native group, gated on `GATED_FAMILY`, beside an ungated native group.
 fn gated_lease() -> (Registry, [NativeEntry; 2]) {
     fn ungated_group() -> GroupSpec {
