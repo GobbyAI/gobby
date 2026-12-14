@@ -896,11 +896,13 @@ async fn all_six_observers_match_expected_changes() {
 
     // Turn interrupt (turn_interrupt_observer.py:21-34; transcript_interrupt.py:52-97,186-197).
     let interrupted = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n";
-    let stop = event(
+    let mut stop = event(
         HookEventType::Stop,
         SessionSource::Claude,
         json!({"transcript_path": "fixture/claude.jsonl"}),
     );
+    stop.metadata
+        .insert("_platform_session_id".into(), json!(uuid::Uuid::nil()));
     let (result, reads) = observe(
         ScriptedReads {
             transcript: Read::Available(interrupted.into()),
@@ -915,6 +917,7 @@ async fn all_six_observers_match_expected_changes() {
     assert_eq!(
         reads,
         vec![ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/claude.jsonl".into(),
             tail: Some(256 * 1024)
         }]
@@ -1136,11 +1139,15 @@ async fn node_transcript_plan_observation_matches_python() {
         "{\"type\":\"turn_context\",\"payload\":{\"collaboration_mode\":{\"mode\":\"plan\"}}}\n",
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
     );
-    let start = event(HookEventType::BeforeAgent, SessionSource::Codex, json!({}));
+    let mut start = event(HookEventType::BeforeAgent, SessionSource::Codex, json!({}));
+    start
+        .metadata
+        .insert("_platform_session_id".into(), json!(uuid::Uuid::nil()));
     let none = Map::new();
     let trace = vec![
         ReadCall::Session,
         ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/node/rollout.jsonl".into(),
             tail: None,
         },
@@ -4176,6 +4183,7 @@ async fn codex_and_denial_interrupts_match_python() {
     assert_eq!(
         reads,
         vec![ReadCall::Transcript {
+            session_id: observer_reads::FIXTURE_SESSION,
             path: "fixture/rollout.jsonl".into(),
             tail: Some(256 * 1024)
         }]

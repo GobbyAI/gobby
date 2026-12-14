@@ -2611,6 +2611,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "form_urlencoded",
  "gobby-core",
  "gobby-sessions",
  "gobby-templates",
@@ -2618,9 +2619,11 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tracing",
+ "unicode-properties",
  "uuid",
 ]
 
@@ -2910,6 +2913,7 @@ dependencies = [
  "rcgen",
  "regex",
  "ring",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
