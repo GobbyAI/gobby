@@ -2685,7 +2685,9 @@ fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
 #[tokio::test]
 async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
     use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::write_fence::WriteFence;
 
+    const DATABASE_URL: &str = "postgresql://127.0.0.1:1/retention_test";
     let home = tempfile::tempdir().expect("a temporary bootstrap directory");
     for (mode, backend, expected) in [
         ("node", RouteBackend::Native, false),
@@ -2700,7 +2702,7 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
         };
         std::fs::write(
             home.path().join("bootstrap.yaml"),
-            format!("{mode_fields}\ndatabase_url: postgresql://127.0.0.1:1/retention_test\n"),
+            format!("{mode_fields}\ndatabase_url: {DATABASE_URL}\n"),
         )
         .expect("write the isolated bootstrap");
         let families = if backend == RouteBackend::Native {
@@ -2708,8 +2710,21 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
         } else {
             BTreeSet::new()
         };
-        let (registry, deps) =
-            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        let fence = expected.then(|| WriteFence::new("retention-fixture", 1));
+        let family = fence.as_ref().map(|fence| {
+            let pool = crate::native_pools::build_serve(DATABASE_URL)
+                .expect("construct a lazy shared pool")
+                .with_fence(fence.clone());
+            construct::family(home.path(), false, Some(Arc::new(pool)))
+        });
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            fence.as_ref(),
+            family.as_ref(),
+            false,
+        );
         assert_eq!(deps.hub, mode == "hub", "read the bootstrap mode");
         assert_eq!(
             registry

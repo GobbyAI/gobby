@@ -1,12 +1,37 @@
 //! The node's hub as the files owner the Projects family relays attachments to.
 
 use axum::body::Body;
+#[cfg(unix)]
+use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response};
 use gobby_core::local_token::read_daemon_auth_headers;
 use gobby_core::route_family::BoxFut;
 use gobby_projects::files_owner::{FilesOwner, HistoryDeleteError, PreparedHistoryDelete};
 
+#[cfg(unix)]
+use super::admission::{browser::constant_time_eq, local::presents_machine_bearer};
 use super::relay::HubRelay;
+
+async fn history_credentials(relay: &HubRelay) -> Result<HeaderMap, HistoryDeleteError> {
+    let path = relay
+        .history_bootstrap()
+        .ok_or(HistoryDeleteError::Unavailable)?
+        .to_path_buf();
+    let values = tokio::task::spawn_blocking(move || read_daemon_auth_headers(&path))
+        .await
+        .map_err(|_| HistoryDeleteError::Unavailable)?
+        .map_err(|_| HistoryDeleteError::Unavailable)?;
+    let mut headers = HeaderMap::new();
+    for (name, value) in values {
+        let name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| HistoryDeleteError::Unavailable)?;
+        let mut value =
+            HeaderValue::from_str(&value).map_err(|_| HistoryDeleteError::Unavailable)?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
+    }
+    Ok(headers)
+}
 
 async fn forward_history_delete(
     owner: Option<&HubRelay>,
@@ -32,26 +57,54 @@ impl FilesOwner for HubRelay {
         Box::pin(forward_history_delete(
             Some(self),
             request.into_request(),
-            async || {
-                let path = self
-                    .history_bootstrap()
-                    .ok_or(HistoryDeleteError::Unavailable)?
-                    .to_path_buf();
-                let values = tokio::task::spawn_blocking(move || read_daemon_auth_headers(&path))
-                    .await
-                    .map_err(|_| HistoryDeleteError::Unavailable)?
-                    .map_err(|_| HistoryDeleteError::Unavailable)?;
-                let mut headers = HeaderMap::new();
-                for (name, value) in values {
-                    let name = HeaderName::from_bytes(name.as_bytes())
-                        .map_err(|_| HistoryDeleteError::Unavailable)?;
-                    let mut value = HeaderValue::from_str(&value)
-                        .map_err(|_| HistoryDeleteError::Unavailable)?;
-                    value.set_sensitive(true);
-                    headers.insert(name, value);
-                }
-                Ok(headers)
-            },
+            async || history_credentials(self).await,
+        ))
+    }
+}
+
+/// The selected owner headers for a history request with a verified machine bearer.
+#[cfg(unix)]
+pub(super) struct VerifiedHistoryOwner<'a> {
+    relay: &'a HubRelay,
+    credentials: HeaderMap,
+}
+
+#[cfg(unix)]
+impl<'a> VerifiedHistoryOwner<'a> {
+    pub(super) async fn verify(relay: &'a HubRelay, inbound: &HeaderMap) -> Option<Self> {
+        let authorization = inbound.get_all(AUTHORIZATION);
+        let mut authorization = authorization.iter();
+        let presented = authorization.next()?;
+        let path = relay.history_bootstrap()?;
+        if authorization.next().is_some()
+            || !relay.has_history_origin()
+            || !presents_machine_bearer(path, inbound).await
+        {
+            return None;
+        }
+        let credentials = history_credentials(relay).await.ok()?;
+        let selected = credentials.get(AUTHORIZATION)?;
+        if credentials.len() != 1 || !constant_time_eq(presented.as_bytes(), selected.as_bytes()) {
+            return None;
+        }
+        Some(Self { relay, credentials })
+    }
+}
+
+#[cfg(unix)]
+impl FilesOwner for VerifiedHistoryOwner<'_> {
+    fn forward(&self, request: Request<Body>) -> BoxFut<'_, Response<Body>> {
+        Box::pin(self.relay.forward(request))
+    }
+
+    fn forward_history_delete(
+        &self,
+        request: PreparedHistoryDelete,
+    ) -> BoxFut<'_, Result<Response<Body>, HistoryDeleteError>> {
+        Box::pin(forward_history_delete(
+            Some(self.relay),
+            request.into_request(),
+            async || Ok(self.credentials.clone()),
         ))
     }
 }

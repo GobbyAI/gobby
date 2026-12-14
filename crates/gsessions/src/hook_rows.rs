@@ -24,12 +24,15 @@ use crate::mutate::{
 };
 use crate::ports::TerminalBinding;
 use crate::refs::{SessionReference, resolve_session_ref};
-use crate::register::{past_revival_horizon, revive_terminal};
+use crate::register::{past_revival_horizon, revive_terminal, revive_terminal_row};
 use crate::store::{RowLock, SELECT_SESSIONS, SessionSelector, session_row, session_rows};
 use crate::usage_ledger::{write_context_usage, write_session_usage};
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CACHE_LIMIT: usize = 4096;
+const BACKFILL_TERMINAL_CONTEXT: &str =
+    "UPDATE sessions SET terminal_context = COALESCE(terminal_context, '{}'::jsonb) || $2,
+        updated_at = $3 WHERE id = $1";
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct MappingKey {
@@ -67,6 +70,19 @@ pub struct HookExternalSession<'a> {
     pub source: &'a str,
     pub project_id: Option<Uuid>,
     pub session_type: Option<&'a str>,
+}
+
+/// Durable session ownership required by an admitted hook mutation.
+#[derive(Clone, Copy)]
+pub struct HookMutationScope {
+    pub machine_id: Uuid,
+    pub project_id: Uuid,
+}
+
+impl HookMutationScope {
+    pub(crate) fn matches(self, row: &SessionRow) -> bool {
+        row.machine_id == self.machine_id && row.project_id == self.project_id
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -566,6 +582,55 @@ impl<'a> HookRows<'a> {
         Ok(status_succeeded(session_id, "expired", result))
     }
 
+    /// Revive a terminal row only if its ownership still matches the admitted scope.
+    pub async fn revive_expired_terminal_session_in_scope(
+        &self,
+        session_id: Uuid,
+        scope: HookMutationScope,
+    ) -> Row {
+        revive_terminal_row(
+            self.pool,
+            session_id,
+            Some(scope),
+            true,
+            self.terminal,
+            self.status,
+        )
+        .await
+        .map_err(DomainError::internal)
+    }
+
+    /// Merge hook context after locking the row and verifying its admitted scope.
+    pub async fn backfill_terminal_context_in_scope(
+        &self,
+        session_id: Uuid,
+        scope: HookMutationScope,
+        context: Option<&Map<String, Value>>,
+    ) -> Row {
+        self.pool
+            .transaction(None, async |tx| {
+                let Some(current) = locked_row(tx, session_id)
+                    .await?
+                    .filter(|row| scope.matches(row))
+                else {
+                    return Ok(None);
+                };
+                let Some(patch) = terminal_backfill(context, &current) else {
+                    return Ok(Some(current));
+                };
+                self.change_row_in(
+                    tx,
+                    session_id,
+                    BACKFILL_TERMINAL_CONTEXT,
+                    &[&session_id, &patch, &Utc::now()],
+                    RowEffect::Notify,
+                )
+                .await
+            })
+            .await
+            .map_err(DomainError::internal)
+    }
+
     pub async fn revive_expired_terminal_session(
         &self,
         session_id: Uuid,
@@ -597,19 +662,13 @@ impl<'a> HookRows<'a> {
                 None => return Ok(None),
             },
         };
-        let incoming = terminal_fields(context.into_iter().flatten());
-        let stored = terminal_context(current.terminal_context.as_ref());
-        if incoming
-            .iter()
-            .all(|(key, value)| stored.as_ref().and_then(|ctx| ctx.get(key)) == Some(value))
-        {
+        let Some(patch) = terminal_backfill(context, &current) else {
             return Ok(Some(current));
-        }
+        };
         self.change_row(
             session_id,
-            "UPDATE sessions SET terminal_context = COALESCE(terminal_context, '{}'::jsonb) || $2,
-                updated_at = $3 WHERE id = $1",
-            &[&session_id, &Value::Object(incoming), &Utc::now()],
+            BACKFILL_TERMINAL_CONTEXT,
+            &[&session_id, &patch, &Utc::now()],
             RowEffect::Notify,
         )
         .await
@@ -699,30 +758,42 @@ impl<'a> HookRows<'a> {
         effect: RowEffect,
     ) -> Row {
         self.pool
-            .transaction(None, async |tx| -> Result<_, TransactionError> {
-                let changed = tx.execute(sql, parameters).await?;
-                if changed == 0 && matches!(effect, RowEffect::NotifyOnWrite) {
-                    return Ok(None);
-                }
-                let row = session_row(tx, session_id).await?;
-                if let Some(row) = &row
-                    && !matches!(effect, RowEffect::Silent)
-                {
-                    dispatch_after_commit(
-                        tx,
-                        self.status.clone(),
-                        StatusEffects {
-                            session_id,
-                            project_id: row.project_id,
-                            event: "session_updated",
-                            transition: None,
-                        },
-                    );
-                }
-                Ok(row)
+            .transaction(None, async |tx| {
+                self.change_row_in(tx, session_id, sql, parameters, effect)
+                    .await
             })
             .await
             .map_err(DomainError::internal)
+    }
+
+    async fn change_row_in(
+        &self,
+        tx: &Transaction<'_>,
+        session_id: Uuid,
+        sql: &str,
+        parameters: &[&(dyn ToSql + Sync)],
+        effect: RowEffect,
+    ) -> Result<Option<SessionRow>, TransactionError> {
+        let changed = tx.execute(sql, parameters).await?;
+        if changed == 0 && matches!(effect, RowEffect::NotifyOnWrite) {
+            return Ok(None);
+        }
+        let row = session_row(tx, session_id).await?;
+        if let Some(row) = &row
+            && !matches!(effect, RowEffect::Silent)
+        {
+            dispatch_after_commit(
+                tx,
+                self.status.clone(),
+                StatusEffects {
+                    session_id,
+                    project_id: row.project_id,
+                    event: "session_updated",
+                    transition: None,
+                },
+            );
+        }
+        Ok(row)
     }
 
     async fn query_rows(
@@ -888,6 +959,15 @@ fn status_succeeded(session_id: Uuid, status: &str, result: Row) -> bool {
             false
         }
     }
+}
+
+fn terminal_backfill(context: Option<&Map<String, Value>>, current: &SessionRow) -> Option<Value> {
+    let incoming = terminal_fields(context.into_iter().flatten());
+    let stored = terminal_context(current.terminal_context.as_ref());
+    incoming
+        .iter()
+        .any(|(key, value)| stored.as_ref().and_then(|ctx| ctx.get(key)) != Some(value))
+        .then_some(Value::Object(incoming))
 }
 
 fn terminal_fields<'a>(

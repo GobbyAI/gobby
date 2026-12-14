@@ -219,7 +219,28 @@ impl HubObserverReads {
 
     /// Read the observer fields for the caller's verified session ID.
     pub async fn session(&self, session_id: Uuid) -> ObserverRead<SessionRow> {
-        let row = self
+        match self.session_row(session_id).await {
+            ObserverRead::Available(row) => ObserverRead::Available(SessionRow {
+                session_type: row.session_type,
+                chat_mode: row.chat_mode,
+                transcript_path: row.transcript_path,
+                context_used_tokens: row.context_used_tokens.map(i64::from),
+                context_window: row.context_window.map(i64::from),
+                parent_session_id: row.parent_session_id.map(|parent| parent.to_string()),
+                terminal_context: row.terminal_context,
+            }),
+            ObserverRead::Missing => ObserverRead::Missing,
+            ObserverRead::Unavailable => ObserverRead::Unavailable,
+            ObserverRead::Deadline => ObserverRead::Deadline,
+        }
+    }
+
+    /// Read the owner row for a verified observer session before any host access.
+    pub async fn session_row(
+        &self,
+        session_id: Uuid,
+    ) -> ObserverRead<gobby_sessions::model::SessionRow> {
+        match self
             .pool
             .transaction(None, async |tx| {
                 let rows = session_rows(
@@ -230,17 +251,9 @@ impl HubObserverReads {
                 .await?;
                 Ok::<_, TransactionError>(rows.into_iter().next())
             })
-            .await;
-        match row {
-            Ok(Some(row)) => ObserverRead::Available(SessionRow {
-                session_type: row.session_type,
-                chat_mode: row.chat_mode,
-                transcript_path: row.transcript_path,
-                context_used_tokens: row.context_used_tokens.map(i64::from),
-                context_window: row.context_window.map(i64::from),
-                parent_session_id: row.parent_session_id.map(|parent| parent.to_string()),
-                terminal_context: row.terminal_context,
-            }),
+            .await
+        {
+            Ok(Some(row)) => ObserverRead::Available(row),
             Ok(None) => ObserverRead::Missing,
             Err(error) => read_failure(error),
         }
