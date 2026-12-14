@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::cursor::{BatchCursor, batch_hash, decode_batch_cursor};
 use super::page::build_batch_page;
-use super::{DeliveryDocument, Tracker, error, fail, resolve_level, success};
+use super::{Completion, DeliveryDocument, Tracker, error, fail, resolve_level, success};
 
 /// Python `MAX_BATCH_NAMES`.
 const MAX_BATCH_NAMES: usize = 24;
@@ -123,7 +123,11 @@ pub(super) fn deliver_batch(
             None,
         ));
     }
-    let (bodies, unavailable) = resolve(documents, &names, &levels)?;
+    let Resolved {
+        bodies,
+        unavailable,
+        effective_levels,
+    } = resolve(documents, &names, &levels)?;
     let digest = batch_hash(&bodies);
     let state = match state {
         None => BatchCursor {
@@ -144,24 +148,30 @@ pub(super) fn deliver_batch(
     };
     let result = build_batch_page(&bodies, &state, &unavailable)
         .map_err(|failure| fail(failure, RESTART))?;
-    let completed: Vec<String> = result["page"]["completed"]
+    let completed: Vec<Completion<'_>> = result["page"]["completed"]
         .as_array()
         .map(|identities| {
             identities
                 .iter()
-                .filter_map(|identity| identity.as_str().map(str::to_owned))
+                .filter_map(Value::as_str)
+                .map(|identity| Completion {
+                    identity,
+                    level: effective_levels.get(identity).map(String::as_str),
+                })
                 .collect()
         })
         .unwrap_or_default();
     if !completed.is_empty() {
-        // Best effort, as Python's completed-load tracking is.
-        let _ = track(completed.as_slice());
+        track(&completed);
     }
     Ok(success(result))
 }
 
-/// Served `(identity, body)` pairs and the unavailable identities' reports.
-type Resolved = (Vec<(String, String)>, Vec<Value>);
+struct Resolved {
+    bodies: Vec<(String, String)>,
+    unavailable: Vec<Value>,
+    effective_levels: BTreeMap<String, String>,
+}
 
 /// Python `resolve_batch`: identities in first-seen order; unavailable ones
 /// are reported, not served. An invalid level fails the whole call.
@@ -173,6 +183,7 @@ fn resolve(
     let mut seen = HashSet::new();
     let mut bodies = Vec::new();
     let mut unavailable = Vec::new();
+    let mut effective_levels = BTreeMap::new();
     for identity in names {
         if !seen.insert(identity.as_str()) {
             continue;
@@ -198,7 +209,11 @@ fn resolve(
                         error("invalid_level", &format!("{identity}: {message}"), None)
                     })?;
                 match level {
-                    Some(level) => format!("Active level: {level}\n\n{}", skill.content),
+                    Some(level) => {
+                        let content = format!("Active level: {level}\n\n{}", skill.content);
+                        effective_levels.insert(identity.clone(), level);
+                        content
+                    }
                     None => skill.content.clone(),
                 }
             }
@@ -221,7 +236,11 @@ fn resolve(
         };
         bodies.push((identity.clone(), marked_body(identity, &content)));
     }
-    Ok((bodies, unavailable))
+    Ok(Resolved {
+        bodies,
+        unavailable,
+        effective_levels,
+    })
 }
 
 fn unavailable_entry(identity: &str, error_code: &str, message: &str) -> Value {

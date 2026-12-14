@@ -42,7 +42,7 @@ pub struct DeliveryDocument {
     pub source_type: Option<String>,
 }
 
-type Tracker<'a> = &'a mut dyn FnMut(&[String]) -> Result<(), DomainError>;
+type Tracker<'a> = &'a mut dyn FnMut(&[Completion<'_>]);
 
 /// An instruction completed by a delivery page.
 pub struct Completion<'a> {
@@ -51,29 +51,24 @@ pub struct Completion<'a> {
 }
 
 /// Answer one `get_skill` (`Entry`) or `get_skill_file` (`Reference`) request.
-/// `track` receives the instructions a page completes; its failure never
-/// changes the page.
+/// `track` attempts one ordered batch of instructions a page completes. On
+/// failure, only `diagnose_tracking_failure` receives the error.
 pub fn deliver(
     documents: &[DeliveryDocument],
     tool: DeliveryTool,
     request: &Value,
     _scanner: &mut Scanner,
     mut track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
-    _diagnose_tracking_failure: impl FnMut(&DomainError),
+    mut diagnose_tracking_failure: impl FnMut(&DomainError),
 ) -> Value {
-    let mut track_identities = |identities: &[String]| {
-        let completed: Vec<_> = identities
-            .iter()
-            .map(|identity| Completion {
-                identity,
-                level: None,
-            })
-            .collect();
-        track(&completed)
+    let mut track_page = |completed: &[Completion<'_>]| {
+        if let Err(error) = track(completed) {
+            diagnose_tracking_failure(&error);
+        }
     };
     let outcome = match tool {
-        DeliveryTool::Entry => entry(documents, request, &mut track_identities),
-        DeliveryTool::Reference => reference(documents, request, &mut track_identities),
+        DeliveryTool::Entry => entry(documents, request, &mut track_page),
+        DeliveryTool::Reference => reference(documents, request, &mut track_page),
     };
     match outcome {
         Ok(page) | Err(page) => page,
@@ -252,8 +247,10 @@ fn entry(
     )
     .map_err(|failure| fail(failure, RESTART_ENTRY))?;
     if result["page"]["complete"] == true {
-        // Best effort, as Python's completed-load tracking is.
-        let _ = track(std::slice::from_ref(&skill.name));
+        track(&[Completion {
+            identity: &skill.name,
+            level: state.level.as_deref(),
+        }]);
     }
     Ok(success(result))
 }
@@ -395,9 +392,12 @@ fn reference(
     .map_err(|failure| fail(failure, RESTART_FILE))?;
     if result["page"]["complete"] == true {
         let identity = format!("{}:{wanted}", skill.name);
-        // An identity Python cannot parse is not tracked; tracking is best effort.
+        // An identity Python cannot parse is not tracked.
         if batch::parse_requirement(&identity).is_ok() {
-            let _ = track(std::slice::from_ref(&identity));
+            track(&[Completion {
+                identity: &identity,
+                level: None,
+            }]);
         }
     }
     Ok(success(result))
