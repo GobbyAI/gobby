@@ -1,7 +1,10 @@
 //! The stuck detector's tool-loop verdict (`src/gobby/autonomous/stuck_detector.py:277-396`),
 //! pure over a session's recent progress events.
 
-use gobby_sessions::progress::ProgressEvent;
+use std::fmt::Write as _;
+
+use gobby_sessions::progress::{ProgressEvent, ProgressKind};
+use serde_json::Value;
 
 /// A tool-loop finding: the details `StuckDetector.detect_tool_loop` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +20,140 @@ pub struct ToolLoop {
 
 /// The tool loop among `events`, newest first as `gobby_sessions::progress::recent_events`
 /// returns them, at `threshold` repeats; none when no pattern reaches it.
-pub fn tool_loop(_events: &[ProgressEvent], _threshold: u32) -> Option<ToolLoop> {
-    None
+///
+/// A streak of passive waits at the newest end counts its completions. Otherwise each call
+/// counts once: a completion pairs with a pending start of the same pattern, and an unpaired
+/// start or completion counts alone. Of the patterns whose count reaches `threshold`, the
+/// first inserted, oldest first, is the loop. The string arg keys print as Python's list
+/// repr, except for the non-ASCII escapes [`python_repr`] leaves out.
+pub fn tool_loop(events: &[ProgressEvent], threshold: u32) -> Option<ToolLoop> {
+    if events.is_empty() {
+        return None;
+    }
+    let mut passive_tool = "wait".to_owned();
+    let mut passive_waits = 0;
+    for event in events.iter().take_while(|event| passive(event)) {
+        if let Some(name) = effective_name(event) {
+            passive_tool = name.to_owned();
+        }
+        if event.kind != ProgressKind::ToolStarted {
+            passive_waits += 1;
+        }
+    }
+    if passive_waits >= threshold {
+        return Some(ToolLoop {
+            tool_pattern: passive_tool,
+            call_count: passive_waits,
+            threshold,
+            passive_wait: true,
+        });
+    }
+    let mut counts: Vec<(String, u32)> = Vec::new();
+    let mut pending: Vec<(String, u32)> = Vec::new();
+    for event in events.iter().rev() {
+        if event.tool_name.as_deref().is_none_or(str::is_empty) || passive(event) {
+            continue;
+        }
+        let Some(name) = effective_name(event) else {
+            continue;
+        };
+        let key = pattern(name, &event.details);
+        if event.kind == ProgressKind::ToolStarted {
+            *slot(&mut pending, &key) += 1;
+        } else if let Some(open) = pending.iter_mut().find(|(open, _)| *open == key)
+            && open.1 > 0
+        {
+            open.1 -= 1;
+            continue;
+        }
+        *slot(&mut counts, &key) += 1;
+    }
+    counts
+        .into_iter()
+        .find(|(_, count)| *count >= threshold)
+        .map(|(tool_pattern, call_count)| ToolLoop {
+            tool_pattern,
+            call_count,
+            threshold,
+            passive_wait: false,
+        })
+}
+
+fn passive(event: &ProgressEvent) -> bool {
+    event.details["is_passive_wait"] == Value::Bool(true)
+}
+
+/// The details' non-empty `effective_tool_name`, else the event's non-empty tool name.
+fn effective_name(event: &ProgressEvent) -> Option<&str> {
+    let named = |name: &&str| !name.is_empty();
+    event.details["effective_tool_name"]
+        .as_str()
+        .filter(named)
+        .or(event.tool_name.as_deref().filter(named))
+}
+
+fn pattern(name: &str, details: &Value) -> String {
+    let mut keys: Vec<String> = match &details["tool_args_keys"] {
+        Value::Array(keys) => keys.iter().map(python_str).collect(),
+        _ => Vec::new(),
+    };
+    keys.sort();
+    let keys: Vec<String> = keys.iter().map(|key| python_repr(key)).collect();
+    let fingerprint = details
+        .get("tool_args_fingerprint")
+        .map_or_else(|| "<missing>".to_owned(), python_str);
+    format!("{name}:[{}]:{fingerprint}", keys.join(", "))
+}
+
+/// Python's `str(value)` for the JSON scalars a detail holds.
+fn python_str(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// Python's `repr(text)`: single quotes unless the text holds a single quote and no double
+/// quote; the quote, backslash, `\t`, `\n` and `\r` escaped; other control characters as
+/// `\xNN`. Printable non-ASCII characters stay as they are; Python's escape of a non-ASCII
+/// space or format character (for one, U+00A0) is not reproduced.
+fn python_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => {
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn slot<'a>(entries: &'a mut Vec<(String, u32)>, key: &str) -> &'a mut u32 {
+    let at = match entries.iter().position(|(entry, _)| entry == key) {
+        Some(at) => at,
+        None => {
+            entries.push((key.to_owned(), 0));
+            entries.len() - 1
+        }
+    };
+    &mut entries[at].1
 }
