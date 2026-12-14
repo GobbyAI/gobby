@@ -37,7 +37,17 @@ pub struct NativeToolsSlot(Arc<OnceLock<Weak<NativeTools>>>);
 impl NativeToolsSlot {
     /// Read the gateway's operator tool classification for a hook pass.
     pub fn tool_class_policy(&self) -> ToolClassPolicy {
-        ToolClassPolicy::default()
+        let Some(tools) = self.get() else {
+            return ToolClassPolicy::default();
+        };
+        let registry = tools.registry();
+        ToolClassPolicy::new(
+            registry
+                .servers()
+                .flat_map(|(server, _)| registry.tools(server))
+                .filter(|tool| tool.terminal_control())
+                .map(|tool| tool.name()),
+        )
     }
 
     /// The filled tools, while serve still holds them.
@@ -53,8 +63,15 @@ impl NativeToolsSlot {
 }
 
 impl ToolRegistrations for NativeToolsSlot {
-    fn is_read_only<'a>(&'a self, _server: &'a str, _tool: &'a str) -> QueryFuture<'a, bool> {
-        Box::pin(async { Ok(false) })
+    fn is_read_only<'a>(&'a self, server: &'a str, tool: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(self.get().is_some_and(|tools| {
+                tools
+                    .registry()
+                    .tool(server, tool)
+                    .is_some_and(|registration| registration.read_only())
+            }))
+        })
     }
 }
 
