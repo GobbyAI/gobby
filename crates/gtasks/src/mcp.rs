@@ -1,4 +1,4 @@
-//! The Tasks family's MCP read surface: its three public servers, the ordered fragments it
+//! The Tasks family's MCP surface: its three public servers, the ordered fragments it
 //! contributes to them, and the compact task page.
 //!
 //! A server's tools list in Python's merger order. Each fragment names the slot it fills,
@@ -15,6 +15,7 @@ mod listing;
 mod ops;
 mod scope;
 mod tools;
+mod write;
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -28,7 +29,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 pub use listing::compact_page;
-pub(crate) use listing::{sort, task_type_filter_values};
+pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
 
 /// `gobby-tasks` (`src/gobby/mcp_proxy/tools/tasks/_factory.py:63-66`).
 pub const TASKS_SERVER: &str = "gobby-tasks";
@@ -154,7 +155,25 @@ pub fn read_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
     ]
 }
 
-/// One server contribution whose tools read through `pool`.
+/// B0-WRITE's write fragments over the shared pool.
+pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    let fragment = |slot, build| Fragment {
+        slot,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool: Arc::clone(&pool),
+            build,
+        }),
+    };
+    vec![
+        fragment(Slot::TasksCrud, write::crud),
+        fragment(Slot::TasksLifecycle, write::lifecycle),
+        fragment(Slot::TasksDependency, write::dependency),
+    ]
+}
+
+/// One server contribution whose tools run over `pool`.
 struct Reads {
     server: &'static str,
     description: &'static str,
@@ -271,11 +290,26 @@ where
     F: Fn(Arc<Pool>, ToolContext, Arguments<R>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Value, ToolError>> + Send + 'static,
 {
+    tool(pool, name, description, brief, handler).read_only(true)
+}
+
+/// A tool built as [`read_tool`] builds one, without the read-only mark.
+pub(crate) fn tool<R, F, Fut>(
+    pool: &Arc<Pool>,
+    name: &'static str,
+    description: &'static str,
+    brief: &'static str,
+    handler: F,
+) -> ToolDefinition
+where
+    R: Recorded,
+    F: Fn(Arc<Pool>, ToolContext, Arguments<R>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, ToolError>> + Send + 'static,
+{
     let pool = Arc::clone(pool);
     ToolDefinition::new::<Arguments<R>, _, _>(name, description, move |context, arguments| {
         let call = handler(Arc::clone(&pool), context, arguments);
         async move { call.await.map(bare) }
     })
     .brief(brief)
-    .read_only(true)
 }

@@ -486,6 +486,324 @@ async fn stop_wait_requires_every_resolved_project_task_to_have_a_durable_wait()
     Ok(())
 }
 
+#[tokio::test]
+async fn found_work_candidates_use_the_admitted_creator_and_preserve_raw_rows() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let delegate = Uuid::from_u128(501);
+    let ended = Uuid::from_u128(502);
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            r#"
+            INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+            VALUES ('{delegate}', 'found-work-live', '{MACHINE}', 'codex', '{PROJECT}', 2, 'awaiting_handoff'),
+                   ('{ended}', 'found-work-ended', '{MACHINE}', 'codex', '{PROJECT}', 3, 'expired');
+            INSERT INTO tasks (id, project_id, seq_num, title, task_type, created_in_session_id, created_at, labels)
+            SELECT gen_random_uuid(), '{PROJECT}', seq, title, kind, creator::uuid, created::timestamptz, labels::jsonb
+            FROM (VALUES
+                (12, 'raw labels', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '["needs-planning",9,"custom"]'),
+                (3, 'ended delegation', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (4, 'live delegation', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (5, 'at cutoff', 'task', '{SESSION}', '1970-01-01T00:00:00Z', '[]'),
+                (6, 'closed', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (7, 'claimed', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (8, 'authored epic', 'epic', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (9, 'expanded child', 'task', '{delegate}', '1970-01-01T00:00:01Z', '["expansion-run:fixture"]'),
+                (10, 'authored descendant', 'task', '{SESSION}', '1970-01-01T00:00:01Z', '[]'),
+                (11, 'other creator', 'task', '{ended}', '1970-01-01T00:00:01Z', '[]')
+            ) AS fixture(seq, title, kind, creator, created, labels);
+            UPDATE tasks SET delegated_to_session_id = '{ended}' WHERE seq_num = 3;
+            UPDATE tasks SET delegated_to_session_id = '{delegate}' WHERE seq_num = 4;
+            UPDATE tasks SET closed_at = now(), closed_reason = 'fixture closed' WHERE seq_num = 6;
+            UPDATE tasks SET claimed_by_session_id = '{SESSION}' WHERE seq_num = 7;
+            UPDATE tasks SET parent_task_id = (SELECT id FROM tasks WHERE seq_num = 8) WHERE seq_num = 9;
+            UPDATE tasks SET parent_task_id = (SELECT id FROM tasks WHERE seq_num = 9) WHERE seq_num = 10;
+            "#
+        ))
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let cutoff = time::OffsetDateTime::UNIX_EPOCH;
+    let candidates = reads
+        .unclaimed_found_work_candidates(&SESSION.to_string(), cutoff)
+        .await;
+    let foreign = reads
+        .unclaimed_found_work_candidates(&ended.to_string(), cutoff)
+        .await;
+    let candidates = match candidates {
+        Read::Available(rows) => Some(
+            rows.into_iter()
+                .map(|row| (row.seq_num, row.labels))
+                .collect::<Vec<_>>(),
+        ),
+        Read::Missing | Read::Unavailable => None,
+    };
+    assert_eq!(
+        (candidates, matches!(foreign, Read::Unavailable)),
+        (
+            Some(vec![
+                (Some(3), serde_json::json!([])),
+                (Some(12), serde_json::json!(["needs-planning", 9, "custom"])),
+            ]),
+            true
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_assistant_reads_the_raw_admitted_row() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let assistant = format!("  {}\n", "é".repeat(5000));
+    let handoff = "  # Handoff\n\n";
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET last_assistant_content = $2, handoff_markdown = $3 WHERE id = $1",
+            &[&SESSION, &assistant, &handoff],
+        )
+        .await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let read = reads.found_work_assistant_row(&SESSION.to_string()).await;
+    let malformed = reads.found_work_assistant_row("invalid-id").await;
+    let foreign = reads
+        .found_work_assistant_row(&Uuid::from_u128(999).to_string())
+        .await;
+    let preserves_text = matches!(read, Read::Available(row)
+        if row.last_assistant_content.as_deref() == Some(assistant.as_str())
+            && row.handoff_markdown.as_deref() == Some(handoff));
+    assert_eq!(
+        (
+            preserves_text,
+            matches!(malformed, Read::Unavailable),
+            matches!(foreign, Read::Unavailable)
+        ),
+        (true, true, true)
+    );
+    pool.get()
+        .await?
+        .execute("DELETE FROM sessions WHERE id = $1", &[&SESSION])
+        .await?;
+    assert!(matches!(
+        reads.found_work_assistant_row(&SESSION.to_string()).await,
+        Read::Missing
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_confirmation_without_a_provider_is_unavailable() -> Result<()> {
+    let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let verdict = reads
+        .confirm_found_work_shirk("The build failed. Should I fix it?", "Check the build.")
+        .await;
+    assert_eq!(verdict, Read::Unavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_linked_tasks_return_admitted_close_and_deferral_fields() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let reads = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let session = SESSION.to_string();
+    let empty = reads.found_work_linked_tasks(&session).await;
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            r#"
+        INSERT INTO tasks (id, project_id, seq_num, title, created_in_session_id,
+                           closed_in_session_id, closed_at, closed_reason, labels)
+        VALUES (gen_random_uuid(), '{PROJECT}', 1, 'linked', '{SESSION}', '{SESSION}',
+                '1970-01-01T00:00:05Z', 'fixture', '["needs-planning","custom"]'),
+               (gen_random_uuid(), '{PROJECT}', 2, 'unlinked', '{SESSION}', '{SESSION}',
+                '1970-01-01T00:00:06Z', 'fixture', '["needs-decision"]');
+        INSERT INTO session_tasks (session_id, task_id, action)
+        SELECT '{SESSION}', id, link.action
+        FROM tasks CROSS JOIN (VALUES ('created'), ('closed')) AS link(action)
+        WHERE seq_num = 1;
+        "#
+        ))
+        .await?;
+    let linked = reads.found_work_linked_tasks(&session).await;
+    let foreign = reads
+        .found_work_linked_tasks(&Uuid::from_u128(999).to_string())
+        .await;
+    let rows = match linked {
+        Read::Available(rows) => Some(
+            rows.into_iter()
+                .map(|row| {
+                    (
+                        row.created_in_session_id,
+                        row.closed_in_session_id,
+                        row.closed_at,
+                        row.labels,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Read::Missing | Read::Unavailable => None,
+    };
+    let row = (
+        Some(session.clone()),
+        Some(session),
+        Some(time::OffsetDateTime::from_unix_timestamp(5)?),
+        vec!["needs-planning".to_owned(), "custom".to_owned()],
+    );
+    assert_eq!(
+        (
+            rows,
+            matches!(empty, Read::Available(rows) if rows.is_empty()),
+            matches!(foreign, Read::Unavailable)
+        ),
+        (Some(vec![row.clone(), row]), true, true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_discovered_links_keep_foreign_disposition_fields() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let other = Uuid::from_u128(303);
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+         VALUES ('{other}', 'found-work-creator', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
+         INSERT INTO tasks (id, project_id, seq_num, title, description, created_in_session_id,
+                            created_at, delegated_to_session_id)
+         VALUES (gen_random_uuid(), '{PROJECT}', 1, 'Repair fixture.rs', 'Foreign validation',
+                 '{other}', '1970-01-01T00:00:02.123456Z', '{SESSION}');
+         INSERT INTO session_tasks (session_id, task_id, action, created_at)
+         SELECT '{SESSION}', id, 'discovered', '1970-01-01T00:00:03.654321Z'
+         FROM tasks WHERE seq_num = 1;"
+    ))
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let links = reads.found_work_linked_tasks(&SESSION.to_string()).await;
+    let actual = match links {
+        Read::Available(rows) => Some(
+            rows.into_iter()
+                .map(|row| {
+                    (
+                        row.action,
+                        row.link_created_at,
+                        row.created_at,
+                        row.title,
+                        row.description,
+                        row.created_in_session_id,
+                        row.delegated_to_session_id,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Read::Missing | Read::Unavailable => None,
+    };
+    assert_eq!(
+        actual,
+        Some(vec![(
+            "discovered".to_owned(),
+            Some(time::OffsetDateTime::from_unix_timestamp_nanos(
+                3_654_321_000
+            )?),
+            Some(time::OffsetDateTime::from_unix_timestamp_nanos(
+                2_123_456_000
+            )?),
+            "Repair fixture.rs".to_owned(),
+            Some("Foreign validation".to_owned()),
+            Some(other.to_string()),
+            Some(SESSION.to_string()),
+        )])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_liveness_uses_foreign_session_status_and_distinguishes_missing() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let live = Uuid::from_u128(303);
+    let ended = Uuid::from_u128(304);
+    pool.get().await?.batch_execute(&format!(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+         VALUES ('{live}', 'found-work-live', '{MACHINE}', 'codex', '{PROJECT}', 2, 'awaiting_handoff'),
+                ('{ended}', 'found-work-ended', '{MACHINE}', 'codex', '{PROJECT}', 3, 'expired');"
+    )).await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    assert_eq!(
+        [
+            reads.found_work_session_live(&live.to_string()).await,
+            reads.found_work_session_live(&ended.to_string()).await,
+            reads
+                .found_work_session_live(&Uuid::from_u128(999).to_string())
+                .await,
+            reads.found_work_session_live("invalid-id").await,
+        ],
+        [
+            Read::Available(true),
+            Read::Available(false),
+            Read::Missing,
+            Read::Unavailable
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_scratchpad_scope_uses_local_temp_and_checkout_boundaries() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let scratch = root.join("CoDeX-ScRaTcHpAd-proof");
+    let project = scratch.join("checkout");
+    let scratch_test = scratch.join("probe.rs");
+    let project_test = project.join("test.rs");
+    let plain_temp = root.join("plain.rs");
+    std::fs::create_dir_all(&project)?;
+    std::fs::write(&scratch_test, "fixture")?;
+    std::fs::write(&project_test, "fixture")?;
+    std::fs::write(&plain_temp, "fixture")?;
+    let project = project.to_str().expect("UTF-8 fixture");
+    let scratch_test = scratch_test.to_str().expect("UTF-8 fixture");
+    let project_test = project_test.to_str().expect("UTF-8 fixture");
+    let plain_temp = plain_temp.to_str().expect("UTF-8 fixture");
+    let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+    let local = host(
+        Arc::clone(&pool),
+        EpochScope::Local,
+        Instant::now() + BUDGET,
+    );
+    let remote = host(pool, EpochScope::Remote(REMOTE), Instant::now() + BUDGET);
+    assert_eq!(
+        [
+            local
+                .found_work_scratchpad_scope(Some(project), &[scratch_test])
+                .await,
+            local
+                .found_work_scratchpad_scope(Some(project), &[project_test])
+                .await,
+            local
+                .found_work_scratchpad_scope(Some(project), &[scratch_test, plain_temp])
+                .await,
+            remote
+                .found_work_scratchpad_scope(Some(project), &[scratch_test])
+                .await,
+        ],
+        [
+            Read::Available(true),
+            Read::Available(false),
+            Read::Available(false),
+            Read::Unavailable
+        ]
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 mod ownership {
     use std::collections::{BTreeMap, BTreeSet};
@@ -728,6 +1046,97 @@ mod ownership {
                 Some(second_expected),
                 false
             )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_edit_target_uses_the_admitted_project_and_innermost_checkout() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let root = parent.join("checkout");
+        ownership_checkout(&root)?;
+        let nested = root.join("nested");
+        checkout_command(&nested, &["init", "-b", "main"])?;
+        let foreign = parent.join("foreign");
+        std::fs::create_dir_all(foreign.join(".gobby"))?;
+        std::fs::write(
+            foreign.join(".gobby/project.json"),
+            serde_json::json!({"id": OTHER_PROJECT}).to_string(),
+        )?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let offline = host(Arc::clone(&pool), EpochScope::Remote(REMOTE), deadline);
+        let node = ownership_node_host(pool, deadline);
+        let root = root.to_string_lossy();
+        let foreign_path = foreign.join("fixture.txt");
+        let foreign_path = foreign_path.to_string_lossy();
+        let project = PROJECT.to_string();
+        let target = local
+            .resolve_edit_target("nested/new.txt", Some(&root), &project)
+            .await;
+        let outside = local
+            .resolve_edit_target(
+                &parent.join("outside").to_string_lossy(),
+                Some(&root),
+                &project,
+            )
+            .await;
+        let foreign = local
+            .resolve_edit_target(&foreign_path, Some(&root), &project)
+            .await;
+        let node = node
+            .resolve_edit_target("fixture.txt", Some(REMOTE_CHECKOUT), &project)
+            .await;
+        let offline = offline
+            .resolve_edit_target("fixture.txt", Some(&root), &project)
+            .await;
+        let expected_local = (nested.to_string_lossy().into_owned(), "new.txt".to_owned());
+        let expected_node = (REMOTE_CHECKOUT.to_owned(), "fixture.txt".to_owned());
+        assert!(
+            matches!(&target, Ok(Some(pair)) if pair == &expected_local)
+                && matches!(&outside, Ok(None))
+                && matches!(&foreign, Err(OwnershipReadError::Unavailable(_)))
+                && matches!(&node, Ok(Some(pair)) if pair == &expected_node)
+                && matches!(&offline, Err(OwnershipReadError::Unavailable(_))),
+            "expected {expected_local:?} and {expected_node:?}; local {target:?}, outside {outside:?}, foreign {foreign:?}, node {node:?}, offline {offline:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_git_backed_targets_keep_nested_and_unverifiable_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let nested = root.join("container/deep/nested");
+        std::fs::create_dir_all(&nested)?;
+        checkout_command(&nested, &["init", "-b", "main"])?;
+        std::fs::create_dir(root.join("plain"))?;
+        std::fs::write(root.join("plain/file.txt"), b"fixture")?;
+        let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+        let deadline = Instant::now() + BUDGET;
+        let local = host(Arc::clone(&pool), EpochScope::Local, deadline);
+        let remote = host(pool, EpochScope::Remote(REMOTE), deadline);
+        let root = root.to_string_lossy();
+        let paths = [
+            "container",
+            "container/deep/nested/new.txt",
+            "plain",
+            "plain/file.txt",
+            "absent",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let local = local.git_backed_targets(&root, &paths).await;
+        let remote = remote.git_backed_targets(&root, &paths).await;
+        let expected = BTreeSet::from(["container".into(), "container/deep/nested/new.txt".into()]);
+        assert!(
+            matches!(&local, Ok(kept) if kept == &expected)
+                && matches!(&remote, Ok(kept) if kept == &paths),
+            "expected local {expected:?} and all remote paths; local {local:?}, remote {remote:?}"
         );
         Ok(())
     }

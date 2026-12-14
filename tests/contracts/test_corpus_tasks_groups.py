@@ -3,7 +3,7 @@
 One named group keeps the product's configured CORS origins in force under test mode, through
 one variable in its daemon's environment, and records the two preflights whose answers depend
 on the origin list. Another named group adds one synthetic close rule that blocks while a child
-is open, and records the two reparent updates whose former parent keeps an open child. Neither
+is open, and records the reparent updates whose former parent keeps an open child. Neither
 group changes the shared family startup.
 """
 
@@ -29,7 +29,11 @@ KEEP_VARIABLE = {"GOBBY_TEST_KEEP_CORS_ORIGINS": "1"}
 CHILDREN_FACT = "children_closed"
 CLOSE_PREFIX = "synthetic-close-"
 DISALLOWED_PREFLIGHT = "tasks_http_preflight_disallowed_origin"
-REPARENT_CASES = ("tasks_http_update_parent_move", "tasks_http_update_null_parent_task_id")
+REPARENT_CASES = (
+    "tasks_http_update_parent_move",
+    "tasks_http_update_null_parent_task_id",
+    "tasks_http_update_branch_parent",
+)
 LOCALHOST_ORIGIN = re.compile(r"http://localhost:\d+")
 PROBE_FAMILY = "groups_probe"
 

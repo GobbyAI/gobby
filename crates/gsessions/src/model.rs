@@ -224,8 +224,8 @@ pub struct SessionActivity {
     pub commit_count: i64,
 }
 
-/// Python's `LIVE_SESSION_STATUS_ORDER`, which `TERMINAL_OWNER_STATUSES` names.
-pub(crate) const TERMINAL_OWNER_STATUSES: [&str; 8] = [
+/// Python's `LIVE_SESSION_STATUS_ORDER`, used for terminal ownership and live delegation.
+pub const TERMINAL_OWNER_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",

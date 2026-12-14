@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
-use tokio_postgres::{Client, Error};
+use tokio_postgres::{Client, Error, Row};
 
 use crate::model::timestamp;
 
@@ -94,50 +94,56 @@ pub async fn find_file_overlaps(client: &Client, task_ids: &[&str]) -> Result<Va
 
 /// Return the stored artifact fields, or `{}` when the task has no artifact row.
 pub async fn get_artifacts(client: &Client, task_id: &str) -> Result<Value, Error> {
-    let Some(row) = client
-        .query_opt(
-            "SELECT plan_file_path, plan_file_hash, worktree_path, worktree_id::text AS worktree_id,
-                    clone_path, clone_id::text AS clone_id, base_commit_sha, target_branch,
-                    integration_branch,
-                    integration_workspace_id::text AS integration_workspace_id,
-                    integration_clone_id::text AS integration_clone_id,
-                    expansion_run_id::text AS expansion_run_id, expansion_attempts,
-                    plan_enhancement_rounds, plan_enhancement_rounds_completed,
-                    plan_enhancement_converged
-             FROM task_artifacts WHERE task_id = $1::text::uuid",
-            &[&task_id],
-        )
-        .await?
-    else {
+    let Some(row) = client.query_opt(ARTIFACTS_SELECT, &[&task_id]).await? else {
         return Ok(json!({}));
     };
+    Ok(Value::Object(artifact_payload(&row)?))
+}
+
+/// The one artifact row read, shared by `get_artifacts` and the annotation writes.
+pub(crate) const ARTIFACTS_SELECT: &str = "SELECT plan_file_path, plan_file_hash, worktree_path,
+        worktree_id::text AS worktree_id, clone_path, clone_id::text AS clone_id,
+        base_commit_sha, target_branch, integration_branch,
+        integration_workspace_id::text AS integration_workspace_id,
+        integration_clone_id::text AS integration_clone_id,
+        expansion_run_id::text AS expansion_run_id, expansion_attempts,
+        plan_enhancement_rounds, plan_enhancement_rounds_completed, plan_enhancement_converged
+     FROM task_artifacts WHERE task_id = $1::text::uuid";
+
+/// Text artifact columns; the `uuid` ones are stored as `uuid`.
+pub(crate) const ARTIFACT_TEXT_FIELDS: [&str; 12] = [
+    "plan_file_path",
+    "plan_file_hash",
+    "worktree_path",
+    "worktree_id",
+    "clone_path",
+    "clone_id",
+    "base_commit_sha",
+    "target_branch",
+    "integration_branch",
+    "integration_workspace_id",
+    "integration_clone_id",
+    "expansion_run_id",
+];
+pub(crate) const ARTIFACT_INT_FIELDS: [&str; 3] = [
+    "expansion_attempts",
+    "plan_enhancement_rounds",
+    "plan_enhancement_rounds_completed",
+];
+pub(crate) const ARTIFACT_BOOL_FIELD: &str = "plan_enhancement_converged";
+
+/// One [`ARTIFACTS_SELECT`] row as the `get_artifacts` payload.
+pub(crate) fn artifact_payload(row: &Row) -> Result<Map<String, Value>, Error> {
     let mut fields = Map::new();
-    for key in [
-        "plan_file_path",
-        "plan_file_hash",
-        "worktree_path",
-        "worktree_id",
-        "clone_path",
-        "clone_id",
-        "base_commit_sha",
-        "target_branch",
-        "integration_branch",
-        "integration_workspace_id",
-        "integration_clone_id",
-        "expansion_run_id",
-    ] {
+    for key in ARTIFACT_TEXT_FIELDS {
         fields.insert(key.into(), json!(row.try_get::<_, Option<String>>(key)?));
     }
-    for key in [
-        "expansion_attempts",
-        "plan_enhancement_rounds",
-        "plan_enhancement_rounds_completed",
-    ] {
+    for key in ARTIFACT_INT_FIELDS {
         fields.insert(key.into(), json!(row.try_get::<_, i32>(key)?));
     }
     fields.insert(
-        "plan_enhancement_converged".into(),
-        json!(row.try_get::<_, bool>("plan_enhancement_converged")?),
+        ARTIFACT_BOOL_FIELD.into(),
+        json!(row.try_get::<_, bool>(ARTIFACT_BOOL_FIELD)?),
     );
-    Ok(Value::Object(fields))
+    Ok(fields)
 }
