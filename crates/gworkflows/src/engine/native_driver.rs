@@ -625,7 +625,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 is_spawned_agent: self.is_spawned_agent,
                 agent: agent.as_ref(),
                 tool_classes: self.classes,
-                host: &ArgumentHelpers,
+                host: &RuleHelpers,
                 can_rewrite_input: self.can_rewrite_input,
             };
             let outcome = driver
@@ -758,10 +758,19 @@ impl NodeCheckoutBackend for DeliveryNode {
     }
 }
 
-/// Admits the shared argument-only helpers to native condition evaluation.
-struct ArgumentHelpers;
+/// The production helper host for the rule pass and the step check: it admits the shared
+/// argument-only helpers, so a handler's `when` sees the rule pass's helper set
+/// (templating.py:292-301). An unbound name fails with `HelperError`.
+#[derive(Debug, Default)]
+pub struct RuleHelpers;
 
-impl HelperHost for ArgumentHelpers {
+impl RuleHelpers {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl HelperHost for RuleHelpers {
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
         Err(HelperError::UnavailableReader)
     }
@@ -779,35 +788,6 @@ impl HelperHost for ArgumentHelpers {
         Box::pin(
             async move { call_argument_helper(name, &args).unwrap_or(Err(HelperError::Exception)) },
         )
-    }
-}
-
-/// The production helper host for the rule pass and the step check. Scaffold: binds nothing.
-#[derive(Debug, Default)]
-pub struct RuleHelpers;
-
-impl RuleHelpers {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl HelperHost for RuleHelpers {
-    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
-        Err(HelperError::UnavailableReader)
-    }
-
-    fn has_function(&self, _name: &str) -> bool {
-        false
-    }
-
-    fn call<'a>(
-        &'a self,
-        _context: HelperContext<'a>,
-        _name: &'a str,
-        _args: Args,
-    ) -> HelperFuture<'a> {
-        Box::pin(async { Err(HelperError::Exception) })
     }
 }
 
