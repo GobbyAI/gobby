@@ -1943,6 +1943,7 @@ async fn daemon_lease_under(home: &Path) -> DaemonLease {
             started: Arc::clone(&started),
         }),
         succeeded,
+        owner_proof: None,
         held: BTreeMap::new(),
     });
     let admitted = wait_until(ADMIT_WAIT, || !lock(&started).is_empty()).await;
@@ -3139,6 +3140,7 @@ async fn singleton_ready_receipt_gates_its_own_step_per_generation() {
             generation,
             port: worker.clone(),
             succeeded: BTreeSet::new(),
+            owner_proof: None,
             held: BTreeMap::new(),
         });
         tokio::time::sleep(Duration::from_secs(1)).await;

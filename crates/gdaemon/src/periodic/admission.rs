@@ -9,6 +9,7 @@ use std::time::Duration;
 use gobby_core::recovery_step::RecoverySlot;
 use serde_json::Value;
 
+use crate::lifecycle::ownership::OwnerProof;
 use crate::periodic::AdmissionDeps;
 use crate::periodic::driver::{Backoff, PeriodicRequest, PortError, WorkerPort};
 use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
@@ -70,6 +71,7 @@ pub(crate) async fn admit_generation(
     succeeded: &BTreeSet<RecoverySlot>,
     registry: &Registry,
     deps: AdmissionDeps,
+    _proof: Option<&OwnerProof>,
 ) -> Option<Admission> {
     let specs = registry.groups();
     let mut gated = Vec::new();

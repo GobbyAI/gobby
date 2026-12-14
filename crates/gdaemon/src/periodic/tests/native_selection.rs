@@ -297,6 +297,63 @@ async fn malformed_schedule_starts_no_worker_row() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn stale_cron_proof_withholds_the_mapped_periodic_owner() {
+    use crate::lifecycle::ownership::{OwnerKey, OwnerProof};
+
+    const CONTROL: &str = "unmapped-control";
+    let mut groups = CronRuntime::group_specs(true);
+    groups.retain(|group| CRON.contains(&group.group.as_str()));
+    for group in &mut groups {
+        group.cadence = Cadence {
+            first_run: Duration::ZERO,
+            next: 3600 * SECOND,
+        };
+    }
+    groups.push(group(CONTROL, vec![python("control-step")]));
+    let registry = Arc::new(Registry::new(groups));
+    let probes = CRON.map(|step| {
+        let probe = ProbeNative::new(step, Duration::ZERO);
+        registry.bind_native(step, Arc::new(probe.clone())).unwrap();
+        probe
+    });
+    let handle = driver(&registry);
+    let mut counts = Vec::new();
+    let mut python_starts = Vec::new();
+    let keys = BTreeSet::from([RecoverySlot::CronScheduler]);
+    for (generation, proof_generation) in [
+        (GENERATION, GENERATION - 1),
+        (GENERATION + 1, GENERATION + 1),
+    ] {
+        let worker = FakeWorker::scheduling(&[(CONTROL, 0, &["python"])]);
+        handle.attach(Attachment {
+            generation,
+            port: Arc::new(worker.clone()),
+            succeeded: keys.clone(),
+            held: BTreeMap::new(),
+            owner_proof: Some(OwnerProof {
+                generation: proof_generation,
+                keys: CRON.into_iter().map(OwnerKey::PeriodicStep).collect(),
+            }),
+        });
+        sleep(SECOND).await;
+        counts.push(probes.each_ref().map(ProbeNative::run_count));
+        python_starts.push([
+            worker.starts(CONTROL).len(),
+            worker.starts(CRON[0]).len(),
+            worker.starts(CRON[1]).len(),
+        ]);
+    }
+    handle.drain().await;
+
+    assert_eq!(python_starts, [[1, 0, 0], [1, 0, 0]]);
+    assert_eq!(
+        counts,
+        [[0, 0], [1, 1]],
+        "the stale attachment must withhold both mapped owners while the untransferred row runs"
+    );
+}
+
 // Control: lease-native cron timers retain their cadence across worker replacement.
 #[tokio::test(start_paused = true)]
 async fn lease_native_cron_rows_never_fail_schedule_agreement() {
@@ -327,6 +384,7 @@ async fn lease_native_cron_rows_never_fail_schedule_agreement() {
             generation,
             port: Arc::new(worker.clone()),
             succeeded: BTreeSet::from([RecoverySlot::CronScheduler]),
+            owner_proof: None,
             held: BTreeMap::new(),
         })
     };
@@ -409,6 +467,7 @@ async fn stale_schedule_cannot_displace_the_active_generation() {
             release: Arc::clone(&release),
         }),
         succeeded: BTreeSet::new(),
+        owner_proof: None,
         held: BTreeMap::new(),
     });
     sleep(SECOND).await;
@@ -776,6 +835,7 @@ fn attach_with_slots(
         generation,
         port: Arc::new(worker.clone()),
         succeeded: slots.iter().copied().collect(),
+        owner_proof: None,
         held: BTreeMap::new(),
     });
 }
@@ -1642,6 +1702,7 @@ async fn worker_row_successor_starts_after_forced_cancel_is_joined() {
         generation: GENERATION + 1,
         port: Arc::new(new),
         succeeded: BTreeSet::new(),
+        owner_proof: None,
         held: BTreeMap::new(),
     });
     sleep(NATIVE_STOP_BOUND + join_allowance + SECOND).await;

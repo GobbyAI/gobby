@@ -254,6 +254,7 @@ async fn a_sealed_order_stays_pending_while_native_cadence_continues() {
             schedule: json!({"groups": offered}),
         }),
         succeeded,
+        owner_proof: None,
         held: fixture.driver.held(),
     });
     let mut seen = Vec::new();

@@ -125,6 +125,7 @@ pub struct Attachment {
     pub succeeded: BTreeSet<RecoverySlot>,
     /// The runs this spawn's recovery slots held instead of settling, as status lines.
     pub held: BTreeMap<RecoverySlot, Vec<String>>,
+    pub(crate) owner_proof: Option<crate::lifecycle::ownership::OwnerProof>,
 }
 
 /// The busy retry and poll wait: 100 ms, doubling to 2 s.
@@ -553,6 +554,7 @@ impl Lease {
             port,
             succeeded,
             held,
+            owner_proof,
         } = attachment;
         // Fences the outgoing generation's late results before its groups are told to stop.
         self.registry.set_generation(Some(generation));
@@ -594,7 +596,7 @@ impl Lease {
                         succeeded: succeeded.clone(),
                         withheld: withheld.clone(),
                     }).ok()?;
-                    let admission = admit_generation(generation, &*admission_port, &succeeded, &registry, deps).await;
+                    let admission = admit_generation(generation, &*admission_port, &succeeded, &registry, deps, owner_proof.as_ref()).await;
                     // Schedule validation can set a secondary withholding reason.
                     show_withheld();
                     admission

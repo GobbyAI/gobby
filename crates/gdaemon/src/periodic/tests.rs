@@ -478,6 +478,7 @@ fn attach(handle: &DriverHandle, generation: u64, worker: &FakeWorker) {
         generation,
         port: Arc::new(worker.clone()),
         succeeded: BTreeSet::new(),
+        owner_proof: None,
         held: BTreeMap::new(),
     });
 }
@@ -1484,6 +1485,7 @@ async fn recovery_gates_both_native_groups_and_the_lease_retains_their_timers() 
             generation,
             port: Arc::new(worker.clone()),
             succeeded: BTreeSet::from([RecoverySlot::CronScheduler]),
+            owner_proof: None,
             held,
         })
     };

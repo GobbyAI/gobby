@@ -1,6 +1,6 @@
 //! Family ownership declarations for the worker lifecycle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use gobby_core::bootstrap::RouteBackend;
@@ -22,6 +22,16 @@ pub enum OwnerKey {
     Recovery(RecoverySlot),
     PeriodicStep(&'static str),
     CronHandler(&'static str),
+}
+
+/// Evidence produced during a single worker attempt.
+#[expect(
+    dead_code,
+    reason = "the tests-first carrier is inert until admission uses it"
+)]
+pub(crate) struct OwnerProof {
+    pub(crate) generation: u64,
+    pub(crate) keys: HashSet<OwnerKey>,
 }
 
 /// One cut's atomic claim on the keys it replaces.

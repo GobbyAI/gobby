@@ -659,6 +659,7 @@ impl BackendSupervisor {
                 generation,
                 port: Arc::new(client),
                 succeeded,
+                owner_proof: None,
                 held,
             };
             if let Some((admission, round)) =
