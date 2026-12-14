@@ -34,7 +34,7 @@ use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement::{RunTermination, ToolRegistrations};
 use gobby_workflows::engine::lifecycle::{ProxyHooks, ProxyResult};
 use gobby_workflows::engine::observers::{
-    ContextConfig, ObserverReads, Read, SessionRow, TaskLink, TaskRow, VariableMutator,
+    ContextConfig, ObserverRead, ObserverReads, SessionRow, TaskLink, TaskRow, VariableMutator,
 };
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
@@ -305,18 +305,18 @@ impl ProxyHooks for NoProxies {
 
 struct NoObserverReads;
 
-fn unread<'a, T: Send + 'a>() -> BoxFut<'a, Read<T>> {
-    Box::pin(async { Read::Unavailable })
+fn unread<'a, T: Send + 'a>() -> BoxFut<'a, ObserverRead<T>> {
+    Box::pin(async { ObserverRead::Unavailable })
 }
 
 impl ObserverReads for NoObserverReads {
-    fn session<'a>(&'a self, _: Uuid) -> BoxFut<'a, Read<SessionRow>> {
+    fn session<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<SessionRow>> {
         unread()
     }
-    fn terminal_live<'a>(&'a self, _: Uuid) -> BoxFut<'a, Read<bool>> {
+    fn terminal_live<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<bool>> {
         unread()
     }
-    fn transcript<'a>(&'a self, _: &'a str, _: Option<u64>) -> BoxFut<'a, Read<String>> {
+    fn transcript<'a>(&'a self, _: &'a str, _: Option<u64>) -> BoxFut<'a, ObserverRead<String>> {
         unread()
     }
     fn context_config(&self) -> Option<ContextConfig> {
@@ -330,38 +330,42 @@ impl ObserverReads for NoObserverReads {
         _: Uuid,
         _: &'a [&'a str],
         _: VariableMutator<'a>,
-    ) -> BoxFut<'a, Read<()>> {
+    ) -> BoxFut<'a, ObserverRead<()>> {
         unread()
     }
     fn variable_subset<'a>(
         &'a self,
         _: Uuid,
         _: &'a [&'a str],
-    ) -> BoxFut<'a, Read<Map<String, Value>>> {
+    ) -> BoxFut<'a, ObserverRead<Map<String, Value>>> {
         unread()
     }
-    fn task<'a>(&'a self, _: &'a str) -> BoxFut<'a, Read<TaskRow>> {
+    fn task<'a>(&'a self, _: &'a str) -> BoxFut<'a, ObserverRead<TaskRow>> {
         unread()
     }
-    fn task_by_ref<'a>(&'a self, _: Option<&'a str>, _: &'a str) -> BoxFut<'a, Read<TaskRow>> {
+    fn task_by_ref<'a>(
+        &'a self,
+        _: Option<&'a str>,
+        _: &'a str,
+    ) -> BoxFut<'a, ObserverRead<TaskRow>> {
         unread()
     }
-    fn checkout_root<'a>(&'a self, _: &'a str) -> BoxFut<'a, Read<String>> {
+    fn checkout_root<'a>(&'a self, _: &'a str) -> BoxFut<'a, ObserverRead<String>> {
         unread()
     }
-    fn claimed_tasks_of<'a>(&'a self, _: Uuid) -> BoxFut<'a, Read<Vec<TaskRow>>> {
+    fn claimed_tasks_of<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<Vec<TaskRow>>> {
         unread()
     }
-    fn session_task_links<'a>(&'a self, _: Uuid) -> BoxFut<'a, Read<Vec<TaskLink>>> {
+    fn session_task_links<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<Vec<TaskLink>>> {
         unread()
     }
-    fn is_ancestor<'a>(&'a self, _: Uuid, _: Uuid) -> BoxFut<'a, Read<bool>> {
+    fn is_ancestor<'a>(&'a self, _: Uuid, _: Uuid) -> BoxFut<'a, ObserverRead<bool>> {
         unread()
     }
-    fn claim_task<'a>(&'a self, _: &'a str, _: Uuid, _: bool) -> BoxFut<'a, Read<()>> {
+    fn claim_task<'a>(&'a self, _: &'a str, _: Uuid, _: bool) -> BoxFut<'a, ObserverRead<()>> {
         unread()
     }
-    fn link_task<'a>(&'a self, _: Uuid, _: &'a str, _: &'a str) -> BoxFut<'a, Read<()>> {
+    fn link_task<'a>(&'a self, _: Uuid, _: &'a str, _: &'a str) -> BoxFut<'a, ObserverRead<()>> {
         unread()
     }
 }
