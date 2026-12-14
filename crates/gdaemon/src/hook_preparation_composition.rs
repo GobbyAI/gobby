@@ -70,7 +70,12 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         session: Option<&'a BoundSession>,
         effect: PreparationEffect,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        self.remaining.effect(event, scope, session, effect)
+        match effect {
+            PreparationEffect::BackfillTerminal | PreparationEffect::ReviveExpired => {
+                self.sessions.effect(event, scope, session, effect)
+            }
+            _ => self.remaining.effect(event, scope, session, effect),
+        }
     }
 
     fn reconcile<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
