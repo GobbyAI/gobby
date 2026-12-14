@@ -23,14 +23,14 @@ fn boundary_matches_the_python_oracle() {
     // unverifiable; values from the Python oracle under a synthetic environment.
     let local = LocalCheckout::default();
     let mut backend = ScriptedCheckout::default();
-    let reads = CheckoutReads::new(
+    let mut reads = CheckoutReads::new(
         EpochScope::Remote(Uuid::from_u128(1)),
         "/synthetic",
         &local,
         &mut backend,
     );
     let mut judge = Judge {
-        reads: &reads,
+        reads: &mut reads,
         identities: &mut NoIdentities,
     };
     let root = py_parts("/synthetic/workspaces");

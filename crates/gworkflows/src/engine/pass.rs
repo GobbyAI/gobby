@@ -704,6 +704,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
             || helpers::is_path_helper(name)
             || helpers::is_session_helper(name)
             || helpers::is_task_helper(name)
+            || helpers::is_workspace_helper(name)
             || has_helper(self.input.host, name)
     }
 
@@ -745,6 +746,27 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
                 helpers::call_task_helper(queries, name, &args)
                     .await
                     .unwrap_or(Err(HelperError::Exception))
+            });
+        }
+        if helpers::is_workspace_helper(name) {
+            let (Some(host), Some(queries)) =
+                (self.input.path_host, self.session_queries.as_deref_mut())
+            else {
+                return Box::pin(async { Err(HelperError::UnavailableReader) });
+            };
+            let checkout = &mut *self.reads;
+            return Box::pin(async move {
+                let mut reads = Reads::new(queries);
+                helpers::call_workspace_helper(
+                    &mut reads,
+                    checkout,
+                    host,
+                    &mut helpers::paths::LocalIdentities,
+                    name,
+                    &args,
+                )
+                .await
+                .unwrap_or(Err(HelperError::Exception))
             });
         }
         if name == NAVIGATION_REQUIRES_INDEX {

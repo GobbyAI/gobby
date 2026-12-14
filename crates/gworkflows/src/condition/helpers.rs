@@ -590,13 +590,21 @@ pub(crate) fn call_checkout_write_paths_match<B: NodeCheckoutBackend>(
     .map(Value::Bool)
 }
 
+/// Whether the rule pass dispatches this helper through its workspace readers.
+pub fn is_workspace_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "agent_workspace_read_violation" | "agent_workspace_write_violation"
+    )
+}
+
 /// The session-bound workspace helpers (`condition_helpers_sessions.py:608-619`); the write
 /// form overrides the path registry's three-argument one. `None` for any other name.
 pub async fn call_workspace_helper<B: NodeCheckoutBackend>(
     reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
     checkout: &mut CheckoutReads<'_, B>,
     host: &PathHost,
-    identities: &mut dyn FileIdentities,
+    identities: &mut (dyn FileIdentities + Send),
     name: &str,
     args: &Args,
 ) -> Option<Result<Value, HelperError>> {
