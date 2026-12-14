@@ -7,14 +7,15 @@ mod batch;
 mod cursor;
 mod page;
 
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::ToolContext;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::files::{document_projection, file_type, sha256_hex};
+use crate::files::{delivery_companions, document_projection, file_type, sha256_hex};
 use crate::model::SkillSummary;
 use crate::registry::Failure;
+use crate::repo;
 use crate::scanner::{ScanFile, Scanner, ServeMode};
 use cursor::{BATCH_PREFIX, CursorState, Fail, Kind, View, decode_cursor};
 use page::build_content_page;
@@ -62,18 +63,26 @@ pub struct Completion<'a> {
 
 /// The owner row and companion files selected together for delivery.
 pub struct DeliverySnapshot {
-    _private: (),
+    documents: Vec<DeliveryDocument>,
 }
 
 impl DeliverySnapshot {
+    /// Serve a page using the embedded scanner over the captured owner and bytes.
     pub fn deliver(
         &self,
-        _tool: DeliveryTool,
-        _request: &Value,
-        _track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
-        _diagnose_tracking_failure: impl FnMut(&DomainError),
+        tool: DeliveryTool,
+        request: &Value,
+        track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
+        diagnose_tracking_failure: impl FnMut(&DomainError),
     ) -> Value {
-        Value::Null
+        deliver(
+            &self.documents,
+            tool,
+            request,
+            &mut Scanner::embedded(),
+            track,
+            diagnose_tracking_failure,
+        )
     }
 }
 
@@ -131,12 +140,54 @@ fn serve_scan_error(
 }
 
 impl crate::registry::Registry {
+    /// Capture one live skill by name using the gateway's project context.
     pub async fn delivery_snapshot(
         &self,
-        _context: &ToolContext,
-        _name: &str,
+        context: &ToolContext,
+        name: &str,
     ) -> Result<Option<DeliverySnapshot>, DomainError> {
-        Ok(None)
+        let project = context
+            .project_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| DomainError::new(DomainErrorClass::Validation, "Invalid project ID"))?;
+        let snapshot = self
+            .pool()
+            .read_snapshot(async |tx| -> Result<_, Failure> {
+                let Some(skill) = repo::by_name(tx, project, name).await? else {
+                    return Ok(None);
+                };
+                let owner = repo::delivery_owner(tx, skill).await?;
+                let files = delivery_companions(tx, owner.id).await?;
+                let mut documents = Vec::with_capacity(1 + files.len());
+                documents.push(owner);
+                // Companion entries carry identity and bytes. The entry document
+                // supplies package metadata and provenance for every serve scan.
+                for (path, content) in files {
+                    let owner = &documents[0];
+                    documents.push(DeliveryDocument {
+                        id: owner.id,
+                        name: owner.name.clone(),
+                        path: Some(path),
+                        content,
+                        description: String::new(),
+                        version: None,
+                        license: None,
+                        compatibility: None,
+                        allowed_tools: Vec::new(),
+                        metadata: Value::Null,
+                        enabled: owner.enabled,
+                        source_scope: owner.source_scope.clone(),
+                        source_type: owner.source_type.clone(),
+                        source_path: None,
+                        source_ref: None,
+                    });
+                }
+                Ok(Some(DeliverySnapshot { documents }))
+            })
+            .await?;
+        Ok(snapshot)
     }
 
     /// Python `get_by_name` for the caller's scope
@@ -150,7 +201,7 @@ impl crate::registry::Registry {
         let found = self
             .pool()
             .transaction(None, async |tx| -> Result<_, Failure> {
-                Ok(crate::repo::by_name(tx, project, name).await?)
+                Ok(repo::by_name(tx, project, name).await?)
             })
             .await?;
         Ok(found)
