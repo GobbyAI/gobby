@@ -76,6 +76,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"session_id": Str(), "caller_session_id": Optional(Str())},
     ),
     DomainOp(
+        name="finalize_resume_handoff",
+        func="gobby.worker.hook_ops:finalize_resume_handoff",
+        params={"original_run_id": Str(), "successor_run_id": Str(), "child_session_id": Str()},
+    ),
+    DomainOp(
         name="recovery.hook_inbox_drain",
         func="gobby.worker.recovery:hook_inbox_drain",
         params={"restart_horizon_ms": Int()},
