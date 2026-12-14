@@ -14,7 +14,7 @@ use super::parser::{
     read_tail, text, truthy, unknown_content,
 };
 use super::protocol::{ParseEvent, ParsedAdjustment, TokenUsage, TranscriptRecord};
-use super::raw_read::open_regular_io;
+use super::raw_read::TranscriptFile;
 
 const LIFECYCLE_TAIL_BYTES: u64 = 262_144;
 const TOOL_ID_KEYS: &[&str] = &[
@@ -123,7 +123,7 @@ static INJECTED_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid Droid injected-block pattern")
 });
 
-fn strip_injected_blocks(text: &str) -> String {
+pub(super) fn strip_injected_blocks(text: &str) -> String {
     py_strip(&INJECTED_BLOCK.replace_all(text, "")).into()
 }
 
@@ -140,8 +140,8 @@ pub(super) struct Parser {
 impl Parser {
     pub(super) fn start(&mut self, context: &ParserContext) {
         self.last_assistant_index = None;
-        if let Some(path) = &context.path {
-            let sidecar = read_sidecar(&path.with_extension("settings.json"));
+        if let Some(file) = context.file() {
+            let sidecar = read_sidecar(file, &file.path.with_extension("settings.json"));
             self.usage = sidecar.as_ref().and_then(sidecar_usage);
             self.context_used = sidecar
                 .as_ref()
@@ -192,13 +192,15 @@ impl Parser {
         match text(raw, "type") {
             Some("session_start") => {
                 if self.last_emitted_usage.is_none() {
-                    self.last_emitted_usage = context.path.as_ref().and_then(|path| {
+                    self.last_emitted_usage = context.file().and_then(|file| {
                         let parent = py_strip(text(raw, "parent")?);
                         if parent.is_empty() || parent.contains('/') {
                             return None;
                         }
-                        let parent =
-                            read_sidecar(&path.with_file_name(format!("{parent}.settings.json")))?;
+                        let parent = read_sidecar(
+                            file,
+                            &file.path.with_file_name(format!("{parent}.settings.json")),
+                        )?;
                         sidecar_usage(&parent)
                     });
                 }
@@ -384,8 +386,8 @@ fn block_kind(raw: &Map<String, Value>) -> String {
     )
 }
 
-fn read_sidecar(path: &Path) -> Option<Map<String, Value>> {
-    let result = open_regular_io(path).and_then(|mut file| {
+fn read_sidecar(file: TranscriptFile<'_>, path: &Path) -> Option<Map<String, Value>> {
+    let result = file.open_beside(path).and_then(|mut file| {
         let mut raw = String::new();
         file.read_to_string(&mut raw)?;
         Ok(raw)

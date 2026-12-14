@@ -194,7 +194,7 @@ fn tool_id(raw: &Map<String, Value>, key: &str, index: usize, name: &str) -> Str
     )
 }
 
-fn extract_text(content: Option<&Value>) -> String {
+pub(super) fn extract_text(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Object(object)) => {

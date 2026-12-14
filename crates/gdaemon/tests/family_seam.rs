@@ -812,6 +812,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "health",
             "projects",
             "rules",
+            "sessions",
             "source_control",
             "ui",
             "webhooks",
