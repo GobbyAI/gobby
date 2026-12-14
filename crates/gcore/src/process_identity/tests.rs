@@ -173,6 +173,159 @@ fn a_test_process_parent_is_not_the_shared_host() {
     assert!(!parent_is_codex_shared_host());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn check_live_birth_identity(pid: u32, expected_name: &str) {
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let identity = process_birth_identity(pid).expect("live process birth identity is readable");
+    assert_eq!(identity.name, expected_name);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    assert!(identity.created_at > 0.0 && identity.created_at <= now.as_secs_f64());
+    assert!(process_matches_record(
+        pid,
+        Some(&json!(identity.created_at)),
+        Some(expected_name),
+    ));
+    assert!(process_matches_record(
+        pid,
+        Some(&json!((identity.created_at + 0.75).to_string())),
+        Some(expected_name),
+    ));
+    for incorrect_time in [
+        None,
+        Some(json!(identity.created_at + 1.0)),
+        Some(json!(identity.created_at - 120.0)),
+        Some(json!(true)),
+        Some(json!("unparseable")),
+        Some(json!("NaN")),
+        Some(json!([])),
+    ] {
+        assert!(!process_matches_record(
+            pid,
+            incorrect_time.as_ref(),
+            Some(expected_name),
+        ));
+    }
+    for incorrect_name in [None, Some("different-process-name")] {
+        assert!(!process_matches_record(
+            pid,
+            Some(&json!(identity.created_at)),
+            incorrect_name,
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_birth_probe_uses_psutil_name_for_truncated_comm() {
+    let exe = std::env::current_exe().expect("resolve test executable");
+    let basename = exe.file_name().unwrap().to_str().unwrap();
+    let comm = std::fs::read_to_string("/proc/self/comm").expect("read test process comm");
+    let short_name = comm.trim_end_matches('\n');
+    assert_eq!(short_name.len(), 15, "fixture must exercise truncation");
+    assert!(basename.len() > short_name.len() && basename.starts_with(short_name));
+    let pid = std::process::id();
+    let recording = std::process::Command::new("uv")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .env("GOBBY_TEST_PROTECT", "1")
+        .args([
+            "run",
+            "--no-sync",
+            "python",
+            "-c",
+            r#"
+import json
+import sys
+from gobby.hooks.terminal_context import _record_parent_process_identity
+
+context = {"parent_pid": int(sys.argv[1])}
+_record_parent_process_identity(
+    context, external_id=None, cwd=None, seat_available=None,
+    cleared_seat_owner=None, startup_thread=False,
+)
+print(json.dumps(context))
+"#,
+        ])
+        .arg(pid.to_string())
+        .output()
+        .expect("run Python terminal context oracle against the private test process");
+    assert!(
+        recording.status.success(),
+        "terminal context oracle exited with {}",
+        recording.status
+    );
+    let context: serde_json::Value = serde_json::from_slice(&recording.stdout).unwrap();
+    assert_eq!(context["parent_pid"], pid);
+    assert_eq!(context["parent_name"], basename);
+    assert!(process_matches_record(
+        pid,
+        context.get("parent_create_time"),
+        context["parent_name"].as_str(),
+    ));
+    check_live_birth_identity(pid, basename);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_birth_probe_refuses_an_exited_unreaped_child() {
+    let mut child = std::process::Command::new("/bin/true")
+        .spawn()
+        .expect("start a private test child");
+    let pid = child.id();
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    // SAFETY: pid is our child and info points to writable storage for waitid.
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    let identity = process_birth_identity(pid);
+    child.wait().expect("reap the private test child");
+    assert_eq!(waited, 0, "observe the exit without reaping");
+    assert!(identity.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_birth_probe_matches_process_name_and_time() {
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("start a private test child");
+    let pid = child.id();
+    let checked = std::panic::catch_unwind(|| check_live_birth_identity(pid, "sleep"));
+    child.kill().expect("stop the private test child");
+    child.wait().expect("reap the private test child");
+    assert!(process_birth_identity(pid).is_none());
+    if let Err(panic) = checked {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_birth_probe_matches_executable_basename_and_time() {
+    let exe = std::env::current_exe().expect("resolve test executable");
+    check_live_birth_identity(
+        std::process::id(),
+        exe.file_name().unwrap().to_str().unwrap(),
+    );
+}
+
+#[test]
+fn missing_process_never_matches_a_record() {
+    assert!(process_birth_identity(u32::MAX).is_none());
+    assert!(!process_matches_record(
+        u32::MAX,
+        Some(&serde_json::json!("1767225600.0")),
+        Some("missing"),
+    ));
+}
+
 fn epoch_seconds() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

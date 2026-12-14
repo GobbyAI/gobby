@@ -12,16 +12,20 @@ use gobby_agents::CHECKOUTS;
 use gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS};
 use gobby_codeindex::CodeIndexFamily;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::family::lifecycle::ActivationEntry;
+use gobby_core::family::{FamilyContext, lifecycle::ActivationEntry};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
+use gobby_ingress::family::HooksFamily;
+use gobby_ingress::webhooks::WebhooksFamily;
 use gobby_obs::OBS;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
 use gobby_source::SOURCE_CONTROL;
+use gobby_templates::http::TemplatesFamily;
 use gobby_workflows::RULES;
+use gobby_workflows::condition::regex_specs::cap_patterns;
 
 #[cfg(unix)]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
@@ -39,6 +43,15 @@ use crate::ui_serving::UI;
 #[path = "registry/tests.rs"]
 mod tests;
 
+impl axum::extract::FromRef<FrontDoorState> for Arc<FamilyContext> {
+    fn from_ref(state: &FrontDoorState) -> Self {
+        Arc::clone(&state.context)
+    }
+}
+
+/// The one templates family the daemon registers, capping regexes as the rule engine reads them.
+static TEMPLATES: TemplatesFamily = TemplatesFamily::new(cap_patterns);
+
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
@@ -50,6 +63,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &CRON,
     &CodeIndexFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &HealthFamily,
+    &HooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &OBS,
     &PROJECTS,
     &PROVIDERS,
@@ -58,8 +72,10 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &SESSIONS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
+    &TEMPLATES,
     &TerminalFamily,
     &UI,
+    &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
 ];
 
 /// The native surfaces the front door claims, in alphabetical order. The routing table

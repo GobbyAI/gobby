@@ -105,6 +105,12 @@ def test_custom_row_cannot_write_project_policy_even_by_set_variable() -> None:
     assert _writable(PROJECT_POLICY, _rule(source="custom", tags=["user"]), "set_variable") is False
 
 
+def test_step_handler_cannot_write_the_denial_counts() -> None:
+    """A step handler's set_variable has no rule row behind it."""
+    name = "_enforcement_denial_counts"
+    assert rule_variable_is_writable(name, None, writer="set_variable") is False
+
+
 def test_refused_project_policy_write_leaves_variables_unchanged() -> None:
     variables: dict[str, Any] = {PROJECT_POLICY: {"security_paths": ["safe"]}}
 
@@ -121,8 +127,19 @@ def test_refused_project_policy_write_leaves_variables_unchanged() -> None:
 
 
 @pytest.mark.parametrize("writer", ["set_variable", "success_variable", "acknowledge_variable"])
-def test_gobby_internal_rules_keep_runtime_write_authority(writer: str) -> None:
-    assert _writable(INTERNAL_RUNTIME_VARIABLE, _rule(tags=["gobby"]), writer) is True
+@pytest.mark.parametrize(
+    "name",
+    [
+        INTERNAL_RUNTIME_VARIABLE,
+        "_agent_blocked_tools",
+        "_agent_blocked_mcp_tools",
+        "is_subagent",
+        "subagent_count",
+        "is_spawned_agent",
+    ],
+)
+def test_gobby_internal_rules_keep_runtime_write_authority(name: str, writer: str) -> None:
+    assert _writable(name, _rule(tags=["gobby"]), writer) is True
 
 
 def test_native_reserved_refusal_keeps_set_variable_recovery_guidance() -> None:

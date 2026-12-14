@@ -59,9 +59,7 @@ pub fn is_mandatory_rule(rule: &RuleFacts<'_>) -> bool {
 
 /// Whether `rule` is active for `agent`.
 pub fn rule_matches_agent(agent: &Value, rule: &RuleFacts<'_>) -> bool {
-    let selection = Selection::of(agent);
-    let definition = definition_json(rule.definition);
-    selection.matches(rule, &definition, selection.excluded(rule, &definition))
+    Selection::of(agent).matches_rule(rule)
 }
 
 /// The rules active for `agent`: its explicit rules and selector includes, less every
@@ -85,16 +83,24 @@ pub fn resolve_rules_for_agent(agent: &Value, rules: &[RuleFacts<'_>]) -> BTreeS
     active
 }
 
-/// An agent definition's rule selection, read from its normalized body.
-struct Selection<'a> {
-    name: &'a str,
-    explicit: Vec<&'a str>,
-    include: Vec<&'a str>,
-    exclude: Vec<&'a str>,
+/// An agent definition's rule selection: its name, explicit rule names and selector lists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection<'a> {
+    pub name: &'a str,
+    pub explicit: Vec<&'a str>,
+    pub include: Vec<&'a str>,
+    pub exclude: Vec<&'a str>,
 }
 
 impl<'a> Selection<'a> {
-    fn of(body: &'a Value) -> Self {
+    /// `rule_matches_agent` for this selection.
+    pub fn matches_rule(&self, rule: &RuleFacts<'_>) -> bool {
+        let definition = definition_json(rule.definition);
+        self.matches(rule, &definition, self.excluded(rule, &definition))
+    }
+
+    /// The selection a normalized agent definition body declares.
+    pub fn of(body: &'a Value) -> Self {
         let workflows = &body["workflows"];
         let selectors = &workflows["rule_selectors"];
         Self {

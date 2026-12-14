@@ -10,6 +10,7 @@ fn corpus_bodies_parse_and_rejects_are_counted() {
     let mut accepted = 0;
     let mut rejected = 0;
     let mut expected_rejections = 0;
+    let mut condition_corruptions = 0;
 
     for file in fs::read_dir(cases).expect("read the rule corpus") {
         let path = file.expect("read a corpus file entry").path();
@@ -42,8 +43,22 @@ fn corpus_bodies_parse_and_rejects_are_counted() {
                 accepted += 1;
 
                 if let Some(corrupt) = corrupt {
-                    expected_rejections += 1;
-                    rejected += usize::from(RuleDefinitionBody::parse(&corrupt).is_err());
+                    // Body validation accepts condition text; expression compilation
+                    // and disposition are tested at the later evaluation boundary.
+                    let body_rejected = match case["id"].as_str().expect("case id") {
+                        "synthetic-parse-skip" => true,
+                        "synthetic-rule-1h-condition-syntax-block"
+                        | "synthetic-rule-1h-condition-syntax-observe"
+                        | "synthetic-rule-1h-condition-syntax-mixed"
+                        | "synthetic-rule-1h-effect-condition-syntax-block"
+                        | "synthetic-rule-1h-condition-dead-unsupported-node" => false,
+                        id => panic!("corrupt body case {id} needs an expected body disposition"),
+                    };
+                    let actual = RuleDefinitionBody::parse(&corrupt).is_err();
+                    assert_eq!(actual, body_rejected, "{}", case["id"]);
+                    expected_rejections += usize::from(body_rejected);
+                    rejected += usize::from(actual);
+                    condition_corruptions += usize::from(!body_rejected);
                 }
             }
         }
@@ -55,6 +70,10 @@ fn corpus_bodies_parse_and_rejects_are_counted() {
         "the corpus must exercise malformed bodies"
     );
     assert_eq!(rejected, expected_rejections);
+    assert!(
+        condition_corruptions > 0,
+        "the corpus must exercise condition-level corruptions"
+    );
 }
 
 #[test]

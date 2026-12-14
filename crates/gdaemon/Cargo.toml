@@ -41,12 +41,14 @@ deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 postgres = "0.19"
 gobby-ai = { path = "../gai" }
 gobby-codeindex = { path = "../gcodeindex" }
+gobby-ingress = { path = "../gingress" }
 gobby-obs = { path = "../gobs" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
 gobby-source = { path = "../gsource" }
 gobby-tasks = { path = "../gtasks" }
+gobby-templates = { path = "../gtpl" }
 gobby-terminals = { path = "../gterminals" }
 gobby-workflows = { path = "../gworkflows" }
 http-body-util = "0.1"
@@ -98,6 +100,7 @@ tokio = { version = "1", features = ["test-util"] }
 # Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
 ring = "0.17"
 gobby-test-support = { path = "../gtest-support" }
+gobby-workflows = { path = "../gworkflows", features = ["test-support"] }
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
