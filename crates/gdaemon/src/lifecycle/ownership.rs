@@ -106,6 +106,19 @@ impl OwnerSnapshot {
     pub fn native_owns(&self, key: OwnerKey) -> bool {
         matches!(self.selection(key), OwnerSelection::Native(_))
     }
+
+    pub(super) fn native_cron_handlers(&self) -> Vec<&'static str> {
+        let mut handlers: Vec<_> = self
+            .owners
+            .iter()
+            .filter_map(|(key, owner)| match (key, owner) {
+                (OwnerKey::CronHandler(handler), OwnerSelection::Native(_)) => Some(*handler),
+                _ => None,
+            })
+            .collect();
+        handlers.sort_unstable();
+        handlers
+    }
 }
 
 fn validate_key(key: OwnerKey) -> Result<(), OwnerTableError> {

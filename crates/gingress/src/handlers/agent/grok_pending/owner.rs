@@ -10,8 +10,10 @@ use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookRespons
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::paging::{PreparedFlush, prepare_flush};
-use super::state::{GROK_PENDING_KEYS, PendingState, QueueCodecError};
+use super::paging::{PreparedFlush, page_origin, prepare_flush};
+use super::state::{
+    BRIEFING_VARIABLE, DELIVERY_VARIABLE, PendingState, QueueCodecError, TURN_CONTEXT_VARIABLE,
+};
 use super::{PendingComponent, PendingQueue};
 use crate::adapters::context_delivery::{
     ADDITIONAL_CONTEXT_LIMIT, render_staged_context, split_context_piece,
@@ -22,6 +24,15 @@ use crate::seams::{GrokPendingContext, PendingContextError};
 const BRIEFING_TURN: &str = "_grok_briefing_turn";
 const JUST_MATERIALIZED: &str = "_session_just_materialized";
 const STAGED_EFFECTS: &str = "_gobby_staged_effects";
+const PLAN_MODE: &str = "plan_mode";
+const PLAN_DELIVERED: &str = "plan_skill_directive_delivered";
+const RESPONSE_KEYS: &[&str] = &[
+    BRIEFING_VARIABLE,
+    TURN_CONTEXT_VARIABLE,
+    DELIVERY_VARIABLE,
+    PLAN_MODE,
+    PLAN_DELIVERED,
+];
 
 /// Persists handler-side queue changes using the daemon's existing pool.
 pub struct GrokPendingOwner<'a> {
@@ -48,7 +59,7 @@ impl<'a> GrokPendingOwner<'a> {
                 mutate_in(
                     tx,
                     session,
-                    GROK_PENDING_KEYS,
+                    RESPONSE_KEYS,
                     false,
                     |variables| match prepare_response(
                         variables,
@@ -157,6 +168,11 @@ fn prepare_response(
 ) -> Result<bool, PendingContextError> {
     let mut state = PendingState::from_variables(variables).map_err(codec_error)?;
     let mut changed = stash && stash_response(&mut state, event, response, session);
+    if state.delivery.is_none() {
+        let needs_plan = variables.get(PLAN_MODE).and_then(Value::as_bool) == Some(true)
+            && variables.get(PLAN_DELIVERED).and_then(Value::as_bool) != Some(true);
+        changed |= filter_plan_directives(&mut state.briefing, needs_plan);
+    }
     let denied = matches!(response.decision, HookDecision::Block | HookDecision::Deny);
     let before_tool = event.event_type == HookEventType::BeforeTool;
     let stop = matches!(
@@ -194,6 +210,68 @@ fn prepare_response(
         state.write_variables(variables).map_err(codec_error)?;
     }
     Ok(changed)
+}
+
+fn filter_plan_directives(briefing: &mut PendingQueue, needs_plan: bool) -> bool {
+    let mut keep_origin = None;
+    let mut kept_contributor = false;
+    let mut changed = false;
+    briefing.components.retain_mut(|component| {
+        let Some(directive) = component
+            .plan_directive
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        else {
+            return true;
+        };
+        let origin = page_origin(&component.id).unwrap_or(&component.id);
+        if needs_plan && keep_origin.is_none() {
+            keep_origin = Some(origin.to_owned());
+        }
+        let keep = keep_origin.as_deref() == Some(origin);
+        let previous_parts = component.parts.len();
+        component.parts.retain(|(label, text)| {
+            if !PendingComponent::is_plan_contributor(label, text, directive) {
+                return true;
+            }
+            if keep && !kept_contributor {
+                kept_contributor = true;
+                return true;
+            }
+            false
+        });
+        if previous_parts != component.parts.len() {
+            component.text = component
+                .parts
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            changed = true;
+        }
+        if keep {
+            return true;
+        }
+        component.plan_directive = None;
+        if let Some(updates) = component
+            .staged_effects
+            .get_mut("session_variables")
+            .and_then(Value::as_object_mut)
+        {
+            updates.remove(PLAN_DELIVERED);
+            if updates.is_empty() {
+                component.staged_effects.remove("session_variables");
+            }
+        }
+        changed = true;
+        !component.text.is_empty()
+            || !component.message_ids.is_empty()
+            || component
+                .staged_effects
+                .keys()
+                .any(|key| key != "session_id")
+    });
+    changed
 }
 
 fn delivery_id(event: &HookEvent) -> Option<&str> {
@@ -251,6 +329,7 @@ fn stash_response(
         message_ids: Vec::new(),
         parts,
         staged_effects,
+        plan_directive: None,
     });
     response.context = None;
     response.context_parts.clear();

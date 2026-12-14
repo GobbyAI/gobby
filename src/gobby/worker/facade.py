@@ -136,7 +136,10 @@ class WorkerFacade:
         phase = InitPhase(body.phase)
         steps = ContentSteps(sync_bundled=body.sync_bundled, import_landed=body.import_landed)
         outcome = await self._driver.initialize(
-            phase, steps, check_bundled_content=body.check_bundled_content
+            phase,
+            steps,
+            check_bundled_content=body.check_bundled_content,
+            native_cron_handlers=tuple(body.native_cron_handlers),
         )
         if not isinstance(outcome, PhaseOutcome):
             if outcome is UNUSABLE:

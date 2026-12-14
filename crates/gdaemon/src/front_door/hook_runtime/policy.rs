@@ -1,6 +1,5 @@
 //! The dormant native rule pass, composed from the hub's services and the caller's policy seams.
 
-use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use gobby_core::family::FamilyContext;
@@ -11,16 +10,13 @@ use gobby_sessions::SessionServices;
 use gobby_sessions::mutate::StatusSink;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{DriverError, RuleDriver};
-use gobby_workflows::engine::eval_context::ProjectRecord;
 use gobby_workflows::engine::hub_enforcement::{
     HubToolEnforcement, RunTermination, ToolRegistrations,
 };
 use gobby_workflows::engine::lifecycle::{
     HubActiveStepRead, NativeLifecycle, ProcessIdentity, ProxyHooks,
 };
-use gobby_workflows::engine::native_driver::{
-    BaseMergeBranches, BlockAuditRow, ClaimMerge, DriverStore, HubDriverStore, NativeRuleDriver,
-};
+use gobby_workflows::engine::native_driver::{NativeRuleDriver, OwnedHubDriverStore};
 use gobby_workflows::engine::observers::NativeObservers;
 use gobby_workflows::engine::pass::HelperHost;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
@@ -90,10 +86,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     .with_active_step_read(Arc::new(HubActiveStepRead::new(Arc::clone(&pool))));
     let driver = NativeRuleDriver::new(
         HubRuleSource::new(Arc::clone(&pool)),
-        HubStore {
-            pool: Arc::clone(&pool),
-            hub,
-        },
+        OwnedHubDriverStore::new(Arc::clone(&pool), hub),
         definitions,
         Arc::new(lifecycle),
     );
@@ -134,71 +127,5 @@ static ENGINE_PROCESS_TOKEN: LazyLock<String> =
 impl ProcessIdentity for EngineProcess {
     fn token(&self) -> String {
         ENGINE_PROCESS_TOKEN.clone()
-    }
-}
-
-/// The hub driver store over an owned pool, naming the hub machine for project reads.
-struct HubStore {
-    pool: Arc<Pool>,
-    hub: Uuid,
-}
-
-impl HubStore {
-    fn store(&self) -> HubDriverStore<'_> {
-        HubDriverStore::new(&self.pool).with_machine_id(self.hub)
-    }
-}
-
-impl DriverStore for HubStore {
-    fn base_merge_branches<'a>(
-        &'a self,
-        session_id: Uuid,
-        project_id: Uuid,
-        checkout_root: &'a Path,
-    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
-        Box::pin(async move {
-            self.store()
-                .base_merge_branches(session_id, project_id, checkout_root)
-                .await
-        })
-    }
-
-    fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
-        Box::pin(async move { self.store().project(project_id).await })
-    }
-
-    fn target_task_commit_presence(
-        &self,
-        project_id: Uuid,
-        task_id: Uuid,
-    ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
-        Box::pin(async move {
-            self.store()
-                .target_task_commit_presence(project_id, task_id)
-                .await
-        })
-    }
-
-    fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
-        Box::pin(async move { self.store().load(session_id).await })
-    }
-
-    fn merge<'a>(
-        &'a self,
-        session_id: Uuid,
-        changes: &'a Map<String, Value>,
-        claims: &'a ClaimMerge,
-    ) -> BoxFut<'a, Result<(), DriverError>> {
-        Box::pin(async move { self.store().merge(session_id, changes, claims).await })
-    }
-
-    fn audit<'a>(
-        &'a self,
-        session_id: Uuid,
-        step: &'a str,
-        tool_name: &'a str,
-        rows: &'a [BlockAuditRow<'a>],
-    ) -> BoxFut<'a, ()> {
-        Box::pin(async move { self.store().audit(session_id, step, tool_name, rows).await })
     }
 }

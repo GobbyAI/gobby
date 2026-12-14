@@ -4,8 +4,24 @@
     "sha256": "02bbe7e855f12bcfa673c1c2914a602b55c8c94f6219aa88ee1d05cd0746ac13"
   },
   {
+    "tool": "gobby-agents:apply_agent_definition",
+    "sha256": "2c1548dd470d9966ed76fa108cb5e1a3645805f3c395f29da3bb11667e55dd0d"
+  },
+  {
+    "tool": "gobby-agents:apply_persona",
+    "sha256": "6eb3697bbc72f837278c7cc20ae4bae079271be0d3712ad9327d4debd71e354a"
+  },
+  {
+    "tool": "gobby-agents:can_spawn_agent",
+    "sha256": "920006258d14ef80c7071d59161af0eabd44eeeaad1cca6e288924a8d8b6ea97"
+  },
+  {
     "tool": "gobby-agents:check_runbook_seats",
     "sha256": "0fce0e89a852d83f77ee187b7930872da83443939bfdc3b50f19fc7f5b5cb953"
+  },
+  {
+    "tool": "gobby-agents:evaluate_spawn",
+    "sha256": "47f17c529739b637e2e27150f014ce12f8076b8e610cf60aaa9ce413d23e97a5"
   },
   {
     "tool": "gobby-agents:get_attachment",
@@ -26,6 +42,10 @@
   {
     "tool": "gobby-agents:send_message",
     "sha256": "e491cff153cf26aa50fc2365a2834b410a173b88a1f9ec8cd41159a6b2dc5caa"
+  },
+  {
+    "tool": "gobby-agents:spawn_agent",
+    "sha256": "1397e3349af1f07e83746f32af0c86940afe130a78aecf970c129b15babec3d7"
   },
   {
     "tool": "gobby-agents:wait_for_coordination",

@@ -1,18 +1,22 @@
 //! The hub store behind the native rule driver.
 
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
 
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_tasks::detail::{ReadError, read_rule_task};
+use gobby_tasks::git::{registered_overlay, require_root};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{
-    BlockAuditRow, ClaimMerge, CleanLedgerRelease, DriverError, DriverStore, ProjectRecord,
-    ReleaseError, project,
+    BaseMergeBranches, BlockAuditRow, CheckoutRoots, ClaimMerge, CleanLedgerRelease, DriverError,
+    DriverStore, ProjectRecord, ReleaseError, project,
 };
 use crate::engine::observers::{
     MalformedLiveStarts, RELEASE_KEYS, normalize_task_checkout_root, release_session_dirty_files,
@@ -234,6 +238,42 @@ const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, ev
      VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'block', $4, $5, $6)";
 
 impl DriverStore for HubDriverStore<'_> {
+    /// project_checkouts.py:363-423 on the admitted machine: this hub's own for a local
+    /// delivery, the node's for a remote one. A missing or sentinel row answers no primary.
+    fn checkout_roots<'a>(
+        &'a self,
+        origin: EpochScope,
+        project_id: Uuid,
+        overlay: Option<&'a str>,
+    ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
+        Box::pin(async move {
+            let machine = match origin {
+                EpochScope::Local => self.machine_id,
+                EpochScope::Remote(machine) => Some(machine),
+            };
+            let Some(machine) = machine.map(|id| id.to_string()) else {
+                return Ok(CheckoutRoots::default());
+            };
+            let project = project_id.to_string();
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            let primary = require_root(&client, &project, &machine)
+                .await
+                .map_err(|error| statement_error(error.code().map(|code| code.code())))?
+                .ok();
+            let overlay = match overlay {
+                Some(path) => registered_overlay(&client, &machine, &project, path)
+                    .await
+                    .map_err(|error| statement_error(error.code().map(|code| code.code())))?,
+                None => None,
+            };
+            Ok(CheckoutRoots { primary, overlay })
+        })
+    }
+
     fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
         Box::pin(project::read(self.pool, self.machine_id, project_id))
     }
@@ -376,5 +416,97 @@ impl DriverStore for HubDriverStore<'_> {
                 }
             }
         })
+    }
+}
+
+/// [`HubDriverStore`] over a shared pool, for a driver that outlives any borrow of it. Every
+/// [`DriverStore`] method, trait defaults included, answers through the hub store that names
+/// the machine `machine_id`.
+pub struct OwnedHubDriverStore {
+    pool: Arc<Pool>,
+    machine_id: Uuid,
+}
+
+impl OwnedHubDriverStore {
+    pub fn new(pool: Arc<Pool>, machine_id: Uuid) -> Self {
+        Self { pool, machine_id }
+    }
+
+    fn store(&self) -> HubDriverStore<'_> {
+        HubDriverStore::new(&self.pool).with_machine_id(self.machine_id)
+    }
+}
+
+impl DriverStore for OwnedHubDriverStore {
+    fn base_merge_branches<'a>(
+        &'a self,
+        session_id: Uuid,
+        project_id: Uuid,
+        checkout_root: &'a Path,
+    ) -> BoxFut<'a, Option<BaseMergeBranches>> {
+        Box::pin(async move {
+            self.store()
+                .base_merge_branches(session_id, project_id, checkout_root)
+                .await
+        })
+    }
+
+    fn checkout_roots<'a>(
+        &'a self,
+        origin: EpochScope,
+        project_id: Uuid,
+        overlay: Option<&'a str>,
+    ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
+        Box::pin(async move {
+            self.store()
+                .checkout_roots(origin, project_id, overlay)
+                .await
+        })
+    }
+
+    fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
+        Box::pin(async move { self.store().project(project_id).await })
+    }
+
+    fn target_task_commit_presence(
+        &self,
+        project_id: Uuid,
+        task_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        Box::pin(async move {
+            self.store()
+                .target_task_commit_presence(project_id, task_id)
+                .await
+        })
+    }
+
+    fn release_clean_ledger<'a>(
+        &'a self,
+        releases: &'a [CleanLedgerRelease],
+    ) -> BoxFut<'a, Result<(), ReleaseError>> {
+        Box::pin(async move { self.store().release_clean_ledger(releases).await })
+    }
+
+    fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        Box::pin(async move { self.store().load(session_id).await })
+    }
+
+    fn merge<'a>(
+        &'a self,
+        session_id: Uuid,
+        changes: &'a Map<String, Value>,
+        claims: &'a ClaimMerge,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move { self.store().merge(session_id, changes, claims).await })
+    }
+
+    fn audit<'a>(
+        &'a self,
+        session_id: Uuid,
+        step: &'a str,
+        tool_name: &'a str,
+        rows: &'a [BlockAuditRow<'a>],
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.store().audit(session_id, step, tool_name, rows).await })
     }
 }

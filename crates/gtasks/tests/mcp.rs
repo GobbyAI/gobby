@@ -23,8 +23,8 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_tasks::mcp::{
-    CompactRow, Fragment, Slot, attestation_fragment, compact_page, compose, read_fragments,
-    write_fragments,
+    CompactRow, Fragment, Slot, attestation_fragment, backup_candidate_fragment, compact_page,
+    compose, read_fragments, write_fragments,
 };
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -165,6 +165,7 @@ fn recorded_schema(tool: &str) -> Value {
         "list_blocked_tasks" => contract!("tasks_mcp_schema_list_blocked_tasks"),
         "suggest_next_task" => contract!("tasks_mcp_schema_suggest_next_task"),
         "get_task_diff" => contract!("tasks_mcp_schema_get_task_diff"),
+        "backup_tasks" => contract!("tasks_mcp_schema_backup_tasks"),
         "list_cross_project_tasks" => contract!("tasks_mcp_schema_list_cross_project_tasks"),
         "get_affected_files" => contract!("tasks_mcp_schema_get_affected_files"),
         "find_file_overlaps" => contract!("tasks_mcp_schema_find_file_overlaps"),
@@ -620,6 +621,7 @@ fn list_attestations_matches_recorded_not_found() -> Result<()> {
 fn tasks_mcp_write_descriptors_match_python_listing() -> Result<()> {
     let pool = pool("postgresql://test@127.0.0.1:1/test")?;
     let mut fragments = write_fragments(Arc::clone(&pool));
+    fragments.push(backup_candidate_fragment(Arc::clone(&pool)));
     fragments.extend(read_fragments(pool));
     let registry = registry(fragments)?;
     let writes = [
@@ -627,6 +629,7 @@ fn tasks_mcp_write_descriptors_match_python_listing() -> Result<()> {
         "delete_task",
         "add_dependency",
         "remove_dependency",
+        "backup_tasks",
     ];
     let listing = recorded_listing(TASKS);
     let reads = OWNED

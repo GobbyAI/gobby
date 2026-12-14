@@ -10,6 +10,7 @@ mod common;
 
 #[cfg(unix)]
 mod admin_lifecycle;
+mod agent_workspaces;
 mod fixture_database;
 mod hook_session_end_termination;
 
@@ -391,6 +392,7 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+mod task_write_replay;
 #[path = "tasks_write.rs"]
 mod tasks_write;
 

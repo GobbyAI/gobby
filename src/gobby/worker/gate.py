@@ -38,6 +38,7 @@ class PhaseGate:
         loop = asyncio.get_running_loop()
         self.content_steps = ContentSteps()
         self.check_bundled_content = True
+        self.native_cron_handlers: frozenset[str] = frozenset()
         self.content_check_skipped = False
         self.owner: object | None = None
         self.parked: InitPhase | None = None
@@ -107,6 +108,12 @@ def should_check_bundled_content() -> bool:
     """Run the refusal check unless the active worker requested a native owner."""
     gate = _ACTIVE.get()
     return gate is None or gate.check_bundled_content
+
+
+def current_native_cron_handlers() -> frozenset[str]:
+    """Read the native cron exclusions installed for runtime services."""
+    gate = _ACTIVE.get()
+    return frozenset() if gate is None else gate.native_cron_handlers
 
 
 def worker_gate_active() -> bool:

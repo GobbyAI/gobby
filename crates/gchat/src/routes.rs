@@ -1,5 +1,7 @@
 //! GET and DELETE `/api/chat/{conversation_id}/messages`, as Python's chat router serves them.
 
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::header::CONTENT_TYPE;
@@ -9,10 +11,10 @@ use gobby_core::domain_error::http::python::internal_500;
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 
-use crate::attachment_view;
 use crate::family::{Access, ChatFamily};
 use crate::query::{HistoryQuery, read_query};
 use crate::store;
+use crate::{attachment_view, cleanup};
 
 pub(crate) const HISTORY_ROUTE: &str = "/api/chat/{conversation_id}/messages";
 
@@ -77,9 +79,25 @@ pub(crate) async fn serve(family: &ChatFamily, request: Request) -> Response<Bod
             Err(error) => internal(error),
         }
     } else {
-        let Some(pool) = services.pool.as_deref() else {
+        let Some(pool) = services.pool.as_ref() else {
             return unavailable();
         };
+        // Attachment cleanup runs first and is shielded from a request disconnect, as
+        // Python's `run_shielded` keeps it; the message delete is its own statement after.
+        let cleanup = tokio::spawn({
+            let pool = Arc::clone(pool);
+            let files_home = services.files_home.clone();
+            let namespace = services.namespace;
+            let conversation = conversation.clone();
+            async move {
+                cleanup::conversation(&pool, files_home.as_deref(), namespace, &conversation).await
+            }
+        });
+        match cleanup.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return internal(error),
+            Err(error) => return internal(error),
+        }
         match store::delete(pool, &conversation).await {
             Ok(deleted) => json_response(StatusCode::OK, json!({ "deleted": deleted })),
             Err(error) => internal(error),
