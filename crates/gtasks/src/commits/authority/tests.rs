@@ -280,6 +280,21 @@ fn checkout_root_normalization_keeps_symlink_loop_spelling() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn checkout_root_normalization_reuses_finished_link_resolution() -> Result<()> {
+    let root = temp_dir("path-relink")?;
+    std::os::unix::fs::symlink(Path::new("missing").join("leaf"), root.join("link"))?;
+
+    let reference = root.join("link/../../link/child");
+    let normalized = normalize_checkout_root(reference.to_str().expect("fixture path is UTF-8"));
+    std::fs::remove_dir_all(&root)?;
+
+    let expected = root.join("missing").join("leaf").join("child");
+    assert_eq!(normalized.as_deref(), expected.to_str());
+    Ok(())
+}
+
 fn temp_dir(label: &str) -> Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("gobby-commit-{label}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&path)?;
