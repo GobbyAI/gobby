@@ -4224,6 +4224,8 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Unpinned (completion deliverer): a second hand-off for a run already in the set replaces the earlier one, so the latest hand-off is the one dispatched. This was checked by reading only; no test covers it.
 - Found Work: serve.rs runner wiring slot (recovery block) gains the completion deliverer. serve.rs is at 994 lines after the 0.9.0 merge, and the next change that adds a line to serve.rs decomposes it first.
 - Known difference (tool-loop verdict, `tool_loop` in crates/gagents/src/stuck.rs): the pattern key prints string arg keys as Python's list repr for quotes, backslash, tab, newline, carriage return and Cc controls. Non-ASCII non-printable characters (Zs, Zl, Zp, Cf, Co, Cs, Cn) stay unescaped, where Python escapes them. This is unpinned. The key is used only in-process, so the gap changes no stored or sent value (coordinator ruling `de7de225`).
+- Known difference (task-loop verdict, `task_loop` in crates/gagents/src/stuck.rs): when two tasks have equal selection counts, the verdict names the lowest task id. Python orders by count only (`detect_task_loop`, src/gobby/autonomous/stuck_detector.py:169-228), which leaves the tie undefined. Pinned by `the_lowest_task_id_breaks_a_tie` (crates/gagents/tests/task_loop.rs). The caller passes `now`, where Python reads the wall clock. The verdict is dormant until the watchdog sweep binds it.
+- Unpinned (task-loop verdict): at the window edge, selections with equal `selected_at` go to the later stored row (`id DESC`); Python leaves that order undefined. No test covers it.
 <!-- gport:end debt:AG-2 -->
 
 ### CP-WAVE2-REVIEW: Checkpoint review: Stage 2 wave 2 (sessions, agents, ACP clients)
