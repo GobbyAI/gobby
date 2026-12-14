@@ -127,11 +127,7 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 
 // No module dispatches these yet. Remove a name only when its dispatcher lands.
 // safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
-const UNWIRED: &[&str] = &[
-    "pending_selection_fence_calls",
-    "projected_definition_pins",
-    "remote_fetch_execution",
-];
+const UNWIRED: &[&str] = &["projected_definition_pins", "remote_fetch_execution"];
 
 // Names that are answered: the language's builtins, the helper dispatchers, and
 // `is_operator_tool`, which the RULE-1B rule pass answers itself.
@@ -184,6 +180,7 @@ const ANSWERED: &[&str] = &[
     "operator_session",
     "paths_written_this_turn",
     "pending_message_count",
+    "pending_selection_fence_calls",
     "plan_write_paths_allowed",
     "requires_task_for_any_touched_file",
     "schema_lease_key",

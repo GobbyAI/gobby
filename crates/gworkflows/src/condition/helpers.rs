@@ -18,6 +18,7 @@ pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
 pub mod seats;
+pub(crate) mod selection_fence;
 pub mod sessions;
 pub mod spawn;
 mod tasks;
@@ -176,7 +177,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
     &[
         ("dev_pod_launch_refusal", Dormant),
         ("outstanding_monolith_paths", Gates),
-        ("pending_selection_fence_calls", Unwired),
         ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),

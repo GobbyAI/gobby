@@ -649,6 +649,7 @@ const MISSING_CLAIMED_TASK_EXTRA_SKILLS: &str = "missing_claimed_task_extra_skil
 const TIME_IN_WINDOWS: &str = "time_in_windows";
 const PATHS_WRITTEN_THIS_TURN: &str = "paths_written_this_turn";
 const IS_TOOL_UNLOCKED: &str = "is_tool_unlocked";
+const PENDING_SELECTION_FENCE_CALLS: &str = "pending_selection_fence_calls";
 const MCP_CALLED: &str = "mcp_called";
 const MCP_RESULT_IS_NULL: &str = "mcp_result_is_null";
 const MCP_FAILED: &str = "mcp_failed";
@@ -695,6 +696,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
             self.input.host,
             self.input.tool_classes,
             context,
+            self.input.project_id,
             name,
             args,
         )
@@ -722,6 +724,7 @@ pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
         || name == TIME_IN_WINDOWS
         || name == PATHS_WRITTEN_THIS_TURN
         || name == IS_TOOL_UNLOCKED
+        || name == PENDING_SELECTION_FENCE_CALLS
         || name == MCP_CALLED
         || name == MCP_RESULT_IS_NULL
         || name == MCP_FAILED
@@ -737,12 +740,32 @@ pub(super) fn call_helper<'a>(
     host: &'a dyn HelperHost,
     tool_classes: &ToolClassPolicy,
     context: HelperContext<'a>,
+    project_id: Option<Uuid>,
     name: &'a str,
     args: Args,
 ) -> HelperFuture<'a> {
     if let Some(fact) = wait_fact(name) {
         let result = helpers::wait_holds(context.facts, fact, &args);
         return Box::pin(async move { result });
+    }
+    if name == PENDING_SELECTION_FENCE_CALLS {
+        return Box::pin(async move {
+            use helpers::selection_fence::{
+                SelectionTarget, pending_selection_fence_calls, selection_target,
+            };
+            let target = match selection_target(&args)? {
+                SelectionTarget::Unknown => None,
+                SelectionTarget::Known(id) => Some(id),
+                SelectionTarget::Alias(reference) if project_id.is_some() => {
+                    host.task_id(&reference).await?
+                }
+                SelectionTarget::Alias(_) => None,
+            };
+            Ok(pending_selection_fence_calls(
+                context.variables,
+                target.as_deref(),
+            ))
+        });
     }
     let result = match name {
         IS_OPERATOR_TOOL => tool_classes.call(&args),
