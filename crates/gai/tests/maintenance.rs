@@ -1871,3 +1871,69 @@ async fn grok_capability_collector_uses_metadata_fallback_and_documented_effort(
         ),
     );
 }
+
+#[tokio::test]
+async fn grok_catalog_parser_rejects_truthy_non_array_primary() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    insert_model(&pool, "grok", "synthetic-last-good").await;
+    let observed = SEED_CLOCK.parse().unwrap();
+    let session = json!({
+        "models": {"availableModels": {"unexpected": "object"}},
+        "_meta": {"modelState": {"availableModels": [{"modelId": "synthetic-fallback"}]}},
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector =
+        grok_fixture_collector(Some(session), Some(Vec::new()), calls.clone(), observed);
+    let service = grok_catalog_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("grok").await);
+    assert_eq!(model_names(&pool, "grok").await, ["synthetic-last-good"]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            GrokCatalogCall::Clock,
+            GrokCatalogCall::CreateSession,
+            GrokCatalogCall::Stop,
+        ],
+    );
+    assert_eq!(
+        source(&pool, "grok", "local-model-discovery").await,
+        Some(
+            json!({"state": "stale", "attempts": 1, "last_error": "Provider capability refresh failed"})
+        ),
+    );
+}
+
+#[tokio::test]
+async fn grok_catalog_parser_coerces_truthy_id_before_aliases() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let observed = SEED_CLOCK.parse().unwrap();
+    let session = json!({
+        "models": {"availableModels": [
+            {"modelId": 7001, "id": "synthetic-lower-precedence", "name": "Numeric ID"},
+            {"modelId": false, "id": "synthetic-fallback"},
+        ]},
+    });
+    let collector =
+        grok_fixture_collector(Some(session), Some(Vec::new()), Arc::default(), observed);
+    let service = grok_catalog_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("grok").await);
+    assert_eq!(
+        model_names(&pool, "grok").await,
+        ["7001", "synthetic-fallback"]
+    );
+    let models = published_doc_models(&pool, "grok").await;
+    assert_eq!(models[0]["display_name"], "Numeric ID");
+    assert_eq!(models[1]["display_name"], "synthetic-fallback");
+}
