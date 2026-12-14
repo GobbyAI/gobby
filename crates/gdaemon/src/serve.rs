@@ -410,11 +410,28 @@ where
         let reader = StoredConfigReader::new(Arc::clone(&pool), secrets)
             .with_startup_diagnostics(diagnostics.clone());
         let probes = probes(Arc::clone(&pool));
+        let native_routes = if bootstrap.mode == RunMode::Hub {
+            NativeRoutes::Hub(Arc::new(crate::nodes::HubNodes {
+                db: Arc::clone(&pool),
+                registry: Default::default(),
+                timing: Default::default(),
+            }))
+        } else {
+            NativeRoutes::Standalone(Some(Arc::clone(&pool)))
+        };
         let mut extensions = InternalCaller::extensions(
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
             Arc::clone(&auth),
             form,
         );
+        extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
+            home.to_owned(),
+            match &native_routes {
+                NativeRoutes::Hub(nodes) => Some(Arc::clone(nodes)),
+                _ => None,
+            },
+            Arc::clone(&pool),
+        )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
         let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
             .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
@@ -471,6 +488,11 @@ where
             extensions.insert(progress.clone());
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
+        let delivery = recovery.as_ref().map(|(_, progress)| {
+            let pending = crate::completion_delivery::hub_pending(Arc::clone(&pool));
+            let (ops, progress) = (supervisor.worker_ops(), progress.clone());
+            crate::completion_delivery::serve_completion(&mut extensions, ops, pending, progress)
+        });
         // The admin lifecycle claim is live only when the families see Rust mode here.
         extensions.insert(runner);
         let bin =
@@ -563,15 +585,6 @@ where
                 routed.start(started.config_read).await?
             }
             Err(_) => (None, None),
-        };
-        let native_routes = if bootstrap.mode == RunMode::Hub {
-            NativeRoutes::Hub(Arc::new(crate::nodes::HubNodes {
-                db: Arc::clone(&pool),
-                registry: Default::default(),
-                timing: Default::default(),
-            }))
-        } else {
-            NativeRoutes::Standalone(Some(Arc::clone(&pool)))
         };
         let compare_log = Arc::new(CompareLog::open(home).with_context(|| {
             format!(
@@ -666,6 +679,7 @@ where
             terminals,
             home: home.to_owned(),
             started,
+            delivery,
         };
         let doors = Doors {
             listeners,

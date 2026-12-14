@@ -15,6 +15,14 @@ pub struct PendingComponent {
     pub parts: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub staged_effects: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_directive: Option<String>,
+}
+
+impl PendingComponent {
+    fn is_plan_contributor(label: &str, text: &str, directive: &str) -> bool {
+        label.starts_with("skill:") && text == directive
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]

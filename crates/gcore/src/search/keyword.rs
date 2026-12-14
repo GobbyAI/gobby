@@ -169,10 +169,10 @@ pub struct Stats {
     pub fitted: bool,
 }
 
-#[cfg(feature = "postgres-pool")]
-pub use database::search_async;
 #[cfg(feature = "postgres")]
 pub use database::{SearchError, clear, search, stats};
+#[cfg(feature = "postgres-pool")]
+pub use database::{search_async, search_async_in};
 
 #[cfg(feature = "postgres")]
 mod database {
@@ -322,10 +322,29 @@ mod database {
         filters: &[Filter<'_>],
         allowed_ids: Option<&[&str]>,
     ) -> Result<Vec<(String, f64)>, SearchError> {
+        if sanitize_pg_search_query(query).is_empty() || allowed_ids.is_some_and(<[&str]>::is_empty)
+        {
+            return Ok(Vec::new());
+        }
+        let transaction = client.transaction().await?;
+        let hits = search_async_in(&transaction, table, query, limit, filters, allowed_ids).await?;
+        transaction.commit().await?;
+        Ok(hits)
+    }
+
+    /// Run a keyword query inside the caller's transaction, retaining its read view.
+    #[cfg(feature = "postgres-pool")]
+    pub async fn search_async_in(
+        transaction: &tokio_postgres::Transaction<'_>,
+        table: &TableSpec,
+        query: &str,
+        limit: i64,
+        filters: &[Filter<'_>],
+        allowed_ids: Option<&[&str]>,
+    ) -> Result<Vec<(String, f64)>, SearchError> {
         let Some(statement) = render(table, query, limit, filters, allowed_ids) else {
             return Ok(Vec::new());
         };
-        let transaction = client.transaction().await?;
         transaction.batch_execute(SERIAL).await?;
         let sql = transaction.prepare(&projected_sql(&statement)).await?;
         let params = encode(&statement.params, sql.params())?;
@@ -337,12 +356,11 @@ mod database {
             .query(&sql, &params)
             .await
             .map_err(|error| query_error(query, error))?;
-        let hits = map_scores(
+        map_scores(
             rows.iter()
                 .map(|row| Ok::<_, postgres::Error>((row.try_get(0)?, row.try_get(1)?))),
-        )?;
-        transaction.commit().await?;
-        Ok(hits)
+        )
+        .map_err(SearchError::from)
     }
 
     pub fn stats(client: &mut postgres::Client, table: &TableSpec) -> Stats {

@@ -207,6 +207,7 @@ impl NativeStep for ProbeNative {
                     ok: true,
                     error: None,
                     next_delay: None,
+                    count: None,
                 }
             })
         }
@@ -3268,6 +3269,87 @@ fn python_cut_row() -> (Vec<String>, Vec<SegmentSpec>) {
             steps: vec![STAGED_SINGLE.to_owned()],
         }],
     )
+}
+
+#[test]
+fn claim_sweep_binds_only_for_native_tasks_on_hub() {
+    use crate::periodic::claim_sweep::{CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+    use gobby_core::bootstrap::RouteBackend;
+
+    static TASKS_FAMILY: NamedFamily = NamedFamily("tasks");
+    for (mode, backend, hub, bound) in [
+        (HUB_BOOTSTRAP, RouteBackend::Native, true, true),
+        (HUB_BOOTSTRAP, RouteBackend::Proxy, true, false),
+        (HUB_BOOTSTRAP, RouteBackend::Compare, true, false),
+        (NODE_BOOTSTRAP, RouteBackend::Native, false, false),
+    ] {
+        let home = lease_home(mode);
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &TASKS_FAMILY,
+            backend,
+        }]);
+        let (registry, deps) =
+            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        assert_eq!(deps.hub, hub);
+        assert_eq!(
+            registry
+                .bound_natives()
+                .iter()
+                .any(|name| name == CLAIM_SWEEP_STEP),
+            bound
+        );
+        let spec = registry
+            .groups()
+            .into_iter()
+            .find(|spec| spec.group == CLAIM_SWEEP_GROUP)
+            .expect("system automation group");
+        assert_eq!(
+            spec.native_error_rule(CLAIM_SWEEP_STEP),
+            bound.then_some((true, "tick"))
+        );
+        if !bound {
+            assert!(spec.segments.iter().any(|segment| {
+                matches!(segment, SegmentSpec::Python { steps } if steps.iter().any(|step| step == CLAIM_SWEEP_STEP))
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn lease_captures_the_current_config_epoch_per_attempt() {
+    use gobby_core::family::ConfigEpoch;
+
+    let home = lease_home(HUB_BOOTSTRAP);
+    let family = FamilyContext::unconfigured();
+    let (registry, _) = super::daemon_lease(
+        home.path(),
+        &[],
+        &BTreeSet::new(),
+        None,
+        Some(&family),
+        false,
+    );
+    let before = registry.capture_attempt().expect("first lease capture");
+    let epoch = ConfigEpoch {
+        revision: 42,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "synthetic.flag".to_owned(),
+            json!(false),
+        )])),
+    };
+    family
+        .config_publisher()
+        .reload(|| async { Ok::<_, std::convert::Infallible>(epoch.clone()) })
+        .await
+        .expect("publish the new epoch");
+    assert_ne!(before.epoch, epoch);
+    assert_eq!(
+        registry
+            .capture_attempt()
+            .expect("next lease capture")
+            .epoch,
+        epoch
+    );
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! provider transcript (sessions/transcript_interrupt.py:23-197).
 
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use super::ObserverResult;
 use super::reads::{ObserverRead, ObserverReads, ReadDeadline};
@@ -19,6 +20,7 @@ pub(super) async fn observe(
     reads: &dyn ObserverReads,
     event: &HookEvent,
     variables: &Map<String, Value>,
+    session_id: Uuid,
 ) -> ObserverResult {
     // turn_interrupt_observer.py:12-18, 29-30.
     if !matches!(
@@ -27,7 +29,7 @@ pub(super) async fn observe(
     ) {
         return ObserverResult::Unchanged;
     }
-    let interrupted = match turn_interrupt_initiated(reads, event).await {
+    let interrupted = match turn_interrupt_initiated(reads, event, session_id).await {
         Ok(Some(interrupted)) => interrupted,
         Ok(None) => return ObserverResult::Failed,
         Err(ReadDeadline) => return ObserverResult::Deadline,
@@ -43,6 +45,7 @@ pub(super) async fn observe(
 async fn turn_interrupt_initiated(
     reads: &dyn ObserverReads,
     event: &HookEvent,
+    session_id: Uuid,
 ) -> Result<Option<bool>, ReadDeadline> {
     let codex = match event.source {
         SessionSource::Claude => false,
@@ -51,7 +54,7 @@ async fn turn_interrupt_initiated(
     };
     let records = match event.data.get("transcript_path") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(path)) => tail_records(reads, path).await?,
+        Some(Value::String(path)) => tail_records(reads, session_id, path).await?,
         Some(_) => return Ok(None),
     };
     Ok(Some(if codex {
@@ -65,6 +68,7 @@ async fn turn_interrupt_initiated(
 /// drop belong to the reader; a failed or absent read is no records.
 async fn tail_records(
     reads: &dyn ObserverReads,
+    session_id: Uuid,
     path: &str,
 ) -> Result<Vec<Map<String, Value>>, ReadDeadline> {
     if path
@@ -73,7 +77,10 @@ async fn tail_records(
     {
         return Ok(Vec::new());
     }
-    match reads.transcript(path, Some(TRANSCRIPT_TAIL_BYTES)).await {
+    match reads
+        .transcript(session_id, path, Some(TRANSCRIPT_TAIL_BYTES))
+        .await
+    {
         ObserverRead::Available(text) => Ok(byte_lines(&text)
             .into_iter()
             .filter_map(json_object)

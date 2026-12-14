@@ -3,5 +3,6 @@
 
 mod gateway;
 pub mod helper_queries;
+pub mod observer_host;
 pub mod path_host;
 pub mod policy;

@@ -11,6 +11,7 @@ pub use gobby_core::periodic::NativeContext;
 use gobby_core::postgres_pool::Pool;
 
 use crate::periodic::agent_monitor;
+use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
 use crate::periodic::registry::{
     AttemptContext, CapturedCadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
     NativeStop, ReadyReceipt,
@@ -182,12 +183,14 @@ impl NativeStep for LoopProgressCleanup {
                         ok: true,
                         error: None,
                         next_delay: None,
+                        count: None,
                     }
                 }
                 Err(error) => NativeOutcome {
                     ok: false,
                     error: Some(error.to_string()),
                     next_delay: None,
+                    count: None,
                 },
             }
         })
@@ -244,6 +247,7 @@ impl NativeStep for DefinitionPurge {
                 ok: true,
                 error: None,
                 next_delay: None,
+                count: None,
             }
         })
     }
@@ -317,12 +321,14 @@ impl NativeStep for ChatAttachmentSweep {
                         ok: true,
                         error: None,
                         next_delay,
+                        count: None,
                     }
                 }
                 Err(error) => NativeOutcome {
                     ok: false,
                     error: Some(error.to_string()),
                     next_delay,
+                    count: None,
                 },
             }
         })
@@ -347,6 +353,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         runtime_rotation::step,
     )
     .cut(runtime_rotation::ROTATION_CUT, runtime_rotation::cut_active),
+    NativeEntry::existing(
+        CLAIM_SWEEP_GROUP,
+        CLAIM_SWEEP_STEP,
+        Some("tasks"),
+        true,
+        claim_sweep::step,
+    )
+    .cut(CLAIM_SWEEP_CUT, claim_sweep::cut_active),
     NativeEntry::existing(
         LOOP_PROGRESS_CLEANUP,
         LOOP_PROGRESS_CLEANUP,
