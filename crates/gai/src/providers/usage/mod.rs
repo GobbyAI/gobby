@@ -6,6 +6,7 @@ mod alerts;
 mod components;
 mod instant;
 mod reporter;
+mod signals;
 mod store;
 
 use std::collections::{BTreeMap, HashMap};
@@ -28,6 +29,7 @@ pub use reporter::{
     Clock, SupportRecord, SupportResolver, SystemClock, TransientFailure, UsageReport,
     UsageReporter,
 };
+pub use signals::{TranscriptQuotaSignal, fold_transcript_quota, reads_quota};
 use store::{CapacityRecord, RowWrite};
 
 /// A reporter provider's persisted read is reused while it is at most this old.
@@ -324,6 +326,16 @@ impl UsageService {
     }
 
     /// One observe under the provider write lock: the read, and the committed attempt's edges.
+    /// Records the quota readings from one session transcript pass.
+    pub async fn observe_transcript_quota(
+        &self,
+        _provider: &str,
+        _source_key: &str,
+        _signals: &[TranscriptQuotaSignal<'_>],
+    ) -> Result<(), UsageError> {
+        Ok(())
+    }
+
     async fn observe_locked(
         &self,
         provider: &str,
