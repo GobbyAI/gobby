@@ -40,6 +40,7 @@ pub(super) fn normalize(
     }
     let mut values = BTreeSet::new();
     let mut qualified = Vec::new();
+    let mut qualified_days = BTreeSet::new();
     let mut wildcard = false;
     for raw in upper.split(',') {
         let randomized;
@@ -59,29 +60,54 @@ pub(super) fn normalize(
         }
         if index == DOW {
             if let Some(day) = item.strip_prefix('L') {
+                if !day.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
                 let day = field_value(day, index, field_count)?;
+                qualified_days.insert(day);
                 qualified.push(format!("{day}L"));
                 continue;
             }
             if let Some((band, nth)) = item.split_once('#') {
+                if !nth.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
                 let nth: u32 = nth.parse().ok()?;
                 if !(1..=5).contains(&nth) {
                     return None;
                 }
-                qualified.extend(
-                    expand_band(band, index, field_count)?
-                        .into_iter()
-                        .map(|day| format!("{day}#{nth}")),
-                );
+                let days = match band.split_once('-') {
+                    // Croniter accepts ranges before '#' only with weekday names.
+                    Some((start, end)) if WEEKDAYS.contains(&start) && WEEKDAYS.contains(&end) => {
+                        expand_band(band, index, field_count)?
+                    }
+                    None if WEEKDAYS.contains(&band)
+                        || band.bytes().all(|byte| byte.is_ascii_digit()) =>
+                    {
+                        vec![field_value(band, index, field_count)?]
+                    }
+                    _ => return None,
+                };
+                for day in days {
+                    qualified_days.insert(day);
+                    qualified.push(format!("{day}#{nth}"));
+                }
                 continue;
             }
         }
         values.extend(expand_band(item, index, field_count)?);
     }
-    let full = values.len() == (max - min + 1) as usize;
-    if index == DOW && !qualified.is_empty() && !values.is_empty() && !full {
-        return None;
+    let field_size = (max - min + 1) as usize;
+    if !qualified_days.is_empty() {
+        // Croniter allows an unqualified day already present in the qualified
+        // set, or a full expansion. Only qualified days determine the matches.
+        let expanded = values.union(&qualified_days).count() + usize::from(wildcard);
+        if !values.is_subset(&qualified_days) && expanded != field_size {
+            return None;
+        }
+        return Some(qualified.join(","));
     }
+    let full = values.len() == field_size;
     if wildcard || (full && (!matches!(index, DOM | DOW) || other_day.contains('*'))) {
         return Some("*".to_owned());
     }

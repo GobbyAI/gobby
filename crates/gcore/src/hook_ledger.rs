@@ -2,13 +2,14 @@
 //!
 //! Every file operation, including the marker lock and process probing, runs on the blocking
 //! pool. Dropping an awaiting future does not interrupt an in-flight atomic mutation.
+use crate::durable_file::FileLock;
 use crate::machine::MachineIdError;
 use platform::process_start;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -599,7 +600,7 @@ fn lock_path(marker: &Path) -> PathBuf {
         .join(format!(".{:02x}.lock", hash[0]))
 }
 
-fn marker_lock(marker: &Path) -> io::Result<File> {
+fn marker_lock(marker: &Path) -> io::Result<FileLock> {
     let path = lock_path(marker);
     fs::create_dir_all(
         path.parent()
@@ -614,7 +615,7 @@ fn marker_lock(marker: &Path) -> io::Result<File> {
     )
     .open(path)?;
     platform::lock_exclusive(&file)?;
-    Ok(file)
+    Ok(FileLock::from_locked(file))
 }
 
 /// Removes each processing marker that `keep` rejects, rechecked under its own lock.
@@ -801,7 +802,13 @@ fn regular_mtime(path: &Path) -> Option<f64> {
         .then(|| info.modified().ok().map(unix_seconds))
         .flatten()
 }
-fn prune(directory: &Path, cutoff: f64, max: usize) -> DirectoryPruneResult {
+/// Deletes processed markers in `directory` whose mtime is strictly before `cutoff` (Unix
+/// seconds), in one pass bounded to `max` counted entries.
+///
+/// Blocking: call it off the async runtime. Fresh regular files cost a stat and stay outside
+/// the bound. Each expired entry is re-checked and removed under the same lock shard the
+/// marker writers hold, in batches of 64 per lock hold.
+pub fn prune(directory: &Path, cutoff: f64, max: usize) -> DirectoryPruneResult {
     let mut result = DirectoryPruneResult::default();
     let Ok(entries) = fs::read_dir(directory) else {
         return result;

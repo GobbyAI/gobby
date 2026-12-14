@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import gobby
 from gobby.cli import daemon_start
 
 
@@ -21,6 +22,7 @@ def test_direct_start_drops_agent_identity(monkeypatch: pytest.MonkeyPatch, tmp_
     }
     for name, value in identity.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setenv("GOBBY_PACKAGE_WEB_DIR", "/inherited")
     popen = MagicMock(side_effect=OSError("probe"))
     monkeypatch.setattr("gobby.cli.daemon_start.subprocess.Popen", popen)
     monkeypatch.setattr(daemon_start, "resolved_log_path", lambda *_args: tmp_path / "runtime.log")
@@ -50,3 +52,4 @@ def test_direct_start_drops_agent_identity(monkeypatch: pytest.MonkeyPatch, tmp_
     env = popen.call_args.kwargs["env"]
     assert not identity.keys() & env.keys()
     assert env["GOBBY_HOME"] == str(tmp_path / "home")
+    assert env["GOBBY_PACKAGE_WEB_DIR"] == str(Path(gobby.__file__).parent / "ui" / "web")

@@ -15,7 +15,7 @@ mod transaction;
 pub use fence::FenceCapture;
 pub use row::{FromRow, RowError};
 pub use session::DedicatedSession;
-pub use transaction::{LockTarget, Transaction, TransactionError};
+pub use transaction::{LockTarget, Savepoint, Transaction, TransactionError};
 
 use std::sync::Arc;
 #[cfg(test)]

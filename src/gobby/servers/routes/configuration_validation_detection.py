@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ValidationError
+from pydantic_core import to_json
 
 from gobby.config.validation_detection import (
     ValidationDetectionConfig,
@@ -38,7 +39,11 @@ def register_validation_detection_routes(
         """Preview validation command detection for editable config."""
         if request.config is not None:
             try:
-                detection_config = ValidationDetectionConfig.model_validate(request.config)
+                # Validate as config PATCH does: strict JSON semantics, so a
+                # value PATCH refuses ("false" for a bool) never previews.
+                detection_config = ValidationDetectionConfig.model_validate_json(
+                    to_json(request.config), strict=True
+                )
             except ValidationError as exc:
                 raise HTTPException(400, str(exc)) from exc
         else:

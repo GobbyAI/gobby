@@ -18,6 +18,7 @@ def resolve_task_id_for_mcp(
 
     Supports multiple reference formats:
       - #N: Project-scoped seq_num (e.g., #1, #47) - requires project_id
+      - <project>#N: Seq_num qualified by the scoped project's name - requires project_id
       - N: Bare numeric seq_num (e.g., 1, 47) - requires project_id
       - 1.2.3: Path cache format - requires project_id
       - UUID: Direct UUID lookup (validated to exist)
@@ -40,8 +41,8 @@ def resolve_task_id_for_mcp(
         ctx = get_project_context()
         project_id = ctx.get("id") if ctx else None
 
-    # Check for #N format or path format (requires project_id)
-    if project_id and (task_id.startswith("#") or _is_path_format(task_id)):
+    # Sharp sequence and path formats require project scope.
+    if project_id and ("#" in task_id or _is_path_format(task_id)):
         return task_manager.resolve_task_reference(task_id, project_id)
 
     # Check for bare numeric string (seq_num without #)

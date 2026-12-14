@@ -10,6 +10,9 @@ mod bootstrap_mode;
 #[path = "bootstrap_run_modes.rs"]
 mod bootstrap_run_modes;
 
+#[path = "child_layout.rs"]
+mod child_layout;
+
 #[path = "domain_error.rs"]
 mod domain_error;
 
@@ -22,6 +25,9 @@ mod domain_error_internal;
 #[cfg(feature = "route-family")]
 #[path = "domain_error_python.rs"]
 mod domain_error_python;
+
+#[path = "json_depth.rs"]
+mod json_depth;
 
 #[path = "json_dumps.rs"]
 mod json_dumps;
@@ -47,6 +53,9 @@ mod route_claims;
 #[cfg(feature = "postgres-pool")]
 #[path = "session_variables.rs"]
 mod session_variables;
+
+#[path = "terminal_output.rs"]
+mod terminal_output;
 
 #[path = "tool_error_text_vectors.rs"]
 mod tool_error_text_vectors;

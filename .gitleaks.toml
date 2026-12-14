@@ -16,3 +16,8 @@ paths = [
   # SHA-256 digests of the frozen v2 contract corpus files, keyed by file name.
   '''^tests/contracts/http/v2_digests\.json$''',
 ]
+regexes = [
+  # The endpoint probe corpus's synthetic API key (generate_endpoint_probe_corpus.py). It is
+  # distinctive on purpose, so suites can look for any eight characters of it in an outcome.
+  '''sk-Q7vX2mK9pL4tR8wZ''',
+]

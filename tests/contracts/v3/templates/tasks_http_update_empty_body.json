@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_update_empty_body",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/a42f0522-f299-5fa1-86aa-62b271360001",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "a42f0522-f299-5fa1-86aa-62b27136e463"},
+    "body": {}
+  },
+  "seed": [
+    {"project":{}},
+    {"sql":"tasks_http_update_empty_body.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "description", "parent_task_id", "path_cache", "state_bucket", "closed_reason", "updated_at"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

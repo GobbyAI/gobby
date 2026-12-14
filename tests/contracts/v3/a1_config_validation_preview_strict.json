@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_validation_preview_strict",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7d354d301c700836703aca12f57b44f9c8df0e0c"
+  ],
+  "ledger_key": "HTTP POST /api/config/validation-detection/preview",
+  "request": {
+    "method": "POST",
+    "path": "/api/config/validation-detection/preview",
+    "query": {},
+    "headers": {},
+    "body": {
+      "command": "echo synthetic",
+      "config": {
+        "enabled": "false"
+      }
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "1 validation error for ValidationDetectionConfig\nenabled\n  Input should be a valid boolean [type=bool_type, input_value='false', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.12/v/bool_type"
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

@@ -4,16 +4,15 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use serde_json::{Map, Value, json};
-use tokio_postgres::{Client, Error, Transaction};
 use uuid::Uuid;
 
 use crate::agent_model::python::strip;
 use crate::yaml;
 
 use super::python_value::{value_repr, values_equal};
-use super::revisions::database_error;
+use super::revisions::{RegistryWriteError, pool_database_error};
 
 const PROMPTS_ROOT: &str = "prompts";
 
@@ -36,6 +35,13 @@ pub struct PromptSyncReport {
 
 /// Publish a complete scan of the existing bundled prompt directory.
 pub async fn sync_bundled_prompts(pool: &Pool, files: &[PromptFile<'_>]) -> PromptSyncReport {
+    FenceCapture::current()
+        .unwrap_or_else(|| pool.capture_fence())
+        .scope(sync_prompts(pool, files))
+        .await
+}
+
+async fn sync_prompts(pool: &Pool, files: &[PromptFile<'_>]) -> PromptSyncReport {
     let mut report = PromptSyncReport::default();
     let mut candidates: Vec<_> = files
         .iter()
@@ -48,18 +54,9 @@ pub async fn sync_bundled_prompts(pool: &Pool, files: &[PromptFile<'_>]) -> Prom
         })
         .collect();
     candidates.sort_by_key(|(path, _)| *path);
-    let mut client = match pool.get().await {
-        Ok(client) => client,
-        Err(error) => {
-            report
-                .errors
-                .push(format!("Failed to open prompt registry: {error}"));
-            return report;
-        }
-    };
     let mut on_disk = Vec::with_capacity(candidates.len());
     for (relative, file) in candidates {
-        match sync_file(&mut client, relative, file).await {
+        match sync_file(pool, relative, file).await {
             Ok((name, publication)) => {
                 on_disk.push(name);
                 match publication {
@@ -75,18 +72,21 @@ pub async fn sync_bundled_prompts(pool: &Pool, files: &[PromptFile<'_>]) -> Prom
         }
     }
     if report.errors.is_empty() {
-        match client
-            .execute(
-                "DELETE FROM prompts WHERE scope = 'bundled' AND project_id IS NULL
-             AND NOT (name = ANY($1::text[]))",
-                &[&on_disk],
-            )
+        match pool
+            .transaction(None, async |txn| {
+                txn.execute(
+                    "DELETE FROM prompts WHERE scope = 'bundled' AND project_id IS NULL
+                 AND NOT (name = ANY($1::text[]))",
+                    &[&on_disk],
+                )
+                .await
+            })
             .await
         {
             Ok(count) => report.orphaned = usize::try_from(count).expect("row count fits usize"),
             Err(error) => report.errors.push(format!(
                 "Failed to retire prompts: {}",
-                database_error(&error)
+                pool_database_error(error)
             )),
         }
     }
@@ -109,7 +109,7 @@ struct Draft<'a> {
 }
 
 async fn sync_file(
-    client: &mut Client,
+    pool: &Pool,
     relative: &Path,
     file: &PromptFile<'_>,
 ) -> Result<(String, Publication), String> {
@@ -151,20 +151,15 @@ async fn sync_file(
         content: strip(body),
         source_path,
     };
-    let txn = client
-        .transaction()
+    let publication = pool
+        .transaction(None, async |txn| {
+            publish(txn, &draft)
+                .await
+                .map_err(RegistryWriteError::Report)
+        })
         .await
-        .map_err(|error| database_error(&error))?;
-    match publish(&txn, &draft).await {
-        Ok(publication) => {
-            txn.commit().await.map_err(|error| database_error(&error))?;
-            Ok((name, publication))
-        }
-        Err(error) => {
-            let _ = txn.rollback().await;
-            Err(error)
-        }
-    }
+        .map_err(RegistryWriteError::message)?;
+    Ok((name, publication))
 }
 
 fn split_frontmatter(contents: &str) -> Result<(Map<String, Value>, &str), String> {
@@ -272,7 +267,7 @@ async fn publish(txn: &Transaction<'_>, draft: &Draft<'_>) -> Result<Publication
             &[&draft.name],
         )
         .await
-        .map_err(|error| database_error(&error))?;
+        .map_err(pool_database_error)?;
     let variables = (!draft.variables.is_null()).then(|| draft.variables.to_string());
     if let Some(row) = existing {
         let old_variables: Value = row
@@ -294,7 +289,7 @@ async fn publish(txn: &Transaction<'_>, draft: &Draft<'_>) -> Result<Publication
              WHERE id = $1::text::uuid AND scope = 'bundled' AND project_id IS NULL",
             &[&row.get::<_, &str>(0), &description, &draft.content,
               &draft.version, &variables, &draft.source_path],
-        ).await.map_err(|error| database_error(&error))?;
+        ).await.map_err(pool_database_error)?;
         return Ok(Publication::Updated);
     }
     let namespace = Uuid::new_v5(&Uuid::NAMESPACE_URL, b"gobby:prompts");
@@ -320,7 +315,7 @@ async fn publish(txn: &Transaction<'_>, draft: &Draft<'_>) -> Result<Publication
             ],
         )
         .await
-        .map_err(|error| publication_error(draft.name, &error))?;
+        .map_err(|error| publication_error(draft.name, error))?;
     if written == 0 {
         txn.execute(
             "INSERT INTO prompts (id, name, description, content, version, variables, source_path)
@@ -335,7 +330,7 @@ async fn publish(txn: &Transaction<'_>, draft: &Draft<'_>) -> Result<Publication
             ],
         )
         .await
-        .map_err(|error| publication_error(draft.name, &error))?;
+        .map_err(|error| publication_error(draft.name, error))?;
     }
     Ok(Publication::Created)
 }
@@ -372,7 +367,7 @@ async fn database_description(
             let row = txn
                 .query_one(&sql, &[&record])
                 .await
-                .map_err(|error| database_error(&error))?;
+                .map_err(pool_database_error)?;
             Ok(row.get(0))
         }
         Value::Number(number) if number.is_f64() => {
@@ -382,7 +377,7 @@ async fn database_description(
                     &[&number.to_string()],
                 )
                 .await
-                .map_err(|error| database_error(&error))?;
+                .map_err(pool_database_error)?;
             Ok(row.get(0))
         }
         Value::Object(_) => Err(DESCRIPTION_MAPPING_ERROR.to_owned()),
@@ -412,11 +407,12 @@ fn description_kinds(value: &Value, kinds: &mut BTreeSet<&'static str>) {
     kinds.insert(kind);
 }
 
-fn publication_error(name: &str, error: &Error) -> String {
-    if error.as_db_error().and_then(|error| error.constraint())
-        == Some("idx_prompts_name_scope_project")
+fn publication_error(name: &str, error: TransactionError) -> String {
+    if let TransactionError::Server(error) = &error
+        && error.as_db_error().and_then(|error| error.constraint())
+            == Some("idx_prompts_name_scope_project")
     {
         return format!("Prompt '{name}' already exists with scope='bundled'");
     }
-    database_error(error)
+    pool_database_error(error)
 }

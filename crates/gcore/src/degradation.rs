@@ -105,6 +105,71 @@ pub fn redact_database_url(database_url: &str) -> String {
     printable_postgres_uri(database_url.trim()).unwrap_or_else(|| REDACTED_DATABASE_URL.into())
 }
 
+/// Secret patterns of `src/gobby/utils/terminal_output.py`, in Python's order: specific
+/// secrets first, then generic key/value assignments. The home rewrite runs after them.
+static TERMINAL_SECRET_PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+    std::sync::LazyLock::new(|| {
+        [
+            // OpenAI / Anthropic style keys: sk-..., sk-proj-..., sk-ant-...
+            (r"sk-[A-Za-z0-9][A-Za-z0-9_-]{15,}", "sk-<redacted>"),
+            // GitHub tokens: ghp_, gho_, ghu_, ghs_, ghr_, github_pat_
+            (
+                r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{22,})",
+                "gh<redacted-token>",
+            ),
+            // AWS access key IDs
+            (r"\bAKIA[0-9A-Z]{16}\b", "AKIA<redacted>"),
+            // Bearer / Authorization tokens
+            (r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]{16,}", "${1} <redacted>"),
+            // Credentials embedded in URLs, such as postgresql://user:pass@host
+            (
+                r"(?i)\b([a-z][a-z0-9+.-]*://[^:/\s@]+:)[^@\s]+(@)",
+                "${1}<redacted>${2}",
+            ),
+            // Secret-bearing key/value assignments, quoted JSON keys and prefixed keys
+            // included. A quoted value is replaced whole (escaped quotes included, an
+            // unterminated one runs to the end of the line); a bare value runs to
+            // whitespace or a quote.
+            (
+                concat!(
+                    r"(?i)\b([a-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd))",
+                    r#"(["']?\s*[:=]\s*)"#,
+                    r#"("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|[^\s"']+)"#,
+                ),
+                "${1}${2}<redacted>",
+            ),
+        ]
+        .into_iter()
+        .map(|(pattern, replacement)| {
+            let compiled = regex::Regex::new(pattern)
+                .unwrap_or_else(|error| panic!("terminal secret pattern {pattern}: {error}"));
+            (compiled, replacement)
+        })
+        .collect()
+    });
+
+/// Scrubs secrets and the operator home path from captured terminal output
+/// (`src/gobby/utils/terminal_output.py::redact_terminal_output`, D124).
+pub fn redact_terminal_output(text: &str) -> String {
+    redact_terminal_output_with_home(text, dirs::home_dir().as_deref())
+}
+
+/// [`redact_terminal_output`] with the home directory supplied by the caller. A missing or
+/// root home skips the home rewrite, as Python's guard does.
+pub fn redact_terminal_output_with_home(text: &str, home: Option<&std::path::Path>) -> String {
+    let mut redacted = text.to_owned();
+    for (pattern, replacement) in TERMINAL_SECRET_PATTERNS.iter() {
+        if let std::borrow::Cow::Owned(replaced) = pattern.replace_all(&redacted, *replacement) {
+            redacted = replaced;
+        }
+    }
+    let home = home.and_then(std::path::Path::to_str).unwrap_or_default();
+    if !home.is_empty() && home != "/" && redacted.contains(home) {
+        redacted = redacted.replace(home, "~");
+    }
+    redacted
+}
+
 fn printable_postgres_uri(uri: &str) -> Option<String> {
     let (scheme, rest) = uri.split_once("://")?;
     let postgres = ["postgres", "postgresql"].contains(&scheme.to_ascii_lowercase().as_str());

@@ -574,6 +574,20 @@ async def test_call_of_a_function_outside_pg_catalog_is_refused_in_every_form(
     assert result["error_code"] == "query_refused"
 
 
+async def test_placeholder_cannot_hide_a_call_from_the_name_gate(
+    registry: InternalToolRegistry, run_text_schema: str
+) -> None:
+    """The gate judges the bound text too: `$%s$` becomes `$$1$`, which opens a dollar quote."""
+    result = await _run(
+        registry,
+        sql=f"SELECT $%s$ ' $$ || {run_text_schema}.run_text('SELECT 1') AS v",
+        params=[1],
+    )
+
+    assert result["success"] is False, result
+    assert result["error_code"] == "query_refused", result
+
+
 # A column reached through a dot whose name matches a function outside pg_catalog. Attribute
 # notation can call that function, and the gate cannot tell the two apart statically.
 DOTTED_COLLISION_SHAPES = {
