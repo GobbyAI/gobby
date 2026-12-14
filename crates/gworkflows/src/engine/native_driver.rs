@@ -27,6 +27,7 @@ use super::pass::{
     Outcome, PassDriver, PassInput, PassOutcome,
 };
 use super::tool_class::ToolClassPolicy;
+use super::{CleanLedgerRelease, FactReads};
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
 use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
@@ -66,6 +67,26 @@ pub struct LifecycleContext<'a> {
     pub config: RuleConfig,
 }
 
+/// The host half of the before-tool ownership facts, bound to one admitted delivery.
+pub struct OwnershipHost<'a> {
+    pub reads: &'a dyn FactReads,
+    /// The checkout path git checks run against (hooks.py:491-497). None or empty computes
+    /// neither fact.
+    pub project_path: Option<String>,
+    /// `effective_tool_cwd(event.cwd, data)` (task_claim_state.py:25-42).
+    pub tool_cwd: Option<String>,
+}
+
+/// Why clean-ledger releases were not applied. Each is logged and the event continues, as
+/// Python passes over OperationalError and PoolTimeout (commit_guard.py:749-754).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseError {
+    /// The release transaction failed in the database.
+    Database,
+    /// The pool or the delivery deadline ran out before the release committed.
+    TimedOut,
+}
+
 /// One rule pass for exactly one trigger.
 pub trait PassRunner: Send {
     /// Read a merge HEAD from the admitted checkout for passive commit observation.
@@ -90,6 +111,20 @@ pub trait PassRunner: Send {
         _data: &Map<String, Value>,
         _variables: &Map<String, Value>,
     ) {
+    }
+
+    /// Lend the host half of the before-tool ownership facts (hooks.py:586-620). None leaves
+    /// both facts unknown.
+    fn ownership(&mut self) -> BoxFut<'_, Option<OwnershipHost<'_>>> {
+        Box::pin(async { None })
+    }
+
+    /// Apply the clean-ledger releases the ownership facts found (commit_guard.py:731-754).
+    fn release_clean_ledger<'a>(
+        &'a mut self,
+        _releases: &'a [CleanLedgerRelease],
+    ) -> BoxFut<'a, Result<(), ReleaseError>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn evaluate<'a>(
