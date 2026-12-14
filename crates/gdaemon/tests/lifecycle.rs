@@ -848,7 +848,7 @@ async fn pre_spawn_stop_marker_and_shutdown_in_backoff_do_not_respawn() -> Resul
         let raw=serde_json::to_vec(&json!({"intent":"stop","timestamp":now,"sender_pid":1}))?;
         fs::write(&marker,&raw)?;
         let script="import os,pathlib; (pathlib.Path(os.environ['GOBBY_HOME'])/'starts').write_text('x'); raise SystemExit(1)";
-        let mut supervisor=db.supervisor(home.path(),script).await?;
+        let mut supervisor=db.supervisor_for_mode(home.path(),script,RunnerMode::Rust,|_| {}).await?;
         let mut state=supervisor.subscribe();
         let (tx,rx)=watch::channel(false);
         let task=tokio::spawn(async move {supervisor.run(rx).await});
@@ -885,20 +885,46 @@ while True: time.sleep(.01)
 async fn shutdown_sends_term_then_bounded_kill() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
-        let mut supervisor = db.supervisor(home.path(), IGNORE_TERM).await?;
+        fs::write(
+            home.path().join("fixture.json"),
+            r#"{"on_sigterm":"ignore","linger_after_eof":true}"#,
+        )?;
+        let mut supervisor = db
+            .marked_supervisor_with(
+                home.path(),
+                "import stop_worker\nstop_worker.main()",
+                |_| {},
+            )
+            .await?;
+        let worker = supervisor.worker_ops();
         let (tx, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
-        let pid: i32 = wait_for_file(&home.path().join("ready")).await?.parse()?;
+        timeout(Duration::from_secs(60), async {
+            while worker.current().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("waiting for the marked worker before shutdown")?;
+        let pid: i32 = fs::read_to_string(home.path().join("fixture-booted"))?.parse()?;
         let started = Instant::now();
         tx.send(true)?;
+        // The marked worker ignores TERM and EOF, so Rust waits its full native drain budget.
         assert_eq!(
-            timeout(Duration::from_secs(10), task).await???,
+            timeout(budget::ESCALATION + Duration::from_secs(2), task).await???,
             SupervisorExit::Stopped
         );
-        assert!(started.elapsed() >= Duration::from_millis(90));
-        assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(fs::read_to_string(home.path().join("term"))?, "TERM");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= budget::WORKER_WAIT,
+            "reaped too early: {elapsed:?}"
+        );
+        assert!(elapsed < budget::ESCALATION, "reaped too late: {elapsed:?}");
+        let signals = fs::read_to_string(home.path().join("sigterm.jsonl"))?;
+        let received: serde_json::Value =
+            serde_json::from_str(signals.lines().next().context("missing SIGTERM record")?)?;
+        assert_eq!(received["pid"], pid);
         // SAFETY: signal zero only probes the already reaped isolated child.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(
