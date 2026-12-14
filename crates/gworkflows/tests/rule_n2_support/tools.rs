@@ -213,6 +213,39 @@ fn composed_tool_fields_use_d18_uv_scope_on_recorded_checkouts() {
     assert_composed_d18_scope_verdicts(&[UV_LOCK_VECTOR, "known-bad-vector-857c833813e4"], false);
 }
 
+#[test]
+fn composed_uv_redirects_keep_mutation_scope_unknown() {
+    let run = require_tool_handler("tool_fields_and_outcomes");
+    let oracle = crate::normalization_oracle();
+    let mut vector = oracle["vectors"]
+        .as_array()
+        .expect("normalizer vectors")
+        .iter()
+        .find(|row| row["id"] == UV_LOCK_VECTOR)
+        .expect("lock fixture")
+        .clone();
+    let project = "[project]\nname = 'fixture'\nversion = '0.1.0'\n";
+    vector["setup"]["files"]["pyproject.toml"] = json!(project);
+    vector["setup"]["files"]["sub/pyproject.toml"] = json!(project);
+    vector["setup"]["files"]["sub/script.py"] = json!("# /// script\n# dependencies = []\n# ///\n");
+    for command in [
+        "uv lock --script sub/script.py",
+        "uv sync --directory sub",
+        "UV_PROJECT_ENVIRONMENT=../other uv sync",
+    ] {
+        vector["input"]["args"][0]["tool_input"]["command"] = json!(command);
+        let result = run(&vector);
+        assert_eq!(
+            result["value"]["canonical_repo_mutation"], true,
+            "{command}"
+        );
+        assert_eq!(
+            result["value"]["canonical_repo_mutation_scope_unknown"], true,
+            "{command}"
+        );
+    }
+}
+
 const UV_LOCK_VECTOR: &str = "known-bad-vector-4ceb0723b8f9";
 
 fn assert_composed_d18_scope_verdicts(ids: &[&str], standalone_project: bool) {
