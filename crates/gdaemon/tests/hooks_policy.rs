@@ -835,7 +835,6 @@ fn seams() -> PolicySeams {
         observer_reads: Arc::new(NoObserverReads),
         registrations: Arc::new(NoRegistrations),
         helpers: Arc::new(NoHelpers),
-        definitions: Arc::new(|| Box::new(NoDefinitions)),
         runs: Arc::new(NoRuns),
         pending_tool_contexts: Arc::new(NotPending),
     }
@@ -1006,25 +1005,6 @@ impl HelperHost for NoHelpers {
 
     fn call<'a>(&'a self, _: HelperContext<'a>, _: &'a str, _: Args) -> HelperFuture<'a> {
         Box::pin(async { Err(HelperError::Seam) })
-    }
-}
-
-struct NoDefinitions;
-
-impl AgentDefinitions for NoDefinitions {
-    fn session_definition<'a>(
-        &'a mut self,
-        _: &'a str,
-    ) -> QueryFuture<'a, Option<DefinitionRecord>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn named_definition<'a>(
-        &'a mut self,
-        _: &'a str,
-        _: Option<&'a str>,
-    ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
-        Box::pin(async { Ok(None) })
     }
 }
 
