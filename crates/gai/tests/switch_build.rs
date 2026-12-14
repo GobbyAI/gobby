@@ -119,19 +119,97 @@ impl DisposableQdrant {
                 "-c",
                 r#"
 import json
+import os
 import sys
+from threading import Lock
+from urllib.parse import quote, unquote, urlsplit
+
+import httpx
+
 from tests.contracts.catalog.fakes.qdrant import QdrantContainer, HoldableProxy, docker_precondition
 
-precondition = docker_precondition()
-if not precondition.available:
-    raise RuntimeError(precondition.reason)
-with QdrantContainer(run_token=sys.argv[1]) as fixture:
-    with HoldableProxy(fixture.url) as proxy:
-        print(proxy.base_url, flush=True)
-        for line in sys.stdin:
-            if line.strip() != "trace":
-                raise ValueError("unknown fixture command")
-            print(json.dumps(proxy.forwarded()), flush=True)
+
+class TrackingProxy(HoldableProxy):
+    def __init__(self, upstream):
+        super().__init__(upstream)
+        self.collection_creates = set()
+        self.alias_creates = set()
+        self.names_lock = Lock()
+
+    def _forward(self, method, target, headers, body):
+        parts = urlsplit(target).path.split("/")
+        # Record before forwarding in case Qdrant applies a request whose response is lost.
+        with self.names_lock:
+            if method == "PUT" and len(parts) == 3 and parts[1] == "collections":
+                self.collection_creates.add(unquote(parts[2]))
+            if method == "POST" and parts == ["", "collections", "aliases"]:
+                for action in json.loads(body)["actions"]:
+                    if "create_alias" in action:
+                        self.alias_creates.add(action["create_alias"]["alias_name"])
+        return super()._forward(method, target, headers, body)
+
+
+def result(client, method, path, **kwargs):
+    response = client.request(method, path, **kwargs)
+    response.raise_for_status()
+    return response.json()["result"]
+
+
+def inventory(client):
+    collections = {row["name"] for row in result(client, "GET", "/collections")["collections"]}
+    aliases = {row["alias_name"] for row in result(client, "GET", "/aliases")["aliases"]}
+    return collections, aliases
+
+
+def require_empty(client):
+    collections, aliases = inventory(client)
+    if collections or aliases:
+        raise RuntimeError(
+            f"reserved Qdrant test service is not empty: {sorted(collections)=}, {sorted(aliases)=}"
+        )
+
+
+def cleanup(client, proxy):
+    collections, aliases = inventory(client)
+    if aliases - proxy.alias_creates:
+        raise RuntimeError("unexpected alias on reserved Qdrant test service; cleanup stopped")
+    if aliases:
+        result(
+            client, "POST", "/collections/aliases",
+            json={"actions": [{"delete_alias": {"alias_name": name}} for name in sorted(aliases)]},
+        )
+    for name in sorted(collections & proxy.collection_creates):
+        result(client, "DELETE", f"/collections/{quote(name, safe='')}")
+    require_empty(client)
+
+
+def serve(proxy):
+    print(proxy.base_url, flush=True)
+    for line in sys.stdin:
+        if line.strip() != "trace":
+            raise ValueError("unknown fixture command")
+        print(json.dumps(proxy.forwarded()), flush=True)
+
+
+external = os.environ.get("GOBBY_SWITCH_TEST_QDRANT_URL")
+if external is None:
+    precondition = docker_precondition()
+    if not precondition.available:
+        raise RuntimeError(precondition.reason)
+    with QdrantContainer(run_token=sys.argv[1]) as fixture:
+        with HoldableProxy(fixture.url) as proxy:
+            serve(proxy)
+else:
+    if external != "http://127.0.0.1:26333":
+        raise RuntimeError("expected the reserved loopback Qdrant test service on port 26333")
+    with httpx.Client(base_url=external, trust_env=False, timeout=10.0) as client:
+        require_empty(client)
+        proxy = TrackingProxy(external)
+        try:
+            with proxy:
+                serve(proxy)
+        finally:
+            cleanup(client, proxy)
 "#,
             ])
             .arg(uuid::Uuid::new_v4().simple().to_string())
@@ -964,7 +1042,7 @@ fn flip_promotes_after_one_alias_commit_before_sql_completion() {
 
 #[test]
 fn resume_after_completion_crash_finishes_pending_gc() {
-    if let Some((resumed, proof)) = resume_post_completion(SwitchPhase::Gc) {
+    if let Some((resumed, proof)) = resume_post_completion(SwitchPhase::Gc, false) {
         assert_eq!(
             resumed, proof,
             "resuming GC preserves the durable completion"
@@ -974,7 +1052,7 @@ fn resume_after_completion_crash_finishes_pending_gc() {
 
 #[test]
 fn resume_active_without_binding_finishes_pending_gc() {
-    if let Some((resumed, proof)) = resume_post_completion(SwitchPhase::Active) {
+    if let Some((resumed, proof)) = resume_post_completion(SwitchPhase::Active, false) {
         assert_eq!(
             resumed, proof,
             "resuming Active preserves the durable completion"
@@ -982,8 +1060,18 @@ fn resume_active_without_binding_finishes_pending_gc() {
     }
 }
 
+#[test]
+fn resume_gc_repairs_a_missing_receipt_for_the_current_generation() {
+    if let Some((mut resumed, previous)) = resume_post_completion(SwitchPhase::Gc, true) {
+        assert!(resumed.committed_revision > previous.committed_revision);
+        resumed.committed_revision = previous.committed_revision;
+        assert_eq!(resumed, previous);
+    }
+}
+
 fn resume_post_completion(
     phase: SwitchPhase,
+    remove_receipt: bool,
 ) -> Option<(CompletedSwitchRecord, CompletedSwitchRecord)> {
     let db = TestDb::new()?;
     let qdrant = DisposableQdrant::new();
@@ -1012,6 +1100,19 @@ fn resume_post_completion(
     // Reproduce an ordinary interrupted cleanup: one retired collection was
     // already removed after the completion transaction, the second remains.
     qdrant::delete_collection(&qdrant.config, &staged.old_physical_names["memories"]).unwrap();
+    if remove_receipt {
+        runtime.block_on(async {
+            db.pool
+                .transaction(None, async |transaction| {
+                    transaction
+                        .execute("DELETE FROM config_store WHERE key = $1", &[&COMPLETED])
+                        .await?;
+                    Ok::<(), EmbeddingGenerationError>(())
+                })
+                .await
+                .unwrap();
+        });
+    }
     if phase == SwitchPhase::Active {
         runtime.block_on(async {
             let revision = EmbeddingGenerationSnapshot::read(&db.pool)

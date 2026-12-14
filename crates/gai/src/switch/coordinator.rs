@@ -55,6 +55,16 @@ impl SwitchControl {
         self.0.send_modify(|state| state.flipping = true);
     }
 
+    pub(super) fn try_begin_flipping(&self) -> bool {
+        self.0.send_if_modified(|state| {
+            if state.abort_requested {
+                return false;
+            }
+            state.flipping = true;
+            true
+        })
+    }
+
     pub async fn abort_requested(&self) {
         let mut receiver = self.0.subscribe();
         drop(

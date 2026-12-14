@@ -3,7 +3,8 @@
 use gobby_core::{
     config::embedding_keys::{AI_API_BASE, AI_DIM, AI_MODEL, AI_QUERY_PREFIX},
     embedding_generation::{
-        CompletedSwitchRecord, EmbeddingGenerationError, SwitchJournal, SwitchPhase,
+        CompletedSwitchRecord, EmbeddingGenerationError, EmbeddingGenerationSnapshot,
+        SwitchJournal, SwitchPhase,
     },
     postgres_pool::{Pool, Transaction, TransactionError},
 };
@@ -139,6 +140,58 @@ impl<'a> EmbeddingSwitchJournal<'a> {
                 )
                 .await?;
                 Ok(proof)
+            })
+            .await
+    }
+
+    /// Reconstruct a missing or malformed receipt without changing structural values.
+    pub async fn repair_completed_switch(
+        &self,
+        expected_revision: i64,
+        journal: &SwitchJournal,
+    ) -> Result<(), EmbeddingSwitchError> {
+        if !matches!(journal.phase, SwitchPhase::Active | SwitchPhase::Gc) {
+            return Err(EmbeddingSwitchError::SwitchJournalConflict);
+        }
+        let snapshot = EmbeddingGenerationSnapshot::read(self.pool).await?;
+        if snapshot.revision != expected_revision
+            || snapshot
+                .rows
+                .iter()
+                .find(|row| row.key == COMPLETED)
+                .is_some_and(|row| {
+                    serde_json::from_value::<CompletedSwitchRecord>(row.value.clone()).is_ok()
+                })
+        {
+            return Err(EmbeddingSwitchError::SwitchJournalConflict);
+        }
+        let mut completed_journal = journal.clone();
+        completed_journal.phase = SwitchPhase::Flipping;
+        let mut proof = completed_journal.completion_record(expected_revision)?;
+        snapshot.validate_completion_values(&proof)?;
+        proof.committed_revision += 1;
+        self.pool
+            .transaction(None, async |tx| {
+                let stored = self
+                    .locked_journal(tx, expected_revision, Some(&journal.run_id))
+                    .await?;
+                if stored.as_ref() != Some(journal) {
+                    return Err(EmbeddingSwitchError::SwitchJournalConflict);
+                }
+                let patch = ConfigPatch {
+                    values: vec![(COMPLETED.to_owned(), encode(&proof)?)],
+                    unset: Default::default(),
+                    secrets: Vec::new(),
+                };
+                config_write::commit_switch_in(
+                    tx,
+                    self.secrets,
+                    &journal.run_id,
+                    &patch,
+                    expected_revision,
+                )
+                .await?;
+                Ok(())
             })
             .await
     }

@@ -1,11 +1,9 @@
-use std::collections::BTreeMap;
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    CapturedEmbeddingConfig, EmbeddingGenerationError, EmbeddingGenerationSnapshot,
-    EmbeddingServingBinding, ProjectionSourceKind,
+    CapturedEmbeddingConfig, CompletedSwitchRecord, EmbeddingGenerationError,
+    EmbeddingGenerationSnapshot, EmbeddingServingBinding, ProjectionSourceKind,
 };
 use crate::config::{
     CapturedConfig, CapturedConfigRow, EffectiveValue, classify_effective_values,
@@ -54,44 +52,40 @@ impl EmbeddingGenerationSnapshot {
         }
         Ok(())
     }
-}
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Completion {
-    run_id: String,
-    committed_revision: i64,
-    physical_names: BTreeMap<String, String>,
-    #[serde(rename = "old_physical_names")]
-    _old_physical_names: BTreeMap<String, String>,
-    caught_up_watermark: i64,
-    catalog_key: String,
-    target_dim: u32,
-    target_model: String,
-    target_query_prefix: Value,
-    target_api_base: Value,
-}
-
-impl Completion {
-    fn read(
-        snapshot: &EmbeddingGenerationSnapshot,
-    ) -> Result<Option<Self>, EmbeddingGenerationError> {
+    /// Read the receipt and verify it against the captured structural settings.
+    pub fn verified_completion(
+        &self,
+    ) -> Result<Option<CompletedSwitchRecord>, EmbeddingGenerationError> {
         use EmbeddingGenerationError::InvalidCompletion;
 
-        let Some(row) = snapshot.rows.iter().find(|row| row.key == COMPLETED_KEY) else {
+        self.validate()?;
+        let Some(row) = self.rows.iter().find(|row| row.key == COMPLETED_KEY) else {
             return Ok(None);
         };
-        let proof = Self::deserialize(&row.value).map_err(|_| InvalidCompletion)?;
+        let proof =
+            CompletedSwitchRecord::deserialize(&row.value).map_err(|_| InvalidCompletion)?;
+        if row.revision > proof.committed_revision {
+            return Err(InvalidCompletion);
+        }
+        self.validate_completion_values(&proof)?;
+        Ok(Some(proof))
+    }
+
+    /// Check a receipt's structural values without requiring the receipt row itself.
+    pub fn validate_completion_values(
+        &self,
+        proof: &CompletedSwitchRecord,
+    ) -> Result<(), EmbeddingGenerationError> {
+        use EmbeddingGenerationError::InvalidCompletion;
+
         if proof.committed_revision <= 0
-            || proof.committed_revision > snapshot.revision
-            || row.revision > proof.committed_revision
+            || proof.committed_revision > self.revision
             || proof.run_id.is_empty()
             || proof.target_dim == 0
             || proof.target_model.is_empty()
             || proof.catalog_key.is_empty()
             || proof.caught_up_watermark < 0
-            || !nullable_string(&proof.target_api_base)
-            || !nullable_string(&proof.target_query_prefix)
         {
             return Err(InvalidCompletion);
         }
@@ -100,13 +94,13 @@ impl Completion {
             (AI_MODEL, json!(proof.target_model)),
             (AI_DIM, json!(proof.target_dim)),
             (CATALOG_KEY, json!(proof.catalog_key)),
-            (AI_QUERY_PREFIX, proof.target_query_prefix.clone()),
-            (AI_API_BASE, proof.target_api_base.clone()),
+            (AI_QUERY_PREFIX, json!(proof.target_query_prefix)),
+            (AI_API_BASE, json!(proof.target_api_base)),
         ];
         let keys = expected.each_ref().map(|(key, _)| *key);
         let captured = CapturedConfig {
-            revision: snapshot.revision,
-            rows: snapshot
+            revision: self.revision,
+            rows: self
                 .rows
                 .iter()
                 .filter(|row| keys.contains(&row.key.as_str()))
@@ -116,10 +110,10 @@ impl Completion {
                     is_secret: false,
                     revision: row.revision,
                 })
-                .chain(snapshot.excluded_rows.iter().cloned())
+                .chain(self.excluded_rows.iter().cloned())
                 .collect(),
         };
-        let effective = classify_effective_values(&captured, snapshot.revision, &keys)
+        let effective = classify_effective_values(&captured, self.revision, &keys)
             .map_err(|_| InvalidCompletion)?;
         for (key, value) in expected {
             match effective.get(key) {
@@ -131,19 +125,17 @@ impl Completion {
                 _ => return Err(InvalidCompletion),
             }
         }
-        Ok(Some(proof))
+        Ok(())
     }
+}
 
+impl CompletedSwitchRecord {
     fn collection(&self, kind: ProjectionSourceKind) -> Option<&str> {
         self.physical_names
             .get(kind.collection_key())
             .map(String::as_str)
             .filter(|name| !name.is_empty())
     }
-}
-
-fn nullable_string(value: &Value) -> bool {
-    value.is_null() || value.is_string()
 }
 
 fn normalized_base(base: &str) -> &str {
@@ -156,8 +148,7 @@ pub fn managed_projection_targets(
     kind: ProjectionSourceKind,
     primary: &str,
 ) -> Result<Vec<String>, EmbeddingGenerationError> {
-    snapshot.validate()?;
-    let completed = Completion::read(snapshot)?;
+    let completed = snapshot.verified_completion()?;
     let staged = physical_target(snapshot, JOURNAL_KEY, kind);
     let active = completed.as_ref().and_then(|proof| proof.collection(kind));
     Ok(ordered_targets(primary, [staged, active]))
@@ -214,7 +205,7 @@ pub fn serving_binding(
         return Err(EmbeddingGenerationError::InvalidSnapshot);
     }
 
-    let Some(proof) = Completion::read(snapshot)? else {
+    let Some(proof) = snapshot.verified_completion()? else {
         return Ok(EmbeddingServingBinding {
             config: captured.config,
             dim: captured.dim,
@@ -227,9 +218,9 @@ pub fn serving_binding(
 
     if captured.dim != proof.target_dim
         || captured.config.model != proof.target_model
-        || captured.config.query_prefix.as_deref() != proof.target_query_prefix.as_str()
+        || captured.config.query_prefix != proof.target_query_prefix
         || normalized_base(&captured.config.api_base)
-            != normalized_base(proof.target_api_base.as_str().unwrap_or_default())
+            != normalized_base(proof.target_api_base.as_deref().unwrap_or_default())
     {
         return Err(EmbeddingGenerationError::InvalidCompletion);
     }

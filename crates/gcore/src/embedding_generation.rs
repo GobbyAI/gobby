@@ -71,6 +71,7 @@ pub struct SwitchJournal {
 
 /// Completion proof written with the structural embedding configuration.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompletedSwitchRecord {
     pub run_id: String,
     pub committed_revision: i64,
@@ -80,7 +81,9 @@ pub struct CompletedSwitchRecord {
     pub catalog_key: String,
     pub target_dim: u32,
     pub target_model: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub target_query_prefix: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub target_api_base: Option<String>,
 }
 
