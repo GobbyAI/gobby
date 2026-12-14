@@ -311,5 +311,26 @@ fn grok_plan_filter_rechecks_final_effect_after_directive_page_ack() -> anyhow::
             plan_mode.then_some(&Value::Bool(true))
         );
     }
+    let component: PendingComponent = serde_json::from_value(json!({
+        "id": "prompt",
+        "text": format!("{DIRECTIVE}\n\nFinal payload."),
+        "parts": [["skill:fixture-plan-guide", DIRECTIVE], ["notes", "Final payload."]],
+        "plan_directive": DIRECTIVE,
+        "staged_effects": {"session_variables": {"plan_skill_directive_delivered": true}}
+    }))?;
+    let pages = super::super::paging::stage_component(
+        &component,
+        ADDITIONAL_CONTEXT_LIMIT,
+        split_context_piece,
+    )?;
+    let [directive_page, final_page] = pages.as_slice() else {
+        panic!("expected the directive and its final effect on separate pages");
+    };
+    assert_eq!(directive_page.text, DIRECTIVE);
+    assert_eq!(final_page.text, "Final payload.");
+    assert!(directive_page.staged_effects.is_empty());
+    assert_eq!(final_page.staged_effects, component.staged_effects);
+    assert_eq!(directive_page.plan_directive.as_deref(), Some(DIRECTIVE));
+    assert_eq!(final_page.plan_directive.as_deref(), Some(DIRECTIVE));
     Ok(())
 }

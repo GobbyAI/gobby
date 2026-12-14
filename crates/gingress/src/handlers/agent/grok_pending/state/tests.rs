@@ -29,6 +29,7 @@ fn item(id: &str, text: &str) -> PendingComponent {
         message_ids: Vec::new(),
         parts: vec![("context".to_owned(), text.to_owned())],
         staged_effects: Map::new(),
+        plan_directive: None,
     }
 }
 
