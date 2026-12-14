@@ -11,12 +11,17 @@ use super::{
 };
 use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
+use crate::lifecycle::ownership::{OwnerRow, OwnerSnapshot, OwnerTableError};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
-use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
+use crate::lifecycle::services::{
+    LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
+};
 use crate::startup::gate::StartGate;
 use crate::startup::progress::shared;
 use crate::startup::sequence::NativeContentSteps;
 use anyhow::{Context, Result, ensure};
+use gobby_core::family::FamilyContext;
+use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::write_fence::WriteFence;
 use gobby_terminals::write_api::TokenSlot;
 use std::{
@@ -277,6 +282,22 @@ impl BackendSupervisor {
     pub fn with_service_list(mut self, list: &'static [StartEntry]) -> Self {
         self.services = list;
         self
+    }
+
+    /// Resolves the table against the daemon's startup activation.
+    pub fn with_owner_table<S>(
+        self,
+        table: &[OwnerRow],
+        activation: &[ActivationEntry<S>],
+        ctx: &FamilyContext,
+    ) -> Result<Self, OwnerTableError> {
+        OwnerSnapshot::resolve(table, activation, ctx)?;
+        Ok(self)
+    }
+
+    /// The startup names sent in the worker's HTTP invocation.
+    pub fn lifespan_list(&self) -> &[LifespanEntry] {
+        LIFESPAN_START_ORDER
     }
 
     pub(crate) fn with_native_templates(mut self, templates: NativeContentSteps) -> Self {
