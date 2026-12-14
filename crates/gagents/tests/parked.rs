@@ -1,9 +1,12 @@
-//! The parked checks; the durable one against the schema.
+//! The parked checks and the stored run outcome; the durable reads against the schema.
 
 use std::cell::Cell;
 use std::time::Duration;
 
+use gobby_agents::completion_wait::DurableCompletion;
 use gobby_agents::parked::{has_active_agent_wait, parked_on_completion};
+use gobby_agents::run_outcome::get_run_outcome;
+use gobby_agents::runs::RunReadError;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -109,8 +112,148 @@ impl Fixture {
             })
     }
 
+    /// A run the parent started. An empty reason or metadata is stored as NULL.
+    fn seed_run(&self, run: Uuid, status: &str, reason: &str, metadata: &str) {
+        self.write(&format!(
+            "INSERT INTO agent_runs
+               (id, machine_id, parent_session_id, provider, prompt, status, terminal_reason,
+                resume_metadata_json) VALUES
+               ('{run}', '60000000-0000-0000-0000-000000000001', '{PARENT}', 'fixture', '',
+                '{status}', NULLIF('{reason}', ''), NULLIF('{metadata}', '')::jsonb);"
+        ));
+    }
+
+    fn outcomes(&self, runs: &[Uuid]) -> Vec<Result<DurableCompletion, RunReadError>> {
+        let pool = Pool::build(
+            self.database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-run-outcome".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("fixture pool");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fixture runtime")
+            .block_on(async {
+                let mut answers = Vec::new();
+                for run in runs {
+                    answers.push(get_run_outcome(&pool, *run).await);
+                }
+                answers
+            })
+    }
+
     fn teardown(self) {
         self.database.teardown().expect("remove isolated fixture");
+    }
+}
+
+/// The metadata of a daemon-stop original that a successor consumed.
+fn consumed_by(successor: &str) -> String {
+    format!(
+        r#"{{"daemon_stop_resume_consumed_at": "2026-01-01T00:00:00Z",
+            "daemon_stop_resume_consumed_by_run_id": "{successor}"}}"#
+    )
+}
+
+/// A wait on a consumed daemon-stop original follows the successor chain and settles on the run
+/// at its end, named in the result. A successor that cannot be found keeps the wait pending, and
+/// a cycle is a read error (`_follow_daemon_resume_chain`,
+/// `src/gobby/mcp_proxy/tools/agents_query_tools.py:117-135`).
+#[test]
+fn a_wait_follows_the_daemon_resume_chain() {
+    let fixture = Fixture::new();
+    let run = |id: u128| Uuid::from_u128(id);
+    // One hop to a successful successor.
+    fixture.seed_run(
+        run(401),
+        "cancelled",
+        "daemon_stop",
+        &consumed_by(&run(402).to_string()),
+    );
+    fixture.seed_run(run(402), "success", "", "");
+    // Two hops to a successor that exited early.
+    fixture.seed_run(
+        run(411),
+        "cancelled",
+        "daemon_stop",
+        &consumed_by(&run(412).to_string()),
+    );
+    fixture.seed_run(
+        run(412),
+        "cancelled",
+        "daemon_stop",
+        &consumed_by(&run(413).to_string()),
+    );
+    fixture.seed_run(run(413), "success", "early_exit", "");
+    // A successor still running.
+    fixture.seed_run(
+        run(421),
+        "cancelled",
+        "daemon_stop",
+        &consumed_by(&run(422).to_string()),
+    );
+    fixture.seed_run(run(422), "running", "", "");
+    // A successor with no row, and a pointer that names no run id.
+    fixture.seed_run(
+        run(431),
+        "cancelled",
+        "daemon_stop",
+        &consumed_by(&run(439).to_string()),
+    );
+    fixture.seed_run(
+        run(441),
+        "cancelled",
+        "daemon_stop",
+        &consumed_by("not-a-run"),
+    );
+    // A two-run cycle and a run naming itself.
+    fixture.seed_run(
+        run(451),
+        "cancelled",
+        "daemon_stop",
+        &consumed_by(&run(452).to_string()),
+    );
+    fixture.seed_run(
+        run(452),
+        "cancelled",
+        "daemon_stop",
+        &consumed_by(&run(451).to_string()),
+    );
+    fixture.seed_run(
+        run(461),
+        "cancelled",
+        "daemon_stop",
+        &consumed_by(&run(461).to_string()),
+    );
+    let starts = [401, 411, 421, 431, 441, 451, 461].map(run);
+    let answers = fixture.outcomes(&starts);
+    fixture.teardown();
+    let settled = |id: u128, status: &str| {
+        Some(DurableCompletion::Settled(
+            json!({"run_id": run(id).to_string(), "status": status}),
+        ))
+    };
+    let expected = [
+        settled(402, "success"),
+        settled(413, "incomplete"),
+        Some(DurableCompletion::Pending),
+        Some(DurableCompletion::Pending),
+        Some(DurableCompletion::Pending),
+        None,
+        None,
+    ];
+    for ((start, answer), expected) in starts.iter().zip(&answers).zip(expected) {
+        match expected {
+            Some(outcome) => assert_eq!(answer.as_ref().ok(), Some(&outcome), "{start}"),
+            None => assert!(
+                matches!(answer, Err(RunReadError::ResumeChain)),
+                "{start}: {answer:?}"
+            ),
+        }
     }
 }
 
