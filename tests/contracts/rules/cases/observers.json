@@ -1406,7 +1406,7 @@
           "consecutive_tool_blocks": 0,
           "context_compact_block_message": "",
           "context_compact_guidance_kind": "warn",
-          "context_compact_guidance_message": "Context is 210k tokens (warn 200k; block 256k). Prepare a concise structured handoff. This warning repeats every turn and at the configured tool-call cadence.",
+          "context_compact_guidance_message": "Context is 210k tokens (warn 200k; block 225k). Prepare a concise structured handoff. This warning repeats every turn and at the configured tool-call cadence.",
           "context_compact_mid_turn_pressure_band": "warn",
           "project": {
             "id": "{project}",
@@ -1544,7 +1544,7 @@
               "consecutive_tool_blocks": 0,
               "context_compact_block_message": "",
               "context_compact_guidance_kind": "warn",
-              "context_compact_guidance_message": "Context is 210k tokens (warn 200k; block 256k). Prepare a concise structured handoff. This warning repeats every turn and at the configured tool-call cadence.",
+              "context_compact_guidance_message": "Context is 210k tokens (warn 200k; block 225k). Prepare a concise structured handoff. This warning repeats every turn and at the configured tool-call cadence.",
               "context_compact_mid_turn_pressure_band": "warn",
               "project": {
                 "id": "{project}",

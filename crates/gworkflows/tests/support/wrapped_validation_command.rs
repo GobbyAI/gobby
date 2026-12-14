@@ -54,7 +54,8 @@ async fn evaluate(
     let mut reads = CheckoutReads::new(origin, root.to_str().unwrap(), &local, &mut node);
     let variables = Map::from_iter([("command".into(), command)]);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id,
         project_path: None,
         data: &Map::new(),
@@ -76,7 +77,7 @@ async fn evaluate(
         ]),
     );
     let outcome = driver
-        .evaluate(&Rows(vec![rule]), &input, &mut reads)
+        .evaluate(&Rows(vec![rule]), &input, &mut reads, None, None)
         .await
         .expect("rule fixture pass completes");
     assert!(host.0.into_inner().unwrap().is_empty());

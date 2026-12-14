@@ -44,7 +44,8 @@ use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement::{RunTermination, ToolRegistrations};
 use gobby_workflows::engine::lifecycle::{ProxyHooks, ProxyResult};
 use gobby_workflows::engine::observers::{
-    ContextConfig, ObserverRead, ObserverReads, SessionRow, TaskLink, TaskRow, VariableMutator,
+    ClaimRepair, ContextConfig, ObserverRead, ObserverReads, SessionRow, TaskLink, TaskRow,
+    VariableMutator,
 };
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
@@ -770,7 +771,12 @@ impl ObserverReads for NoObserverReads {
     fn is_ancestor<'a>(&'a self, _: Uuid, _: Uuid) -> BoxFut<'a, ObserverRead<bool>> {
         unread()
     }
-    fn claim_task<'a>(&'a self, _: &'a str, _: Uuid, _: bool) -> BoxFut<'a, ObserverRead<()>> {
+    fn claim_task<'a>(
+        &'a self,
+        _: &'a str,
+        _: Uuid,
+        _: Uuid,
+    ) -> BoxFut<'a, ObserverRead<ClaimRepair>> {
         unread()
     }
     fn link_task<'a>(&'a self, _: Uuid, _: &'a str, _: &'a str) -> BoxFut<'a, ObserverRead<()>> {

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use gobby_core::casefold::casefold;
 use gobby_core::postgres_pool::Pool;
 
 use super::coverage::ModelIdentity;
@@ -27,7 +28,7 @@ pub async fn resolve_context_window(
     provider: &str,
     model: &str,
 ) -> Option<i32> {
-    let alias_key = (provider.trim().to_lowercase(), model.trim().to_lowercase());
+    let alias_key = (casefold(provider.trim()), casefold(model.trim()));
     let target = aliases.get(&alias_key).map(|id| metadata_identity(id));
     let exact = metadata_identity(model);
     let client = pool.get().await.ok()?;

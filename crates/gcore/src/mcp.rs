@@ -70,12 +70,138 @@ pub enum ToolCaller {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherScope {
     /// No caller scope is bound: no request launched the work, or its caller binds none.
-    Unbound,
+    Unbound {
+        /// The verified run and step the work was invoked from, if any.
+        run_fact: Option<VerifiedRunFact>,
+    },
     /// The launching request bound a caller scope, with this user or with none.
     Bound {
         /// The bound user, or `None` when the scope is bound with no user.
         user_id: Option<String>,
+        /// The verified run and step the work was invoked from, if any.
+        run_fact: Option<VerifiedRunFact>,
     },
+}
+
+impl LauncherScope {
+    /// An unbound scope that carries no run fact.
+    pub fn unbound() -> Self {
+        Self::Unbound { run_fact: None }
+    }
+
+    /// A scope bound with `user_id`, or with no user, that carries no run fact.
+    pub fn bound(user_id: Option<String>) -> Self {
+        Self::Bound {
+            user_id,
+            run_fact: None,
+        }
+    }
+
+    /// The verified run fact this launch carries, on either variant.
+    pub fn run_fact(&self) -> Option<&VerifiedRunFact> {
+        match self {
+            Self::Unbound { run_fact } | Self::Bound { run_fact, .. } => run_fact.as_ref(),
+        }
+    }
+
+    /// This scope carrying `fact`.
+    #[must_use]
+    pub fn with_run_fact(mut self, fact: VerifiedRunFact) -> Self {
+        match &mut self {
+            Self::Unbound { run_fact } | Self::Bound { run_fact, .. } => *run_fact = Some(fact),
+        }
+        self
+    }
+}
+
+/// The verified run and step an in-process call was invoked from: the invoking pipeline
+/// execution, its persisted lineage, and the step row that issued the call. Only
+/// `admission::verify_run_fact` builds one, from the rows the hub holds in one read-only
+/// snapshot, so no argument, header or credential claim can supply it, and no code outside
+/// this crate can construct one:
+///
+/// ```compile_fail
+/// let _ = gobby_core::mcp::VerifiedRunFact {
+///     run_id: String::new(),
+///     parent_execution_id: None,
+///     root_execution_id: String::new(),
+///     project_id: String::new(),
+///     step_row_id: 0,
+///     step_id: String::new(),
+/// };
+/// ```
+///
+/// The type itself is public, so outside code reads a fact it was handed:
+///
+/// ```
+/// fn describe(fact: &gobby_core::mcp::VerifiedRunFact) -> (String, i64) {
+///     let _ = (fact.parent_execution_id(), fact.root_execution_id(), fact.project_id());
+///     (format!("{}:{}", fact.run_id(), fact.step_id()), fact.step_row_id())
+/// }
+/// ```
+///
+/// It has no other construction path: no `Default`, `Deserialize`, `From` or `TryFrom`, and
+/// no public function but `admission::verify_run_fact` returns one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRunFact {
+    run_id: String,
+    parent_execution_id: Option<String>,
+    root_execution_id: String,
+    project_id: String,
+    step_row_id: i64,
+    step_id: String,
+}
+
+impl VerifiedRunFact {
+    /// The fact `admission::verify_run_fact` read; nothing else in the crate calls this.
+    #[cfg(feature = "route-family")]
+    pub(crate) fn new(
+        run_id: String,
+        parent_execution_id: Option<String>,
+        root_execution_id: String,
+        project_id: String,
+        step_row_id: i64,
+        step_id: String,
+    ) -> Self {
+        Self {
+            run_id,
+            parent_execution_id,
+            root_execution_id,
+            project_id,
+            step_row_id,
+            step_id,
+        }
+    }
+
+    /// The invoking pipeline execution.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// The invoking execution's persisted immediate parent, if it has one.
+    pub fn parent_execution_id(&self) -> Option<&str> {
+        self.parent_execution_id.as_deref()
+    }
+
+    /// The execution its lineage reaches at a null parent.
+    pub fn root_execution_id(&self) -> &str {
+        &self.root_execution_id
+    }
+
+    /// The project of the invoking execution's row.
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    /// The persisted step execution row that issued the call.
+    pub fn step_row_id(&self) -> i64 {
+        self.step_row_id
+    }
+
+    /// The step's id in the pipeline definition.
+    pub fn step_id(&self) -> &str {
+        &self.step_id
+    }
 }
 
 /// The opaque authority of one verified invocation, carried to an in-process call. It
