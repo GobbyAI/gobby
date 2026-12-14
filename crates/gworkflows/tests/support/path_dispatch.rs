@@ -139,7 +139,8 @@ async fn run_pass(root: &Path, path_host: Option<&PathHost>, case: &Case) -> Pas
     let mut reads =
         CheckoutReads::new(EpochScope::Local, root.to_str().unwrap(), &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: None,
         project_path: None,
         data: &Map::new(),
@@ -161,7 +162,7 @@ async fn run_pass(root: &Path, path_host: Option<&PathHost>, case: &Case) -> Pas
         ]),
     );
     let outcome = driver
-        .evaluate(&Rows(vec![rule]), &input, &mut reads)
+        .evaluate(&Rows(vec![rule]), &input, &mut reads, None, None)
         .await
         .expect("path helper fixture pass completes");
     assert!(host.0.into_inner().unwrap().is_empty());

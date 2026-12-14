@@ -30,6 +30,10 @@ const OBSERVE: &str = "observe_context";
 mod path_dispatch;
 #[path = "support/projected_definition_pins.rs"]
 mod projected_definition_pins;
+#[path = "support/session_dispatch.rs"]
+mod session_dispatch;
+#[path = "support/task_dispatch.rs"]
+mod task_dispatch;
 #[path = "support/wrapped_validation_command.rs"]
 mod wrapped_validation_command;
 
@@ -117,7 +121,8 @@ async fn observed(data: Value, project_path: Option<&str>) -> Vec<Value> {
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: None,
         project_path,
         data: &map(data),
@@ -131,7 +136,7 @@ async fn observed(data: Value, project_path: Option<&str>) -> Vec<Value> {
         can_rewrite_input: false,
     };
     driver
-        .evaluate(&rows(), &input, &mut reads)
+        .evaluate(&rows(), &input, &mut reads, None, None)
         .await
         .expect("the pass completes");
     host.0.into_inner().unwrap()
@@ -220,7 +225,8 @@ async fn context_pass(
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id,
         project_path: None,
         data: &Map::new(),
@@ -234,7 +240,7 @@ async fn context_pass(
         can_rewrite_input: false,
     };
     driver
-        .evaluate(&Rows(rules), &input, &mut reads)
+        .evaluate(&Rows(rules), &input, &mut reads, None, None)
         .await
         .expect("rule fixture pass completes")
 }
@@ -410,7 +416,8 @@ async fn time_window_expression(
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: None,
         project_path: None,
         data: &Map::new(),
@@ -424,7 +431,7 @@ async fn time_window_expression(
         can_rewrite_input: false,
     };
     let pass = driver
-        .evaluate(&definitions, &input, &mut reads)
+        .evaluate(&definitions, &input, &mut reads, None, None)
         .await
         .expect("time-window rule pass completes");
     let answer = pass

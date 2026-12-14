@@ -106,7 +106,8 @@ async fn evaluate(
     let cwd = root.to_str().expect("test checkout path");
     let mut reads = CheckoutReads::new(origin, cwd, &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: project,
         project_path: None,
         data,
@@ -120,7 +121,7 @@ async fn evaluate(
         can_rewrite_input: false,
     };
     let outcome = driver
-        .evaluate(&Rows(vec![rule]), &input, &mut reads)
+        .evaluate(&Rows(vec![rule]), &input, &mut reads, None, None)
         .await
         .expect("projection rule pass completes");
     assert!(host.0.into_inner().unwrap().is_empty());

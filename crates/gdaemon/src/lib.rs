@@ -11,6 +11,7 @@ pub mod front_door;
 pub mod heartbeat;
 pub mod hook_definition_reads;
 pub mod hook_fact_reads;
+pub mod hook_preparation_reads;
 pub mod hook_rule_queries;
 pub mod hook_session_end;
 pub mod lease;
@@ -26,6 +27,7 @@ mod retention;
 pub mod serve;
 pub mod sessions_jobs;
 pub mod sessions_ports;
+pub mod sessions_windows;
 pub mod startup;
 #[cfg(unix)]
 pub mod state;

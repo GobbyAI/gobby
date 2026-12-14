@@ -366,6 +366,14 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
             Checkout::Remote(_) => LocalProof::Unproven,
         }
     }
+
+    /// Proof that UV cannot find a project marker in this directory or its ancestors.
+    pub(crate) fn uv_project_ancestry_absent(&self, directory: &Path) -> LocalProof<()> {
+        match &self.checkout {
+            Checkout::Local(local) => local.uv_project_ancestry_absent(directory),
+            Checkout::Remote(_) => LocalProof::Unproven,
+        }
+    }
 }
 
 /// A hub-local link the walk left unresolved, refused as an unanswered node read is. A

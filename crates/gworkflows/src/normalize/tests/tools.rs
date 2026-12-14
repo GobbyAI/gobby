@@ -196,3 +196,46 @@ fn sed_windows_between_large_bounds_keep_their_size() {
     assert_eq!(count("18446744073709551616,18446744073709551620p"), Some(5));
     assert_eq!(count("99999999999999999999999,18446744073709551616p"), None);
 }
+
+#[test]
+fn sed_window_numeric_boundaries_preserve_navigation_scope() {
+    let oversized_endpoint = "9".repeat(4301);
+    let cases = [
+        ("small", "1,5p".to_owned(), 5, false),
+        ("wide", "1,18446744073709551616p".to_owned(), u64::MAX, true),
+        (
+            "long-equal",
+            format!("{oversized_endpoint},{oversized_endpoint}p"),
+            1,
+            false,
+        ),
+    ];
+    for (label, program, count, broad) in cases {
+        let fields = bash_fields(&format!("sed -n '{program}' src/x.py"))
+            .expect("sed should normalize without panicking");
+        let segments = fields["canonical_code_navigation_segments"]
+            .as_array()
+            .expect("sed should publish navigation segments");
+        assert_eq!(segments.len(), 1, "{label}");
+        assert_eq!(
+            fields["canonical_source_line_count"],
+            json!(count),
+            "{label}"
+        );
+        assert_eq!(
+            fields["canonical_code_navigation_broad"],
+            json!(broad),
+            "{label}"
+        );
+        assert_eq!(
+            segments[0]["canonical_source_line_count"],
+            json!(count),
+            "{label} segment"
+        );
+        assert_eq!(
+            segments[0]["canonical_code_navigation_broad"],
+            json!(broad),
+            "{label} segment"
+        );
+    }
+}

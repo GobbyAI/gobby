@@ -26,7 +26,7 @@ pub(crate) mod time_windows;
 pub(crate) mod tool_outcomes;
 pub(crate) mod validation_wrapper;
 
-pub use tasks::call_task_helper;
+pub use tasks::{call_task_helper, is_task_helper};
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]
@@ -267,6 +267,29 @@ pub fn assistant_response_matches_any(response: &str, args: &Args) -> Result<Val
         assistant_response::first_response_match(response, patterns, super::value::truthy(&regex))
             .map_err(|_| HelperError::Exception)?;
     Ok(found.map_or(Value::None, |found| Value::Str(Arc::from(found))))
+}
+
+/// Whether the rule pass dispatches this helper through its session reader.
+pub fn is_session_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "has_pending_messages"
+            | "has_stop_signal"
+            | "is_message_delivery_tool"
+            | "network_override_allowed"
+            | "operator_session"
+            | "pending_message_count"
+            | "seat_readiness_completed"
+            | "send_keys_target_in_scope"
+            | "send_message_target_allowed"
+            | "session_composer_state"
+            | "session_declared_paths_cover"
+            | "session_has_capability"
+            | "session_refs_equal"
+            | "spawn_capabilities_allowed"
+            | "spawn_target_allowed"
+            | "spawner_admitted"
+    )
 }
 
 /// Call a bound session-backed helper; `None` when `name` is not one of them.

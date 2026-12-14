@@ -28,6 +28,13 @@ pub enum ObserverRead<T> {
     Deadline,
 }
 
+/// The result of comparing a lineage claim with the observed owner before repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimRepair {
+    Applied,
+    Stale,
+}
+
 pub(super) struct ReadDeadline;
 
 impl<T> ObserverRead<T> {
@@ -212,8 +219,8 @@ pub trait ObserverReads: Send + Sync {
         &'a self,
         task_id: &'a str,
         session_id: Uuid,
-        force: bool,
-    ) -> BoxFut<'a, ObserverRead<()>>;
+        expected_owner: Uuid,
+    ) -> BoxFut<'a, ObserverRead<ClaimRepair>>;
     fn link_task<'a>(
         &'a self,
         session_id: Uuid,
