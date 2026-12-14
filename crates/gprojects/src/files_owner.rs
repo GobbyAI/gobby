@@ -31,8 +31,12 @@ pub trait FilesOwner: Send + Sync {
 #[derive(Debug, PartialEq, Eq)]
 pub enum HistoryDeleteError {
     RepeatedHop,
+    /// The conversation path segment is outside the history route contract.
+    InvalidTarget,
     Unavailable,
     TimedOut,
+    /// The owner response exceeded the history transport's byte limit.
+    ResponseTooLarge,
     Transport,
 }
 
@@ -274,6 +278,30 @@ mod tests {
         assert!(matches!(response, Err(HistoryDeleteError::RepeatedHop)));
         assert!(owner.seen.lock().unwrap().is_empty());
         assert!(owner.history_seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_delete_refuses_a_noncanonical_conversation_segment() {
+        let owner = Owner::answering(StatusCode::OK, "application/json", "{}");
+        for segment in [
+            "",
+            ".",
+            "..",
+            "%2e",
+            "%2E.",
+            "left/right",
+            "left%2fright",
+            "left%5Cright",
+        ] {
+            let target = format!("/api/chat/{segment}/messages").parse().unwrap();
+            let result = forward_history_delete(&owner, target, &HeaderMap::new()).await;
+
+            assert!(
+                matches!(result, Err(HistoryDeleteError::InvalidTarget)),
+                "segment {segment:?}"
+            );
+            assert!(owner.history_seen.lock().unwrap().is_empty());
+        }
     }
 
     async fn answer(

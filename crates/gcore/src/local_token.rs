@@ -137,7 +137,10 @@ pub fn authorization_bearer(token: &str) -> String {
 
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
-struct DaemonAuthUnavailable;
+enum DaemonAuthUnavailable {
+    Unavailable,
+    MissingCredential,
+}
 
 #[cfg(test)]
 fn daemon_auth_headers_from(
@@ -147,7 +150,7 @@ fn daemon_auth_headers_from(
     _identity_headers: impl IntoIterator<Item = (&'static str, String)>,
     _read_startup_key: impl FnOnce() -> Option<String>,
 ) -> Result<Vec<(&'static str, String)>, DaemonAuthUnavailable> {
-    Err(DaemonAuthUnavailable)
+    Err(DaemonAuthUnavailable::Unavailable)
 }
 
 pub fn apply_bearer_header(request: ureq::Request) -> ureq::Request {
@@ -224,19 +227,41 @@ mod tests {
             Some("fixture-machine".to_owned())
         });
 
-        assert!(matches!(result, Err(super::DaemonAuthUnavailable)));
+        assert!(result.is_err());
         assert!(!startup_read.get());
     }
 
     #[test]
+    fn history_owner_refuses_identity_without_a_token_before_reading_the_startup_key() {
+        use std::cell::Cell;
+
+        for header in [
+            "X-Gobby-Session-Id",
+            "X-Gobby-Agent-Run-Id",
+            "X-Gobby-Managed-Execution-Id",
+        ] {
+            let startup_read = Cell::new(false);
+            let result = super::daemon_auth_headers_from(
+                None,
+                None,
+                false,
+                [(header, "fixture-identity".to_owned())],
+                || {
+                    startup_read.set(true);
+                    Some("fixture-machine".to_owned())
+                },
+            );
+
+            assert!(!startup_read.get(), "startup key read for {header}");
+            assert_eq!(result, Err(super::DaemonAuthUnavailable::MissingCredential));
+        }
+    }
+
+    #[test]
     fn history_owner_uses_the_startup_key_without_agent_identity() {
-        let headers = super::daemon_auth_headers_from(
-            None,
-            None,
-            false,
-            [("X-Gobby-Session-Id", "fixture-session".to_owned())],
-            || Some("fixture-machine".to_owned()),
-        )
+        let headers = super::daemon_auth_headers_from(None, None, false, [], || {
+            Some("fixture-machine".to_owned())
+        })
         .expect("the startup key is available");
 
         assert_eq!(
