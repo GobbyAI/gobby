@@ -28,6 +28,8 @@ const OBSERVE: &str = "observe_context";
 
 #[path = "support/projected_definition_pins.rs"]
 mod projected_definition_pins;
+#[path = "support/wrapped_validation_command.rs"]
+mod wrapped_validation_command;
 
 struct Rows(Vec<StoredRule>);
 
