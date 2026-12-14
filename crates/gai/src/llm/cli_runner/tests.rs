@@ -1,9 +1,9 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::{GenerationError, droid_auth_hint, unless_cancelled};
@@ -57,20 +57,27 @@ fn message_without_auth_marker_is_unchanged_born_passing() {
 
 /// Blocking work held on a gate the test releases, owning a directory as the generation
 /// workspace task owns its `TempDir`.
-fn held_workspace() -> (PathBuf, mpsc::Sender<()>, JoinHandle<()>) {
+fn held_workspace() -> (
+    PathBuf,
+    mpsc::Sender<()>,
+    JoinHandle<()>,
+    oneshot::Receiver<()>,
+) {
     let dir = tempfile::tempdir().expect("synthetic workspace");
     let path = dir.path().to_owned();
     let (gate, held) = mpsc::channel::<()>();
+    let (done, removed) = oneshot::channel();
     let work = tokio::task::spawn_blocking(move || {
         let _ = held.recv();
         drop(dir);
+        let _ = done.send(());
     });
-    (path, gate, work)
+    (path, gate, work, removed)
 }
 
 #[tokio::test]
 async fn cancel_ends_held_blocking_work_and_detaches_it() {
-    let (path, gate, work) = held_workspace();
+    let (path, gate, work, removed) = held_workspace();
     let (cancel, signal) = watch::channel(false);
     cancel.send_replace(true);
     let result = tokio::time::timeout(Duration::from_secs(2), unless_cancelled(work, signal)).await;
@@ -83,14 +90,46 @@ async fn cancel_ends_held_blocking_work_and_detaches_it() {
     );
     assert!(path.exists(), "the detached work still owns its workspace");
     drop(gate);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while path.exists() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), removed)
+        .await
+        .expect("detached workspace cleanup timed out")
+        .expect("detached workspace cleanup dropped its completion signal");
     assert!(
         !path.exists(),
         "the detached work removes its workspace when it finishes"
     );
+}
+
+#[tokio::test]
+async fn cancel_arriving_during_workspace_removal_detaches_cleanup() {
+    let (path, gate, removal, removed) = held_workspace();
+    let (cancel, signal) = watch::channel(false);
+    let waiting = unless_cancelled(removal, signal);
+    tokio::pin!(waiting);
+    // Poll the waiter with cancellation still clear and the removal still held.
+    tokio::select! {
+        biased;
+        result = &mut waiting => panic!("held workspace removal finished early: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+
+    cancel.send_replace(true);
+    let result = tokio::time::timeout(Duration::from_secs(2), waiting).await;
+    assert!(
+        matches!(
+            &result,
+            Ok(Err(GenerationError::Failed(message))) if message == "Text generation cancelled"
+        ),
+        "late cancellation stops waiting for cleanup: {result:?}"
+    );
+    assert!(path.exists(), "detached cleanup retains the held workspace");
+
+    drop(gate);
+    tokio::time::timeout(Duration::from_secs(5), removed)
+        .await
+        .expect("detached workspace cleanup timed out")
+        .expect("detached workspace cleanup dropped its completion signal");
+    assert!(!path.exists(), "released cleanup removes the workspace");
 }
 
 #[tokio::test]
