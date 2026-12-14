@@ -771,8 +771,9 @@ impl RuleHelpers {
 }
 
 impl HelperHost for RuleHelpers {
+    /// `datetime.now(UTC)`, read on each call (`time_windows.py:95`).
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
-        Err(HelperError::UnavailableReader)
+        Ok(chrono::Utc::now())
     }
 
     fn has_function(&self, name: &str) -> bool {
