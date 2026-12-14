@@ -116,6 +116,9 @@ fn grok_pending_owner_preserves_briefing_until_receipt() -> anyhow::Result<()> {
                 },
             )?;
             let owner = GrokPendingOwner::new(&pool);
+            let mut prompt = event(HookEventType::BeforeAgent, "live-prompt");
+            owner.mark_briefing_turn(&mut prompt).await?;
+            assert_eq!(prompt.metadata[BRIEFING_TURN], true);
             let mut start = event(HookEventType::SessionStart, "live-start");
             let mut passive = HookResponse {
                 context: Some("queued context".into()),
@@ -149,9 +152,36 @@ fn grok_pending_owner_preserves_briefing_until_receipt() -> anyhow::Result<()> {
                     .as_deref()
                     .is_some_and(|text| text.contains("queued context"))
             );
+            assert_eq!(
+                allowed.metadata[STAGED_EFFECTS]["grok_context_ids"],
+                json!([queued[BRIEFING_VARIABLE][0]["id"]])
+            );
             let prepared = variables(&pool).await?;
             assert_eq!(prepared[BRIEFING_VARIABLE], queued[BRIEFING_VARIABLE]);
             assert_eq!(prepared["unrelated"], true);
+
+            let connection = pool.get().await?;
+            let malformed = json!({ (BRIEFING_VARIABLE): {"unexpected": true}, "unrelated": true });
+            connection
+                .execute(
+                    "UPDATE session_variables SET variables = $2 WHERE session_id = $1::text::uuid",
+                    &[&SESSION, &malformed],
+                )
+                .await?;
+            drop(connection);
+            let mut retry_response = HookResponse {
+                context: Some("untouched text".into()),
+                ..HookResponse::default()
+            };
+            let original_response = retry_response.clone();
+            assert!(matches!(
+                owner
+                    .process_response(&mut start, &mut retry_response)
+                    .await,
+                Err(PendingContextError::Storage { .. })
+            ));
+            assert_eq!(retry_response, original_response);
+            assert_eq!(variables(&pool).await?, malformed);
             Ok(())
         })
 }
