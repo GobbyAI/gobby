@@ -1,4 +1,4 @@
-//! Lane-local team worktree adoption inspection seam and shared Git hygiene.
+//! Lane-local worktree adoption inspection seam and shared Git hygiene.
 
 use gobby_core::deployment::resolve_user_path;
 use gobby_core::git_child::{GitChildError, GitExit, GitOutput, run_git};

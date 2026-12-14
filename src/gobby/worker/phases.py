@@ -112,11 +112,13 @@ class PhaseDriver:
         steps: ContentSteps = ContentSteps(),
         *,
         check_bundled_content: bool = True,
+        native_cron_handlers: tuple[str, ...] = (),
     ) -> PhaseOutcome | _Sentinel:
         """Run one phase or return the reason its permit was not released.
 
         ``steps`` selects the optional startup_content steps; it is read only by that phase.
         ``check_bundled_content`` applies only to content_refusal.
+        ``native_cron_handlers`` applies only to runtime_services.
         """
         async with self._lock:
             if self._gate.unusable:
@@ -137,6 +139,8 @@ class PhaseDriver:
                 self._gate.content_steps = steps
             elif phase is InitPhase.CONTENT_REFUSAL:
                 self._gate.check_bundled_content = check_bundled_content
+            elif phase is InitPhase.RUNTIME_SERVICES:
+                self._gate.native_cron_handlers = frozenset(native_cron_handlers)
             permit = self._gate.permits[phase]
             if not permit.done():
                 permit.set_result(None)

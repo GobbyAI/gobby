@@ -1,0 +1,220 @@
+{
+  "project_files": {
+    "missing": null,
+    "malformed": "{",
+    "nonobject": "[]",
+    "nonobject-override": "{\"validation_detection\": []}",
+    "disabled": "{\"validation_detection\": {\"enabled\": false}}",
+    "builtins-disabled": "{\"validation_detection\": {\"builtin_matchers_enabled\": false}}",
+    "custom": "{\"validation_detection\": {\"custom_matchers\": [{\"id\": \"oracle-check\", \"label\": \"Oracle check\", \"prefixes\": [\"oracle-check\"], \"required_args_all\": [\"run\"], \"non_executing_args_any\": [\"--dry-run\"]}]}}",
+    "verification-only": "{\"verification\": {\"unit_tests\": \"oracle-check run\"}}",
+    "invalid-override": "{\"validation_detection\": {\"custom_matchers\": [{}]}}"
+  },
+  "cases": [
+    {
+      "label": "null input",
+      "command": null,
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "blank input",
+      "command": " \t\n",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "non-string input",
+      "command": {
+        "command": "pytest tests/unit | cat"
+      },
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "bare validation",
+      "command": "pytest tests/unit",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "pipeline",
+      "command": "pytest tests/unit | cat",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "pipeline"
+    },
+    {
+      "label": "pipeline with nonvalidation",
+      "command": "echo hello | cat",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "pipeline with collect-only",
+      "command": "pytest --collect-only | cat",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "pipeline with version probe",
+      "command": "pytest --version | cat",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "fallback",
+      "command": "pytest tests/unit || false",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "fallback"
+    },
+    {
+      "label": "background",
+      "command": "pytest tests/unit &",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "backgrounding"
+    },
+    {
+      "label": "command sequence",
+      "command": "pytest tests/unit; echo done",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "trailing echo"
+    },
+    {
+      "label": "trailing output",
+      "command": "pytest tests/unit && echo done",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "trailing echo"
+    },
+    {
+      "label": "exit-preserving prefixes",
+      "command": "cd demo && env GOBBY_TEST_PROTECT=1 pytest tests/unit",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "prefix plus pipeline",
+      "command": "uv run rtk pytest tests/unit | cat",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "pipeline"
+    },
+    {
+      "label": "missing project file defaults",
+      "command": "pytest tests/unit | cat",
+      "project": "missing",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "pipeline"
+    },
+    {
+      "label": "malformed project file defaults",
+      "command": "pytest tests/unit | cat",
+      "project": "malformed",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "pipeline"
+    },
+    {
+      "label": "nonobject project file defaults",
+      "command": "pytest tests/unit | cat",
+      "project": "nonobject",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "pipeline"
+    },
+    {
+      "label": "nonobject project override defaults",
+      "command": "pytest tests/unit | cat",
+      "project": "nonobject-override",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "pipeline"
+    },
+    {
+      "label": "project disables detection",
+      "command": "pytest tests/unit | cat",
+      "project": "disabled",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "project disables builtins",
+      "command": "pytest tests/unit | cat",
+      "project": "builtins-disabled",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "custom command unrecognized by default",
+      "command": "oracle-check run | cat",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "project custom matcher recognizes pipeline",
+      "command": "oracle-check run | cat",
+      "project": "custom",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "pipeline"
+    },
+    {
+      "label": "custom matcher excludes non-executing flag",
+      "command": "oracle-check run --dry-run | cat",
+      "project": "custom",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "verification metadata is not a rule matcher",
+      "command": "oracle-check run | cat",
+      "project": "verification-only",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "bare validation skips invalid overrides",
+      "command": "pytest tests/unit",
+      "project": "invalid-override",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": null
+    },
+    {
+      "label": "wrapper evaluates invalid override",
+      "command": "pytest tests/unit | cat",
+      "project": "invalid-override",
+      "expression": "wrapped_validation_command(variables.command)",
+      "python": "ValidationError"
+    },
+    {
+      "label": "command keyword",
+      "command": "pytest tests/unit | cat",
+      "project": null,
+      "expression": "wrapped_validation_command(command=variables.command)",
+      "python": "pipeline"
+    },
+    {
+      "label": "missing command argument",
+      "command": null,
+      "project": null,
+      "expression": "wrapped_validation_command()",
+      "python": "TypeError"
+    },
+    {
+      "label": "project path is not a call argument",
+      "command": "pytest tests/unit | cat",
+      "project": null,
+      "expression": "wrapped_validation_command(variables.command, '/ignored')",
+      "python": "TypeError"
+    }
+  ]
+}

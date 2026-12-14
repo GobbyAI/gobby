@@ -365,7 +365,10 @@ describe("MessageItem", () => {
     expect(screen.getByText("file:///src/app.py")).toBeTruthy();
   });
 
-  it("renders stored image attachments inline", () => {
+  it.each([
+    "/api/chat/attachments/att-img/content",
+    "/api/hub/chat/attachments/att-img/content",
+  ])("renders stored image attachments inline from %s", (contentUrl) => {
     render(
       <MessageItem
         message={makeMessage({
@@ -379,7 +382,7 @@ describe("MessageItem", () => {
                 filename: "screen.png",
                 mime_type: "image/png",
                 size_bytes: 12,
-                content_url: "/api/chat/attachments/att-img/content",
+                content_url: contentUrl,
               },
             },
           ],
@@ -388,9 +391,7 @@ describe("MessageItem", () => {
     );
 
     const img = screen.getByAltText("screen.png");
-    expect(img.getAttribute("src")).toBe(
-      "/api/chat/attachments/att-img/content",
-    );
+    expect(img.getAttribute("src")).toBe(contentUrl);
   });
 
   it("renders a filename-aware fallback when a stored image attachment fails to load", () => {

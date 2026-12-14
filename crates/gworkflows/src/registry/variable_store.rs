@@ -1,10 +1,9 @@
 //! Typed rows and transactions for variable definitions.
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
-#[cfg(feature = "test-support")]
+use gobby_core::presence::Presence;
 use gobby_templates::sync::rules::touch_revision_in_pool;
 use serde_json::{Map, Value, json};
-#[cfg(feature = "test-support")]
 use uuid::Uuid;
 
 use crate::condition::value::{Builtin, Value as PythonValue, call_builtin};
@@ -54,9 +53,7 @@ pub(super) struct DefinitionRow {
 pub(super) enum StoreError {
     Database,
     InvalidJson,
-    #[cfg(feature = "test-support")]
     Conflict,
-    #[cfg(feature = "test-support")]
     NotFound,
 }
 
@@ -190,12 +187,26 @@ pub(super) async fn list_definitions(
     rows.iter().map(|row| definition_row!(row)).collect()
 }
 
-#[cfg(feature = "test-support")]
 pub(super) async fn lock_by_ref(
     txn: &Transaction<'_>,
     selector: &str,
 ) -> Result<VariableRow, StoreError> {
     let id = Uuid::parse_str(selector).ok().map(|id| id.to_string());
+    lock_variable(txn, id.as_deref(), selector).await
+}
+
+pub(super) async fn lock_global_name(
+    txn: &Transaction<'_>,
+    name: &str,
+) -> Result<VariableRow, StoreError> {
+    lock_variable(txn, None, name).await
+}
+
+async fn lock_variable(
+    txn: &Transaction<'_>,
+    id: Option<&str>,
+    selector: &str,
+) -> Result<VariableRow, StoreError> {
     let sql = format!(
         "SELECT {COLUMNS} FROM {TABLE}
          WHERE deleted_at IS NULL
@@ -209,7 +220,6 @@ pub(super) async fn lock_by_ref(
     variable_row!(&row)
 }
 
-#[cfg(feature = "test-support")]
 pub(super) async fn delete_locked(txn: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
     let sql = format!(
         "UPDATE {TABLE}
@@ -223,11 +233,9 @@ pub(super) async fn delete_locked(txn: &Transaction<'_>, id: &str) -> Result<(),
     Ok(())
 }
 
-#[cfg(feature = "test-support")]
 pub(super) async fn replace(
     txn: &Transaction<'_>,
-    name: &str,
-    value: &Value,
+    request: &VariableCreate,
 ) -> Result<DefinitionRow, StoreError> {
     txn.execute(
         "DELETE FROM session_variable_defaults WHERE id = (
@@ -235,18 +243,49 @@ pub(super) async fn replace(
              AND project_id IS NULL AND deleted_at IS NOT NULL
              ORDER BY deleted_at DESC, id LIMIT 1
          )",
-        &[&name],
+        &[&request.name],
     )
     .await?;
-    let value = json_column(value);
+    insert(txn, request).await
+}
+
+pub(super) struct VariableCreate {
+    pub name: String,
+    pub project_id: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub value: Value,
+    pub tags: Option<Vec<String>>,
+}
+
+pub(super) async fn insert(
+    txn: &Transaction<'_>,
+    request: &VariableCreate,
+) -> Result<DefinitionRow, StoreError> {
+    let value = json_column(&request.value);
+    let tags = request
+        .tags
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let sql = format!(
-        "INSERT INTO {TABLE} (id, name, default_value, tags, source)
-         VALUES (gen_random_uuid(), $1, $2::text::jsonb, '[\"user\"]'::jsonb, 'custom')
+        "INSERT INTO {TABLE} (id, name, project_id, description, enabled, default_value, tags, source)
+         VALUES (gen_random_uuid(), $1, $2::text::uuid, $3, $4, $5::text::jsonb, $6::text::jsonb, 'custom')
          ON CONFLICT (name, project_id) WHERE deleted_at IS NULL DO NOTHING
          RETURNING {COLUMNS}, {TIMESTAMPS}"
     );
     let row = txn
-        .query_opt(&sql, &[&name, &value])
+        .query_opt(
+            &sql,
+            &[
+                &request.name,
+                &request.project_id,
+                &request.description,
+                &request.enabled,
+                &value,
+                &tags,
+            ],
+        )
         .await?
         .ok_or(StoreError::Conflict)?;
     let row = definition_row!(&row)?;
@@ -254,37 +293,37 @@ pub(super) async fn replace(
     Ok(row)
 }
 
-#[cfg(feature = "test-support")]
 fn json_column(value: &Value) -> Option<String> {
     (!value.is_null()).then(|| value.to_string())
 }
 
-#[cfg(feature = "test-support")]
 #[derive(Default)]
 pub(super) struct VariableUpdate {
-    pub value: Option<Value>,
+    pub value: Presence<Value>,
     pub description: Option<Option<String>>,
     pub enabled: Option<Option<bool>>,
     pub tags: Option<Option<Vec<String>>>,
+    pub pin_enabled: bool,
 }
 
-#[cfg(feature = "test-support")]
 impl VariableUpdate {
     pub fn is_empty(&self) -> bool {
-        self.value.is_none()
+        self.value.is_absent()
             && self.description.is_none()
             && self.enabled.is_none()
             && self.tags.is_none()
     }
 }
 
-#[cfg(feature = "test-support")]
 pub(super) async fn update_locked(
     txn: &Transaction<'_>,
     id: &str,
     update: &VariableUpdate,
 ) -> Result<DefinitionRow, StoreError> {
-    let value = update.value.as_ref().and_then(json_column);
+    let value = match &update.value {
+        Presence::Value(value) => json_column(value),
+        Presence::Absent | Presence::Null => None,
+    };
     let description = update.description.as_ref().and_then(Option::as_deref);
     let tags = update
         .tags
@@ -298,7 +337,7 @@ pub(super) async fn update_locked(
          SET default_value = CASE WHEN $2 THEN $3::text::jsonb ELSE default_value END,
              description = CASE WHEN $4 THEN $5 ELSE description END,
              enabled = CASE WHEN $6 THEN $7 ELSE enabled END,
-             enabled_pinned = enabled_pinned OR $6,
+             enabled_pinned = enabled_pinned OR $10,
              tags = CASE WHEN $8 THEN $9::text::jsonb ELSE tags END,
              updated_at = statement_timestamp()
          WHERE id = $1::text::uuid AND deleted_at IS NULL RETURNING {COLUMNS}, {TIMESTAMPS}"
@@ -308,7 +347,7 @@ pub(super) async fn update_locked(
             &sql,
             &[
                 &id,
-                &update.value.is_some(),
+                &!update.value.is_absent(),
                 &value,
                 &update.description.is_some(),
                 &description,
@@ -316,6 +355,7 @@ pub(super) async fn update_locked(
                 &enabled,
                 &update.tags.is_some(),
                 &tags,
+                &update.pin_enabled,
             ],
         )
         .await?;

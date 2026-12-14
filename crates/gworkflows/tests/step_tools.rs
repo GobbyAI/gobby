@@ -10,6 +10,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_sessions::variables::RESERVED_PREFIXES;
 use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
+use gobby_workflows::engine::RuleHelpers;
 use gobby_workflows::engine::driver::{DriverError, PassProject};
 use gobby_workflows::engine::lifecycle::{DenialRecord, EnforcementDenial, EnforcementInput};
 use gobby_workflows::engine::pass::{CheckoutHelpers, HelperContext, HelperHost};
@@ -55,6 +56,8 @@ struct Call {
     checkout: Option<String>,
     /// Helpers the host binds besides its own, and answers with true.
     bound: &'static [&'static str],
+    /// Check with the production host in place of the fixture's.
+    rule_helpers: bool,
 }
 
 /// A call whose stored state cannot be read, so an answer comes from the call and the step alone.
@@ -69,6 +72,7 @@ fn call(tool: &str, input: Value, rules: StepRules) -> Call {
         variables: [json!({}), json!({})],
         checkout: None,
         bound: &[],
+        rule_helpers: false,
     }
 }
 
@@ -202,9 +206,15 @@ fn runtime_variable(name: &str) -> Answer {
 /// the current `data`.
 fn answer_to(mut call: Call) -> Answer {
     let classes = ToolClassPolicy::new([TERMINAL_TOOL]);
-    let host = HandlerHost {
+    let fixture = HandlerHost {
         failure: call.stored.failures.get("helper").copied(),
         bound: call.bound,
+    };
+    let production = RuleHelpers::new();
+    let host: &dyn HelperHost = if call.rule_helpers {
+        &production
+    } else {
+        &fixture
     };
     let local = LocalCheckout::default();
     let mut node = ScriptedCheckout::default();
@@ -237,7 +247,7 @@ fn answer_to(mut call: Call) -> Answer {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("test runtime")
-        .block_on(check(&mut call.stored, &host, checkout, input, &active))
+        .block_on(check(&mut call.stored, host, checkout, input, &active))
 }
 
 /// A host for the rule helpers of a handler's `when`. `operator_session(name)` is whether the
@@ -1230,6 +1240,43 @@ fn conditional(
             written,
         ),
     ]
+}
+
+#[test]
+fn before_handler_condition_reads_paths_written_this_turn() {
+    const CALL: &str = "paths_written_this_turn('src/a.rs')";
+    let written = json!(["src/a.rs"]);
+    let mut rows = Vec::new();
+    rows.extend(conditional(CALL, None, Some(true), |call| {
+        call.variables[0]["turn_written_paths"] = written.clone();
+    }));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        call.variables[0]["turn_written_paths"] = written.clone();
+        call.variables[1]["turn_written_paths"] = json!(["src/b.rs"]);
+    }));
+    rows.extend(conditional(
+        "paths_written_this_turn('src/a.rs', ['src/a.rs'])",
+        None,
+        None,
+        |call| {
+            call.variables[0]["turn_written_paths"] = written.clone();
+        },
+    ));
+
+    let call = erase(json!([
+        {"when": format!("not {CALL}"), "variable": "before_write", "value": true},
+        write("turn_written_paths", written.clone()),
+        {"when": CALL, "variable": "after_write", "value": true},
+    ]));
+    rows.push((
+        call,
+        wrote(&[
+            ("before_write", json!(true)),
+            ("turn_written_paths", written),
+            ("after_write", json!(true)),
+        ]),
+    ));
+    assert_answers(rows);
 }
 
 /// A directory that holds the fixture project's marker, and its resolved path.
@@ -2538,5 +2585,122 @@ fn unreadable_step_state_is_a_typed_error() {
             ));
         }
     }
+    assert_answers(rows);
+}
+
+/// templating.py:292-301, :359-382: a handler's `when` sees the rule pass's helper set, so the
+/// production host answers the argument helpers in the step check as it does in the pass. A name
+/// outside Python's set fails there too: the block runs and the write is skipped (:369-371).
+#[test]
+fn production_host_answers_a_handler_condition() {
+    let on_rule_helpers = |handlers: Value| Call {
+        rule_helpers: true,
+        ..erase(handlers)
+    };
+    let set = |when: &str| json!([{"when": when, "variable": "sample_note", "value": 1}]);
+    let block = |when: &str| json!([{"when": when, "action": "block"}]);
+    let validation = "is_validation_command('pytest')";
+    let other = "is_validation_command('ls')";
+    let unbound = "no_such_helper('#40')";
+    assert_answers(vec![
+        (
+            on_rule_helpers(set(validation)),
+            wrote(&[("sample_note", json!(1))]),
+        ),
+        (on_rule_helpers(set(other)), ADMIT),
+        (on_rule_helpers(block(other)), ADMIT),
+        (on_rule_helpers(block(validation)), stopped_by_default(&[])),
+        (on_rule_helpers(set(unbound)), ADMIT),
+        (on_rule_helpers(block(unbound)), stopped_by_default(&[])),
+    ]);
+}
+
+/// safe_evaluator.py:560, time_windows.py:86-97: a handler's `when` reads the clock through
+/// `time_in_windows`, which takes `datetime.now(UTC)` when no time is given. The two windows
+/// cover the whole day, so the production clock holds at any time it is read.
+#[test]
+fn production_host_reads_the_clock_for_a_handler_condition() {
+    let on_rule_helpers = |handlers: Value| Call {
+        rule_helpers: true,
+        ..erase(handlers)
+    };
+    let all_day = "time_in_windows([{'tz': 'UTC', 'start': '00:00', 'end': '12:00'}, \
+                   {'tz': 'UTC', 'start': '12:00', 'end': '00:00'}])";
+    assert_answers(vec![
+        (
+            on_rule_helpers(json!([{"when": all_day, "variable": "sample_note", "value": 1}])),
+            wrote(&[("sample_note", json!(1))]),
+        ),
+        (
+            on_rule_helpers(json!([{"when": all_day, "action": "block"}])),
+            stopped_by_default(&[]),
+        ),
+    ]);
+}
+
+#[test]
+fn before_handler_condition_reads_the_merged_tool_lease_ledger() {
+    const CALL: &str = "is_tool_unlocked(variables.requested_tool)";
+    let request = json!({"server_name": "fixture", "tool_name": "read"});
+    let ledger = json!(["fixture:read"]);
+    let with_lease = |call: &mut Call| {
+        call.variables[0]["requested_tool"] = request.clone();
+        call.variables[0]["unlocked_tools"] = ledger.clone();
+    };
+    let mut rows = Vec::new();
+    rows.extend(conditional(CALL, None, Some(true), with_lease));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        with_lease(call);
+        call.variables[1]["unlocked_tools"] = json!(["fixture:write"]);
+    }));
+    rows.extend(conditional("is_tool_unlocked()", None, None, with_lease));
+    assert_answers(rows);
+}
+
+#[test]
+fn before_handler_condition_applies_the_selection_fence_without_a_project() {
+    const CALL: &str = "pending_selection_fence_calls(variables.requested_task)";
+    const ACTIVE: &str = "12345678-1234-4567-89ab-123456789abc";
+    let inherited = |call: &mut Call| {
+        call.variables[0]["requested_task"] = json!("#17");
+        call.variables[0]["active_task_id"] = json!(ACTIVE);
+        call.variables[0]["task_tool_bindings"] = json!({
+            "other": {"task_id": "87654321-4321-4abc-8def-123456789abc", "pending": true, "fences_switch": true},
+        });
+    };
+    let mut rows = Vec::new();
+    rows.extend(conditional(CALL, None, Some(true), inherited));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        inherited(call);
+        call.variables[1]["requested_task"] = json!(ACTIVE);
+    }));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        inherited(call);
+        call.variables[1]["task_tool_bindings"] = json!({});
+    }));
+    rows.extend(conditional(
+        "pending_selection_fence_calls()",
+        None,
+        None,
+        inherited,
+    ));
+    assert_answers(rows);
+}
+
+#[test]
+fn before_handler_projection_is_empty_after_checking_arity() {
+    let (_checkout, root) = project_checkout();
+    std::fs::create_dir(root.join(".git")).expect("checkout marker");
+    let cwd = root.to_str().expect("test checkout path");
+    const EMPTY: &str = "projected_definition_pins({'file_path': 'tests/fixture.py', 'old_string': 'absent', 'new_string': 'value = 1'}) == []";
+    let adjust = |call: &mut Call| call.project = PassProject::Project(PROJECT);
+    let mut rows = Vec::new();
+    rows.extend(conditional(EMPTY, Some(cwd), Some(true), adjust));
+    rows.extend(conditional(
+        "projected_definition_pins(None, None, None)",
+        Some(cwd),
+        None,
+        adjust,
+    ));
     assert_answers(rows);
 }

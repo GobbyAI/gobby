@@ -124,7 +124,7 @@ pub(super) fn successful_close_result(output: &Value) -> bool {
 }
 
 /// `_extract_shell_command` (observer_utils.py:64-73).
-fn shell_command(data: &Map<String, Value>) -> &str {
+pub(in crate::engine) fn shell_command(data: &Map<String, Value>) -> &str {
     fn either(map: &Map<String, Value>) -> Option<&Value> {
         map.get("command")
             .filter(|command| truthy(command))

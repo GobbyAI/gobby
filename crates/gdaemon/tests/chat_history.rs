@@ -1,0 +1,1309 @@
+//! Chat history through the daemon front door and the fixture-only native family.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::{Result, anyhow};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, Response, StatusCode, header};
+use gobby_chat::{CHAT, ConfinedHistory};
+use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
+use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
+};
+use gobby_core::grant::{DirectConnections, managed_direct_grant};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::RouteFamily;
+use gobby_daemon::front_door::admission::browser::BROWSER_COOKIE_PREFIX;
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::compare::{CompareLog, log_path};
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_projects::attachments::namespace::AttachmentNamespace;
+use gobby_test_support::database::RunDatabase;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_postgres::{Client, NoTls};
+use tower_service::Service;
+
+use super::common::TIMEOUT;
+use super::fixture_database::ready_database;
+
+const FULL: &str = include_str!("../../../tests/contracts/v3/chat_history_get_full.json");
+const PAGE: &str = include_str!("../../../tests/contracts/v3/chat_history_get_page.json");
+const INVALID: &str =
+    include_str!("../../../tests/contracts/v3/chat_history_get_out_of_range.json");
+const DELETE: &str = include_str!("../../../tests/contracts/v3/chat_history_delete_local.json");
+const FULL_SQL: &str = include_str!("../../../tests/contracts/v3/seeds/chat_history_get_full.sql");
+const PAGE_SQL: &str = include_str!("../../../tests/contracts/v3/seeds/chat_history_get_page.sql");
+const DELETE_SQL: &str =
+    include_str!("../../../tests/contracts/v3/seeds/chat_history_delete_local.sql");
+const FULL_PATH: &str = "/api/chat/corpus-chat-read/messages";
+const DELETE_PATH: &str = "/api/chat/corpus-chat-delete/messages";
+const DELETE_KEY: &str = "corpus-chat-delete";
+const BACKEND_BODY: &str = "python history fixture";
+
+struct TestKey;
+
+impl KeyResolver for TestKey {
+    fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async {
+            Ok(Some(KeyIdentity {
+                user_id: "chat-fixture-user".into(),
+                machine_id: "chat-fixture-machine".into(),
+                key_id: "chat-fixture-key".into(),
+            }))
+        })
+    }
+}
+
+struct Python {
+    addr: SocketAddr,
+    calls: Arc<AtomicUsize>,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl Python {
+    async fn start(delete_pool: Option<Arc<Pool>>) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let router = Router::new().fallback(move |method: Method, uri: axum::http::Uri| {
+            let seen = Arc::clone(&seen);
+            let delete_pool = delete_pool.clone();
+            async move {
+                let json_reply = |status, body: Value| {
+                    (
+                        status,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        body.to_string(),
+                    )
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                if let Some(pool) = delete_pool {
+                    if method != Method::DELETE || uri.path() != DELETE_PATH {
+                        return json_reply(StatusCode::METHOD_NOT_ALLOWED, Value::Null);
+                    }
+                    let result = async {
+                        pool.get()
+                            .await?
+                            .execute(
+                                "DELETE FROM chat_messages WHERE conversation_id = $1",
+                                &[&DELETE_KEY],
+                            )
+                            .await
+                            .map_err(anyhow::Error::from)
+                    }
+                    .await;
+                    return match result {
+                        Ok(deleted) => json_reply(StatusCode::OK, json!({"deleted": deleted})),
+                        Err(error) => {
+                            json_reply(StatusCode::INTERNAL_SERVER_ERROR, json!(error.to_string()))
+                        }
+                    };
+                }
+                json_reply(StatusCode::OK, json!(BACKEND_BODY))
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, router).await });
+        Ok(Self { addr, calls, task })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Python {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Fixture {
+    client: Client,
+    pool: Arc<Pool>,
+    _database: RunDatabase,
+}
+
+impl Fixture {
+    async fn open() -> Result<Option<Self>> {
+        let Some(database) = tokio::task::spawn_blocking(ready_database).await? else {
+            return Ok(None);
+        };
+        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
+        tokio::spawn(connection);
+        let pool = Arc::new(Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-chat-history-test".into(),
+                acquire_timeout: TIMEOUT,
+            },
+        )?);
+        Ok(Some(Self {
+            client,
+            pool,
+            _database: database,
+        }))
+    }
+
+    async fn count(&self, conversation: &str) -> Result<i64> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT count(*) FROM chat_messages WHERE conversation_id = $1",
+                &[&conversation],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+}
+
+struct Harness {
+    state: FrontDoorState,
+    python: Python,
+    home: TempDir,
+}
+
+impl Harness {
+    async fn open(
+        pool: Option<Arc<Pool>>,
+        namespace: AttachmentNamespace,
+        confined: ConfinedHistory,
+        compare_delete_pool: Option<Arc<Pool>>,
+    ) -> Result<Self> {
+        Self::open_with_bootstrap(
+            pool,
+            namespace,
+            confined,
+            compare_delete_pool,
+            "datastore_mode: local\n",
+        )
+        .await
+    }
+
+    async fn open_with_bootstrap(
+        pool: Option<Arc<Pool>>,
+        namespace: AttachmentNamespace,
+        confined: ConfinedHistory,
+        compare_delete_pool: Option<Arc<Pool>>,
+        bootstrap: &str,
+    ) -> Result<Self> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join("bootstrap.yaml"), bootstrap)?;
+        let python = Python::start(compare_delete_pool).await?;
+        let auth = Arc::new(AuthState::new(
+            "chat-fixture-backend".into(),
+            Some(Arc::new(TestKey)),
+            Default::default(),
+        )?);
+        let mut state = FrontDoorState::new(python.addr, BackendState::Down, auth);
+        let mut extensions = Extensions::new();
+        extensions.insert(namespace);
+        extensions.insert(confined);
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        state.context = Arc::new(FamilyContext::new(ContextParts {
+            publisher: state.context.publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: pool,
+            config,
+            home: home.path().to_path_buf(),
+            degraded: DegradedServices::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        }));
+        state.compare_log = Some(Arc::new(CompareLog::open(home.path())?));
+        let family: &dyn RouteFamily<FrontDoorState> = &CHAT;
+        family
+            .start(&state.context)
+            .await
+            .map_err(|error| anyhow!("start chat fixture: {error:?}"))?;
+        Ok(Self {
+            state,
+            python,
+            home,
+        })
+    }
+
+    async fn native(pool: Option<Arc<Pool>>, namespace: AttachmentNamespace) -> Result<Self> {
+        Self::open(pool, namespace, ConfinedHistory::PythonOwned, None).await
+    }
+
+    async fn call(
+        &self,
+        families: &[&'static dyn RouteFamily<FrontDoorState>],
+        backend: Option<RouteBackend>,
+        request: Request<Body>,
+    ) -> Result<(StatusCode, Value)> {
+        let routes = backend.map_or_else(BTreeMap::new, |backend| {
+            BTreeMap::from([("chat".into(), backend)])
+        });
+        let table = RouteTable::new(families, &routes, &self.state);
+        let door = FrontDoor::new(self.state.clone(), table);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 49153));
+        reply(timeout(TIMEOUT, door.handle(request, peer, false)).await?).await
+    }
+
+    async fn operator(&self, method: Method, target: &str) -> Result<(StatusCode, Value)> {
+        let response = self
+            .call(
+                &[&CHAT],
+                Some(RouteBackend::Native),
+                request(method, target)?,
+            )
+            .await?;
+        assert_eq!(
+            self.python.calls(),
+            0,
+            "fixture response must come from Rust for {target}"
+        );
+        Ok(response)
+    }
+}
+
+fn request(method: Method, target: &str) -> Result<Request<Body>> {
+    Ok(Request::builder()
+        .method(method)
+        .uri(target)
+        .header(header::HOST, "localhost")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", gobby_core::api_key_format::encode(&[7; 32])),
+        )
+        .body(Body::empty())?)
+}
+
+fn confined_request(method: Method, target: &str) -> Result<Request<Body>> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(target)
+        .header(header::HOST, "localhost")
+        .header(
+            header::COOKIE,
+            format!("gobby_session={BROWSER_COOKIE_PREFIX}chat-confined-fixture"),
+        )
+        .body(Body::empty())?;
+    request
+        .extensions_mut()
+        .insert(Admission::Admitted(Caller::BrowserConfined(Confinement {
+            user_id: "chat-confined-user".into(),
+            project_id: "chat-confined-project".into(),
+            session_id: None,
+            run_id: None,
+            expires_at: i64::MAX,
+        })));
+    Ok(request)
+}
+
+async fn reply(response: Response<Body>) -> Result<(StatusCode, Value)> {
+    let (parts, body) = response.into_parts();
+    assert_eq!(
+        parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json"),
+    );
+    let bytes = to_bytes(body, 128 * 1024).await?;
+    Ok((parts.status, serde_json::from_slice(&bytes)?))
+}
+
+fn corpus(record: &str) -> Result<(Method, String, StatusCode, Value)> {
+    let record: Value = serde_json::from_str(record)?;
+    let request = &record["request"];
+    let response = &record["response"];
+    let method = request["method"].as_str().expect("corpus method").parse()?;
+    let mut target = request["path"].as_str().expect("corpus path").to_owned();
+    let query = request["query"].as_object().expect("corpus query object");
+    if !query.is_empty() {
+        let serialized = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(
+                query
+                    .iter()
+                    .map(|(name, value)| (name, value.as_str().expect("corpus query string"))),
+            )
+            .finish();
+        target.push('?');
+        target.push_str(&serialized);
+    }
+    let status = StatusCode::from_u16(u16::try_from(
+        response["status"].as_u64().expect("corpus status"),
+    )?)?;
+    Ok((method, target, status, response["body"].clone()))
+}
+
+#[tokio::test]
+async fn history_get_native_replays_corpus() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client.batch_execute(FULL_SQL).await?;
+    db.client.batch_execute(PAGE_SQL).await?;
+    let harness = Harness::native(Some(Arc::clone(&db.pool)), AttachmentNamespace::Legacy).await?;
+    for record in [FULL, PAGE, INVALID] {
+        let (method, target, status, body) = corpus(record)?;
+        assert_eq!(
+            harness.operator(method, &target).await?,
+            (status, body),
+            "{target}"
+        );
+    }
+    Ok(())
+}
+
+async fn check_confined_refusal(method: Method) -> Result<()> {
+    let Some(mut db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client.batch_execute(DELETE_SQL).await?;
+    let harness = Harness::open(
+        Some(Arc::clone(&db.pool)),
+        AttachmentNamespace::Legacy,
+        ConfinedHistory::NativeRefusal,
+        None,
+    )
+    .await?;
+    let lock = db.client.transaction().await?;
+    lock.batch_execute("LOCK TABLE chat_messages, chat_attachments IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    // The shared browser verifier supplies this caller in the live path. Inject
+    // its typed result at the family seam to exercise only the approved S3 fixture.
+    let (parts, body) = confined_request(method, DELETE_PATH)?.into_parts();
+    let family: &dyn RouteFamily<FrontDoorState> = &CHAT;
+    assert!(
+        family.claims(&parts),
+        "approved fixture must claim confined history"
+    );
+    let mut router = family.router().with_state(harness.state.clone());
+    let response = timeout(TIMEOUT, router.call(Request::from_parts(parts, body))).await??;
+    assert_eq!(
+        reply(response).await?,
+        (StatusCode::NOT_FOUND, json!({"detail": "Not Found"}))
+    );
+    assert_eq!(
+        harness.python.calls(),
+        0,
+        "confined refusal must not reach the backend"
+    );
+    lock.rollback().await?;
+    assert_eq!(db.count(DELETE_KEY).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_confined_get_refuses_without_read() -> Result<()> {
+    check_confined_refusal(Method::GET).await
+}
+
+#[tokio::test]
+async fn history_confined_delete_refuses_without_mutation() -> Result<()> {
+    check_confined_refusal(Method::DELETE).await
+}
+
+#[tokio::test]
+async fn history_operator_get_reads_the_same_seeded_conversation() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client.batch_execute(FULL_SQL).await?;
+    let harness = Harness::native(Some(Arc::clone(&db.pool)), AttachmentNamespace::Legacy).await?;
+    let row_count = db.count("corpus-chat-read").await?;
+    let (method, target, status, body) = corpus(FULL)?;
+    assert_eq!(harness.operator(method, &target).await?, (status, body));
+    assert_eq!(row_count, 3);
+    assert_eq!(db.count("corpus-chat-read").await?, row_count);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_operator_delete_mutates_the_same_seeded_conversation() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client.batch_execute(DELETE_SQL).await?;
+    assert_eq!(db.count(DELETE_KEY).await?, 2);
+    let harness = Harness::native(Some(Arc::clone(&db.pool)), AttachmentNamespace::Legacy).await?;
+    let (method, target, status, body) = corpus(DELETE)?;
+    assert_eq!(harness.operator(method, &target).await?, (status, body));
+    assert_eq!(db.count(DELETE_KEY).await?, 0);
+    assert_eq!(db.count("corpus-chat-kept").await?, 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+mod local_attachment_delete {
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::DirBuilderExt;
+
+    use super::*;
+
+    const PROJECT: &str = "ea47971f-2322-4894-a876-25d6cd9af602";
+    const ATTACHMENT_IDS: [&str; 2] = [CONVERSATION_ATTACHMENT, MESSAGE_ATTACHMENT];
+    const BYTES: &[u8] = b"attachment fixture";
+
+    async fn attachment_count(db: &Fixture) -> Result<i64> {
+        let row = db
+            .client
+            .query_one(
+                "SELECT count(*) FROM chat_attachments WHERE id IN ($1::text::uuid, $2::text::uuid)",
+                &[&ATTACHMENT_IDS[0], &ATTACHMENT_IDS[1]],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    async fn check_delete(namespace: AttachmentNamespace, directory: &str) -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        db.client.batch_execute(DELETE_SQL).await?;
+        db.client
+            .batch_execute(
+                "INSERT INTO users (id, email, name, password_hash)
+                 VALUES ('ea47971f-2322-4894-a876-25d6cd9af601', 'chat@example.test', 'Chat', 'fixture');
+                 INSERT INTO machines (id, owner_user_id)
+                 VALUES ('ea47971f-2322-4894-a876-25d6cd9af601', 'ea47971f-2322-4894-a876-25d6cd9af601');
+                 INSERT INTO projects (id, name)
+                 VALUES ('ea47971f-2322-4894-a876-25d6cd9af602', 'Chat');",
+            )
+            .await?;
+        let message: String = db
+            .client
+            .query_one(
+                "SELECT id::text FROM chat_messages WHERE conversation_id = $1 AND seq = 1",
+                &[&DELETE_KEY],
+            )
+            .await?
+            .get(0);
+        let files = tempfile::tempdir()?;
+        let root = files.path().join("files");
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let mut paths = Vec::new();
+        let size_bytes = i32::try_from(BYTES.len())?;
+        for (id, conversation, message_id) in [
+            (ATTACHMENT_IDS[0], Some(DELETE_KEY), None),
+            (ATTACHMENT_IDS[1], None, Some(message.as_str())),
+        ] {
+            let parent = format!("{directory}/{PROJECT}/{}/{id}", &id[..2]);
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root.join(&parent))?;
+            let locator = format!("{parent}/fixture.png");
+            let path = root.join(&locator);
+            fs::write(&path, BYTES)?;
+            db.client
+                .execute(
+                    "INSERT INTO chat_attachments (id, machine_id, project_id, conversation_id,
+                        message_id, filename, mime_type, size_bytes, local_path, bound_at, published)
+                     VALUES ($1::text::uuid, 'ea47971f-2322-4894-a876-25d6cd9af601', $2::text::uuid,
+                        $3, $4, 'fixture.png', 'image/png', $5, $6, now(), true)",
+                    &[&id, &PROJECT, &conversation, &message_id, &size_bytes, &locator],
+                )
+                .await?;
+            assert_eq!(fs::read(&path)?, BYTES);
+            paths.push(path);
+        }
+        assert_eq!(db.count(DELETE_KEY).await?, 2);
+        assert_eq!(attachment_count(&db).await?, 2);
+        let bootstrap = format!("datastore_mode: local\nfiles_home: {}\n", json!(root));
+        let harness = Harness::open_with_bootstrap(
+            Some(Arc::clone(&db.pool)),
+            namespace,
+            ConfinedHistory::default(),
+            None,
+            &bootstrap,
+        )
+        .await?;
+        assert_eq!(
+            harness.operator(Method::DELETE, DELETE_PATH).await?,
+            (StatusCode::OK, json!({"deleted": 2}))
+        );
+        assert_eq!(db.count(DELETE_KEY).await?, 0);
+        assert_eq!(db.count("corpus-chat-kept").await?, 1);
+        assert_eq!(attachment_count(&db).await?, 0, "attachment rows remain");
+        for path in paths {
+            assert!(
+                !path.try_exists()?,
+                "attachment remains at {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_delete_removes_rows_and_bytes_in_legacy_layout() -> Result<()> {
+        check_delete(AttachmentNamespace::Legacy, "_personal/attachments").await
+    }
+
+    #[tokio::test]
+    async fn history_delete_removes_rows_and_bytes_in_canonical_layout() -> Result<()> {
+        check_delete(AttachmentNamespace::Canonical, "attachments").await
+    }
+}
+
+#[tokio::test]
+async fn history_remote_datastore_proxies_delete_and_keeps_native_get() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client.batch_execute(DELETE_SQL).await?;
+    db.client.batch_execute(FULL_SQL).await?;
+    let harness = Harness::open_with_bootstrap(
+        Some(Arc::clone(&db.pool)),
+        AttachmentNamespace::Legacy,
+        ConfinedHistory::PythonOwned,
+        None,
+        "datastore_mode: remote\n",
+    )
+    .await?;
+    assert_eq!(db.count(DELETE_KEY).await?, 2);
+    assert_eq!(
+        harness
+            .call(
+                &[&CHAT],
+                Some(RouteBackend::Native),
+                request(Method::DELETE, DELETE_PATH)?,
+            )
+            .await?,
+        (StatusCode::OK, json!(BACKEND_BODY)),
+    );
+    assert_eq!(harness.python.calls(), 1);
+    assert_eq!(db.count(DELETE_KEY).await?, 2);
+    let (method, target, status, body) = corpus(FULL)?;
+    assert_eq!(
+        harness
+            .call(
+                &[&CHAT],
+                Some(RouteBackend::Native),
+                request(method, &target)?,
+            )
+            .await?,
+        (status, body),
+    );
+    assert_eq!(harness.python.calls(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_confined_routes_still_proxy() -> Result<()> {
+    let harness = Harness::open(
+        None,
+        AttachmentNamespace::Legacy,
+        ConfinedHistory::PythonOwned,
+        None,
+    )
+    .await?;
+    let family: &dyn RouteFamily<FrontDoorState> = &CHAT;
+    for method in [Method::GET, Method::DELETE] {
+        let request = confined_request(method, FULL_PATH)?;
+        let (parts, body) = request.into_parts();
+        assert!(
+            !family.claims(&parts),
+            "S3 pending must leave confined history Python-owned"
+        );
+        assert_eq!(
+            harness
+                .call(
+                    &[&CHAT],
+                    Some(RouteBackend::Native),
+                    Request::from_parts(parts, body)
+                )
+                .await?,
+            (StatusCode::OK, json!(BACKEND_BODY)),
+        );
+    }
+    assert_eq!(harness.python.calls(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_defaults_proxy() -> Result<()> {
+    let harness = Harness::native(None, AttachmentNamespace::Legacy).await?;
+    for method in [Method::GET, Method::DELETE] {
+        assert_eq!(
+            harness
+                .call(FAMILIES, None, request(method, FULL_PATH)?)
+                .await?,
+            (StatusCode::OK, json!(BACKEND_BODY)),
+        );
+    }
+    assert_eq!(harness.python.calls(), 2);
+    let family = FAMILIES.iter().find(|family| family.name() == "chat");
+    assert!(
+        family.is_some(),
+        "the production chat family must be registered"
+    );
+    assert_eq!(
+        family.map(|family| family.default_backend()),
+        Some(RouteBackend::Proxy)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_compare_never_reexecutes_delete() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client.batch_execute(DELETE_SQL).await?;
+    db.client
+        .batch_execute(
+            "CREATE SEQUENCE chat_history_delete_calls;
+         GRANT USAGE ON SEQUENCE chat_history_delete_calls TO gobby_daemon_runtime;
+         CREATE FUNCTION count_chat_history_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM nextval('chat_history_delete_calls'); RETURN NULL; END; $$;
+         CREATE TRIGGER chat_history_delete_count AFTER DELETE ON chat_messages
+         FOR EACH STATEMENT EXECUTE FUNCTION count_chat_history_delete();",
+        )
+        .await?;
+    let harness = Harness::open(
+        Some(Arc::clone(&db.pool)),
+        AttachmentNamespace::Legacy,
+        ConfinedHistory::PythonOwned,
+        Some(Arc::clone(&db.pool)),
+    )
+    .await?;
+    let (method, target, status, body) = corpus(DELETE)?;
+    assert_eq!(
+        harness
+            .call(
+                FAMILIES,
+                Some(RouteBackend::Compare),
+                request(method, &target)?
+            )
+            .await?,
+        (status, body)
+    );
+    assert_eq!(harness.python.calls(), 1);
+    let counter = db
+        .client
+        .query_one(
+            "SELECT last_value, is_called FROM chat_history_delete_calls",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        (counter.get::<_, i64>(0), counter.get::<_, bool>(1)),
+        (1, true)
+    );
+    assert_eq!(db.count(DELETE_KEY).await?, 0);
+    assert_eq!(db.count("corpus-chat-kept").await?, 1);
+
+    let records = std::fs::read_to_string(log_path(harness.home.path())).unwrap_or_default();
+    let entries = records
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<Vec<Value>>>()?;
+    assert_eq!(
+        entries.len(),
+        1,
+        "DELETE must reach the compare write policy"
+    );
+    assert_eq!(entries[0]["path"], DELETE_PATH);
+    assert_eq!(entries[0]["method"], "DELETE");
+    assert_eq!(entries[0]["proxied_status"], 200);
+    assert!(entries[0]["native_status"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_db_error_does_not_echo_sql() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client.batch_execute(FULL_SQL).await?;
+    db.client.batch_execute(
+        "ALTER TABLE chat_messages RENAME TO original_chat_messages;
+         CREATE FUNCTION reject_chat_history_read() RETURNS boolean LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'chat-history-sql-sentinel'; END; $$;
+         CREATE VIEW chat_messages AS SELECT * FROM original_chat_messages WHERE reject_chat_history_read();
+         GRANT SELECT ON chat_messages TO gobby_daemon_runtime;",
+    ).await?;
+    let harness = Harness::native(Some(Arc::clone(&db.pool)), AttachmentNamespace::Legacy).await?;
+    let (status, body) = harness.operator(Method::GET, FULL_PATH).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!body.to_string().contains("chat-history-sql-sentinel"));
+    assert_eq!(
+        body,
+        json!({"status": "error", "message": "Internal server error", "error_logged": true})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_missing_pool_preserves_session_manager_detail() -> Result<()> {
+    let harness = Harness::native(None, AttachmentNamespace::Legacy).await?;
+    assert_eq!(
+        harness.operator(Method::GET, FULL_PATH).await?,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"detail": "Session manager not available"})
+        ),
+    );
+    Ok(())
+}
+
+const PROJECTION: &str = "/api/chat/history-attachment-projection/messages";
+const PROJECTION_KEY: &str = "history-attachment-projection";
+const MESSAGE_ID: &str = "5bc9501a-af94-4f12-8adc-94bd44d23e01";
+const CONVERSATION_ATTACHMENT: &str = "9c70d02b-68d0-4293-8a03-99aad02bb801";
+const MESSAGE_ATTACHMENT: &str = "9c70d02b-68d0-4293-8a03-99aad02bb802";
+const UNPUBLISHED_ATTACHMENT: &str = "9c70d02b-68d0-4293-8a03-99aad02bb803";
+const FOREIGN_ATTACHMENT: &str = "9c70d02b-68d0-4293-8a03-99aad02bb804";
+const MISSING_ATTACHMENT: &str = "9c70d02b-68d0-4293-8a03-99aad02bb805";
+
+fn old_content(id: &str) -> String {
+    format!("/api/chat/attachments/{id}/content")
+}
+
+fn attachment(id: &str, content_url: &str) -> Value {
+    json!({
+        "type": "attachment",
+        "attachment": {"id": id, "content_url": content_url, "filename": "image.png"},
+    })
+}
+
+async fn seed_projection(db: &Fixture, path: &Path, blocks: &Value) -> Result<()> {
+    let stored_path = path.to_str().expect("UTF-8 fixture path");
+    std::fs::write(path, b"unchanged attachment bytes")?;
+    db.client
+        .batch_execute(
+            "INSERT INTO users (id, email, name, password_hash)
+         VALUES ('ea47971f-2322-4894-a876-25d6cd9af601', 'chat@example.test', 'Chat', 'fixture');
+         INSERT INTO machines (id, owner_user_id)
+         VALUES ('ea47971f-2322-4894-a876-25d6cd9af601', 'ea47971f-2322-4894-a876-25d6cd9af601');
+         INSERT INTO projects (id, name)
+         VALUES ('ea47971f-2322-4894-a876-25d6cd9af602', 'Chat');",
+        )
+        .await?;
+    for (id, conversation, message, published) in [
+        (CONVERSATION_ATTACHMENT, Some(PROJECTION_KEY), None, true),
+        (MESSAGE_ATTACHMENT, None, Some(MESSAGE_ID), true),
+        (UNPUBLISHED_ATTACHMENT, Some(PROJECTION_KEY), None, false),
+        (
+            FOREIGN_ATTACHMENT,
+            Some("different-conversation"),
+            None,
+            true,
+        ),
+    ] {
+        db.client.execute(
+            "INSERT INTO chat_attachments (id, machine_id, project_id, conversation_id, message_id,
+                filename, mime_type, size_bytes, local_path, bound_at, published)
+             VALUES ($1::text::uuid, 'ea47971f-2322-4894-a876-25d6cd9af601',
+                'ea47971f-2322-4894-a876-25d6cd9af602', $2, $3,
+                'image.png', 'image/png', 26, $4, now(), $5)",
+            &[&id, &conversation, &message, &stored_path, &published],
+        ).await?;
+    }
+    db.client
+        .execute(
+            "INSERT INTO chat_messages (id, conversation_id, role, seq, content_blocks_json)
+         VALUES ($1::text::uuid, $2, 'agent', 1, $3::text::jsonb)",
+            &[&MESSAGE_ID, &PROJECTION_KEY, &blocks.to_string()],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn stored_blocks(db: &Fixture) -> Result<Value> {
+    let row = db
+        .client
+        .query_one(
+            "SELECT content_blocks_json::text FROM chat_messages WHERE id = $1::text::uuid",
+            &[&MESSAGE_ID],
+        )
+        .await?;
+    Ok(serde_json::from_str(row.try_get(0)?)?)
+}
+
+#[tokio::test]
+async fn history_canonical_attachment_urls_use_the_stored_binding() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let harness =
+        Harness::native(Some(Arc::clone(&db.pool)), AttachmentNamespace::Canonical).await?;
+    let path = harness.home.path().join("nonpublic-locator.png");
+    let original = json!([
+        attachment(CONVERSATION_ATTACHMENT, &old_content(CONVERSATION_ATTACHMENT)),
+        attachment(MESSAGE_ATTACHMENT, &old_content(MESSAGE_ATTACHMENT)),
+        {"type": "text", "text": "keep this sibling"},
+    ]);
+    seed_projection(&db, &path, &original).await?;
+    let (status, body) = harness.operator(Method::GET, PROJECTION).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["messages"][0]["content_blocks"],
+        json!([
+            attachment(CONVERSATION_ATTACHMENT, "/api/hub/chat/attachments/9c70d02b-68d0-4293-8a03-99aad02bb801/content"),
+            attachment(MESSAGE_ATTACHMENT, "/api/hub/chat/attachments/9c70d02b-68d0-4293-8a03-99aad02bb802/content"),
+            {"type": "text", "text": "keep this sibling"},
+        ])
+    );
+    assert!(!body.to_string().contains("nonpublic-locator.png"));
+    assert_eq!(stored_blocks(&db).await?, original);
+    assert_eq!(std::fs::read(path)?, b"unchanged attachment bytes");
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_projection_leaves_malformed_or_unrelated_json_intact() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let harness =
+        Harness::native(Some(Arc::clone(&db.pool)), AttachmentNamespace::Canonical).await?;
+    let url = old_content(CONVERSATION_ATTACHMENT);
+    let upper = CONVERSATION_ATTACHMENT.to_uppercase();
+    let malformed = json!([
+        null, 17, {"type": "attachment", "attachment": "not an object"},
+        {"type": "attachment", "attachment": {"content_url": url}},
+        {"type": "attachment", "attachment": {"id": CONVERSATION_ATTACHMENT, "content_url": 17}},
+        {"type": "text", "attachment": {"id": CONVERSATION_ATTACHMENT, "content_url": url}},
+        attachment(CONVERSATION_ATTACHMENT, &format!("{url}?v=1")),
+        attachment(CONVERSATION_ATTACHMENT, &format!("{url}#preview")),
+        attachment(CONVERSATION_ATTACHMENT, &format!("https://attachments.example{url}")),
+        attachment(CONVERSATION_ATTACHMENT, &url.replacen("9c70", "%39c70", 1)),
+        attachment(&upper, &old_content(&upper)),
+        attachment(CONVERSATION_ATTACHMENT, &old_content(MESSAGE_ATTACHMENT)),
+        attachment(FOREIGN_ATTACHMENT, &old_content(FOREIGN_ATTACHMENT)),
+        attachment(UNPUBLISHED_ATTACHMENT, &old_content(UNPUBLISHED_ATTACHMENT)),
+        attachment(MISSING_ATTACHMENT, &old_content(MISSING_ATTACHMENT)),
+    ]);
+    seed_projection(
+        &db,
+        &harness.home.path().join("stored-attachment.png"),
+        &malformed,
+    )
+    .await?;
+    let not_a_list = attachment(CONVERSATION_ATTACHMENT, &url);
+    db.client
+        .execute(
+            "INSERT INTO chat_messages (id, conversation_id, role, seq, content_blocks_json)
+         VALUES (gen_random_uuid(), $1, 'agent', 2, $2::text::jsonb),
+                (gen_random_uuid(), $1, 'agent', 3, '\"invalid inner JSON\"')",
+            &[&PROJECTION_KEY, &not_a_list.to_string()],
+        )
+        .await?;
+    let (status, body) = harness.operator(Method::GET, PROJECTION).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["messages"][0]["content_blocks"], malformed);
+    assert_eq!(body["messages"][1]["content_blocks"], not_a_list);
+    assert_eq!(body["messages"][2]["content_blocks"], json!([]));
+    assert_eq!(stored_blocks(&db).await?, malformed);
+    Ok(())
+}
+
+/// The two admitted callers that carry no history authority, with a label each.
+fn bearer_only_callers() -> Vec<(&'static str, Caller)> {
+    let claims = AgentClaims {
+        kind: "agent_run".into(),
+        session_id: "chat-bearer-session".into(),
+        project_id: "chat-bearer-project".into(),
+        machine_id: "chat-bearer-machine".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    };
+    let grant = managed_direct_grant(
+        "chat-bearer-project",
+        "chat-bearer-machine",
+        &DirectConnections::postgres("postgresql://grant@127.0.0.1:1/grant"),
+    );
+    vec![
+        ("agent renewal", Caller::AgentRenewal(claims.clone())),
+        (
+            "runtime grant",
+            Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+                principal: grant.principal.clone(),
+                grant,
+                bearer: GrantBearer::Agent(claims),
+            })),
+        ),
+    ]
+}
+
+// A renewal bearer and a runtime grant carry no history authority: the family claims
+// neither, and its router answers them the shared not-found before any pool access
+// (with no pool, a served request would answer 503).
+#[tokio::test]
+async fn history_renewal_and_grant_callers_get_no_native_history() -> Result<()> {
+    let harness = Harness::native(None, AttachmentNamespace::Legacy).await?;
+    let family: &dyn RouteFamily<FrontDoorState> = &CHAT;
+    for (label, caller) in bearer_only_callers() {
+        for method in [Method::GET, Method::DELETE] {
+            let mut request = request(method.clone(), FULL_PATH)?;
+            request
+                .extensions_mut()
+                .insert(Admission::Admitted(caller.clone()));
+            let (parts, body) = request.into_parts();
+            assert!(
+                !family.claims(&parts),
+                "{method} must stay on Python for the {label} caller"
+            );
+            let mut router = family.router().with_state(harness.state.clone());
+            let response =
+                timeout(TIMEOUT, router.call(Request::from_parts(parts, body))).await??;
+            assert_eq!(
+                reply(response).await?,
+                (StatusCode::NOT_FOUND, json!({"detail": "Not Found"})),
+                "{method} for the {label} caller"
+            );
+        }
+    }
+    assert_eq!(harness.python.calls(), 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+mod attachment_hygiene {
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::DirBuilderExt;
+
+    use chrono::{DateTime, Utc};
+    use gobby_chat::sweep::StaleUploads;
+    use gobby_core::periodic::NativeStop;
+    use gobby_projects::attachments::cleanup::{
+        AttachmentOwner, CleanupOutcome, CleanupScope, remove_owned_attachment,
+    };
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const PROJECT: &str = "cc9c2f66-af89-45e3-ba50-78e66881751b";
+    const CUTOFF: &str = "2020-01-02T00:00:00Z";
+    const OLD: &str = "2020-01-01T00:00:00Z";
+    const TERMINAL: &str = "hygiene-terminal-conversation";
+    const BYTES: &[u8] = b"stale upload fixture";
+
+    type ClaimState = (Option<String>, Option<String>);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SweepHome {
+        Available,
+        Unconfigured,
+        MissingDirectory,
+    }
+
+    async fn claim_state(db: &Fixture, id: &str) -> Result<Option<ClaimState>> {
+        let row = db
+            .client
+            .query_opt(
+                "SELECT claim_token::text, claimed_at::text FROM chat_attachments
+                 WHERE id = $1::text::uuid",
+                &[&id],
+            )
+            .await?;
+        Ok(row.map(|row| (row.get(0), row.get(1))))
+    }
+
+    async fn seed_sweep_world(db: &Fixture) -> Result<()> {
+        db.client
+            .batch_execute(
+                "INSERT INTO users (id, email, name, password_hash)
+                 VALUES ('cc9c2f66-af89-45e3-ba50-78e66881751a', 'sweep@example.test', 'Sweep', 'fixture');
+                 INSERT INTO machines (id, owner_user_id)
+                 VALUES ('cc9c2f66-af89-45e3-ba50-78e66881751a', 'cc9c2f66-af89-45e3-ba50-78e66881751a');
+                 INSERT INTO projects (id, name)
+                 VALUES ('cc9c2f66-af89-45e3-ba50-78e66881751b', 'Sweep');
+                 INSERT INTO chat_attachment_cleanup_fences (scope_kind, scope_id, state)
+                 VALUES ('conversation', 'hygiene-terminal-conversation', 'terminal');",
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn check_sweep(
+        namespace: AttachmentNamespace,
+        directory: &str,
+        files_home: SweepHome,
+    ) -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        seed_sweep_world(&db).await?;
+
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("files");
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let size = i32::try_from(BYTES.len())?;
+        let mut fixtures = Vec::new();
+        for (label, published, created, claimed, live_claim, conversation, eligible) in [
+            (
+                "expired unpublished",
+                false,
+                OLD,
+                Some(OLD),
+                false,
+                None,
+                true,
+            ),
+            ("expired unbound", true, OLD, None, false, None, true),
+            ("at cutoff", true, CUTOFF, None, false, None, false),
+            ("live claim", true, OLD, None, true, None, false),
+            (
+                "terminal bound",
+                true,
+                OLD,
+                None,
+                false,
+                Some(TERMINAL),
+                false,
+            ),
+            (
+                "ambiguous unpublished",
+                false,
+                OLD,
+                None,
+                false,
+                None,
+                false,
+            ),
+        ] {
+            let id = Uuid::new_v4().to_string();
+            let token = (claimed.is_some() || live_claim).then(|| Uuid::new_v4().to_string());
+            let parent = format!("{directory}/{PROJECT}/{}/{id}", &id[..2]);
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root.join(&parent))?;
+            let locator = format!("{parent}/fixture.png");
+            let path = root.join(&locator);
+            fs::write(&path, BYTES)?;
+            db.client
+                .execute(
+                    "INSERT INTO chat_attachments (id, machine_id, project_id, filename, mime_type,
+                        size_bytes, local_path, published, created_at, claim_token, claimed_at,
+                        conversation_id, bound_at)
+                     VALUES ($1::text::uuid, 'cc9c2f66-af89-45e3-ba50-78e66881751a', $2::text::uuid,
+                        'fixture.png', 'image/png', $3, $4, $5, $6::text::timestamptz,
+                        $7::text::uuid, CASE WHEN $8 THEN clock_timestamp() ELSE $9::text::timestamptz END,
+                        $10::text, CASE WHEN $10::text IS NULL THEN NULL ELSE $6::text::timestamptz END)",
+                    &[&id, &PROJECT, &size, &locator, &published, &created, &token, &live_claim,
+                      &claimed, &conversation],
+                )
+                .await?;
+            let claim = claim_state(&db, &id).await?;
+            assert!(claim.is_some(), "seeded {label} row");
+            assert_eq!(fs::read(&path)?, BYTES, "seeded {label} file");
+            fixtures.push((label, id, path, claim, eligible));
+        }
+
+        let mut bootstrap = "datastore_mode: local\n".to_owned();
+        if files_home != SweepHome::Unconfigured {
+            bootstrap.push_str(&format!("files_home: {}\n", json!(root)));
+        }
+        let harness = Harness::open_with_bootstrap(
+            Some(Arc::clone(&db.pool)),
+            namespace,
+            ConfinedHistory::default(),
+            None,
+            &bootstrap,
+        )
+        .await?;
+        let sweep = StaleUploads::new(Arc::clone(&db.pool), &harness.state.context);
+        let retained_root = home.path().join("retained-files");
+        if files_home == SweepHome::MissingDirectory {
+            fs::rename(&root, &retained_root)?;
+            assert!(!root.try_exists()?, "the configured files home is missing");
+        }
+        let cutoff = CUTOFF.parse::<DateTime<Utc>>()?;
+        let (_sender, receiver) = watch::channel(false);
+        let removed = timeout(TIMEOUT, sweep.sweep(cutoff, &NativeStop(receiver))).await??;
+        let available = files_home == SweepHome::Available;
+        assert_eq!(removed, if available { 2 } else { 0 });
+        if files_home == SweepHome::MissingDirectory {
+            assert!(!root.try_exists()?, "the sweep left the missing home alone");
+            fs::rename(&retained_root, &root)?;
+        }
+
+        for (label, id, path, claim, eligible) in fixtures {
+            if eligible && available {
+                assert_eq!(claim_state(&db, &id).await?, None, "removed {label} row");
+                assert!(!path.try_exists()?, "removed {label} file");
+            } else {
+                let expected = if eligible && files_home == SweepHome::MissingDirectory {
+                    // Failed cleanup releases its claim and preserves the age of an abandoned upload.
+                    claim.map(|(_, claimed_at)| (None, claimed_at))
+                } else {
+                    claim
+                };
+                assert_eq!(claim_state(&db, &id).await?, expected, "kept {label} row");
+                assert_eq!(fs::read(&path)?, BYTES, "kept {label} file");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sweep_deletes_only_stale_uploads_in_the_legacy_layout() -> Result<()> {
+        check_sweep(
+            AttachmentNamespace::Legacy,
+            "_personal/attachments",
+            SweepHome::Available,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn sweep_deletes_only_stale_uploads_in_the_canonical_layout() -> Result<()> {
+        check_sweep(
+            AttachmentNamespace::Canonical,
+            "attachments",
+            SweepHome::Available,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn sweep_without_files_home_keeps_rows_and_files_in_both_layouts() -> Result<()> {
+        check_sweep(
+            AttachmentNamespace::Legacy,
+            "_personal/attachments",
+            SweepHome::Unconfigured,
+        )
+        .await?;
+        check_sweep(
+            AttachmentNamespace::Canonical,
+            "attachments",
+            SweepHome::Unconfigured,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn sweep_missing_files_home_releases_claims_and_retains_attachments() -> Result<()> {
+        check_sweep(
+            AttachmentNamespace::Legacy,
+            "_personal/attachments",
+            SweepHome::MissingDirectory,
+        )
+        .await?;
+        check_sweep(
+            AttachmentNamespace::Canonical,
+            "attachments",
+            SweepHome::MissingDirectory,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn sweep_rechecks_claim_and_binding_before_cleanup() -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        seed_sweep_world(&db).await?;
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("files");
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let project_id = Uuid::parse_str(PROJECT)?;
+        let cutoff = CUTOFF.parse::<DateTime<Utc>>()?;
+        let size = i32::try_from(BYTES.len())?;
+        let candidates = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let [leased, bound, unchanged] = candidates.map(|id| id.to_string());
+        let locator = |id: &str| format!("attachments/{PROJECT}/{}/{id}/fixture.png", &id[..2]);
+        for id in [&leased, &bound, &unchanged] {
+            let relative = locator(id);
+            let path = root.join(&relative);
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().expect("the fixture file has a parent"))?;
+            fs::write(&path, BYTES)?;
+            db.client
+                .execute(
+                    "INSERT INTO chat_attachments (id, machine_id, project_id, filename, mime_type,
+                    size_bytes, local_path, published, created_at)
+                     VALUES ($1::text::uuid, 'cc9c2f66-af89-45e3-ba50-78e66881751a', $2::text::uuid,
+                        'fixture.png', 'image/png', $3, $4, TRUE, $5::text::timestamptz)",
+                    &[id, &PROJECT, &size, &relative, &OLD],
+                )
+                .await?;
+        }
+
+        // The seeded IDs start out eligible. Commit the owner state changes before handing
+        // those same candidates to the cleanup boundary.
+        let token = Uuid::new_v4().to_string();
+        let claimed = db
+            .client
+            .query_one(
+                "UPDATE chat_attachments SET claim_token = $2::text::uuid, claimed_at = clock_timestamp()
+                 WHERE id = $1::text::uuid RETURNING claim_token::text, claimed_at::text",
+                &[&leased, &token],
+            )
+            .await?;
+        let expected_lease: ClaimState = (claimed.get(0), claimed.get(1));
+        assert_eq!(expected_lease.0.as_deref(), Some(token.as_str()));
+        assert!(expected_lease.1.is_some());
+        assert_eq!(
+            db.client
+                .execute(
+                    "UPDATE chat_attachments SET conversation_id = $2, bound_at = clock_timestamp()
+                     WHERE id = $1::text::uuid",
+                    &[&bound, &TERMINAL],
+                )
+                .await?,
+            1
+        );
+
+        let owner = AttachmentOwner {
+            pool: &db.pool,
+            files_home: Some(&root),
+            namespace: AttachmentNamespace::Canonical,
+        };
+        for (id, expected) in candidates.into_iter().zip([
+            CleanupOutcome::Ineligible,
+            CleanupOutcome::Ineligible,
+            CleanupOutcome::Removed,
+        ]) {
+            let result = timeout(
+                TIMEOUT,
+                remove_owned_attachment(
+                    &owner,
+                    id,
+                    project_id,
+                    CleanupScope::StaleUpload { cutoff },
+                ),
+            )
+            .await??;
+            assert_eq!(result, expected, "candidate {id}");
+        }
+        assert_eq!(claim_state(&db, &leased).await?, Some(expected_lease));
+        assert_eq!(claim_state(&db, &bound).await?, Some((None, None)));
+        let stored_binding: Option<String> = db
+            .client
+            .query_one(
+                "SELECT conversation_id FROM chat_attachments WHERE id = $1::text::uuid",
+                &[&bound],
+            )
+            .await?
+            .get(0);
+        assert_eq!(stored_binding.as_deref(), Some(TERMINAL));
+        for id in [&leased, &bound] {
+            assert_eq!(fs::read(root.join(locator(id)))?, BYTES);
+        }
+        assert_eq!(claim_state(&db, &unchanged).await?, None);
+        assert!(!root.join(locator(&unchanged)).try_exists()?);
+        Ok(())
+    }
+}

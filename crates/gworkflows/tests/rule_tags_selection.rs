@@ -53,7 +53,7 @@ fn tags_column_reaches_the_stored_row() {
     drop(client);
     let pool = fixture_pool(run.url());
     let rows = fixture_runtime().block_on(async {
-        RuleRepository::new(pool)
+        RuleRepository::new(std::sync::Arc::new(pool))
             .load(&[RuleTriggerEvent::TurnEnd], None)
             .await
             .expect("global scope")
@@ -84,7 +84,7 @@ async fn tags_survive_the_cache_and_the_compiled_row() {
     assert_eq!(loaded_tags(&snapshot.rules[0]), ["sample-b", "sample-a"]);
 
     let load = compiler()
-        .load(&Rows::new(tagged()), RuleTriggerEvent::TurnEnd, None)
+        .load(&Rows::new(tagged()), &[RuleTriggerEvent::TurnEnd], None)
         .await
         .expect("compiled rows");
     assert_eq!(compiled_tags(&load.rules[0]), ["sample-b", "sample-a"]);
@@ -101,7 +101,7 @@ async fn absent_tags_read_as_empty() {
     assert_eq!(loaded_tags(&snapshot.rules[0]), Vec::<String>::new());
 
     let load = compiler()
-        .load(&Rows::new(untagged()), RuleTriggerEvent::TurnEnd, None)
+        .load(&Rows::new(untagged()), &[RuleTriggerEvent::TurnEnd], None)
         .await
         .expect("compiled rows");
     assert_eq!(compiled_tags(&load.rules[0]), Vec::<String>::new());
@@ -175,11 +175,11 @@ async fn same_revision_vector_reuses_and_each_component_reloads() {
     let rows = Rows::new(notes());
     let rules = compiler();
     rules
-        .load(&rows, RuleTriggerEvent::TurnEnd, None)
+        .load(&rows, &[RuleTriggerEvent::TurnEnd], None)
         .await
         .expect("first load");
     rules
-        .load(&rows, RuleTriggerEvent::TurnEnd, None)
+        .load(&rows, &[RuleTriggerEvent::TurnEnd], None)
         .await
         .expect("same vector");
     assert_eq!(rows.loads(), 1, "the same vector reuses the compiled rows");
@@ -212,7 +212,7 @@ async fn same_revision_vector_reuses_and_each_component_reloads() {
     for (loads, (component, revision)) in (2..).zip(changes) {
         rows.set_revision(revision);
         let load = rules
-            .load(&rows, RuleTriggerEvent::TurnEnd, None)
+            .load(&rows, &[RuleTriggerEvent::TurnEnd], None)
             .await
             .expect("changed vector");
         assert_eq!(load.revision, revision);
@@ -251,7 +251,7 @@ fn source_column_reaches_the_stored_row() {
     drop(client);
     let pool = fixture_pool(run.url());
     let rows = fixture_runtime().block_on(async {
-        RuleRepository::new(pool)
+        RuleRepository::new(std::sync::Arc::new(pool))
             .load(&[RuleTriggerEvent::TurnEnd], None)
             .await
             .expect("global scope")
@@ -345,7 +345,7 @@ fn malformed_tags_read_like_python_rows() {
     drop(client);
     let pool = fixture_pool(run.url());
     let rows = fixture_runtime().block_on(async {
-        RuleRepository::new(pool)
+        RuleRepository::new(std::sync::Arc::new(pool))
             .load(&[RuleTriggerEvent::TurnEnd], None)
             .await
             .expect("global scope")

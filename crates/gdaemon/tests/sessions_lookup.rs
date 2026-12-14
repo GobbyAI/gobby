@@ -36,6 +36,9 @@ use tower_service::Service;
 
 use super::fixture_database::migrated_database;
 
+#[path = "sessions_lookup/task_pass.rs"]
+mod task_pass;
+
 const PROJECT: &str = "51000000-0000-4000-8000-000000000001";
 const AWAY: &str = "51000000-0000-4000-8000-000000000002";
 const SESSION: &str = "52000000-0000-4000-8000-000000000001";
@@ -608,6 +611,60 @@ fn hook_rule_task_queries_refuse_ambiguous_and_out_of_scope_refs() {
         ];
         assert_eq!(grants, [Ok(false), Ok(false), Ok(false)]);
     });
+}
+
+#[test]
+fn hook_rule_task_id_resolves_only_in_the_admitted_project() {
+    let seed = format!(
+        "INSERT INTO tasks (id, project_id, title, seq_num)
+         VALUES ('{HOME_TASK}', '{PROJECT}', 'Home', 9),
+                ('{AWAY_TASK}', '{AWAY}', 'Away', 9);"
+    );
+    seeded(&seed, async |pool| {
+        let scope = ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID"));
+        let mut confined = HookRuleTaskQueries::new(&pool, scope);
+        let mut unconfined = HookRuleTaskQueries::new(&pool, ProjectScope::Unconfined);
+        let actual = [
+            confined.task_id("#9").await,
+            confined.task_id("9").await,
+            confined.task_id("lookup-home#9").await,
+            confined.task_id(HOME_TASK).await,
+            confined.task_id("lookup-away#9").await,
+            confined.task_id(AWAY_TASK).await,
+            confined.task_id("#99").await,
+            confined.task_id("not-a-task").await,
+            unconfined.task_id("#9").await,
+            unconfined.task_id(HOME_TASK).await,
+        ];
+        let home = Ok(Some(HOME_TASK.to_owned()));
+        assert_eq!(
+            actual,
+            [
+                home.clone(),
+                home.clone(),
+                home.clone(),
+                home,
+                Ok(None),
+                Ok(None),
+                Ok(None),
+                Ok(None),
+                Ok(None),
+                Ok(None),
+            ]
+        );
+    });
+}
+
+#[test]
+fn hook_rule_task_id_reports_an_owner_read_error() {
+    seeded(
+        "ALTER TABLE tasks RENAME TO lookup_fault_fixture",
+        async |pool| {
+            let scope = ProjectScope::Confined(PROJECT.parse().expect("fixture project UUID"));
+            let mut queries = HookRuleTaskQueries::new(&pool, scope);
+            assert_eq!(queries.task_id("#9").await, Err(HelperError::Seam));
+        },
+    );
 }
 
 fn seeded(seed: &str, test: impl AsyncFnOnce(Arc<Pool>)) {
@@ -1289,5 +1346,117 @@ mod gateway {
                 "production Sessions candidate is registered"
             );
         });
+    }
+}
+
+#[test]
+fn hook_preparation_existing_platform_id_reads_only_an_admitted_row() {
+    use gobby_daemon::hook_preparation_reads::read_preparation_selection;
+    use gobby_ingress::sessions::lookup::BindingRow;
+    use gobby_ingress::sessions::preparation::{SelectedSession, Selection, SessionCandidate};
+    use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
+    use gobby_workflows::engine::driver::PassProject;
+
+    const RUN: &str = "56000000-0000-4000-8000-000000000001";
+    seeded(
+        &format!(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt)
+             VALUES ('{RUN}', '{MACHINE}', '{SESSION}', 'claude', 'synthetic');
+             UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';"
+        ),
+        async |pool| {
+            let machine = MACHINE.parse().unwrap();
+            let project = PassProject::Project(PROJECT.parse().unwrap());
+            let sink: StatusSink = Arc::new(|_| panic!("selection must not dispatch effects"));
+            let rows = HookRows::new(&pool, &sink, None, machine);
+            let event = preparation_event("lookup-twin");
+            let selection = Selection::PlatformId(SESSION);
+            let expected = SelectedSession::Candidate(SessionCandidate {
+                row: BindingRow {
+                    id: SESSION.into(),
+                    machine_id: Some(MACHINE.into()),
+                    session_type: "terminal".into(),
+                    terminal_context: Some(json!({"parent_pid":424242,"tmux_pane":"%synthetic"})),
+                },
+                expected_run_id: Some(RUN.into()),
+            });
+            assert_eq!(
+                read_preparation_selection(&rows, machine, project, &event, selection).await,
+                Ok(expected)
+            );
+            for (origin, selection) in [
+                (machine, Selection::PlatformId(AWAY_SESSION)),
+                (uuid::Uuid::from_u128(42), selection),
+                (machine, Selection::PlatformId("invalid-id")),
+            ] {
+                assert_eq!(
+                    read_preparation_selection(&rows, origin, project, &event, selection).await,
+                    Ok(SelectedSession::Miss)
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn hook_preparation_existing_exact_lookup_respects_project_source_and_retirement() {
+    use gobby_daemon::hook_preparation_reads::read_preparation_selection;
+    use gobby_ingress::pipeline::DispatchError;
+    use gobby_ingress::sessions::preparation::{SelectedSession, Selection};
+    use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
+    use gobby_workflows::{engine::driver::PassProject, event::SessionSource};
+
+    const EXPIRED: &str = "52000000-0000-4000-8000-000000000006";
+    seeded(
+        &format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             VALUES ('{EXPIRED}', 'lookup-retired', '{MACHINE}', 'claude', '{PROJECT}', 2, 'expired');"
+        ),
+        async |pool| {
+            let machine = MACHINE.parse().unwrap();
+            let project = PassProject::Project(PROJECT.parse().unwrap());
+            let sink: StatusSink = Arc::new(|_| panic!("selection must not dispatch effects"));
+            let rows = HookRows::new(&pool, &sink, None, machine);
+            let mut event = preparation_event("lookup-twin");
+            let actual = read_preparation_selection(&rows, machine, project, &event, Selection::Exact).await;
+            assert!(
+                matches!(&actual, Ok(SelectedSession::Candidate(candidate)) if candidate.row.id == SESSION),
+                "{actual:?}"
+            );
+            event.source = SessionSource::Codex;
+            assert_eq!(
+                read_preparation_selection(&rows, machine, project, &event, Selection::Exact).await,
+                Ok(SelectedSession::Miss)
+            );
+            let event = preparation_event("lookup-retired");
+            assert_eq!(
+                read_preparation_selection(&rows, machine, project, &event, Selection::Exact).await,
+                Ok(SelectedSession::Miss)
+            );
+            assert_eq!(
+                read_preparation_selection(&rows, machine, project, &event, Selection::Recover).await,
+                Err(DispatchError::SeamUnavailable)
+            );
+        },
+    );
+}
+
+fn preparation_event(external_id: &str) -> gobby_workflows::event::HookEvent {
+    use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
+
+    HookEvent {
+        event_type: HookEventType::BeforeTool,
+        session_id: external_id.into(),
+        source: SessionSource::Claude,
+        timestamp: time::OffsetDateTime::UNIX_EPOCH,
+        data: Default::default(),
+        machine_id: None,
+        cwd: None,
+        user_id: None,
+        project_id: None,
+        task_id: None,
+        workflow_id: None,
+        metadata: Default::default(),
+        lifecycle: Default::default(),
     }
 }
