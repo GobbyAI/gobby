@@ -92,7 +92,9 @@ _S11_FD = "GOBBY_SINGLETON_LOCK_FD"
 _S11_ROLE = "GOBBY_SINGLETON_LOCK_ROLE"
 _S11_GENERATION = "GOBBY_SINGLETON_LOCK_GENERATION"
 _S11_REFUSAL = b"inherited singleton claim could not be verified"
-_S11_DEADLINE = 10
+# Every use is an upper bound on a fixture that answers in well under a second when idle; a
+# shared host at load 16 has kept one past 10 seconds before its barrier line.
+_S11_DEADLINE = 60
 _S11_UNIX = pytest.mark.skipif(os.name != "posix", reason="requires Unix descriptor passing")
 
 
