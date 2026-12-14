@@ -1,12 +1,13 @@
-//! Scoped skill search, ported from Python's `search_skills` tool over its local
-//! keyword scorer (`skills/search.py`). No embedding backend is wired in this
-//! crate, so the embedding-preferred mode takes Python's keyword fallback. Rows are
-//! read live from the database on every call, so a committed change is searchable at
-//! once and an uncommitted one is not.
+//! Scoped skill search, ported from Python's `search_skills` tool. The
+//! embedding-preferred mode follows Python's keyword fallback chain until an
+//! embedding backend is bound. Each call reads the current committed skill rows.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::TransactionError;
+use gobby_core::search::keyword::{FittedIndex, TableSpec, search_async_in};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -14,6 +15,19 @@ use crate::registry::{Failure, Registry};
 
 /// Python `search_skills` indexes `list_skills(..., limit=10_000)`.
 const INDEX_LIMIT: i64 = 10_000;
+const SKILLS: TableSpec = TableSpec {
+    name: "skills",
+    aliases: &[],
+    columns: &["name", "description", "content"],
+    tie_break: &["id"],
+    active_column: None,
+};
+const VISIBLE_CANDIDATES: &str = "SELECT id, name, description, metadata::text FROM (
+     SELECT DISTINCT ON (name) id, name, description, metadata FROM skills
+      WHERE deleted_at IS NULL AND enabled
+        AND (project_id IS NULL OR ($1::uuid IS NOT NULL AND project_id = $1::uuid))
+      ORDER BY name, (project_id IS NOT NULL) DESC
+ ) AS visible ORDER BY name LIMIT $2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
@@ -51,7 +65,7 @@ struct Candidate {
 
 impl Registry {
     /// Python `search_skills`: enabled live skills in the caller's scope, one per name
-    /// with the project row first, ranked by the keyword scorer.
+    /// with the project row first, ranked within that visible set.
     pub async fn search(
         &self,
         project: Option<Uuid>,
@@ -63,23 +77,48 @@ impl Registry {
                 "Query is required and cannot be empty",
             ));
         }
-        let rows = self
-            .pool()
-            .transaction(None, async |tx| -> Result<_, Failure> {
-                Ok(tx
-                    .query(
-                        "SELECT id, name, description, metadata::text FROM (
-                             SELECT DISTINCT ON (name) id, name, description, metadata FROM skills
-                              WHERE deleted_at IS NULL AND enabled
-                                AND (project_id IS NULL
-                                     OR ($1::uuid IS NOT NULL AND project_id = $1::uuid))
-                              ORDER BY name, (project_id IS NOT NULL) DESC
-                         ) AS visible ORDER BY name LIMIT $2",
-                        &[&project, &INDEX_LIMIT],
-                    )
-                    .await?)
-            })
-            .await?;
+        let (wanted, window, filtered) = search_window(&query);
+        let (rows, scores) = match query.mode {
+            SearchMode::Keyword => {
+                let rows = self
+                    .pool()
+                    .transaction(None, async |tx| -> Result<_, Failure> {
+                        Ok(tx
+                            .query(VISIBLE_CANDIDATES, &[&project, &INDEX_LIMIT])
+                            .await?)
+                    })
+                    .await?;
+                (rows, Ok(Vec::new()))
+            }
+            SearchMode::EmbeddingPreferred => {
+                async {
+                    let mut client = self.pool().get().await.map_err(TransactionError::from)?;
+                    let tx = client.transaction().await.map_err(TransactionError::from)?;
+                    tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                        .await
+                        .map_err(TransactionError::from)?;
+                    let rows = tx
+                        .query(VISIBLE_CANDIDATES, &[&project, &INDEX_LIMIT])
+                        .await
+                        .map_err(TransactionError::from)?;
+                    let ids: Vec<String> = rows
+                        .iter()
+                        .map(|row| row.get::<_, Uuid>(0).to_string())
+                        .collect();
+                    let allowed: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    let limit = i64::try_from(window).unwrap_or(i64::MAX);
+                    let scores =
+                        search_async_in(&tx, &SKILLS, query.query, limit, &[], Some(&allowed))
+                            .await;
+                    if scores.is_ok() {
+                        tx.commit().await.map_err(TransactionError::from)?;
+                    }
+                    // Dropping the transaction after a backend error rolls it back.
+                    Ok::<_, Failure>((rows, scores))
+                }
+                .await?
+            }
+        };
         let candidates = rows
             .into_iter()
             .map(|row| {
@@ -97,7 +136,38 @@ impl Registry {
                 ))
             })
             .collect::<Result<Vec<_>, DomainError>>()?;
-        Ok(rank(candidates, &query))
+        let ranked = match scores {
+            Ok(scores) => scores,
+            Err(_) => fitted_scores(&candidates, query.query, window),
+        };
+        let scored = if ranked.is_empty() {
+            rank_local(candidates, query.query)
+        } else {
+            let mut candidates: HashMap<Uuid, Candidate> = candidates
+                .into_iter()
+                .map(|candidate| (candidate.id, candidate))
+                .collect();
+            ranked
+                .into_iter()
+                .filter_map(|(id, score)| {
+                    let id = Uuid::parse_str(&id).ok()?;
+                    candidates.remove(&id).map(|candidate| (score, candidate))
+                })
+                .collect()
+        };
+        Ok(scored
+            .into_iter()
+            .take(window)
+            .filter(|(_, candidate)| !filtered || admits(candidate, &query))
+            .take(wanted)
+            .filter(|(_, candidate)| query.include_internal || !candidate.internal)
+            .take(query.top_k)
+            .map(|(score, candidate)| SearchHit {
+                skill_id: candidate.id,
+                skill_name: candidate.name,
+                score,
+            })
+            .collect())
     }
 }
 
@@ -127,7 +197,7 @@ fn candidate(id: Uuid, name: String, description: &str, metadata: &Value) -> Can
     };
     Candidate {
         id,
-        text: text.to_lowercase(),
+        text,
         name,
         category,
         tags,
@@ -135,10 +205,9 @@ fn candidate(id: Uuid, name: String, description: &str, metadata: &Value) -> Can
     }
 }
 
-/// Python's pipeline: score and order, apply the category, tag and name filters over
-/// an over-fetch, then drop internal skills over a second over-fetch.
-fn rank(candidates: Vec<Candidate>, query: &SearchQuery<'_>) -> Vec<SearchHit> {
-    let lowered = query.query.to_lowercase();
+/// Rank local keyword matches with Python's lexical tie break.
+fn rank_local(candidates: Vec<Candidate>, query: &str) -> Vec<(f64, Candidate)> {
+    let lowered = query.to_lowercase();
     let terms: Vec<String> = lowered
         .replace('-', " ")
         .split_whitespace()
@@ -157,6 +226,25 @@ fn rank(candidates: Vec<Candidate>, query: &SearchQuery<'_>) -> Vec<SearchHit> {
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.name.cmp(&b.name))
     });
+    scored
+}
+
+fn fitted_scores(candidates: &[Candidate], query: &str, limit: usize) -> Vec<(String, f64)> {
+    let items: Vec<_> = candidates
+        .iter()
+        .map(|candidate| (candidate.id.to_string(), candidate.text.as_str()))
+        .collect();
+    let items: Vec<_> = items
+        .iter()
+        .map(|(id, text)| (id.as_str(), *text))
+        .collect();
+    let mut index = FittedIndex::default();
+    index.fit(&items);
+    index.search(query, limit)
+}
+
+/// Over-fetch first for internal skills and again for category, tag and name filters.
+fn search_window(query: &SearchQuery<'_>) -> (usize, usize, bool) {
     let wanted = if query.include_internal {
         query.top_k
     } else {
@@ -172,26 +260,15 @@ fn rank(candidates: Vec<Candidate>, query: &SearchQuery<'_>) -> Vec<SearchHit> {
     } else {
         wanted
     };
-    scored
-        .into_iter()
-        .take(window)
-        .filter(|(_, candidate)| !filtered || admits(candidate, query))
-        .take(wanted)
-        .filter(|(_, candidate)| query.include_internal || !candidate.internal)
-        .take(query.top_k)
-        .map(|(score, candidate)| SearchHit {
-            skill_id: candidate.id,
-            skill_name: candidate.name,
-            score,
-        })
-        .collect()
+    (wanted, window, filtered)
 }
 
 /// Python's local scorer: term coverage, name coverage, and the whole query.
 fn score(candidate: &Candidate, terms: &[String], lowered: &str) -> Option<f64> {
+    let text = candidate.text.to_lowercase();
     let matched = terms
         .iter()
-        .filter(|term| candidate.text.contains(term.as_str()))
+        .filter(|term| text.contains(term.as_str()))
         .count();
     if terms.is_empty() || matched == 0 {
         return None;
@@ -202,11 +279,7 @@ fn score(candidate: &Candidate, terms: &[String], lowered: &str) -> Option<f64> 
         .filter(|term| name.contains(term.as_str()))
         .count();
     let total = terms.len() as f64;
-    let whole = if candidate.text.contains(lowered) {
-        0.1
-    } else {
-        0.0
-    };
+    let whole = if text.contains(lowered) { 0.1 } else { 0.0 };
     Some((0.75 * (matched as f64 / total) + 0.15 * (named as f64 / total) + whole).min(1.0))
 }
 

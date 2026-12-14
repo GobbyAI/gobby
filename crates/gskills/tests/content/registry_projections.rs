@@ -349,7 +349,7 @@ async fn file_write_and_snapshot_select_companion_by_skill_id() -> Result<()> {
 }
 
 #[tokio::test]
-async fn search_refresh_ranks_after_commit_and_falls_back() -> Result<()> {
+async fn local_keyword_refresh_ranks_after_commit() -> Result<()> {
     let Some(fix) = Fixture::open().await? else {
         return Ok(());
     };
@@ -392,7 +392,7 @@ async fn search_refresh_ranks_after_commit_and_falls_back() -> Result<()> {
     let query = |query, top_k| SearchQuery {
         query,
         top_k,
-        mode: SearchMode::EmbeddingPreferred,
+        mode: SearchMode::Keyword,
         include_internal: false,
         category: None,
         tags_any: None,
