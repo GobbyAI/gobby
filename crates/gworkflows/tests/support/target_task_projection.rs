@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::driver_cases::{Admission, Probe, event, input, note_row, subject};
-use crate::lifecycle_rewrite::{Seams, subject as lifecycle};
+use crate::lifecycle_rewrite::{ProxyResult, ScriptedProxy, Seams, subject as lifecycle};
 
 const PROJECT: Uuid = Uuid::from_u128(601);
 const FOREIGN: Uuid = Uuid::from_u128(602);
@@ -259,5 +259,197 @@ async fn commit_reads_require_before_tool_task_lifecycle_edit_and_project() {
                 HookDecision::Allow
             },
         );
+    }
+}
+
+fn replay_probe(edited_replacement: bool) -> Arc<Probe> {
+    let probe = probe(true, true);
+    {
+        let mut persisted = probe.persisted.lock().expect("fixture variables");
+        if edited_replacement {
+            persisted["task_edited_files"][OTHER.to_string()] = json!(["second-fixture.txt"]);
+        }
+        persisted[COMMITS] = json!(true);
+    }
+    probe
+        .commit_answers
+        .lock()
+        .expect("fixture answers")
+        .insert((PROJECT, TARGET), Ok(true));
+    probe
+}
+
+async fn replay_target(
+    probe: &Arc<Probe>,
+    original: Value,
+    rewritten: Value,
+) -> Result<DriverOutcome, DriverError> {
+    let mut rule = note_row();
+    rule.definition = Some(json!({
+        "event": "before_tool", "mandatory": true,
+        "effects": [
+            {
+                "type": "block",
+                "when": "variables.get('target_task_has_edits') and not target_task_has_commits",
+                "reason": "Fixture requires a linked commit"
+            },
+            {"type": "proxy_hook", "handler": "fixture-replay-target"}
+        ]
+    }));
+    let proxy = Arc::new(ScriptedProxy::new(ProxyResult::Changed(
+        rewritten
+            .as_object()
+            .expect("fixture replacement input")
+            .clone(),
+    )));
+    let seams = Seams {
+        proxies: proxy.clone(),
+        ..Seams::default()
+    };
+    let driver = subject(vec![rule], Arc::clone(probe), Arc::new(lifecycle(seams)));
+    let mut hook = event(SessionSource::Claude);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data = original
+        .as_object()
+        .expect("fixture original input")
+        .clone();
+    let mut admission = Admission(0);
+    let classes = ToolClassPolicy::default();
+    let outcome = driver
+        .evaluate(DriverInput {
+            project: PassProject::Project(PROJECT),
+            ..input(
+                &mut hook,
+                Some(Uuid::from_u128(607)),
+                &classes,
+                &mut admission,
+            )
+        })
+        .await;
+    assert_eq!(proxy.calls().len(), 1, "fixture replay must run");
+    let persisted = probe.variables();
+    assert_eq!(persisted.get(EDITS), Some(&json!(false)));
+    assert_eq!(persisted.get(COMMITS), Some(&json!(true)));
+    outcome
+}
+
+fn replay_reads(probe: &Probe, expected: &[(Uuid, Uuid)]) {
+    assert_eq!(
+        probe.commit_reads.lock().expect("fixture reads").as_slice(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn replay_reuses_proof_for_same_canonical_edited_task() {
+    let probe = replay_probe(false);
+    let outcome = replay_target(
+        &probe,
+        direct("close_task"),
+        json!({"task_id": "#73", "project_id": FOREIGN}),
+    )
+    .await
+    .expect("fixture verdict");
+    assert_eq!(outcome.response.decision, HookDecision::Allow);
+    replay_reads(&probe, &[(PROJECT, TARGET)]);
+}
+
+#[tokio::test]
+async fn replay_reads_its_own_linked_commit_for_changed_edited_task() {
+    let probe = replay_probe(true);
+    probe
+        .commit_answers
+        .lock()
+        .expect("fixture answers")
+        .insert((PROJECT, OTHER), Ok(true));
+    let outcome = replay_target(
+        &probe,
+        direct("close_task"),
+        json!({"task_id": OTHER, "project_id": FOREIGN}),
+    )
+    .await
+    .expect("fixture verdict");
+    assert_eq!(outcome.response.decision, HookDecision::Allow);
+    replay_reads(&probe, &[(PROJECT, TARGET), (PROJECT, OTHER)]);
+}
+
+#[tokio::test]
+async fn replay_requires_independent_proof_for_changed_edited_task() {
+    for row in [Some((PROJECT, false)), None, Some((FOREIGN, true))] {
+        let probe = replay_probe(true);
+        if let Some((project, linked)) = row {
+            probe
+                .commit_answers
+                .lock()
+                .expect("fixture answers")
+                .insert((project, OTHER), Ok(linked));
+        }
+        let outcome = replay_target(
+            &probe,
+            direct("close_task"),
+            json!({"task_id": OTHER, "project_id": FOREIGN}),
+        )
+        .await
+        .expect("fixture verdict");
+        assert_eq!(outcome.response.decision, HookDecision::Block, "{row:?}");
+        replay_reads(&probe, &[(PROJECT, TARGET), (PROJECT, OTHER)]);
+    }
+}
+
+#[tokio::test]
+async fn replay_of_changed_unedited_task_does_not_read_again() {
+    let probe = replay_probe(false);
+    let outcome = replay_target(
+        &probe,
+        direct("close_task"),
+        json!({"task_id": OTHER, "project_id": FOREIGN}),
+    )
+    .await
+    .expect("fixture verdict");
+    assert_eq!(outcome.response.decision, HookDecision::Allow);
+    replay_reads(&probe, &[(PROJECT, TARGET)]);
+}
+
+#[tokio::test]
+async fn replay_keeps_changed_target_read_error_typed() {
+    let probe = replay_probe(true);
+    probe
+        .commit_answers
+        .lock()
+        .expect("fixture answers")
+        .insert((PROJECT, OTHER), Err(DriverError::SeamUnavailable));
+    let outcome = replay_target(
+        &probe,
+        direct("close_task"),
+        json!({"task_id": OTHER, "project_id": FOREIGN}),
+    )
+    .await;
+    assert_eq!(outcome.err(), Some(DriverError::SeamUnavailable));
+    replay_reads(&probe, &[(PROJECT, TARGET), (PROJECT, OTHER)]);
+}
+
+#[tokio::test]
+async fn replay_with_missing_disagreed_or_ineligible_wrapper_target_does_not_read_or_reuse() {
+    let original = json!({
+        "tool_name": "mcp__gobby__call_tool",
+        "tool_input": {
+            "server_name": "gobby-tasks",
+            "tool_name": "close_task",
+            "arguments": {"task_id": TARGET},
+        }
+    });
+    for tool in [None, Some("de_escalate_task"), Some("get_task")] {
+        let probe = replay_probe(false);
+        let mut rewritten = json!({
+            "server_name": "gobby-tasks", "arguments": {"task_id": TARGET}
+        });
+        if let Some(tool) = tool {
+            rewritten["tool_name"] = json!(tool);
+        }
+        let outcome = replay_target(&probe, original.clone(), rewritten)
+            .await
+            .expect("fixture verdict");
+        assert_eq!(outcome.response.decision, HookDecision::Block, "{tool:?}");
+        replay_reads(&probe, &[(PROJECT, TARGET)]);
     }
 }
