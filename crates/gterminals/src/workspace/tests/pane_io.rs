@@ -1,9 +1,15 @@
-use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::future::{Future, ready};
+use std::future::Future;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use uuid::Uuid;
+
+use crate::repository::Terminal;
+use crate::workspace::pane_io::{
+    PaneCapture, PaneCaptureError, PaneIoError, PaneSnapshot, PaneWaitOptions, PaneWaitResult,
+    PaneWaitState, WorkspacePaneIo,
+};
 
 use super::{FIRST, LOCAL_MACHINE, PROJECT, fixture::Fixture};
 
@@ -33,20 +39,14 @@ const READY: Snapshot = Snapshot {
 };
 
 type Capture = Result<Snapshot, &'static str>;
-type Refusal = (&'static str, String);
 
-struct Target {
-    pane: Uuid,
-    local_machine: Uuid,
-    project: Uuid,
-}
-
-impl Target {
-    fn first(project: &str) -> Self {
+impl From<Snapshot> for PaneSnapshot {
+    fn from(snapshot: Snapshot) -> Self {
         Self {
-            pane: id(FIRST),
-            local_machine: id(LOCAL_MACHINE),
-            project: id(project),
+            text: snapshot.text.into(),
+            truncated: snapshot.truncated,
+            dropped_bytes: snapshot.dropped_bytes,
+            total_bytes: snapshot.total_bytes,
         }
     }
 }
@@ -56,82 +56,45 @@ fn id(value: &str) -> Uuid {
 }
 
 struct Script {
-    captures: RefCell<VecDeque<Capture>>,
-    calls: RefCell<Vec<(Uuid, i64)>>,
-    sleeps: RefCell<Vec<Duration>>,
+    captures: Mutex<VecDeque<Capture>>,
+    calls: Mutex<Vec<(Uuid, i64)>>,
+    sleeps: Mutex<Vec<Duration>>,
 }
 
 impl Script {
     fn new(captures: impl IntoIterator<Item = Capture>) -> Self {
         Self {
-            captures: RefCell::new(captures.into_iter().collect()),
-            calls: RefCell::new(Vec::new()),
-            sleeps: RefCell::new(Vec::new()),
+            captures: Mutex::new(captures.into_iter().collect()),
+            calls: Mutex::new(Vec::new()),
+            sleeps: Mutex::new(Vec::new()),
         }
     }
 
-    fn capture(&self, terminal: Uuid, lines: i64) -> Capture {
-        self.calls.borrow_mut().push((terminal, lines));
-        self.captures
-            .borrow_mut()
-            .pop_front()
-            .expect("unexpected capture")
-    }
-
     fn elapsed(&self) -> Duration {
-        self.sleeps.borrow().iter().copied().sum()
+        self.sleeps.lock().unwrap().iter().copied().sum()
     }
 
     fn sleep(&self, duration: Duration) {
-        self.sleeps.borrow_mut().push(duration);
+        self.sleeps.lock().unwrap().push(duration);
     }
 
     fn assert_calls(&self, lines: &[i64]) {
         let expected: Vec<_> = lines.iter().map(|lines| (id(TERMINAL), *lines)).collect();
-        assert_eq!(*self.calls.borrow(), expected);
+        assert_eq!(*self.calls.lock().unwrap(), expected);
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct WaitResult {
-    matched: bool,
-    state: &'static str,
-    snapshot: Option<Snapshot>,
-}
-
-// Test-side invocation boundary. Commit 7 connects it to workspace pane I/O.
-fn read(
-    _fixture: &Fixture,
-    Target {
-        pane: _pane,
-        local_machine: _local_machine,
-        project: _project,
-    }: Target,
-    _lines: Option<i64>,
-    _capture: impl FnMut(Uuid, i64) -> Capture,
-) -> impl Future<Output = Result<Snapshot, Refusal>> {
-    ready(Err((
-        "unavailable",
-        "native pane read is not connected".into(),
-    )))
-}
-
-fn wait(
-    _fixture: &Fixture,
-    Target {
-        pane: _pane,
-        local_machine: _local_machine,
-        project: _project,
-    }: Target,
-    _options: (&str, f64, f64),
-    _capture: impl FnMut(Uuid, i64) -> Capture,
-    _elapsed: impl Fn() -> Duration,
-    _sleep: impl FnMut(Duration),
-) -> impl Future<Output = Result<WaitResult, Refusal>> {
-    ready(Err((
-        "unavailable",
-        "native pane wait is not connected".into(),
-    )))
+impl PaneCapture for Script {
+    async fn capture(&self, terminal: Uuid, lines: i64) -> Result<PaneSnapshot, PaneCaptureError> {
+        self.calls.lock().unwrap().push((terminal, lines));
+        self.captures
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected capture")
+            .map(PaneSnapshot::from)
+            .map_err(|detail| PaneCaptureError::Failed(detail.into()))
+    }
 }
 
 async fn bounded<T>(call: impl Future<Output = T>) -> T {
@@ -145,13 +108,15 @@ async fn run_read(
     script: &Script,
     project: &str,
     lines: Option<i64>,
-) -> Result<Snapshot, Refusal> {
-    bounded(read(
-        fixture,
-        Target::first(project),
-        lines,
-        |terminal, lines| script.capture(terminal, lines),
-    ))
+) -> Result<PaneSnapshot, PaneIoError> {
+    let io = WorkspacePaneIo {
+        pool: &fixture.pool,
+        local_machine: id(LOCAL_MACHINE),
+        capture: script,
+    };
+    bounded(io.read(FIRST, lines, async |terminal: &Terminal| {
+        terminal.project_id == id(project)
+    }))
     .await
 }
 
@@ -160,14 +125,22 @@ async fn run_wait(
     script: &Script,
     pattern: &str,
     timeout: f64,
-) -> Result<WaitResult, Refusal> {
-    bounded(wait(
-        fixture,
-        Target::first(PROJECT),
-        (pattern, timeout, 0.25),
-        |terminal, lines| script.capture(terminal, lines),
+) -> Result<PaneWaitResult, PaneIoError> {
+    let io = WorkspacePaneIo {
+        pool: &fixture.pool,
+        local_machine: id(LOCAL_MACHINE),
+        capture: script,
+    };
+    bounded(io.wait_with_clock(
+        FIRST,
+        PaneWaitOptions {
+            pattern,
+            timeout_seconds: timeout,
+            poll_interval_seconds: 0.25,
+        },
+        async |terminal: &Terminal| terminal.project_id == id(PROJECT),
         || script.elapsed(),
-        |duration| script.sleep(duration),
+        async |duration| script.sleep(duration),
     ))
     .await
 }
@@ -179,7 +152,7 @@ async fn pane_read_uses_requested_lines_for_admitted_terminal() -> anyhow::Resul
     for (lines, expected) in [(Some(7), READY), (None, WAITING)] {
         assert_eq!(
             run_read(&fixture, &script, PROJECT, lines).await,
-            Ok(expected),
+            Ok(expected.into()),
             "pane read with {lines:?} lines"
         );
     }
@@ -198,7 +171,7 @@ async fn pane_read_refuses_invalid_lines_and_foreign_terminal_without_capture() 
     ] {
         let result = run_read(&fixture, &script, project, lines).await;
         assert_eq!(
-            result.as_ref().err().map(|error| error.0),
+            result.as_ref().err().map(|error| error.code),
             Some(code),
             "{result:?}"
         );
@@ -213,7 +186,10 @@ async fn pane_io_failure_bodies_omit_internal_sentinel() -> anyhow::Result<()> {
     let script = Script::new([Err(PRIVATE_CAPTURE_ERROR)]);
     assert_eq!(
         run_read(&fixture, &script, PROJECT, None).await,
-        Err(("terminal_failed", "Pane read failed".into()))
+        Err(PaneIoError {
+            code: "terminal_failed",
+            reason: "Pane read failed".into()
+        })
     );
     script.assert_calls(&[50]);
     Ok(())
@@ -225,10 +201,10 @@ async fn pane_wait_preserves_budgets_capture_and_terminal_loss() -> anyhow::Resu
     let matching = Script::new([Ok(READY)]);
     assert_eq!(
         run_wait(&fixture, &matching, "^ready$", -1.0).await,
-        Ok(WaitResult {
+        Ok(PaneWaitResult {
             matched: true,
-            state: "matched",
-            snapshot: Some(READY)
+            reason: PaneWaitState::Matched,
+            snapshot: Some(READY.into())
         }),
         "the initial capture can match even when the direct timeout is negative"
     );
@@ -238,15 +214,15 @@ async fn pane_wait_preserves_budgets_capture_and_terminal_loss() -> anyhow::Resu
     let timeout = Script::new([Ok(WAITING), Ok(WAITING), Ok(WAITING)]);
     assert_eq!(
         run_wait(&fixture, &timeout, "^ready$", 0.375).await,
-        Ok(WaitResult {
+        Ok(PaneWaitResult {
             matched: false,
-            state: "timeout",
-            snapshot: Some(WAITING)
+            reason: PaneWaitState::Timeout,
+            snapshot: Some(WAITING.into())
         })
     );
     timeout.assert_calls(&[200; 3]);
     assert_eq!(
-        *timeout.sleeps.borrow(),
+        *timeout.sleeps.lock().unwrap(),
         [Duration::from_millis(250), Duration::from_millis(125)]
     );
 
@@ -260,10 +236,10 @@ async fn pane_wait_preserves_budgets_capture_and_terminal_loss() -> anyhow::Resu
     ]);
     assert_eq!(
         run_wait(&fixture, &intermittent, "^ready$", 5.0).await,
-        Err((
-            "terminal_failed",
-            "terminal capture failed three consecutive times".into()
-        ))
+        Err(PaneIoError {
+            code: "terminal_failed",
+            reason: "terminal capture failed three consecutive times".into()
+        })
     );
     intermittent.assert_calls(&[200; 6]);
     assert_eq!(intermittent.elapsed(), Duration::from_millis(1250));
@@ -276,10 +252,10 @@ async fn pane_wait_preserves_budgets_capture_and_terminal_loss() -> anyhow::Resu
     let lost = Script::new([Ok(WAITING)]);
     assert_eq!(
         run_wait(&fixture, &lost, "^ready$", 5.0).await,
-        Ok(WaitResult {
+        Ok(PaneWaitResult {
             matched: false,
-            state: "pane_lost",
-            snapshot: Some(WAITING)
+            reason: PaneWaitState::PaneLost,
+            snapshot: Some(WAITING.into())
         })
     );
     lost.assert_calls(&[200]);
@@ -294,7 +270,7 @@ async fn pane_wait_rejects_invalid_inputs_without_capture() -> anyhow::Result<()
     for (pattern, timeout) in [("(", 1.0), ("^ready$", f64::INFINITY)] {
         let result = run_wait(&fixture, &script, pattern, timeout).await;
         assert_eq!(
-            result.as_ref().err().map(|error| error.0),
+            result.as_ref().err().map(|error| error.code),
             Some("invalid_op"),
             "{result:?}"
         );

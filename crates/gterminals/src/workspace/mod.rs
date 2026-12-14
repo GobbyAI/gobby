@@ -6,6 +6,7 @@ pub(crate) mod occupancy;
     expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
 )]
 mod ops;
+pub mod pane_io;
 mod repository;
 
 #[cfg(test)]

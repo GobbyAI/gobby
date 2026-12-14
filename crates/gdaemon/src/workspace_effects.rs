@@ -60,3 +60,35 @@ impl<C: WorkerChannel + Send + Sync + 'static> SpawnOwners for WorkerOps<C> {
 #[cfg(test)]
 #[path = "workspace_effects/tests.rs"]
 mod tests;
+
+#[cfg(unix)]
+impl<C: WorkerChannel + Send + Sync + 'static> gobby_terminals::workspace_pane_io::PaneCapture
+    for crate::state_services::terminal_effects::TerminalToolEffects<C>
+{
+    async fn capture(
+        &self,
+        terminal: Uuid,
+        lines: i64,
+    ) -> Result<
+        gobby_terminals::workspace_pane_io::PaneSnapshot,
+        gobby_terminals::workspace_pane_io::PaneCaptureError,
+    > {
+        use crate::lifecycle::worker_ops::OpError;
+        use gobby_terminals::workspace_pane_io::{PaneCaptureError, PaneSnapshot};
+
+        let capture = self
+            .capture_terminal(terminal, lines)
+            .await
+            .map_err(|error| match error {
+                OpError::OpFailed(detail) => PaneCaptureError::Failed(detail),
+                _ => PaneCaptureError::Unavailable,
+            })?
+            .ok_or(PaneCaptureError::Unavailable)?;
+        Ok(PaneSnapshot {
+            text: capture.text,
+            truncated: capture.truncated,
+            dropped_bytes: capture.dropped_bytes,
+            total_bytes: capture.total_bytes,
+        })
+    }
+}

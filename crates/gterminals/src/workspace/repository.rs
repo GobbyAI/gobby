@@ -24,10 +24,6 @@ fn looks_like_ref(text: &str) -> bool {
     text.contains(':') || (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
-)]
 pub(crate) async fn resolve(pool: &Pool, local: Uuid, reference: &str) -> Result<Target, Error> {
     let text = reference.trim();
     pool.transaction(None, async |tx| {

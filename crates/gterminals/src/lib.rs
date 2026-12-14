@@ -32,6 +32,7 @@ pub mod ws;
 pub mod ws_protocol;
 
 pub use workspace::occupancy::{OWNER_PROBE_BOUND, SpawnOwners, Uncertain};
+pub use workspace::pane_io as workspace_pane_io;
 
 /// The family key in bootstrap `front_door.routes`.
 pub const FAMILY_NAME: &str = "terminal_ws";

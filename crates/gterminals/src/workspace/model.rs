@@ -85,10 +85,6 @@ impl From<TransactionError> for Error {
 }
 
 impl Error {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
-    )]
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::NotFound(_) => "not_found",

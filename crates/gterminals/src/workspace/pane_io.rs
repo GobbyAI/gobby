@@ -1,0 +1,257 @@
+//! Pane capture and output polling for the dormant workspace operations.
+
+use std::borrow::Cow;
+use std::future::Future;
+use std::time::Duration;
+
+use gobby_core::postgres_pool::Pool;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::repository::{self as terminals, State, Terminal};
+
+use super::{model, repository};
+
+const READ_LINES: i64 = 50;
+const WAIT_LINES: i64 = 200;
+const WAIT_FAILURE_LIMIT: usize = 3;
+const MAX_PATTERN_SIZE: usize = 2048;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSnapshot {
+    pub text: String,
+    pub truncated: bool,
+    pub dropped_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Debug)]
+pub enum PaneCaptureError {
+    Unavailable,
+    Failed(String),
+}
+
+/// Terminal capture is supplied by the daemon effect owner.
+pub trait PaneCapture: Sync {
+    fn capture(
+        &self,
+        terminal: Uuid,
+        lines: i64,
+    ) -> impl Future<Output = Result<PaneSnapshot, PaneCaptureError>> + Send;
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct PaneIoError {
+    pub code: &'static str,
+    pub reason: Cow<'static, str>,
+}
+
+impl PaneIoError {
+    fn new(code: &'static str, reason: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl From<model::Error> for PaneIoError {
+    fn from(error: model::Error) -> Self {
+        Self::new(error.code(), error.to_string())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneWaitState {
+    Matched,
+    Timeout,
+    PaneLost,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct PaneWaitResult {
+    pub matched: bool,
+    pub reason: PaneWaitState,
+    pub snapshot: Option<PaneSnapshot>,
+}
+
+impl PaneWaitResult {
+    fn new(reason: PaneWaitState, snapshot: Option<PaneSnapshot>) -> Self {
+        Self {
+            matched: reason == PaneWaitState::Matched,
+            reason,
+            snapshot,
+        }
+    }
+}
+
+pub struct PaneWaitOptions<'a> {
+    pub pattern: &'a str,
+    pub timeout_seconds: f64,
+    pub poll_interval_seconds: f64,
+}
+
+/// Internal workspace service. The caller supplies its verified terminal scope check.
+pub struct WorkspacePaneIo<'a, C> {
+    pub pool: &'a Pool,
+    pub local_machine: Uuid,
+    pub capture: &'a C,
+}
+
+impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
+    async fn terminal(
+        &self,
+        pane: &str,
+        admits: impl AsyncFn(&Terminal) -> bool,
+    ) -> Result<Terminal, PaneIoError> {
+        let pane = repository::resolve(self.pool, self.local_machine, pane)
+            .await?
+            .require_local(self.local_machine)?
+            .into_pane(pane)?;
+        let missing = || PaneIoError::new("not_found", format!("Pane {} has no terminal", pane.id));
+        let terminal = fetch_terminal(self.pool, pane.terminal_id.ok_or_else(&missing)?)
+            .await?
+            .ok_or_else(missing)?;
+        if terminal.machine_id != self.local_machine || !admits(&terminal).await {
+            return Err(PaneIoError::new(
+                "forbidden",
+                format!(
+                    "Terminal {} is outside the actor's project and agent tree",
+                    terminal.id
+                ),
+            ));
+        }
+        Ok(terminal)
+    }
+
+    pub async fn read(
+        &self,
+        pane: &str,
+        lines: Option<i64>,
+        admits: impl AsyncFn(&Terminal) -> bool,
+    ) -> Result<PaneSnapshot, PaneIoError> {
+        let lines = lines.unwrap_or(READ_LINES);
+        if lines < 1 {
+            return Err(PaneIoError::new(
+                "invalid_op",
+                format!("Pane read lines must be positive, not {lines}"),
+            ));
+        }
+        let terminal = self.terminal(pane, admits).await?;
+        self.capture
+            .capture(terminal.id, lines)
+            .await
+            .map_err(|_| PaneIoError::new("terminal_failed", "Pane read failed"))
+    }
+
+    /// Polls capture for the workspace wait operation. The public route stays proxied
+    /// while the matcher interruption and CPU-budget contract is unresolved.
+    pub async fn wait(
+        &self,
+        pane: &str,
+        options: PaneWaitOptions<'_>,
+        admits: impl AsyncFn(&Terminal) -> bool,
+    ) -> Result<PaneWaitResult, PaneIoError> {
+        let start = tokio::time::Instant::now();
+        self.wait_with_clock(
+            pane,
+            options,
+            admits,
+            || start.elapsed(),
+            async |duration| tokio::time::sleep(duration).await,
+        )
+        .await
+    }
+
+    pub(super) async fn wait_with_clock(
+        &self,
+        pane: &str,
+        options: PaneWaitOptions<'_>,
+        admits: impl AsyncFn(&Terminal) -> bool,
+        elapsed: impl Fn() -> Duration,
+        mut sleep: impl AsyncFnMut(Duration),
+    ) -> Result<PaneWaitResult, PaneIoError> {
+        if !(options.timeout_seconds.is_finite() && options.poll_interval_seconds.is_finite()) {
+            return Err(PaneIoError::new(
+                "invalid_op",
+                "Wait durations must be finite numbers",
+            ));
+        }
+        let matcher = Matcher::new(options.pattern)?;
+        let terminal = self.terminal(pane, admits).await?;
+        let interval = Duration::from_secs_f64(options.poll_interval_seconds.clamp(0.1, 30.0));
+        let deadline =
+            elapsed() + Duration::from_secs_f64(options.timeout_seconds.clamp(0.0, 300.0));
+        let mut failures = 0;
+        loop {
+            let snapshot = self.capture.capture(terminal.id, WAIT_LINES).await.ok();
+            if let Some(capture) = &snapshot {
+                failures = 0;
+                if matcher.is_match(&capture.text)? {
+                    return Ok(PaneWaitResult::new(PaneWaitState::Matched, snapshot));
+                }
+            }
+            let current = fetch_terminal(self.pool, terminal.id).await?;
+            if !current
+                .is_some_and(|terminal| matches!(terminal.state, State::Live | State::Pending))
+            {
+                return Ok(PaneWaitResult::new(PaneWaitState::PaneLost, snapshot));
+            }
+            if snapshot.is_none() {
+                failures += 1;
+                if failures == WAIT_FAILURE_LIMIT {
+                    return Err(PaneIoError::new(
+                        "terminal_failed",
+                        "terminal capture failed three consecutive times",
+                    ));
+                }
+            }
+            let remaining = deadline.saturating_sub(elapsed());
+            if remaining.is_zero() {
+                return Ok(PaneWaitResult::new(PaneWaitState::Timeout, snapshot));
+            }
+            sleep(interval.min(remaining)).await;
+        }
+    }
+}
+
+async fn fetch_terminal(pool: &Pool, id: Uuid) -> Result<Option<Terminal>, PaneIoError> {
+    pool.transaction(None, async |tx| terminals::get(tx, id).await)
+        .await
+        .map_err(|_| PaneIoError::new("terminal_failed", "Pane terminal lookup failed"))
+}
+
+enum Matcher {
+    Linear(regex::Regex),
+    Fallback(fancy_regex::Regex),
+}
+
+impl Matcher {
+    fn new(pattern: &str) -> Result<Self, PaneIoError> {
+        if pattern.is_empty()
+            || pattern.chars().take(MAX_PATTERN_SIZE + 1).count() > MAX_PATTERN_SIZE
+        {
+            return Err(PaneIoError::new(
+                "invalid_op",
+                "Pattern must contain 1 to 2048 characters",
+            ));
+        }
+        if let Ok(regex) = regex::Regex::new(pattern) {
+            return Ok(Self::Linear(regex));
+        }
+        fancy_regex::Regex::new(pattern)
+            .map(Self::Fallback)
+            .map_err(|_| PaneIoError::new("invalid_op", "Invalid regular expression"))
+    }
+
+    fn is_match(&self, text: &str) -> Result<bool, PaneIoError> {
+        match self {
+            Self::Linear(regex) => Ok(regex.is_match(text)),
+            Self::Fallback(regex) => regex.is_match(text).map_err(|_| {
+                PaneIoError::new("invalid_op", "pattern execution exceeded its time budget")
+            }),
+        }
+    }
+}
