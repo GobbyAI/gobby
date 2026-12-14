@@ -6,13 +6,18 @@ use crate::effects::{
 };
 use gobby_core::{
     admission::Caller,
+    deployment::{resolve_links, resolve_user_path},
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     machine::read_machine_id_from_home,
     postgres_pool::Pool,
+    project_metadata,
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -74,6 +79,11 @@ fn unavailable(message: &str) -> DomainError {
 }
 fn forbidden() -> DomainError {
     DomainError::new(DomainErrorClass::Forbidden, "checkout authority refused")
+}
+fn require_status(status: Option<String>) -> Result<String, DomainError> {
+    status.ok_or_else(|| {
+        DomainError::new(DomainErrorClass::Conflict, "Checkout record has no status")
+    })
 }
 fn refusal(code: &str) -> Value {
     json!({"success": false, "error_code": code})
@@ -145,7 +155,6 @@ pub(crate) async fn delete(
     let branch: Option<String> = row.get(2);
     let path: String = row.get(3);
     let base: Option<String> = row.get(4);
-    let prior: String = row.get(5);
     let owner: Option<Uuid> = row.get(6);
     let source: Option<String> = row.get(7);
     if project.is_some_and(|p| p != row_project)
@@ -153,6 +162,7 @@ pub(crate) async fn delete(
     {
         return Err(forbidden());
     }
+    let prior = require_status(row.get(5))?;
     if recovery && (machine != local || prior != "deleting") {
         return Ok(Outcome::Refused(refusal("worktree_removal_in_progress")));
     }
@@ -326,12 +336,13 @@ pub(crate) async fn resolve_reference(
     caller: &Caller,
     id: Option<&str>,
     path: Option<&str>,
+    project_path: Option<&str>,
 ) -> Result<Result<Uuid, String>, DomainError> {
     let pool = ctx
         .serve_pool()
         .ok_or_else(|| unavailable("hub unavailable"))?;
     if let Some(path) = path {
-        return adopt_path(ctx, &pool, kind, project, caller, path).await;
+        return adopt_path(ctx, &pool, kind, project, caller, path, project_path).await;
     }
     let reference = id.unwrap_or_default().trim();
     if let Ok(id) = reference.parse::<Uuid>() {
@@ -368,6 +379,33 @@ fn project_mismatch(kind: Kind, path: &str) -> String {
     format!("{label} path belongs to another project: {path}")
 }
 
+fn validate_adoption_project_path(
+    project: Uuid,
+    project_path: &str,
+    source_root: &Path,
+) -> Result<Option<String>, DomainError> {
+    let requested = Path::new(project_path);
+    if !requested.exists() {
+        return Ok(Some(format!("Project path does not exist: {project_path}")));
+    }
+    let canonical = resolve_links(requested).map_err(|_| forbidden())?;
+    if resolve_links(source_root).ok().as_ref() != Some(&canonical) {
+        return Err(forbidden());
+    }
+    // A marker confirms the authorized registered root; it cannot select a new project.
+    let marker_id = project_metadata::read(&canonical, project_metadata::MAX_LOCK_WAIT)
+        .ok()
+        .flatten()
+        .and_then(|marker| marker.get("id")?.as_str()?.trim().parse::<Uuid>().ok());
+    match marker_id {
+        Some(id) if id == project => Ok(None),
+        Some(_) => Err(forbidden()),
+        None => Ok(Some(format!(
+            "No .gobby/project.json found in {project_path}"
+        ))),
+    }
+}
+
 async fn adopt_path(
     ctx: &FamilyContext,
     pool: &Pool,
@@ -375,44 +413,88 @@ async fn adopt_path(
     project: Uuid,
     caller: &Caller,
     path: &str,
+    project_path: Option<&str>,
 ) -> Result<Result<Uuid, String>, DomainError> {
     let local = read_machine_id_from_home(ctx.home())
         .ok()
         .and_then(|id| id.parse::<Uuid>().ok())
         .ok_or_else(|| unavailable("machine identity unavailable"))?;
     let conn = pool.get().await.map_err(DomainError::internal)?;
-    let Some(context) = conn.query_opt(
-        "SELECT p.name, pc.root_path, m.owner_user_id FROM project_checkouts pc JOIN projects p ON p.id=pc.project_id JOIN machines m ON m.id=pc.machine_id WHERE pc.project_id=$1 AND pc.machine_id=$2",
+    let context = conn.query_opt(
+        "SELECT m.owner_user_id, p.name, pc.root_path FROM machines m LEFT JOIN project_checkouts pc ON pc.machine_id=m.id AND pc.project_id=$1 LEFT JOIN projects p ON p.id=pc.project_id WHERE m.id=$2",
         &[&project, &local],
-    ).await.map_err(DomainError::internal)? else {
-        return Ok(Err("Unable to resolve project context".into()));
-    };
-    let owner: Option<Uuid> = context.get(2);
+    ).await.map_err(DomainError::internal)?;
+    let owner = context.as_ref().and_then(|row| row.get(0));
     if !authorized(caller, project, owner) {
         return Err(forbidden());
     }
+    let Some(context) = context else {
+        return Ok(Err("Unable to resolve project context".into()));
+    };
+    let (Some(project_name), Some(source_root)) = (
+        context.get::<_, Option<String>>(1),
+        context.get::<_, Option<String>>(2),
+    ) else {
+        return Ok(Err("Unable to resolve project context".into()));
+    };
+    drop(conn);
+    let source_root = PathBuf::from(source_root);
+    if let Kind::Worktree = kind
+        && let Some(project_path) = project_path.filter(|path| !path.is_empty())
+    {
+        let project_path = project_path.to_owned();
+        let root = source_root.clone();
+        let refused = tokio::task::spawn_blocking(move || {
+            validate_adoption_project_path(project, &project_path, &root)
+        })
+        .await
+        .map_err(DomainError::internal)??;
+        if let Some(error) = refused {
+            return Ok(Err(error));
+        }
+    }
+
+    // Clone lookup uses the resolved spelling even if the checkout is already gone.
+    let lookup_path = match kind {
+        Kind::Worktree => Some(path.to_owned()),
+        Kind::Clone => {
+            let supplied = PathBuf::from(path);
+            tokio::task::spawn_blocking(move || {
+                resolve_links(&resolve_user_path(&supplied))
+                    .ok()
+                    .and_then(|path| path.into_os_string().into_string().ok())
+            })
+            .await
+            .map_err(DomainError::internal)?
+        }
+    };
     let table = kind.table();
     let column = kind.path_column();
-    let query = format!("SELECT id, project_id FROM {table} WHERE machine_id=$1 AND {column}=$2");
-    if let Some(row) = conn
-        .query_opt(&query, &[&local, &path])
-        .await
-        .map_err(DomainError::internal)?
-    {
-        return Ok(if row.get::<_, Uuid>(1) == project {
-            Ok(row.get(0))
-        } else {
-            Err(project_mismatch(kind, path))
-        });
+    let query =
+        format!("SELECT id, project_id, status FROM {table} WHERE machine_id=$1 AND {column}=$2");
+    if let Some(lookup_path) = lookup_path {
+        let conn = pool.get().await.map_err(DomainError::internal)?;
+        if let Some(row) = conn
+            .query_opt(&query, &[&local, &lookup_path])
+            .await
+            .map_err(DomainError::internal)?
+        {
+            if row.get::<_, Uuid>(1) != project {
+                return Ok(Err(project_mismatch(kind, &lookup_path)));
+            }
+            let status = require_status(row.get(2))?;
+            if matches!(kind, Kind::Clone) && status != "cleanup" {
+                return Ok(Ok(row.get(0)));
+            }
+        }
     }
     let request = LocalCheckoutInspection {
         project_id: project,
-        project_name: context.get(0),
+        project_name,
         mode: kind.mode(),
         path: PathBuf::from(path),
-        source_root: PathBuf::from(context.get::<_, String>(1)),
+        source_root,
     };
-    drop(conn);
     let effects = ctx
         .extension::<Arc<dyn MachineEffects>>()
         .ok_or_else(|| unavailable("checkout effects unavailable"))?;
@@ -429,6 +511,15 @@ async fn adopt_path(
     // another project is refused rather than overwritten or passed to deletion.
     match kind {
         Kind::Worktree => {
+            let other_machine: bool = tx.query_one(
+                "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_path=$1 AND machine_id<>$2)",
+                &[&canonical, &local],
+            ).await.map_err(DomainError::internal)?.get(0);
+            if other_machine {
+                return Ok(Err(format!(
+                    "Worktree path is registered on another machine: {canonical}"
+                )));
+            }
             tx.execute("INSERT INTO worktrees(id,project_id,machine_id,worktree_path,branch_name,base_branch,last_activity_at) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,now()) ON CONFLICT(machine_id,worktree_path) DO NOTHING", &[&project,&local,&canonical,&inspected.branch_name,&inspected.base_branch]).await.map_err(DomainError::internal)?;
         }
         Kind::Clone => {
@@ -436,13 +527,20 @@ async fn adopt_path(
         }
     }
     let row = tx
-        .query_one(&query, &[&local, &canonical])
+        .query_one(&format!("{query} FOR UPDATE"), &[&local, &canonical])
         .await
         .map_err(DomainError::internal)?;
     if row.get::<_, Uuid>(1) != project {
         return Ok(Err(project_mismatch(kind, canonical)));
     }
     let id = row.get(0);
+    let status = require_status(row.get(2))?;
+    if matches!(kind, Kind::Clone) && status == "cleanup" {
+        tx.execute(
+            "UPDATE clones SET branch_name=$2, base_branch=$3, remote_url=$4, task_id=NULL, agent_session_id=NULL, status='active', cleanup_after=NULL, last_sync_at=NULL, updated_at=now() WHERE id=$1",
+            &[&id, &inspected.branch_name, &inspected.base_branch, &inspected.remote_url],
+        ).await.map_err(DomainError::internal)?;
+    }
     tx.commit().await.map_err(DomainError::internal)?;
     Ok(Ok(id))
 }

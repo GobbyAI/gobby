@@ -67,10 +67,14 @@ pub async fn call(
             json!({"success":false,"error": format!("Provide exactly one of {id_key} or {path_key}")}),
         );
     }
-    let id = match deletion::resolve_reference(context, kind, project, caller, id, path).await? {
-        Ok(id) => id,
-        Err(error) => return Ok(json!({"success":false,"error":error})),
-    };
+    let project_path = arguments.get("project_path").and_then(Value::as_str);
+    let id =
+        match deletion::resolve_reference(context, kind, project, caller, id, path, project_path)
+            .await?
+        {
+            Ok(id) => id,
+            Err(error) => return Ok(json!({"success":false,"error":error})),
+        };
 
     let options = Options {
         force: arguments
