@@ -903,7 +903,7 @@ async fn auto_link(
 }
 
 #[cfg(test)]
-mod task_commit;
+pub(super) mod task_commit;
 
 #[cfg(test)]
 #[path = "authority/tests.rs"]

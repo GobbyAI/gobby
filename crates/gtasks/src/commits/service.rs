@@ -365,3 +365,37 @@ async fn persist_admitted_unlink(
     .await?;
     Ok(serde_json::json!({"task_id": task_id, "commits": links, "unlinked": sha}))
 }
+
+/// RED seam: refuses until the admitted link is bound to storage.
+#[cfg(test)]
+async fn link_authorized(
+    _pool: &Pool,
+    _task: &super::authority::task_commit::AuthorizedTaskCommit,
+    _current_machine: &str,
+    _commit_sha: &str,
+    _candidate: bool,
+    _git: &DaemonGit,
+) -> Result<Value, CommitError> {
+    Err(CommitError::Refused {
+        code: "UNBOUND",
+        message: "link_commit is not bound to storage.".into(),
+        details: None,
+    })
+}
+
+/// RED seam: refuses until the admitted unlink is bound to storage.
+#[cfg(test)]
+async fn unlink_authorized(
+    _pool: &Pool,
+    _task: &super::authority::task_commit::AuthorizedTaskCommit,
+    _current_machine: &str,
+    _commit_sha: &str,
+    _reason: &str,
+    _git: &DaemonGit,
+) -> Result<Value, CommitError> {
+    Err(CommitError::Refused {
+        code: "UNBOUND",
+        message: "unlink_commit is not bound to storage.".into(),
+        details: None,
+    })
+}
