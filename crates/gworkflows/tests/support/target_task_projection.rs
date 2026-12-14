@@ -429,6 +429,30 @@ async fn replay_keeps_changed_target_read_error_typed() {
 }
 
 #[tokio::test]
+async fn replay_with_competing_wrapper_arguments_keeps_gate() {
+    let probe = replay_probe(true);
+    let original = json!({
+        "tool_name": "mcp__gobby__call_tool",
+        "tool_input": {
+            "server_name": "gobby-tasks",
+            "tool_name": "close_task",
+            "arguments": {"task_id": TARGET},
+        }
+    });
+    let rewritten = json!({
+        "server_name": "gobby-tasks",
+        "tool_name": "close_task",
+        "arguments": {"task_id": TARGET},
+        "args": {"task_id": OTHER, "project_id": FOREIGN},
+    });
+    let outcome = replay_target(&probe, original, rewritten)
+        .await
+        .expect("fixture verdict");
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    replay_reads(&probe, &[(PROJECT, TARGET)]);
+}
+
+#[tokio::test]
 async fn replay_with_missing_disagreed_or_ineligible_wrapper_target_does_not_read_or_reuse() {
     let original = json!({
         "tool_name": "mcp__gobby__call_tool",
