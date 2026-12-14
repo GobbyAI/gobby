@@ -506,7 +506,6 @@ async fn facets(services: &RuleServices, parts: &Parts, facet: Facet) -> Reply {
     success(Status::OK, Map::from_iter([(key.into(), values)]))
 }
 
-/// `list_rules_endpoint`.
 async fn list_variables(services: &RuleServices, parts: &Parts, query: &Query) -> Reply {
     let enabled = query.flag("enabled")?;
     let include_deleted = query.flag("include_deleted")?.unwrap_or(false);
@@ -541,6 +540,7 @@ async fn list_variables(services: &RuleServices, parts: &Parts, query: &Query) -
     Ok(json_response(Status::OK, &body))
 }
 
+/// `list_rules_endpoint`.
 async fn list(
     context: &FamilyContext,
     services: &RuleServices,
