@@ -76,7 +76,7 @@ impl SessionServices {
         &self.home
     }
 
-    pub(crate) fn sink(&self) -> StatusSink {
+    pub fn sink(&self) -> StatusSink {
         Arc::clone(&self.sink)
     }
 

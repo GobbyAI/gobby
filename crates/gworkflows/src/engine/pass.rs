@@ -155,7 +155,11 @@ impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
 
 /// One event's verified inputs.
 pub struct PassInput<'a> {
-    pub event: RuleTriggerEvent,
+    /// The resolved trigger list; one pass runs over the union of their rules
+    /// (rule_selection.py:28-64).
+    pub triggers: &'a [RuleTriggerEvent],
+    /// The hook's own event type, which rules read as `event.event_type` (evaluation.py:580).
+    pub event_type: &'a str,
     /// The project the caller verified; never read from the payload.
     pub project_id: Option<Uuid>,
     /// The checkout path the caller verified, if any; never read from a rule variable.
@@ -257,10 +261,10 @@ impl PassDriver {
     pub async fn load<S: CompiledRuleSource>(
         &self,
         source: &S,
-        event: RuleTriggerEvent,
+        triggers: &[RuleTriggerEvent],
         project_id: Option<Uuid>,
     ) -> Result<CompiledLoad, PassError> {
-        self.rules.load(source, event, project_id).await
+        self.rules.load(source, triggers, project_id).await
     }
 
     /// Run the pass. The event data is first normalized with the caller's checkout reads, so
@@ -304,7 +308,7 @@ impl PassDriver {
         scope: LoopScope<'_, '_>,
         mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
-        let load = self.load(source, input.event, input.project_id).await?;
+        let load = self.load(source, input.triggers, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
             input,
@@ -639,7 +643,7 @@ fn named(
                 .collect(),
         ),
         "event" => json!({
-            "event_type": input.event.as_str(),
+            "event_type": input.event_type,
             "data": input.data,
             "metadata": input.metadata,
             "source": null,
@@ -700,6 +704,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
             || helpers::is_path_helper(name)
             || helpers::is_session_helper(name)
             || helpers::is_task_helper(name)
+            || helpers::is_workspace_helper(name)
             || has_helper(self.input.host, name)
     }
 
@@ -741,6 +746,27 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
                 helpers::call_task_helper(queries, name, &args)
                     .await
                     .unwrap_or(Err(HelperError::Exception))
+            });
+        }
+        if helpers::is_workspace_helper(name) {
+            let (Some(host), Some(queries)) =
+                (self.input.path_host, self.session_queries.as_deref_mut())
+            else {
+                return Box::pin(async { Err(HelperError::UnavailableReader) });
+            };
+            let checkout = &mut *self.reads;
+            return Box::pin(async move {
+                let mut reads = Reads::new(queries);
+                helpers::call_workspace_helper(
+                    &mut reads,
+                    checkout,
+                    host,
+                    &mut helpers::paths::LocalIdentities,
+                    name,
+                    &args,
+                )
+                .await
+                .unwrap_or(Err(HelperError::Exception))
             });
         }
         if name == NAVIGATION_REQUIRES_INDEX {

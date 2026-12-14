@@ -36,9 +36,15 @@ pub(super) async fn serve(
         let name = rule_name(parts).await?;
         let query = Query::of(parts);
         let force = query.flag("force")?.unwrap_or(false);
-        let row = delete(services, &name, query.last("project_id"), force)
-            .await
-            .map_err(Failure::http)?;
+        let row = delete(
+            services,
+            &name,
+            query.last("project_id"),
+            force,
+            WriteAuthority::HttpOperator,
+        )
+        .await
+        .map_err(Failure::http)?;
         return success(
             Status::OK,
             Map::from_iter([("deleted".into(), json!({"id": row.id, "name": row.name}))]),
@@ -105,7 +111,10 @@ fn toggle_fields(request: &Map<String, Value>) -> Result<RuleUpdate, Refused> {
     })
 }
 
-fn update_fields(name: &str, request: &Map<String, Value>) -> Result<RuleUpdate, Refused> {
+pub(in crate::registry) fn update_fields(
+    name: &str,
+    request: &Map<String, Value>,
+) -> Result<RuleUpdate, Refused> {
     let mut fields = RuleUpdate::default();
     let mut metadata = Map::new();
     if let Some(definition) = request.get("definition").filter(|value| !value.is_null()) {
@@ -235,11 +244,12 @@ impl Failure {
     }
 }
 
-async fn delete(
+pub(in crate::registry) async fn delete(
     services: &RuleServices,
     name: &str,
     project: Option<&str>,
     force: bool,
+    authority: WriteAuthority,
 ) -> Result<RuleRow, Failure> {
     services
         .pool()
@@ -247,6 +257,14 @@ async fn delete(
             let row = rule_store::lock_name(txn, name, project)
                 .await?
                 .ok_or_else(|| Failure::Missing(name.to_owned()))?;
+            if matches!(authority, WriteAuthority::Mcp)
+                && let Ok(body) = row.stored_object()
+                && let Some(variable) = validation::reserved_writer(&body)
+            {
+                return Err(Failure::Reserved(format!(
+                    "Rule effects cannot write reserved workflow variable '{variable}'"
+                )));
+            }
             if !force && row.tag_names().any(|tag| tag == "gobby") {
                 return Err(Failure::Bundled(format!(
                     "Rule '{name}' is bundled and will be re-created on restart. \
@@ -259,9 +277,24 @@ async fn delete(
         .await
 }
 
-enum WriteAuthority {
+pub(in crate::registry) enum WriteAuthority {
     HttpOperator,
     Mcp,
+}
+
+pub(in crate::registry) async fn update_from_tool(
+    services: &RuleServices,
+    name: &str,
+    project: Option<&str>,
+    fields: RuleUpdate,
+) -> Result<(RuleRow, Vec<Value>), Failure> {
+    write(
+        services,
+        Target::Name(name, project),
+        fields,
+        WriteAuthority::Mcp,
+    )
+    .await
 }
 
 pub(in crate::registry) async fn toggle_from_tool(
@@ -299,8 +332,16 @@ async fn write(
             }
             .ok_or_else(|| Failure::Missing(target.name().to_owned()))?;
             if matches!(authority, WriteAuthority::Mcp)
-                && let Ok(body) = row.stored_object()
-                && let Some(variable) = validation::reserved_writer(&body)
+                && let Some(variable) = fields
+                    .definition
+                    .as_ref()
+                    .and_then(validation::reserved_writer)
+                    .or_else(|| {
+                        row.stored_object()
+                            .ok()
+                            .as_ref()
+                            .and_then(validation::reserved_writer)
+                    })
             {
                 return Err(Failure::Reserved(format!(
                     "Rule effects cannot write reserved workflow variable '{variable}'"

@@ -104,7 +104,10 @@ pub use tools::{
     canonicalize_shell_tool_name, is_shell_tool, normalize_tool_display_fields,
     normalize_tool_fields,
 };
-pub use {path_scope::current_tool_cwd, shell_workdir::literal_shell_workdir};
+pub use {
+    path_scope::{EXTRA_TEMP_ROOTS, PROVIDER_USER_DIRECTORIES, current_tool_cwd},
+    shell_workdir::literal_shell_workdir,
+};
 
 #[cfg(test)]
 #[path = "normalize/tests.rs"]
