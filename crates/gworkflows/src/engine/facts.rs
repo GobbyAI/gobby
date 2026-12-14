@@ -317,6 +317,8 @@ mod commit_scope;
 mod edit_ledger_tests;
 mod foreign_dirty_edit;
 mod foreign_staged_commit;
+#[cfg(test)]
+mod ledger_release_tests;
 mod ownership_evidence;
 mod stop_analysis;
 mod stop_foreign_paths;

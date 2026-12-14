@@ -11,6 +11,8 @@
 //! Not ported: `_record_unresolved_close_ref` (:82-99), a process-global counter that only
 //! throttles a debug log. Python logs here; the native observers log nothing.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -466,6 +468,43 @@ pub(in crate::engine) fn normalize_task_edited_path(value: &Value) -> Option<Str
         return None;
     }
     Some(path)
+}
+
+/// A `task_live_edit_starts` value that Python's release raises on
+/// (task_claim_state.py:480-494), which leaves the owner's row as stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the clean-ledger binding names it")
+)]
+pub(in crate::engine) struct MalformedLiveStarts;
+
+/// The mutator of `release_session_dirty_files` (session_edit_ledger.py:163-221) over the
+/// stored `session_dirty_files`, `session_dirty_file_checkouts` and `task_live_edit_starts`.
+/// `root` is already normalized. The answer is the released paths and whether to write.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the clean-ledger binding calls it")
+)]
+pub(in crate::engine) fn release_session_dirty_files(
+    variables: &mut Map<String, Value>,
+    requested: &BTreeSet<String>,
+    root: Option<&str>,
+) -> Result<(Vec<String>, bool), MalformedLiveStarts> {
+    let _ = (variables, requested, root);
+    Ok((Vec::new(), false))
+}
+
+/// `normalize_task_checkout_root` (task_claim_state.py:148-155): the caller's own `~`
+/// expanded, absolute only, then `resolve(strict=False)`, which resolves each link before a
+/// following `..`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the clean-ledger binding calls it")
+)]
+pub(in crate::engine) fn normalize_task_checkout_root(value: &str) -> Option<String> {
+    let _ = value;
+    None
 }
 
 /// `posixpath.normpath`: `.` and empty segments dropped, `..` folded into its parent where one

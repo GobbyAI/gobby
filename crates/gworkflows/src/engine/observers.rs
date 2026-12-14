@@ -37,6 +37,11 @@ pub(in crate::engine) use commit::shell_command;
 pub(in crate::engine) use task_claim::{
     normalize_task_edited_path, target_task_id_for_ref, task_edited_files,
 };
+// The clean-ledger binding takes these in the fix.
+#[cfg(test)]
+pub(in crate::engine) use task_claim::{
+    MalformedLiveStarts, normalize_task_checkout_root, release_session_dirty_files,
+};
 
 use std::sync::Arc;
 
