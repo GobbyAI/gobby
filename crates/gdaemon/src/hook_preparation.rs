@@ -1,5 +1,7 @@
 //! Dormant Sessions owner for hook preparation.
 
+use std::path::Path;
+
 use gobby_core::{hook_ledger::EpochScope, postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
     pipeline::DispatchError,
@@ -10,6 +12,7 @@ use gobby_ingress::{
     },
 };
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
+use gobby_sessions::transcripts::paths::{TranscriptFolders, find_hook_transcript_replacement};
 use gobby_workflows::{
     engine::{driver::PassProject, tool_class::ToolClassPolicy},
     event::{HookEvent, HookEventType, HookResponse},
@@ -41,6 +44,57 @@ impl<'a> HookPreparationOwner<'a> {
             hub_machine,
             project,
         }
+    }
+
+    async fn recheck_transcript(
+        &self,
+        event: &HookEvent,
+        id: Uuid,
+        scope: HookMutationScope,
+    ) -> Result<(), DispatchError> {
+        let row = self
+            .rows
+            .get(id)
+            .await
+            .map_err(storage_unavailable)?
+            .filter(|row| row.machine_id == scope.machine_id && row.project_id == scope.project_id)
+            .ok_or(DispatchError::CallerScopeRefused)?;
+        let source = row.source.clone();
+        let external_id = row.external_id.clone();
+        let stored = row.transcript_path.clone();
+        let cwd = event
+            .data
+            .get("cwd")
+            .and_then(Value::as_str)
+            .or(event.cwd.as_deref())
+            .map(str::to_owned);
+        let reported = event
+            .data
+            .get("transcript_path")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let discovered = tokio::task::spawn_blocking(move || {
+            let folders = std::env::home_dir().map(|home| TranscriptFolders::new(&home, None));
+            find_hook_transcript_replacement(
+                folders.as_ref(),
+                &source,
+                &external_id,
+                cwd.as_deref().map(Path::new),
+                stored.as_deref().map(Path::new),
+                reported.as_deref().map(str::trim).map(Path::new),
+            )
+        })
+        .await
+        .map_err(storage_unavailable)?
+        .map_err(storage_unavailable)?;
+        if let Some(path) = discovered.as_deref().and_then(Path::to_str) {
+            self.rows
+                .update_transcript_path_in_scope(scope, &row, path)
+                .await
+                .map_err(storage_unavailable)?
+                .ok_or(DispatchError::CallerScopeRefused)?;
+        }
+        Ok(())
     }
 }
 
@@ -90,16 +144,29 @@ impl PreparationOwner for HookPreparationOwner<'_> {
         effect: PreparationEffect,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         Box::pin(async move {
-            let backfill = match effect {
-                PreparationEffect::BackfillTerminal => true,
+            match effect {
                 PreparationEffect::ReviveExpired
                     if event.event_type == HookEventType::SessionEnd =>
                 {
                     return Ok(None);
                 }
-                PreparationEffect::ReviveExpired => false,
+                PreparationEffect::RecheckTranscript
+                    if !matches!(scope, EpochScope::Local)
+                        || !matches!(
+                            event.event_type,
+                            HookEventType::BeforeTool
+                                | HookEventType::AfterTool
+                                | HookEventType::AfterAgent
+                                | HookEventType::Stop
+                        ) =>
+                {
+                    return Ok(None);
+                }
+                PreparationEffect::BackfillTerminal
+                | PreparationEffect::ReviveExpired
+                | PreparationEffect::RecheckTranscript => {}
                 _ => return Err(DispatchError::SeamUnavailable),
-            };
+            }
             let Some(session) = session else {
                 return Ok(None);
             };
@@ -112,7 +179,11 @@ impl PreparationOwner for HookPreparationOwner<'_> {
                 machine_id: scope.machine().unwrap_or(self.hub_machine),
                 project_id: project,
             };
-            if backfill {
+            if effect == PreparationEffect::RecheckTranscript {
+                self.recheck_transcript(event, id, mutation_scope).await?;
+                return Ok(None);
+            }
+            if effect == PreparationEffect::BackfillTerminal {
                 let context = event
                     .data
                     .get("terminal_context")
