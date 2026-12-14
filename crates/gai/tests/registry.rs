@@ -4,13 +4,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gobby_ai::AiState;
 use gobby_ai::config::{AiConfigSnapshot, SecretSource};
 use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
 use gobby_ai::providers::version_gate::{peek, publish};
 use gobby_ai::registry::{AdapterStyle, Capability, CapabilityRegistry};
+use gobby_ai::{AiState, LocalStore};
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
@@ -20,6 +20,14 @@ use tokio::sync::watch;
 const LOOPBACK: &str = "http://127.0.0.1:9";
 
 pub(super) fn state(values: Value, host: Arc<dyn AiHost>) -> Arc<AiState> {
+    state_with_store(values, host, None)
+}
+
+pub(super) fn state_with_store(
+    values: Value,
+    host: Arc<dyn AiHost>,
+    store: Option<LocalStore>,
+) -> Arc<AiState> {
     let snapshot = AiConfigSnapshot::from_active(
         ActiveState {
             revision: 41,
@@ -38,7 +46,7 @@ pub(super) fn state(values: Value, host: Arc<dyn AiHost>) -> Arc<AiState> {
     )
     .expect("valid synthetic registry config");
     let (_, config) = watch::channel(Some(Arc::new(snapshot)));
-    AiState::new(config, Arc::new(NoSecrets), host)
+    AiState::with_serve_pool(config, Arc::new(NoSecrets), host, store)
 }
 
 fn registry(values: Value) -> CapabilityRegistry {
