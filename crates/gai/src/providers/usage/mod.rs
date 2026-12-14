@@ -325,17 +325,20 @@ impl UsageService {
         Ok(snapshot)
     }
 
-    /// One observe under the provider write lock: the read, and the committed attempt's edges.
     /// Records the quota readings from one session transcript pass.
     pub async fn observe_transcript_quota(
         &self,
-        _provider: &str,
-        _source_key: &str,
-        _signals: &[TranscriptQuotaSignal<'_>],
+        provider: &str,
+        source_key: &str,
+        signals: &[TranscriptQuotaSignal<'_>],
     ) -> Result<(), UsageError> {
+        if let Some(observation) = fold_transcript_quota(provider, source_key, signals) {
+            self.observe(&observation).await?;
+        }
         Ok(())
     }
 
+    /// One observe under the provider write lock: the read, and the committed attempt's edges.
     async fn observe_locked(
         &self,
         provider: &str,
