@@ -138,6 +138,15 @@ async fn insert(pool: &Pool, id: &str) -> Result<(), TransactionError> {
     .map(drop)
 }
 
+async fn insert_fenced(pool: &Pool, id: &str) -> Result<(), TransactionError> {
+    pool.fenced_transaction(None, async |txn| {
+        txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&id])
+            .await
+    })
+    .await
+    .map(drop)
+}
+
 fn stale(outcome: Result<(), TransactionError>) -> Option<StaleAuthority> {
     match outcome {
         Err(TransactionError::Stale(stale)) => Some(stale),
@@ -687,5 +696,72 @@ async fn read_snapshot_revoked_pool_refuses_before_checkout() -> Result<()> {
     assert_eq!(stale(refused), Some(StaleAuthority::revoked()));
     assert!(!called.load(Ordering::SeqCst));
     assert_eq!(connections, 0, "no connection was opened");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_transaction_refuses_an_unarmed_pool_before_its_checkout() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?;
+
+    let refused = insert_fenced(&pool, "unarmed").await;
+
+    let connections = pool.status().size;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+    assert!(
+        matches!(refused, Err(TransactionError::Unfenced)),
+        "an unarmed pool is refused: {refused:?}"
+    );
+    assert_eq!(connections, 0, "no connection was opened");
+    assert!(written.is_empty(), "nothing was written: {written:?}");
+    Ok(())
+}
+
+/// A request admitted before its pool was armed stays unfenced, whatever the pool holds now.
+#[tokio::test]
+async fn fenced_transaction_refuses_a_captured_unarmed_binding() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?;
+    let admitted = pool.capture_fence();
+    pool.rebind_fence(scratch.fence(1));
+
+    let old = admitted.scope(insert_fenced(&pool, "old-request")).await;
+    let new = insert_fenced(&pool, "new-request").await;
+
+    let written = scratch.written().await?;
+    scratch.close().await?;
+    assert!(
+        matches!(old, Err(TransactionError::Unfenced)),
+        "the request keeps its unarmed binding: {old:?}"
+    );
+    assert!(new.is_ok(), "new work runs under the armed pool: {new:?}");
+    assert_eq!(written, vec!["new-request".to_owned()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_transaction_commits_when_armed_and_reports_revoked_authority() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+
+    let armed = insert_fenced(&pool, "armed").await;
+    pool.revoke_fence();
+    let revoked = insert_fenced(&pool, "revoked").await;
+
+    let written = scratch.written().await?;
+    scratch.close().await?;
+    assert!(armed.is_ok(), "an armed pool commits: {armed:?}");
+    assert_eq!(stale(revoked), Some(StaleAuthority::revoked()));
+    assert_eq!(written, vec!["armed".to_owned()]);
     Ok(())
 }

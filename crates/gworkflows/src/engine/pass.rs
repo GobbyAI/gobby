@@ -300,6 +300,7 @@ impl PassDriver {
             eager_changes: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
+            proxy_hooks: Vec::new(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -329,6 +330,7 @@ pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) eager_changes: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
+    pub(super) proxy_hooks: Vec<DeferredProxyHook>,
 }
 
 impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
@@ -430,7 +432,7 @@ impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
             audit_order: matched.clone(),
             matched,
             eager_changes: self.eager_changes,
-            proxy_hooks: Vec::new(),
+            proxy_hooks: self.proxy_hooks,
             gates,
         }
     }

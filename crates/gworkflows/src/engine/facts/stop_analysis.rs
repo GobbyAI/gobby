@@ -1,5 +1,6 @@
 //! Stop text, cache lookup and permission-deferral confirmation.
 
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -8,10 +9,16 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use super::FactReads;
+use super::reads::CleanLedgerRelease;
+use super::stop_foreign_paths::foreign_owned_dirty_paths;
+use super::stop_validation_config::resolve_stop_validation_config;
 use super::unclaimed_found_work::USER_DEFERRAL;
+use super::validation_evidence::derive_latest_turn_evidence;
+use super::validation_failures::{ValidationFailureInput, uncovered_failure_commands};
 use crate::engine::lifecycle::truthy;
 use crate::engine::observers::Read;
 use crate::evidence::hex;
+use crate::evidence::latest_turn::TurnBoundary;
 use crate::normalize::pyre::py_strip;
 
 const ASSISTANT_FIELDS: [&str; 9] = [
@@ -63,7 +70,7 @@ static DESTRUCTIVE_CONFIRMATION: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid destructive-confirmation pattern")
 });
 
-pub(super) enum StopAnalysis {
+enum StopDecision {
     Cached {
         shirk: bool,
         shirk_confirmed: bool,
@@ -77,26 +84,19 @@ pub(super) enum StopAnalysis {
     },
 }
 
-pub(super) async fn analyze_stop(
+async fn analyze_stop_decision(
     reads: &dyn FactReads,
     session_id: &str,
     event_data: &Value,
     variables: &Map<String, Value>,
     boot_at: OffsetDateTime,
-) -> StopAnalysis {
+) -> StopDecision {
     let message = assistant_message(reads, session_id, event_data).await;
     let user_prompt = variables
         .get("_current_user_prompt")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let latest_close = match reads.found_work_linked_tasks(session_id).await {
-        Read::Available(tasks) => tasks
-            .into_iter()
-            .filter(|task| task.closed_in_session_id.as_deref() == Some(session_id))
-            .filter_map(|task| task.closed_at)
-            .max(),
-        Read::Missing | Read::Unavailable => None,
-    };
+    let latest_close = latest_task_close(reads, session_id).await;
     let cache_key = analysis_cache_key(&message, user_prompt, variables, latest_close, boot_at);
     if variables.get(CACHE_KEY).and_then(Value::as_str) == Some(cache_key.as_str()) {
         let terminal_validation_failures = variables
@@ -107,7 +107,7 @@ pub(super) async fn analyze_stop(
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        return StopAnalysis::Cached {
+        return StopDecision::Cached {
             shirk: strict_true(variables, SHIRK),
             shirk_confirmed: strict_true(variables, SHIRK_CONFIRMED),
             terminal_validation_failures,
@@ -138,7 +138,7 @@ pub(super) async fn analyze_stop(
     } else {
         (false, false)
     };
-    StopAnalysis::Fresh {
+    StopDecision::Fresh {
         cache_key,
         shirk,
         shirk_confirmed,
@@ -241,6 +241,185 @@ fn analysis_cache_key(
     });
     payload.sort_all_objects();
     hex(&Sha256::digest(payload.to_string().as_bytes()))
+}
+
+pub(super) enum StopAnalysisUnavailable {
+    MetadataReadRefused,
+    InvalidDetectionField(&'static str),
+}
+
+pub(super) enum StopAnalysis {
+    Cached {
+        shirk: bool,
+        shirk_confirmed: bool,
+        terminal_validation_failures: Vec<String>,
+    },
+    Fresh {
+        cache_key: String,
+        shirk: bool,
+        shirk_confirmed: bool,
+        terminal_validation_failures: Vec<String>,
+        boundary: Option<TurnBoundary>,
+        releases: Vec<CleanLedgerRelease>,
+    },
+    Unavailable(StopAnalysisUnavailable),
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the stop producer accepts distinct hook inputs"
+)]
+pub(super) async fn analyze_stop(
+    reads: &dyn FactReads,
+    session_id: &str,
+    event_data: &Value,
+    variables: &Map<String, Value>,
+    project_path: Option<&str>,
+    event_project_id: Option<&str>,
+    execution_home: Option<&str>,
+    boot_at: OffsetDateTime,
+) -> StopAnalysis {
+    match analyze_stop_decision(reads, session_id, event_data, variables, boot_at).await {
+        StopDecision::Cached {
+            shirk,
+            shirk_confirmed,
+            terminal_validation_failures,
+        } => StopAnalysis::Cached {
+            shirk,
+            shirk_confirmed,
+            terminal_validation_failures,
+        },
+        StopDecision::Fresh {
+            cache_key,
+            shirk,
+            shirk_confirmed,
+            needs_terminal_evidence,
+        } => {
+            let terminal = if let Some(project_path) = project_path.filter(|path| !path.is_empty())
+                && needs_terminal_evidence
+            {
+                match terminal_evidence(
+                    reads,
+                    session_id,
+                    variables,
+                    project_path,
+                    event_project_id,
+                    execution_home,
+                )
+                .await
+                {
+                    Ok(evidence) => evidence,
+                    Err(reason) => return StopAnalysis::Unavailable(reason),
+                }
+            } else {
+                TerminalEvidence::default()
+            };
+            StopAnalysis::Fresh {
+                cache_key,
+                shirk,
+                shirk_confirmed,
+                terminal_validation_failures: terminal.failures,
+                boundary: terminal.boundary,
+                releases: terminal.releases,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TerminalEvidence {
+    failures: Vec<String>,
+    boundary: Option<TurnBoundary>,
+    releases: Vec<CleanLedgerRelease>,
+}
+
+async fn terminal_evidence(
+    reads: &dyn FactReads,
+    session_id: &str,
+    variables: &Map<String, Value>,
+    project_path: &str,
+    event_project_id: Option<&str>,
+    execution_home: Option<&str>,
+) -> Result<TerminalEvidence, StopAnalysisUnavailable> {
+    let Read::Available(session) = reads.found_work_stop_session(session_id).await else {
+        return Ok(TerminalEvidence::default());
+    };
+    let Read::Available((scope, mut transcript)) = reads.found_work_transcript(session_id).await
+    else {
+        return Ok(TerminalEvidence::default());
+    };
+    let Read::Available(settings) = reads.found_work_validation_settings().await else {
+        return Ok(TerminalEvidence::default());
+    };
+    let metadata = match reads.found_work_project_metadata(project_path).await {
+        Read::Available(metadata) => Some(metadata),
+        Read::Missing => None,
+        Read::Unavailable => return Err(StopAnalysisUnavailable::MetadataReadRefused),
+    };
+    let config = resolve_stop_validation_config(&settings, metadata.as_ref())
+        .map_err(|error| StopAnalysisUnavailable::InvalidDetectionField(error.field))?;
+    let window_start = latest_task_close(reads, session_id)
+        .await
+        .unwrap_or(session.created_at);
+    let saved_boundary = variables.get("_found_work_transcript_boundary").cloned();
+    let derived = tokio::task::spawn_blocking(move || {
+        derive_latest_turn_evidence(
+            transcript.as_mut(),
+            &scope,
+            Some(&scope.transcript),
+            Some(window_start),
+            &config,
+            saved_boundary.as_ref(),
+        )
+    })
+    .await;
+    let Ok(Ok(evidence)) = derived else {
+        return Ok(TerminalEvidence::default());
+    };
+    let owner_handoff = strict_true(variables, OWNER_HANDOFF);
+    let has_project = event_project_id.filter(|id| !id.is_empty()).is_some()
+        || session
+            .project_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+    let (foreign_paths, releases) = if owner_handoff && has_project {
+        foreign_owned_dirty_paths(reads, session_id, project_path).await
+    } else {
+        (BTreeSet::new(), Vec::new())
+    };
+    let failures = uncovered_failure_commands(
+        reads,
+        &evidence.runs,
+        &ValidationFailureInput {
+            session_id,
+            project_path: Some(project_path),
+            execution_home,
+            owner_handoff,
+            foreign_paths: &foreign_paths,
+        },
+    )
+    .await;
+    let boundary = if failures.is_empty() {
+        evidence.boundary
+    } else {
+        None
+    };
+    Ok(TerminalEvidence {
+        failures,
+        boundary,
+        releases,
+    })
+}
+
+async fn latest_task_close(reads: &dyn FactReads, session_id: &str) -> Option<OffsetDateTime> {
+    match reads.found_work_linked_tasks(session_id).await {
+        Read::Available(tasks) => tasks
+            .into_iter()
+            .filter(|task| task.closed_in_session_id.as_deref() == Some(session_id))
+            .filter_map(|task| task.closed_at)
+            .max(),
+        Read::Missing | Read::Unavailable => None,
+    }
 }
 
 #[cfg(test)]

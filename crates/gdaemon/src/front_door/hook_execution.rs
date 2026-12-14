@@ -25,7 +25,7 @@ use gobby_ingress::adapters::claude::{ClaudeAdapter, is_post_tool, spill_path};
 use gobby_ingress::adapters::codex::{CodexAdapter, CodexObservations};
 use gobby_ingress::adapters::degradation::ContextError;
 use gobby_ingress::adapters::droid::DroidAdapter;
-use gobby_ingress::adapters::grok::GrokAdapter;
+use gobby_ingress::adapters::grok::{GrokAdapter, GrokSpillReader, names_overflow};
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::adapters::{Adapter, AdapterKind, select};
 use gobby_ingress::cwd_marker_checkout::{
@@ -55,7 +55,7 @@ use gobby_workflows::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
 use serde_json::{Map, Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
@@ -110,6 +110,16 @@ pub struct ClaudeProjectsRoot(pub Option<PathBuf>);
 /// names it; without a home no saved result is read.
 pub fn claude_projects_root(home: Option<&Path>) -> ClaudeProjectsRoot {
     ClaudeProjectsRoot(home.map(|home| home.join(".claude/projects")))
+}
+
+/// The one directory a Grok overflow file may be read back under, as a context extension.
+/// While none is bound, every truncated Grok result stays as it arrived.
+pub struct GrokSessionsRoot(pub Option<PathBuf>);
+
+/// The production root: Grok's sessions directory under the OS `home`. A delivery never
+/// names it; without a home no overflow file is read.
+pub fn grok_sessions_root(home: Option<&Path>) -> GrokSessionsRoot {
+    GrokSessionsRoot(home.map(|home| home.join(".grok/sessions")))
 }
 
 /// The projects domain's cwd-marker checkout writer, as a context extension.
@@ -249,9 +259,18 @@ impl HookExecution {
             }
             _ => Err(refused_read()),
         };
+        let overflow = match kind {
+            AdapterKind::Grok => {
+                let agent = verified_agent.as_ref();
+                self.overflow(&rows, hub, agent, scope, &envelope).await
+            }
+            _ => None,
+        };
+        let (overflow, overflow_permit) = overflow.unzip();
         let adapter = Arc::new(Translator {
             kind,
             saved_result,
+            overflow,
             envelope,
             admitted_header,
             live_decision_id,
@@ -261,7 +280,7 @@ impl HookExecution {
             hub,
             row: codex_row,
         });
-        let Some(mut event) = adapter.translate().await? else {
+        let Some(mut event) = adapter.translate(overflow_permit).await? else {
             return Ok(AdapterOutcome {
                 response: Map::new(),
                 evaluated: false,
@@ -394,10 +413,7 @@ impl HookExecution {
             .filter(|_| scope == EpochScope::Local)
             .ok_or_else(refused_read)?
             .to_path_buf();
-        let proven = agent
-            .filter(|agent| Uuid::parse_str(&agent.machine_id).is_ok_and(|id| id == hub))
-            .map(|agent| agent.session_id.as_str());
-        bound_session(rows, proven, hub, external_id, SessionSource::Claude)
+        proven_session(rows, hub, agent, external_id, SessionSource::Claude)
             .await
             .ok_or_else(refused_read)?;
         let root = self
@@ -418,6 +434,35 @@ impl HookExecution {
         })
         .await
         .map_err(|_| refused_read())?
+    }
+
+    /// What a local post-tool delivery reads its Grok overflow file with, and the transcript
+    /// permit the read holds. The session is proven as for a saved result. `None` keeps the
+    /// truncated output.
+    async fn overflow(
+        &self,
+        rows: &HookRows<'_>,
+        hub: Uuid,
+        agent: Option<&AgentClaims>,
+        scope: EpochScope,
+        envelope: &Envelope,
+    ) -> Option<(GrokOverflow, OwnedSemaphorePermit)> {
+        let input = &envelope.input_data;
+        if scope != EpochScope::Local || !names_overflow(&envelope.hook_type, input) {
+            return None;
+        }
+        // Grok sends `sessionId`; the adapter prefers the canonical key, as here.
+        let session = input
+            .get("session_id")
+            .or_else(|| input.get("sessionId"))?
+            .as_str()?;
+        proven_session(rows, hub, agent, session, SessionSource::Grok).await?;
+        let root = self.context.extension::<GrokSessionsRoot>()?.0.clone()?;
+        let transcripts = self.context.extension::<TranscriptHost>()?;
+        let permits = Arc::clone(transcripts.permits());
+        let permit = permits.acquire_owned().await.ok()?;
+        let session = session.to_owned();
+        Some((GrokOverflow { root, session }, permit))
     }
 }
 
@@ -445,13 +490,21 @@ struct CodexReads {
     limits: CodexObservationLimits,
 }
 
+/// What a Grok delivery's overflow file is read with: the sessions root and the proven session.
+struct GrokOverflow {
+    root: PathBuf,
+    session: String,
+}
+
 /// One delivery's adapter steps. Each step builds its adapter inside one synchronous call,
 /// so no adapter, checkout read or Codex observation is held across an await. It owns the
-/// delivery apart from its admission, so a Codex step can run on the blocking pool.
+/// delivery apart from its admission, so a step that reads files can run on the blocking pool.
 struct Translator {
     kind: AdapterKind,
     /// The text of the saved result a Claude delivery's notice names, or why it was not read.
     saved_result: io::Result<String>,
+    /// Present only for a Grok delivery whose overflow file may be read.
+    overflow: Option<GrokOverflow>,
     envelope: Envelope,
     admitted_header: Option<String>,
     live_decision_id: Option<String>,
@@ -473,8 +526,16 @@ impl Translator {
         )
     }
 
-    async fn translate(self: &Arc<Self>) -> Result<Option<HookEvent>, AdapterExecutionError> {
-        self.step(|native, delivery| native.to_event(delivery))
+    /// `overflow` is the permit of a Grok delivery's overflow read.
+    async fn translate(
+        self: &Arc<Self>,
+        overflow: Option<OwnedSemaphorePermit>,
+    ) -> Result<Option<HookEvent>, AdapterExecutionError> {
+        let permit = match overflow {
+            None => self.codex_permit().await?,
+            held => held,
+        };
+        self.step(permit, |native, delivery| native.to_event(delivery))
             .await
     }
 
@@ -483,7 +544,9 @@ impl Translator {
         self: &Arc<Self>,
         response: HookResponse,
     ) -> Result<Map<String, Value>, AdapterExecutionError> {
-        self.step(|native, _| native.to_native(response)).await
+        let permit = self.codex_permit().await?;
+        self.step(permit, |native, _| native.to_native(response))
+            .await
     }
 
     /// Renders the pass's answer, and whether its context went with it. A denial whose
@@ -499,7 +562,8 @@ impl Translator {
             permission_decision: response.permission_decision,
             ..HookResponse::default()
         };
-        self.step(move |native, _| {
+        let permit = self.codex_permit().await?;
+        self.step(permit, move |native, _| {
             let error = match native.to_native(response) {
                 Err(error) if error.is::<ContextError>() => error,
                 rendered => return rendered.map(|rendered| (rendered, true)),
@@ -516,27 +580,36 @@ impl Translator {
         .await
     }
 
-    /// Runs a Codex step on the blocking pool, because its observations read files. The
-    /// permit moves into the step, so an abandoned delivery frees it when the step ends.
-    /// The caller owns the deadline, so waiting for a permit adds no timeout.
-    async fn step<T: Send + 'static>(
-        self: &Arc<Self>,
-        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError> + Send + 'static,
-    ) -> Result<T, AdapterExecutionError> {
+    /// The permit of a Codex step, whose observations read files. The caller owns the
+    /// deadline, so waiting for a permit adds no timeout.
+    async fn codex_permit(&self) -> Result<Option<OwnedSemaphorePermit>, AdapterExecutionError> {
         let Some(codex) = &self.codex else {
-            return self.with_adapter(step);
+            return Ok(None);
         };
         let permit = Arc::clone(&codex.permits)
             .acquire_owned()
             .await
             .map_err(|_| failed("the transcript service is closed"))?;
+        Ok(Some(permit))
+    }
+
+    /// Runs a step that reads files, one with a permit, on the blocking pool. The permit
+    /// moves into the step, so an abandoned delivery frees it when the step ends.
+    async fn step<T: Send + 'static>(
+        self: &Arc<Self>,
+        permit: Option<OwnedSemaphorePermit>,
+        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError> + Send + 'static,
+    ) -> Result<T, AdapterExecutionError> {
+        let Some(permit) = permit else {
+            return self.with_adapter(step);
+        };
         let translator = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             translator.with_adapter(step)
         })
         .await
-        .map_err(|_| failed("the Codex adapter step did not finish"))?
+        .map_err(|_| failed("the adapter step did not finish"))?
     }
 
     fn with_adapter<T>(
@@ -568,6 +641,7 @@ impl Translator {
                     &GrokStep {
                         hook_type,
                         scope: self.scope,
+                        overflow: self.overflow.as_ref(),
                         reads: RefCell::new(&mut reads),
                     },
                     &delivery,
@@ -614,17 +688,21 @@ where
     }
 }
 
-/// Grok's steps. No overflow reader is bound, so a truncated result keeps its text.
+/// Grok's steps. A root that cannot be held reads no overflow, so the result keeps its text.
 struct GrokStep<'a, 'checkout> {
     hook_type: &'a str,
     scope: EpochScope,
+    overflow: Option<&'a GrokOverflow>,
     reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
 }
 
 impl Native for GrokStep<'_, '_> {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
         let mut reads = self.reads.borrow_mut();
-        Ok(GrokAdapter::new(self.scope).translate_event(delivery, &mut reads, None)?)
+        let reader = self
+            .overflow
+            .and_then(|overflow| GrokSpillReader::new(&overflow.root, &overflow.session).ok());
+        Ok(GrokAdapter::new(self.scope).translate_event(delivery, &mut reads, reader.as_ref())?)
     }
 
     fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
@@ -696,6 +774,19 @@ async fn bound_session(
     let row = rows.get(id).await.ok().flatten()?;
     (row.machine_id == machine && row.external_id == external_id && row.source == source.as_str())
         .then_some(row)
+}
+
+/// The hub's row of the CLI session `external_id`, which a token minted on the hub proves.
+async fn proven_session(
+    rows: &HookRows<'_>,
+    hub: Uuid,
+    agent: Option<&AgentClaims>,
+    external_id: &str,
+    source: SessionSource,
+) -> Option<SessionRow> {
+    let agent =
+        agent.filter(|agent| Uuid::parse_str(&agent.machine_id).is_ok_and(|id| id == hub))?;
+    bound_session(rows, Some(&agent.session_id), hub, external_id, source).await
 }
 
 /// The hub reads resolution runs on. A failed session read answers `None`, as Python's
