@@ -1,0 +1,129 @@
+//! Storage for task evidence. Admission and tool registration are separate from persistence.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use tokio_postgres::Transaction;
+use uuid::Uuid;
+
+struct AttestationRow<'a> {
+    id: Uuid,
+    task_id: Uuid,
+    session_id: &'a str,
+    body: Value,
+    recorded_at: DateTime<Utc>,
+}
+
+async fn persist_attestation(
+    _tx: &Transaction<'_>,
+    _row: &AttestationRow<'_>,
+) -> Result<(), tokio_postgres::Error> {
+    Ok(())
+}
+
+mod tests {
+    use anyhow::Result;
+    use chrono::{DateTime, SecondsFormat, Utc};
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    use super::{AttestationRow, persist_attestation};
+    use crate::commits::test_support::{ROOT, with_database};
+
+    fn attestation() -> Result<AttestationRow<'static>> {
+        let id: Uuid = "20000000-0000-4000-8000-000000000099".parse()?;
+        let task_id: Uuid = ROOT.parse()?;
+        let session_id = "40000000-0000-4000-8000-000000000011";
+        let recorded_at: DateTime<Utc> = "2026-02-01T12:00:00Z".parse()?;
+        Ok(AttestationRow {
+            id,
+            task_id,
+            session_id,
+            recorded_at,
+            body: json!({
+                "kind": "evidence-kind",
+                "result": "evidence-result",
+                "summary": "Stored evidence fixture",
+                "evidence": {"checked": true},
+                "reference": null,
+                "supersedes_id": null,
+                "idempotency_key": null,
+                "id": id.to_string(),
+                "task_id": task_id.to_string(),
+                "sequence": 1,
+                "session_id": session_id,
+                "agent_definition": "fixture-author",
+                "agent_definition_hash": "fixture-digest",
+                "agent_capabilities": [],
+                "created_at": recorded_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            }),
+        })
+    }
+
+    #[test]
+    fn attestation_persistence_commits_evidence_and_task_timestamp() -> Result<()> {
+        with_database(async |mut client| {
+            let evidence = attestation()?;
+            let tx = client.transaction().await?;
+            persist_attestation(&tx, &evidence).await?;
+            tx.commit().await?;
+
+            let stored = client
+                .query_opt(
+                    "SELECT task_id, author, author_type, body FROM task_comments WHERE id = $1",
+                    &[&evidence.id],
+                )
+                .await?
+                .expect("committing the attestation transaction stores the evidence row");
+            assert_eq!(stored.try_get::<_, Uuid>("task_id")?, evidence.task_id);
+            assert_eq!(stored.try_get::<_, String>("author")?, evidence.session_id);
+            assert_eq!(
+                stored.try_get::<_, String>("author_type")?,
+                "task_attestation"
+            );
+            let body: String = stored.try_get("body")?;
+            assert_eq!(serde_json::from_str::<Value>(&body)?, evidence.body);
+
+            let updated = client
+                .query_one(
+                    "SELECT updated_at FROM tasks WHERE id = $1",
+                    &[&evidence.task_id],
+                )
+                .await?;
+            assert_eq!(
+                updated.try_get::<_, DateTime<Utc>>(0)?,
+                evidence.recorded_at
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn attestation_persistence_rolls_back_evidence_and_task_timestamp() -> Result<()> {
+        with_database(async |mut client| {
+            let evidence = attestation()?;
+            let tx = client.transaction().await?;
+            let task_timestamp = "SELECT updated_at FROM tasks WHERE id = $1";
+            let before = tx.query_one(task_timestamp, &[&evidence.task_id]).await?;
+            persist_attestation(&tx, &evidence).await?;
+            let inside = tx.query_one(task_timestamp, &[&evidence.task_id]).await?;
+            assert_eq!(inside.try_get::<_, DateTime<Utc>>(0)?, evidence.recorded_at);
+            tx.rollback().await?;
+
+            let stored = client
+                .query_opt(
+                    "SELECT id FROM task_comments WHERE id = $1",
+                    &[&evidence.id],
+                )
+                .await?;
+            assert!(stored.is_none());
+            let after = client
+                .query_one(task_timestamp, &[&evidence.task_id])
+                .await?;
+            assert_eq!(
+                after.try_get::<_, DateTime<Utc>>(0)?,
+                before.try_get::<_, DateTime<Utc>>(0)?
+            );
+            Ok(())
+        })
+    }
+}
