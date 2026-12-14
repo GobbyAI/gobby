@@ -338,11 +338,11 @@ async fn workspace_attach_fences_subscription_rows_and_seq() {
     ));
     let mut context = Context::from_waker(Waker::noop());
     assert!(
-        first_call.as_mut().poll(&mut context).is_pending(),
+        canceled_call.as_mut().poll(&mut context).is_pending(),
         "attach must wait for its fenced snapshot"
     );
     assert!(second_call.as_mut().poll(&mut context).is_pending());
-    assert!(canceled_call.as_mut().poll(&mut context).is_pending());
+    assert!(first_call.as_mut().poll(&mut context).is_pending());
     drop(canceled_call);
     assert!(
         delta.as_mut().poll(&mut context).is_pending(),

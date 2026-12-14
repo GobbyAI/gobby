@@ -74,12 +74,14 @@ enum Kind {
     Number,
     Object,
     TextList,
+    Boolean,
 }
 
 impl Kind {
     fn accepts(self, value: &Value) -> bool {
         match self {
             Self::Text => value.is_string(),
+            Self::Boolean => value.is_boolean(),
             Self::Integer => value.is_i64() || value.is_u64(),
             Self::Number => value.is_number(),
             Self::Object => value.is_object(),
@@ -92,6 +94,7 @@ impl Kind {
     fn display(self) -> &'static str {
         match self {
             Self::Text => "str",
+            Self::Boolean => "bool",
             Self::Integer => "int",
             Self::Number => "float",
             Self::Object => "dict",
@@ -136,7 +139,7 @@ struct Operation {
     fields: &'static [Field],
 }
 
-use Kind::{Integer, Number, Object, Text, TextList};
+use Kind::{Boolean, Integer, Number, Object, Text, TextList};
 
 const NODE: Field = nullable(defaulted("node", Text));
 const WORKSPACE: Field = required("workspace", Text);
@@ -284,6 +287,14 @@ pub(crate) fn schedule(frame: &Value) -> WsSchedule {
 
 impl Operation {
     fn decode(&self, frame: &Value) -> Result<WorkspaceOperation, WorkspaceOpError> {
+        self.decode_with_envelope(frame, ENVELOPE)
+    }
+
+    fn decode_with_envelope(
+        &self,
+        frame: &Value,
+        envelope: &[&str],
+    ) -> Result<WorkspaceOperation, WorkspaceOpError> {
         let Some(object) = frame.as_object() else {
             return Err(WorkspaceOpError::invalid(
                 "Workspace frame must be an object".into(),
@@ -293,7 +304,7 @@ impl Operation {
             .keys()
             .map(String::as_str)
             .filter(|key| {
-                !ENVELOPE.contains(key) && !self.fields.iter().any(|field| field.name == *key)
+                !envelope.contains(key) && !self.fields.iter().any(|field| field.name == *key)
             })
             .collect();
         if !unknown.is_empty() {
@@ -390,4 +401,19 @@ pub(crate) async fn handle(
         .send(WsFrame::Text(reply.to_string()))
         .await
         .map_err(|_| WsHandlerError)
+}
+
+pub(super) fn decode_read(frame: &Value) -> Result<Map<String, Value>, WorkspaceOpError> {
+    const SNAPSHOT: Operation = read(
+        "workspace_snapshot",
+        &[
+            nullable(defaulted("workspace", Text)),
+            NODE,
+            nullable(defaulted("project_id", Text)),
+            defaulted("sweep_dead_panes", Boolean),
+        ],
+    );
+    SNAPSHOT
+        .decode_with_envelope(frame, &["type", "request_id"])
+        .map(|op| op.arguments)
 }
