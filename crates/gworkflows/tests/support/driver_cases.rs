@@ -172,6 +172,7 @@ pub fn input<'a>(
         tool_classes: classes,
         deadline: Instant::now() + Duration::from_secs(5),
         admission,
+        ownership: None,
     }
 }
 
