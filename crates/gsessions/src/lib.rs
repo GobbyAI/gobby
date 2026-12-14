@@ -72,5 +72,7 @@ pub mod usage;
 pub mod usage_ledger;
 pub mod variables;
 
-pub use family::{SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker};
+pub use family::{
+    SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker, status_sink,
+};
 pub use operator::{fingerprint, git_blob_sha1};

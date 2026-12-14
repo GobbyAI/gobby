@@ -4,8 +4,11 @@
 //! caller's own credential travels with the request, and the owner admits or refuses on it.
 
 use axum::body::{Body, to_bytes};
-use axum::http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE};
-use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use axum::http::header::{
+    ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, IF_MODIFIED_SINCE, IF_NONE_MATCH, RANGE,
+};
+use axum::http::uri::PathAndQuery;
+use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
@@ -16,6 +19,95 @@ pub const HOP_HEADER: &str = "x-gobby-files-proxy-hop";
 /// status and headers. An owner that cannot be reached is an error response.
 pub trait FilesOwner: Send + Sync {
     fn forward(&self, request: Request<Body>) -> BoxFut<'_, Response<Body>>;
+
+    /// Send a prepared history DELETE using the owner's configured credential source.
+    fn forward_history_delete(
+        &self,
+        _request: PreparedHistoryDelete,
+    ) -> BoxFut<'_, Result<Response<Body>, HistoryDeleteError>> {
+        Box::pin(async { Err(HistoryDeleteError::Unavailable) })
+    }
+}
+
+/// An admitted owner request with a relative target, empty body and limited headers.
+pub struct PreparedHistoryDelete(Request<Body>);
+
+impl PreparedHistoryDelete {
+    /// Consume the prepared request in the owner transport.
+    pub fn into_request(self) -> Request<Body> {
+        self.0
+    }
+}
+
+/// Failures before an owner response is available to the history handler.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HistoryDeleteError {
+    RepeatedHop,
+    /// The conversation path segment is outside the history route contract.
+    InvalidTarget,
+    Unavailable,
+    TimedOut,
+    /// The owner response exceeded the history transport's byte limit.
+    ResponseTooLarge,
+    Transport,
+}
+
+/// Forward an admitted, normalized history DELETE to the configured owner.
+pub async fn forward_history_delete(
+    owner: &dyn FilesOwner,
+    target: PathAndQuery,
+    headers: &HeaderMap,
+) -> Result<Response<Body>, HistoryDeleteError> {
+    if was_relayed(headers) {
+        return Err(HistoryDeleteError::RepeatedHop);
+    }
+    let conversation = target
+        .path()
+        .strip_prefix("/api/chat/")
+        .and_then(|path| path.strip_suffix("/messages"));
+    if !conversation.is_some_and(is_canonical_conversation_segment) {
+        return Err(HistoryDeleteError::InvalidTarget);
+    }
+    let mut request = Request::builder()
+        .method(Method::DELETE)
+        .uri(Uri::from(target))
+        .body(Body::empty())
+        .map_err(|_| HistoryDeleteError::Transport)?;
+    let forwarded = request.headers_mut();
+    for name in [CONTENT_TYPE, RANGE, IF_NONE_MATCH, IF_MODIFIED_SINCE] {
+        for value in headers.get_all(&name) {
+            forwarded.append(name.clone(), value.clone());
+        }
+    }
+    mark_relayed(forwarded);
+    owner
+        .forward_history_delete(PreparedHistoryDelete(request))
+        .await
+}
+
+fn is_canonical_conversation_segment(segment: &str) -> bool {
+    let mut bytes = segment.bytes();
+    let mut decoded_len = 0;
+    let mut all_dots = true;
+    while let Some(byte) = bytes.next() {
+        let decoded = if byte == b'%' {
+            let high = bytes.next().and_then(|byte| char::from(byte).to_digit(16));
+            let low = bytes.next().and_then(|byte| char::from(byte).to_digit(16));
+            let (Some(high), Some(low)) = (high, low) else {
+                return false;
+            };
+            (high * 16 + low) as u8
+        } else {
+            byte
+        };
+        // A decoded percent can introduce a second escape during downstream decoding.
+        if matches!(decoded, b'/' | b'\\' | b'%') || decoded.is_ascii_control() {
+            return false;
+        }
+        decoded_len += 1;
+        all_dots &= decoded == b'.';
+    }
+    decoded_len != 0 && (!all_dots || decoded_len > 2)
 }
 
 /// An attachment route the files owner answers.
@@ -140,6 +232,7 @@ mod tests {
         content_type: &'static str,
         body: &'static str,
         seen: Mutex<Vec<HeaderMap>>,
+        history_seen: Mutex<Vec<Request<Body>>>,
     }
 
     impl Owner {
@@ -149,6 +242,7 @@ mod tests {
                 content_type,
                 body,
                 seen: Mutex::default(),
+                history_seen: Mutex::default(),
             }
         }
     }
@@ -163,6 +257,125 @@ mod tests {
                     .body(Body::from(self.body))
                     .unwrap()
             })
+        }
+
+        fn forward_history_delete(
+            &self,
+            request: PreparedHistoryDelete,
+        ) -> BoxFut<'_, Result<Response<Body>, HistoryDeleteError>> {
+            self.history_seen
+                .lock()
+                .unwrap()
+                .push(request.into_request());
+            Box::pin(async move {
+                Ok(Response::builder()
+                    .status(self.status)
+                    .body(Body::from(self.body))
+                    .unwrap())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn history_delete_dispatches_a_narrow_request_and_returns_the_owner_response() {
+        let owner = Owner::answering(StatusCode::UNAUTHORIZED, "application/json", "{}");
+        let target = "/api/chat/conversation/messages?session_id=example";
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (
+                axum::http::header::RANGE,
+                HeaderValue::from_static("bytes=0-9"),
+            ),
+            (
+                axum::http::header::IF_NONE_MATCH,
+                HeaderValue::from_static("\"etag\""),
+            ),
+            (
+                axum::http::header::IF_MODIFIED_SINCE,
+                HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+            ),
+            (
+                axum::http::header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer fixture-inbound"),
+            ),
+            (
+                axum::http::header::COOKIE,
+                HeaderValue::from_static("fixture=1"),
+            ),
+        ] {
+            headers.insert(name, value);
+        }
+
+        let response = forward_history_delete(&owner, target.parse().unwrap(), &headers)
+            .await
+            .expect("the dedicated transport returns the owner's refusal");
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(owner.seen.lock().unwrap().is_empty());
+        let mut recorded = std::mem::take(&mut *owner.history_seen.lock().unwrap());
+        assert_eq!(recorded.len(), 1);
+        let request = recorded.pop().unwrap();
+        assert_eq!(request.method(), Method::DELETE);
+        assert_eq!(request.uri().path_and_query().unwrap().as_str(), target);
+        let mut expected = headers;
+        expected.remove(axum::http::header::AUTHORIZATION);
+        expected.remove(axum::http::header::COOKIE);
+        expected.insert(HOP_HEADER, HeaderValue::from_static("1"));
+        assert_eq!(request.headers(), &expected);
+        assert!(to_bytes(request.into_body(), 1).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_delete_refuses_a_marked_hop_before_transport() {
+        let owner = Owner::answering(StatusCode::OK, "application/json", "{}");
+        let mut headers = HeaderMap::new();
+        headers.insert(HOP_HEADER, HeaderValue::from_static("1"));
+
+        let response = forward_history_delete(
+            &owner,
+            "/api/chat/conversation/messages".parse().unwrap(),
+            &headers,
+        )
+        .await;
+
+        assert!(matches!(response, Err(HistoryDeleteError::RepeatedHop)));
+        assert!(owner.seen.lock().unwrap().is_empty());
+        assert!(owner.history_seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_delete_refuses_a_target_outside_the_history_route() {
+        let owner = Owner::answering(StatusCode::OK, "application/json", "{}");
+        let response =
+            forward_history_delete(&owner, "/api/health".parse().unwrap(), &HeaderMap::new()).await;
+
+        assert!(matches!(response, Err(HistoryDeleteError::InvalidTarget)));
+        assert!(owner.seen.lock().unwrap().is_empty());
+        assert!(owner.history_seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_delete_refuses_a_noncanonical_conversation_segment() {
+        let owner = Owner::answering(StatusCode::OK, "application/json", "{}");
+        for segment in [
+            "",
+            ".",
+            "..",
+            "%2e",
+            "%2E.",
+            "left/right",
+            "left%2fright",
+            "left%5Cright",
+        ] {
+            let target = format!("/api/chat/{segment}/messages").parse().unwrap();
+            let result = forward_history_delete(&owner, target, &HeaderMap::new()).await;
+
+            assert!(
+                matches!(result, Err(HistoryDeleteError::InvalidTarget)),
+                "segment {segment:?}"
+            );
+            assert!(owner.history_seen.lock().unwrap().is_empty());
         }
     }
 

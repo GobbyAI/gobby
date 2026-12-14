@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::extra_skills::refresh;
 use super::reads::ReadDeadline;
-use super::{ObserverRead, ObserverReads, ObserverResult, SessionRow, TaskRow};
+use super::{ClaimRepair, ObserverRead, ObserverReads, ObserverResult, SessionRow, TaskRow};
 use crate::normalize::segments::truthy;
 
 /// found_work_gate.py:50 `FOUND_WORK_GATE_ARMED_AT_VARIABLE`.
@@ -157,11 +157,14 @@ async fn preserve_lineage_claim(
     if !sessions_share_lineage(reads, owner, owner_id, session_id).await? {
         return Ok(false);
     }
-    let force = owner != session_id.to_string();
-    reads
-        .claim_task(&task.id, session_id, force)
+    if reads
+        .claim_task(&task.id, session_id, owner_id)
         .await
-        .check_deadline()?;
+        .check_deadline()?
+        == ObserverRead::Available(ClaimRepair::Stale)
+    {
+        return Ok(false);
+    }
     reads
         .link_task(session_id, &task.id, "claimed")
         .await

@@ -42,9 +42,11 @@ use crate::templates::Templates;
 
 mod base_merge;
 mod hub_store;
+mod ownership;
 mod project;
+mod project_path;
 
-pub use hub_store::HubDriverStore;
+pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
 
 /// The event metadata key rule conditions read the session id from.
 const PLATFORM_SESSION_ID: &str = "_platform_session_id";
@@ -148,6 +150,11 @@ pub trait DriverLifecycle: Send + Sync {
         context: LifecycleContext<'a>,
         pass: &'a mut dyn PassRunner,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
+
+    /// Whether the lifecycle runs the agent and step tool enforcement seam on a tool event.
+    fn enforces_tools(&self) -> bool {
+        false
+    }
 }
 
 /// The claim inputs of one merge (hooks.py:849-851): the task id a claim observer saw, and
@@ -176,6 +183,18 @@ pub trait DriverStore: Send + Sync {
         _checkout_root: &'a Path,
     ) -> BoxFut<'a, Option<BaseMergeBranches>> {
         Box::pin(async { None })
+    }
+
+    /// Read `project`'s checkout rows on the machine `origin` admits: this hub's own for a
+    /// local delivery, the node's for a remote one. `overlay` names the worktree root whose
+    /// registered spelling is wanted. A missing row answers `None`.
+    fn checkout_roots<'a>(
+        &'a self,
+        _origin: EpochScope,
+        _project_id: Uuid,
+        _overlay: Option<&'a str>,
+    ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
+        Box::pin(async { Ok(CheckoutRoots::default()) })
     }
 
     /// Read a project's name and this machine's checkout root.
@@ -226,6 +245,16 @@ pub type DefinitionReads = Arc<dyn Fn() -> Box<dyn AgentDefinitions + Send> + Se
 pub struct BaseMergeBranches {
     pub integration: String,
     pub landing: String,
+}
+
+/// One project's registered checkout rows on the admitted machine (project_checkouts.py:363-423).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckoutRoots {
+    /// The primary checkout row's root (`require_root`).
+    pub primary: Option<String>,
+    /// The registered worktree or clone spelling matching the named overlay
+    /// (`_registered_operation_overlay`).
+    pub overlay: Option<String>,
 }
 
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
@@ -292,15 +321,20 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         sessions.entry(session_id).or_default().clone()
     }
 
-    async fn admitted(
-        &self,
-        event: &HookEvent,
-        session_id: Option<Uuid>,
-        project: PassProject,
-        checkout_origin: EpochScope,
-        tool_classes: &ToolClassPolicy,
-        deadline: Instant,
-    ) -> Result<DriverOutcome, DriverError> {
+    async fn admitted(&self, input: DriverInput<'_>) -> Result<DriverOutcome, DriverError> {
+        let DriverInput {
+            event,
+            session_id,
+            project,
+            checkout_origin,
+            tool_classes,
+            deadline,
+            admission,
+            ownership,
+        } = input;
+        // Dropped with this future: on completion, error, the caller's deadline or cancel.
+        let _release = Release(admission);
+        let event: &HookEvent = event;
         let started = Instant::now();
         // Same-session FIFO: tokio's mutex queues waiters in order; the guard drops on cancel.
         let slot = session_id.map(|id| self.slot(id));
@@ -322,8 +356,9 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             None => (Map::new(), true),
         };
         // core.py:539-584: named sessions require the agent and step tool enforcement seam
-        // before running a tool. Until it is wired, refuse before reading the definition.
+        // before running a tool. A lifecycle without it refuses before reading the definition.
         if event.event_type == HookEventType::BeforeTool
+            && !self.lifecycle.enforces_tools()
             && snapshot
                 .get("_agent_type")
                 .and_then(Value::as_str)
@@ -344,7 +379,24 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             &local_checkout,
             &mut node_checkout,
         );
-        let prepared = prepare_event(&mut checkout, event, session_id, can_rewrite_input)?;
+        let resolved_path = project_path::resolve(
+            &self.store,
+            &mut checkout,
+            checkout_origin,
+            project,
+            event,
+            deadline,
+        )
+        .await?;
+        let prepared = prepare_event(
+            &mut checkout,
+            event,
+            session_id,
+            can_rewrite_input,
+            resolved_path,
+        )?;
+        let ownership =
+            ownership.map(|given| ownership::LentOwnership::new(given, &mut checkout, &prepared));
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
@@ -387,6 +439,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         };
         let mut runner = Runner {
             driver: self,
+            hook_type: event.event_type.as_str(),
             metadata: &prepared.metadata,
             classes: tool_classes,
             project,
@@ -400,6 +453,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             blocked_tool: String::new(),
             audit_step: None,
             refused_rule: None,
+            ownership,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -509,26 +563,8 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
-            let DriverInput {
-                event,
-                session_id,
-                project,
-                checkout_origin,
-                tool_classes,
-                deadline,
-                admission,
-            } = input;
-            let _release = Release(admission);
-            let event: &HookEvent = event;
-            let bounded = self.admitted(
-                event,
-                session_id,
-                project,
-                checkout_origin,
-                tool_classes,
-                deadline,
-            );
-            tokio::time::timeout_at(deadline.into(), bounded)
+            let deadline = input.deadline;
+            tokio::time::timeout_at(deadline.into(), self.admitted(input))
                 .await
                 .unwrap_or(Err(DriverError::DeadlineExceeded))
         })
@@ -541,6 +577,8 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
 
 struct Runner<'d, S, T> {
     driver: &'d NativeRuleDriver<S, T>,
+    /// The hook's own event type, which every rule of the pass reads (evaluation.py:580).
+    hook_type: &'static str,
     metadata: &'d Map<String, Value>,
     classes: &'d ToolClassPolicy,
     project: PassProject,
@@ -556,9 +594,16 @@ struct Runner<'d, S, T> {
     audit_step: Option<Value>,
     /// The agent or step check that refused the call.
     refused_rule: Option<&'static str>,
+    /// The delivery's ownership reads, when its caller supplied them.
+    ownership: Option<ownership::LentOwnership<'d>>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn ownership(&mut self) -> BoxFut<'_, Option<OwnershipHost<'_>>> {
+        let host = self.ownership.as_ref().map(ownership::LentOwnership::host);
+        Box::pin(async move { host })
+    }
+
     fn authored_merge_head(&mut self, cwd: &Path) -> Option<String> {
         let head = checkout_revision(&mut self.checkout, cwd, "HEAD^{commit}", self.deadline)?;
         // Prove the second parent of the commit actually read, even if HEAD moves.
@@ -611,9 +656,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
-            let [trigger] = triggers else {
+            // The lifecycle allows an empty list before any pass (core.py:305).
+            if triggers.is_empty() {
                 return Err(DriverError::InputUnavailable);
-            };
+            }
             let project_id = match self.project {
                 PassProject::GlobalOnly => None,
                 PassProject::Project(id) => Some(id),
@@ -653,7 +699,8 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             normalize_tool_fields(&mut self.checkout, &mut data, self.can_rewrite_input)
                 .map_err(|_| DriverError::InputUnavailable)?;
             let input = PassInput {
-                event: *trigger,
+                triggers,
+                event_type: self.hook_type,
                 project_id,
                 project_path: None,
                 data: &data,
@@ -676,6 +723,8 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                     LoopScope {
                         mode,
                         aggregate_blocks: self.aggregate_blocks,
+                        session_queries: None,
+                        task_queries: None,
                     },
                     Some(&mut self.allow_evaluations),
                 )
@@ -691,19 +740,26 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
 }
 
 /// The copy of the event that observers, enforcement and the pass read (workflows/hooks.py:316-325,
-/// core.py:259-278). The verified session id replaces any id that came with the event.
+/// core.py:259-278). The verified session id replaces any id that came with the event, and a
+/// resolved project path replaces the metadata's (hook_project_path.py:62-63).
 fn prepare_event(
     checkout: &mut CheckoutReads<'_, DeliveryNode>,
     event: &HookEvent,
     session_id: Option<Uuid>,
     can_rewrite_input: bool,
+    project_path: Option<String>,
 ) -> Result<HookEvent, DriverError> {
     let mut prepared = event.clone();
+    if let Some(path) = project_path {
+        prepared
+            .metadata
+            .insert("project_path".into(), Value::String(path));
+    }
     prepared
         .data
         .entry("cwd")
         .or_insert_with(|| event.cwd.clone().map_or(Value::Null, Value::String));
-    if let Some(Value::String(path)) = event.metadata.get("project_path")
+    if let Some(Value::String(path)) = prepared.metadata.get("project_path")
         && !path.is_empty()
     {
         prepared

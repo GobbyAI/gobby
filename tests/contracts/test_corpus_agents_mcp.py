@@ -282,6 +282,9 @@ def _error_text(case: Mapping[str, Any]) -> str:
 
 def _refused(case: Mapping[str, Any]) -> bool:
     """Whether a case shows a refusal: an error envelope, an error code or a failed answer."""
+    answer = _answer(case)
+    if _called(case) == (SERVER, "evaluate_spawn") and isinstance(answer, Mapping):
+        return answer.get("can_spawn") is False or not pilot_family.succeeded(case)
     return not pilot_family.succeeded(case) or _error_code(case) is not None
 
 

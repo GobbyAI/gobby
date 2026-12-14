@@ -127,47 +127,14 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 // safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
 const UNWIRED: &[&str] = &["remote_fetch_execution"];
 
-// Workspace dispatch needs HelperQueries, PathHost, FileIdentities and CheckoutReads.
-const WORKSPACE_DISPATCH_PENDING: &[&str] = &[
-    "agent_workspace_read_violation",
-    "agent_workspace_write_violation",
-];
-
-// Session and authority dispatch awaits a per-pass HelperQueries reader.
-const SESSION_DISPATCH_PENDING: &[&str] = &[
-    "has_pending_messages",
-    "has_stop_signal",
-    "is_message_delivery_tool",
-    "network_override_allowed",
-    "operator_session",
-    "pending_message_count",
-    "seat_readiness_completed",
-    "send_keys_target_in_scope",
-    "send_message_target_allowed",
-    "session_composer_state",
-    "session_declared_paths_cover",
-    "session_has_capability",
-    "session_refs_equal",
-    "spawn_capabilities_allowed",
-    "spawn_target_allowed",
-    "spawner_admitted",
-];
-
-// Task lookup dispatch awaits per-pass TaskQueries.
-const TASK_DISPATCH_PENDING: &[&str] = &[
-    "all_tasks_have_label",
-    "task_has_no_commits",
-    "task_label_update_allowed",
-    "task_needs_human_review",
-    "task_state_in",
-    "task_type_in",
-];
-
 // Names that are answered: the language's builtins, the helper dispatchers, and
 // `is_operator_tool`, which the RULE-1B rule pass answers itself.
 const ANSWERED: &[&str] = &[
+    "agent_workspace_read_violation",
     "agent_workspace_write_dirs",
+    "agent_workspace_write_violation",
     "all",
+    "all_tasks_have_label",
     "any",
     "approval_command_word_expansion",
     "assistant_response_matches_any",
@@ -186,10 +153,13 @@ const ANSWERED: &[&str] = &[
     "has_active_coordination_wait",
     "has_durable_stop_wait",
     "has_open_tool_error",
+    "has_pending_messages",
+    "has_stop_signal",
     "int",
     "is_argumentless_proxy_tool",
     "is_current_plan_artifact",
     "is_discovery_tool",
+    "is_message_delivery_tool",
     "is_operator_tool",
     "is_plan_file",
     "is_tool_unlocked",
@@ -203,13 +173,23 @@ const ANSWERED: &[&str] = &[
     "mcp_result_is_null",
     "missing_claimed_task_extra_skills",
     "navigation_requires_index",
+    "network_override_allowed",
     "normalize_path",
+    "operator_session",
     "paths_written_this_turn",
+    "pending_message_count",
     "pending_selection_fence_calls",
     "plan_write_paths_allowed",
     "projected_definition_pins",
     "requires_task_for_any_touched_file",
     "schema_lease_key",
+    "seat_readiness_completed",
+    "send_keys_target_in_scope",
+    "send_message_target_allowed",
+    "session_composer_state",
+    "session_declared_paths_cover",
+    "session_has_capability",
+    "session_refs_equal",
     "session_transcript_write",
     "shell_command_consumes_code_review",
     "shell_command_invokes_gcode",
@@ -217,9 +197,17 @@ const ANSWERED: &[&str] = &[
     "skill_fetch_batch_directive",
     "skill_fetch_directive",
     "skill_loaded",
+    "spawn_capabilities_allowed",
+    "spawn_target_allowed",
+    "spawner_admitted",
     "str",
     "task_commit_project_path_allowlist_violation",
+    "task_has_no_commits",
+    "task_label_update_allowed",
     "task_mutation_requires_tasks_skill",
+    "task_needs_human_review",
+    "task_state_in",
+    "task_type_in",
     "temp_scratchpad_write",
     "temp_write_admitted_dirs",
     "time_in_windows",
@@ -306,13 +294,7 @@ fn answered_helpers_are_not_unbound() {
 fn every_inventory_name_has_one_disposition() {
     let inventory = gobby_workflows::condition::helpers::INVENTORY;
     assert_eq!(
-        DEFERRED.len()
-            + DORMANT.len()
-            + UNWIRED.len()
-            + WORKSPACE_DISPATCH_PENDING.len()
-            + SESSION_DISPATCH_PENDING.len()
-            + TASK_DISPATCH_PENDING.len()
-            + ANSWERED.len(),
+        DEFERRED.len() + DORMANT.len() + UNWIRED.len() + ANSWERED.len(),
         inventory.len(),
     );
     for &name in inventory {
@@ -321,9 +303,6 @@ fn every_inventory_name_has_one_disposition() {
             .map(|&(entry, _, _)| entry)
             .chain(DORMANT.iter().copied())
             .chain(UNWIRED.iter().copied())
-            .chain(WORKSPACE_DISPATCH_PENDING.iter().copied())
-            .chain(SESSION_DISPATCH_PENDING.iter().copied())
-            .chain(TASK_DISPATCH_PENDING.iter().copied())
             .chain(ANSWERED.iter().copied())
             .filter(|&entry| entry == name)
             .count();

@@ -439,6 +439,7 @@ enum Extra {
     None,
     ConfigWrite,
     Relay,
+    TaskClaim,
 }
 
 /// The synthetic configuration write a configuring fixture adds to the Native server.
@@ -576,7 +577,7 @@ impl ToolFamily for Family {
             ]
             .into_iter()
             .chain(match self.1 {
-                Extra::None => None,
+                Extra::None | Extra::TaskClaim => None,
                 Extra::ConfigWrite => Some(Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
                     config_write(principal)
                 })),
@@ -864,6 +865,10 @@ impl Fixture {
         Self::built(hub, GatewayMount::Native, None, Extra::Relay).await
     }
 
+    pub(crate) async fn claiming(hub: &Hub) -> Self {
+        Self::built(hub, GatewayMount::Native, None, Extra::TaskClaim).await
+    }
+
     async fn built(
         hub: &Hub,
         mount: GatewayMount,
@@ -879,8 +884,24 @@ impl Fixture {
         };
         let (driver, client) = worker.generation(7);
         let (publish, current) = watch::channel(Some(client));
-        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log), extra))])
-            .expect("the fixture family composes");
+        let mut families: Vec<Box<dyn ToolFamily>> =
+            vec![Box::new(Family(Arc::clone(&log), extra))];
+        if extra == Extra::TaskClaim {
+            let pool = Pool::build(
+                hub.run.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-task-claim-fixture".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .expect("the claim fixture pool")
+            .with_fence(gobby_core::write_fence::WriteFence::new("claim-fixture", 1));
+            families.extend(gobby_tasks::mcp::compose(
+                gobby_tasks::mcp::claim_candidate_fragments(Arc::new(pool)),
+            ));
+        }
+        let registry = ToolRegistry::new(families).expect("the fixture family composes");
         let entries = [
             "native_tool",
             "large_tool",
@@ -894,7 +915,11 @@ impl Fixture {
             RELAY => extra == Extra::Relay,
             _ => true,
         })
-        .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native));
+        .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native))
+        .chain(
+            (extra == Extra::TaskClaim)
+                .then_some((ToolKey::new("gobby-tasks", "claim_task"), Backend::Native)),
+        );
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries build with the preflight bound");

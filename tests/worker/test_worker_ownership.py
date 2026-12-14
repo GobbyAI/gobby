@@ -10,8 +10,21 @@ from pydantic import ValidationError
 
 from gobby.servers import uvicorn_shutdown
 from gobby.worker import services
-from gobby.worker.gate import owner_scope
+from gobby.worker.facade import WorkerFacade
+from gobby.worker.gate import _ACTIVE, owner_scope
+from gobby.worker.phase_ids import InitPhase
 from gobby.worker.protocol import InitializeBody
+from tests.worker.test_worker_facade import (
+    CREDENTIAL,
+    GENERATION,
+    Trace,
+    bind,
+    envelope,
+    error_code,
+    initialize_through,
+    make_create,
+    send,
+)
 
 TRACE = Path(__file__).resolve().parents[1] / "contracts" / "worker_owner_trace.json"
 
@@ -68,3 +81,64 @@ async def test_worker_owner_wire_baseline(monkeypatch: pytest.MonkeyPatch) -> No
         server.release.set()
         if hasattr(runner, "worker_http_task"):
             await runner.worker_http_task
+
+
+async def _cron_facade() -> tuple[WorkerFacade, list[frozenset[str]]]:
+    installed: list[frozenset[str]] = []
+
+    async def runtime_services() -> None:
+        gate = _ACTIVE.get()
+        assert gate is not None
+        installed.append(gate.native_cron_handlers)
+
+    facade = WorkerFacade(
+        credential=CREDENTIAL,
+        create=make_create(Trace(), steps={InitPhase.RUNTIME_SERVICES: runtime_services}),
+    )
+    await bind(facade)
+    return facade, installed
+
+
+async def _assert_cron_install(facade: WorkerFacade, installed: list[frozenset[str]]) -> None:
+    member = "synthetic-cron-owner"
+    body = {"phase": "runtime_services", "native_cron_handlers": [member]}
+    reply = await send(facade, envelope("initialize", body))
+    if "error" in reply:
+        # Settle the parked synthetic create task even when the red rejects the new body.
+        await initialize_through(facade, ("runtime_services",))
+    assert (reply.get("result", {}).get("status"), installed) == ("ready", [frozenset({member})])
+
+
+async def _initialize_before_cron(facade: WorkerFacade) -> None:
+    await initialize_through(facade, tuple(InitPhase)[:-1])
+
+
+@pytest.mark.asyncio
+async def test_runtime_services_consumes_cron_exclusions_before_registration() -> None:
+    facade, installed = await _cron_facade()
+    await _initialize_before_cron(facade)
+    await _assert_cron_install(facade, installed)
+
+
+@pytest.mark.asyncio
+async def test_malformed_cron_exclusions_refuse_before_permit() -> None:
+    facade, installed = await _cron_facade()
+    wrong_phase = {"phase": "storage_and_config", "native_cron_handlers": ["synthetic-owner"]}
+    assert error_code(await send(facade, envelope("initialize", wrong_phase))) == "invalid_request"
+    await _initialize_before_cron(facade)
+    for malformed in (None, "synthetic-owner", [7], [""], ["same", "same"]):
+        body = {"phase": "runtime_services", "native_cron_handlers": malformed}
+        assert error_code(await send(facade, envelope("initialize", body))) == "invalid_request"
+        assert installed == []
+    await _assert_cron_install(facade, installed)
+
+
+@pytest.mark.asyncio
+async def test_stale_cron_exclusions_refuse_before_permit() -> None:
+    facade, installed = await _cron_facade()
+    await _initialize_before_cron(facade)
+    body = {"phase": "runtime_services", "native_cron_handlers": ["synthetic-owner"]}
+    stale = envelope("initialize", body, generation=GENERATION + 1)
+    assert error_code(await send(facade, stale)) == "stale_generation"
+    assert installed == []
+    await _assert_cron_install(facade, installed)

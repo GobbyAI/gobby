@@ -1,5 +1,5 @@
 //! Native task writes: create, update, delete, the dependency graph, comments, task
-//! annotations, claims and lifecycle transitions.
+//! annotations, claims, lifecycle transitions and the stale claim sweep.
 //!
 //! Every entry point runs inside the shared fenced transaction
 //! (`Pool::transaction`), so a write under a revoked lease refuses before any
@@ -7,6 +7,7 @@
 //! proxied to Python until their shared contracts land (plan sections 2 and 8).
 
 use std::fmt;
+use std::path::PathBuf;
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_core::session_variables::SessionVariableError;
@@ -15,11 +16,16 @@ use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
 pub mod annotations;
+pub mod backup;
 pub mod claims;
 pub mod comments;
 pub mod create;
 pub mod crud;
 pub mod dependencies;
+pub mod observed_files;
+pub mod ops;
+pub mod sweep;
+pub(crate) mod task_history;
 pub mod transitions;
 
 pub(crate) use crate::model::isoformat;
@@ -29,8 +35,6 @@ pub use crate::policy::{ProtectionRefusal, protection_refusal};
 /// variant.
 #[derive(Debug)]
 pub enum WriteError {
-    /// The entry point exists but its implementation has not landed.
-    NotImplemented(&'static str),
     /// An artifact batch would leave the row violating one of Python's artifact
     /// rules (`TaskArtifactConstraintError`); `predicate` names the rule and the
     /// display is Python's message.
@@ -72,6 +76,14 @@ pub enum WriteError {
     /// The claimant has unclaimed edits a claim would adopt; adoption is not ported (S8).
     /// Nothing is written.
     UnadoptedEdits { session_id: String },
+    /// A backup could not be written (`TaskBackupError`); the text is Python's message.
+    Backup(String),
+    /// A backup file failed validation or could not be applied (`TaskRestoreError`); the
+    /// text is Python's message. Nothing is restored.
+    Restore(String),
+    /// The restore found no backup file at its path. Python's restore returns zero here;
+    /// the public tool refuses instead.
+    BackupMissing(PathBuf),
     /// The transaction itself failed, including a stale write fence.
     Transaction(TransactionError),
 }
@@ -79,9 +91,6 @@ pub enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotImplemented(entry) => {
-                write!(f, "native task write {entry} is not implemented")
-            }
             Self::ArtifactConstraint { message, .. } => f.write_str(message),
             Self::Invalid(message) => f.write_str(message),
             // src/gobby/storage/tasks/_models.py:179-182
@@ -137,6 +146,10 @@ impl fmt::Display for WriteError {
                 "Session {session_id} has unclaimed edits; native claims cannot adopt them \
                  until the shared edit ledger lands"
             ),
+            Self::Backup(message) | Self::Restore(message) => f.write_str(message),
+            Self::BackupMissing(path) => {
+                write!(f, "No task backup file found at {}", path.display())
+            }
             Self::Transaction(error) => error.fmt(f),
         }
     }

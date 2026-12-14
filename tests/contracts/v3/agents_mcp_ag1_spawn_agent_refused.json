@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_ag1_spawn_agent_refused",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:8654b06686f84247a4d777c14e2875a45302f33a"
+  ],
+  "ledger_key": "MCP gobby-agents:spawn_agent",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "spawn_agent",
+    "arguments": {
+      "agent": "synthetic-missing-agent",
+      "prompt": "Synthetic prompt.",
+      "task_id": "synthetic-missing-task",
+      "claim": false,
+      "model": "synthetic-invalid-without-provider"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-open-recipient"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "spawnable_agents: caller may not spawn 'synthetic-missing-agent' or its target-project fallback chain"
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -915,8 +915,8 @@ async fn v2_down_cases_in_process() {
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
     assert_eq!(
         down.len(),
-        14,
-        "the v2 corpus has fourteen backend-down cases"
+        15,
+        "the v2 corpus has fifteen backend-down cases"
     );
     assert_v2_proxy_cases(down).await;
 }
@@ -925,7 +925,7 @@ async fn v2_down_cases_in_process() {
 async fn v2_proxy_driver_replay() {
     let cases = proxied_cases(&v2_manifest());
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
-    assert_eq!(cases.len(), 28, "the v2 corpus has twenty-eight cases");
+    assert_eq!(cases.len(), 29, "the v2 corpus has twenty-nine cases");
     assert_v2_proxy_cases(&cases).await;
 }
 

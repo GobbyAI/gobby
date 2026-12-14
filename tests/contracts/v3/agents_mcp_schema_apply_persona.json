@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_apply_persona",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8654b06686f84247a4d777c14e2875a45302f33a"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "apply_persona",
+      "project_id": "d56e5a40-0fed-5933-8aa7-c77781141a5a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"apply_persona\",\n    \"description\": \"Switch the current session's persona prompt and skills live, preserving its seat.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"agent\": {\n          \"type\": \"string\"\n        },\n        \"variables\": {\n          \"type\": \"object\"\n        },\n        \"task_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"agent\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "apply_persona",
+          "description": "Switch the current session's persona prompt and skills live, preserving its seat.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "variables": {
+                "type": "object"
+              },
+              "task_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agent"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -76,6 +76,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"session_id": Str(), "caller_session_id": Optional(Str())},
     ),
     DomainOp(
+        name="finalize_resume_handoff",
+        func="gobby.worker.hook_ops:finalize_resume_handoff",
+        params={"original_run_id": Str(), "successor_run_id": Str(), "child_session_id": Str()},
+    ),
+    DomainOp(
         name="recovery.hook_inbox_drain",
         func="gobby.worker.recovery:hook_inbox_drain",
         params={"restart_horizon_ms": Int()},
@@ -238,6 +243,17 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="communications.get_transcript_delivery",
         func="gobby.worker.session_transcript_mirror:get_transcript_delivery",
         params={"session_id": Str(), "message_id": Str()},
+    ),
+    # The native completion deliverer's two delivery ops.
+    DomainOp(
+        name="agents.deliver_existing_terminal_run",
+        func="gobby.worker.agent_completion:deliver_existing_terminal_run",
+        params={"run_id": Str(), "message": Optional(Str())},
+    ),
+    DomainOp(
+        name="agents.deliver_composed_terminal_run",
+        func="gobby.worker.agent_completion:deliver_composed_terminal_run",
+        params={"run_id": Str(), "result": Optional(JsonObject()), "message": Str()},
     ),
     DomainOp(
         name="recovery.restart_session_reconciliation",
