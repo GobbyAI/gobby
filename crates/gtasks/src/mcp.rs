@@ -10,6 +10,14 @@
 //! of its transports. The gateway shapes it for `/mcp`.
 
 mod descriptors;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant until the list_attestations descriptor resolves through it"
+    )
+)]
+mod evidence;
 mod isoformat;
 mod listing;
 mod ops;
