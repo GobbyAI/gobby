@@ -543,38 +543,6 @@ async fn registered_checkout_path_deletes_row_and_tree() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn unregistered_worktree_path_reports_deferred_adoption() -> Result<()> {
-    let fixture = Fixture::open(Kind::Worktree).await?;
-    let unregistered = fixture.checkout.with_file_name("unregistered-fixture");
-    let reply = fixture
-        .mcp_delete(&json!({"worktree_path":unregistered}))
-        .await;
-    assert_eq!(reply["structuredContent"]["class"], "unavailable");
-    assert_eq!(
-        reply["structuredContent"]["message"],
-        "worktree_adoption_not_bound"
-    );
-    assert_eq!(fixture.row_status().await?, Some("active".into()));
-    Ok(())
-}
-
-#[tokio::test]
-async fn unregistered_clone_path_reports_deferred_adoption() -> Result<()> {
-    let fixture = Fixture::open(Kind::Clone).await?;
-    let unregistered = fixture.checkout.with_file_name("unregistered-fixture");
-    let reply = fixture
-        .mcp_delete(&json!({"clone_path":unregistered}))
-        .await;
-    assert_eq!(reply["structuredContent"]["class"], "unavailable");
-    assert_eq!(
-        reply["structuredContent"]["message"],
-        "clone_adoption_not_bound"
-    );
-    assert_eq!(fixture.row_status().await?, Some("active".into()));
-    Ok(())
-}
-
 async fn generated_project_json_recovery(
     fixture: &Fixture,
     source_id: Option<&str>,

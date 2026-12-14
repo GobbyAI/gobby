@@ -1,8 +1,8 @@
 //! Shared checkout deletion transaction for HTTP, MCP, and recovery.
 
 use crate::effects::{
-    DeliveryStage, LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
-    RemoveOutcome, WorkspaceMode, WorkspaceRemove,
+    DeliveryStage, LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome,
+    LocalWorkspaceRemove, MachineEffects, RemoveOutcome, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::{
     admission::Caller,
@@ -323,6 +323,7 @@ pub(crate) async fn resolve_reference(
     ctx: &FamilyContext,
     kind: Kind,
     project: Uuid,
+    caller: &Caller,
     id: Option<&str>,
     path: Option<&str>,
 ) -> Result<Result<Uuid, String>, DomainError> {
@@ -330,20 +331,7 @@ pub(crate) async fn resolve_reference(
         .serve_pool()
         .ok_or_else(|| unavailable("hub unavailable"))?;
     if let Some(path) = path {
-        let conn = pool.get().await.map_err(DomainError::internal)?;
-        let local = read_machine_id_from_home(ctx.home())
-            .ok()
-            .and_then(|id| id.parse::<Uuid>().ok())
-            .ok_or_else(|| unavailable("machine identity unavailable"))?;
-        let rows = conn.query(&format!("SELECT id FROM {} WHERE project_id=$1 AND machine_id=$2 AND {}=$3 ORDER BY id LIMIT 2", kind.table(), kind.path_column()), &[&project, &local, &path]).await.map_err(DomainError::internal)?;
-        return match rows.as_slice() {
-            [row] => Ok(Ok(row.get(0))),
-            [] => Err(unavailable(match kind {
-                Kind::Worktree => "worktree_adoption_not_bound",
-                Kind::Clone => "clone_adoption_not_bound",
-            })),
-            _ => Ok(Err("Ambiguous checkout path".into())),
-        };
+        return adopt_path(ctx, &pool, kind, project, caller, path).await;
     }
     let reference = id.unwrap_or_default().trim();
     if let Ok(id) = reference.parse::<Uuid>() {
@@ -370,4 +358,91 @@ pub(crate) async fn resolve_reference(
         )),
         _ => Err(format!("Worktree '{reference}' not found")),
     })
+}
+
+fn project_mismatch(kind: Kind, path: &str) -> String {
+    let label = match kind {
+        Kind::Worktree => "Worktree",
+        Kind::Clone => "Clone",
+    };
+    format!("{label} path belongs to another project: {path}")
+}
+
+async fn adopt_path(
+    ctx: &FamilyContext,
+    pool: &Pool,
+    kind: Kind,
+    project: Uuid,
+    caller: &Caller,
+    path: &str,
+) -> Result<Result<Uuid, String>, DomainError> {
+    let local = read_machine_id_from_home(ctx.home())
+        .ok()
+        .and_then(|id| id.parse::<Uuid>().ok())
+        .ok_or_else(|| unavailable("machine identity unavailable"))?;
+    let conn = pool.get().await.map_err(DomainError::internal)?;
+    let Some(context) = conn.query_opt(
+        "SELECT p.name, pc.root_path, m.owner_user_id FROM project_checkouts pc JOIN projects p ON p.id=pc.project_id JOIN machines m ON m.id=pc.machine_id WHERE pc.project_id=$1 AND pc.machine_id=$2",
+        &[&project, &local],
+    ).await.map_err(DomainError::internal)? else {
+        return Ok(Err("Unable to resolve project context".into()));
+    };
+    let owner: Option<Uuid> = context.get(2);
+    if !authorized(caller, project, owner) {
+        return Err(forbidden());
+    }
+    let table = kind.table();
+    let column = kind.path_column();
+    let query = format!("SELECT id, project_id FROM {table} WHERE machine_id=$1 AND {column}=$2");
+    if let Some(row) = conn
+        .query_opt(&query, &[&local, &path])
+        .await
+        .map_err(DomainError::internal)?
+    {
+        return Ok(if row.get::<_, Uuid>(1) == project {
+            Ok(row.get(0))
+        } else {
+            Err(project_mismatch(kind, path))
+        });
+    }
+    let request = LocalCheckoutInspection {
+        project_id: project,
+        project_name: context.get(0),
+        mode: kind.mode(),
+        path: PathBuf::from(path),
+        source_root: PathBuf::from(context.get::<_, String>(1)),
+    };
+    drop(conn);
+    let effects = ctx
+        .extension::<Arc<dyn MachineEffects>>()
+        .ok_or_else(|| unavailable("checkout effects unavailable"))?;
+    let inspected = match effects.local_checkout_inspect(request).await {
+        Ok(inspected) => inspected,
+        Err(error) => return Ok(Err(error)),
+    };
+    let Some(canonical) = inspected.path.to_str() else {
+        return Ok(Err("Invalid checkout path".into()));
+    };
+    let mut conn = pool.get().await.map_err(DomainError::internal)?;
+    let tx = conn.transaction().await.map_err(DomainError::internal)?;
+    // The unique (machine, path) index collapses concurrent adoptions. A winner from
+    // another project is refused rather than overwritten or passed to deletion.
+    match kind {
+        Kind::Worktree => {
+            tx.execute("INSERT INTO worktrees(id,project_id,machine_id,worktree_path,branch_name,base_branch,last_activity_at) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,now()) ON CONFLICT(machine_id,worktree_path) DO NOTHING", &[&project,&local,&canonical,&inspected.branch_name,&inspected.base_branch]).await.map_err(DomainError::internal)?;
+        }
+        Kind::Clone => {
+            tx.execute("INSERT INTO clones(id,project_id,machine_id,clone_path,branch_name,base_branch,remote_url) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6) ON CONFLICT(machine_id,clone_path) DO NOTHING", &[&project,&local,&canonical,&inspected.branch_name,&inspected.base_branch,&inspected.remote_url]).await.map_err(DomainError::internal)?;
+        }
+    }
+    let row = tx
+        .query_one(&query, &[&local, &canonical])
+        .await
+        .map_err(DomainError::internal)?;
+    if row.get::<_, Uuid>(1) != project {
+        return Ok(Err(project_mismatch(kind, canonical)));
+    }
+    let id = row.get(0);
+    tx.commit().await.map_err(DomainError::internal)?;
+    Ok(Ok(id))
 }
