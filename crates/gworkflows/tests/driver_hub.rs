@@ -1,5 +1,7 @@
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
+#[path = "driver_hub/observer_projections.rs"]
+mod observer_projections;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
 mod support;
@@ -19,6 +21,7 @@ use gobby_workflows::engine::{
     driver::{DriverError, DriverOutcome, RuleDriver},
     eval_context::ProjectRecord,
     native_driver::{DriverStore, HubDriverStore},
+    observers::{HubObserverReads, ObserverRead, SessionRow},
     pass::Outcome,
     tool_class::ToolClassPolicy,
 };
@@ -35,6 +38,101 @@ fn hub_subject(pool: &Pool, probe: Arc<Probe>, rows: Vec<StoredRule>) -> impl Ru
         Arc::new(ObserveNote::standard(probe)),
         HubDriverStore::new(pool),
     )
+}
+
+#[test]
+fn isolated_observer_session_read_projects_the_stored_row() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(225);
+    seed_step_fixture(db.url(), session);
+    let pool = Arc::new(fixture_pool(db.url()));
+    let reads = HubObserverReads::new(pool.clone());
+    fixture_runtime().block_on(async {
+        let context = json!({"tmux_pane": "%42"});
+        let client = pool.get().await.expect("fixture client");
+        client
+            .execute(
+                "UPDATE sessions SET session_type = 'terminal', chat_mode = 'plan',
+                 transcript_path = 'fixture.jsonl', context_used_tokens = 700,
+                 context_window = 1000, terminal_context = $2 WHERE id = $1",
+                &[&session, &context],
+            )
+            .await
+            .expect("seed the stored observer fields");
+        drop(client);
+
+        assert_eq!(
+            reads.session(session).await,
+            ObserverRead::Available(SessionRow {
+                session_type: "terminal".into(),
+                chat_mode: Some("plan".into()),
+                transcript_path: Some("fixture.jsonl".into()),
+                context_used_tokens: Some(700),
+                context_window: Some(1000),
+                parent_session_id: None,
+                terminal_context: Some(context),
+            })
+        );
+        assert_eq!(
+            reads.session(Uuid::from_u128(226)).await,
+            ObserverRead::Missing
+        );
+    });
+}
+
+#[test]
+fn isolated_observer_session_read_surfaces_statement_deadline() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let pool = Arc::new(fixture_pool(db.url()));
+    let reads = HubObserverReads::new(pool.clone());
+    fixture_runtime().block_on(async {
+        let holder = pool.get().await.expect("fixture lock holder");
+        holder
+            .batch_execute("BEGIN; RESET ROLE; LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("hold the fixture sessions table lock");
+        let reader = pool.get().await.expect("fixture reader");
+        reader
+            .batch_execute("SET statement_timeout = '1s'")
+            .await
+            .expect("bound the fixture reader's statements");
+        drop(reader);
+
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(4), reads.session(Uuid::nil())).await;
+        holder
+            .batch_execute("ROLLBACK")
+            .await
+            .expect("release the fixture lock");
+        assert_eq!(
+            outcome.expect("the observer read returns"),
+            ObserverRead::Deadline
+        );
+    });
+}
+
+#[test]
+fn isolated_observer_session_read_keeps_ordinary_unavailability() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let pool = Arc::new(fixture_pool(db.url()));
+    let reads = HubObserverReads::new(pool.clone());
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        client
+            .batch_execute(
+                "RESET ROLE; ALTER TABLE sessions RENAME TO fixture_unavailable_sessions",
+            )
+            .await
+            .expect("make the sessions table unavailable in the isolated database");
+        drop(client);
+        assert_eq!(reads.session(Uuid::nil()).await, ObserverRead::Unavailable);
+    });
 }
 
 #[test]

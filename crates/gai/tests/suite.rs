@@ -4,6 +4,12 @@ mod config;
 mod embed;
 #[path = "embed_credentials.rs"]
 mod embed_credentials;
+#[path = "generation.rs"]
+mod generation;
+#[path = "maintenance.rs"]
+mod maintenance;
+#[path = "providers.rs"]
+mod providers;
 #[path = "readiness.rs"]
 mod readiness;
 #[path = "readiness_credentials.rs"]
@@ -14,3 +20,5 @@ mod registry;
 mod startup;
 #[path = "status.rs"]
 mod status;
+#[path = "usage.rs"]
+mod usage;

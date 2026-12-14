@@ -35,6 +35,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 mod edit_targets;
+mod ownership;
 mod scratchpad_scope;
 mod stop_evidence;
 
@@ -410,11 +411,11 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn live_path_owners<'a>(
         &'a self,
-        _root: &'a str,
-        _exclude_session_id: &'a str,
-        _paths: Option<&'a BTreeSet<String>>,
+        root: &'a str,
+        exclude_session_id: &'a str,
+        paths: Option<&'a BTreeSet<String>>,
     ) -> BoxFut<'a, Result<PathOwners, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(self.read_live_path_owners(root, exclude_session_id, paths))
     }
 
     fn operation_identity<'a>(
@@ -576,19 +577,19 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn claimed_task_carriers<'a>(
         &'a self,
-        _session_id: &'a str,
-        _root: &'a str,
-        _paths: &'a BTreeSet<String>,
+        session_id: &'a str,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
     ) -> BoxFut<'a, Result<ClaimedTaskCarriers, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(self.read_claimed_task_carriers(session_id, root, paths))
     }
 
     fn has_calls_in_flight<'a>(
         &'a self,
-        _root: &'a str,
-        _current_execution_id: Option<&'a str>,
+        root: &'a str,
+        current_execution_id: Option<&'a str>,
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(self.read_calls_in_flight(root, current_execution_id))
     }
 
     fn unclaimed_found_work_candidates<'a>(
@@ -772,10 +773,6 @@ fn found_work_timestamp(
 ) -> Result<OffsetDateTime, time::error::ComponentRange> {
     OffsetDateTime::from_unix_timestamp(timestamp.timestamp())?
         .replace_nanosecond(timestamp.timestamp_subsec_nanos())
-}
-
-fn ownership_unserved() -> OwnershipReadError {
-    OwnershipReadError::Unavailable("ownership reads are not served".into())
 }
 
 fn ownership_unavailable(detail: impl Into<String>) -> OwnershipReadError {

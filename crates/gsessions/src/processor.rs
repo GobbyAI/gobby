@@ -1,8 +1,9 @@
 //! The transcript processor: registration, polling, flushes and turn completion.
 //!
 //! Dormant: nothing constructs one yet. Failures a pass cannot report through its result
-//! stay silent here, because daemon event-loop paths add no logging. Usage, quota, mirror
-//! and broadcast effects are not part of it.
+//! stay silent here, because daemon event-loop paths add no logging. Usage and quota
+//! effects live in `processor_usage`; the transcript mirror, speech and broadcast
+//! effects in `processor_effects`, which logs only Python's five warnings.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,10 +20,12 @@ use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::processor_effects::{self, Published};
 use crate::processor_transcripts::{
     Completion, PassOutcome, Progress, Registration, TurnLock, blocking, run_pass,
 };
 use crate::processor_usage::store_counts;
+use crate::transcript_mirror::TranscriptMirror;
 use crate::transcript_processing::ModelWindows;
 use crate::transcript_service::MISSING_TRANSCRIPT_PATH;
 use crate::transcripts::message_stats::MessageStats;
@@ -99,6 +102,20 @@ pub enum ProcessorEvent {
     },
     /// A `token_event` or `session_usage_updated` frame whose rows are committed.
     Usage(Value),
+    /// One rendered message for the attached session's speech feed, after its mirror.
+    /// `complete` is false for the open group. A failed feed never stops the
+    /// `SessionMessage` that follows it.
+    Speech {
+        session_id: Uuid,
+        message: Value,
+        complete: bool,
+    },
+    /// The `session_message` broadcast of one rendered message, after its `Speech`.
+    SessionMessage {
+        session_id: Uuid,
+        message: Value,
+        complete: bool,
+    },
 }
 
 /// Where a pass stores the stats and usage it reads.
@@ -138,6 +155,11 @@ pub trait ProcessorHost: Send + Sync {
     fn transcript_roots(&self) -> Vec<PathBuf>;
     fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>>;
     fn observe(&self, event: ProcessorEvent) -> BoxFut<'_, Result<(), DomainError>>;
+    /// The transcript mirror's owner. None is Python's processor without a communications
+    /// manager: no mirror, retry, floor or delivery lookup, while speech and broadcast run.
+    fn transcript_mirror(&self) -> Option<&dyn TranscriptMirror> {
+        None
+    }
     fn now(&self) -> Duration;
     fn sleep(&self, delay: Duration) -> BoxFut<'_, ()>;
 }
@@ -375,7 +397,11 @@ impl Processor {
                     stable_since: inner.host.now(),
                 });
             }
-            if completed || inner.finish_pending_turn(&registration) {
+            if completed {
+                return Ok(SessionFlushResult::flushed());
+            }
+            if let Some(published) = inner.finish_pending_turn(&registration) {
+                processor_effects::publish(inner.host.as_ref(), &registration, published).await;
                 return Ok(SessionFlushResult::flushed());
             }
             if inner.host.now() >= deadline {
@@ -587,8 +613,11 @@ impl Inner {
         }
         let pending = registration.progress().completion.is_some();
         let pass = self.pass(registration, at_eof || pending).await?;
-        if pass.caught_up && pending {
-            self.finish_pending_turn(registration);
+        if pass.caught_up
+            && pending
+            && let Some(published) = self.finish_pending_turn(registration)
+        {
+            processor_effects::publish(self.host.as_ref(), registration, published).await;
         }
         Ok(pass.caught_up)
     }
@@ -602,13 +631,14 @@ impl Inner {
     }
 
     /// Closes the open group when it satisfies the pending completion. The caller holds
-    /// the registration's turn and has read to the end of the transcript.
-    fn finish_pending_turn(&self, registration: &Registration) -> bool {
+    /// the registration's turn and has read to the end of the transcript. `None` while
+    /// the completion waits; otherwise the group it closed, if any, to publish whole.
+    fn finish_pending_turn(&self, registration: &Registration) -> Option<Published> {
         let now = self.host.now();
         let mut guard = registration.progress();
         let progress = &mut *guard;
         let Some(completion) = &mut progress.completion else {
-            return false;
+            return None;
         };
         let message = progress.render.current();
         let current = message.map(|message| (message.id.clone(), message.content.clone()));
@@ -626,12 +656,19 @@ impl Inner {
             (_, None) => settled,
         };
         if !ready {
-            return false;
+            return None;
         }
-        if assistant.is_some() {
-            progress.render.close_current();
+        let mut published = Published::default();
+        if assistant.is_some()
+            && let Some((_, closed)) = progress.render.close_current()
+        {
+            // A confirmed turn mirrors whole (sessions/processor_lifecycle.py:247).
+            if self.host.transcript_mirror().is_some() {
+                processor_effects::confirm_turn(&mut progress.mirror_eligibility, &closed);
+            }
+            published.closed.push(closed);
         }
         progress.completion = None;
-        true
+        Some(published)
     }
 }

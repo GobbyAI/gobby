@@ -11,6 +11,8 @@ use uuid::Uuid;
 use crate::condition::helpers::{
     self, CHECKOUT_WRITE_PATHS_MATCH, assistant_response::assistant_response_text,
 };
+use crate::condition::regex_specs::NativeCompiler;
+use crate::condition::rule_queries::QueryFuture;
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
@@ -68,6 +70,10 @@ pub struct HelperContext<'a> {
 /// Helpers the caller binds: everything the pass itself does not answer.
 pub trait HelperHost: Send + Sync {
     fn has_function(&self, name: &str) -> bool;
+    fn task_id<'a>(&'a self, _reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async { Err(HelperError::Seam) })
+    }
+
     /// Supplies the current UTC instant for rule evaluation.
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError>;
 
@@ -161,6 +167,8 @@ pub struct PassInput<'a> {
     pub agent: Option<&'a Selection<'a>>,
     pub tool_classes: &'a ToolClassPolicy,
     pub host: &'a dyn HelperHost,
+    /// Verified per-hook path authorities supplied by the caller.
+    pub path_host: Option<&'a helpers::paths::PathHost>,
     /// Whether the provider runs a rewritten input, as normalization needs to know.
     pub can_rewrite_input: bool,
 }
@@ -652,6 +660,11 @@ const CONTEXT_INSTRUCTIONS: &str = "context_instructions";
 const FIRST_UNLOADED_INSTRUCTION: &str = "first_unloaded_instruction";
 const MISSING_CLAIMED_TASK_EXTRA_SKILLS: &str = "missing_claimed_task_extra_skills";
 const TIME_IN_WINDOWS: &str = "time_in_windows";
+const PATHS_WRITTEN_THIS_TURN: &str = "paths_written_this_turn";
+const IS_TOOL_UNLOCKED: &str = "is_tool_unlocked";
+const PENDING_SELECTION_FENCE_CALLS: &str = "pending_selection_fence_calls";
+const PROJECTED_DEFINITION_PINS: &str = "projected_definition_pins";
+const WRAPPED_VALIDATION_COMMAND: &str = "wrapped_validation_command";
 const MCP_CALLED: &str = "mcp_called";
 const MCP_RESULT_IS_NULL: &str = "mcp_result_is_null";
 const MCP_FAILED: &str = "mcp_failed";
@@ -668,7 +681,9 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     }
 
     fn has_function(&self, name: &str) -> bool {
-        is_checkout_helper(name) || has_helper(self.input.host, name)
+        is_checkout_helper(name)
+            || helpers::is_path_helper(name)
+            || has_helper(self.input.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
@@ -681,9 +696,40 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
             );
             return Box::pin(async move { result });
         }
+        if helpers::is_path_helper(name) {
+            let Some(host) = self.input.path_host else {
+                return Box::pin(async { Err(HelperError::UnavailableReader) });
+            };
+            let result =
+                helpers::call_path_helper(self.reads, host, &mut NativeCompiler, name, &args)
+                    .unwrap_or(Err(HelperError::Exception));
+            return Box::pin(async move { result });
+        }
         if name == NAVIGATION_REQUIRES_INDEX {
             let result =
                 helpers::navigation::navigation_requires_index(self.reads, self.variables, &args);
+            return Box::pin(async move { result });
+        }
+        if name == PROJECTED_DEFINITION_PINS {
+            let result = helpers::definition_pins::rule::projected_definition_pins(
+                self.reads,
+                self.input.project_id,
+                super::selection::tool_input(self.input.data),
+                self.input.data,
+                &args,
+            );
+            return Box::pin(async move { result });
+        }
+        if name == WRAPPED_VALIDATION_COMMAND {
+            let result = helpers::validation_wrapper::with_checkout(
+                self.reads,
+                self.input.project_id,
+                &args,
+                |marker| {
+                    super::facts::resolve_rule_validation_config(marker)
+                        .map_err(|_| HelperError::Exception)
+                },
+            );
             return Box::pin(async move { result });
         }
         let context = HelperContext {
@@ -698,6 +744,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
             self.input.host,
             self.input.tool_classes,
             context,
+            self.input.project_id,
             name,
             args,
         )
@@ -723,6 +770,11 @@ pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
         || name == FIRST_UNLOADED_INSTRUCTION
         || name == MISSING_CLAIMED_TASK_EXTRA_SKILLS
         || name == TIME_IN_WINDOWS
+        || name == PATHS_WRITTEN_THIS_TURN
+        || name == IS_TOOL_UNLOCKED
+        || name == PENDING_SELECTION_FENCE_CALLS
+        || name == PROJECTED_DEFINITION_PINS
+        || name == WRAPPED_VALIDATION_COMMAND
         || name == MCP_CALLED
         || name == MCP_RESULT_IS_NULL
         || name == MCP_FAILED
@@ -738,12 +790,32 @@ pub(super) fn call_helper<'a>(
     host: &'a dyn HelperHost,
     tool_classes: &ToolClassPolicy,
     context: HelperContext<'a>,
+    project_id: Option<Uuid>,
     name: &'a str,
     args: Args,
 ) -> HelperFuture<'a> {
     if let Some(fact) = wait_fact(name) {
         let result = helpers::wait_holds(context.facts, fact, &args);
         return Box::pin(async move { result });
+    }
+    if name == PENDING_SELECTION_FENCE_CALLS {
+        return Box::pin(async move {
+            use helpers::selection_fence::{
+                SelectionTarget, pending_selection_fence_calls, selection_target,
+            };
+            let target = match selection_target(&args)? {
+                SelectionTarget::Unknown => None,
+                SelectionTarget::Known(id) => Some(id),
+                SelectionTarget::Alias(reference) if project_id.is_some() => {
+                    host.task_id(&reference).await?
+                }
+                SelectionTarget::Alias(_) => None,
+            };
+            Ok(pending_selection_fence_calls(
+                context.variables,
+                target.as_deref(),
+            ))
+        });
     }
     let result = match name {
         IS_OPERATOR_TOOL => tool_classes.call(&args),
@@ -758,6 +830,12 @@ pub(super) fn call_helper<'a>(
             helpers::instructions::missing_claimed_task_extra_skills(context.variables, &args)
         }
         TIME_IN_WINDOWS => helpers::time_windows::time_in_windows(&args, || host.rule_now()),
+        PATHS_WRITTEN_THIS_TURN => {
+            helpers::paths::paths_written_this_turn(context.variables, &args)
+        }
+        IS_TOOL_UNLOCKED => helpers::is_tool_unlocked(context.variables, &args),
+        PROJECTED_DEFINITION_PINS => helpers::definition_pins::rule::without_project(&args),
+        WRAPPED_VALIDATION_COMMAND => helpers::validation_wrapper::without_checkout(&args),
         MCP_CALLED => helpers::mcp_conditions::mcp_called(context.variables, &args),
         MCP_RESULT_IS_NULL => helpers::mcp_conditions::mcp_result_is_null(context.variables, &args),
         MCP_FAILED => helpers::mcp_conditions::mcp_failed(context.variables, &args),
