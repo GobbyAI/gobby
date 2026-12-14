@@ -332,8 +332,16 @@ async fn write(
             }
             .ok_or_else(|| Failure::Missing(target.name().to_owned()))?;
             if matches!(authority, WriteAuthority::Mcp)
-                && let Ok(body) = row.stored_object()
-                && let Some(variable) = validation::reserved_writer(&body)
+                && let Some(variable) = fields
+                    .definition
+                    .as_ref()
+                    .and_then(validation::reserved_writer)
+                    .or_else(|| {
+                        row.stored_object()
+                            .ok()
+                            .as_ref()
+                            .and_then(validation::reserved_writer)
+                    })
             {
                 return Err(Failure::Reserved(format!(
                     "Rule effects cannot write reserved workflow variable '{variable}'"
