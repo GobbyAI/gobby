@@ -676,6 +676,83 @@ fn rule_pass_resolves_stored_agent_definitions() -> Result<()> {
     Ok(())
 }
 
+/// The composed pass answers a rule's session helper from the hub's rows
+/// (`HookRuleHelperQueries`): a pending stop signal makes `has_stop_signal` true and its negation
+/// false. With no reader each helper call is a condition error, so neither rule fires.
+#[test]
+fn rule_pass_reads_session_helpers_from_the_hub() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO session_stop_signals (session_id, source, reason, requested_at)
+         VALUES ($1::text::uuid, 'fixture', 'fixture stop', now())",
+        &[&SESSION],
+    )?;
+    drop(admin);
+    let rule = |variable: &str, when: String| {
+        json!({"event": "before_tool", "when": when, "effects": [
+            {"type": "set_variable", "variable": variable, "value": true},
+        ]})
+    };
+    seed_rule(
+        &hub,
+        "fixture-policy-helper-control",
+        10,
+        rule("fixture_control_ran", "True".into()),
+    )?;
+    let stop = format!("has_stop_signal('{SESSION}')");
+    seed_rule(
+        &hub,
+        "fixture-policy-helper-stop",
+        10,
+        rule("fixture_stop_seen", stop.clone()),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-policy-helper-no-stop",
+        10,
+        rule("fixture_no_stop_seen", format!("not {stop}")),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
+
+    let outcome = run(&port, &delivery.header(SESSION))?
+        .map_err(|error| anyhow!("the helper delivery failed: {error:?}"))?;
+    assert!(outcome.evaluated, "the composed pass evaluated the call");
+    let decision = outcome
+        .response
+        .get("hookSpecificOutput")
+        .and_then(|output| output.get("permissionDecision"))
+        .and_then(Value::as_str);
+    assert_ne!(
+        decision,
+        Some("deny"),
+        "the call is allowed: {:?}",
+        outcome.response
+    );
+    let variables = session_variables(&hub)?;
+    assert_eq!(
+        variables.get("fixture_control_ran"),
+        Some(&json!(true)),
+        "the session's before-tool rules ran"
+    );
+    assert_eq!(
+        variables.get("fixture_stop_seen"),
+        Some(&json!(true)),
+        "has_stop_signal reads the pending stop signal"
+    );
+    assert_eq!(
+        variables.get("fixture_no_stop_seen"),
+        None,
+        "its negation is false"
+    );
+    Ok(())
+}
+
 /// A before-tool delivery of `session` in `source`'s own payload keys.
 fn fifo_delivery(
     hub: &Hub,
