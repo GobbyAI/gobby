@@ -4266,7 +4266,7 @@ mod transcript_readers {
     use std::os::unix::fs::symlink;
 
     use gobby_daemon::front_door::hook_execution::{agy_brain_root, droid_sessions_root};
-    use gobby_workflows::event::WaitKind;
+    use gobby_workflows::event::{TurnDisposition, WaitKind};
 
     use super::*;
 
@@ -4275,11 +4275,13 @@ mod transcript_readers {
     const CALL: &str = "toolu_fixture_1";
     const PROMPT: &str = "fix the flaky build";
 
-    /// What the delivery's own rule pass saw: its wait and its prompt.
+    /// What the delivery's own rule pass saw: its wait, its prompt and whether it was a
+    /// user's interrupt.
     #[derive(Debug, PartialEq)]
     struct Saw {
         wait: Option<WaitKind>,
         prompt: Option<Value>,
+        interrupted: bool,
     }
 
     /// A rule pass that records what the last pass other than a start saw, frees its
@@ -4300,6 +4302,9 @@ mod transcript_readers {
                 *saw = Some(Saw {
                     wait: input.event.lifecycle.wait_kind,
                     prompt: input.event.data.get("prompt").cloned(),
+                    interrupted: input.event.event_type == HookEventType::Interrupt
+                        && input.event.lifecycle.turn_disposition
+                            == TurnDisposition::UserInterrupted,
                 });
             }
             input.admission.release();
@@ -4399,6 +4404,7 @@ mod transcript_readers {
     const NOT_READ: Saw = Saw {
         wait: None,
         prompt: None,
+        interrupted: false,
     };
 
     /// droid.py:179-206: a wait whose tool call the session's transcript holds is an
@@ -4414,8 +4420,71 @@ mod transcript_readers {
             Saw {
                 wait: Some(WaitKind::Approval),
                 prompt: None,
+                interrupted: false,
             }
         );
+        Ok(())
+    }
+
+    /// A transcript longer than the reader's tail is read from the file's own offsets: the
+    /// tail drops the line it starts inside, so a call cut out of a longer line confirms
+    /// nothing, while a whole call line inside the tail still does.
+    #[test]
+    fn a_long_droid_transcript_is_read_from_its_own_offsets() -> Result<()> {
+        const TAIL: usize = 262_144;
+        let (_guard, home) = os_home()?;
+        let call = droid_call().to_string();
+        let shell = json!({"type": "note", "text": ""}).to_string();
+        // The tail starts exactly where `call` starts inside the first line.
+        let note = json!({"type": "note", "text": "y".repeat(TAIL - call.len() - shell.len() - 2)});
+        let cut = format!("{}{call}\n{note}\n", "x".repeat(1000));
+        // The whole call line sits inside the tail, after a first line longer than it.
+        let whole = format!("{}\n{call}\n{shell}\n", "x".repeat(TAIL));
+        let mut observed = Vec::new();
+        for text in [cut, whole] {
+            let own = droid_own(&home);
+            folder(own.parent().context("a parent folder")?)?;
+            std::fs::write(&own, text)?;
+            std::fs::set_permissions(&own, Permissions::from_mode(0o600))?;
+            let hub = droid_hub(Some(&own))?;
+            observed.push(saw(&hub, &home, &droid_wait(&hub, Some(SESSION), None))?.wait);
+        }
+        assert_eq!(observed, [None, Some(WaitKind::Approval)]);
+        Ok(())
+    }
+
+    /// A cancelled idle prompt from the session `header` names, in the turn `TURN`.
+    fn droid_idle_cancel(hub: &Hub) -> Delivery {
+        let mut delivery = droid_wait(hub, Some(SESSION), None);
+        delivery.input = json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": "Notification",
+            "notification_type": "idle_prompt",
+            "reason": "cancelled",
+            "turn_id": TURN,
+        });
+        delivery
+    }
+
+    const TURN: &str = "turn-fixture-7";
+
+    /// droid.py:207-222: a cancelled idle prompt is the user's interrupt only when the
+    /// bound session's transcript records that turn's cancellation.
+    #[test]
+    fn a_bound_droid_transcript_confirms_a_cancelled_turn() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let mut observed = Vec::new();
+        for turn in [TURN, "turn-fixture-other"] {
+            let own = transcript(
+                &droid_own(&home),
+                &[json!({"type": "turn_cancelled", "turn_id": turn})],
+            )?;
+            let hub = droid_hub(Some(&own))?;
+            observed.push(saw(&hub, &home, &droid_idle_cancel(&hub))?.interrupted);
+        }
+        assert_eq!(observed, [true, false]);
         Ok(())
     }
 
@@ -4559,6 +4628,7 @@ mod transcript_readers {
             Saw {
                 wait: None,
                 prompt: Some(json!(PROMPT)),
+                interrupted: false,
             }
         );
         Ok(())
