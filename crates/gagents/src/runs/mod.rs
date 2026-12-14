@@ -5,6 +5,7 @@
 //! nothing calls them; the agents rows supply the hub implementations and their callers.
 
 pub mod completion;
+pub mod hub_read;
 pub mod row;
 
 use std::fmt;
