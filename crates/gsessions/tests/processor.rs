@@ -38,11 +38,12 @@ use gobby_sessions::tail_cursor::{
     CursorError, TailCursor, TranscriptTurnInterrupt, TurnObservation, TurnObserver,
     lifecycle_interrupt_from_lines,
 };
+use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
 use gobby_sessions::transcript_processing::ModelWindows;
 use gobby_sessions::transcripts::index::get_or_build_index;
 use gobby_sessions::transcripts::parser::CliFormat;
 use gobby_sessions::turn_interrupt::TurnInterruptObserver;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -84,6 +85,9 @@ struct FakeHost {
     quota: Mutex<Vec<(String, Vec<u64>)>>,
     /// The quota call to refuse once: `generation` or `observe`.
     quota_failure: Mutex<Option<&'static str>>,
+    mirror: Option<FakeMirror>,
+    mirror_trace: Option<Arc<Mutex<Vec<Value>>>>,
+    fail_speech: bool,
 }
 
 /// Context windows keyed `provider/model`.
@@ -159,6 +163,17 @@ impl ProcessorHost for FakeHost {
     fn observe(&self, event: ProcessorEvent) -> BoxFut<'_, Result<(), DomainError>> {
         Box::pin(async move {
             let touch = matches!(event, ProcessorEvent::Touch(_));
+            if let Some(trace) = &self.mirror_trace
+                && let Some(effect) = mirror_observation(&event)
+            {
+                trace.lock().unwrap().push(effect);
+            }
+            if self.fail_speech && matches!(event, ProcessorEvent::Speech { .. }) {
+                return Err(DomainError::new(
+                    DomainErrorClass::Internal,
+                    "synthetic speech failure",
+                ));
+            }
             if self.omit_session_events {
                 return Ok(());
             }
@@ -184,6 +199,12 @@ impl ProcessorHost for FakeHost {
             }
             Ok(())
         })
+    }
+
+    fn transcript_mirror(&self) -> Option<&dyn TranscriptMirror> {
+        self.mirror
+            .as_ref()
+            .map(|mirror| mirror as &dyn TranscriptMirror)
     }
 
     fn ledger(&self) -> Option<LiveLedger<'_>> {
@@ -897,7 +918,13 @@ async fn restart_applies_records_only_a_reader_has_indexed() {
         );
         assert!(observed(restarted.process(SESSION, false).await, &label));
         assert_eq!(
-            host.take_events(),
+            host.take_events()
+                .into_iter()
+                .filter(|event| !matches!(
+                    event,
+                    ProcessorEvent::Speech { .. } | ProcessorEvent::SessionMessage { .. }
+                ))
+                .collect::<Vec<_>>(),
             [
                 ProcessorEvent::Revive(SESSION),
                 ProcessorEvent::Touch(SESSION)
@@ -1210,15 +1237,22 @@ fn check_lifecycle_events(host: &FakeHost, expected: &Value, label: &str) {
     let events = host.take_events();
     let observed: Vec<_> = events
         .iter()
-        .map(|event| match event {
-            ProcessorEvent::Revive(id) => ("revive_expired_terminal_session", *id, None),
-            ProcessorEvent::Touch(id) => ("touch", *id, None),
-            ProcessorEvent::EndInterruptedTurn {
-                session_id,
-                source,
-                cursor,
-            } => ("end_turn", *session_id, Some((source.as_str(), *cursor))),
-            ProcessorEvent::Usage(frame) => panic!("{label}: a frame without a ledger: {frame}"),
+        .filter_map(|event| {
+            Some(match event {
+                ProcessorEvent::Revive(id) => ("revive_expired_terminal_session", *id, None),
+                ProcessorEvent::Touch(id) => ("touch", *id, None),
+                ProcessorEvent::EndInterruptedTurn {
+                    session_id,
+                    source,
+                    cursor,
+                } => ("end_turn", *session_id, Some((source.as_str(), *cursor))),
+                ProcessorEvent::Usage(frame) => {
+                    panic!("{label}: a frame without a ledger: {frame}")
+                }
+                ProcessorEvent::Speech { .. } | ProcessorEvent::SessionMessage { .. } => {
+                    return None;
+                }
+            })
         })
         .collect();
     let expected: Vec<_> = array(expected)
@@ -2744,6 +2778,495 @@ async fn a_replaced_transcript_is_history_until_it_is_read_again() {
         [
             (key.clone(), vec![0, length, 2 * length]),
             (key, vec![length])
+        ]
+    );
+}
+
+#[derive(Default)]
+struct FakeMirror {
+    trace: Arc<Mutex<Vec<Value>>>,
+    floor: u64,
+    delivery: HashMap<String, Result<bool, MirrorError>>,
+    fail_mirror: Option<String>,
+    fail_hold: Option<String>,
+}
+
+impl FakeMirror {
+    fn record(&self, call: Value) {
+        self.trace.lock().unwrap().push(call);
+    }
+}
+
+impl TranscriptMirror for FakeMirror {
+    fn mirror_session_message<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+        content: &'a str,
+        metadata: Option<&'a Map<String, Value>>,
+    ) -> Effect<'a, ()> {
+        Box::pin(async move {
+            self.record(json!(["mirror", session_id, message_id, content, metadata]));
+            mirror_result(&self.fail_mirror, message_id)
+        })
+    }
+
+    fn retry_transcript_deliveries<'a>(&'a self, session_id: &'a str) -> Effect<'a, ()> {
+        Box::pin(async move {
+            self.record(json!(["retry", session_id]));
+            Ok(())
+        })
+    }
+
+    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
+        Box::pin(async move {
+            self.record(json!(["floor", session_id]));
+            Ok(self.floor)
+        })
+    }
+
+    fn hold_transcript_message<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+        content: &'a str,
+        metadata: &'a Map<String, Value>,
+    ) -> Effect<'a, ()> {
+        Box::pin(async move {
+            self.record(json!(["hold", session_id, message_id, content, metadata]));
+            mirror_result(&self.fail_hold, message_id)
+        })
+    }
+
+    fn get_transcript_delivery<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+    ) -> Effect<'a, bool> {
+        Box::pin(async move {
+            self.record(json!(["lookup", session_id, message_id]));
+            self.delivery.get(message_id).cloned().unwrap_or(Ok(false))
+        })
+    }
+}
+
+fn mirror_result(failure: &Option<String>, key: &str) -> Result<(), MirrorError> {
+    if failure.as_deref() == Some(key) {
+        return Err(MirrorError::Failed("synthetic delivery failure".into()));
+    }
+    Ok(())
+}
+
+fn mirror_observation(event: &ProcessorEvent) -> Option<Value> {
+    let (label, session_id, message, complete) = match event {
+        ProcessorEvent::Touch(session_id) => return Some(json!(["touch", session_id])),
+        ProcessorEvent::Speech {
+            session_id,
+            message,
+            complete,
+        } => ("speech", session_id, message, complete),
+        ProcessorEvent::SessionMessage {
+            session_id,
+            message,
+            complete,
+        } => ("broadcast", session_id, message, complete),
+        _ => return None,
+    };
+    // Only assistant groups take part in the transcript mirror.
+    (message["role"] == "assistant").then(|| json!([label, session_id, message["id"], complete]))
+}
+
+struct MirrorFixture {
+    dir: TempDir,
+    path: PathBuf,
+    host: Arc<FakeHost>,
+}
+
+impl MirrorFixture {
+    fn new(history: &str, mirror: Option<FakeMirror>, fail_speech: bool) -> Self {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("claude.jsonl");
+        fs::write(&path, history).unwrap();
+        let host = Arc::new(FakeHost {
+            mirror_trace: Some(
+                mirror
+                    .as_ref()
+                    .map(|mirror| mirror.trace.clone())
+                    .unwrap_or_default(),
+            ),
+            mirror,
+            fail_speech,
+            roots: Some(vec![dir.path().to_path_buf()]),
+            ..FakeHost::default()
+        });
+        host.own(SESSION, Some(path.clone()), "claude");
+        Self { dir, path, host }
+    }
+
+    async fn register(&self) -> Processor {
+        let processor = Processor::new(self.host.clone(), self.dir.path().join("cache"));
+        observed(
+            processor.register(SESSION, &self.path, "claude").await,
+            "register mirror fixture",
+        );
+        processor
+    }
+
+    fn append(&self, text: &str) {
+        OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    fn take_trace(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.host.mirror_trace.as_ref().unwrap().lock().unwrap())
+    }
+}
+
+fn mirror_record(role: &str, id: &str, texts: &[&str]) -> String {
+    let content: Vec<_> = texts
+        .iter()
+        .map(|text| json!({"type":"text","text":text}))
+        .collect();
+    format!(
+        "{}\n",
+        json!({
+            "type": role,
+            "timestamp": "2026-01-02T03:04:05Z",
+            "message": {"id":id,"role":role,"content":content},
+        })
+    )
+}
+
+fn assistant_id(native_id: &str) -> String {
+    format!("{SESSION}-assistant-{native_id}")
+}
+
+fn block_call(op: &str, id: &str, key: &str, index: usize, text: &str) -> Value {
+    json!([op, SESSION, key, text, {"transcript_turn_id":id,"transcript_block_index":index}])
+}
+
+fn mirror_block_calls(trace: &[Value]) -> Vec<&Value> {
+    trace
+        .iter()
+        .filter(|call| matches!(call[0].as_str(), Some("mirror" | "hold")))
+        .collect()
+}
+
+#[tokio::test]
+async fn processor_mirror_retries_ordered_blocks() {
+    let id = assistant_id("three");
+    let first = format!("{id}#0");
+    let second = format!("{id}#1");
+    let retry = json!(["retry", SESSION]);
+    for fail_second in [false, true] {
+        let fixture = MirrorFixture::new(
+            "",
+            Some(FakeMirror {
+                fail_mirror: fail_second.then(|| second.clone()),
+                ..FakeMirror::default()
+            }),
+            false,
+        );
+        let processor = fixture.register().await;
+        fixture.append(&mirror_record(
+            "assistant",
+            "three",
+            &["first", " \t", "second", "third"],
+        ));
+        fixture.append(&mirror_record("user", "close", &["Next question"]));
+        assert!(observed(
+            processor.process(SESSION, false).await,
+            "process three blocks"
+        ));
+        let trace = fixture.take_trace();
+        let tail_op = if fail_second { "hold" } else { "mirror" };
+        let mut expected = vec![
+            block_call("mirror", &id, &first, 0, "first"),
+            block_call("mirror", &id, &second, 1, "second"),
+        ];
+        if fail_second {
+            expected.push(block_call("hold", &id, &second, 1, "second"));
+        }
+        expected.push(block_call(tail_op, &id, &id, 2, "third"));
+        assert_eq!(
+            mirror_block_calls(&trace),
+            expected.iter().collect::<Vec<_>>()
+        );
+        assert!(
+            trace
+                .iter()
+                .take_while(|call| **call != json!(["touch", SESSION]))
+                .any(|call| *call == retry),
+            "retry precedes transcript activity and stats"
+        );
+        assert_eq!(
+            trace.iter().filter(|call| **call == retry).count(),
+            1,
+            "retry once per pass"
+        );
+        assert!(
+            trace.contains(&json!(["touch", SESSION])),
+            "live records reached stats processing"
+        );
+        assert!(observed(
+            processor.process(SESSION, false).await,
+            "idle delivery retry"
+        ));
+        assert_eq!(fixture.take_trace(), std::slice::from_ref(&retry));
+    }
+
+    let older = mirror_record("assistant", "history", &["Before registration"])
+        + &mirror_record("user", "historical-question", &["Question"]);
+    let between = mirror_record("assistant", "between", &["Between floors"])
+        + &mirror_record("user", "next-question", &["Next"]);
+    // Exercise both sides of max(registration floor, attachment floor).
+    for attachment_floor in [0, u64::try_from(older.len() + between.len()).unwrap()] {
+        let fixture = MirrorFixture::new(
+            &older,
+            Some(FakeMirror {
+                floor: attachment_floor,
+                ..FakeMirror::default()
+            }),
+            false,
+        );
+        let processor = fixture.register().await;
+        fixture.append(&between);
+        fixture.append(&mirror_record("assistant", "new", &["After both floors"]));
+        fixture.append(&mirror_record("user", "close-new", &["Continue"]));
+        fixture.take_trace();
+        assert!(observed(
+            processor.process(SESSION, false).await,
+            "process across floors"
+        ));
+        let id = assistant_id("new");
+        let mut expected = Vec::new();
+        if attachment_floor == 0 {
+            let id = assistant_id("between");
+            expected.push(block_call("mirror", &id, &id, 0, "Between floors"));
+        }
+        expected.push(block_call("mirror", &id, &id, 0, "After both floors"));
+        assert_eq!(
+            mirror_block_calls(&fixture.take_trace()),
+            expected.iter().collect::<Vec<_>>()
+        );
+    }
+
+    let fixture = MirrorFixture::new(
+        "",
+        Some(FakeMirror {
+            floor: u64::MAX,
+            ..FakeMirror::default()
+        }),
+        false,
+    );
+    let processor = fixture.register().await;
+    fixture.append(&mirror_record(
+        "assistant",
+        "confirmed",
+        &["Whole turn", "Final line"],
+    ));
+    assert_eq!(
+        observed(
+            processor.complete_turn(SESSION, Some("Final line")).await,
+            "confirm whole turn"
+        ),
+        flush_result(true, None)
+    );
+    let id = assistant_id("confirmed");
+    assert_eq!(
+        mirror_block_calls(&fixture.take_trace()),
+        [
+            &block_call("mirror", &id, &format!("{id}#0"), 0, "Whole turn"),
+            &block_call("mirror", &id, &id, 1, "Final line"),
+        ]
+    );
+
+    let restored = assistant_id("restored");
+    for lookup in [
+        Ok(true),
+        Ok(false),
+        Err(MirrorError::Failed("synthetic lookup failure".into())),
+    ] {
+        let delivered = lookup == Ok(true);
+        let fixture = MirrorFixture::new(
+            "",
+            Some(FakeMirror {
+                delivery: HashMap::from([(restored.clone(), lookup)]),
+                ..FakeMirror::default()
+            }),
+            false,
+        );
+        let earlier = fixture.register().await;
+        fixture.append(&mirror_record(
+            "assistant",
+            "restored",
+            &["Unfinished on shutdown"],
+        ));
+        assert!(observed(
+            earlier.process(SESSION, false).await,
+            "persist open group"
+        ));
+        drop(earlier);
+        let restarted = fixture.register().await;
+        let state = restarted.state(SESSION).unwrap();
+        assert!(state.restored_render);
+        assert_eq!(state.current_group.as_deref(), Some(restored.as_str()));
+        fixture.take_trace();
+        fixture.append(&mirror_record(
+            "user",
+            "close-restored",
+            &["Continue after restart"],
+        ));
+        assert!(observed(
+            restarted.process(SESSION, false).await,
+            "close restored group"
+        ));
+        let trace = fixture.take_trace();
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|call| call[0] == "lookup")
+                .collect::<Vec<_>>(),
+            [&json!(["lookup", SESSION, restored])]
+        );
+        assert!(mirror_block_calls(&trace).is_empty());
+        let frames: Vec<_> = trace
+            .into_iter()
+            .filter(|call| matches!(call[0].as_str(), Some("speech" | "broadcast")))
+            .collect();
+        let expected = if delivered {
+            vec![]
+        } else {
+            vec![
+                json!(["speech", SESSION, restored, true]),
+                json!(["broadcast", SESSION, restored, true]),
+            ]
+        };
+        assert_eq!(
+            frames, expected,
+            "delivery lookup decides whether the restored group survives"
+        );
+    }
+}
+
+#[tokio::test]
+async fn processor_speech_precedes_broadcast() {
+    let closed = assistant_id("closed");
+    let open = assistant_id("open");
+    for (mirror, fail_speech, fail_mirror) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let fixture = MirrorFixture::new(
+            "",
+            mirror.then(|| FakeMirror {
+                fail_mirror: fail_mirror.then(|| closed.clone()),
+                ..FakeMirror::default()
+            }),
+            fail_speech,
+        );
+        let processor = fixture.register().await;
+        fixture.append(&mirror_record("assistant", "closed", &["Answer"]));
+        fixture.append(&mirror_record("user", "question", &["Question"]));
+        fixture.append(&mirror_record("assistant", "open", &["Next answer"]));
+        assert!(observed(
+            processor.process(SESSION, false).await,
+            "publish closed and open groups"
+        ));
+        let trace = fixture.take_trace();
+        if !mirror {
+            assert!(
+                !trace
+                    .iter()
+                    .any(|call| matches!(call[0].as_str(), Some("retry" | "floor" | "lookup")))
+            );
+        }
+        let mut expected = Vec::new();
+        if mirror {
+            expected.push(block_call("mirror", &closed, &closed, 0, "Answer"));
+        }
+        if fail_mirror {
+            expected.push(block_call("hold", &closed, &closed, 0, "Answer"));
+        }
+        expected.extend([
+            json!(["speech", SESSION, closed, true]),
+            json!(["broadcast", SESSION, closed, true]),
+            json!(["speech", SESSION, open, false]),
+            json!(["broadcast", SESSION, open, false]),
+        ]);
+        let ordered: Vec<_> = trace
+            .into_iter()
+            .filter(|call| {
+                matches!(
+                    call[0].as_str(),
+                    Some("mirror" | "hold" | "speech" | "broadcast")
+                )
+            })
+            .collect();
+        assert_eq!(ordered, expected, "mirror, speech and broadcast ordering");
+        if fail_mirror {
+            fixture.append(&mirror_record("user", "close-open", &["Later question"]));
+            assert!(observed(
+                processor.process(SESSION, false).await,
+                "mirror a later message"
+            ));
+            assert_eq!(
+                mirror_block_calls(&fixture.take_trace()),
+                [&block_call("mirror", &open, &open, 0, "Next answer")]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn processor_mirror_hold_failure_stops_later_holds() {
+    let id = assistant_id("held");
+    let first = format!("{id}#0");
+    let second = format!("{id}#1");
+    let fixture = MirrorFixture::new(
+        "",
+        Some(FakeMirror {
+            fail_mirror: Some(first.clone()),
+            fail_hold: Some(second.clone()),
+            ..FakeMirror::default()
+        }),
+        false,
+    );
+    let processor = fixture.register().await;
+    fixture.append(&mirror_record(
+        "assistant",
+        "held",
+        &["first", "second", "third"],
+    ));
+    fixture.append(&mirror_record("user", "close-held", &["Continue"]));
+    assert!(observed(
+        processor.process(SESSION, false).await,
+        "hold failure leaves pass successful"
+    ));
+    let ordered: Vec<_> = fixture
+        .take_trace()
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                call[0].as_str(),
+                Some("mirror" | "hold" | "speech" | "broadcast")
+            )
+        })
+        .collect();
+    assert_eq!(
+        ordered,
+        [
+            block_call("mirror", &id, &first, 0, "first"),
+            block_call("hold", &id, &first, 0, "first"),
+            block_call("hold", &id, &second, 1, "second"),
+            json!(["speech", SESSION, id, true]),
+            json!(["broadcast", SESSION, id, true]),
         ]
     );
 }
