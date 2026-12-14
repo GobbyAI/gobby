@@ -119,8 +119,25 @@ fn config_read_defaults() -> Result<BTreeMap<String, Value>, String> {
         .as_object()
         .ok_or("missing public config schema properties")?;
     Ok(properties
-        .keys()
-        .filter_map(|key| exact_key_default(key).map(|value| (key.clone(), value.clone())))
+        .iter()
+        .filter_map(|(key, property)| {
+            let default = exact_key_default(key)?;
+            // The recorder publishes typed JSON defaults, while the registry keeps raw schema defaults.
+            let kind = &property["type"];
+            let float = kind == "number"
+                || kind.as_array().is_some_and(|types| {
+                    types.iter().any(|kind| kind == "number")
+                        && types.iter().all(|kind| kind == "number" || kind == "null")
+                });
+            let value = if float {
+                default
+                    .as_f64()
+                    .map_or_else(|| default.clone(), Value::from)
+            } else {
+                default.clone()
+            };
+            Some((key.clone(), value))
+        })
         .collect())
 }
 
