@@ -76,11 +76,15 @@ impl MemoryFamily {
     /// Resolve a default target from explicit test-owned daemon paths.
     #[doc(hidden)]
     pub fn default_backup_path_fixture(
-        _daemon_home: &std::path::Path,
-        _daemon_working_directory: &std::path::Path,
-        _project: Option<uuid::Uuid>,
+        daemon_home: &std::path::Path,
+        daemon_working_directory: &std::path::Path,
+        project: Option<uuid::Uuid>,
     ) -> Result<std::path::PathBuf, BackupFixtureError> {
-        Err(BackupFixtureError::Unavailable)
+        Ok(backup::default_backup_path(
+            daemon_home,
+            daemon_working_directory,
+            project,
+        ))
     }
 
     /// Export to a private test file, with a test-owned page boundary.

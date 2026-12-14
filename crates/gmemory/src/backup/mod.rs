@@ -2,6 +2,7 @@
 
 mod file;
 mod format;
+mod path;
 mod restore;
 
 use std::{future::Future, path::Path};
@@ -15,6 +16,7 @@ use crate::{
     store::{MemoryStore, RECORD, StoreError, decode},
 };
 
+pub(crate) use path::default_backup_path;
 pub(crate) use restore::restore;
 
 #[derive(Debug, thiserror::Error)]
