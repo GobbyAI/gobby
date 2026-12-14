@@ -8158,6 +8158,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### CHAT-1
 
 <!-- gport:kept found:CHAT-1 -->
+- **Dormant history routes** (#26012, `b0271e68f112`, land receipt `0c782149`). The shipped `chat` backend is Proxy. Python serves history in that mode and continues to own the confined-browser routes. The isolated Native fixture covers GET and local DELETE on `/api/chat/{conversation_id}/messages`, including pagination, query validation, and the DELETE message count. The Compare fixture checks that DELETE executes once. Order 1974 passed all 14 `chat_history` tests and the v2 digest check.
+- **Canonical attachment URLs.** The Native fixture projects an eligible legacy content URL only in the canonical namespace and only for a published, bound attachment associated with the conversation or the message. It preserves malformed or unrelated content and leaves the stored JSON intact. See `history_canonical_attachment_urls_use_the_stored_binding` and `history_projection_leaves_malformed_or_unrelated_json_intact` in `crates/gdaemon/tests/chat_history.rs`.
+- **Remaining activation work.** This car's local Native DELETE removes message rows. Attachment cleanup, the native remote DELETE owner hop, and periodic attachment hygiene are subsequent CHAT-1 work. Remote DELETE stays on Python in this car. S3 still gates confined history, and S5 still gates native GET activation.
 <!-- gport:end found:CHAT-1 -->
 
 ### CHAT-2
