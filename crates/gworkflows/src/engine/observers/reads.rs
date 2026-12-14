@@ -117,12 +117,14 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 /// - `terminal_live` answers `resolve_live_for_session(session) is not None`
 ///   (observer_terminal_hosting.py:18-20): `Available(true)` for a live managed target,
 ///   `Available(false)` or `Missing` for none, `Unavailable` when the registry raised.
-/// - `transcript(path, Some(bytes))` is the turn-interrupt tail read
+/// - `transcript` takes the verified driver session id. A path supplied by the event
+///   must match that session's stored transcript before host access.
+/// - `transcript(session_id, path, Some(bytes))` is the turn-interrupt tail read
 ///   (sessions/transcript_interrupt.py:23-40): expand `~`, read the last `bytes` bytes, and
 ///   when the read started past offset 0 drop everything up to and including the first
 ///   `\n` (no `\n` at all means an empty text). A blank path or an `OSError` is
 ///   `Unavailable` or `Missing`; both read as no records.
-/// - `transcript(path, None)` is the whole-file read for the Codex collaboration mode
+/// - `transcript(session_id, path, None)` is the whole-file read for the Codex collaboration mode
 ///   (observer_plan_mode.py:276-317). The path is used exactly as stored, with no `~`
 ///   expansion.
 /// - Invalid UTF-8: Python decodes each JSONL line separately and skips a line that does
@@ -180,6 +182,7 @@ pub trait ObserverReads: Send + Sync {
     fn terminal_live<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, ObserverRead<bool>>;
     fn transcript<'a>(
         &'a self,
+        session_id: Uuid,
         path: &'a str,
         tail: Option<u64>,
     ) -> BoxFut<'a, ObserverRead<String>>;

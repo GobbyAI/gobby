@@ -928,7 +928,12 @@ impl ObserverReads for NoObserverReads {
     fn terminal_live<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<bool>> {
         unread()
     }
-    fn transcript<'a>(&'a self, _: &'a str, _: Option<u64>) -> BoxFut<'a, ObserverRead<String>> {
+    fn transcript<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+        _: Option<u64>,
+    ) -> BoxFut<'a, ObserverRead<String>> {
         unread()
     }
     fn context_config(&self) -> Option<ContextConfig> {

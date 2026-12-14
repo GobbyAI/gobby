@@ -20,8 +20,9 @@ pub use gobby_workflows::engine::observers::{
 pub enum ReadCall {
     Session,
     TerminalLive,
-    /// The stored transcript path exactly as recorded, and an optional tail bound in bytes.
+    /// Verified session, requested transcript path and an optional tail bound in bytes.
     Transcript {
+        session_id: Uuid,
         path: String,
         tail: Option<u64>,
     },
@@ -186,9 +187,15 @@ impl ObserverReads for ScriptedReads {
         })
     }
 
-    fn transcript<'a>(&'a self, path: &'a str, tail: Option<u64>) -> BoxFut<'a, Read<String>> {
+    fn transcript<'a>(
+        &'a self,
+        session_id: Uuid,
+        path: &'a str,
+        tail: Option<u64>,
+    ) -> BoxFut<'a, Read<String>> {
         Box::pin(async move {
             self.record(ReadCall::Transcript {
+                session_id,
                 path: path.into(),
                 tail,
             });
