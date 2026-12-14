@@ -20,6 +20,7 @@ use futures_util::{Sink, SinkExt};
 use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSender};
 use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::route_family::BoxFut;
+use gobby_terminals::{WorkspaceEventScope, WorkspaceSubscription};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
@@ -516,6 +517,24 @@ impl BroadcastBroker {
         for id in overflowed {
             retire(&mut entries, id, Retirement::Overflow);
         }
+    }
+
+    /// Registers a workspace selector for an already verified connection.
+    pub fn subscribe_workspace(
+        &self,
+        _registration: &Registration,
+        _subscription: WorkspaceSubscription,
+    ) -> Result<(), PublishRefused> {
+        Err(PublishRefused)
+    }
+
+    /// Publishes a workspace batch whose scope was determined by the event producer.
+    pub fn publish_workspace(
+        &self,
+        _workspace_id: &str,
+        _scope: WorkspaceEventScope<'_>,
+        _batch: &Batch,
+    ) {
     }
 
     /// Queues a direct reply on the connection's writer, bypassing the
