@@ -62,7 +62,7 @@ pub struct HubRuleSource {
 }
 
 impl HubRuleSource {
-    pub fn new(pool: Pool) -> Self {
+    pub fn new(pool: Arc<Pool>) -> Self {
         Self {
             rows: RuleRepository::new(pool),
         }
@@ -207,7 +207,8 @@ impl CompiledLoad {
     }
 }
 
-type CacheKey = (RuleTriggerEvent, Option<Uuid>);
+/// Keyed by the whole trigger list, as Python keys its rule cache (core.py:504).
+type CacheKey = (Vec<RuleTriggerEvent>, Option<Uuid>);
 
 struct Entry {
     rules: Arc<[CompiledRule]>,
@@ -252,12 +253,13 @@ impl CompiledRules {
         Condition::prepare(source, &*self.functions)
     }
 
-    /// The compiled rules for `event` and `project_id`. The revision vector is read first on
-    /// every call; rows are read only when this key has no entry for that vector.
+    /// The compiled rules for `triggers` and `project_id`: one load over the union of the
+    /// triggers' rules (rule_selection.py:28-64). The revision vector is read first on every
+    /// call; rows are read only when this key has no entry for that vector.
     pub async fn load<S: CompiledRuleSource>(
         &self,
         source: &S,
-        event: RuleTriggerEvent,
+        triggers: &[RuleTriggerEvent],
         project_id: Option<Uuid>,
     ) -> Result<CompiledLoad, PassError> {
         let Ok(revision) = source.revisions().await else {
@@ -265,7 +267,7 @@ impl CompiledRules {
             *lock(&self.state) = State::default();
             return Err(PassError::DefinitionsUnavailable);
         };
-        let key: CacheKey = (event, project_id);
+        let key: CacheKey = (triggers.to_vec(), project_id);
         {
             let mut state = lock(&self.state);
             if state.revision != Some(revision) {
@@ -285,7 +287,7 @@ impl CompiledRules {
             }
         }
         let rows = source
-            .load(&[event], project_id)
+            .load(triggers, project_id)
             .await
             .map_err(|DefinitionsUnavailable| PassError::DefinitionsUnavailable)?;
         let mut counts = CompileCounts::default();

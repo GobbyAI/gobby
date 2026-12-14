@@ -213,7 +213,8 @@ pub async fn applied_notes(
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::TurnEnd,
+        triggers: &[RuleTriggerEvent::TurnEnd],
+        event_type: RuleTriggerEvent::TurnEnd.as_str(),
         project_id,
         project_path: None,
         data: &empty,
@@ -223,10 +224,11 @@ pub async fn applied_notes(
         agent: selection.as_ref(),
         tool_classes: &tool_classes,
         host: &NoHelpers,
+        path_host: None,
         can_rewrite_input: false,
     };
     PassDriver::new(compiler())
-        .evaluate(rows, &input, &mut reads)
+        .evaluate(rows, &input, &mut reads, None, None)
         .await
         .expect("an observational pass over valid notes")
         .matched

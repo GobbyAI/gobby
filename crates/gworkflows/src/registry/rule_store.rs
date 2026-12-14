@@ -8,7 +8,7 @@ use crate::condition::value::{Builtin, Value as PyValue, call_builtin};
 
 /// The columns every read selects, in `RuleRow` order.
 const COLUMNS: &str = "id::text, name, description, enabled, priority, source, tags::text, \
-     project_id::text, definition_json::text";
+     project_id::text, definition_json::text, sources::text";
 
 /// One live or tombstoned registry row, as `RuleDefinitionRow.from_row` reads it.
 #[derive(Clone, Debug)]
@@ -25,6 +25,7 @@ pub(crate) struct RuleRow {
     /// The stored body text. Python decodes it lazily, so a body that is not a JSON object
     /// fails only where the body is read.
     pub definition: Option<String>,
+    pub sources: Option<String>,
 }
 
 macro_rules! rule_row {
@@ -41,6 +42,7 @@ macro_rules! rule_row {
             tags: decode_tags(tags.as_deref())?,
             project_id: row.try_get(7).map_err(TransactionError::Server)?,
             definition: row.try_get(8).map_err(TransactionError::Server)?,
+            sources: row.try_get(9).map_err(TransactionError::Server)?,
         }
     }};
 }
@@ -368,6 +370,7 @@ mod tests {
             source: "installed".into(),
             tags: None,
             project_id: None,
+            sources: None,
             definition: Some(
                 json!({
                     "effects": [{"type": "set_variable", "variable": "_agent_type", "value": "synthetic"}]

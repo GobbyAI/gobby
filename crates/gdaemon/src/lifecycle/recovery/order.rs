@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use super::{OrderReport, RecoveryDriver, RecoveryRow, Round};
 use crate::front_door::worker_admission::AdmissionState;
+use crate::lifecycle::ownership::OwnerSelection;
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::carry::{
     CallClass, StepRecords, agent_run_params, barrier_complete_params, classify, decode_ready,
@@ -250,7 +251,7 @@ fn describe(error: &WorkerCallError) -> String {
 }
 
 const WRONG_OUTPUT: &str = "the native step returned the wrong output";
-
+const MISSING_NATIVE_OWNER: &str = "native owner has no matching recovery registration";
 impl RecoveryDriver {
     /// Runs the stored round's pre-spawn steps and then each family's `before_spawn`, with
     /// no worker alive. A fatal error stops the pass and is returned for the supervisor to
@@ -279,8 +280,12 @@ impl RecoveryDriver {
         };
         for entry in self.order.iter().filter(|entry| entry.slot.pre_spawn()) {
             let slot = entry.slot;
-            let Some(registration) = self.native.iter().find(|native| native.slot == slot) else {
-                self.progress.publish(round.n, slot);
+            let Some(registration) = self.registration_for(slot) else {
+                if matches!(self.owner_for(slot), OwnerSelection::Native(_)) {
+                    self.fail_slot(round.n, slot, MISSING_NATIVE_OWNER);
+                } else {
+                    self.progress.publish(round.n, slot);
+                }
                 continue;
             };
             if self.already_done(slot) {
@@ -561,7 +566,7 @@ impl RecoveryDriver {
         params: Value,
     ) -> Result<Ran, WorkerStartError> {
         let slot = entry.slot;
-        if let Some(registration) = self.native.iter().find(|native| native.slot == slot) {
+        if let Some(registration) = self.registration_for(slot) {
             let outcome = registration.step.run(&self.ctx, input).await;
             if let Some(fence) = channel.start_fence() {
                 return Err(WorkerStartError::from_fence(slot.name(), fence));
@@ -580,6 +585,10 @@ impl RecoveryDriver {
                 },
             };
         }
+        if matches!(self.owner_for(slot), OwnerSelection::Native(_)) {
+            return Ok(Ran::Failed(MISSING_NATIVE_OWNER.into()));
+        }
+
         let Some(op) = entry.python_op else {
             return Ok(if has_no_work(slot) {
                 Ran::Native(StepOutput::Done)

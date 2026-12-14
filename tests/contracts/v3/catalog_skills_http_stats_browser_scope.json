@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_stats_browser_scope",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "daemon": "own",
+  "tags": [
+    "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
+  ],
+  "ledger_key": "HTTP GET /api/skills/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/stats",
+    "query": {
+      "project_id": "432cab5c-10de-5ecd-b50d-5b8f7d4329cc"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "432cab5c-10de-5ecd-b50d-5b8f7d4329cc"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_stats_browser_scope.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total": 2,
+      "enabled": 2,
+      "disabled": 0,
+      "bundled": 0,
+      "from_hubs": 0,
+      "templates": 0,
+      "installed_count": 1,
+      "by_category": {
+        "synthetic-scope-stats-caller": 1,
+        "synthetic-scope-stats-global": 1
+      },
+      "by_source_type": {
+        "local": 2
+      }
+    }
+  },
+  "mask": []
+}

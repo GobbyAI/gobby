@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::agent_tools::inner_arguments;
 use super::driver::{DriverError, PassProject};
-use super::facts::target_task_has_edits;
+use super::facts::{OwnershipInput, target_task_has_edits};
 use super::lifecycle::{is_gobby_call_tool, tool_identity, truthy};
 use super::native_driver::{LifecycleContext, PassRunner};
 use super::observers::target_task_id_for_ref;
@@ -345,6 +345,65 @@ pub(super) fn facts(context: &LifecycleContext<'_>) -> Map<String, Value> {
         ] {
             facts.insert(name.into(), value);
         }
+    }
+    facts
+}
+
+const DIRTY_EDIT: &str = "foreign_dirty_edit_conflict";
+const STAGED_COMMIT: &str = "foreign_staged_commit_conflict";
+
+/// hooks.py:581-620: the two before-tool ownership facts, which Python builds before the
+/// observers run (hooks.py:687) and before any rule matching or enforcement. Python's gates
+/// (session, project, project path) answer "" first; with them open and no host lent, both
+/// names stay unknown. The clean-ledger releases both inspections found are applied in one call
+/// here, and a failed release is logged and passed over (commit_guard.py:731-754).
+pub(super) async fn ownership_facts(
+    context: &LifecycleContext<'_>,
+    pass: &mut dyn PassRunner,
+    data: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut facts = Map::new();
+    if context.event.event_type != HookEventType::BeforeTool {
+        return facts;
+    }
+    let blank =
+        || Map::from_iter([DIRTY_EDIT, STAGED_COMMIT].map(|name| (name.to_owned(), json!(""))));
+    let (Some(session_id), PassProject::Project(project_id)) =
+        (context.session_id, context.project)
+    else {
+        return blank();
+    };
+    let Some(host) = pass.ownership().await else {
+        return facts;
+    };
+    let Some(project_path) = host.project_path.as_deref().filter(|path| !path.is_empty()) else {
+        return blank();
+    };
+    let (session_id, project_id) = (session_id.to_string(), project_id.to_string());
+    let execution_id = match data.get("verification_execution_id") {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+        _ => context.event.lifecycle.request_id.as_deref(),
+    };
+    let found = super::facts::ownership_facts(
+        host.reads,
+        OwnershipInput {
+            session_id: &session_id,
+            project_id: &project_id,
+            project_path,
+            cwd: host.tool_cwd.as_deref(),
+            execution_id,
+            data,
+            variables: context.variables,
+        },
+    )
+    .await;
+    facts.insert(DIRTY_EDIT.into(), found.dirty_edit.into());
+    facts.insert(STAGED_COMMIT.into(), found.staged_commit.into());
+    if !found.releases.is_empty()
+        && let Err(error) = pass.release_clean_ledger(&found.releases).await
+    {
+        // commit_guard.py:750-754 logs the same failure at warning level.
+        tracing::warn!("Could not release stale clean ledger entries: {error:?}");
     }
     facts
 }

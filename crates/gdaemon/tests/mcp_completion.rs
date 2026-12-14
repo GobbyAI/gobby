@@ -814,10 +814,7 @@ fn an_in_process_call_gives_its_handler_the_launcher_scope() {
             gateway.in_process("large_tool").await,
             normalized_large_success(),
         );
-        for launcher in [
-            LauncherScope::Unbound,
-            LauncherScope::Bound { user_id: None },
-        ] {
+        for launcher in [LauncherScope::unbound(), LauncherScope::bound(None)] {
             let authority = DaemonOwnedAuthority::from_caller(&Caller::DaemonOwned {
                 pipeline_execution_id: Some("pipeline-in-process".into()),
                 launcher,
@@ -835,15 +832,13 @@ fn an_in_process_call_gives_its_handler_the_launcher_scope() {
         callers,
         [
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Bound {
-                    user_id: Some("4e000000-0000-4000-8000-000000000001".into()),
-                },
+                launcher: LauncherScope::bound(Some("4e000000-0000-4000-8000-000000000001".into())),
             }),
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::unbound(),
             }),
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Bound { user_id: None },
+                launcher: LauncherScope::bound(None),
             }),
         ],
     );

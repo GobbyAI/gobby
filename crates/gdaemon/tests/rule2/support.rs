@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,8 @@ use gobby_test_support::credentials::write_capability_signing_key;
 use gobby_test_support::database::RunDatabase;
 use gobby_workflows::registry::{AgentMcpInventoryReader, contribute_with_agent_inventory};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::{mpsc, oneshot};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 
 use crate::common::rest_fixture::{EveryAgentLive, SIGNING_KEY, agent_bearer};
@@ -80,6 +81,45 @@ pub struct Reply {
     pub body: Value,
 }
 
+pub fn delayed_file_runtime() -> Result<Runtime> {
+    Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .context("build runtime for delayed file effects")
+}
+
+pub async fn delay_first_file_effect<T>(
+    delayed: &Runtime,
+    older: impl Future<Output = T>,
+    newer: impl Future<Output = Result<()>>,
+) -> Result<T> {
+    // Occupy the older call's blocking worker until the newer export finishes.
+    let (started, ready) = oneshot::channel();
+    let (release, blocked) = oneshot::channel::<()>();
+    let worker = delayed.spawn_blocking(move || {
+        let _ = started.send(());
+        let _ = blocked.blocking_recv();
+    });
+    ready.await?;
+
+    let mut older = std::pin::pin!(older);
+    let older = poll_fn(|cx| {
+        let _entered = delayed.enter();
+        older.as_mut().poll(cx)
+    });
+    let newer = async {
+        let result = newer.await;
+        drop(release);
+        result
+    };
+    let (older, newer) = tokio::join!(older, newer);
+    newer?;
+    worker.await?;
+    Ok(older)
+}
+
 pub struct RevisionWatch {
     client: Client,
     pending: mpsc::UnboundedReceiver<String>,
@@ -87,6 +127,13 @@ pub struct RevisionWatch {
 }
 
 impl RevisionWatch {
+    pub async fn next_revision(&mut self) -> Result<String> {
+        tokio::time::timeout(Duration::from_secs(5), self.pending.recv())
+            .await
+            .context("waiting for a committed definition revision")?
+            .context("revision listener disconnected")
+    }
+
     pub async fn through_fence(&mut self) -> Result<Vec<String>> {
         self.client
             .execute(
@@ -144,6 +191,11 @@ impl Fixture {
             "RULE-2 requires a disposable database"
         );
         let home = tempfile::tempdir()?;
+        // The export walker refuses symlink ancestors, including macOS's /var alias.
+        let export_home = home
+            .path()
+            .canonicalize()
+            .context("canonical fixture home")?;
         write_capability_signing_key(home.path(), &SIGNING_KEY)?;
         let pool = Arc::new(Pool::build(
             run.url(),
@@ -221,12 +273,13 @@ impl Fixture {
             budget: None,
             serve_pool: Some(pool.clone()),
             config,
-            home: home.path().to_path_buf(),
+            home: export_home,
             degraded: DegradedServices::default(),
             config_publisher,
             startup: None,
             extensions: services,
         }));
+        gobby_workflows::registry::bind_export_home(&context);
         family
             .start(&context)
             .await

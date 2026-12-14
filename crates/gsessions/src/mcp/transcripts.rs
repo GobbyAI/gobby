@@ -97,7 +97,7 @@ fn may_choose_target(caller: &ToolCaller) -> bool {
     match caller {
         ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } => true,
         ToolCaller::DaemonOwned {
-            launcher: LauncherScope::Unbound,
+            launcher: LauncherScope::Unbound { .. },
         } => true,
         ToolCaller::DaemonOwned {
             launcher: LauncherScope::Bound { .. },

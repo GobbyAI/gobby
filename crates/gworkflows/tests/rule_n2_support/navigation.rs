@@ -183,6 +183,159 @@ fn navigation_results_recover_only_referenced_scope() {
     }
 }
 
+#[test]
+fn typed_navigation_outages_require_attributable_output() {
+    let run = require_scope_handler("navigation_recovery_scope");
+    let attempt = json!({"action":"read", "paths":[SOURCE]});
+    let external = "/navigation-fixture/external";
+    let mut mismatches = Vec::new();
+    for (command, project, outage_root, requires_index) in [
+        ("gcode outline source.rs", None, Some(ROOT), [false, false]),
+        (
+            "git status --short; echo '---'; gcode outline source.rs 2>&1 | tail -n +2",
+            None,
+            Some(ROOT),
+            [false, false],
+        ),
+        (
+            "gcode --project ../external outline archive.rs",
+            Some("../external"),
+            Some(external),
+            [true, true],
+        ),
+        (
+            "cat notes.txt; gcode outline source.rs",
+            None,
+            None,
+            [false, true],
+        ),
+        (
+            "gcode outline source.rs | head -n 5 notes.txt",
+            None,
+            None,
+            [false, true],
+        ),
+        (
+            "gcode outline source.rs | head -n 5 < notes.txt",
+            None,
+            None,
+            [false, true],
+        ),
+        (
+            "echo \"$(cat notes.txt)\"; gcode outline source.rs",
+            None,
+            None,
+            [false, true],
+        ),
+    ] {
+        let (path, path_attempt) = if project.is_some() {
+            let path = format!("{external}/archive.rs");
+            let path_attempt = json!({"action":"read", "paths":[path]});
+            (path, path_attempt)
+        } else {
+            (SOURCE.to_owned(), attempt.clone())
+        };
+        let actual = replay(
+            run,
+            json!({
+                "event": {
+                    "cwd": ROOT, "project_path": ROOT,
+                    "tool_input":{"command":command},
+                    "is_error":true,
+                    "tool_output":{"stderr":"{\"error\":\"io\",\"message\":\"index unavailable\"}"},
+                    "canonical_code_navigation_segments":[{
+                        "canonical_code_index_navigation":true,
+                        "canonical_code_index_command":"gcode outline",
+                        "canonical_code_index_project":project,
+                        "canonical_code_navigation_action":"read",
+                        "canonical_file_paths":[path],
+                    }],
+                },
+                "candidate_paths":[SOURCE,SIBLING],
+            }),
+            &[],
+        );
+        let recovery = outage_root.map_or_else(
+            || path_attempt.clone(),
+            |root| json!({"action":"outage", "paths":[root]}),
+        );
+        let expected = json!({"attempts":[path_attempt], "verified":[],
+                              "recovery":[recovery], "requires_index":requires_index});
+        if actual != expected {
+            mismatches.push(format!("{command}: expected {expected}, got {actual}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn successful_navigation_without_covering_symbol_recovers_only_its_file() {
+    let run = require_scope_handler("navigation_recovery_scope");
+    let attempt = json!({"action":"read", "paths":[SOURCE]});
+    let mut mismatches = Vec::new();
+    for (command, navigation, output, opens) in [
+        (
+            "gcode outline source.rs",
+            "gcode outline",
+            "file has no indexed symbols in current project: source.rs",
+            true,
+        ),
+        (
+            "gcode outline --json source.rs",
+            "gcode outline",
+            "{\"total\":0}",
+            true,
+        ),
+        (
+            "gcode symbol-at source.rs:10",
+            "gcode symbol-at",
+            "gcode symbol-at: no symbol contains source.rs:10; using nearest visible symbol",
+            true,
+        ),
+        (
+            "cat notes.txt; gcode outline source.rs",
+            "gcode outline",
+            "file has no indexed symbols in current project: source.rs",
+            false,
+        ),
+        (
+            "gcode outline source.rs",
+            "gcode outline",
+            "source.rs\n  VALUE  1",
+            false,
+        ),
+    ] {
+        let actual = replay(
+            run,
+            json!({
+                "event": {
+                    "cwd":ROOT, "project_path":ROOT,
+                    "tool_input":{"command":command},
+                    "is_error":false,
+                    "tool_output":{"stdout":output},
+                    "canonical_code_navigation_segments":[{
+                        "canonical_code_index_navigation":true,
+                        "canonical_code_index_command":navigation,
+                        "canonical_code_navigation_action":"read",
+                        "canonical_file_paths":[SOURCE],
+                    }],
+                },
+                "candidate_paths":[SOURCE,SIBLING],
+            }),
+            &[],
+        );
+        let recovery = if opens { json!([attempt]) } else { json!([]) };
+        let expected = json!({"attempts":[attempt], "verified":[attempt],
+                              "recovery":recovery, "requires_index":[!opens,true]});
+        if actual != expected {
+            mismatches.push(format!(
+                "{command} with {output:?}: expected {expected}, got {actual}"
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 fn file_reply(path: &str, data: Value) -> Value {
     json!({"files":[{"resolved":path, "kind":"file", "truncated":false, "data":data}]})
 }
