@@ -1,0 +1,5429 @@
+{
+  "skills": [
+    {
+      "name": "filled",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "source:local",
+              "category:beta"
+            ],
+            "exclude": [
+              "name:*shared"
+            ]
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [
+          "fixture-alpha",
+          "fixture-beta"
+        ],
+        "excluded": [
+          "fixture-shared"
+        ]
+      }
+    },
+    {
+      "name": "null",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": null
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": null,
+        "excluded": []
+      }
+    },
+    {
+      "name": "empty",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [],
+        "excluded": []
+      }
+    },
+    {
+      "name": "name",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "name:*bare"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [
+          "fixture-bare"
+        ],
+        "excluded": []
+      }
+    },
+    {
+      "name": "source",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "source:github"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [
+          "fixture-beta",
+          "fixture-shared"
+        ],
+        "excluded": []
+      }
+    },
+    {
+      "name": "tag",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:*-tag"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [
+          "fixture-alpha",
+          "fixture-beta"
+        ],
+        "excluded": []
+      }
+    },
+    {
+      "name": "category-skillport",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:alpha"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [
+          "fixture-alpha"
+        ],
+        "excluded": []
+      }
+    },
+    {
+      "name": "category-gobby",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:beta"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [
+          "fixture-beta"
+        ],
+        "excluded": []
+      }
+    },
+    {
+      "name": "category-fallback",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:fallback"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [
+          "fixture-fallback"
+        ],
+        "excluded": []
+      }
+    },
+    {
+      "name": "group",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "group:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [],
+        "excluded": []
+      }
+    },
+    {
+      "name": "missing-source-and-metadata",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "source:*"
+            ],
+            "exclude": [
+              "category:?*"
+            ]
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [
+          "fixture-bare",
+          "fixture-shared"
+        ],
+        "excluded": [
+          "fixture-alpha",
+          "fixture-beta",
+          "fixture-fallback"
+        ]
+      }
+    },
+    {
+      "name": "exclude-duplicate-name",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "source:local"
+            ],
+            "exclude": [
+              "source:github"
+            ]
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "active": [
+          "fixture-alpha"
+        ],
+        "excluded": [
+          "fixture-beta",
+          "fixture-shared"
+        ]
+      }
+    }
+  ],
+  "variables": [
+    {
+      "name": "filled",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variable_selectors": {
+            "include": [
+              "tag:fixture-tag",
+              "name:_fixture_*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "expect": [
+        "_fixture_default",
+        "fixture_collision"
+      ]
+    },
+    {
+      "name": "null",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variable_selectors": null
+        }
+      },
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "expect": null
+    },
+    {
+      "name": "empty",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variable_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "expect": []
+    },
+    {
+      "name": "exclude-wins",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variable_selectors": {
+            "include": [
+              "*"
+            ],
+            "exclude": [
+              "name:fixture_remote"
+            ]
+          }
+        }
+      },
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "expect": [
+        "_agent_blocked_tools",
+        "_fixture_default",
+        "fixture_collision",
+        "fixture_shared"
+      ]
+    },
+    {
+      "name": "group-empty",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variable_selectors": {
+            "include": [
+              "group:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "expect": [
+        "_agent_blocked_tools",
+        "_fixture_default",
+        "fixture_collision",
+        "fixture_remote",
+        "fixture_shared"
+      ]
+    },
+    {
+      "name": "category-misses-empty",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variable_selectors": {
+            "include": [
+              "category:x"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "expect": []
+    },
+    {
+      "name": "exclude-duplicate-name",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variable_selectors": {
+            "include": [
+              "source:installed"
+            ],
+            "exclude": [
+              "source:project"
+            ]
+          }
+        }
+      },
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "expect": [
+        "_agent_blocked_tools",
+        "_fixture_default",
+        "fixture_collision"
+      ]
+    }
+  ],
+  "pins": [
+    {
+      "name": "minimal",
+      "body": {
+        "name": "fixture-agent",
+        "prompts": {
+          "agent": "Fixture"
+        },
+        "workflows": {
+          "rule_selectors": {}
+        }
+      },
+      "cli_source": null,
+      "provider": "claude",
+      "expect": "c62365851c26c6f3c2f1275e7eb57d41c700419630e39649752e31d4ffd18882"
+    },
+    {
+      "name": "steps-and-variables",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variables": {
+            "fixture_value": {
+              "nested": [
+                true,
+                null
+              ]
+            }
+          }
+        },
+        "step_workflow": {
+          "steps": [
+            {
+              "name": "fixture-step"
+            }
+          ],
+          "variables": {
+            "fixture": 5
+          }
+        }
+      },
+      "cli_source": null,
+      "provider": "codex",
+      "expect": "44e2084bd30672e862b0c8f57bbe4c10826e9e4c95e28650de14acf1672d3384"
+    },
+    {
+      "name": "strings",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variables": {
+            "text": "caf\u00e9",
+            "emoji": "\ud83e\uddea",
+            "control": "\u0001",
+            "slash": "/"
+          }
+        }
+      },
+      "cli_source": null,
+      "provider": "codex",
+      "expect": "6873673596fbbdba4da5721ce711766898ceb830d3b174725b97619f5269dd49"
+    },
+    {
+      "name": "floats",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variables": {
+            "numbers": [
+              0.1,
+              1.0,
+              1e+16,
+              1e-07,
+              -0.0
+            ]
+          }
+        }
+      },
+      "cli_source": null,
+      "provider": "codex",
+      "expect": "28c802d9927f91d0e720dcecd6e2ae760a8b53888a2ed9bc6f2842773311e379"
+    },
+    {
+      "name": "integers",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variables": {
+            "numbers": [
+              9007199254740993,
+              18446744073709551615,
+              -9223372036854775808
+            ]
+          }
+        }
+      },
+      "cli_source": null,
+      "provider": "codex",
+      "expect": "5b647060c174e7949c5061c7182d3745864eebadb76f3d7c9c9dfff1be05b8a0"
+    },
+    {
+      "name": "inherit-codex",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "inherit",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "cli_source": "codex",
+      "provider": "codex",
+      "expect": "da81935bbec29aecb8842e095dc0a5bf4f6a579cc0e39a08fd1a48ab3552d98e"
+    },
+    {
+      "name": "inherit-other",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "inherit",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "cli_source": "gemini",
+      "provider": "gemini",
+      "expect": "24555effe375ad3f0ac28c89a2b345e0b3f0c3cc0cecc7d539c8254761584c08"
+    },
+    {
+      "name": "inherit-missing",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "inherit",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "cli_source": null,
+      "provider": "claude",
+      "expect": "118c7d6dd2b820410972cbefa6090a0ef1e792214edb9eaf9812755cc51e0264"
+    },
+    {
+      "name": "inherit-empty",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "inherit",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "cli_source": "",
+      "provider": "claude",
+      "expect": "118c7d6dd2b820410972cbefa6090a0ef1e792214edb9eaf9812755cc51e0264"
+    },
+    {
+      "name": "fixed-provider",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "cli_source": "gemini",
+      "provider": "codex",
+      "expect": "da81935bbec29aecb8842e095dc0a5bf4f6a579cc0e39a08fd1a48ab3552d98e"
+    }
+  ],
+  "changes": [
+    {
+      "name": "filled-with-steps",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [
+              "name:fixture-rule-*"
+            ],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "source:local"
+            ],
+            "exclude": [
+              "name:*shared"
+            ]
+          },
+          "variable_selectors": {
+            "include": [
+              "source:installed"
+            ],
+            "exclude": [
+              "source:project"
+            ]
+          },
+          "skill_format": "full",
+          "variables": {
+            "fixture_collision": "definition wins",
+            "step_workflow_complete": true
+          }
+        },
+        "step_workflow": {
+          "steps": [
+            {
+              "name": "fixture-step"
+            }
+          ]
+        },
+        "blocked_tools": [
+          "fixture-blocked-tool"
+        ],
+        "blocked_mcp_tools": [
+          "fixture-server:fixture-tool"
+        ]
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "rules": [
+        {
+          "id": "fixture-rule-zeta-id",
+          "name": "fixture-rule-zeta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        },
+        {
+          "id": "fixture-rule-alpha-id",
+          "name": "fixture-rule-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        }
+      ],
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "defaults": {
+        "fixture_collision": "default collision",
+        "_fixture_default": 12,
+        "_agent_blocked_tools": [
+          "fixture-default-tool"
+        ],
+        "fixture_remote": 34,
+        "fixture_shared": 2
+      },
+      "spawned": false,
+      "expect": {
+        "changes": {
+          "_agent_type": "fixture-agent",
+          "_active_rule_names": [
+            "fixture-rule-alpha",
+            "fixture-rule-zeta"
+          ],
+          "is_spawned_agent": false,
+          "_active_skill_names": [
+            "fixture-alpha"
+          ],
+          "_skill_format": "full",
+          "fixture_collision": "definition wins",
+          "step_workflow_complete": false,
+          "_agent_definition_explicit_keys": [
+            "fixture_collision",
+            "step_workflow_complete"
+          ],
+          "_fixture_default": 12,
+          "_agent_blocked_tools": [
+            "fixture-blocked-tool"
+          ],
+          "_agent_blocked_mcp_tools": [
+            "fixture-server:fixture-tool"
+          ],
+          "_agent_definition_hash": "0d63e8a8a425d5e4e3d9dd051ddf71e5d0ad7f811d9fc213735aa80cd6565908",
+          "_agent_definition_keys": [
+            "_agent_blocked_tools",
+            "_fixture_default",
+            "fixture_collision",
+            "step_workflow_complete"
+          ]
+        },
+        "active_rules": [
+          "fixture-rule-alpha",
+          "fixture-rule-zeta"
+        ],
+        "active_skills": [
+          "fixture-alpha"
+        ]
+      }
+    },
+    {
+      "name": "step-completion-from-workflow-alone",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [
+              "name:fixture-rule-*"
+            ],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "source:local"
+            ],
+            "exclude": [
+              "name:*shared"
+            ]
+          },
+          "variable_selectors": {
+            "include": [
+              "source:installed"
+            ],
+            "exclude": [
+              "source:project"
+            ]
+          },
+          "skill_format": "full",
+          "variables": {
+            "fixture_collision": "definition wins"
+          }
+        },
+        "step_workflow": {
+          "steps": [
+            {
+              "name": "fixture-step"
+            }
+          ]
+        },
+        "blocked_tools": [
+          "fixture-blocked-tool"
+        ],
+        "blocked_mcp_tools": [
+          "fixture-server:fixture-tool"
+        ]
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "rules": [
+        {
+          "id": "fixture-rule-zeta-id",
+          "name": "fixture-rule-zeta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        },
+        {
+          "id": "fixture-rule-alpha-id",
+          "name": "fixture-rule-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        }
+      ],
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "defaults": {
+        "fixture_collision": "default collision",
+        "_fixture_default": 12,
+        "_agent_blocked_tools": [
+          "fixture-default-tool"
+        ],
+        "fixture_remote": 34,
+        "fixture_shared": 2
+      },
+      "spawned": false,
+      "expect": {
+        "changes": {
+          "_agent_type": "fixture-agent",
+          "_active_rule_names": [
+            "fixture-rule-alpha",
+            "fixture-rule-zeta"
+          ],
+          "is_spawned_agent": false,
+          "_active_skill_names": [
+            "fixture-alpha"
+          ],
+          "_skill_format": "full",
+          "fixture_collision": "definition wins",
+          "_agent_definition_explicit_keys": [
+            "fixture_collision"
+          ],
+          "_fixture_default": 12,
+          "_agent_blocked_tools": [
+            "fixture-blocked-tool"
+          ],
+          "_agent_blocked_mcp_tools": [
+            "fixture-server:fixture-tool"
+          ],
+          "step_workflow_complete": false,
+          "_agent_definition_hash": "4ee6eeda03c90d22d7e4285719eb311d5e91630c658873ac62133b7179562f80",
+          "_agent_definition_keys": [
+            "_agent_blocked_tools",
+            "_fixture_default",
+            "fixture_collision",
+            "step_workflow_complete"
+          ]
+        },
+        "active_rules": [
+          "fixture-rule-alpha",
+          "fixture-rule-zeta"
+        ],
+        "active_skills": [
+          "fixture-alpha"
+        ]
+      }
+    },
+    {
+      "name": "null-selectors-omitted-blocked-tools",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "rules": [
+        {
+          "id": "fixture-rule-zeta-id",
+          "name": "fixture-rule-zeta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        },
+        {
+          "id": "fixture-rule-alpha-id",
+          "name": "fixture-rule-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        }
+      ],
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "defaults": {
+        "fixture_collision": "default collision",
+        "_fixture_default": 12,
+        "_agent_blocked_tools": [
+          "fixture-default-tool"
+        ],
+        "fixture_remote": 34,
+        "fixture_shared": 2
+      },
+      "spawned": false,
+      "expect": {
+        "changes": {
+          "_agent_type": "fixture-agent",
+          "_active_rule_names": [],
+          "is_spawned_agent": false,
+          "_active_skill_names": null,
+          "_skill_format": null,
+          "_agent_definition_explicit_keys": [],
+          "fixture_collision": "default collision",
+          "_fixture_default": 12,
+          "_agent_blocked_tools": [],
+          "fixture_remote": 34,
+          "fixture_shared": 2,
+          "_agent_blocked_mcp_tools": [],
+          "_agent_definition_hash": "da81935bbec29aecb8842e095dc0a5bf4f6a579cc0e39a08fd1a48ab3552d98e",
+          "_agent_definition_keys": [
+            "_agent_blocked_tools",
+            "_fixture_default",
+            "fixture_collision",
+            "fixture_remote",
+            "fixture_shared"
+          ]
+        },
+        "active_rules": [],
+        "active_skills": null
+      }
+    },
+    {
+      "name": "empty-selectors",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variable_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "rules": [
+        {
+          "id": "fixture-rule-zeta-id",
+          "name": "fixture-rule-zeta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        },
+        {
+          "id": "fixture-rule-alpha-id",
+          "name": "fixture-rule-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        }
+      ],
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "defaults": {
+        "fixture_collision": "default collision",
+        "_fixture_default": 12,
+        "_agent_blocked_tools": [
+          "fixture-default-tool"
+        ],
+        "fixture_remote": 34,
+        "fixture_shared": 2
+      },
+      "spawned": false,
+      "expect": {
+        "changes": {
+          "_agent_type": "fixture-agent",
+          "_active_rule_names": [],
+          "is_spawned_agent": false,
+          "_active_skill_names": [],
+          "_skill_format": null,
+          "_agent_definition_explicit_keys": [],
+          "_agent_blocked_tools": [],
+          "_agent_blocked_mcp_tools": [],
+          "_agent_definition_hash": "acab596823e72d91d5e13ab9b1cbcf715b684db4648e0a458a621e39329a975c",
+          "_agent_definition_keys": []
+        },
+        "active_rules": [],
+        "active_skills": []
+      }
+    },
+    {
+      "name": "spawned",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "rules": [
+        {
+          "id": "fixture-rule-zeta-id",
+          "name": "fixture-rule-zeta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        },
+        {
+          "id": "fixture-rule-alpha-id",
+          "name": "fixture-rule-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        }
+      ],
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "defaults": {
+        "fixture_collision": "default collision",
+        "_fixture_default": 12,
+        "_agent_blocked_tools": [
+          "fixture-default-tool"
+        ],
+        "fixture_remote": 34,
+        "fixture_shared": 2
+      },
+      "spawned": true,
+      "expect": {
+        "changes": {
+          "_agent_type": "fixture-agent",
+          "_active_rule_names": [],
+          "is_spawned_agent": true,
+          "_active_skill_names": null,
+          "_skill_format": null,
+          "_agent_definition_explicit_keys": [],
+          "fixture_collision": "default collision",
+          "_fixture_default": 12,
+          "_agent_blocked_tools": [],
+          "fixture_remote": 34,
+          "fixture_shared": 2,
+          "_agent_blocked_mcp_tools": [],
+          "_agent_definition_hash": "da81935bbec29aecb8842e095dc0a5bf4f6a579cc0e39a08fd1a48ab3552d98e",
+          "_agent_definition_keys": [
+            "_agent_blocked_tools",
+            "_fixture_default",
+            "fixture_collision",
+            "fixture_remote",
+            "fixture_shared"
+          ]
+        },
+        "active_rules": [],
+        "active_skills": null
+      }
+    },
+    {
+      "name": "reserved-names-and-spawned-override",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "variables": {
+            "_fixture_reserved": "skip",
+            "_seat_procedure": "Fixture procedure",
+            "_seat_references": [
+              "fixture-reference"
+            ],
+            "is_spawned_agent": false
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "rules": [
+        {
+          "id": "fixture-rule-zeta-id",
+          "name": "fixture-rule-zeta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        },
+        {
+          "id": "fixture-rule-alpha-id",
+          "name": "fixture-rule-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "priority": 10,
+          "definition_json": {
+            "event": "before_tool",
+            "effects": [
+              {
+                "type": "block"
+              }
+            ]
+          },
+          "source": "installed"
+        }
+      ],
+      "variables": [
+        {
+          "id": "fixture_collision-id",
+          "name": "fixture_collision",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": "default collision",
+          "source": "installed",
+          "tags": [
+            "fixture-tag"
+          ]
+        },
+        {
+          "id": "_fixture_default-id",
+          "name": "_fixture_default",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 12,
+          "source": "installed"
+        },
+        {
+          "id": "_agent_blocked_tools-id",
+          "name": "_agent_blocked_tools",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": [
+            "fixture-default-tool"
+          ],
+          "source": "installed"
+        },
+        {
+          "id": "fixture_remote-id",
+          "name": "fixture_remote",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 34,
+          "source": "project"
+        },
+        {
+          "id": "duplicate-installed-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 1,
+          "source": "installed"
+        },
+        {
+          "id": "duplicate-project-id",
+          "name": "fixture_shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "enabled": true,
+          "enabled_pinned": false,
+          "default_value": 2,
+          "source": "project"
+        }
+      ],
+      "defaults": {
+        "fixture_collision": "default collision",
+        "_fixture_default": 12,
+        "_agent_blocked_tools": [
+          "fixture-default-tool"
+        ],
+        "fixture_remote": 34,
+        "fixture_shared": 2
+      },
+      "spawned": true,
+      "expect": {
+        "changes": {
+          "_agent_type": "fixture-agent",
+          "_active_rule_names": [],
+          "is_spawned_agent": false,
+          "_active_skill_names": null,
+          "_skill_format": null,
+          "_seat_procedure": "Fixture procedure",
+          "_seat_references": [
+            "fixture-reference"
+          ],
+          "_agent_definition_explicit_keys": [
+            "_seat_procedure",
+            "_seat_references",
+            "is_spawned_agent"
+          ],
+          "fixture_collision": "default collision",
+          "_fixture_default": 12,
+          "_agent_blocked_tools": [],
+          "fixture_remote": 34,
+          "fixture_shared": 2,
+          "_agent_blocked_mcp_tools": [],
+          "_agent_definition_hash": "db33d6bd606b7c02eb585a66076dbb16c9d64dcd157567d7811fcf9a1fb420de",
+          "_agent_definition_keys": [
+            "_agent_blocked_tools",
+            "_fixture_default",
+            "_seat_procedure",
+            "_seat_references",
+            "fixture_collision",
+            "fixture_remote",
+            "fixture_shared",
+            "is_spawned_agent"
+          ]
+        },
+        "active_rules": [],
+        "active_skills": null
+      }
+    }
+  ],
+  "persona": [
+    {
+      "name": "filled",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "persona": "Fixture persona prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:alpha"
+            ],
+            "exclude": []
+          },
+          "skill_format": "full"
+        },
+        "surfaces": [
+          "persona"
+        ]
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "changes": {
+          "_persona_name": "fixture-agent",
+          "_active_skill_names": [
+            "fixture-alpha"
+          ],
+          "_skill_format": "full",
+          "_agent_context_injected": false,
+          "_agent_identity_reinject": true
+        },
+        "active_skills": [
+          "fixture-alpha"
+        ]
+      }
+    },
+    {
+      "name": "null",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "persona": "Fixture persona prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": null,
+          "skill_format": "full"
+        },
+        "surfaces": [
+          "persona"
+        ]
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "changes": {
+          "_persona_name": "fixture-agent",
+          "_active_skill_names": null,
+          "_skill_format": "full",
+          "_agent_context_injected": false,
+          "_agent_identity_reinject": true
+        },
+        "active_skills": null
+      }
+    },
+    {
+      "name": "empty",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "persona": "Fixture persona prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_format": "full"
+        },
+        "surfaces": [
+          "persona"
+        ]
+      },
+      "skills": [
+        {
+          "id": "fixture-alpha-id",
+          "name": "fixture-alpha",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "alpha",
+              "tags": [
+                "port-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-beta-id",
+          "name": "fixture-beta",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github",
+          "metadata": {
+            "gobby": {
+              "category": "beta",
+              "tags": [
+                "local-tag"
+              ]
+            }
+          }
+        },
+        {
+          "id": "fixture-fallback-id",
+          "name": "fixture-fallback",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": {
+              "category": "fallback"
+            }
+          }
+        },
+        {
+          "id": "fixture-bare-id",
+          "name": "fixture-bare",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content"
+        },
+        {
+          "id": "duplicate-local-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local"
+        },
+        {
+          "id": "duplicate-remote-id",
+          "name": "fixture-shared",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "github"
+        }
+      ],
+      "expect": {
+        "changes": {
+          "_persona_name": "fixture-agent",
+          "_active_skill_names": [],
+          "_skill_format": "full",
+          "_agent_context_injected": false,
+          "_agent_identity_reinject": true
+        },
+        "active_skills": []
+      }
+    }
+  ],
+  "malformed": [
+    {
+      "name": "category-null-skillport",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": null,
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        },
+        "changes": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        },
+        "persona": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-nonobject-skillport",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": []
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-missing-with-bad-fallback",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "gobby": []
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-nontext",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": 1
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "TypeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-null-final",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "gobby": {
+              "category": null
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "TypeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-unused-bad-fallback",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": "ok"
+            },
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": [
+              "fixture-malformed"
+            ],
+            "excluded": []
+          }
+        }
+      }
+    },
+    {
+      "name": "tag-bad-gobby",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "tag-bad-skillport",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:match"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "gobby": {
+              "tags": [
+                "match"
+              ]
+            },
+            "skillport": []
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "tag-null",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "gobby": {
+              "tags": null
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "TypeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "tag-number",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "tags": 1
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "TypeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "tag-bool",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "gobby": {
+              "tags": false
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "TypeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "tag-nontext-before-match",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:match"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "gobby": {
+              "tags": [
+                null,
+                "match"
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "TypeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "tag-nontext-after-match",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:match"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "gobby": {
+              "tags": [
+                "match"
+              ]
+            },
+            "skillport": {
+              "tags": [
+                null
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": [
+              "fixture-malformed"
+            ],
+            "excluded": []
+          }
+        }
+      }
+    },
+    {
+      "name": "tag-text",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:y"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "gobby": {
+              "tags": "xy"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": [
+              "fixture-malformed"
+            ],
+            "excluded": []
+          }
+        }
+      }
+    },
+    {
+      "name": "tag-object",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:match"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "tags": {
+                "match": null
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": [
+              "fixture-malformed"
+            ],
+            "excluded": []
+          }
+        }
+      }
+    },
+    {
+      "name": "nonobject-metadata",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": [
+            "ignored"
+          ]
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": [
+              "fixture-malformed"
+            ],
+            "excluded": []
+          }
+        }
+      }
+    },
+    {
+      "name": "name-skips-metadata",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "name:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": null,
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": [
+              "fixture-malformed"
+            ],
+            "excluded": []
+          }
+        }
+      }
+    },
+    {
+      "name": "source-skips-metadata",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "source:local"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": null,
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": [
+              "fixture-malformed"
+            ],
+            "excluded": []
+          }
+        }
+      }
+    },
+    {
+      "name": "null-skips-metadata",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": null
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": null,
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": null,
+            "excluded": []
+          }
+        }
+      }
+    },
+    {
+      "name": "first-match-skips-metadata",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "name:*",
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": null,
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": [
+              "fixture-malformed"
+            ],
+            "excluded": []
+          }
+        }
+      }
+    },
+    {
+      "name": "exclusion-reads-first",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "name:*"
+            ],
+            "exclude": [
+              "tag:*"
+            ]
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": null,
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "first-exclusion-skips-metadata",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "name:*"
+            ],
+            "exclude": [
+              "name:*",
+              "tag:*"
+            ]
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": null,
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "result": {
+            "active": [],
+            "excluded": [
+              "fixture-malformed"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "category-null-uses-bad-fallback",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": null
+            },
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-string-uses-bad-fallback",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": ""
+            },
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-zero-uses-bad-fallback",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": 0
+            },
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-false-uses-bad-fallback",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": false
+            },
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-list-uses-bad-fallback",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": []
+            },
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "category-object-uses-bad-fallback",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "category:*"
+            ],
+            "exclude": []
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-malformed-id",
+          "name": "fixture-malformed",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "source_type": "local",
+          "metadata": {
+            "skillport": {
+              "category": {}
+            },
+            "gobby": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-malformed"
+        }
+      }
+    },
+    {
+      "name": "exclude-before-include",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:*"
+            ],
+            "exclude": [
+              "category:fixture-never"
+            ]
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-include-bad-id",
+          "name": "fixture-include-bad",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "gobby": {
+              "tags": null
+            }
+          }
+        },
+        {
+          "id": "fixture-exclude-bad-id",
+          "name": "fixture-exclude-bad",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": null
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-exclude-bad"
+        }
+      }
+    },
+    {
+      "name": "exclude-before-include-reversed",
+      "body": {
+        "name": "fixture-agent",
+        "provider": "codex",
+        "prompts": {
+          "agent": "Fixture prompt"
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [],
+            "exclude": []
+          },
+          "skill_selectors": {
+            "include": [
+              "tag:*"
+            ],
+            "exclude": [
+              "category:fixture-never"
+            ]
+          }
+        }
+      },
+      "skills": [
+        {
+          "id": "fixture-exclude-bad-id",
+          "name": "fixture-exclude-bad",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "skillport": null
+          }
+        },
+        {
+          "id": "fixture-include-bad-id",
+          "name": "fixture-include-bad",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "description": "Fixture skill",
+          "content": "Fixture content",
+          "metadata": {
+            "gobby": {
+              "tags": null
+            }
+          }
+        }
+      ],
+      "expect": {
+        "skills": {
+          "error": "AttributeError",
+          "skill": "fixture-exclude-bad"
+        }
+      }
+    }
+  ]
+}

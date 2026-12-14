@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_can_spawn_agent",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8654b06686f84247a4d777c14e2875a45302f33a"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "can_spawn_agent",
+      "project_id": "d56e5a40-0fed-5933-8aa7-c77781141a5a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"can_spawn_agent\",\n    \"description\": \"Check if an agent can be spawned. Defaults to checking for the current session. Accepts #N, N, UUID, or prefix for session_id.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"parent_session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "can_spawn_agent",
+          "description": "Check if an agent can be spawned. Defaults to checking for the current session. Accepts #N, N, UUID, or prefix for session_id.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "parent_session_id": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

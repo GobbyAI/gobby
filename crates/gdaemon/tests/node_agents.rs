@@ -3367,6 +3367,116 @@ fn chokepoint_codex_shell_snapshot_off() -> Result<()> {
 }
 
 #[test]
+fn chokepoint_cargo_routes_through_run_shim() -> Result<()> {
+    let root = tempfile::tempdir()?;
+
+    // A cargo on the launch search path is routed through the run's shim (srt_runtime.py
+    // sandbox_cargo_environment): the shim directory leads PATH and execs the bundled runner.
+    let (tree, inputs) = chokepoint_fixture(&root.path().join("cargo"), "claude", |_| {})?;
+    let cargo = tree.path("bin").join("cargo");
+    fs::write(&cargo, "#!/bin/sh\n")?;
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+    let prompt = chokepoint_prompt(&tree)?;
+    let node = monitor_node(&tree, "exit 0\n")?;
+    let _monitor = StopMonitor(monitor_pidfile(&tree));
+    let launch = prepare_launch_with(&inputs, &prompt, &srt_installation(&tree, node))?;
+    let assets = tree.path("run_root").join("assets");
+    let shim_dir = assets.join("cargo-bin");
+    let path = launch.env.get("PATH").map_or("", String::as_str);
+    assert!(
+        path.starts_with(&format!("{}:", shim_dir.display())),
+        "the run's cargo shim is not first on PATH: {path}"
+    );
+    assert_eq!(
+        file_mode(&shim_dir)?,
+        0o700,
+        "the shim directory is not private"
+    );
+    assert_eq!(
+        file_mode(&shim_dir.join("cargo"))?,
+        0o500,
+        "the shim is not read-only and executable"
+    );
+    let runner = assets.join("cargo-runner.mjs");
+    assert_eq!(
+        fs::read(&runner)?,
+        include_bytes!("../../../src/gobby/agents/sandbox_cargo_runner.mjs"),
+        "the runner asset differs from the Python asset"
+    );
+    assert_eq!(
+        file_mode(&runner)?,
+        0o400,
+        "the runner asset is not read-only"
+    );
+    Ok(())
+}
+
+/// A workspace that vendors libghostty-vt with a manifest pinning no packages.
+fn vendor_libghostty_vt(tree: &SrtTree) -> Result<()> {
+    let vendored = tree
+        .path("workspace")
+        .join("crates/gterminal/vendor/libghostty-vt");
+    fs::create_dir_all(&vendored)?;
+    fs::write(vendored.join("build.zig.zon"), ".{ .dependencies = .{} }\n")?;
+    Ok(())
+}
+
+/// One extracted package in the fixture home's machine Zig cache (zig_packages.py
+/// machine_zig_packages: `~/.cache/zig/p`). Nothing is fetched.
+fn machine_zig_package(tree: &SrtTree) -> Result<()> {
+    let package = tree.path("home").join(".cache/zig/p/fixture-package");
+    fs::create_dir_all(&package)?;
+    fs::write(package.join("build.zig"), "")?;
+    Ok(())
+}
+
+#[test]
+fn chokepoint_zig_system_dir_mirrors_machine_packages() -> Result<()> {
+    let root = tempfile::tempdir()?;
+
+    // A workspace that vendors libghostty-vt gets the machine packages mirrored into the
+    // shared sandbox cache, named by LIBGHOSTTY_VT_ZIG_SYSTEM_DIR (sandbox_policy.py
+    // _prepare_zig_system_dir, sandbox_run_environment.py).
+    let (tree, inputs) = chokepoint_fixture(&root.path().join("zig"), "claude", |_| {})?;
+    vendor_libghostty_vt(&tree)?;
+    machine_zig_package(&tree)?;
+    let prompt = chokepoint_prompt(&tree)?;
+    let node = monitor_node(&tree, "exit 0\n")?;
+    let _monitor = StopMonitor(monitor_pidfile(&tree));
+    let launch = prepare_launch_with(&inputs, &prompt, &srt_installation(&tree, node))?;
+    let system_dir = tree.path("gobby_home").join("cache/sandbox/zig-packages/p");
+    assert_eq!(
+        launch.env.get("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR"),
+        Some(&system_dir.display().to_string()),
+        "the run's Zig system directory is not the shared mirror"
+    );
+    assert!(
+        system_dir.join("fixture-package/build.zig").is_file(),
+        "the machine package is not mirrored"
+    );
+    Ok(())
+}
+
+#[test]
+fn chokepoint_zig_system_dir_absent_without_vendored_tree() -> Result<()> {
+    let root = tempfile::tempdir()?;
+
+    // Without a vendored libghostty-vt the variable stays unset, even with a machine cache.
+    let (tree, inputs) = chokepoint_fixture(&root.path().join("no-zig"), "claude", |_| {})?;
+    machine_zig_package(&tree)?;
+    let prompt = chokepoint_prompt(&tree)?;
+    let node = monitor_node(&tree, "exit 0\n")?;
+    let _monitor = StopMonitor(monitor_pidfile(&tree));
+    let launch = prepare_launch_with(&inputs, &prompt, &srt_installation(&tree, node))?;
+    assert_eq!(
+        launch.env.get("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR"),
+        None,
+        "a workspace that vendors nothing got a Zig system directory"
+    );
+    Ok(())
+}
+
+#[test]
 fn srt_workspace_refuses_unsafe_project_names() -> Result<()> {
     let corpus = srt_corpus()?;
     let inputs = srt_case_inputs(&corpus, "claude-agent-workspace")?;

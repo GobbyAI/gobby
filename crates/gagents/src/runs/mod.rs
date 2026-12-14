@@ -1,11 +1,12 @@
 //! The agent run domain: the run row, the read that joins a caller's transaction, and the
 //! completion hand-off.
 //!
-//! Dormant. Nothing implements [`RunRowRead`] or [`completion::CompletionDelivery`] yet and
-//! nothing calls them; the agents rows supply the hub implementations and their callers.
+//! [`store::HubRuns`] implements [`RunRowRead`] for the hub. Production callers
+//! will bind it when the run list and detail routes move to Rust.
 
 pub mod completion;
 pub mod row;
+pub mod store;
 
 use std::fmt;
 
