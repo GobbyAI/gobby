@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Iterator
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from gobby.app_context import ServiceContainer
 from gobby.config.bootstrap import BootstrapConfig
-from gobby.scheduler.scheduler import CronRunRejected
+from gobby.scheduler.scheduler import CronRunRejected, CronRunRejectionCode
 from gobby.servers.http import HTTPServer
 from gobby.storage.cron import CronJobStorage, SystemRowProtected
 from gobby.storage.cron_models import CronJob, CronRun, CronRunChild
@@ -499,6 +500,18 @@ class TestCronRunNow:
         resp = client.post("/api/cron/jobs/cj-abc123/run")
         assert resp.status_code == status_code
         assert resp.json()["detail"]["code"] == error.code
+
+    def test_run_now_native_owned_is_conflict(
+        self, client: TestClient, cron_scheduler: MagicMock
+    ) -> None:
+        code = cast(CronRunRejectionCode, "cron_job_native_owned")
+        message = "Cron handler is owned by the native runtime"
+        cron_scheduler.run_now.side_effect = CronRunRejected(code, message)
+        response = client.post("/api/cron/jobs/cj-abc123/run")
+        assert (response.status_code, response.json()["detail"]) == (
+            409,
+            {"code": code, "message": message},
+        )
 
     def test_run_now_scheduler_unavailable_does_not_create_run(
         self,

@@ -60,6 +60,8 @@ class CronScheduler:
         executor: CronExecutor,
         capture_bundle: Callable[[], RuntimeActiveBundle],
         run_db: Callable[..., Awaitable[Any]] | None = None,
+        *,
+        native_owned_handlers: frozenset[str] = frozenset(),
     ):
         self.storage = storage
         self.executor = executor

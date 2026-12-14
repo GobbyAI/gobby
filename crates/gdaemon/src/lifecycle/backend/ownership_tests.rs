@@ -394,3 +394,83 @@ async fn proxy_compare_and_inactive_cut_keep_python_owner() -> anyhow::Result<()
     );
     Ok(())
 }
+
+async fn cron_initialize_trace(
+    supervisor: &BackendSupervisor,
+    final_reply: Result<(u64, &str), crate::lifecycle::worker_handshake::ChannelError>,
+) -> anyhow::Result<(Value, Option<u64>, Result<(), WorkerStartError>)> {
+    let replies = INIT_PHASES.iter().enumerate().map(|(index, phase)| {
+        let next = INIT_PHASES.get(index + 1);
+        let (generation, status) = if next.is_some() {
+            (GENERATION, "ready")
+        } else {
+            final_reply?
+        };
+        Ok(json!({
+            "protocol_version": 1,
+            "generation": generation,
+            "operation_id": format!("{generation}:{}", index + 1),
+            "result": {
+                "phase": phase,
+                "status": status,
+                "next_phase": next,
+                "message": (status == "refused").then_some("refused owner member"),
+                "error_type": null,
+            }
+        })
+        .to_string()
+        .into_bytes())
+    });
+    let mut channel = ScriptedChannel::replying(replies);
+    let mut session = WorkerSession::new(GENERATION).expect("a nonzero fixture generation");
+    let outcome = supervisor
+        .initialize_worker(&mut channel, &mut session, &StartupProgress::new())
+        .await;
+    let frame: Value = serde_json::from_slice(channel.requests.last().expect("phase request"))?;
+    Ok((
+        frame["body"].clone(),
+        session.cron_install_generation(),
+        outcome,
+    ))
+}
+
+#[tokio::test]
+async fn cron_install_proof_needs_same_generation_ready_reply() -> anyhow::Result<()> {
+    use crate::lifecycle::worker_handshake::ChannelError;
+
+    const HANDLER: &str = "synthetic-cron-owner";
+    let empty_home = tempfile::tempdir()?;
+    let active_home = tempfile::tempdir()?;
+    let ctx = FamilyContext::unconfigured();
+    let entries = activation(RouteBackend::Native);
+    let make_supervisor = |home, rows| {
+        rust_mode_supervisor(home)
+            .with_native_families(&ctx, &entries)
+            .with_owner_table(rows, &entries, &ctx)
+    };
+    let empty = make_supervisor(&empty_home, &[])?;
+    let (body, installed, result) =
+        cron_initialize_trace(&empty, Ok((GENERATION, "ready"))).await?;
+    assert!(result.is_ok());
+    assert!(body.get("native_cron_handlers").is_none());
+    assert_eq!(installed, None);
+
+    let active = make_supervisor(&active_home, &[claim(&[OwnerKey::CronHandler(HANDLER)])])?;
+    for reply in [
+        Ok((GENERATION, "refused")),
+        Err(ChannelError),
+        Ok((GENERATION - 1, "ready")),
+    ] {
+        let (_, installed, result) = cron_initialize_trace(&active, reply).await?;
+        assert!(result.is_err(), "the runtime-services phase must fail");
+        assert_eq!(installed, None);
+    }
+    let (body, installed, result) =
+        cron_initialize_trace(&active, Ok((GENERATION, "ready"))).await?;
+    assert!(result.is_ok());
+    assert_eq!(
+        (body["native_cron_handlers"].clone(), installed),
+        (json!([HANDLER]), Some(GENERATION))
+    );
+    Ok(())
+}

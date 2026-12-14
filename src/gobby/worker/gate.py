@@ -38,6 +38,7 @@ class PhaseGate:
         loop = asyncio.get_running_loop()
         self.content_steps = ContentSteps()
         self.check_bundled_content = True
+        self.native_cron_handlers: frozenset[str] = frozenset()
         self.content_check_skipped = False
         self.owner: object | None = None
         self.parked: InitPhase | None = None

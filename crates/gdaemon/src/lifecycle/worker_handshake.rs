@@ -207,6 +207,11 @@ impl WorkerSession {
         Self::new(source.next_generation())
     }
 
+    /// Generation whose runtime-services phase installed native cron ownership.
+    pub fn cron_install_generation(&self) -> Option<u64> {
+        None
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }

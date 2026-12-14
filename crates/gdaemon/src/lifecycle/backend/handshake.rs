@@ -24,7 +24,7 @@ use crate::lifecycle::{
     worker_exchange::StopFlag,
     worker_handshake::{
         CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerChannel, WorkerHandshake,
-        handshake_outcome,
+        WorkerSession, handshake_outcome,
     },
     worker_ops::WorkerOps,
     worker_phases::{
@@ -32,7 +32,7 @@ use crate::lifecycle::{
         public_refusal_reason,
     },
 };
-use crate::startup::progress::shared;
+use crate::startup::progress::{StartupProgress, shared};
 
 const READINESS_DEADLINE: Duration = Duration::from_secs(300);
 
@@ -173,6 +173,22 @@ impl BackendSupervisor {
         }
     }
 
+    pub(super) async fn initialize_worker<C: WorkerChannel>(
+        &self,
+        channel: &mut C,
+        session: &mut WorkerSession,
+        progress: &StartupProgress,
+    ) -> Result<(), WorkerStartError> {
+        initialize_phases_with_native_templates(
+            channel,
+            session,
+            CONTENT_STEPS,
+            progress,
+            self.native_templates.as_ref(),
+        )
+        .await
+    }
+
     async fn start_attachment(
         &self,
         attachment: &mut WorkerAttachment,
@@ -195,14 +211,8 @@ impl BackendSupervisor {
                 WorkerStartError::from_exchange("handshake", error, WorkerStartError::Handshake)
             })?;
         let order = if let WorkerHandshake::Ready(_) = handshake {
-            initialize_phases_with_native_templates(
-                &mut channel,
-                session,
-                CONTENT_STEPS,
-                progress,
-                self.native_templates.as_ref(),
-            )
-            .await?;
+            self.initialize_worker(&mut channel, session, progress)
+                .await?;
             run_worker_start(
                 &mut channel,
                 session,
