@@ -34,6 +34,7 @@ use crate::repository::{self, Backend, RepositoryError, Terminal};
 use crate::write_api::Fence;
 use wake_dispatch::dispatch_wake;
 
+pub mod verified_submit;
 mod wake_dispatch;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
