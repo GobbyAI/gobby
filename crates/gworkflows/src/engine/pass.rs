@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::condition::helpers::{
     self, CHECKOUT_WRITE_PATHS_MATCH, assistant_response::assistant_response_text,
+    sessions::HelperQueries,
 };
 use crate::condition::regex_specs::NativeCompiler;
 use crate::condition::rule_queries::QueryFuture;
@@ -234,11 +235,11 @@ pub enum PassMode {
 }
 
 /// How far one rule loop goes.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct LoopScope {
+pub(super) struct LoopScope<'q> {
     pub(super) mode: PassMode,
     /// When false, the first blocking rule ends the loop.
     pub(super) aggregate_blocks: bool,
+    pub(super) _session_queries: Option<&'q mut (dyn HelperQueries + Send + 'q)>,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -268,6 +269,7 @@ impl PassDriver {
         source: &S,
         input: &PassInput<'_>,
         reads: &mut CheckoutReads<'_, B>,
+        session_queries: Option<&mut (dyn HelperQueries + Send)>,
     ) -> Result<PassOutcome, PassError> {
         let mut data = input.data.clone();
         normalize_tool_fields(reads, &mut data, input.can_rewrite_input)
@@ -279,6 +281,7 @@ impl PassDriver {
         let scope = LoopScope {
             mode: PassMode::Full,
             aggregate_blocks: true,
+            _session_queries: session_queries,
         };
         self.evaluate_normalized(source, input, &Map::new(), reads, scope, None)
             .await
@@ -294,7 +297,7 @@ impl PassDriver {
         input: &PassInput<'_>,
         facts: &Map<String, Json>,
         reads: &mut CheckoutReads<'_, B>,
-        scope: LoopScope,
+        scope: LoopScope<'_>,
         mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
         let load = self.load(source, input.event, input.project_id).await?;

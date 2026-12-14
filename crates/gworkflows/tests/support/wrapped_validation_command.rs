@@ -76,7 +76,7 @@ async fn evaluate(
         ]),
     );
     let outcome = driver
-        .evaluate(&Rows(vec![rule]), &input, &mut reads)
+        .evaluate(&Rows(vec![rule]), &input, &mut reads, None)
         .await
         .expect("rule fixture pass completes");
     assert!(host.0.into_inner().unwrap().is_empty());

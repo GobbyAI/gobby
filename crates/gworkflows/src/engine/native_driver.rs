@@ -625,6 +625,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                     LoopScope {
                         mode,
                         aggregate_blocks: self.aggregate_blocks,
+                        _session_queries: None,
                     },
                     Some(&mut self.allow_evaluations),
                 )
