@@ -6,6 +6,7 @@ mod alerts;
 mod components;
 mod instant;
 mod reporter;
+mod signals;
 mod store;
 
 use std::collections::{BTreeMap, HashMap};
@@ -28,6 +29,7 @@ pub use reporter::{
     Clock, SupportRecord, SupportResolver, SystemClock, TransientFailure, UsageReport,
     UsageReporter,
 };
+pub use signals::reads_quota;
 use store::{CapacityRecord, RowWrite};
 
 /// A reporter provider's persisted read is reused while it is at most this old.
