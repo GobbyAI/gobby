@@ -222,3 +222,27 @@ fn parse_schedule(reply: &Value) -> Option<Built> {
     }
     Some(built)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::parse_schedule;
+
+    #[test]
+    fn schedule_rejects_conflicting_duplicate_group() {
+        let native = json!({
+            "group": "maintenance",
+            "first_run_ms": 0,
+            "segments": [{"segment": 0, "kind": "native", "step": "sweep"}],
+        });
+        assert!(parse_schedule(&json!({"groups": [native.clone()]})).is_some());
+
+        let python = json!({
+            "group": "maintenance",
+            "first_run_ms": 0,
+            "segments": [{"segment": 0, "kind": "python"}],
+        });
+        assert!(parse_schedule(&json!({"groups": [python, native]})).is_none());
+    }
+}
