@@ -42,6 +42,7 @@ use crate::templates::Templates;
 
 mod base_merge;
 mod hub_store;
+mod ownership;
 mod project;
 mod project_path;
 
@@ -320,15 +321,20 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         sessions.entry(session_id).or_default().clone()
     }
 
-    async fn admitted(
-        &self,
-        event: &HookEvent,
-        session_id: Option<Uuid>,
-        project: PassProject,
-        checkout_origin: EpochScope,
-        tool_classes: &ToolClassPolicy,
-        deadline: Instant,
-    ) -> Result<DriverOutcome, DriverError> {
+    async fn admitted(&self, input: DriverInput<'_>) -> Result<DriverOutcome, DriverError> {
+        let DriverInput {
+            event,
+            session_id,
+            project,
+            checkout_origin,
+            tool_classes,
+            deadline,
+            admission,
+            ownership,
+        } = input;
+        // Dropped with this future: on completion, error, the caller's deadline or cancel.
+        let _release = Release(admission);
+        let event: &HookEvent = event;
         let started = Instant::now();
         // Same-session FIFO: tokio's mutex queues waiters in order; the guard drops on cancel.
         let slot = session_id.map(|id| self.slot(id));
@@ -389,6 +395,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             can_rewrite_input,
             resolved_path,
         )?;
+        let ownership =
+            ownership.map(|given| ownership::LentOwnership::new(given, &mut checkout, &prepared));
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
@@ -445,6 +453,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             blocked_tool: String::new(),
             audit_step: None,
             refused_rule: None,
+            ownership,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -554,27 +563,8 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
-            let DriverInput {
-                event,
-                session_id,
-                project,
-                checkout_origin,
-                tool_classes,
-                deadline,
-                admission,
-                ownership: _,
-            } = input;
-            let _release = Release(admission);
-            let event: &HookEvent = event;
-            let bounded = self.admitted(
-                event,
-                session_id,
-                project,
-                checkout_origin,
-                tool_classes,
-                deadline,
-            );
-            tokio::time::timeout_at(deadline.into(), bounded)
+            let deadline = input.deadline;
+            tokio::time::timeout_at(deadline.into(), self.admitted(input))
                 .await
                 .unwrap_or(Err(DriverError::DeadlineExceeded))
         })
@@ -604,9 +594,16 @@ struct Runner<'d, S, T> {
     audit_step: Option<Value>,
     /// The agent or step check that refused the call.
     refused_rule: Option<&'static str>,
+    /// The delivery's ownership reads, when its caller supplied them.
+    ownership: Option<ownership::LentOwnership<'d>>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn ownership(&mut self) -> BoxFut<'_, Option<OwnershipHost<'_>>> {
+        let host = self.ownership.as_ref().map(ownership::LentOwnership::host);
+        Box::pin(async move { host })
+    }
+
     fn authored_merge_head(&mut self, cwd: &Path) -> Option<String> {
         let head = checkout_revision(&mut self.checkout, cwd, "HEAD^{commit}", self.deadline)?;
         // Prove the second parent of the commit actually read, even if HEAD moves.
