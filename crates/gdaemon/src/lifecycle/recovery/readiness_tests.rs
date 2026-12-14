@@ -159,6 +159,7 @@ impl NativeStep for CountNative {
                 ok: true,
                 error: None,
                 next_delay: None,
+                count: None,
             }
         })
     }

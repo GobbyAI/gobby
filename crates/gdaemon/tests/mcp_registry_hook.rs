@@ -224,6 +224,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
+    assert!(registry.tool("gobby-tasks", "backup_tasks").is_none());
     // Python declares the hub's task listing before its session listing (hub.py).
     let hub: Vec<&str> = registry
         .tools("gobby-hub")
