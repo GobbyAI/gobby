@@ -268,6 +268,74 @@ fn rows() -> Vec<Row> {
             root: Some(ROOT),
             answer: Err(MalformedLiveStarts),
         },
+        // `list(5)` raises TypeError (:486).
+        Row {
+            name: "a number for a task raises",
+            stored: json!({
+                "session_dirty_files": ["a.py"],
+                "session_dirty_file_checkouts": {},
+                "task_live_edit_starts": {"t1": 5},
+            }),
+            requested: &["a.py"],
+            root: Some(ROOT),
+            answer: Err(MalformedLiveStarts),
+        },
+        // `starts.get("t1", {})` answers the stored None, and `list(None)` raises TypeError
+        // (:485-486).
+        Row {
+            name: "null for a task raises",
+            stored: json!({
+                "session_dirty_files": ["a.py"],
+                "session_dirty_file_checkouts": {},
+                "task_live_edit_starts": {"t1": null},
+            }),
+            requested: &["a.py"],
+            root: Some(ROOT),
+            answer: Err(MalformedLiveStarts),
+        },
+        // `"s".pop` raises AttributeError (:490).
+        Row {
+            name: "a string under the root raises",
+            stored: json!({
+                "session_dirty_files": ["a.py"],
+                "session_dirty_file_checkouts": {},
+                "task_live_edit_starts": {"t1": {ROOT: "s"}},
+            }),
+            requested: &["a.py"],
+            root: Some(ROOT),
+            answer: Err(MalformedLiveStarts),
+        },
+        // `list("x")` is `["x"]`, another root, and a non-empty string is kept (:486-494).
+        Row {
+            name: "a string for a task is passed over under a root",
+            stored: json!({
+                "session_dirty_files": ["a.py"],
+                "session_dirty_file_checkouts": {},
+                "task_live_edit_starts": {"t1": "x"},
+            }),
+            requested: &["a.py"],
+            root: Some(ROOT),
+            answer: Ok((
+                vec!["a.py"],
+                Some(json!({
+                    "session_dirty_files": [],
+                    "session_dirty_file_checkouts": {},
+                    "task_live_edit_starts": {"t1": "x"},
+                })),
+            )),
+        },
+        // With no root nothing is skipped, and `"x"["x"]` raises TypeError (:490).
+        Row {
+            name: "a string for a task raises with no root",
+            stored: json!({
+                "session_dirty_files": ["a.py"],
+                "session_dirty_file_checkouts": {},
+                "task_live_edit_starts": {"t1": "x"},
+            }),
+            requested: &["a.py"],
+            root: None,
+            answer: Err(MalformedLiveStarts),
+        },
         // Python reaches the live starts only on a write (:209-219).
         Row {
             name: "malformed live starts without a write are never read",
@@ -307,7 +375,7 @@ fn clean_ledger_release_matches_python() {
             }
         }
     }
-    assert_eq!(rows.len(), 15);
+    assert_eq!(rows.len(), 20);
 }
 
 #[test]
