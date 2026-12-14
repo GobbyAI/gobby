@@ -674,7 +674,7 @@ async fn refuses_revival(
             return Ok(true);
         }
     }
-    Ok(recorded_process_exited(&context))
+    Ok(recorded_process_runs(&context) == Some(false))
 }
 
 /// Python's `terminal_process_contexts_match`.
@@ -690,9 +690,9 @@ pub(crate) fn same_process(first: &Map<String, Value>, second: &Map<String, Valu
     same_terminal && same_number("parent_pid") && same_number("parent_create_time")
 }
 
-/// Whether the context names a CLI process that no longer runs. A context without a full
+/// Whether the CLI process that the context names still runs. A context without a full
 /// process identity proves nothing.
-fn recorded_process_exited(context: &Map<String, Value>) -> bool {
+pub(crate) fn recorded_process_runs(context: &Map<String, Value>) -> Option<bool> {
     let pid = match context.get("parent_pid") {
         Some(Value::Number(pid)) => pid.as_u64(),
         Some(Value::String(pid)) if pid.bytes().all(|byte| byte.is_ascii_digit()) => {
@@ -704,12 +704,8 @@ fn recorded_process_exited(context: &Map<String, Value>) -> bool {
         .get("parent_create_time")
         .and_then(number_or_text)
         .filter(|started| started.is_finite() && *started > 0.0);
-    match (pid.filter(|&pid| pid > 0), started) {
-        (Some(pid), Some(started)) => {
-            !u32::try_from(pid).is_ok_and(|pid| recorded_process_is_alive(pid, started))
-        }
-        _ => false,
-    }
+    let (pid, started) = (pid.filter(|&pid| pid > 0)?, started?);
+    Some(u32::try_from(pid).is_ok_and(|pid| recorded_process_is_alive(pid, started)))
 }
 
 /// A recorded number, or a string holding one.

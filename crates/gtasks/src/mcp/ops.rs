@@ -8,7 +8,7 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 
 use super::descriptors::*;
-use super::{Arguments, raised, read_tool, recorded, scope};
+use super::{Arguments, pool_failure, raised, read_tool, recorded, scope};
 use crate::{files, hub};
 
 recorded!(GetAffectedFiles, GET_AFFECTED_FILES_SCHEMA);
@@ -60,7 +60,7 @@ async fn get_affected_files(
     context: ToolContext,
     arguments: Arguments<GetAffectedFiles>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let reference = arguments.str("task_id").unwrap_or_default();
     match scope::task_id(&client, &context, reference, None).await? {
         Ok(id) => files::get_affected_files(&client, &id)
@@ -75,7 +75,7 @@ async fn find_file_overlaps(
     context: ToolContext,
     arguments: Arguments<FindFileOverlaps>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let mut ids = Vec::new();
     for reference in arguments.strings("task_ids").unwrap_or_default() {
         match scope::task_id(&client, &context, reference, None).await? {
@@ -96,7 +96,7 @@ async fn get_artifacts(
     context: ToolContext,
     arguments: Arguments<GetArtifacts>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let reference = arguments.str("task_id").unwrap_or_default();
     match scope::task_id(&client, &context, reference, None).await? {
         Ok(id) => files::get_artifacts(&client, &id).await.map_err(raised),
@@ -110,7 +110,7 @@ async fn list_cross_project_tasks(
     _context: ToolContext,
     arguments: Arguments<ListCrossProjectTasks>,
 ) -> Result<Value, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let limit = arguments.int("limit").unwrap_or(50);
     Ok(hub::list_cross_project_tasks_by_state(&client, arguments.str("state"), limit).await)
 }

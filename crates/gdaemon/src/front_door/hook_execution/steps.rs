@@ -2,10 +2,11 @@
 
 use std::cell::RefCell;
 use std::error::Error;
-use std::io;
+use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission, AgyDispatches, render_hook};
@@ -26,7 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
-use crate::nodes::hooks::codex_observations::CodexObservationLimits;
+use crate::nodes::hooks::codex_observations::{CodexObservationLimits, ReadWindow, read_held};
 
 type NativeError = Box<dyn Error + Send + Sync>;
 
@@ -44,6 +45,70 @@ pub(super) struct GrokOverflow {
     pub(super) session: String,
 }
 
+/// The bound session's own Droid or AGY transcript: a path below its held root, the tail
+/// its adapter's reader may see, and whether the root is held readable (AGY) or private.
+pub(super) struct TranscriptRead {
+    pub(super) root: PathBuf,
+    pub(super) relative: RelPath,
+    pub(super) tail: u64,
+    pub(super) readable: bool,
+}
+
+/// A transcript reader that reads its tail on the first read or seek, so a delivery its
+/// adapter never reads costs nothing. Offsets are the file's own, so a tail that starts
+/// mid-file drops its partial first line. A failed read answers every call with an error,
+/// which the adapter takes as no transcript.
+struct Transcript<'a> {
+    read: &'a TranscriptRead,
+    tail: Option<Option<(u64, Cursor<Vec<u8>>)>>,
+}
+
+impl<'a> Transcript<'a> {
+    fn new(read: &'a TranscriptRead) -> Self {
+        Self { read, tail: None }
+    }
+
+    /// The tail's start offset in the file, and the tail.
+    fn tail(&mut self) -> io::Result<(u64, &mut Cursor<Vec<u8>>)> {
+        let read = self.read;
+        let (base, bytes) = self
+            .tail
+            .get_or_insert_with(|| {
+                let window = ReadWindow::Tail(read.tail);
+                let relative = read.relative.clone();
+                let (bytes, base) = read_held(&read.root, relative, window, read.readable)?;
+                Some((base, Cursor::new(bytes)))
+            })
+            .as_mut()
+            .ok_or(ErrorKind::NotFound)?;
+        Ok((*base, bytes))
+    }
+}
+
+impl Read for Transcript<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tail()?.1.read(buf)
+    }
+}
+
+impl Seek for Transcript<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let (base, bytes) = self.tail()?;
+        let end = base + bytes.get_ref().len() as u64;
+        let target = match pos {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(delta) => end.checked_add_signed(delta),
+            SeekFrom::Current(delta) => (base + bytes.position()).checked_add_signed(delta),
+        };
+        // Only the tail was read, so no offset before it can be reached.
+        let within = target
+            .and_then(|offset| offset.checked_sub(base))
+            .ok_or(ErrorKind::InvalidInput)?;
+        bytes.set_position(within);
+        Ok(base + within)
+    }
+}
+
 /// One delivery's adapter steps. Each step builds its adapter inside one synchronous call,
 /// so no adapter, checkout read or Codex observation is held across an await. It owns the
 /// delivery apart from its admission, so a step that reads files can run on the blocking pool.
@@ -53,6 +118,9 @@ pub(super) struct Translator {
     pub(super) saved_result: io::Result<String>,
     /// Present only for a Grok delivery whose overflow file may be read.
     pub(super) overflow: Option<GrokOverflow>,
+    /// Present only for a local Droid or AGY delivery whose bound session's transcript may
+    /// be read.
+    pub(super) transcript: Option<TranscriptRead>,
     pub(super) envelope: Envelope,
     pub(super) admitted_header: Option<String>,
     pub(super) live_decision_id: Option<String>,
@@ -74,12 +142,13 @@ impl Translator {
         )
     }
 
-    /// `overflow` is the permit of a Grok delivery's overflow read.
+    /// `read` is the permit of a Grok delivery's overflow read or of a Droid or AGY
+    /// delivery's transcript read.
     pub(super) async fn translate(
         self: &Arc<Self>,
-        overflow: Option<OwnedSemaphorePermit>,
+        read: Option<OwnedSemaphorePermit>,
     ) -> Result<Option<HookEvent>, AdapterExecutionError> {
-        let permit = match overflow {
+        let permit = match read {
             None => self.codex_permit().await?,
             held => held,
         };
@@ -200,6 +269,7 @@ impl Translator {
                     &DroidStep {
                         hook_type,
                         scope: self.scope,
+                        transcript: self.transcript.as_ref(),
                         reads: RefCell::new(&mut reads),
                     },
                     &delivery,
@@ -208,6 +278,7 @@ impl Translator {
                     &AgyStep {
                         hook: render_hook(&delivery),
                         scope: self.scope,
+                        transcript: self.transcript.as_ref(),
                         reads: RefCell::new(&mut reads),
                     },
                     &delivery,
@@ -268,20 +339,22 @@ impl Native for GrokStep<'_, '_> {
     }
 }
 
-/// Droid's steps. No transcript reader is bound, so it takes the no-transcript outcome.
+/// Droid's steps. Without its session's transcript it takes the no-transcript outcome.
 struct DroidStep<'a, 'checkout> {
     hook_type: &'a str,
     scope: EpochScope,
+    transcript: Option<&'a TranscriptRead>,
     reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
 }
 
 impl Native for DroidStep<'_, '_> {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
         let mut reads = self.reads.borrow_mut();
+        let mut transcript = self.transcript.map(Transcript::new);
         let event = DroidAdapter::new(self.scope, &UnboundHelp).translate_event(
             delivery,
             &mut reads,
-            None::<&mut io::Empty>,
+            transcript.as_mut(),
         )?;
         // droid.py:131-138, key names only.
         if let Some(event) = &event
@@ -306,22 +379,24 @@ impl Native for DroidStep<'_, '_> {
     }
 }
 
-/// AGY's steps. No transcript reader is bound, so a first prompt keeps what it was sent with.
+/// AGY's steps. Without its session's transcript a first prompt keeps what it was sent with.
 /// Its answer renders as the hook its passes answer.
 struct AgyStep<'a, 'checkout> {
     hook: &'a str,
     scope: EpochScope,
+    transcript: Option<&'a TranscriptRead>,
     reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
 }
 
 impl Native for AgyStep<'_, '_> {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
         let mut reads = self.reads.borrow_mut();
+        let mut transcript = self.transcript.map(Transcript::new);
         Ok(
             AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp).translate_event(
                 delivery,
                 &mut reads,
-                None::<&mut io::Empty>,
+                transcript.as_mut(),
             )?,
         )
     }

@@ -16,8 +16,9 @@ pub fn run(database_url: &str, source: &str, argument: &Value) -> Result<Value> 
         .output()?;
     ensure!(
         output.status.success(),
-        "Python handoff fixture exited with {}",
-        output.status
+        "Python handoff fixture exited with {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
     Ok(serde_json::from_slice(&output.stdout)?)
 }

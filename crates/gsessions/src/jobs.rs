@@ -1,0 +1,322 @@
+//! The session expiry steps that this family owns, ported from Python's
+//! `storage/session_lifecycle.py`.
+
+use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::{Transaction, TransactionError};
+use serde_json::Value;
+use tokio_postgres::Row;
+use uuid::Uuid;
+
+use crate::claim_hold::delete_expired_variables;
+use crate::events::{StatusEffects, StatusTransition};
+use crate::expiry::{HandoffCandidate, ReleasedTerminals};
+use crate::model::session_ref_text;
+use crate::mutate::{StatusSink, dispatch_after_commit};
+use crate::register::{LIVE_STATUSES, recorded_process_runs, same_process};
+
+/// One owned step of the hourly expiry pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpiryStep {
+    IdleInactive,
+    OrphanedHandoffs,
+    ExpiredVariables,
+    StaleSessions,
+    EmptySessions,
+    PruneEmpty,
+}
+
+impl ExpiryStep {
+    /// Every owned step, in the order the pass runs them.
+    pub const ALL: [Self; 6] = [
+        Self::IdleInactive,
+        Self::OrphanedHandoffs,
+        Self::ExpiredVariables,
+        Self::StaleSessions,
+        Self::EmptySessions,
+        Self::PruneEmpty,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::IdleInactive => "idle-inactive-sessions",
+            Self::OrphanedHandoffs => "expire-orphaned-handoffs",
+            // Python's `expired-session-state` also settles pending interactions, so it keeps
+            // that name.
+            Self::ExpiredVariables => "expired-session-variables",
+            Self::StaleSessions => "expire-stale-sessions",
+            Self::EmptySessions => "expire-empty-sessions",
+            Self::PruneEmpty => "prune-empty-sessions",
+        }
+    }
+}
+
+/// The configured thresholds, and the machine whose processes this daemon can see.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpirySettings {
+    pub idle_minutes: f64,
+    pub stale_hours: f64,
+    pub machine_id: Option<Uuid>,
+}
+
+/// What a status effect needs of a changed row. A pruned row is gone afterwards.
+const CHANGED: &str = "RETURNING id, project_id, agent_run_id, seq_num, source, updated_at,
+    (SELECT name FROM projects WHERE projects.id = sessions.project_id)";
+
+/// A handoff nobody picked up for half an hour.
+const WAITING: &str = "status = 'awaiting_handoff' AND source <> 'system'
+    AND updated_at < NOW() - INTERVAL '30 minutes'";
+
+/// Runs one step in the caller's transaction and returns how many rows it changed. Each
+/// session's effects go to `sink` after the commit.
+pub async fn run_expiry_step(
+    tx: &Transaction<'_>,
+    step: ExpiryStep,
+    settings: &ExpirySettings,
+    terminals: &dyn ReleasedTerminals,
+    sink: &StatusSink,
+) -> Result<u64, TransactionError> {
+    let now = Utc::now();
+    let (rows, status, event, at) = match step {
+        ExpiryStep::IdleInactive => (
+            idle_inactive(tx, settings.idle_minutes).await?,
+            "idle",
+            "",
+            Some(now),
+        ),
+        ExpiryStep::OrphanedHandoffs => (
+            expire_orphaned_handoffs(tx, terminals).await?,
+            "expired",
+            "",
+            None,
+        ),
+        ExpiryStep::ExpiredVariables => return delete_expired_variables(tx, now).await,
+        ExpiryStep::StaleSessions => (expire_stale(tx, settings).await?, "expired", "", None),
+        ExpiryStep::EmptySessions => (expire_empty(tx).await?, "expired", "", None),
+        ExpiryStep::PruneEmpty => (
+            prune_empty(tx).await?,
+            "deleted",
+            "session_deleted",
+            Some(now),
+        ),
+    };
+    for row in &rows {
+        let effects = effects(row, status, event, at)?;
+        dispatch_after_commit(tx, sink.clone(), effects);
+    }
+    Ok(rows.len() as u64)
+}
+
+/// The effects of one changed row. Without its own time a transition takes the row's clock.
+fn effects(
+    row: &Row,
+    status: &str,
+    event: &'static str,
+    at: Option<DateTime<Utc>>,
+) -> Result<StatusEffects, TransactionError> {
+    let session_id = row.try_get(0)?;
+    let project_id = row.try_get(1)?;
+    let seq_num = row.try_get(3)?;
+    let transitioned_at = match at {
+        Some(at) => at,
+        None => row.try_get(5)?,
+    };
+    let project_name: Option<&str> = row.try_get(6)?;
+    Ok(StatusEffects {
+        session_id,
+        project_id,
+        event,
+        transition: Some(StatusTransition {
+            session_id,
+            project_id,
+            agent_run_id: row.try_get(2)?,
+            status: status.to_owned(),
+            transitioned_at,
+            seq_num,
+            source: row.try_get(4)?,
+            session_ref: Some(session_ref_text(
+                session_id,
+                project_id,
+                project_name,
+                seq_num,
+            )),
+        }),
+    })
+}
+
+/// Leaves `updated_at` alone, so later steps still see when the session last changed.
+async fn idle_inactive(tx: &Transaction<'_>, minutes: f64) -> Result<Vec<Row>, TransactionError> {
+    tx.query(
+        &format!(
+            "UPDATE sessions SET status = 'idle'
+             WHERE status = 'active' AND source <> 'system'
+               AND last_activity < NOW() - ($1::float8 * INTERVAL '1 minute')
+             {CHANGED}"
+        ),
+        &[&minutes],
+    )
+    .await
+}
+
+/// Expires waiting sessions that name no tracked terminal, and those whose terminal its
+/// owner released.
+async fn expire_orphaned_handoffs(
+    tx: &Transaction<'_>,
+    terminals: &dyn ReleasedTerminals,
+) -> Result<Vec<Row>, TransactionError> {
+    // The lock keeps each candidate as it was until the update below.
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT id, terminal_context ->> 'gobby_terminal_id', project_id, machine_id
+                 FROM sessions
+                 WHERE {WAITING} AND session_type = 'terminal'
+                   AND NULLIF(terminal_context ->> 'gobby_terminal_id', '') IS NOT NULL
+                 ORDER BY id FOR UPDATE"
+            ),
+            &[],
+        )
+        .await?;
+    let candidates = rows
+        .iter()
+        .map(|row| {
+            Ok(HandoffCandidate {
+                session_id: row.try_get(0)?,
+                terminal_id: row.try_get(1)?,
+                project_id: row.try_get(2)?,
+                machine_id: row.try_get(3)?,
+            })
+        })
+        .collect::<Result<Vec<_>, TransactionError>>()?;
+    let mut released = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        terminals.released_handoff_sessions(tx, &candidates).await?
+    };
+    // Only the locked candidates were asked about.
+    released.retain(|id| {
+        candidates
+            .iter()
+            .any(|candidate| candidate.session_id == *id)
+    });
+    tx.query(
+        &format!(
+            "UPDATE sessions SET status = 'expired', updated_at = CURRENT_TIMESTAMP
+             WHERE {WAITING}
+               AND (session_type IS DISTINCT FROM 'terminal'
+                    OR NULLIF(terminal_context ->> 'gobby_terminal_id', '') IS NULL
+                    OR id = ANY($1))
+             {CHANGED}"
+        ),
+        &[&released],
+    )
+    .await
+}
+
+/// This machine's live sessions that are the one session of a CLI that still runs. A quiet
+/// CLI has not ended, so its session is not stale. Where two live sessions name one process,
+/// nothing says which of them the CLI holds, so neither is spared.
+async fn held_by_a_running_cli(
+    tx: &Transaction<'_>,
+    machine_id: Option<Uuid>,
+) -> Result<Vec<Uuid>, TransactionError> {
+    let Some(machine_id) = machine_id else {
+        return Ok(Vec::new());
+    };
+    let mut sessions = Vec::new();
+    for row in tx
+        .query(
+            "SELECT id, terminal_context FROM sessions
+             WHERE machine_id = $1 AND status = ANY($2)
+               AND terminal_context ->> 'parent_pid' IS NOT NULL",
+            &[&machine_id, &LIVE_STATUSES.as_slice()],
+        )
+        .await?
+    {
+        if let Value::Object(context) = row.try_get(1)? {
+            sessions.push((row.try_get::<_, Uuid>(0)?, context));
+        }
+    }
+    Ok(sessions
+        .iter()
+        .filter(|(id, context)| {
+            !sessions
+                .iter()
+                .any(|(other, stored)| other != id && same_process(context, stored))
+                && recorded_process_runs(context) == Some(true)
+        })
+        .map(|(id, _)| *id)
+        .collect())
+}
+
+/// Covers every machine, because a sleeping one expires nothing of its own.
+async fn expire_stale(
+    tx: &Transaction<'_>,
+    settings: &ExpirySettings,
+) -> Result<Vec<Row>, TransactionError> {
+    let held = held_by_a_running_cli(tx, settings.machine_id).await?;
+    tx.query(
+        &format!(
+            "UPDATE sessions SET status = 'expired', updated_at = CURRENT_TIMESTAMP
+             WHERE status = ANY($1) AND source <> 'system' AND NOT (id = ANY($2))
+               AND last_activity < NOW() - ($3::float8 * INTERVAL '1 hour')
+             {CHANGED}"
+        ),
+        &[&LIVE_STATUSES.as_slice(), &held, &settings.stale_hours],
+    )
+    .await
+}
+
+async fn expire_empty(tx: &Transaction<'_>) -> Result<Vec<Row>, TransactionError> {
+    tx.query(
+        &format!(
+            "UPDATE sessions SET status = 'expired', updated_at = CURRENT_TIMESTAMP
+             WHERE status = ANY($1) AND source <> 'system' AND COALESCE(message_count, 0) = 0
+               AND last_activity < NOW() - INTERVAL '2 hours'
+             {CHANGED}"
+        ),
+        &[&LIVE_STATUSES.as_slice()],
+    )
+    .await
+}
+
+/// Keeps every session that another row still names. The pinned schema has no
+/// `pending_approvals` table, so, like Python, that check runs only where the column exists.
+async fn prune_empty(tx: &Transaction<'_>) -> Result<Vec<Row>, TransactionError> {
+    let has_approvals: bool = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'pending_approvals'
+                   AND column_name = 'session_id')",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    let approvals = if has_approvals {
+        "AND NOT EXISTS (SELECT 1 FROM pending_approvals ref WHERE ref.session_id = sessions.id)"
+    } else {
+        ""
+    };
+    tx.query(
+        &format!(
+            "DELETE FROM sessions
+             WHERE status = 'expired' AND source <> 'system' AND COALESCE(message_count, 0) = 0
+               AND transcript_path IS NULL AND updated_at < NOW() - INTERVAL '1 hour'
+               AND NOT EXISTS (SELECT 1 FROM sessions ref WHERE ref.parent_session_id = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM tasks ref
+                   WHERE ref.created_in_session_id = sessions.id
+                      OR ref.closed_in_session_id = sessions.id
+                      OR ref.claimed_by_session_id = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM memories ref WHERE ref.source_session_id = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM agent_runs ref
+                   WHERE ref.parent_session_id = sessions.id
+                      OR ref.child_session_id = sessions.id
+                      OR ref.claimed_session_id = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM workflow_audit_log ref
+                   WHERE ref.session_id = sessions.id)
+               {approvals}
+             {CHANGED}"
+        ),
+        &[],
+    )
+    .await
+}

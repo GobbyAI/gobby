@@ -114,7 +114,7 @@ impl<'a> DroidAdapter<'a> {
             }
             _ => {}
         }
-        let mut session_id = text_field(&input, &["session_id", "sessionId"]).unwrap_or_default();
+        let mut session_id = session_external_id(&input).unwrap_or_default();
         match data
             .get("session_id")
             .and_then(Value::as_str)
@@ -309,6 +309,12 @@ fn normalize_event_data<B: NodeCheckoutBackend>(
         data.insert("prompt".into(), Value::from(prompt));
     }
     Ok(data)
+}
+
+/// The CLI session id a Droid delivery's event carries: the first stripped nonempty
+/// `session_id` or `sessionId` of its input.
+pub fn session_external_id(input: &Map<String, Value>) -> Option<String> {
+    text_field(input, &["session_id", "sessionId"])
 }
 
 /// `_resolve_text_field` over the delivery's input: the first stripped nonempty string.

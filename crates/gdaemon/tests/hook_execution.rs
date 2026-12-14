@@ -25,9 +25,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
-    ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, GrokSessionsRoot, HookExecution,
-    HookStatusSink, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
-    session_codex_observations,
+    AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, DroidSessionsRoot,
+    GrokSessionsRoot, HookExecution, HookStatusSink, ReceiptStore, RulePass,
+    UnboundCheckoutBackend, project_error, session_codex_observations,
 };
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -447,6 +447,8 @@ struct Parts<D = Recorder> {
     codex: Option<CodexObservationsPort>,
     projects: Option<ClaudeProjectsRoot>,
     grok_sessions: Option<GrokSessionsRoot>,
+    droid_sessions: Option<DroidSessionsRoot>,
+    agy_brain: Option<AgyBrainRoot>,
     transcripts: bool,
     config: ConfigEpoch,
     checkouts: Option<Arc<Checkouts>>,
@@ -462,6 +464,8 @@ impl<D> Parts<D> {
             codex: None,
             projects: None,
             grok_sessions: None,
+            droid_sessions: None,
+            agy_brain: None,
             transcripts: true,
             config: ConfigEpoch::unpublished(),
             checkouts: Some(Checkouts::new(admitted)),
@@ -495,6 +499,12 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
         extensions.insert(root);
     }
     if let Some(root) = parts.grok_sessions {
+        extensions.insert(root);
+    }
+    if let Some(root) = parts.droid_sessions {
+        extensions.insert(root);
+    }
+    if let Some(root) = parts.agy_brain {
         extensions.insert(root);
     }
     if parts.transcripts {
@@ -3349,6 +3359,8 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         codex: None,
         projects: None,
         grok_sessions: None,
+        droid_sessions: None,
+        agy_brain: None,
         transcripts: true,
         config: ConfigEpoch::unpublished(),
         checkouts: Some(Checkouts::new(admitted)),
@@ -4244,4 +4256,474 @@ fn a_node_delivery_never_registers() -> Result<()> {
         [Err(no_row.clone()), Err(no_row)]
     );
     Ok(())
+}
+
+/// Droid and AGY read their local transcript only through the bound session's own row, under
+/// the provider's folder in the OS home (rulings 38f7bc2c, 9c6d6aa8). Python reads the path
+/// the payload names (droid.py:179-214, agy.py:88-96); the door never does.
+#[cfg(unix)]
+mod transcript_readers {
+    use std::os::unix::fs::symlink;
+
+    use gobby_daemon::front_door::hook_execution::{agy_brain_root, droid_sessions_root};
+    use gobby_workflows::event::{TurnDisposition, WaitKind};
+
+    use super::*;
+
+    const DROID_FOLDER: &str = ".factory/sessions/-srv-app";
+    const AGY_LOGS: &str = ".system_generated/logs/transcript_full.jsonl";
+    const CALL: &str = "toolu_fixture_1";
+    const PROMPT: &str = "fix the flaky build";
+
+    /// What the delivery's own rule pass saw: its wait, its prompt and whether it was a
+    /// user's interrupt.
+    #[derive(Debug, PartialEq)]
+    struct Saw {
+        wait: Option<WaitKind>,
+        prompt: Option<Value>,
+        interrupted: bool,
+    }
+
+    /// A rule pass that records what the last pass other than a start saw, frees its
+    /// admission and allows.
+    #[derive(Default)]
+    struct Watch {
+        saw: Mutex<Option<Saw>>,
+    }
+
+    impl RuleDriver for Watch {
+        fn evaluate<'a>(
+            &'a self,
+            input: DriverInput<'a>,
+        ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+            if input.event.event_type != HookEventType::SessionStart
+                && let Ok(mut saw) = self.saw.lock()
+            {
+                *saw = Some(Saw {
+                    wait: input.event.lifecycle.wait_kind,
+                    prompt: input.event.data.get("prompt").cloned(),
+                    interrupted: input.event.event_type == HookEventType::Interrupt
+                        && input.event.lifecycle.turn_disposition
+                            == TurnDisposition::UserInterrupted,
+                });
+            }
+            input.admission.release();
+            let reply = allow();
+            Box::pin(async move { reply })
+        }
+
+        fn outcome_snapshot(&self) -> OutcomeSnapshot {
+            OutcomeSnapshot::new()
+        }
+    }
+
+    /// Creates `path` and each missing folder above it, owner-only.
+    fn folder(path: &Path) -> Result<()> {
+        if path.exists() {
+            return Ok(());
+        }
+        folder(path.parent().context("a parent folder")?)?;
+        std::fs::create_dir(path)?;
+        std::fs::set_permissions(path, Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    /// Writes `lines` as an owner-only file at `path`, making its folders.
+    fn transcript(path: &Path, lines: &[Value]) -> Result<PathBuf> {
+        folder(path.parent().context("a parent folder")?)?;
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(path, text)?;
+        std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+        Ok(path.to_path_buf())
+    }
+
+    /// A private OS home, by its resolved path.
+    fn os_home() -> Result<(tempfile::TempDir, PathBuf)> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().canonicalize()?;
+        std::fs::set_permissions(&path, Permissions::from_mode(0o700))?;
+        Ok((home, path))
+    }
+
+    fn parts(watch: &Arc<Watch>, home: &Path) -> Parts<Watch> {
+        Parts {
+            droid_sessions: Some(droid_sessions_root(Some(home))),
+            agy_brain: Some(agy_brain_root(Some(home))),
+            ..Parts::with(watch)
+        }
+    }
+
+    /// What the delivery's pass saw, with both roots bound under `home`.
+    fn saw(hub: &Hub, home: &Path, delivery: &Delivery) -> Result<Saw> {
+        let watch = Arc::new(Watch::default());
+        let outcome = run(&binding(hub, parts(&watch, home)), delivery)?;
+        ensure!(outcome.is_ok(), "{outcome:?}");
+        let saw = watch.saw.lock().ok().and_then(|mut saw| saw.take());
+        saw.context("the delivery's own pass ran")
+    }
+
+    /// The Droid record that names `CALL`, as the tool call that waits.
+    fn droid_call() -> Value {
+        json!({"type": "tool_use", "tool_use_id": CALL})
+    }
+
+    /// The bound session's own transcript, in Droid's layout under `home`.
+    fn droid_own(home: &Path) -> PathBuf {
+        home.join(DROID_FOLDER).join(format!("{EXTERNAL}.jsonl"))
+    }
+
+    /// A hub Droid permission wait on `CALL`, from the session `header` names.
+    fn droid_wait(hub: &Hub, header: Option<&str>, payload_path: Option<&Path>) -> Delivery {
+        let mut input = json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+            "tool_use_id": CALL,
+        });
+        if let Some(path) = payload_path {
+            input["transcript_path"] = json!(path.display().to_string());
+        }
+        let mut delivery = Delivery::claude("Notification", EpochScope::Local, input);
+        delivery.source = "droid";
+        delivery.header = header.map(str::to_owned);
+        delivery
+    }
+
+    /// A hub that holds the Droid session `EXTERNAL` as `SESSION`, its transcript at `path`.
+    fn droid_hub(path: Option<&Path>) -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "droid", PROJECT)?;
+        if let Some(path) = path {
+            hub.transcript(SESSION, path)?;
+        }
+        Ok(hub)
+    }
+
+    const NOT_READ: Saw = Saw {
+        wait: None,
+        prompt: None,
+        interrupted: false,
+    };
+
+    /// droid.py:179-206: a wait whose tool call the session's transcript holds is an
+    /// approval wait.
+    #[test]
+    fn a_bound_droid_transcript_confirms_its_permission_wait() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&droid_own(&home), &[droid_call()])?;
+        let hub = droid_hub(Some(&own))?;
+        let observed = saw(&hub, &home, &droid_wait(&hub, Some(SESSION), None))?;
+        assert_eq!(
+            observed,
+            Saw {
+                wait: Some(WaitKind::Approval),
+                prompt: None,
+                interrupted: false,
+            }
+        );
+        Ok(())
+    }
+
+    /// A transcript longer than the reader's tail is read from the file's own offsets: the
+    /// tail drops the line it starts inside, so a call cut out of a longer line confirms
+    /// nothing, while a whole call line inside the tail still does.
+    #[test]
+    fn a_long_droid_transcript_is_read_from_its_own_offsets() -> Result<()> {
+        const TAIL: usize = 262_144;
+        let (_guard, home) = os_home()?;
+        let call = droid_call().to_string();
+        let shell = json!({"type": "note", "text": ""}).to_string();
+        // The tail starts exactly where `call` starts inside the first line.
+        let note = json!({"type": "note", "text": "y".repeat(TAIL - call.len() - shell.len() - 2)});
+        let cut = format!("{}{call}\n{note}\n", "x".repeat(1000));
+        // The whole call line sits inside the tail, after a first line longer than it.
+        let whole = format!("{}\n{call}\n{shell}\n", "x".repeat(TAIL));
+        let mut observed = Vec::new();
+        for text in [cut, whole] {
+            let own = droid_own(&home);
+            folder(own.parent().context("a parent folder")?)?;
+            std::fs::write(&own, text)?;
+            std::fs::set_permissions(&own, Permissions::from_mode(0o600))?;
+            let hub = droid_hub(Some(&own))?;
+            observed.push(saw(&hub, &home, &droid_wait(&hub, Some(SESSION), None))?.wait);
+        }
+        assert_eq!(observed, [None, Some(WaitKind::Approval)]);
+        Ok(())
+    }
+
+    /// A cancelled idle prompt from the session `header` names, in the turn `TURN`.
+    fn droid_idle_cancel(hub: &Hub) -> Delivery {
+        let mut delivery = droid_wait(hub, Some(SESSION), None);
+        delivery.input = json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": "Notification",
+            "notification_type": "idle_prompt",
+            "reason": "cancelled",
+            "turn_id": TURN,
+        });
+        delivery
+    }
+
+    const TURN: &str = "turn-fixture-7";
+
+    /// droid.py:207-222: a cancelled idle prompt is the user's interrupt only when the
+    /// bound session's transcript records that turn's cancellation.
+    #[test]
+    fn a_bound_droid_transcript_confirms_a_cancelled_turn() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let mut observed = Vec::new();
+        for turn in [TURN, "turn-fixture-other"] {
+            let own = transcript(
+                &droid_own(&home),
+                &[json!({"type": "turn_cancelled", "turn_id": turn})],
+            )?;
+            let hub = droid_hub(Some(&own))?;
+            observed.push(saw(&hub, &home, &droid_idle_cancel(&hub))?.interrupted);
+        }
+        assert_eq!(observed, [true, false]);
+        Ok(())
+    }
+
+    /// Every transcript here names the waiting call, yet none is the bound session's own
+    /// under the Droid folder, so the wait stays unconfirmed.
+    #[test]
+    fn a_droid_transcript_outside_the_bound_row_is_not_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let (_elsewhere_guard, elsewhere) = os_home()?;
+        let own = transcript(&droid_own(&home), &[droid_call()])?;
+        let outside = transcript(
+            &elsewhere.join(format!("{EXTERNAL}.jsonl")),
+            &[droid_call()],
+        )?;
+        let other_name = transcript(
+            &home.join(DROID_FOLDER).join("droid-external-other.jsonl"),
+            &[droid_call()],
+        )?;
+        let linked = home
+            .join(".factory/sessions/-srv-linked")
+            .join(format!("{EXTERNAL}.jsonl"));
+        folder(linked.parent().context("a parent folder")?)?;
+        symlink(&outside, &linked)?;
+        let mut wrong = Vec::new();
+        for (case, row, header, payload) in [
+            (
+                "payload path only",
+                None,
+                Some(SESSION),
+                Some(own.as_path()),
+            ),
+            ("no session header", Some(own.as_path()), None, None),
+            (
+                "row outside the root",
+                Some(outside.as_path()),
+                Some(SESSION),
+                None,
+            ),
+            (
+                "another session's name",
+                Some(other_name.as_path()),
+                Some(SESSION),
+                None,
+            ),
+            ("a linked file", Some(linked.as_path()), Some(SESSION), None),
+        ] {
+            let hub = droid_hub(row)?;
+            let observed = saw(&hub, &home, &droid_wait(&hub, header, payload))?;
+            if observed != NOT_READ {
+                wrong.push((case, observed));
+            }
+        }
+        let hub = droid_hub(Some(&own))?;
+        let unrooted = Parts {
+            droid_sessions: None,
+            ..Parts::with(&Arc::new(Watch::default()))
+        };
+        let watch = unrooted.pass.clone().context("a rule pass is bound")?;
+        let outcome = run(
+            &binding(&hub, unrooted),
+            &droid_wait(&hub, Some(SESSION), None),
+        )?;
+        ensure!(outcome.is_ok(), "{outcome:?}");
+        let observed = watch.saw.lock().ok().and_then(|mut saw| saw.take());
+        if observed != Some(NOT_READ) {
+            wrong.push(("no root bound", observed.unwrap_or(NOT_READ)));
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A node's Droid session names its own transcript on the hub's disk; a node delivery
+    /// reads nothing local.
+    #[test]
+    fn a_node_droid_delivery_reads_no_transcript() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&droid_own(&home), &[droid_call()])?;
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, NODE, "droid", NODE_PROJECT)?;
+        hub.transcript(SESSION, &own)?;
+        let mut delivery = droid_wait(&hub, Some(SESSION), None);
+        delivery.scope = node()?;
+        delivery.input["cwd"] = json!("/srv/node-app");
+        delivery.input["machine_id"] = json!(NODE);
+        assert_eq!(saw(&hub, &home, &delivery)?, NOT_READ);
+        Ok(())
+    }
+
+    /// AGY's record of the prompt the user just sent.
+    fn agy_prompt() -> Value {
+        json!({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": format!("<USER_REQUEST>\n{PROMPT}\n</USER_REQUEST>"),
+        })
+    }
+
+    fn agy_own(home: &Path) -> PathBuf {
+        home.join(".gemini/antigravity-cli/brain")
+            .join(EXTERNAL)
+            .join(AGY_LOGS)
+    }
+
+    /// A hub AGY first invocation with no prompt, from the conversation's bound session.
+    fn first_invocation(hub: &Hub, payload_path: Option<&Path>) -> Delivery {
+        let mut input = json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [hub.project_dir],
+            "machine_id": HUB,
+            "invocationNum": 0,
+        });
+        if let Some(path) = payload_path {
+            input["transcript_path"] = json!(path.display().to_string());
+        }
+        let mut delivery = Delivery::claude("PreInvocation", EpochScope::Local, input)
+            .header(SESSION)
+            .envelope(ENVELOPE);
+        delivery.source = "agy";
+        delivery
+    }
+
+    fn agy_hub(path: Option<&Path>) -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+        if let Some(path) = path {
+            hub.transcript(SESSION, path)?;
+        }
+        Ok(hub)
+    }
+
+    /// agy.py:88-96: a first invocation sent without its prompt takes the one the bound
+    /// conversation's transcript ends on.
+    #[test]
+    fn a_bound_agy_transcript_supplies_the_first_prompt() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        let hub = agy_hub(Some(&own))?;
+        let observed = saw(&hub, &home, &first_invocation(&hub, None))?;
+        assert_eq!(
+            observed,
+            Saw {
+                wait: None,
+                prompt: Some(json!(PROMPT)),
+                interrupted: false,
+            }
+        );
+        Ok(())
+    }
+
+    /// The prompt stays empty when the transcript is only named by the payload, lies
+    /// outside the brain folder, or the conversation has no row yet: the read happens before
+    /// the start pass, which is not followed by a second read (a recorded difference).
+    #[test]
+    fn an_agy_transcript_outside_the_bound_row_is_not_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let (_elsewhere_guard, elsewhere) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        let outside = transcript(&elsewhere.join(AGY_LOGS), &[agy_prompt()])?;
+        let mut wrong = Vec::new();
+        for (case, row, payload) in [
+            ("payload path only", None, Some(own.as_path())),
+            ("row outside the root", Some(outside.as_path()), None),
+        ] {
+            let hub = agy_hub(row)?;
+            let observed = saw(&hub, &home, &first_invocation(&hub, payload))?;
+            if observed != NOT_READ {
+                wrong.push((case, observed));
+            }
+        }
+        let hub = Hub::new(Some(HUB))?;
+        let observed = saw(&hub, &home, &first_invocation(&hub, Some(&own)))?;
+        if observed != NOT_READ {
+            wrong.push(("no row yet", observed));
+        }
+        assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
+        Ok(())
+    }
+
+    /// Sets each folder from `home` down through `relative` to `mode`.
+    fn open_up(home: &Path, relative: &str, mode: u32) -> Result<()> {
+        let mut path = home.to_path_buf();
+        for part in relative.split('/') {
+            path.push(part);
+            std::fs::set_permissions(&path, Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
+
+    /// The operator's ruling (b8b65b04): AGY's brain folder is read as AGY creates it, open
+    /// to other accounts (0755 with 0755 parents, as seen on the hub).
+    #[test]
+    fn an_agy_brain_folder_others_can_read_is_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        open_up(&home, ".gemini/antigravity-cli/brain", 0o755)?;
+        let hub = agy_hub(Some(&own))?;
+        let observed = saw(&hub, &home, &first_invocation(&hub, None))?;
+        assert_eq!(observed.prompt, Some(json!(PROMPT)));
+        Ok(())
+    }
+
+    /// Others may read AGY's brain folder, never write it. A writable one is refused in
+    /// place, even under private parents: AGY's hold never climbs to a parent.
+    #[test]
+    fn an_agy_brain_folder_others_can_write_is_not_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        let mut read = Vec::new();
+        for mode in [0o775, 0o757] {
+            open_up(&home, ".gemini/antigravity-cli", 0o700)?;
+            std::fs::set_permissions(
+                home.join(".gemini/antigravity-cli/brain"),
+                Permissions::from_mode(mode),
+            )?;
+            let hub = agy_hub(Some(&own))?;
+            let observed = saw(&hub, &home, &first_invocation(&hub, None))?;
+            read.push((mode, observed.prompt.is_some()));
+        }
+        assert_eq!(read, [(0o775, false), (0o757, false)]);
+        Ok(())
+    }
+
+    /// Droid keeps the private hold: a sessions folder others can read is still read through
+    /// its private parent, and is refused once that parent is open too.
+    #[test]
+    fn droid_keeps_the_private_hold_and_its_parent_climb() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&droid_own(&home), &[droid_call()])?;
+        let mut observed = Vec::new();
+        for (factory, sessions) in [(0o700, 0o755), (0o755, 0o755)] {
+            open_up(&home, ".factory", factory)?;
+            std::fs::set_permissions(
+                home.join(".factory/sessions"),
+                Permissions::from_mode(sessions),
+            )?;
+            let hub = droid_hub(Some(&own))?;
+            observed.push(saw(&hub, &home, &droid_wait(&hub, Some(SESSION), None))?.wait);
+        }
+        assert_eq!(observed, [Some(WaitKind::Approval), None]);
+        Ok(())
+    }
 }

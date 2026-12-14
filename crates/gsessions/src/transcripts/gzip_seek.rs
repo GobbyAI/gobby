@@ -8,7 +8,7 @@ use gobby_core::durable_file::durable_replace;
 use serde::{Deserialize, Serialize};
 
 use super::paths::absolute_path;
-use super::raw_read::open_regular_io;
+use super::raw_read::{TranscriptFile, open_regular_io};
 
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 8 * 1024 * 1024;
 const SCHEMA_VERSION: u32 = 1;
@@ -73,13 +73,14 @@ pub fn load_gzip_block_index(path: &Path) -> io::Result<Option<GzipBlockIndex>> 
     load_gzip_block_index_for(path, &metadata)
 }
 
-pub(super) fn load_gzip_block_index_for(
-    path: &Path,
+pub(super) fn load_gzip_block_index_for<'a>(
+    file: impl Into<TranscriptFile<'a>>,
     metadata: &Metadata,
 ) -> io::Result<Option<GzipBlockIndex>> {
-    let path = absolute_path(path)?;
+    let transcript = file.into();
+    let path = absolute_path(transcript.path)?;
     let (mtime_ns, size) = snapshot(metadata)?;
-    let Ok(file) = open_regular_io(&sidecar_path(&path)) else {
+    let Ok(file) = transcript.open_beside(&sidecar_path(&path)) else {
         return Ok(None);
     };
     let Ok(payload) = serde_json::from_reader::<_, Sidecar>(BufReader::new(file)) else {
@@ -112,8 +113,8 @@ pub fn read_gzip_block_lines(
     Ok(lines)
 }
 
-pub(super) fn visit_gzip_lines(
-    path: &Path,
+pub(super) fn visit_gzip_lines<'a>(
+    file: impl Into<TranscriptFile<'a>>,
     index: Option<&GzipBlockIndex>,
     start_byte: u64,
     start_line_no: usize,
@@ -141,7 +142,7 @@ pub(super) fn visit_gzip_lines(
     } else {
         (0, 0, 0, None)
     };
-    let mut source = open_regular_io(path)?;
+    let mut source = file.into().open()?;
     if compressed_start != 0 {
         source.seek(SeekFrom::Start(compressed_start))?;
     }
