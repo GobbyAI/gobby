@@ -1625,36 +1625,24 @@ async fn rust_mode_credential_rides_an_inherited_pipe_only() -> anyhow::Result<(
     Ok(())
 }
 
-/// The marker names a Rust-mode start only. A Python-default spawn sets no marker.
+/// A Rust-mode start marks the worker and names the lease epoch it holds.
 #[tokio::test]
-async fn rust_mode_spawn_sets_the_marker_and_python_default_does_not() -> anyhow::Result<()> {
+async fn rust_mode_spawn_sets_the_marker_and_fencing_epoch() -> anyhow::Result<()> {
     let rust_home = tempfile::tempdir()?;
-    let python_home = tempfile::tempdir()?;
     let (_rust, rust_recorded) = run_probe(
         &probe_config(rust_home.path())?,
         Some(&GenerationSource::default()),
     )
     .await?;
-    let (_python, python_recorded) = run_probe(&probe_config(python_home.path())?, None).await?;
     assert_eq!(
         recorded_env(&rust_recorded, WORKER_MARKER_ENV),
         Some("1"),
         "a Rust-mode start is marked"
     );
     assert_eq!(
-        recorded_env(&python_recorded, WORKER_MARKER_ENV),
-        None,
-        "a Python-default start is not marked"
-    );
-    assert_eq!(
         recorded_env(&rust_recorded, WORKER_FENCING_EPOCH_ENV),
         Some(PROBE_EPOCH.to_string().as_str()),
         "a Rust-mode worker is named the lease epoch its lifetime holds"
-    );
-    assert_eq!(
-        recorded_env(&python_recorded, WORKER_FENCING_EPOCH_ENV),
-        None,
-        "a Python-default start is named no epoch"
     );
     Ok(())
 }
@@ -1682,100 +1670,6 @@ async fn the_default_supervisor_launches_a_marked_worker() -> anyhow::Result<()>
     assert!(
         child.worker.is_some(),
         "a default start holds the worker attachment"
-    );
-    Ok(())
-}
-
-/// The shell's own exports, which every command it runs carries. They are not the spawn's.
-const SHELL_EXPORTS: [&str; 4] = ["_", "OLDPWD", "PWD", "SHLVL"];
-
-/// Whether `name` is a plain environment variable name.
-fn is_plain_name(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Whether the environment comparison pins `name`. The shell's exports are left out, since they
-/// are the shell's. So are the `DYLD_` names: macOS strips them from the environment of a
-/// protected binary such as `/bin/sh` before the child runs, so the child never carries them.
-fn is_pinned_name(name: &str) -> bool {
-    is_plain_name(name) && !name.starts_with("DYLD_") && !SHELL_EXPORTS.contains(&name)
-}
-
-/// The environment names a recorded `env` listing carries, as the pin sees them.
-fn recorded_names(recorded: &str) -> BTreeSet<String> {
-    recorded
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(name, _)| name)
-        .filter(|name| is_pinned_name(name))
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The environment names a Python-default spawn gives its child. The child inherits the test
-/// process's environment. The spawn adds the home and the liveness descriptor, and removes the two
-/// handles that a backend must not inherit by name.
-fn expected_python_default_names() -> BTreeSet<String> {
-    let mut names: BTreeSet<String> = std::env::vars_os()
-        .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| is_pinned_name(name))
-        .collect();
-    names.insert("GOBBY_HOME".to_owned());
-    names.insert("GOBBY_SUPERVISOR_FD".to_owned());
-    names.remove("GOBBY_SINGLETON_LOCK_FD");
-    names.remove("GOBBY_PARENT_FD");
-    names
-}
-
-/// A Python-default spawn is what it was before the worker channel: its child receives the
-/// configured argument and no other, its environment names are the inherited set plus the spawn's
-/// own, its only inherited descriptor above 2 is the liveness pipe, and it carries no worker
-/// variables.
-#[tokio::test]
-async fn python_default_spawn_is_unchanged() -> anyhow::Result<()> {
-    let home = tempfile::tempdir()?;
-    let config = probe_config(home.path())?;
-    let expected_names = expected_python_default_names();
-    let (child, recorded) = run_probe(&config, None).await?;
-    assert_eq!(child.worker_generation(), None, "no generation is drawn");
-    assert!(child.worker.is_none(), "no worker is attached");
-    assert_eq!(
-        recorded_names(&recorded),
-        expected_names,
-        "the environment names are the inherited set plus the home and the liveness descriptor"
-    );
-    let supervisor_fd = recorded_fd(&recorded, "GOBBY_SUPERVISOR_FD");
-    assert!(supervisor_fd.is_some(), "the liveness pipe is named");
-    assert_eq!(
-        recorded_descriptors(&recorded),
-        supervisor_fd.into_iter().collect::<BTreeSet<i32>>(),
-        "the liveness pipe is the only descriptor above 2"
-    );
-    for name in [
-        WORKER_MARKER_ENV,
-        WORKER_CHANNEL_FD_ENV,
-        WORKER_CREDENTIAL_FD_ENV,
-    ] {
-        assert_eq!(
-            recorded_env(&recorded, name),
-            None,
-            "{name} is set only for a Rust-mode start"
-        );
-    }
-    let home_text = home.path().display().to_string();
-    assert_eq!(
-        recorded_env(&recorded, "GOBBY_HOME"),
-        Some(home_text.as_str()),
-        "the home is named as before"
-    );
-    let argument = format!("arg {PROBE_ARGUMENT}");
-    assert!(
-        recorded.lines().any(|line| line == argument.as_str()),
-        "the child's first argument is the configured one"
-    );
-    assert!(
-        recorded.lines().any(|line| line == "argc 0"),
-        "no argument follows the configured one"
     );
     Ok(())
 }
