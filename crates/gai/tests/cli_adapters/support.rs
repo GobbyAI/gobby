@@ -132,7 +132,8 @@ impl Fixture {
     }
 
     async fn generate(&self, provider: &str, model: &str, usage: Option<Map<String, Value>>) {
-        self.generate_with_images(provider, model, usage, None).await;
+        self.generate_with_images(provider, model, usage, None)
+            .await;
     }
 
     async fn generate_with_images(
