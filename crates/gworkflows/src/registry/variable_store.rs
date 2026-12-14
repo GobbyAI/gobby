@@ -192,6 +192,21 @@ pub(super) async fn lock_by_ref(
     selector: &str,
 ) -> Result<VariableRow, StoreError> {
     let id = Uuid::parse_str(selector).ok().map(|id| id.to_string());
+    lock_variable(txn, id.as_deref(), selector).await
+}
+
+pub(super) async fn lock_global_name(
+    txn: &Transaction<'_>,
+    name: &str,
+) -> Result<VariableRow, StoreError> {
+    lock_variable(txn, None, name).await
+}
+
+async fn lock_variable(
+    txn: &Transaction<'_>,
+    id: Option<&str>,
+    selector: &str,
+) -> Result<VariableRow, StoreError> {
     let sql = format!(
         "SELECT {COLUMNS} FROM {TABLE}
          WHERE deleted_at IS NULL
@@ -218,11 +233,9 @@ pub(super) async fn delete_locked(txn: &Transaction<'_>, id: &str) -> Result<(),
     Ok(())
 }
 
-#[cfg(feature = "test-support")]
 pub(super) async fn replace(
     txn: &Transaction<'_>,
-    name: &str,
-    value: &Value,
+    request: &VariableCreate,
 ) -> Result<DefinitionRow, StoreError> {
     txn.execute(
         "DELETE FROM session_variable_defaults WHERE id = (
@@ -230,21 +243,10 @@ pub(super) async fn replace(
              AND project_id IS NULL AND deleted_at IS NOT NULL
              ORDER BY deleted_at DESC, id LIMIT 1
          )",
-        &[&name],
+        &[&request.name],
     )
     .await?;
-    insert(
-        txn,
-        &VariableCreate {
-            name: name.to_owned(),
-            project_id: None,
-            description: None,
-            enabled: true,
-            value: value.clone(),
-            tags: Some(vec!["user".into()]),
-        },
-    )
-    .await
+    insert(txn, request).await
 }
 
 pub(super) struct VariableCreate {

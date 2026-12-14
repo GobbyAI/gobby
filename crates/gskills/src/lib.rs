@@ -1,0 +1,11 @@
+//! Dormant Skills registry for gdaemon.
+
+pub mod delivery;
+pub mod files;
+pub mod local;
+pub mod model;
+pub mod parser;
+pub mod registry;
+mod repo;
+pub mod scanner;
+pub mod search;

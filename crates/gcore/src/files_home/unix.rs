@@ -520,27 +520,33 @@ impl FilesHome {
         let staged = (|| {
             super::stream_into(&mut file, src, limit, cancel, &self.hooks)?;
             self.sync_created_links()?;
+            // Before the rename, so that a failed `fstat` publishes nothing.
+            fault!(&self.hooks, WrittenStat)?;
+            let written = sys::identity(&sys::fstat(file.as_fd())?);
             if let Some(before_publish) = before_publish {
-                let identity = sys::identity(&sys::fstat(file.as_fd())?);
-                before_publish(identity)?;
+                before_publish(written)?;
                 if cancel.is_cancelled() {
                     return Err(FilesHomeError::Cancelled);
                 }
             }
-            self.publish(&parent, &temp)
+            self.publish(&parent, &temp)?;
+            Ok(written)
         })();
-        if let Err(error) = staged {
-            if let Err(cleanup) = self.remove_stage(directory, &temp, &file) {
-                if self.held.regular_leaf {
-                    return Err(FilesHomeError::StageCleanup {
-                        cause: Box::new(error),
-                        cleanup: Box::new(cleanup),
-                    });
+        let written = match staged {
+            Ok(written) => written,
+            Err(error) => {
+                if let Err(cleanup) = self.remove_stage(directory, &temp, &file) {
+                    if self.held.regular_leaf {
+                        return Err(FilesHomeError::StageCleanup {
+                            cause: Box::new(error),
+                            cleanup: Box::new(cleanup),
+                        });
+                    }
+                    log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
                 }
-                log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         pause!(&self.hooks, AfterRename);
         let durability = match fault!(&self.hooks, DirectorySync)
             .and_then(|()| sys::sync_directory(&parent.directory))
@@ -551,7 +557,6 @@ impl FilesHome {
                 Durability::Uncertain
             }
         };
-        let written = sys::identity(&sys::fstat(file.as_fd())?);
         let named = sys::stat_at(directory, &parent.leaf).map(|status| sys::identity(&status));
         if named.ok() != Some(written) {
             return Err(FilesHomeError::Replaced);

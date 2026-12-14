@@ -3,6 +3,7 @@
 use gobby_runtime::classifier::shlex::{join, parse_shell_command};
 use gobby_runtime::classifier::{
     ValidationCommandMatcher, ValidationDetectionConfig, classify_validation_command,
+    default_validation_detection_config,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -10,8 +11,21 @@ use serde_json::{Map, Value, json};
 use crate::normalize::pyre::py_strip;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct StopValidationConfigError {
+pub(in crate::engine) struct StopValidationConfigError {
     pub(super) field: &'static str,
+}
+
+pub(in crate::engine) fn resolve_rule_validation_config(
+    metadata: &Map<String, Value>,
+) -> Result<ValidationDetectionConfig, StopValidationConfigError> {
+    let mut config = default_validation_detection_config();
+    if let Some(overrides) = metadata
+        .get("validation_detection")
+        .and_then(Value::as_object)
+    {
+        apply_detection_overrides(&mut config, overrides)?;
+    }
+    Ok(config)
 }
 
 pub(super) fn resolve_stop_validation_config(

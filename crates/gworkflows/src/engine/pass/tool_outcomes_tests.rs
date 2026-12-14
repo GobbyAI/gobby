@@ -81,7 +81,8 @@ pub(super) async fn evaluate_with_facts(
     let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let empty = Map::new();
     let input = PassInput {
-        event: RuleTriggerEvent::AfterTool,
+        triggers: &[RuleTriggerEvent::AfterTool],
+        event_type: RuleTriggerEvent::AfterTool.as_str(),
         project_id: None,
         project_path: None,
         data,
@@ -91,6 +92,7 @@ pub(super) async fn evaluate_with_facts(
         agent: None,
         tool_classes: &tool_classes,
         host: &NoHostHelpers,
+        path_host: None,
         can_rewrite_input: false,
     };
     let local = LocalCheckout::default();
@@ -101,6 +103,8 @@ pub(super) async fn evaluate_with_facts(
         facts,
         variables,
         reads: &mut reads,
+        session_queries: None,
+        task_queries: None,
     };
     Condition::prepare(expression, &rule_functions)
         .expect("test condition prepares")

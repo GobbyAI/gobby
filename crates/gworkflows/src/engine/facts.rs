@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use gobby_runtime::classifier::shlex::shell_command_segments;
 use serde_json::{Map, Value};
 
-use super::observers::{Read, normalize_task_edited_path, task_edited_files};
+use super::lifecycle::truthy;
+use super::observers::{Read, normalize_task_edited_path, shell_command, task_edited_files};
+use crate::normalize::{is_shell_tool, tool_input_error};
 
 pub(super) mod reads;
 use reads::FactReads;
@@ -238,6 +240,75 @@ fn merge_head(args: &[String]) -> Option<&str> {
     head
 }
 
+/// What both before-tool ownership facts read once Python's gates pass (hooks.py:586-618).
+pub(super) struct OwnershipInput<'a> {
+    pub(super) session_id: &'a str,
+    pub(super) project_id: &'a str,
+    pub(super) project_path: &'a str,
+    /// `effective_tool_cwd(event.cwd, data)`, resolved by the host.
+    pub(super) cwd: Option<&'a str>,
+    /// `tool_execution_id` (events.py:193-196).
+    pub(super) execution_id: Option<&'a str>,
+    pub(super) data: &'a Map<String, Value>,
+    pub(super) variables: &'a Map<String, Value>,
+}
+
+/// Both facts, and the clean-ledger releases their inspections found, staged-commit's first.
+pub(super) struct OwnershipFacts {
+    pub(super) staged_commit: String,
+    pub(super) dirty_edit: String,
+    pub(super) releases: Vec<reads::CleanLedgerRelease>,
+}
+
+/// hooks.py:596-618: staged-commit on every gated event, then dirty-edit only for a write
+/// that names canonical paths; otherwise dirty-edit keeps Python's "".
+pub(super) async fn ownership_facts(
+    reads: &dyn FactReads,
+    input: OwnershipInput<'_>,
+) -> OwnershipFacts {
+    let data = input.data;
+    let shell_tool = data
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .is_some_and(is_shell_tool);
+    let staged = foreign_staged_commit::foreign_staged_commit_conflict(
+        reads,
+        foreign_staged_commit::StagedCommitInput {
+            shell_tool,
+            undecodable_input: tool_input_error(data).is_some(),
+            command: shell_command(data),
+            cwd: input.cwd,
+            project_path: input.project_path,
+            session_id: input.session_id,
+            variables: Some(input.variables),
+        },
+    )
+    .await;
+    let write_tool = data.get("canonical_tool_kind").and_then(Value::as_str) == Some("write")
+        && (truthy(data.get("canonical_file_paths")) || truthy(data.get("canonical_file_path")));
+    let dirty = foreign_dirty_edit::foreign_dirty_edit_conflict(
+        reads,
+        foreign_dirty_edit::DirtyEditInput {
+            write_tool,
+            shell_tool,
+            cwd: input.cwd,
+            session_id: input.session_id,
+            project_id: input.project_id,
+            execution_id: input.execution_id,
+            paths: data,
+            variables: Some(input.variables),
+        },
+    )
+    .await;
+    let mut releases = staged.releases;
+    releases.extend(dirty.releases);
+    OwnershipFacts {
+        staged_commit: staged.reason,
+        dirty_edit: dirty.reason,
+        releases,
+    }
+}
+
 #[cfg(test)]
 mod checkout_landing_tests;
 mod commit_review;
@@ -246,10 +317,13 @@ mod commit_scope;
 mod edit_ledger_tests;
 mod foreign_dirty_edit;
 mod foreign_staged_commit;
+#[cfg(test)]
+mod ledger_release_tests;
 mod ownership_evidence;
 mod stop_analysis;
 mod stop_foreign_paths;
 mod stop_validation_config;
+pub(super) use stop_validation_config::resolve_rule_validation_config;
 mod stop_wait;
 mod unclaimed_found_work;
 mod validation_cover;

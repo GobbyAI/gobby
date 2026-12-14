@@ -13,9 +13,10 @@ use regex::Regex;
 
 use super::walk::{Node, children, walk};
 use super::yaml::{self, YamlLoader};
-use super::{MAX_SOURCE_BYTES, PinRefusal, SELECTION_FIELDS, TEMPLATE_TREE, template_parts};
+use super::{PinRefusal, SELECTION_FIELDS, TEMPLATE_TREE, template_parts};
 use crate::normalize::python_source::ModuleAst;
 use crate::normalize::python_source::ast::{self, Expr, Operator, Stmt};
+use crate::seams::MAX_SOURCE_BYTES;
 
 /// Nested traces one pin check follows before it refuses, as CPython's recursion limit does.
 pub(super) const TRACE_DEPTH: usize = 1_000;

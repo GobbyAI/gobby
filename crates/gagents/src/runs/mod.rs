@@ -29,6 +29,8 @@ pub enum RunReadError {
     Terminal(serde_json::Error),
     /// The run's sessions could not be changed.
     Sessions(DomainError),
+    /// The run's daemon resume successor chain returns to a run it already passed.
+    ResumeChain,
 }
 
 impl fmt::Display for RunReadError {
@@ -43,6 +45,7 @@ impl fmt::Display for RunReadError {
                     "agent_runs.{column} holds a value the run row cannot carry"
                 )
             }
+            Self::ResumeChain => f.write_str("the run's daemon resume successor chain has a cycle"),
         }
     }
 }
@@ -53,7 +56,7 @@ impl std::error::Error for RunReadError {
             Self::Transaction(error) => Some(error),
             Self::Terminal(error) => Some(error),
             Self::Sessions(error) => Some(error),
-            Self::Decode { .. } => None,
+            Self::Decode { .. } | Self::ResumeChain => None,
         }
     }
 }

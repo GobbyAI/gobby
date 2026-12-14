@@ -2349,7 +2349,7 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 256000,
+      "default": 225000,
       "description": "Tool-block threshold for standard and unknown context windows",
       "key": "context_handoff.block_tokens",
       "machineExport": false,
