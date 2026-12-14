@@ -52,7 +52,7 @@ use super::native_driver::PassRunner;
 
 pub use hub_reads::HubObserverReads;
 pub use reads::{
-    ContextConfig, ObserverRead, ObserverReads, Read, SessionRow, TaskLink, TaskRow,
+    ClaimRepair, ContextConfig, ObserverRead, ObserverReads, Read, SessionRow, TaskLink, TaskRow,
     VariableMutator,
 };
 
