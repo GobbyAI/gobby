@@ -1,11 +1,12 @@
 //! Checkout Git contracts at the Projects route-family boundary.
 
 use std::fs;
+use std::path::Path;
 
 use axum::http::{Method, StatusCode};
 use gobby_core::admission::ObjectScope;
 use gobby_core::route_family::RouteFamily;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::attachment_upload::{PROJECT, confined_caller, json_response};
 use super::checkout_reads::{Checkout, REMOTE_PROJECT, get, git, serve};
@@ -13,14 +14,14 @@ use super::checkout_reads::{Checkout, REMOTE_PROJECT, get, git, serve};
 const STATUS: &str = "/api/files/git-status";
 const DIFF: &str = "/api/files/git-diff";
 
-fn commit_fixture(checkout: &Checkout, names: &[&str]) {
-    git(&checkout.local, &["init", "-q", "--initial-branch=fixture"]);
+fn commit_fixture(root: &Path, names: &[&str]) {
+    git(root, &["init", "-q", "--initial-branch=fixture"]);
     for name in names {
-        fs::write(checkout.local.join(name), b"before\n").unwrap();
+        fs::write(root.join(name), b"before\n").unwrap();
     }
-    git(&checkout.local, &["add", "--all"]);
+    git(root, &["add", "--all"]);
     git(
-        &checkout.local,
+        root,
         &[
             "-c",
             "user.name=Fixture",
@@ -41,7 +42,7 @@ async fn status_matches_python() {
         return;
     };
     commit_fixture(
-        &checkout,
+        &checkout.local,
         &["modified.txt", "deleted.txt", "original name.txt"],
     );
     git(
@@ -75,7 +76,10 @@ async fn diff_matches_python() {
     let Some(checkout) = Checkout::new().await else {
         return;
     };
-    commit_fixture(&checkout, &["--note.txt", "note [draft].txt", "note d.txt"]);
+    commit_fixture(
+        &checkout.local,
+        &["--note.txt", "note [draft].txt", "note d.txt"],
+    );
     fs::write(checkout.local.join("--note.txt"), b"option-like value\n").unwrap();
     fs::write(checkout.local.join("note [draft].txt"), b"literal value\n").unwrap();
     fs::write(checkout.local.join("note d.txt"), b"unmatched value\n").unwrap();
@@ -155,4 +159,98 @@ async fn confined_git_selector_mismatch_refuses() {
             )
         );
     }
+}
+
+async fn git_reads(checkout: &Checkout) -> [(StatusCode, Value); 2] {
+    let status = get(&format!("{STATUS}?project_id={PROJECT}"), confined_caller());
+    let diff = get(
+        &format!("{DIFF}?project_id={PROJECT}&path=tracked.txt"),
+        confined_caller(),
+    );
+    [
+        json_response(serve(&checkout.family, status).await).await,
+        json_response(serve(&checkout.family, diff).await).await,
+    ]
+}
+
+fn unavailable_git_reads() -> [(StatusCode, Value); 2] {
+    ["Git status is unavailable", "Git diff is unavailable"]
+        .map(|detail| (StatusCode::SERVICE_UNAVAILABLE, json!({"detail": detail})))
+}
+
+#[tokio::test]
+async fn enclosing_repository_is_not_the_registered_checkout() {
+    let Some(checkout) = Checkout::new().await else {
+        return;
+    };
+    let enclosing = checkout.local.parent().unwrap();
+    commit_fixture(enclosing, &["local/tracked.txt", "enclosing.txt"]);
+    fs::write(checkout.local.join("tracked.txt"), "checkout edit\n").unwrap();
+    fs::write(enclosing.join("enclosing.txt"), "enclosing edit\n").unwrap();
+
+    assert_eq!(git_reads(&checkout).await, unavailable_git_reads());
+}
+
+#[tokio::test]
+async fn redirected_worktree_is_not_the_registered_checkout() {
+    let Some(checkout) = Checkout::new().await else {
+        return;
+    };
+    commit_fixture(&checkout.local, &["tracked.txt"]);
+    let other_root = checkout.local.with_file_name("alternate-worktree");
+    fs::create_dir(&other_root).unwrap();
+    fs::write(other_root.join("tracked.txt"), "alternate edit\n").unwrap();
+    git(
+        &checkout.local,
+        &[
+            "config",
+            "--local",
+            "core.worktree",
+            other_root.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(git_reads(&checkout).await, unavailable_git_reads());
+}
+
+#[tokio::test]
+async fn registered_linked_worktree_serves_its_own_git_data() {
+    let Some(checkout) = Checkout::new().await else {
+        return;
+    };
+    let source = checkout.local.with_file_name("source-worktree");
+    fs::create_dir(&source).unwrap();
+    commit_fixture(&source, &["tracked.txt"]);
+    fs::remove_dir(&checkout.local).unwrap();
+    git(
+        &source,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "linked-fixture",
+            checkout.local.to_str().unwrap(),
+        ],
+    );
+    assert!(checkout.local.join(".git").is_file());
+    fs::write(checkout.local.join("tracked.txt"), "linked edit\n").unwrap();
+
+    let [branch, (status, body)] = git_reads(&checkout).await;
+    assert_eq!(
+        branch,
+        (
+            StatusCode::OK,
+            json!({"branch": "linked-fixture", "files": {"tracked.txt": "M"}})
+        )
+    );
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], "tracked.txt");
+    assert!(
+        body["diff"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line == "+linked edit")
+    );
 }
