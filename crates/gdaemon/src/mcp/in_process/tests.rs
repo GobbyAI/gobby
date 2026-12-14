@@ -992,7 +992,7 @@ async fn dispatch_matches_all_five_callers_and_refuses_absence() {
             .last()
             .and_then(|call| call.caller.clone()),
         Some(ToolCaller::DaemonOwned {
-            launcher: LauncherScope::Unbound
+            launcher: LauncherScope::unbound()
         }),
         "the daemon-owned caller"
     );
@@ -1648,8 +1648,8 @@ async fn only_the_trusted_pipeline_binding_carries_step_provenance() {
 
     // No other state verifies. A missing ancestor cannot be committed: the parent column is a
     // foreign key.
-    let completed = step(db, child, "invoke-tool", "completed").await;
-    let pending = step(db, child, "invoke-tool", "pending").await;
+    let completed = step(db, child, "completed-tool", "completed").await;
+    let pending = step(db, child, "pending-tool", "pending").await;
     let elsewhere = step(db, other, "invoke-tool", "running").await;
     let (foreign_root, foreign_child) = (Uuid::new_v4(), Uuid::new_v4());
     execution(db, foreign_root, None, hub.other_project).await;

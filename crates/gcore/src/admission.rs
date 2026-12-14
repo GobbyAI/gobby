@@ -523,27 +523,23 @@ impl Caller {
         pipeline_execution_id: Option<String>,
     ) -> Self {
         let launcher = match launcher {
-            None | Some(Self::BreakGlass | Self::Internal { .. }) => LauncherScope::Unbound,
+            None | Some(Self::BreakGlass | Self::Internal { .. }) => LauncherScope::unbound(),
             Some(Self::ApiKey { user_id, .. } | Self::Browser { user_id }) => {
-                LauncherScope::Bound {
-                    user_id: Some(user_id.clone()),
-                }
+                LauncherScope::bound(Some(user_id.clone()))
             }
-            Some(Self::BrowserConfined(confinement)) => LauncherScope::Bound {
-                user_id: Some(confinement.user_id.clone()),
-            },
-            Some(Self::Agent(_) | Self::AgentRenewal(_)) => LauncherScope::Bound {
-                user_id: machine_owner_user_id,
-            },
+            Some(Self::BrowserConfined(confinement)) => {
+                LauncherScope::bound(Some(confinement.user_id.clone()))
+            }
+            Some(Self::Agent(_) | Self::AgentRenewal(_)) => {
+                LauncherScope::bound(machine_owner_user_id)
+            }
             // A runtime-grant caller launches as the credential that presented its grant.
             Some(Self::RuntimeGrant(caller)) => match &caller.bearer {
-                grant::GrantBearer::Operator { user_id, .. } => LauncherScope::Bound {
-                    user_id: user_id.clone(),
-                },
-                grant::GrantBearer::BreakGlass => LauncherScope::Unbound,
-                grant::GrantBearer::Agent(_) => LauncherScope::Bound {
-                    user_id: machine_owner_user_id,
-                },
+                grant::GrantBearer::Operator { user_id, .. } => {
+                    LauncherScope::bound(user_id.clone())
+                }
+                grant::GrantBearer::BreakGlass => LauncherScope::unbound(),
+                grant::GrantBearer::Agent(_) => LauncherScope::bound(machine_owner_user_id),
             },
             Some(Self::DaemonOwned { launcher, .. }) => launcher.clone(),
         };

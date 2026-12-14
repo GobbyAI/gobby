@@ -293,8 +293,10 @@ impl DaemonOwnedAuthority {
     /// The authority's wire object.
     pub fn to_wire(&self) -> Json {
         let (bound, user_id) = match &self.launcher {
-            LauncherScope::Unbound => (false, None),
-            LauncherScope::Bound { user_id } => (true, user_id.as_deref()),
+            // The run fact never reaches the wire: a wire that carried it would be a way to
+            // construct one.
+            LauncherScope::Unbound { .. } => (false, None),
+            LauncherScope::Bound { user_id, .. } => (true, user_id.as_deref()),
         };
         json!({
             "class": "daemon_owned",

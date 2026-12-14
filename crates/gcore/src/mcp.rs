@@ -70,33 +70,46 @@ pub enum ToolCaller {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherScope {
     /// No caller scope is bound: no request launched the work, or its caller binds none.
-    Unbound,
+    Unbound {
+        /// The verified run and step the work was invoked from, if any.
+        run_fact: Option<VerifiedRunFact>,
+    },
     /// The launching request bound a caller scope, with this user or with none.
     Bound {
         /// The bound user, or `None` when the scope is bound with no user.
         user_id: Option<String>,
+        /// The verified run and step the work was invoked from, if any.
+        run_fact: Option<VerifiedRunFact>,
     },
 }
 
 impl LauncherScope {
     /// An unbound scope that carries no run fact.
     pub fn unbound() -> Self {
-        Self::Unbound
+        Self::Unbound { run_fact: None }
     }
 
     /// A scope bound with `user_id`, or with no user, that carries no run fact.
     pub fn bound(user_id: Option<String>) -> Self {
-        Self::Bound { user_id }
+        Self::Bound {
+            user_id,
+            run_fact: None,
+        }
     }
 
     /// The verified run fact this launch carries, on either variant.
     pub fn run_fact(&self) -> Option<&VerifiedRunFact> {
-        None
+        match self {
+            Self::Unbound { run_fact } | Self::Bound { run_fact, .. } => run_fact.as_ref(),
+        }
     }
 
     /// This scope carrying `fact`.
     #[must_use]
-    pub fn with_run_fact(self, _fact: VerifiedRunFact) -> Self {
+    pub fn with_run_fact(mut self, fact: VerifiedRunFact) -> Self {
+        match &mut self {
+            Self::Unbound { run_fact } | Self::Bound { run_fact, .. } => *run_fact = Some(fact),
+        }
         self
     }
 }
@@ -140,6 +153,26 @@ pub struct VerifiedRunFact {
 }
 
 impl VerifiedRunFact {
+    /// The fact `admission::verify_run_fact` read; nothing else in the crate calls this.
+    #[cfg(feature = "route-family")]
+    pub(crate) fn new(
+        run_id: String,
+        parent_execution_id: Option<String>,
+        root_execution_id: String,
+        project_id: String,
+        step_row_id: i64,
+        step_id: String,
+    ) -> Self {
+        Self {
+            run_id,
+            parent_execution_id,
+            root_execution_id,
+            project_id,
+            step_row_id,
+            step_id,
+        }
+    }
+
     /// The invoking pipeline execution.
     pub fn run_id(&self) -> &str {
         &self.run_id
