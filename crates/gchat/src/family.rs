@@ -1,9 +1,11 @@
 //! The dormant `/api/chat` history route family.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
+use axum::extract::Request;
 use axum::http::Method;
 use axum::http::request::Parts;
 use axum::routing::any;
@@ -16,6 +18,7 @@ use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_projects::attachments::namespace::AttachmentNamespace;
 use gobby_projects::files_owner::FilesOwner;
 
+use crate::admission::NodeHistoryDelete;
 use crate::routes::{self, HistoryPath};
 
 /// Who answers a project-confined browser caller on the history routes. Python keeps
@@ -60,12 +63,21 @@ pub static CHAT: ChatFamily = ChatFamily {
 };
 
 impl ChatFamily {
+    /// Select the node's history route before the daemon verifies the caller's bearer.
+    pub fn node_history_delete<'a>(
+        &self,
+        peer: IpAddr,
+        request: &'a Request,
+    ) -> Option<NodeHistoryDelete<'a>> {
+        NodeHistoryDelete::candidate(peer, request)
+    }
+
     pub(crate) fn services(&self) -> Option<&Services> {
         self.services.get()
     }
 
-    /// The access the family grants this request; `Python` before the family starts and
-    /// for a DELETE outside local datastore mode, which goes to the files owner.
+    /// The access the family grants this request. DELETE stays with Python if the family
+    /// has yet to start or the datastore mode could not be determined.
     pub(crate) fn access(&self, parts: &Parts) -> Access {
         let Some(services) = self.services() else {
             return Access::Python;

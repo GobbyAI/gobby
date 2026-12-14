@@ -6,8 +6,7 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::header::CONTENT_TYPE;
-use axum::http::request::Parts;
-use axum::http::{HeaderValue, Method, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Uri};
 use gobby_core::bootstrap::DatastoreMode;
 use gobby_core::domain_error::DomainError;
 use gobby_core::domain_error::http::python::internal_500;
@@ -25,7 +24,7 @@ const OWNER_RESPONSE_LIMIT: usize = 1024 * 1024;
 
 /// A history request's decoded conversation ID, for the exact methods and path Python's
 /// `/{conversation_id}/messages` routes serve. `/api/chat/attachments` is never one.
-pub(crate) struct HistoryPath(String);
+pub(crate) struct HistoryPath(pub(crate) String);
 
 impl HistoryPath {
     pub(crate) fn of(method: &Method, path: &str) -> Option<Self> {
@@ -84,7 +83,13 @@ pub(crate) async fn serve(family: &ChatFamily, request: Request) -> Response<Bod
             Err(error) => internal(error),
         }
     } else if services.datastore == Some(DatastoreMode::Remote) {
-        remote_delete(services.files_owner.as_deref(), &parts, &conversation).await
+        remote_delete(
+            services.files_owner.as_deref(),
+            &parts.uri,
+            &parts.headers,
+            &conversation,
+        )
+        .await
     } else {
         let Some(pool) = services.pool.as_ref() else {
             return unavailable();
@@ -112,17 +117,18 @@ pub(crate) async fn serve(family: &ChatFamily, request: Request) -> Response<Bod
     }
 }
 
-async fn remote_delete(
+pub(crate) async fn remote_delete(
     owner: Option<&dyn FilesOwner>,
-    parts: &Parts,
+    uri: &Uri,
+    headers: &HeaderMap,
     conversation: &str,
 ) -> Response<Body> {
     let Some(owner) = owner else {
         return owner_unavailable();
     };
-    let query = form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+    let query = form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
         .collect::<BTreeMap<_, _>>();
-    let mut target = parts.uri.path().to_owned();
+    let mut target = uri.path().to_owned();
     if !query.is_empty() {
         let query = form_urlencoded::Serializer::new(String::new())
             .extend_pairs(query)
@@ -133,7 +139,7 @@ async fn remote_delete(
     let Ok(target) = target.parse() else {
         return owner_unavailable();
     };
-    let response = match forward_history_delete(owner, target, &parts.headers).await {
+    let response = match forward_history_delete(owner, target, headers).await {
         Ok(response) => response,
         Err(HistoryDeleteError::Unavailable) => return owner_unavailable(),
         Err(HistoryDeleteError::RepeatedHop) => {
