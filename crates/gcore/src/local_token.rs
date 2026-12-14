@@ -135,6 +135,21 @@ pub fn authorization_bearer(token: &str) -> String {
     format!("Bearer {token}")
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct DaemonAuthUnavailable;
+
+#[cfg(test)]
+fn daemon_auth_headers_from(
+    _managed_token: Option<String>,
+    _agent_token: Option<String>,
+    _managed_bootstrap_declared: bool,
+    _identity_headers: impl IntoIterator<Item = (&'static str, String)>,
+    _read_startup_key: impl FnOnce() -> Option<String>,
+) -> Result<Vec<(&'static str, String)>, DaemonAuthUnavailable> {
+    Err(DaemonAuthUnavailable)
+}
+
 pub fn apply_bearer_header(request: ureq::Request) -> ureq::Request {
     let token = read_api_key().ok();
     apply_bearer_header_with_token(request, token.as_deref())
@@ -152,6 +167,92 @@ pub fn apply_bearer_header_with_token(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_owner_prefers_the_managed_capability_and_keeps_its_identity() {
+        use std::cell::Cell;
+
+        let startup_read = Cell::new(false);
+        let headers = super::daemon_auth_headers_from(
+            Some("fixture-managed".to_owned()),
+            Some("fixture-agent".to_owned()),
+            true,
+            [("X-Gobby-Session-Id", "fixture-session".to_owned())],
+            || {
+                startup_read.set(true);
+                Some("fixture-machine".to_owned())
+            },
+        )
+        .expect("the managed capability supplies the history owner credential");
+
+        assert_eq!(
+            headers,
+            [
+                ("Authorization", "Bearer fixture-managed".to_owned()),
+                ("X-Gobby-Session-Id", "fixture-session".to_owned()),
+            ],
+        );
+        assert!(!startup_read.get());
+    }
+
+    #[test]
+    fn history_owner_uses_the_agent_token_when_the_envelope_has_none() {
+        let headers = super::daemon_auth_headers_from(
+            None,
+            Some("fixture-agent".to_owned()),
+            true,
+            [("X-Gobby-Session-Id", "fixture-session".to_owned())],
+            || Some("fixture-machine".to_owned()),
+        )
+        .expect("the agent token supplies the history owner credential");
+
+        assert_eq!(
+            headers,
+            [
+                ("Authorization", "Bearer fixture-agent".to_owned()),
+                ("X-Gobby-Session-Id", "fixture-session".to_owned()),
+            ],
+        );
+    }
+
+    #[test]
+    fn history_owner_refuses_missing_managed_credentials_before_reading_the_startup_key() {
+        use std::cell::Cell;
+
+        let startup_read = Cell::new(false);
+        let result = super::daemon_auth_headers_from(None, None, true, [], || {
+            startup_read.set(true);
+            Some("fixture-machine".to_owned())
+        });
+
+        assert!(matches!(result, Err(super::DaemonAuthUnavailable)));
+        assert!(!startup_read.get());
+    }
+
+    #[test]
+    fn history_owner_uses_the_startup_key_without_agent_identity() {
+        let headers = super::daemon_auth_headers_from(
+            None,
+            None,
+            false,
+            [("X-Gobby-Session-Id", "fixture-session".to_owned())],
+            || Some("fixture-machine".to_owned()),
+        )
+        .expect("the startup key is available");
+
+        assert_eq!(
+            headers,
+            [("Authorization", "Bearer fixture-machine".to_owned())]
+        );
+    }
+
+    #[test]
+    fn history_owner_without_a_startup_key_can_send_no_credential() {
+        let headers = super::daemon_auth_headers_from(None, None, false, [], || None)
+            .expect("an unspawned daemon may send no credential");
+
+        assert!(headers.is_empty());
+    }
+
     #[test]
     fn bootstrap_api_key_is_read_fresh() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
