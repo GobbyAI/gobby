@@ -9,12 +9,20 @@ use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::raw_read::{TranscriptReference, TranscriptRoots};
 use gobby_sessions::variables::effective_agent_role;
 use gobby_tasks::detail::read_rule_task;
-use gobby_workflows::condition::HelperError;
+use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
+use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::{
     AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord, SessionRole,
     TaskQueries, TaskRecord,
 };
+use gobby_workflows::condition::{Args, HelperError, HelperFuture};
+use gobby_workflows::engine::PassError;
+use gobby_workflows::engine::compiled::CompiledRuleSource;
+use gobby_workflows::engine::pass::{
+    HelperContext, HelperHost, PassDriver, PassInput, PassOutcome,
+};
 use gobby_workflows::evidence::{EvidenceReadUnavailable, SessionTranscript, TranscriptScope};
+use gobby_workflows::seams::{CheckoutReads, NodeCheckoutBackend};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -186,7 +194,100 @@ impl<'a> HookRuleTaskQueries<'a> {
     }
 }
 
+struct ScopedTaskHelperHost<'a> {
+    delegate: &'a dyn HelperHost,
+    pool: &'a Pool,
+    project: Uuid,
+}
+
+impl HelperHost for ScopedTaskHelperHost<'_> {
+    fn has_function(&self, name: &str) -> bool {
+        self.delegate.has_function(name)
+    }
+
+    fn task_id<'a>(&'a self, reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async move {
+            HookRuleTaskQueries::new(self.pool, ProjectScope::Confined(self.project))
+                .task_id(reference)
+                .await
+        })
+    }
+
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        self.delegate.rule_now()
+    }
+
+    fn call<'a>(
+        &'a self,
+        context: HelperContext<'a>,
+        name: &'a str,
+        args: Args,
+    ) -> HelperFuture<'a> {
+        self.delegate.call(context, name, args)
+    }
+}
+
+/// Evaluate the dormant hook pass with the daemon's task-query boundary.
+pub async fn evaluate_hook_task_pass<S: CompiledRuleSource, B: NodeCheckoutBackend + Send>(
+    pool: &Pool,
+    driver: &PassDriver,
+    source: &S,
+    input: &PassInput<'_>,
+    reads: &mut CheckoutReads<'_, B>,
+    session_queries: Option<&mut (dyn HelperQueries + Send)>,
+) -> Result<PassOutcome, PassError> {
+    let Some(project) = input.project_id else {
+        return driver
+            .evaluate(source, input, reads, session_queries, None)
+            .await;
+    };
+    let host = ScopedTaskHelperHost {
+        delegate: input.host,
+        pool,
+        project,
+    };
+    let input = PassInput {
+        host: &host,
+        ..*input
+    };
+    let mut task_queries = HookRuleTaskQueries::new(pool, ProjectScope::Confined(project));
+    driver
+        .evaluate(
+            source,
+            &input,
+            reads,
+            session_queries,
+            Some(&mut task_queries),
+        )
+        .await
+}
+
 impl TaskQueries for HookRuleTaskQueries<'_> {
+    fn task_id<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let ProjectScope::Confined(project) = self.scope else {
+                return Ok(None);
+            };
+            // Reject malformed UUID candidates before the owner resolver's SQL cast.
+            if !reference.contains('#')
+                && reference.split('-').count() == 5
+                && Uuid::parse_str(reference).is_err()
+            {
+                return Ok(None);
+            }
+            let client = self.pool.get().await.map_err(|_| HelperError::Seam)?;
+            let resolved = resolve_task_reference(&client, reference, &project.to_string())
+                .await
+                .map_err(|_| HelperError::Seam)?;
+            Ok(match resolved {
+                ScopedRefResolution::Found(id) => Some(id),
+                ScopedRefResolution::NotFound
+                | ScopedRefResolution::OutsideProject
+                | ScopedRefResolution::Ambiguous(_) => None,
+            })
+        })
+    }
+
     fn task<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
         Box::pin(async move {
             let project = match self.scope {

@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_read_browser_scope_case",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/92470860-8730-5f04-8a63-5e639059298d/files/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "ef575c99-b6da-553c-81c4-d259f305df18"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_file_read_browser_scope_case.sql"
+    }
+  ],
+  "mask": []
+}

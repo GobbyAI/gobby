@@ -47,7 +47,7 @@ const contentBlockSamples = {
       filename: "notes.txt",
       mime_type: "text/plain",
       size_bytes: 10,
-      content_url: "/api/chat/attachments/att-1/content",
+      content_url: "/api/hub/chat/attachments/att-1/content",
     },
   },
   image: {
@@ -180,9 +180,10 @@ describe("useContinuationRestore content block normalization", () => {
     }
   });
 
-  it("preserves restored document, diff, compaction_summary, and unknown content blocks", () => {
+  it("preserves restored canonical attachment URLs and other structured content blocks", () => {
     const setMessages = vi.fn();
     const blocks = [
+      contentBlockSamples.attachment,
       contentBlockSamples.document,
       contentBlockSamples.diff,
       contentBlockSamples.compaction_summary,

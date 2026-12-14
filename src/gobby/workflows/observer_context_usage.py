@@ -19,7 +19,7 @@ from gobby.storage.hub.operation_deadline import DatabaseOperationDeadlineExceed
 logger = logging.getLogger(__name__)
 
 DEFAULT_WARN_TOKENS = 200_000
-DEFAULT_BLOCK_TOKENS = 256_000
+DEFAULT_BLOCK_TOKENS = 225_000
 DEFAULT_SMALL_WINDOW_TOKENS = 256_000
 DEFAULT_SMALL_WINDOW_WARN_RATIO = 0.50
 DEFAULT_SMALL_WINDOW_BLOCK_RATIO = 0.75

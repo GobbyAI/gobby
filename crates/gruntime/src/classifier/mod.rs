@@ -222,6 +222,11 @@ struct NormalizedSegment {
 /// A wrapper rule in force for one classification, with its command grammar.
 type Rule<'a> = (&'a ValidationCommandWrapper, CommandGrammar);
 
+/// Return the classifier defaults for callers applying project overrides.
+pub fn default_validation_detection_config() -> ValidationDetectionConfig {
+    default_config().clone()
+}
+
 fn default_config() -> &'static ValidationDetectionConfig {
     static CONFIG: OnceLock<ValidationDetectionConfig> = OnceLock::new();
     CONFIG.get_or_init(|| ValidationDetectionConfig {

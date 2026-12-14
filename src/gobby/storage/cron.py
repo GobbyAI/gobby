@@ -24,7 +24,7 @@ from gobby.storage.cron_job_policy import (
 from gobby.storage.cron_models import CronJob
 from gobby.storage.cron_runs import CronRunStorageMixin, is_cron_row_id
 from gobby.storage.cron_schedule import compute_next_run
-from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.hub.protocol import HubDatabase, Transaction
 from gobby.utils.datetime import parse_stored_datetime, resolve_local_timezone, utc_now
 
 logger = logging.getLogger(__name__)
@@ -78,6 +78,14 @@ def _normalize_interval_seconds(schedule_type: str, interval_seconds: int | None
 
 def _escape_like_prefix(prefix: str) -> str:
     return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def cron_handler_is_native_owned(job: CronJob, native_owned_handlers: frozenset[str]) -> bool:
+    """Match the stored handler key used to select a native cron action."""
+    if job.action_type != "handler":
+        return False
+    handler = job.action_config.get("handler")
+    return isinstance(handler, str) and handler in native_owned_handlers
 
 
 class CronJobStorage(CronRunStorageMixin):
@@ -185,6 +193,11 @@ class CronJobStorage(CronRunStorageMixin):
         if not is_cron_row_id(job_id):
             return None
         row = self.db.fetchone("SELECT * FROM cron_jobs WHERE id = %s", (job_id,))
+        return CronJob.from_row(row) if row else None
+
+    def lock_job_for_admission(self, conn: Transaction, job_id: str) -> CronJob | None:
+        """Read the current job and lock its definition until admission commits."""
+        row = conn.execute("SELECT * FROM cron_jobs WHERE id = %s FOR UPDATE", (job_id,)).fetchone()
         return CronJob.from_row(row) if row else None
 
     def get_job_by_name(self, name: str) -> CronJob | None:
@@ -611,7 +624,9 @@ class CronJobStorage(CronRunStorageMixin):
         fields["updated_at"] = utc_now()
         return self._update_job_fields(job_id, fields)
 
-    def normalize_system_job_timezones(self) -> int:
+    def normalize_system_job_timezones(
+        self, *, native_owned_handlers: frozenset[str] = frozenset()
+    ) -> int:
         """Repoint bundled wall-clock schedules at the host zone.
 
         Rows installed before local scheduling still carry ``UTC``, and their
@@ -627,6 +642,8 @@ class CronJobStorage(CronRunStorageMixin):
         )
         for row in rows:
             job = CronJob.from_row(row)
+            if cron_handler_is_native_owned(job, native_owned_handlers):
+                continue
             self.reconcile_system_job_definition(
                 job.id,
                 action_type=job.action_type,

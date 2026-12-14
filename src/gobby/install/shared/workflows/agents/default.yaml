@@ -1,4 +1,4 @@
-version: "2.1.0"
+version: "2.2.0"
 name: default
 # Every permission capability: default carries no runbook limitations. Review paths stay
 # preferred, never required. Behavior capabilities stay off unless named.
@@ -120,6 +120,7 @@ workflows:
       - "tag:plan-directive-policy"
     exclude:
       - "name:unassigned-session-no-task-close"
+      - "name:no-wrapped-validation-command"
   skill_selectors:
     include: []
     # Every context epoch requests gobby:references/memory/overview.md, brevity, then restraint. Other

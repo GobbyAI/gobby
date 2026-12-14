@@ -1,11 +1,12 @@
 //! The agent run domain: the run row, the read that joins a caller's transaction, and the
 //! completion hand-off.
 //!
-//! Dormant. Nothing implements [`RunRowRead`] or [`completion::CompletionDelivery`] yet and
-//! nothing calls them; the agents rows supply the hub implementations and their callers.
+//! [`store::HubRuns`] implements [`RunRowRead`] for the hub. Production callers
+//! will bind it when the run list and detail routes move to Rust.
 
 pub mod completion;
 pub mod row;
+pub mod store;
 
 use std::fmt;
 
@@ -28,6 +29,8 @@ pub enum RunReadError {
     Terminal(serde_json::Error),
     /// The run's sessions could not be changed.
     Sessions(DomainError),
+    /// The run's daemon resume successor chain returns to a run it already passed.
+    ResumeChain,
 }
 
 impl fmt::Display for RunReadError {
@@ -42,6 +45,7 @@ impl fmt::Display for RunReadError {
                     "agent_runs.{column} holds a value the run row cannot carry"
                 )
             }
+            Self::ResumeChain => f.write_str("the run's daemon resume successor chain has a cycle"),
         }
     }
 }
@@ -52,7 +56,7 @@ impl std::error::Error for RunReadError {
             Self::Transaction(error) => Some(error),
             Self::Terminal(error) => Some(error),
             Self::Sessions(error) => Some(error),
-            Self::Decode { .. } => None,
+            Self::Decode { .. } | Self::ResumeChain => None,
         }
     }
 }

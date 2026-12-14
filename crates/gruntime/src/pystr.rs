@@ -21,6 +21,13 @@ pub fn lower(value: &str) -> String {
         .to_string()
 }
 
+/// Python's `unicodedata.normalize("NFC", value)`.
+pub fn nfc(value: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(value)
+        .into_owned()
+}
+
 /// Python's `str.isspace` for one code point: Unicode `White_Space` plus the
 /// information separators U+001C to U+001F, which Python counts as whitespace.
 pub fn isspace(character: char) -> bool {
@@ -209,5 +216,19 @@ mod tests {
             repr("é\u{a0}\u{200b}\u{e000}\u{10ffff}"),
             "'é\\xa0\\u200b\\ue000\\U0010ffff'"
         );
+    }
+
+    #[test]
+    fn nfc_matches_python() {
+        // `unicodedata.normalize("NFC", value)` under CPython 3.14.3.
+        for (value, expected) in [
+            ("cafe\u{301}", "caf\u{e9}"),
+            ("caf\u{e9}", "caf\u{e9}"),
+            ("\u{212b}", "\u{c5}"),
+            ("\u{1100}\u{1161}", "\u{ac00}"),
+            ("a\u{301}\u{316}", "\u{e1}\u{316}"),
+        ] {
+            assert_eq!(super::nfc(value), expected, "{value:?}");
+        }
     }
 }

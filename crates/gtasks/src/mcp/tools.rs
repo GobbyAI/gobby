@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::descriptors::*;
+use super::evidence::evidence_task;
 use super::listing::{self, compact_page, compact_rows, discovery_payload};
 use super::{Arguments, pool_failure, raised, read_tool, recorded, scope};
 use crate::detail;
@@ -34,6 +35,7 @@ recorded!(ListReadyTasks, LIST_READY_TASKS_SCHEMA);
 recorded!(ListBlockedTasks, LIST_BLOCKED_TASKS_SCHEMA);
 recorded!(SuggestNextTask, SUGGEST_NEXT_TASK_SCHEMA);
 recorded!(GetTaskDiff, GET_TASK_DIFF_SCHEMA);
+recorded!(ListAttestations, LIST_ATTESTATIONS_SCHEMA);
 
 pub(super) fn crud(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
     vec![
@@ -138,6 +140,43 @@ pub(super) fn commits(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
         GET_TASK_DIFF_BRIEF,
         get_task_diff,
     )]
+}
+
+pub(super) fn attestations(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![read_tool::<ListAttestations, _, _>(
+        pool,
+        "list_attestations",
+        LIST_ATTESTATIONS_DESCRIPTION,
+        LIST_ATTESTATIONS_BRIEF,
+        list_attestations,
+    )]
+}
+
+async fn list_attestations(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<ListAttestations>,
+) -> Result<Value, ToolError> {
+    let client = pool.get().await.map_err(pool_failure)?;
+    let reference = arguments.str("task_id").unwrap_or_default();
+    let task_id = match evidence_task(&client, &context, reference).await? {
+        Ok(task_id) => task_id,
+        Err(error) => return Ok(json!({"error": error})),
+    };
+    let mut attestations = detail::attestations(&client, &task_id)
+        .await
+        .map_err(raised)?;
+    for record in &mut attestations {
+        // Python's JSON serialization spells the UTC offset of a timestamp as `Z`.
+        if let Some(timestamp) = record.get_mut("created_at")
+            && let Some(utc) = timestamp
+                .as_str()
+                .and_then(|text| text.strip_suffix("+00:00"))
+        {
+            *timestamp = Value::String(format!("{utc}Z"));
+        }
+    }
+    Ok(json!({"attestations": attestations}))
 }
 
 /// The refusal of a listing: Python's `{"error", "tasks": [], "count": 0}`.

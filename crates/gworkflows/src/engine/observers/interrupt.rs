@@ -2,9 +2,10 @@
 //! provider transcript (sessions/transcript_interrupt.py:23-197).
 
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use super::ObserverResult;
-use super::reads::{ObserverReads, Read};
+use super::reads::{ObserverRead, ObserverReads, ReadDeadline};
 use super::values::{Scratch, byte_lines, json_object};
 use crate::event::{HookEvent, HookEventType, SessionSource};
 
@@ -19,6 +20,7 @@ pub(super) async fn observe(
     reads: &dyn ObserverReads,
     event: &HookEvent,
     variables: &Map<String, Value>,
+    session_id: Uuid,
 ) -> ObserverResult {
     // turn_interrupt_observer.py:12-18, 29-30.
     if !matches!(
@@ -27,9 +29,10 @@ pub(super) async fn observe(
     ) {
         return ObserverResult::Unchanged;
     }
-    let interrupted = match turn_interrupt_initiated(reads, event).await {
-        Some(interrupted) => interrupted,
-        None => return ObserverResult::Failed,
+    let interrupted = match turn_interrupt_initiated(reads, event, session_id).await {
+        Ok(Some(interrupted)) => interrupted,
+        Ok(None) => return ObserverResult::Failed,
+        Err(ReadDeadline) => return ObserverResult::Deadline,
     };
     let mut scratch = Scratch::new(variables);
     scratch.set(INTERRUPT_VARIABLE, interrupted);
@@ -39,39 +42,51 @@ pub(super) async fn observe(
 /// `turn_interrupt_initiated(event.source, data.get("transcript_path"))`
 /// (transcript_interrupt.py:186-197). `None` is Python's uncaught `Path(non_str)` TypeError,
 /// which the dispatcher records as an observer failure.
-async fn turn_interrupt_initiated(reads: &dyn ObserverReads, event: &HookEvent) -> Option<bool> {
+async fn turn_interrupt_initiated(
+    reads: &dyn ObserverReads,
+    event: &HookEvent,
+    session_id: Uuid,
+) -> Result<Option<bool>, ReadDeadline> {
     let codex = match event.source {
         SessionSource::Claude => false,
         SessionSource::Codex => true,
-        _ => return Some(false),
+        _ => return Ok(Some(false)),
     };
     let records = match event.data.get("transcript_path") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::String(path)) => tail_records(reads, path).await,
-        Some(_) => return None,
+        Some(Value::String(path)) => tail_records(reads, session_id, path).await?,
+        Some(_) => return Ok(None),
     };
-    Some(if codex {
+    Ok(Some(if codex {
         codex_turn_interrupt_initiated(&records)
     } else {
         claude_turn_interrupt_initiated(&records)
-    })
+    }))
 }
 
 /// `_tail_records` (transcript_interrupt.py:23-50). The tail bound and the partial-first-line
 /// drop belong to the reader; a failed or absent read is no records.
-async fn tail_records(reads: &dyn ObserverReads, path: &str) -> Vec<Map<String, Value>> {
+async fn tail_records(
+    reads: &dyn ObserverReads,
+    session_id: Uuid,
+    path: &str,
+) -> Result<Vec<Map<String, Value>>, ReadDeadline> {
     if path
         .trim_matches(crate::normalize::pyre::py_isspace)
         .is_empty()
     {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    match reads.transcript(path, Some(TRANSCRIPT_TAIL_BYTES)).await {
-        Read::Available(text) => byte_lines(&text)
+    match reads
+        .transcript(session_id, path, Some(TRANSCRIPT_TAIL_BYTES))
+        .await
+    {
+        ObserverRead::Available(text) => Ok(byte_lines(&text)
             .into_iter()
             .filter_map(json_object)
-            .collect(),
-        Read::Missing | Read::Unavailable => Vec::new(),
+            .collect()),
+        ObserverRead::Missing | ObserverRead::Unavailable => Ok(Vec::new()),
+        ObserverRead::Deadline => Err(ReadDeadline),
     }
 }
 

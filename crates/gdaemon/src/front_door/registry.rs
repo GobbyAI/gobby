@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use gobby_agents::CHECKOUTS;
 use gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS};
+use gobby_chat::CHAT;
 use gobby_codeindex::CodeIndexFamily;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{FamilyContext, lifecycle::ActivationEntry};
@@ -59,6 +60,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &AI_EMBEDDING_SWITCH,
     &AUTH,
     &AdminLifecycleFamily,
+    &CHAT,
     &CHECKOUTS,
     &CRON,
     &CodeIndexFamily::new(|state: &FrontDoorState| state.context.as_ref()),

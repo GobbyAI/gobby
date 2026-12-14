@@ -3,9 +3,9 @@
 //! [`MirrorError::SeamUnavailable`].
 //!
 //! Each op keeps Python's call shape: `CommunicationsManager.mirror_session_message`,
-//! `retry_transcript_deliveries` and `transcript_mirror_start_offset`
-//! (communications/manager.py:256-261,339-363), and `hold_transcript_message`
-//! (communications/transcript_order.py:18).
+//! `retry_transcript_deliveries`, `transcript_mirror_start_offset` and
+//! `get_transcript_delivery` (communications/manager.py:252-261,339-363), and
+//! `hold_transcript_message` (communications/transcript_order.py:18).
 
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -45,6 +45,15 @@ pub trait TranscriptMirror: Send + Sync {
         content: &'a str,
         metadata: &'a Map<String, Value>,
     ) -> Effect<'a, ()>;
+
+    /// Whether the reply already has its delivery row: `get_transcript_delivery`
+    /// (communications/manager.py:252), keyed by `transcript_delivery_id`
+    /// (communications/outbound.py:32).
+    fn get_transcript_delivery<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+    ) -> Effect<'a, bool>;
 }
 
 /// The seam before an owner binds it.
@@ -81,6 +90,14 @@ impl TranscriptMirror for Unbound {
         _content: &'a str,
         _metadata: &'a Map<String, Value>,
     ) -> Effect<'a, ()> {
+        unavailable()
+    }
+
+    fn get_transcript_delivery<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _message_id: &'a str,
+    ) -> Effect<'a, bool> {
         unavailable()
     }
 }
