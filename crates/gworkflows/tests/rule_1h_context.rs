@@ -32,6 +32,8 @@ mod monolith_dispatch;
 mod path_dispatch;
 #[path = "support/projected_definition_pins.rs"]
 mod projected_definition_pins;
+#[path = "support/remote_fetch_dispatch.rs"]
+mod remote_fetch_dispatch;
 #[path = "support/session_dispatch.rs"]
 mod session_dispatch;
 #[path = "support/task_dispatch.rs"]
