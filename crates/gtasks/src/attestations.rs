@@ -62,13 +62,20 @@ async fn persist_attestation(
     Ok(())
 }
 
+async fn attestation_history(
+    _tx: &Transaction<'_>,
+    _task_id: &str,
+) -> Result<Vec<Value>, crate::detail::ReadError> {
+    Ok(Vec::new())
+}
+
 mod tests {
     use anyhow::Result;
     use chrono::{DateTime, SecondsFormat, Utc};
     use serde_json::{Map, Value, json};
     use uuid::Uuid;
 
-    use super::{AttestationRow, persist_attestation};
+    use super::{AttestationRow, attestation_history, persist_attestation};
     use crate::commits::test_support::{ROOT, with_database};
 
     fn attestation() -> Result<AttestationRow<'static>> {
@@ -219,6 +226,22 @@ mod tests {
                 after.try_get::<_, DateTime<Utc>>(0)?,
                 before.try_get::<_, DateTime<Utc>>(0)?
             );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn attestation_history_sees_records_in_the_task_transaction() -> Result<()> {
+        with_database(async |mut client| {
+            let evidence = attestation()?;
+            let tx = client.transaction().await?;
+            assert!(attestation_history(&tx, ROOT).await?.is_empty());
+
+            persist_attestation(&tx, &evidence).await?;
+            assert_eq!(attestation_history(&tx, ROOT).await?, vec![evidence.body]);
+
+            tx.rollback().await?;
+            assert!(crate::detail::attestations(&client, ROOT).await?.is_empty());
             Ok(())
         })
     }
