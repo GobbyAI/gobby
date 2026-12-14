@@ -2,8 +2,8 @@
 //! hand-off default).
 //!
 //! It keeps each handed-off run in memory and, from one task, calls the worker op that
-//! delivers it, then rereads the run's `completion_subscribers` rows. Dormant: nothing
-//! constructs it in production; serve composition owes its binding.
+//! delivers it, then rereads the run's `completion_subscribers` rows. Serve builds it for a
+//! worker the Rust runner serves and stops it after the runtime owner ends.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -107,12 +107,13 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
 /// Builds the deliverer for serve, puts its handle in the families' extensions as
 /// `Arc<dyn CompletionDelivery>`, and returns its stop.
 pub fn serve_completion<C: WorkerChannel + Send + 'static>(
-    _extensions: &mut Extensions,
+    extensions: &mut Extensions,
     ops: WorkerOps<C>,
     pending: PendingRead,
     progress: RecoveryProgress,
 ) -> DeliveryStop {
-    let (_delivery, stop) = completion_delivery(ops, pending, progress);
+    let (delivery, stop) = completion_delivery(ops, pending, progress);
+    extensions.insert(delivery);
     stop
 }
 

@@ -473,6 +473,11 @@ where
             extensions.insert(progress.clone());
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
+        let delivery = recovery.as_ref().map(|(_, progress)| {
+            let pending = crate::completion_delivery::hub_pending(Arc::clone(&pool));
+            let (ops, progress) = (supervisor.worker_ops(), progress.clone());
+            crate::completion_delivery::serve_completion(&mut extensions, ops, pending, progress)
+        });
         // The admin lifecycle claim is live only when the families see Rust mode here.
         extensions.insert(runner);
         let bin =
@@ -668,6 +673,7 @@ where
             terminals,
             home: home.to_owned(),
             started,
+            delivery,
         };
         let doors = Doors {
             listeners,
