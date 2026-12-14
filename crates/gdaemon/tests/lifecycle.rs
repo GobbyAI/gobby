@@ -132,6 +132,17 @@ impl TestDb {
         script: &str,
         tune: impl FnOnce(&mut BackendConfig),
     ) -> Result<BackendSupervisor> {
+        self.supervisor_for_mode(home, script, RunnerMode::Python, tune)
+            .await
+    }
+
+    async fn supervisor_for_mode(
+        &self,
+        home: &Path,
+        script: &str,
+        mode: RunnerMode,
+        tune: impl FnOnce(&mut BackendConfig),
+    ) -> Result<BackendSupervisor> {
         let mut lease = self.lease("supervisor")?;
         ensure!(lease.try_acquire().await?, "fixture must hold lease");
         let claim = claim_pid_file(&home.join("gobby.pid"), Role::Daemon)?
@@ -152,7 +163,7 @@ impl TestDb {
             Some(Arc::new(NamedLock::new(lease))),
             claim,
             config,
-            RunnerMode::Python,
+            mode,
         ))
     }
 }
@@ -263,7 +274,7 @@ async fn start_refusal_is_not_respawned() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
         let script = "import os,pathlib,sys; p=pathlib.Path(os.environ['GOBBY_HOME'])/'starts'; p.write_text(p.read_text()+'x' if p.exists() else 'x'); print('schema mismatch',file=sys.stderr); sys.exit(78)";
-        let mut supervisor = db.supervisor(home.path(), script).await?;
+        let mut supervisor = db.supervisor_for_mode(home.path(), script, RunnerMode::Rust, |_| {}).await?;
         let (_shutdown, rx) = watch::channel(false);
         assert_eq!(timeout(Duration::from_secs(10), supervisor.run(rx.clone())).await??,
             SupervisorExit::Refused);
@@ -323,7 +334,7 @@ async fn refused_daemon_releases_lease_to_standby() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
         let mut supervisor = db
-            .supervisor(home.path(), "import sys; sys.exit(78)")
+            .supervisor_for_mode(home.path(), "import sys; sys.exit(78)", RunnerMode::Rust, |_| {})
             .await?;
         let mut standby = db.lease("standby")?;
         assert!(!standby.try_acquire().await?);
@@ -343,7 +354,7 @@ async fn refused_daemon_releases_lease_to_standby() -> Result<()> {
         let argv=serde_json::to_string(&["uv","run","--no-sync","python","-c",script])?;
         let mut config=backend_config(healthy_home.path(), &argv)?;
         config.drain_timeout=Duration::from_millis(100);
-        let mut healthy=BackendSupervisor::with_runner(Some(Arc::new(NamedLock::new(standby))),claim,config,RunnerMode::Python);
+        let mut healthy=BackendSupervisor::with_runner(Some(Arc::new(NamedLock::new(standby))),claim,config,RunnerMode::Rust);
         let (stop,stop_rx)=watch::channel(false);
         let task=tokio::spawn(async move {healthy.run(stop_rx).await});
         let _abort=AbortOnDrop(task.abort_handle());
@@ -393,7 +404,9 @@ if n<3: raise SystemExit(1)
 (pathlib.Path(os.environ['GOBBY_HOME'])/'stable').write_text('ready')
 open(int(os.environ['GOBBY_SUPERVISOR_FD']),'rb').read()
 "#;
-        let mut supervisor = db.supervisor(home.path(), script).await?;
+        let mut supervisor = db
+            .supervisor_for_mode(home.path(), script, RunnerMode::Rust, |_| {})
+            .await?;
         let mut state = supervisor.subscribe();
         let (tx, rx) = watch::channel(false);
         let task = tokio::spawn(async move {
