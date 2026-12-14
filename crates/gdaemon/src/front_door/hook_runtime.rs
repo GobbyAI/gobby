@@ -1,0 +1,4 @@
+//! The daemon's composition of the native hook runtime (HOOK-3 plan pairs 16-17). It stays
+//! dormant: serve.rs binds none of it until the joint switch leaves Proxy.
+
+pub mod policy;

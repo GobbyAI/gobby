@@ -134,6 +134,9 @@ mod hook_execution;
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
+#[path = "hooks_policy.rs"]
+mod hooks_policy;
+
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
 

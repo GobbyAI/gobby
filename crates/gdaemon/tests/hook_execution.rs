@@ -66,32 +66,32 @@ use crate::hooks_ingress::{
     Home, PEER, delivery, hook_post, live_post, observe, scripted_door, session_post,
 };
 
-const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
+pub(crate) const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
 const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
-const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
+pub(crate) const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
 const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
-const SESSION: &str = "11111111-2222-4333-8444-555555555555";
+pub(crate) const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 const DROID_SESSION: &str = "44444444-5555-4666-8777-888888888888";
-const EXTERNAL: &str = "claude-external-1";
+pub(crate) const EXTERNAL: &str = "claude-external-1";
 const DENY_REASON: &str = "blocked by a synthetic rule";
 const ENVELOPE: &str = "n-1767225600000-door";
 const LIVE: &str = "33333333-4444-4555-8666-777777777777";
 
 /// One migrated run database, a hub home, and a project checkout on the hub's disk.
-struct Hub {
+pub(crate) struct Hub {
     _home: tempfile::TempDir,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     _project: tempfile::TempDir,
-    project_dir: String,
-    database: RunDatabase,
-    pool: Arc<Pool>,
+    pub(crate) project_dir: String,
+    pub(crate) database: RunDatabase,
+    pub(crate) pool: Arc<Pool>,
     /// The transcript service whose permits bound every blocking read.
-    transcripts: TranscriptHost,
+    pub(crate) transcripts: TranscriptHost,
 }
 
 impl Hub {
-    fn new(hub_machine: Option<&str>) -> Result<Self> {
+    pub(crate) fn new(hub_machine: Option<&str>) -> Result<Self> {
         let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
         ensure!(
@@ -140,7 +140,7 @@ impl Hub {
         })
     }
 
-    fn session(
+    pub(crate) fn session(
         &self,
         id: &str,
         external_id: &str,
@@ -533,7 +533,7 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
 }
 
 /// One admitted delivery from `scope`, carrying `header` as its session header.
-struct Delivery {
+pub(crate) struct Delivery {
     source: &'static str,
     hook_type: &'static str,
     scope: EpochScope,
@@ -547,7 +547,7 @@ struct Delivery {
 }
 
 impl Delivery {
-    fn claude(hook_type: &'static str, scope: EpochScope, input: Value) -> Self {
+    pub(crate) fn claude(hook_type: &'static str, scope: EpochScope, input: Value) -> Self {
         Self {
             source: "claude",
             hook_type,
@@ -562,7 +562,7 @@ impl Delivery {
         }
     }
 
-    fn header(mut self, header: &str) -> Self {
+    pub(crate) fn header(mut self, header: &str) -> Self {
         self.header = Some(header.to_owned());
         self
     }
@@ -579,7 +579,7 @@ impl Delivery {
         self
     }
 
-    fn admitted(&self) -> AdmittedDelivery {
+    pub(crate) fn admitted(&self) -> AdmittedDelivery {
         AdmittedDelivery {
             envelope: Envelope {
                 hook_type: self.hook_type.to_owned(),
@@ -615,7 +615,7 @@ fn node() -> Result<EpochScope> {
     Ok(EpochScope::Remote(Uuid::parse_str(NODE)?))
 }
 
-fn run(
+pub(crate) fn run(
     binding: &HookExecution,
     delivery: &Delivery,
 ) -> Result<Result<AdapterOutcome, AdapterExecutionError>> {
@@ -626,7 +626,7 @@ fn run(
 }
 
 /// Claude's own rendering of `response` for a before-tool hook.
-fn claude_render(response: HookResponse) -> Map<String, Value> {
+pub(crate) fn claude_render(response: HookResponse) -> Map<String, Value> {
     claude_render_for("pre-tool-use", response)
 }
 
@@ -641,7 +641,7 @@ fn claude_render_for(hook_type: &str, response: HookResponse) -> Map<String, Val
         .unwrap_or_default()
 }
 
-fn uuid(id: &str) -> Result<Uuid> {
+pub(crate) fn uuid(id: &str) -> Result<Uuid> {
     Ok(Uuid::parse_str(id)?)
 }
 
@@ -3787,13 +3787,13 @@ type Registration = (Uuid, String, String, Option<String>);
 type Answer = fn() -> Result<bool, CheckoutRegistrationError>;
 
 /// A recording writer: every registration it is handed, and one fixed answer.
-struct Checkouts {
+pub(crate) struct Checkouts {
     seen: Mutex<Vec<Registration>>,
     answer: Answer,
 }
 
 impl Checkouts {
-    fn new(answer: Answer) -> Arc<Self> {
+    pub(crate) fn new(answer: Answer) -> Arc<Self> {
         Arc::new(Self {
             seen: Mutex::new(Vec::new()),
             answer,
@@ -3826,7 +3826,7 @@ impl CwdMarkerCheckoutPort for Checkouts {
     }
 }
 
-fn admitted() -> Result<bool, CheckoutRegistrationError> {
+pub(crate) fn admitted() -> Result<bool, CheckoutRegistrationError> {
     Ok(true)
 }
 
