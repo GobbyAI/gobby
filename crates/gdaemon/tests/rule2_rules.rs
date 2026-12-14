@@ -1264,15 +1264,21 @@ async fn invalid_rule(enabled: bool) -> Result<Fixture> {
 
 #[tokio::test]
 async fn invalid_rule_can_be_disabled() -> Result<()> {
-    assert_invalid_rule_can_be_disabled(DETAIL).await
+    let after = disable_invalid_rule(DETAIL).await?;
+    assert_eq!(after["rules"][0]["enabled"], false);
+    assert_eq!(after["rules"][0]["enabled_pinned"], true);
+    Ok(())
 }
 
 #[tokio::test]
 async fn invalid_rule_can_be_toggled_off() -> Result<()> {
-    assert_invalid_rule_can_be_disabled(TOGGLE).await
+    let after = disable_invalid_rule(TOGGLE).await?;
+    assert_eq!(after["rules"][0]["enabled"], false);
+    assert_eq!(after["rules"][0]["enabled_pinned"], true);
+    Ok(())
 }
 
-async fn assert_invalid_rule_can_be_disabled(uri: &str) -> Result<()> {
+async fn disable_invalid_rule(uri: &str) -> Result<Value> {
     let fixture = invalid_rule(true).await?;
     let mut revisions = fixture.watch_revisions().await?;
     let before = stored(&fixture).await?;
@@ -1281,8 +1287,6 @@ async fn assert_invalid_rule_can_be_disabled(uri: &str) -> Result<()> {
         .await?;
     status(&reply, 200, uri);
     let after = stored(&fixture).await?;
-    assert_eq!(after["rules"][0]["enabled"], false);
-    assert_eq!(after["rules"][0]["enabled_pinned"], true);
     assert_eq!(
         after["rules"][0]["definition_json"],
         before["rules"][0]["definition_json"]
@@ -1299,7 +1303,7 @@ async fn assert_invalid_rule_can_be_disabled(uri: &str) -> Result<()> {
         revisions.through_fence().await?,
         [format!("rules:{}", after["revision"])]
     );
-    Ok(())
+    Ok(after)
 }
 
 #[tokio::test]
