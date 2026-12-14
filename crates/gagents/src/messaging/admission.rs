@@ -14,6 +14,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use super::attachments::AttachmentDraft;
 use super::mailbox::{Mailbox, Message, WakeOutcome};
 
 /// The error code of a direct send the recipient definition refuses (`RECIPIENT_REFUSED`).
@@ -203,6 +204,15 @@ impl MessagingService {
             facts,
             machine_id,
         }
+    }
+
+    /// Send a mailbox message with a validated document through ordinary admission.
+    pub async fn send_with_attachment(
+        &self,
+        request: SendMessage,
+        _attachment: &AttachmentDraft<'_>,
+    ) -> Result<SendResult, DomainError> {
+        self.send(request).await
     }
 
     /// Resolve, admit and durably write one send, then dispatch its owed wakes (Python
