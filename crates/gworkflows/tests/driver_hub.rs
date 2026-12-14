@@ -1,5 +1,7 @@
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
+#[path = "driver_hub/observer_projections.rs"]
+mod observer_projections;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
 mod support;
