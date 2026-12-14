@@ -143,6 +143,8 @@ pub mod vite_process;
 #[cfg(feature = "webhook-transport")]
 pub mod webhook_transport;
 
+pub mod windows_path;
+
 #[cfg(test)]
 pub(crate) mod test_http;
 #[cfg(test)]
