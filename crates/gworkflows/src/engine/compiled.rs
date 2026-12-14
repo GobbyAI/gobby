@@ -62,7 +62,7 @@ pub struct HubRuleSource {
 }
 
 impl HubRuleSource {
-    pub fn new(pool: Pool) -> Self {
+    pub fn new(pool: Arc<Pool>) -> Self {
         Self {
             rows: RuleRepository::new(pool),
         }

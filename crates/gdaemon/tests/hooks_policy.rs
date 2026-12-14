@@ -31,6 +31,7 @@ use gobby_workflows::engine::observers::{
     ContextConfig, ObserverReads, Read, SessionRow, TaskLink, TaskRow, VariableMutator,
 };
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -158,7 +159,7 @@ fn seed_rules(hub: &Hub) -> Result<()> {
         admin.execute(
             "INSERT INTO rule_definitions
                  (id, name, priority, definition_json, enabled, tags, project_id)
-             VALUES (gen_random_uuid(), $1, $2, $3::text::jsonb, true, '[]'::jsonb,
+             VALUES (gen_random_uuid(), $1, $2, $3::text::jsonb, true, '[\"default\"]'::jsonb,
                  $4::text::uuid)",
             &[&name, &priority, &body.to_string(), &PROJECT],
         )?;
@@ -183,7 +184,13 @@ fn context(
     worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
 ) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
-    extensions.insert(rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams()));
+    let pass = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    assert_eq!(
+        pass.tool_classes,
+        ToolClassPolicy::default(),
+        "no tool class source is bound yet"
+    );
+    extensions.insert(pass);
     extensions.insert(hub.transcripts.clone());
     extensions.insert(CwdMarkerCheckouts(Checkouts::new(admitted)));
     let calls = Arc::clone(worker);

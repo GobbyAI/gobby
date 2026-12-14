@@ -26,8 +26,8 @@ use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, DroidSessionsRoot,
-    GrokSessionsRoot, HookExecution, HookStatusSink, ReceiptStore, RulePass,
-    UnboundCheckoutBackend, project_error, session_codex_observations,
+    GrokSessionsRoot, HookExecution, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
+    session_codex_observations,
 };
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -443,7 +443,6 @@ fn codex_port(built: &Built) -> CodexObservationsPort {
 struct Parts<D = Recorder> {
     pool: bool,
     pass: Option<Arc<D>>,
-    sink: bool,
     codex: Option<CodexObservationsPort>,
     projects: Option<ClaudeProjectsRoot>,
     grok_sessions: Option<GrokSessionsRoot>,
@@ -460,7 +459,6 @@ impl<D> Parts<D> {
         Self {
             pool: true,
             pass: Some(Arc::clone(pass)),
-            sink: true,
             codex: None,
             projects: None,
             grok_sessions: None,
@@ -488,9 +486,6 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
             driver,
             tool_classes: ToolClassPolicy::default(),
         });
-    }
-    if parts.sink {
-        extensions.insert(HookStatusSink(Arc::new(|_| {})));
     }
     if let Some(port) = parts.codex {
         extensions.insert(port);
@@ -3355,7 +3350,6 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
     let parts = Parts::<Recorder> {
         pool: true,
         pass: None,
-        sink: true,
         codex: None,
         projects: None,
         grok_sessions: None,
@@ -3373,24 +3367,6 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
     );
     let outcome = run(&binding(&hub, parts), &delivery)?;
     assert_eq!(outcome, unavailable("no rule pass is bound"));
-    Ok(())
-}
-
-#[test]
-fn a_missing_session_status_sink_is_unavailable() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
-    let pass = Recorder::new(allow);
-    let parts = Parts {
-        sink: false,
-        ..Parts::with(&pass)
-    };
-    let delivery = Delivery::claude(
-        "pre-tool-use",
-        EpochScope::Local,
-        hub_tool_call(&hub.project_dir),
-    );
-    let outcome = run(&binding(&hub, parts), &delivery)?;
-    assert_eq!(outcome, unavailable("no session status sink is bound"));
     Ok(())
 }
 

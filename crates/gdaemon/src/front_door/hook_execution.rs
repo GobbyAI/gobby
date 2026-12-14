@@ -43,7 +43,6 @@ use gobby_ingress::project::{
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
-use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_workflows::engine::driver::{
@@ -59,6 +58,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
+use super::hook_runtime::policy::status_sink;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
 use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
 
@@ -72,9 +72,6 @@ pub struct RulePass {
     pub driver: Arc<dyn RuleDriver>,
     pub tool_classes: ToolClassPolicy,
 }
-
-/// Where the session reads report status effects.
-pub struct HookStatusSink(pub StatusSink);
 
 /// Builds the Codex observations for one delivery from its admitted scope, this hub's
 /// machine id, its checked session row and the active configuration's read limits. Without
@@ -219,13 +216,12 @@ impl HookExecution {
             .context
             .extension::<RulePass>()
             .ok_or_else(|| unavailable("no rule pass is bound"))?;
-        let sink = self
-            .context
-            .extension::<HookStatusSink>()
-            .ok_or_else(|| unavailable("no session status sink is bound"))?;
         let pool = self
             .context
             .serve_pool()
+            .ok_or_else(|| unavailable("no hub database pool is bound"))?;
+        // The session family's own sink; it exists exactly when the pool does.
+        let sink = status_sink(&self.context)
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
         let hub = read_machine_id_from_home(self.context.home())
             .ok()
@@ -251,7 +247,7 @@ impl HookExecution {
             }
             _ => None,
         };
-        let rows = HookRows::new(&pool, &sink.0, None, hub);
+        let rows = HookRows::new(&pool, &sink, None, hub);
         let admitted_machine = match scope {
             EpochScope::Local => hub,
             EpochScope::Remote(machine) => machine,

@@ -53,7 +53,7 @@ fn tags_column_reaches_the_stored_row() {
     drop(client);
     let pool = fixture_pool(run.url());
     let rows = fixture_runtime().block_on(async {
-        RuleRepository::new(pool)
+        RuleRepository::new(std::sync::Arc::new(pool))
             .load(&[RuleTriggerEvent::TurnEnd], None)
             .await
             .expect("global scope")
@@ -251,7 +251,7 @@ fn source_column_reaches_the_stored_row() {
     drop(client);
     let pool = fixture_pool(run.url());
     let rows = fixture_runtime().block_on(async {
-        RuleRepository::new(pool)
+        RuleRepository::new(std::sync::Arc::new(pool))
             .load(&[RuleTriggerEvent::TurnEnd], None)
             .await
             .expect("global scope")
@@ -345,7 +345,7 @@ fn malformed_tags_read_like_python_rows() {
     drop(client);
     let pool = fixture_pool(run.url());
     let rows = fixture_runtime().block_on(async {
-        RuleRepository::new(pool)
+        RuleRepository::new(std::sync::Arc::new(pool))
             .load(&[RuleTriggerEvent::TurnEnd], None)
             .await
             .expect("global scope")
