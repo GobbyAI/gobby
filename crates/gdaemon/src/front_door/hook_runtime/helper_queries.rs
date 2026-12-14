@@ -1,7 +1,6 @@
 //! The reads one hook rule pass gives its condition helpers: the hub's session reads paired
 //! with the caller's definition reads. It stays dormant: no pass binds it yet.
 
-use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, InvalidDefinition, MessageRecord,
     QueryFuture, SessionQueries, SessionRecord, SessionRole,
@@ -10,10 +9,11 @@ use serde_json::{Map, Value};
 
 use crate::hook_rule_queries::HookRuleSessionQueries;
 
-/// Session and definition reads for one pass.
+/// Session and definition reads for one pass. Each answer is its reader's, failures included,
+/// so a read neither serves stays unavailable.
 pub struct HookRuleHelperQueries<'a> {
-    _sessions: HookRuleSessionQueries<'a>,
-    _definitions: Box<dyn AgentDefinitions + Send>,
+    sessions: HookRuleSessionQueries<'a>,
+    definitions: Box<dyn AgentDefinitions + Send>,
 }
 
 impl<'a> HookRuleHelperQueries<'a> {
@@ -22,8 +22,8 @@ impl<'a> HookRuleHelperQueries<'a> {
         definitions: Box<dyn AgentDefinitions + Send>,
     ) -> Self {
         Self {
-            _sessions: sessions,
-            _definitions: definitions,
+            sessions,
+            definitions,
         }
     }
 }
@@ -31,81 +31,81 @@ impl<'a> HookRuleHelperQueries<'a> {
 impl SessionQueries for HookRuleHelperQueries<'_> {
     fn session<'a>(
         &'a mut self,
-        _: &'a str,
-        _: Option<&'a str>,
+        reference: &'a str,
+        project_id: Option<&'a str>,
     ) -> QueryFuture<'a, Option<SessionRecord>> {
-        unavailable()
+        self.sessions.session(reference, project_id)
     }
 
-    fn has_pending_messages<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
-        unavailable()
+    fn has_pending_messages<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        self.sessions.has_pending_messages(session_id)
     }
 
-    fn has_pending_stop_signal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
-        unavailable()
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        self.sessions.has_pending_stop_signal(session_id)
     }
 
-    fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
-        unavailable()
+    fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64> {
+        self.sessions.pending_message_count(session_id)
     }
 
-    fn role<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, SessionRole> {
-        unavailable()
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
+        self.sessions.role(session_id)
     }
 
-    fn live_terminal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
-        unavailable()
+    fn live_terminal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<String>> {
+        self.sessions.live_terminal(session_id)
     }
 
-    fn composer<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, String> {
-        unavailable()
+    fn composer<'a>(&'a mut self, terminal_id: &'a str) -> QueryFuture<'a, String> {
+        self.sessions.composer(terminal_id)
     }
 
-    fn agent_run<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
-        unavailable()
+    fn agent_run<'a>(&'a mut self, run_id: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
+        self.sessions.agent_run(run_id)
     }
 
-    fn message<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
-        unavailable()
+    fn message<'a>(&'a mut self, message_id: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
+        self.sessions.message(message_id)
     }
 
     fn project_context<'a>(
         &'a mut self,
-        _: &'a str,
+        path: &'a str,
     ) -> QueryFuture<'a, Option<Map<String, Value>>> {
-        unavailable()
+        self.sessions.project_context(path)
     }
 
-    fn assigned_run_checkout<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
-        unavailable()
+    fn assigned_run_checkout<'a>(
+        &'a mut self,
+        session_id: &'a str,
+    ) -> QueryFuture<'a, Option<String>> {
+        self.sessions.assigned_run_checkout(session_id)
     }
 
     fn predecessor_folder_readable<'a>(
         &'a mut self,
-        _: &'a str,
-        _: &'a str,
+        session_id: &'a str,
+        folder: &'a str,
     ) -> QueryFuture<'a, bool> {
-        unavailable()
+        self.sessions
+            .predecessor_folder_readable(session_id, folder)
     }
 }
 
 impl AgentDefinitions for HookRuleHelperQueries<'_> {
     fn session_definition<'a>(
         &'a mut self,
-        _: &'a str,
+        session_id: &'a str,
     ) -> QueryFuture<'a, Option<DefinitionRecord>> {
-        unavailable()
+        self.definitions.session_definition(session_id)
     }
 
     fn named_definition<'a>(
         &'a mut self,
-        _: &'a str,
-        _: Option<&'a str>,
+        name: &'a str,
+        project_id: Option<&'a str>,
     ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
-        unavailable()
+        self.definitions.named_definition(name, project_id)
     }
-}
-
-fn unavailable<'a, T>() -> QueryFuture<'a, T> {
-    Box::pin(async { Err(HelperError::UnavailableReader) })
 }
