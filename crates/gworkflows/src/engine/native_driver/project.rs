@@ -5,7 +5,8 @@ use gobby_core::postgres_pool::Pool;
 use gobby_tasks::git::CHECKOUT_FREE_PROJECT_IDS;
 use uuid::Uuid;
 
-use super::{DriverError, ProjectRecord, statement_error};
+use super::hub_store::statement_error;
+use super::{DriverError, ProjectRecord};
 
 /// The read by id ignores `deleted_at`, as Python's does.
 const READ_PROJECT: &str = "SELECT projects.name, project_checkouts.root_path FROM projects \
