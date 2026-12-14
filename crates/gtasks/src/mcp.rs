@@ -175,6 +175,19 @@ pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
     ]
 }
 
+/// Dormant task evidence reads for explicit composition.
+pub fn attestation_fragment(pool: Arc<Pool>) -> Fragment {
+    Fragment {
+        slot: Slot::TasksAttestations,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: |_| Vec::new(),
+        }),
+    }
+}
+
 /// One server contribution whose tools run over `pool`.
 struct Reads {
     server: &'static str,
