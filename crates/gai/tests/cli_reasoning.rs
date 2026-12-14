@@ -276,8 +276,10 @@ async fn agy_without_model_adds_no_model_flag() {
     assert!(!record.argv.iter().any(|arg| arg == "--model"));
 }
 
-/// A non-zero exit carries the CLI's own message as Python does: stripped stderr, else
-/// stripped stdout (_text_generation_adapters.py:221-226 and, for Droid, :696-701).
+/// A non-zero exit is a failure naming the CLI and its exit code. Python appends the CLI's own
+/// stripped stderr, else stdout (_text_generation_adapters.py:221-226 and, for Droid,
+/// :696-701); the port keeps that output internal, since a child can print any credential it
+/// holds (docs/port/record.md, debt:AI-1B). The failure text is never printed here.
 async fn assert_exit_message(fixture: &Fixture, provider: &str, model: &str, expected: &str) {
     let result = fixture
         .service
@@ -290,7 +292,7 @@ async fn assert_exit_message(fixture: &Fixture, provider: &str, model: &str, exp
         .await;
     assert!(
         matches!(&result, Err(gobby_ai::llm::GenerationError::Failed(message)) if message == expected),
-        "{provider}: {result:?}"
+        "{provider}: the exit failure differs"
     );
 }
 
@@ -301,13 +303,13 @@ async fn agy_cli_refusal_surfaces_as_generation_error() {
         &fixture,
         "agy",
         "gemini-3.7-flash",
-        "Antigravity CLI failed with exit code 2: Synthetic model refused.",
+        "Antigravity CLI failed with exit code 2",
     )
     .await;
 }
 
 #[tokio::test]
-async fn grok_exit_message_prefers_stderr_over_stdout() {
+async fn grok_exit_message_omits_stderr_and_stdout() {
     let fixture = Fixture::new(
         "grok",
         "launch *\nstdout Synthetic progress.\nstderr Synthetic grok refusal.\nexit 3\n",
@@ -316,25 +318,25 @@ async fn grok_exit_message_prefers_stderr_over_stdout() {
         &fixture,
         "grok",
         "grok-4",
-        "Grok CLI failed with exit code 3: Synthetic grok refusal.",
+        "Grok CLI failed with exit code 3",
     )
     .await;
 }
 
 #[tokio::test]
-async fn grok_exit_without_output_ends_with_empty_message() {
+async fn grok_exit_without_output_names_the_cli_and_exit_code() {
     let fixture = Fixture::new("grok", "launch *\nexit 3\n");
     assert_exit_message(
         &fixture,
         "grok",
         "grok-4",
-        "Grok CLI failed with exit code 3: ",
+        "Grok CLI failed with exit code 3",
     )
     .await;
 }
 
 #[tokio::test]
-async fn codex_exit_message_falls_back_to_stdout() {
+async fn codex_exit_message_omits_stdout() {
     let fixture = Fixture::new(
         "codex",
         "launch *\nread-stdin\nstdout Synthetic codex refusal.\nexit 4\n",
@@ -343,7 +345,7 @@ async fn codex_exit_message_falls_back_to_stdout() {
         &fixture,
         "codex",
         "gpt-5",
-        "Codex CLI failed with exit code 4: Synthetic codex refusal.",
+        "Codex CLI failed with exit code 4",
     )
     .await;
 }
@@ -358,7 +360,7 @@ async fn droid_exit_message_uses_droid_exec_form() {
         &fixture,
         "droid",
         "claude-sonnet-4-6",
-        "Droid exec failed with exit code 5: Synthetic droid refusal.",
+        "Droid exec failed with exit code 5",
     )
     .await;
 }
@@ -366,14 +368,15 @@ async fn droid_exit_message_uses_droid_exec_form() {
 #[tokio::test]
 async fn droid_auth_exit_message_follows_factory_key_environment() {
     // The service reads the test process's FACTORY_API_KEY, so the expected text follows it:
-    // Python appends the hint exactly when the key is absent or empty (:699-700).
+    // Python appends the hint to an auth-looking exit exactly when the key is absent or empty
+    // (:699-700).
     const HINT: &str = "Droid ran in an isolated temporary home; set FACTORY_API_KEY for headless \
                         auth without reusing your real Droid session state.";
     let hint_due = std::env::var_os("FACTORY_API_KEY").is_none_or(|key| key.is_empty());
     let expected = if hint_due {
-        format!("Droid exec failed with exit code 1: Error: 401 Unauthorized {HINT}")
+        format!("Droid exec failed with exit code 1. {HINT}")
     } else {
-        "Droid exec failed with exit code 1: Error: 401 Unauthorized".to_owned()
+        "Droid exec failed with exit code 1".to_owned()
     };
     let fixture = Fixture::new(
         "droid",
@@ -383,9 +386,10 @@ async fn droid_auth_exit_message_follows_factory_key_environment() {
 }
 
 /// Not in Python: the endpoint key is the one credential Gobby places in a child's environment,
-/// so its value never reaches the exit message (docs/port/record.md, debt:AI-1B). The CLI
-/// writes the generated key twice on `stream`, then exits 1.
-async fn assert_endpoint_exit_redacts_key(stream: &str) {
+/// and the child's output, which here carries it, never reaches the exit message
+/// (docs/port/record.md, debt:AI-1B). The CLI writes the generated key twice on `stream`, then
+/// exits 1.
+async fn assert_endpoint_exit_omits_key(stream: &str) {
     const ENDPOINT: &str = "synthetic-endpoint";
     let key = format!("synthetic-endpoint-credential-{}", std::process::id());
     let prefix = format!("ai.generation.endpoints.{ENDPOINT}");
@@ -403,19 +407,19 @@ async fn assert_endpoint_exit_redacts_key(stream: &str) {
         &fixture,
         &format!("endpoint:{ENDPOINT}"),
         "synthetic-endpoint-model",
-        "Codex CLI failed with exit code 1: rejected [REDACTED], then [REDACTED] again",
+        "Codex CLI failed with exit code 1",
     )
     .await;
 }
 
 #[tokio::test]
-async fn codex_responses_endpoint_exit_message_redacts_endpoint_key_on_stderr() {
-    assert_endpoint_exit_redacts_key("stderr").await;
+async fn codex_responses_endpoint_exit_message_omits_endpoint_key_on_stderr() {
+    assert_endpoint_exit_omits_key("stderr").await;
 }
 
 #[tokio::test]
-async fn codex_responses_endpoint_exit_message_redacts_endpoint_key_on_stdout_fallback() {
-    assert_endpoint_exit_redacts_key("stdout").await;
+async fn codex_responses_endpoint_exit_message_omits_endpoint_key_on_stdout() {
+    assert_endpoint_exit_omits_key("stdout").await;
 }
 
 fn droid_effort_request(effort: &str) -> TextGenerationRequest {

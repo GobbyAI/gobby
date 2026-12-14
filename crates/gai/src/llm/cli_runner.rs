@@ -203,15 +203,20 @@ async fn generate_once(
                     "droid" => Some("Droid exec"),
                     _ => None,
                 };
+                // The child's own output stays internal: it can carry any credential the child
+                // holds, so the caller sees the label, the exit code and, for Droid, the hint.
                 let text = match label {
                     Some(label) => {
-                        let key = endpoint.as_ref().map(|endpoint| endpoint.key.as_str());
-                        let mut message = exit_message(&capture.stderr, &capture.stdout, key);
-                        if provider == "droid" {
-                            let factory_key = std::env::var_os("FACTORY_API_KEY");
-                            message = droid_auth_hint(message, factory_key.as_deref());
+                        if provider == "droid"
+                            && droid_auth_hint_due(
+                                &child_output(&capture.stderr, &capture.stdout),
+                                std::env::var_os("FACTORY_API_KEY").as_deref(),
+                            )
+                        {
+                            format!("{label} failed with exit code {code}. {DROID_AUTH_HINT}")
+                        } else {
+                            format!("{label} failed with exit code {code}")
                         }
-                        format!("{label} failed with exit code {code}: {message}")
                     }
                     None => format!("{provider} CLI failed with exit code {code}"),
                 };
@@ -312,27 +317,37 @@ fn prepare_real(
 }
 
 /// Python's `stderr.strip() or stdout.strip()`, each decoded with `errors="replace"`
-/// (_text_generation_adapters.py:221-226, :696-701). Not in Python: the endpoint key, the one
-/// credential Gobby places in a child's environment, is replaced with `[REDACTED]` here, where
-/// the message is built (docs/port/record.md, debt:AI-1B).
-fn exit_message(stderr: &[u8], stdout: &[u8], key: Option<&str>) -> String {
+/// (_text_generation_adapters.py:221-226, :696-701). Python publishes it in the exit message;
+/// the port reads it only to choose the Droid hint, because a child can print any credential it
+/// holds (docs/port/record.md, debt:AI-1B).
+fn child_output(stderr: &[u8], stdout: &[u8]) -> String {
     let decoded = |bytes: &[u8]| strip(&String::from_utf8_lossy(bytes)).to_owned();
-    let mut message = decoded(stderr);
-    if message.is_empty() {
-        message = decoded(stdout);
-    }
-    match key.filter(|key| !key.is_empty()) {
-        Some(key) => message.replace(key, "[REDACTED]"),
-        None => message,
+    let output = decoded(stderr);
+    if output.is_empty() {
+        decoded(stdout)
+    } else {
+        output
     }
 }
 
+/// `_DROID_AUTH_ERROR_HINT` (_text_generation_adapters.py:71-74).
+const DROID_AUTH_HINT: &str = "Droid ran in an isolated temporary home; set FACTORY_API_KEY for \
+                               headless auth without reusing your real Droid session state.";
+
 /// Python's Droid exit (_text_generation_adapters.py:693-701): an auth-looking message gains
 /// the isolated-home hint when the daemon's FACTORY_API_KEY is absent or empty.
+#[cfg(test)]
 fn droid_auth_hint(message: String, factory_key: Option<&std::ffi::OsStr>) -> String {
-    /// `_DROID_AUTH_ERROR_HINT` (:71-74).
-    const HINT: &str = "Droid ran in an isolated temporary home; set FACTORY_API_KEY for headless \
-                        auth without reusing your real Droid session state.";
+    if droid_auth_hint_due(&message, factory_key) {
+        format!("{message} {DROID_AUTH_HINT}")
+    } else {
+        message
+    }
+}
+
+/// Whether the Droid hint is due: the child's output looks like an auth failure and the
+/// daemon's FACTORY_API_KEY is absent or empty.
+fn droid_auth_hint_due(output: &str, factory_key: Option<&std::ffi::OsStr>) -> bool {
     /// `_is_droid_auth_error` markers (:623-640), in Python's order.
     const MARKERS: [&str; 11] = [
         "api key",
@@ -348,14 +363,10 @@ fn droid_auth_hint(message: String, factory_key: Option<&std::ffi::OsStr>) -> St
         "403",
     ];
     if factory_key.is_some_and(|key| !key.is_empty()) {
-        return message;
+        return false;
     }
-    let normalized = lower(&message).replace('-', " ");
-    if MARKERS.iter().any(|marker| normalized.contains(marker)) {
-        format!("{message} {HINT}")
-    } else {
-        message
-    }
+    let normalized = lower(output).replace('-', " ");
+    MARKERS.iter().any(|marker| normalized.contains(marker))
 }
 
 #[cfg(test)]
