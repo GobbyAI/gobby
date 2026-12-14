@@ -1,4 +1,6 @@
 mod embedding;
+#[cfg(feature = "ai")]
+mod embedding_budget;
 mod lifecycle;
 mod prune;
 mod qdrant;
