@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use axum::response::Response;
 use gobby_ai::providers::health::{ProviderHealth, WebChatHealth};
 use gobby_ai::providers::usage::{
     Clock, ComponentState, Instant, QuotaComponent, QuotaObservation, SupportRecord,
@@ -44,18 +45,23 @@ impl WebChatHealth for UsageRouteHealth {
     }
 }
 
-async fn usage_route_body(ai: Arc<AiState>, path: &str) -> Value {
-    let family = ProvidersFamily::with_services(Arc::new(UsageRouteHealth), ai);
-    let mut router = <ProvidersFamily as RouteFamily<()>>::router(&family);
+async fn usage_route_response(family: &ProvidersFamily, path: &str) -> (bool, Response) {
+    let mut router = <ProvidersFamily as RouteFamily<()>>::router(family);
     let request = Request::get(path)
         .body(Body::empty())
         .expect("usage request");
     let (parts, body) = request.into_parts();
-    let claimed = <ProvidersFamily as RouteFamily<()>>::claims(&family, &parts);
+    let claimed = <ProvidersFamily as RouteFamily<()>>::claims(family, &parts);
     let response = router
         .call(Request::from_parts(parts, body))
         .await
         .expect("usage response");
+    (claimed, response)
+}
+
+async fn usage_route_body(ai: Arc<AiState>, path: &str) -> Value {
+    let family = ProvidersFamily::with_services(Arc::new(UsageRouteHealth), ai);
+    let (claimed, response) = usage_route_response(&family, path).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -66,6 +72,114 @@ async fn usage_route_body(ai: Arc<AiState>, path: &str) -> Value {
         .await
         .expect("usage response bytes");
     serde_json::from_slice(&bytes).expect("usage response JSON")
+}
+
+async fn assert_generic_usage_error((claimed, response): (bool, Response)) {
+    assert!(claimed, "native family claims this usage request");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("usage error bytes");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).ok(),
+        Some(json!({
+            "status": "error",
+            "message": "Internal server error",
+            "error_logged": true,
+        })),
+        "generic usage error JSON",
+    );
+}
+
+#[tokio::test]
+async fn usage_route_invalid_provider_keeps_python_generic_500() {
+    let ai = state_with_store(json!({}), Arc::new(FixtureHost::default()), None);
+    let family = ProvidersFamily::with_services(Arc::new(UsageRouteHealth), ai);
+    for path in ["/api/providers/%20/usage", "/api/providers/%1C/usage"] {
+        assert_generic_usage_error(usage_route_response(&family, path).await).await;
+    }
+}
+
+#[cfg(feature = "test-seams")]
+#[tokio::test]
+async fn usage_contention_keeps_python_generic_500() {
+    let Some(database) = tokio::task::spawn_blocking(|| {
+        let database = isolated_database()?;
+        let mut client = connect_readwrite_without_grant(database.url())
+            .expect("isolated contention seed connection");
+        client
+            .batch_execute(SEED)
+            .expect("seed the fixture machine");
+        // Make each compare-and-set affect zero rows, while counting the attempts.
+        client
+            .batch_execute(
+                "CREATE SEQUENCE usage_route_write_attempts;
+                 CREATE FUNCTION skip_usage_route_write() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                   PERFORM nextval('usage_route_write_attempts');
+                   RETURN NULL;
+                 END;
+                 $$;
+                 CREATE TRIGGER skip_usage_route_write BEFORE INSERT
+                 ON provider_capacity_snapshots FOR EACH ROW
+                 EXECUTE FUNCTION skip_usage_route_write();",
+            )
+            .expect("install isolated zero-row write fixture");
+        Some(database)
+    })
+    .await
+    .expect("usage contention seed task") else {
+        return;
+    };
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-ai-usage-contention-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("build the isolated contention pool"),
+    );
+    let clock = Arc::new(StepClock(Mutex::new(instant("2026-01-01T00:00:00+00:00"))));
+    let reporter = Arc::new(ScriptedReporter {
+        provider: "agy".into(),
+        clock,
+        calls: AtomicUsize::new(0),
+        readings: vec![json!({"windows": [{"label": "daily", "used": 100.0}]})],
+    });
+    let sink = Arc::new(RecordingSink {
+        pool: Arc::clone(&pool),
+        delivered: Mutex::default(),
+    });
+    let usage = Arc::new(
+        UsageService::new(Arc::clone(&pool), MACHINE_ID)
+            .with_reporter("agy", reporter.clone())
+            .with_alert_sink(sink.clone()),
+    );
+    let ai = state_with_store(json!({}), Arc::new(FixtureHost::default()), None);
+    let family =
+        ProvidersFamily::with_test_usage_service(Arc::new(UsageRouteHealth), ai, usage.clone());
+    let response = usage_route_response(&family, "/api/providers/agy/usage").await;
+    assert_eq!(reporter.calls.load(Ordering::SeqCst), 1);
+    usage.alerts_delivered().await;
+    assert!(sink.delivered.lock().unwrap().is_empty());
+    let row = pool
+        .get()
+        .await
+        .expect("read contention fixture outcome")
+        .query_one(
+            "SELECT last_value, (SELECT count(*) FROM provider_capacity_snapshots)
+             FROM usage_route_write_attempts",
+            &[],
+        )
+        .await
+        .expect("read contention attempt and row counts");
+    assert_eq!(row.get::<_, i64>(0), 5, "five total write attempts");
+    assert_eq!(row.get::<_, i64>(1), 0, "no persisted write");
+    assert_generic_usage_error(response).await;
 }
 
 #[tokio::test]

@@ -58,6 +58,22 @@ impl ProvidersFamily {
             services: Some(ProvidersServices { health, ai, usage }),
         }
     }
+
+    /// Mount the normal family with an isolated usage reporter and store fixture.
+    #[cfg(feature = "test-seams")]
+    pub fn with_test_usage_service(
+        health: Arc<dyn WebChatHealth>,
+        ai: Arc<AiState>,
+        usage: Arc<UsageService>,
+    ) -> Self {
+        Self {
+            services: Some(ProvidersServices {
+                health,
+                ai,
+                usage: Some(usage),
+            }),
+        }
+    }
 }
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProvidersFamily {
