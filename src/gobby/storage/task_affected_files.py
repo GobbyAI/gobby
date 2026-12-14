@@ -94,6 +94,9 @@ class TaskAffectedFileManager:
     ) -> list[TaskAffectedFile]:
         """Replace prospective scope with manual declarations, preserving observed evidence."""
         with self.db.transaction() as conn:
+            # Serialize concurrent replacements on the task row so one batch's delete
+            # cannot interleave with another's inserts.
+            conn.execute("SELECT id FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
             conn.execute(
                 """
                 DELETE FROM task_affected_files

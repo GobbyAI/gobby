@@ -215,6 +215,20 @@ pub(super) async fn lock_by_ref(
 }
 
 #[cfg(feature = "test-support")]
+pub(super) async fn delete_locked(txn: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    let sql = format!(
+        "UPDATE {TABLE}
+         SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+         WHERE id = $1::text::uuid AND deleted_at IS NULL"
+    );
+    if txn.execute(&sql, &[&id]).await? == 0 {
+        return Err(StoreError::NotFound);
+    }
+    touch_revision_in_pool(txn, "variables").await?;
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
 pub(super) async fn replace(
     txn: &Transaction<'_>,
     name: &str,

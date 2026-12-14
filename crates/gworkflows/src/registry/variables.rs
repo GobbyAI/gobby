@@ -149,6 +149,38 @@ pub mod test_support {
         reply(update(pool, selector, body).await, selector)
     }
 
+    /// Exercise toggle before binding the HTTP route.
+    pub async fn toggle_variable(pool: &Pool, selector: &str) -> (u16, Value) {
+        let result = pool
+            .transaction(None, async |txn| {
+                let row = variable_store::lock_by_ref(txn, selector).await?;
+                let update = VariableUpdate {
+                    enabled: Some(Some(!row.enabled)),
+                    ..VariableUpdate::default()
+                };
+                Ok(variable_store::update_locked(txn, &row.id, &update).await?)
+            })
+            .await;
+        reply(result, selector)
+    }
+
+    /// Exercise soft delete before binding the HTTP route.
+    pub async fn delete_variable(pool: &Pool, selector: &str) -> (u16, Value) {
+        let result = pool
+            .transaction(None, async |txn| {
+                let row = variable_store::lock_by_ref(txn, selector).await?;
+                variable_store::delete_locked(txn, &row.id).await
+            })
+            .await;
+        match result {
+            Ok(()) => (200, json!({"status": "success", "deleted": true})),
+            Err(error) => {
+                let (status, detail) = Failure::from(error).detail(selector);
+                (status, json!({"detail": detail}))
+            }
+        }
+    }
+
     /// Exercise template restore before binding the HTTP route.
     pub async fn restore_variable(
         pool: &Pool,
