@@ -8499,6 +8499,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **D78, dormant managed-resume finalization (#26028).** The daemon adapter reads through `RunRowRead` and sends matching provisional handoffs to the existing Python worker finalizer with a five-second deadline. The worker operation carries only the original run, successor run, and child session IDs and serves until AG-WAIT takes over. The concrete AG-2 reader and live composition remain owed. The car `10de54741d21b859de3a20cab336267b50724ac2` landed through `0b9d5d3859c8bc7d724276970ba99ba6965c5160`. Orders 2112 and 2139 confirmed the expected failures before the fix. Orders 2145 and 2153 passed the focused Rust and Python tests, covering provisional-run eligibility, worker failures, the deadline, and the exact worker registration. The existing global op-table assertion failed as forecast in order 2153. AG-2 owns that repair, including adding `finalize_resume_handoff` when its car includes D78.
 
+- **Grok plan directive before R6 activation (#26028).** HOOK-2 will stage the exact rendered directive in an additive `plan_directive` field on the pending component. Flush will read `plan_mode` and `plan_skill_directive_delivered` to remove stale or duplicate tagged fragments and their staged delivery flag while preserving other context and receipt effects.
+  Before activation, the existing Python flush must drain legacy rows that still carry the staged flag without `plan_directive`. The R6 activation pair must verify that zero such rows remain. Coordinator rulings `24c774fa`, `75fdc7c2`, and `11a85ffa`.
+
 <!-- gport:end found:HOOK-2 -->
 
 ### HOOK-3
