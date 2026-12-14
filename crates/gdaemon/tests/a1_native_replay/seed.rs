@@ -14,6 +14,7 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_core::api_key_format;
+use gobby_core::config::{exact_key_default, public_config_schema};
 use rand::RngCore as _;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -110,6 +111,56 @@ fn active_values() -> Value {
         "voice.openai_compatible_audio": [],
         "voice.stt_enabled": false,
     })
+}
+
+/// Publishes the public defaults and the recorder's startup patch for the cases that read
+/// the complete config projection or the configured approval list.
+async fn seed_config_reads(db: &Client, home: &Path) -> Result<(), String> {
+    let schema = public_config_schema();
+    let properties = schema["properties"]
+        .as_object()
+        .ok_or("missing public config schema properties")?;
+    let mut values: BTreeMap<_, _> = properties
+        .keys()
+        .filter_map(|key| exact_key_default(key).map(|value| (key.clone(), value.clone())))
+        .collect();
+    // The e2e startup patch and QUIET_RUN_CONFIG are written in one revision by
+    // recorder_daemon_v3.seed_runtime_config. Use a run-local socket directory.
+    let overrides = BTreeMap::from([
+        ("test_mode", json!(true)),
+        ("memory.dream.enabled", json!(false)),
+        ("gobby-tasks.expansion.enabled", json!(false)),
+        ("gobby-tasks.validation.enabled", json!(false)),
+        ("code_index.enabled", json!(false)),
+        ("bin_freshness.enabled", json!(false)),
+        ("provider_capabilities.refresh_enabled", json!(false)),
+        ("terminal_host.socket_dir", json!(home.join("g012"))),
+        (
+            "session_lifecycle.expire_check_interval_minutes",
+            json!(1440),
+        ),
+        ("terminal_host.health_interval_seconds", json!(86_400.0)),
+        ("databases.qdrant.url", json!(VECTORS_URL)),
+    ]);
+    values.extend(
+        overrides
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone())),
+    );
+    let state = json!({
+        "desired_values": values,
+        "active_values": values,
+        "desired_overrides": overrides,
+    });
+    let token = gobby_core::grant::deployment_token(home);
+    db.execute(
+        "UPDATE config_active_state SET state = state || $2::text::jsonb \
+         WHERE deployment_token = $1",
+        &[&token, &state.to_string()],
+    )
+    .await
+    .map_err(sql_error("publish the recorder config read inputs"))?;
+    Ok(())
 }
 
 /// Seeds the run: the home's machine identity, bootstrap and break-glass file, and in the run
@@ -232,6 +283,9 @@ pub(super) async fn seed_case(
     name: &str,
     steps: &[Value],
 ) -> Result<Seeded, String> {
+    if matches!(name, "a1_config_tool_approvals_ok" | "a1_config_values_ok") {
+        seed_config_reads(db, home).await?;
+    }
     let project_id = case_project_id(name);
     let mut seeded = Seeded {
         project_id: project_id.clone(),
