@@ -2767,6 +2767,7 @@ async fn job_runs_only_when_native_and_single_owner() {
 
     static SESSIONS: NamedFamily = NamedFamily("sessions");
     let home = lease_home("datastore_mode: local\nhub: true\n");
+    let family = construct::family(home.path(), false, None);
     for backend in [
         RouteBackend::Proxy,
         RouteBackend::Compare,
@@ -2776,8 +2777,14 @@ async fn job_runs_only_when_native_and_single_owner() {
             family: &SESSIONS,
             backend,
         }]);
-        let (registry, deps) =
-            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            Some(&family),
+            false,
+        );
         assert!(deps.hub, "read the hub bootstrap");
         assert_session_expiry_bindings(
             &registry,
@@ -2806,11 +2813,28 @@ async fn sessions_expiry_binds_on_hub_and_standalone_not_node() {
         .expect("read the isolated bootstrap")
         .expect("the bootstrap exists");
         assert_eq!(configured.mode, mode);
-        let (registry, deps) =
-            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        let family = construct::family(home.path(), false, None);
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            None,
+            Some(&family),
+            false,
+        );
         assert_eq!(deps.hub, expected_hub, "admission for {mode:?}");
         assert_session_expiry_bindings(&registry, expected_hub, &format!("{mode:?}"));
     }
+}
+
+#[tokio::test]
+async fn sessions_expiry_stays_unbound_without_family_context() {
+    let home = lease_home("datastore_mode: local\nhub: true\n");
+    let families = BTreeSet::from(["sessions"]);
+    let (registry, deps) =
+        super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+    assert!(deps.hub, "read the hub bootstrap");
+    assert_session_expiry_bindings(&registry, false, "no family context");
 }
 
 /// Whether the daemon's own lease under `mode` is a hub, and whether it binds the credential
