@@ -1,7 +1,7 @@
 //! Storage for task evidence. Admission and tool registration are separate from persistence.
 
 use chrono::{DateTime, Utc};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 
@@ -14,14 +14,29 @@ struct AttestationRow<'a> {
 }
 
 impl AttestationRow<'_> {
+    /// Append the storage metadata to the already validated submission fields.
     fn prepare_body(
         &mut self,
-        submission: Map<String, Value>,
-        _sequence: i64,
-        _agent_definition: &str,
-        _agent_definition_hash: &str,
-        _agent_capabilities: &[String],
+        mut submission: Map<String, Value>,
+        sequence: i64,
+        agent_definition: &str,
+        agent_definition_hash: &str,
+        agent_capabilities: &[String],
     ) {
+        let created_at = crate::model::isoformat(self.recorded_at).replace("+00:00", "Z");
+        submission.extend([
+            ("id".to_owned(), json!(self.id.to_string())),
+            ("task_id".to_owned(), json!(self.task_id.to_string())),
+            ("sequence".to_owned(), json!(sequence)),
+            ("session_id".to_owned(), json!(self.session_id)),
+            ("agent_definition".to_owned(), json!(agent_definition)),
+            (
+                "agent_definition_hash".to_owned(),
+                json!(agent_definition_hash),
+            ),
+            ("agent_capabilities".to_owned(), json!(agent_capabilities)),
+            ("created_at".to_owned(), json!(created_at)),
+        ]);
         self.body = Value::Object(submission);
     }
 }
