@@ -309,6 +309,9 @@ def test_op_table_at_this_head() -> None:
         "recipient_policy",
         "capture_terminal",
         "write_terminal",
+        # The native completion deliverer's two delivery ops.
+        "agents.deliver_existing_terminal_run",
+        "agents.deliver_composed_terminal_run",
     }
 
 

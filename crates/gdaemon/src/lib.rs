@@ -5,6 +5,7 @@
 pub mod admin_lifecycle;
 pub mod auth_family;
 mod casefold;
+pub mod completion_delivery;
 pub mod cron_runtime;
 pub mod family_start;
 pub mod front_door;
