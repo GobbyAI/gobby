@@ -38,6 +38,7 @@ mod operator;
 pub mod owner;
 pub mod ports;
 pub mod processor;
+mod processor_effects;
 mod processor_transcripts;
 mod processor_usage;
 pub mod progress;
