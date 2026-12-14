@@ -49,6 +49,16 @@ mod tests;
 const MAIN_CHECKOUT_GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_FINGERPRINT_READ_LIMIT: usize = 8 * 1024 * 1024;
 
+#[cfg(test)]
+type StopConfirmation = dyn for<'a> Fn(
+        &'a str,
+        &'a str,
+        Duration,
+    )
+        -> BoxFut<'a, Result<Map<String, Value>, gobby_ai::llm::generation::GenerationError>>
+    + Send
+    + Sync;
+
 /// Fact reads bound to one admitted hook delivery.
 pub struct HookFactReads<B> {
     pool: Arc<Pool>,
@@ -59,6 +69,8 @@ pub struct HookFactReads<B> {
     deadline: Instant,
     open_node: Arc<dyn Fn() -> B + Send + Sync>,
     stop_evidence: Option<Arc<StopEvidence>>,
+    #[cfg(test)]
+    stop_confirmation: Option<Box<StopConfirmation>>,
 }
 
 impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
@@ -81,6 +93,8 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             deadline,
             open_node: Arc::new(open_node),
             stop_evidence: None,
+            #[cfg(test)]
+            stop_confirmation: None,
         }
     }
 
@@ -720,6 +734,8 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
         _message: &'a str,
         _user_prompt: &'a str,
     ) -> BoxFut<'a, Read<bool>> {
+        #[cfg(test)]
+        let _ = &self.stop_confirmation;
         Box::pin(async { Read::Unavailable })
     }
 
