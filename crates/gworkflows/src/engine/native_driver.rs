@@ -193,6 +193,15 @@ pub trait DriverStore: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Apply clean-ledger releases (commit_guard.py:731-754): every owner is tried, and the
+    /// first store error is answered after the last.
+    fn release_clean_ledger<'a>(
+        &'a self,
+        _releases: &'a [CleanLedgerRelease],
+    ) -> BoxFut<'a, Result<(), ReleaseError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
     fn merge<'a>(
         &'a self,
@@ -573,6 +582,13 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             PassProject::GlobalOnly => Box::pin(async { Ok(None) }),
             PassProject::Project(id) => self.driver.store.target_task_commit_presence(id, task),
         }
+    }
+
+    fn release_clean_ledger<'a>(
+        &'a mut self,
+        releases: &'a [CleanLedgerRelease],
+    ) -> BoxFut<'a, Result<(), ReleaseError>> {
+        self.driver.store.release_clean_ledger(releases)
     }
 
     fn refused(
