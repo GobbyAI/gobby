@@ -12,8 +12,8 @@
 //! persisted, which fails closed: the action reads as unresolved until a
 //! positive observation or terminal exit clears it.
 //!
-//! #22722's submit layer (composer verdicts and the held-submit retry records)
-//! stays the single Python implementation above this coordinator.
+//! Live verified-submit callers still use the Python submit layer. The dormant
+//! Rust entry shares this coordinator's per-terminal lock and write-ahead latch.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -896,12 +896,17 @@ fn blocked_automatic(terminal: &Terminal, action_key: &str, origin: Origin) -> O
 /// Byte-identical to Python's `_payload_fingerprint`: SHA-256 of compact,
 /// key-sorted JSON over kind, payload, and submit.
 fn payload_fingerprint(step: &Step) -> String {
-    let encoded = json!({
-        "kind": step.kind.as_str(),
-        "payload": step.payload,
-        "submit": step.submit,
-    })
-    .to_string();
+    fingerprint(
+        &json!({
+            "kind": step.kind.as_str(),
+            "payload": step.payload,
+            "submit": step.submit,
+        })
+        .to_string(),
+    )
+}
+
+fn fingerprint(encoded: &str) -> String {
     Sha256::digest(encoded.as_bytes())
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {
