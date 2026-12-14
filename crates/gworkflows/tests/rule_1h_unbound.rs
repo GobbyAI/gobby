@@ -114,9 +114,7 @@ enum Failure {
 
 // Each row records the helper's Python source and its port commit.
 const DEFERRED: &[(&str, u8, Owner)] = &[
-    // Gates: safe_evaluator.py:610-615,700-713,728-732;
-    // condition_helpers.py:490-492.
-    ("wrapped_validation_command", 13, Owner::Gates),
+    // Gates: safe_evaluator.py:700-713,728-732.
     ("projected_monolith_paths", 13, Owner::Gates),
     ("outstanding_monolith_paths", 13, Owner::Gates),
 ];
@@ -218,6 +216,7 @@ const ANSWERED: &[&str] = &[
     "touches_claude_memory_path",
     "touches_docker_policy_path",
     "touches_ui_design_path",
+    "wrapped_validation_command",
     "write_paths_match",
     "write_paths_within",
 ];

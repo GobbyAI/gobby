@@ -13,10 +13,9 @@ use std::sync::Arc;
 use gobby_workflows::condition::helpers::definition_pins::projection::{
     ProjectionFailure, SourceFiles, projected_definition_pins,
 };
-use gobby_workflows::condition::helpers::definition_pins::{
-    MAX_SOURCE_BYTES, PinRefusal, definition_pins,
-};
+use gobby_workflows::condition::helpers::definition_pins::{PinRefusal, definition_pins};
 use gobby_workflows::condition::value::Value as Native;
+use gobby_workflows::seams::MAX_SOURCE_BYTES;
 use serde_json::{Value, json};
 
 const ROOT: &str = "/synthetic/project";

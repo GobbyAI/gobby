@@ -651,6 +651,7 @@ const PATHS_WRITTEN_THIS_TURN: &str = "paths_written_this_turn";
 const IS_TOOL_UNLOCKED: &str = "is_tool_unlocked";
 const PENDING_SELECTION_FENCE_CALLS: &str = "pending_selection_fence_calls";
 const PROJECTED_DEFINITION_PINS: &str = "projected_definition_pins";
+const WRAPPED_VALIDATION_COMMAND: &str = "wrapped_validation_command";
 const MCP_CALLED: &str = "mcp_called";
 const MCP_RESULT_IS_NULL: &str = "mcp_result_is_null";
 const MCP_FAILED: &str = "mcp_failed";
@@ -692,6 +693,18 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
                 super::selection::tool_input(self.input.data),
                 self.input.data,
                 &args,
+            );
+            return Box::pin(async move { result });
+        }
+        if name == WRAPPED_VALIDATION_COMMAND {
+            let result = helpers::validation_wrapper::with_checkout(
+                self.reads,
+                self.input.project_id,
+                &args,
+                |marker| {
+                    super::facts::resolve_rule_validation_config(marker)
+                        .map_err(|_| HelperError::Exception)
+                },
             );
             return Box::pin(async move { result });
         }
@@ -737,6 +750,7 @@ pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
         || name == IS_TOOL_UNLOCKED
         || name == PENDING_SELECTION_FENCE_CALLS
         || name == PROJECTED_DEFINITION_PINS
+        || name == WRAPPED_VALIDATION_COMMAND
         || name == MCP_CALLED
         || name == MCP_RESULT_IS_NULL
         || name == MCP_FAILED
@@ -797,6 +811,7 @@ pub(super) fn call_helper<'a>(
         }
         IS_TOOL_UNLOCKED => helpers::is_tool_unlocked(context.variables, &args),
         PROJECTED_DEFINITION_PINS => helpers::definition_pins::rule::without_project(&args),
+        WRAPPED_VALIDATION_COMMAND => helpers::validation_wrapper::without_checkout(&args),
         MCP_CALLED => helpers::mcp_conditions::mcp_called(context.variables, &args),
         MCP_RESULT_IS_NULL => helpers::mcp_conditions::mcp_result_is_null(context.variables, &args),
         MCP_FAILED => helpers::mcp_conditions::mcp_failed(context.variables, &args),

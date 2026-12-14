@@ -24,6 +24,7 @@ pub mod spawn;
 mod tasks;
 pub(crate) mod time_windows;
 pub(crate) mod tool_outcomes;
+pub(crate) mod validation_wrapper;
 
 pub use tasks::call_task_helper;
 
@@ -179,7 +180,6 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
         ("outstanding_monolith_paths", Gates),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
-        ("wrapped_validation_command", Gates),
     ]
 };
 

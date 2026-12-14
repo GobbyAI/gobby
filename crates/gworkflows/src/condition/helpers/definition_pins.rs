@@ -22,9 +22,6 @@ use ruff_python_parser::{Mode, lexer};
 
 use crate::normalize::python_source::{ModuleAst, PythonSourceError, parse_module};
 
-/// `_MAX_SOURCE_BYTES`: the largest source a projection reads.
-pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-
 /// `functools.lru_cache(maxsize=4)` of the catalog and the distinctive-name pattern.
 pub const CACHE_CAPACITY: usize = 4;
 
