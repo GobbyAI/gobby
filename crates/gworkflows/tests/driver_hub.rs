@@ -4,6 +4,8 @@ mod checkout_roots;
 pub mod driver_cases;
 #[path = "driver_hub/observer_projections.rs"]
 mod observer_projections;
+#[path = "driver_hub/observer_variables.rs"]
+mod observer_variables;
 #[path = "support/step_state_fixtures.rs"]
 pub mod step_state_fixtures;
 mod support;
