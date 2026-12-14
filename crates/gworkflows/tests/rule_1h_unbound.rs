@@ -116,7 +116,6 @@ enum Failure {
 const DEFERRED: &[(&str, u8, Owner)] = &[
     // Gates: safe_evaluator.py:700-713,728-732.
     ("projected_monolith_paths", 13, Owner::Gates),
-    ("outstanding_monolith_paths", 13, Owner::Gates),
 ];
 
 // AG-5 owns the dormant pod binding; it is not part of the commit 13 ratchet.
@@ -176,6 +175,7 @@ const ANSWERED: &[&str] = &[
     "network_override_allowed",
     "normalize_path",
     "operator_session",
+    "outstanding_monolith_paths",
     "paths_written_this_turn",
     "pending_message_count",
     "pending_selection_fence_calls",

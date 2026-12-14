@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 const OBSERVE: &str = "observe_context";
 
+#[path = "support/monolith_dispatch.rs"]
+mod monolith_dispatch;
 #[path = "support/path_dispatch.rs"]
 mod path_dispatch;
 #[path = "support/projected_definition_pins.rs"]
