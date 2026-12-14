@@ -94,7 +94,7 @@ async def test_mirror_worker_ops_bind_current_owner_and_preserve_call_shape(
     lookup = {**session, "message_id": "turn"}
     cases: list[tuple[str, dict[str, object], object, object]] = [
         ("mirror_session_message", {**block, "metadata": metadata}, None, None),
-        ("mirror_session_message", block, None, None),
+        ("mirror_session_message", {**block, "metadata": None}, None, None),
         ("retry_transcript_deliveries", session, None, None),
         ("transcript_mirror_start_offset", session, 41, 0),
         ("hold_transcript_message", {**block, "metadata": metadata}, None, None),
