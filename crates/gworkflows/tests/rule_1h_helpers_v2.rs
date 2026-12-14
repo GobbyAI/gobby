@@ -475,16 +475,28 @@ fn remote_fetch_read_limits() -> Result<(), String> {
     // remote_fetch_guard.py:310–312 and remote_fetch_shell.py:88 apply the
     // max wrapper depth and command length before the conservative fetch check.
     let fetch = "curl https://example.invalid/data";
+    let nested = |depth| (0..depth).fold(fetch.to_owned(), |body, _| format!("echo $({body})"));
     let padded = |length| format!("{fetch}{}", " ".repeat(length - fetch.len()));
-    for (command, depth, expected) in [
-        (fetch.to_owned(), 8, false),
-        (fetch.to_owned(), 9, true),
-        (padded(65_536), 0, false),
-        (padded(65_537), 0, true),
-    ] {
+    // Python dirname permits a repeated internal slash, while these other
+    // spellings have a different parent and cannot establish a data consumer.
+    let standard_paths = [
+        ("/bin//cat", false),
+        ("/bin/cat/", true),
+        ("//bin/cat", true),
+    ]
+    .map(|(path, expected)| (format!("{fetch} | {path}"), expected));
+    for (command, expected) in [
+        (nested(8), false),
+        (nested(9), true),
+        (padded(65_536), false),
+        (padded(65_537), true),
+    ]
+    .into_iter()
+    .chain(standard_paths)
+    {
         check(
             HelperCase::RemoteFetch,
-            json!({"command": command, "depth": depth}),
+            json!({"command": command}),
             [],
             Ok(json!(expected)),
         )?;
