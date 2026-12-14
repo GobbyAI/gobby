@@ -1,6 +1,6 @@
 //! Storage for task evidence. Admission and tool registration are separate from persistence.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use serde_json::{Map, Value, json};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
@@ -23,6 +23,7 @@ impl AttestationRow<'_> {
         agent_definition_hash: &str,
         agent_capabilities: &[String],
     ) {
+        self.recorded_at = self.recorded_at.trunc_subsecs(6);
         let created_at = crate::model::isoformat(self.recorded_at).replace("+00:00", "Z");
         submission.extend([
             ("id".to_owned(), json!(self.id.to_string())),
