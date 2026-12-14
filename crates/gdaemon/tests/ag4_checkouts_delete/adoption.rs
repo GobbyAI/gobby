@@ -374,3 +374,282 @@ async fn clone_path_owned_by_another_project_refuses_before_effects() -> Result<
     assert!(fixture.checkout.exists());
     Ok(())
 }
+
+async fn delete_path_as(fixture: &Fixture, user: Uuid) -> Value {
+    let (server, tool, arguments) = match fixture.kind {
+        Kind::Worktree => (
+            "gobby-worktrees",
+            "delete_worktree",
+            json!({"worktree_path":fixture.checkout}),
+        ),
+        Kind::Clone => (
+            "gobby-clones",
+            "delete_clone",
+            json!({"clone_path":fixture.checkout}),
+        ),
+    };
+    let caller = Caller::ApiKey {
+        user_id: user.to_string(),
+        machine_id: fixture.machine.to_string(),
+        key_id: Uuid::nil().to_string(),
+    };
+    gobby_agents::mcp::call(
+        &fixture.context,
+        fixture.project,
+        &caller,
+        server,
+        tool,
+        &arguments,
+    )
+    .await
+    .unwrap_or_else(|error| gobby_core::domain_error::mcp::error_result(&error))
+}
+
+// Native caller admission is required before adoption, which Python enters at
+// worktrees/_lifecycle.py:185-205 and _clones_operations.py:152-206.
+async fn assert_unauthorized_adoption(kind: Kind, checkout_context: bool) -> Result<()> {
+    let effects = Arc::new(InspectionEffects::new(Some("unexpected inspection"), true));
+    let fixture = Fixture::open_with_effects(kind, Some(effects.clone())).await?;
+    fixture.unregister().await?;
+    if !checkout_context {
+        let conn = fixture.pool.get().await?;
+        conn.execute(
+            "DELETE FROM project_checkouts WHERE project_id=$1 AND machine_id=$2",
+            &[&fixture.project, &fixture.machine],
+        )
+        .await?;
+    }
+    let reply = delete_path_as(&fixture, Uuid::new_v4()).await;
+    assert_eq!(reply["structuredContent"]["class"], "forbidden");
+    assert!(effects.inspected.lock().unwrap().is_empty());
+    assert!(effects.removed.lock().unwrap().is_empty());
+    assert!(fixture.records().await?.is_empty());
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unauthorized_worktree_path_refuses_before_effects() -> Result<()> {
+    assert_unauthorized_adoption(Kind::Worktree, true).await
+}
+
+#[tokio::test]
+async fn unauthorized_clone_path_refuses_before_effects() -> Result<()> {
+    assert_unauthorized_adoption(Kind::Clone, true).await
+}
+
+#[tokio::test]
+async fn unauthorized_path_without_checkout_context_is_forbidden() -> Result<()> {
+    assert_unauthorized_adoption(Kind::Worktree, false).await
+}
+
+// storage/worktrees.py:310-345 refuses a path belonging to another project.
+#[tokio::test]
+async fn worktree_path_owned_by_another_project_refuses_before_effects() -> Result<()> {
+    let effects = Arc::new(InspectionEffects::new(None, true));
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let foreign = Uuid::new_v4();
+    let conn = fixture.pool.get().await?;
+    conn.execute(
+        "INSERT INTO projects(id,name) VALUES ($1,'other-fixture-project')",
+        &[&foreign],
+    )
+    .await?;
+    conn.execute(
+        "UPDATE worktrees SET project_id=$1 WHERE id=$2",
+        &[&foreign, &fixture.id],
+    )
+    .await?;
+    drop(conn);
+    assert_eq!(
+        fixture.delete_path().await,
+        json!({"success":false,"error":format!("Worktree path belongs to another project: {}", fixture.checkout.display())})
+    );
+    assert!(effects.inspected.lock().unwrap().is_empty());
+    assert!(effects.removed.lock().unwrap().is_empty());
+    assert_eq!(fixture.records().await?, vec![fixture.id]);
+    let conn = fixture.pool.get().await?;
+    let row = conn
+        .query_one(
+            "SELECT project_id,status FROM worktrees WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Uuid>(0), foreign);
+    assert_eq!(row.get::<_, String>(1), "active");
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+// worktrees/_lifecycle.py:185-205 inspects before register_adopted; git/_lifecycle.py:29-32
+// keeps the raw path in the missing-path refusal.
+#[tokio::test]
+async fn registered_missing_worktree_path_is_not_reused() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    git(
+        &fixture.source,
+        &[
+            "worktree",
+            "remove",
+            fixture.checkout.to_str().context("checkout path")?,
+        ],
+    )?;
+    assert!(!fixture.checkout.exists());
+    assert_eq!(
+        fixture.delete_path().await,
+        json!({"success":false,"error":format!("Worktree path does not exist: {}", fixture.checkout.display())})
+    );
+    assert_eq!(fixture.records().await?, vec![fixture.id]);
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    Ok(())
+}
+
+// _clones_operations.py:166-190 resolves the path and looks up its row before is_dir.
+#[tokio::test]
+async fn clone_path_spelling_reuses_existing_missing_row() -> Result<()> {
+    let fixture = Fixture::open(Kind::Clone).await?;
+    std::fs::rename(
+        &fixture.checkout,
+        fixture.checkout.with_file_name("moved-clone"),
+    )?;
+    assert!(!fixture.checkout.exists());
+    let alias = format!("{}/.", fixture.checkout.display());
+    let reply = fixture.mcp_delete(&json!({"clone_path":alias})).await;
+    assert_eq!(
+        reply,
+        json!({"message":format!("Deleted clone {}",fixture.id)})
+    );
+    assert!(fixture.records().await?.is_empty());
+    Ok(())
+}
+
+// storage/clones.py:346-373 refreshes the inspected metadata and revives a cleanup
+// tombstone before it enters deletion. The synthetic removal refusal keeps the row.
+#[tokio::test]
+async fn clone_cleanup_tombstone_revives_before_removal() -> Result<()> {
+    let effects = Arc::new(InspectionEffects::new(None, true));
+    let fixture = Fixture::open_with_effects(Kind::Clone, Some(effects.clone())).await?;
+    let conn = fixture.pool.get().await?;
+    conn.execute("INSERT INTO tasks(id,project_id,title,validation_criteria) VALUES($1,$2,'fixture','fixture')", &[&fixture.task,&fixture.project]).await?;
+    conn.execute("INSERT INTO sessions(id,external_id,machine_id,source,project_id,status) VALUES($1,'cleanup-fixture',$2,'test',$3,'expired')", &[&fixture.session,&fixture.machine,&fixture.project]).await?;
+    conn.execute("UPDATE clones SET status='cleanup',branch_name='old-branch',base_branch='old-base',remote_url='old-origin',task_id=$2,agent_session_id=$3,cleanup_after=now(),last_sync_at=now() WHERE id=$1", &[&fixture.id,&fixture.task,&fixture.session]).await?;
+    drop(conn);
+    assert_eq!(
+        fixture.delete_path().await["error"],
+        "fixture removal refusal"
+    );
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert_eq!(fixture.records().await?, vec![fixture.id]);
+    let conn = fixture.pool.get().await?;
+    let row = conn.query_one("SELECT branch_name,base_branch,remote_url,task_id,agent_session_id,cleanup_after IS NULL,last_sync_at IS NULL FROM clones WHERE id=$1", &[&fixture.id]).await?;
+    assert_eq!(
+        row.get::<_, Option<String>>(0).as_deref(),
+        Some(Kind::Clone.branch())
+    );
+    assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("main"));
+    assert_eq!(
+        row.get::<_, Option<String>>(2).as_deref(),
+        fixture.source.to_str()
+    );
+    assert_eq!(row.get::<_, Option<Uuid>>(3), None);
+    assert_eq!(row.get::<_, Option<Uuid>>(4), None);
+    assert!(row.get::<_, bool>(5));
+    assert!(row.get::<_, bool>(6));
+    assert_eq!(effects.inspected.lock().unwrap().len(), 1);
+    assert_eq!(effects.removed.lock().unwrap().len(), 1);
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+// storage/worktrees.py:310-345 inspects first, then refuses a row on another
+// machine. Only the local fixture's read-only inspection effect is simulated.
+#[tokio::test]
+async fn worktree_path_registered_on_another_machine_refuses() -> Result<()> {
+    let effects = Arc::new(InspectionEffects::new(None, true));
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let other = Uuid::new_v4();
+    let conn = fixture.pool.get().await?;
+    conn.execute(
+        "INSERT INTO machines(id,hostname,owner_user_id) VALUES($1,'other-fixture-machine',$2)",
+        &[&other, &fixture.owner],
+    )
+    .await?;
+    conn.execute(
+        "UPDATE worktrees SET machine_id=$1 WHERE id=$2",
+        &[&other, &fixture.id],
+    )
+    .await?;
+    drop(conn);
+    assert_eq!(
+        fixture.delete_path().await,
+        json!({"success":false,"error":format!("Worktree path is registered on another machine: {}", fixture.checkout.display())})
+    );
+    assert_eq!(effects.inspected.lock().unwrap().len(), 1);
+    assert!(effects.removed.lock().unwrap().is_empty());
+    assert!(fixture.records().await?.is_empty());
+    let conn = fixture.pool.get().await?;
+    let row = conn
+        .query_one(
+            "SELECT machine_id,project_id,status FROM worktrees WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Uuid>(0), other);
+    assert_eq!(row.get::<_, Uuid>(1), fixture.project);
+    assert_eq!(row.get::<_, String>(2), "active");
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+// worktrees/_helpers.py:63-89 resolves explicit project_path; native additionally
+// refuses mismatched project identity rather than switching the validated context.
+async fn assert_project_path_refusal(marker: Option<Uuid>, missing: bool) -> Result<()> {
+    let effects = Arc::new(InspectionEffects::new(Some("unexpected inspection"), true));
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    fixture.unregister().await?;
+    let path = if missing {
+        fixture.source.join("missing")
+    } else {
+        fixture.source.clone()
+    };
+    if let Some(id) = marker {
+        std::fs::create_dir_all(path.join(".gobby"))?;
+        std::fs::write(
+            path.join(".gobby/project.json"),
+            json!({"id":id}).to_string(),
+        )?;
+    }
+    let reply = fixture
+        .mcp_delete(&json!({"worktree_path":fixture.checkout,"project_path":path}))
+        .await;
+    if marker.is_some() {
+        assert_eq!(reply["structuredContent"]["class"], "forbidden");
+    } else {
+        let error = if missing {
+            format!("Project path does not exist: {}", path.display())
+        } else {
+            format!("No .gobby/project.json found in {}", path.display())
+        };
+        assert_eq!(reply, json!({"success":false,"error":error}));
+    }
+    assert!(effects.inspected.lock().unwrap().is_empty());
+    assert!(effects.removed.lock().unwrap().is_empty());
+    assert!(fixture.records().await?.is_empty());
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_project_path_missing_refuses() -> Result<()> {
+    assert_project_path_refusal(None, true).await
+}
+
+#[tokio::test]
+async fn explicit_project_path_without_marker_refuses() -> Result<()> {
+    assert_project_path_refusal(None, false).await
+}
+
+#[tokio::test]
+async fn explicit_project_path_other_project_is_forbidden() -> Result<()> {
+    assert_project_path_refusal(Some(Uuid::new_v4()), false).await
+}

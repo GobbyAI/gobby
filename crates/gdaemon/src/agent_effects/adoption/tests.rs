@@ -254,3 +254,34 @@ fn inspect_case_variant_worktree_path_keeps_caller_spelling() {
     };
     assert_eq!(f.inspect(WorkspaceMode::Worktree, &variant), Err(expected));
 }
+
+// clones/git.py:184-205 returns stdout.strip() on a successful origin query,
+// including an empty string, and None only on a nonzero Git return code.
+#[test]
+fn inspect_clone_keeps_successful_empty_origin_url() {
+    let f = Fixture::new();
+    let path = f.project_dir.join("empty-origin");
+    git(
+        &f.home,
+        &[
+            "clone",
+            "--no-hardlinks",
+            f.source.to_str().unwrap(),
+            path.to_str().unwrap(),
+        ],
+    );
+    git(&path, &["config", "remote.origin.url", ""]);
+    let origin = Command::new("git")
+        .current_dir(&path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .unwrap();
+    let expected = origin
+        .status
+        .success()
+        .then(|| String::from_utf8(origin.stdout).unwrap().trim().to_owned());
+    let inspected = f.inspect(WorkspaceMode::Clone, &path).unwrap();
+    assert_eq!(inspected.remote_url, expected);
+}
