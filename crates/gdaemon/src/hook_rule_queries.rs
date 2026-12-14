@@ -187,6 +187,10 @@ impl<'a> HookRuleTaskQueries<'a> {
 }
 
 impl TaskQueries for HookRuleTaskQueries<'_> {
+    fn task_id<'a>(&'a mut self, _reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn task<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
         Box::pin(async move {
             let project = match self.scope {
