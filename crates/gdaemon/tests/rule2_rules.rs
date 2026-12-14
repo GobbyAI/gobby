@@ -663,6 +663,46 @@ async fn native_mcp_rule_mutations_publish_and_remove_global_export() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn mcp_rule_update_refuses_incoming_reserved_writer_without_effects() -> Result<()> {
+    let fixture = fixture_with_mcp_rule(&definition("synthetic-group")).await?;
+    let yaml = fixture
+        .home()
+        .join("workflows/rules")
+        .join(format!("{PROBE}.yaml"));
+    let update = |args| {
+        fixture
+            .registry
+            .call(SERVER, "update_rule", session_caller(), args)
+    };
+    let control = update(json!({
+        "name": PROBE, "description": "benign rule export", "make_template": true
+    }))
+    .await?;
+    assert_eq!(control["success"], true, "{control}");
+    let exported = std::fs::read_to_string(&yaml).context("read successful benign rule export")?;
+    assert!(exported.contains("benign rule export"), "{exported}");
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+
+    let refused = update(json!({
+        "name": PROBE, "definition": reserved_definition(), "make_template": true
+    }))
+    .await?;
+    assert_eq!(
+        refused,
+        json!({"success": false, "error": RESERVED_WRITER}),
+        "incoming reserved writer was not refused"
+    );
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&yaml).context("read export after refused update")?,
+        exported
+    );
+    Ok(())
+}
+
 #[test]
 fn competing_project_rules_keep_newest_global_export() -> Result<()> {
     let delayed = delayed_file_runtime()?;
