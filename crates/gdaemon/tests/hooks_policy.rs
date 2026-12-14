@@ -57,7 +57,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::hook_execution::{
-    Checkouts, Delivery, EXTERNAL, HUB, Hub, PROJECT, SESSION, admitted, uuid,
+    Checkouts, Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, SESSION, admitted, uuid,
 };
 
 const BLOCK_RULE: &str = "fixture-policy-block-read";
@@ -475,6 +475,207 @@ fn mixed_hook_gateway_fifo_all_cli() -> Result<()> {
     Ok(())
 }
 
+/// A spawned session's active step reaches the composed pass's rules. An after-tool call reads
+/// the stored step and leaves a lost task binding alone; a prompt rewinds the step to the
+/// binding one, and the prompt's rule reads that (gworkflows tests/support/current_step.rs:79,
+/// :221).
+#[test]
+fn rule_pass_reads_the_hub_active_step() -> Result<()> {
+    const LOST_TASK: &str = "99999999-8888-4777-8666-555555555555";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let snapshot = json!({"steps": [
+        {"name": "bind", "on_mcp_success": [
+            {"server": "gobby-tasks", "tool": "claim_task", "variable": "assigned_task_id"}
+        ]},
+        {"name": "work"}
+    ]});
+    let variables = json!({"is_spawned_agent": true, "assigned_task_id": LOST_TASK});
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[&SESSION, &variables.to_string()],
+    )?;
+    admin.execute(
+        "INSERT INTO agent_step_instances (id, session_id, agent_name, current_step, snapshot_json)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-seat', 'work', $2::text::jsonb)",
+        &[&SESSION, &snapshot.to_string()],
+    )?;
+    drop(admin);
+    for (name, event, variable) in [
+        (
+            "fixture-policy-after-step",
+            "after_tool",
+            "fixture_after_step",
+        ),
+        (
+            "fixture-policy-agent-step",
+            "before_agent",
+            "fixture_agent_step",
+        ),
+    ] {
+        let body = json!({"event": event, "effects": [
+            {"type": "set_variable", "variable": variable, "value": "{{ current_step }}"},
+        ]});
+        seed_rule(&hub, name, 10, body)?;
+    }
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+
+    let after_tool = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Glob",
+        "tool_input": {"pattern": "*.md"},
+        "tool_response": "README.md",
+    });
+    let outcome = run(
+        &port,
+        &Delivery::claude("post-tool-use", EpochScope::Local, after_tool).header(SESSION),
+    )?;
+    ensure!(outcome.is_ok(), "the after-tool delivery ran: {outcome:?}");
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_after_step"),
+        Some(&json!("work")),
+        "an after-tool rule reads the stored step"
+    );
+    assert_eq!(
+        stored_step(&hub)?.as_deref(),
+        Some("work"),
+        "an after-tool read leaves the lost binding alone"
+    );
+
+    let prompt = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "continue",
+    });
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        run(
+            &port,
+            &Delivery::claude("user-prompt-submit", EpochScope::Local, prompt).header(SESSION),
+        )
+    })?;
+    ensure!(outcome.is_ok(), "the prompt delivery ran: {outcome:?}");
+    let failed: Vec<String> = logs
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("Workflow evaluation failed"))
+        .collect();
+    assert!(failed.is_empty(), "the prompt's pass ran: {failed:?}");
+    assert_eq!(
+        stored_step(&hub)?.as_deref(),
+        Some("bind"),
+        "the rewind is stored"
+    );
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_agent_step"),
+        Some(&json!("bind")),
+        "the prompt's rule reads the rewound step"
+    );
+    Ok(())
+}
+
+fn stored_step(hub: &Hub) -> Result<Option<String>> {
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let row = admin.query_one(
+        "SELECT current_step FROM agent_step_instances WHERE session_id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    Ok(row.try_get(0)?)
+}
+
+/// The composed pass resolves a session's named agent definition from the hub's stored rows
+/// (`hook_definition_reads`, AG-2 #26002): an enabled row gives the seat its tool authority, so
+/// its before-tool call is allowed and its rules run; once the row is disabled the same call is
+/// refused as unresolved (`definition_binding.rs`; `enforcement_checks.py:378-527`).
+#[test]
+fn rule_pass_resolves_stored_agent_definitions() -> Result<()> {
+    const UNRESOLVED: &str = "[unresolved-agent-definition]";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, jsonb_build_object('_agent_type', 'fixture-seat'::text))",
+        &[&SESSION],
+    )?;
+    admin.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-seat', $2::text::jsonb, true)",
+        &[
+            &PROJECT,
+            &json!({"name": "fixture-seat", "prompts": {"agent": "fixture prompt"},
+                    "workflows": {"rule_selectors": {}}})
+            .to_string(),
+        ],
+    )?;
+    let ran = json!({"event": "before_tool", "effects": [
+        {"type": "set_variable", "variable": "fixture_seat_ran", "value": true},
+    ]});
+    seed_rule(&hub, "fixture-policy-seat-ran", 10, ran)?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let glob = || Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
+
+    let enabled = run(&port, &glob().header(SESSION))?
+        .map_err(|error| anyhow!("the enabled-definition delivery failed: {error:?}"))?;
+    assert!(enabled.evaluated, "the composed pass evaluated the call");
+    let decision = enabled
+        .response
+        .get("hookSpecificOutput")
+        .and_then(|output| output.get("permissionDecision"))
+        .and_then(Value::as_str);
+    assert_ne!(
+        decision,
+        Some("deny"),
+        "the stored enabled definition gives the seat its tool authority: {:?}",
+        enabled.response
+    );
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_seat_ran"),
+        Some(&json!(true)),
+        "the seat's before-tool rules ran"
+    );
+
+    admin.execute(
+        "UPDATE agent_definitions SET enabled = false WHERE name = 'fixture-seat'",
+        &[],
+    )?;
+    drop(admin);
+    let disabled = run(&port, &glob().header(SESSION))?
+        .map_err(|error| anyhow!("the disabled-definition delivery failed: {error:?}"))?;
+    let output = disabled
+        .response
+        .get("hookSpecificOutput")
+        .context("the refusal carries Claude's hook output")?;
+    assert_eq!(output["permissionDecision"], json!("deny"));
+    assert!(
+        output["permissionDecisionReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(UNRESOLVED)
+                && reason.contains("'fixture-seat' is missing or disabled")),
+        "a disabled stored definition is unresolved: {output}"
+    );
+    Ok(())
+}
+
 /// A before-tool delivery of `session` in `source`'s own payload keys.
 fn fifo_delivery(
     hub: &Hub,
@@ -634,7 +835,6 @@ fn seams() -> PolicySeams {
         observer_reads: Arc::new(NoObserverReads),
         registrations: Arc::new(NoRegistrations),
         helpers: Arc::new(NoHelpers),
-        definitions: Arc::new(|| Box::new(NoDefinitions)),
         runs: Arc::new(NoRuns),
         pending_tool_contexts: Arc::new(NotPending),
     }
@@ -805,25 +1005,6 @@ impl HelperHost for NoHelpers {
 
     fn call<'a>(&'a self, _: HelperContext<'a>, _: &'a str, _: Args) -> HelperFuture<'a> {
         Box::pin(async { Err(HelperError::Seam) })
-    }
-}
-
-struct NoDefinitions;
-
-impl AgentDefinitions for NoDefinitions {
-    fn session_definition<'a>(
-        &'a mut self,
-        _: &'a str,
-    ) -> QueryFuture<'a, Option<DefinitionRecord>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn named_definition<'a>(
-        &'a mut self,
-        _: &'a str,
-        _: Option<&'a str>,
-    ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
-        Box::pin(async { Ok(None) })
     }
 }
 

@@ -149,6 +149,11 @@ pub trait DriverLifecycle: Send + Sync {
         context: LifecycleContext<'a>,
         pass: &'a mut dyn PassRunner,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
+
+    /// Whether the lifecycle runs the agent and step tool enforcement seam on a tool event.
+    fn enforces_tools(&self) -> bool {
+        false
+    }
 }
 
 /// The claim inputs of one merge (hooks.py:849-851): the task id a claim observer saw, and
@@ -345,8 +350,9 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             None => (Map::new(), true),
         };
         // core.py:539-584: named sessions require the agent and step tool enforcement seam
-        // before running a tool. Until it is wired, refuse before reading the definition.
+        // before running a tool. A lifecycle without it refuses before reading the definition.
         if event.event_type == HookEventType::BeforeTool
+            && !self.lifecycle.enforces_tools()
             && snapshot
                 .get("_agent_type")
                 .and_then(Value::as_str)

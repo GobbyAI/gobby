@@ -50,6 +50,7 @@ use crate::event::HookEvent;
 
 use super::native_driver::PassRunner;
 
+pub use extra_skills::tdd_skill_from_config;
 pub use hub_reads::HubObserverReads;
 pub use reads::{
     ClaimRepair, ContextConfig, ObserverRead, ObserverReads, Read, SessionRow, TaskLink, TaskRow,

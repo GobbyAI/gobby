@@ -10,6 +10,8 @@ pub mod lifecycle_rewrite;
 mod observer_projections;
 #[path = "driver_hub/observer_variables.rs"]
 mod observer_variables;
+#[path = "driver_hub/observer_writes.rs"]
+mod observer_writes;
 #[path = "driver_hub/ownership_release.rs"]
 mod ownership_release;
 #[path = "support/step_state_fixtures.rs"]

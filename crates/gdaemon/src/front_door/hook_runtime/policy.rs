@@ -17,9 +17,7 @@ use gobby_workflows::engine::hub_enforcement::{
 use gobby_workflows::engine::lifecycle::{
     HubActiveStepRead, NativeLifecycle, ProcessIdentity, ProxyHooks,
 };
-use gobby_workflows::engine::native_driver::{
-    DefinitionReads, NativeRuleDriver, OwnedHubDriverStore,
-};
+use gobby_workflows::engine::native_driver::{NativeRuleDriver, OwnedHubDriverStore};
 use gobby_workflows::engine::observers::{NativeObservers, ObserverReads};
 use gobby_workflows::engine::pass::HelperHost;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
@@ -37,7 +35,6 @@ pub struct PolicySeams {
     pub observer_reads: Arc<dyn ObserverReads>,
     pub registrations: Arc<dyn ToolRegistrations>,
     pub helpers: Arc<dyn HelperHost>,
-    pub definitions: DefinitionReads,
     pub runs: Arc<dyn RunTermination>,
     pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
 }
@@ -68,10 +65,10 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         observer_reads,
         registrations,
         helpers,
-        definitions,
         runs,
         pending_tool_contexts,
     } = seams;
+    let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
         helpers,
