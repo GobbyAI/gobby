@@ -531,7 +531,7 @@ fn path_host_is_filled_from_hub_facts() -> Result<()> {
         .map_err(|error| anyhow!("{error:?}"))
     };
     assert_eq!(
-        credential_read(&gobby_home.join("token.json"))?,
+        credential_read(&gobby_home.join("bootstrap.yaml"))?,
         json!(true),
         "a read under a credential root is protected"
     );
