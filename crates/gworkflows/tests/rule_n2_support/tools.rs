@@ -208,6 +208,11 @@ fn composed_tool_fields_prove_uv_lock_scope_for_standalone_project() {
     assert_composed_d18_scope_verdicts(&[UV_LOCK_VECTOR], true);
 }
 
+#[test]
+fn composed_tool_fields_use_d18_uv_scope_on_recorded_checkouts() {
+    assert_composed_d18_scope_verdicts(&[UV_LOCK_VECTOR, "known-bad-vector-857c833813e4"], false);
+}
+
 const UV_LOCK_VECTOR: &str = "known-bad-vector-4ceb0723b8f9";
 
 fn assert_composed_d18_scope_verdicts(ids: &[&str], standalone_project: bool) {
