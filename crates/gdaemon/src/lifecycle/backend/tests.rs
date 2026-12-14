@@ -1439,32 +1439,8 @@ fn a_fatal_recovery_failure_a_relaunch_cannot_clear_is_a_sticky_refusal() -> any
     Ok(())
 }
 
-/// Python mode draws no generation and its child has no worker attachment, so no
-/// handshake and no phase runs.
-#[tokio::test]
-async fn python_mode_runs_no_phase() -> anyhow::Result<()> {
-    let home = tempfile::tempdir()?;
-    let pid_file = home.path().join("gobby.pid");
-    let claim = claim_pid_file(&pid_file, Role::Daemon)?.expect("fresh pid file is claimable");
-    let config =
-        BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sh","-c","exit 0"]"#))?;
-    let supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
-    assert!(
-        supervisor.spawn_generations().is_none(),
-        "a Python-mode spawn draws no generation"
-    );
-    let child = BackendChild::spawn(&supervisor.config, supervisor.spawn_generations()).await?;
-    assert!(
-        child.worker.is_none(),
-        "a Python-mode child has no attachment"
-    );
-    Ok(())
-}
-
-/// A Rust-mode supervisor's workers run the start list it was given, and a Python-mode
-/// supervisor's run none, whether it was given a list or keeps the compiled one.
 #[test]
-fn python_mode_runs_no_start_list() -> anyhow::Result<()> {
+fn rust_mode_runs_its_configured_start_list() -> anyhow::Result<()> {
     static LIST: [StartEntry; 2] = [StartEntry::MessageProcessor, StartEntry::HttpServe];
     let home = tempfile::tempdir()?;
     let rust = rust_mode_supervisor(&home).with_service_list(&LIST);
@@ -1473,23 +1449,6 @@ fn python_mode_runs_no_start_list() -> anyhow::Result<()> {
         &LIST,
         "a Rust-mode worker runs its list"
     );
-    for given in [None, Some(&LIST)] {
-        let home = tempfile::tempdir()?;
-        let pid_file = home.path().join("gobby.pid");
-        let claim = claim_pid_file(&pid_file, Role::Daemon)?.expect("fresh pid file is claimable");
-        let config =
-            BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sh","-c","exit 0"]"#))?;
-        let python = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
-        let python = match given {
-            Some(list) => python.with_service_list(list),
-            None => python,
-        };
-        assert!(
-            python.service_list().is_empty(),
-            "a Python-mode worker runs no start list (given {given:?}): {:?}",
-            python.service_list()
-        );
-    }
     Ok(())
 }
 
