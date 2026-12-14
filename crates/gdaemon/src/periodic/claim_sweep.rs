@@ -81,11 +81,11 @@ impl NativeStep for ClaimSweepStep {
                 };
             }
             match sweep(&database_url, fence, now).await {
-                Ok(_) => NativeOutcome {
+                Ok(count) => NativeOutcome {
                     ok: true,
                     error: None,
                     next_delay: None,
-                    count: None,
+                    count: Some(count),
                 },
                 Err(error) => {
                     tracing::error!(target: "gobby.tasks", "stale claim sweep failed: {error}");
