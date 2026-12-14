@@ -13,10 +13,23 @@ struct AttestationRow<'a> {
     recorded_at: DateTime<Utc>,
 }
 
+/// Persist the prepared record in the caller's task transaction.
 async fn persist_attestation(
-    _tx: &Transaction<'_>,
-    _row: &AttestationRow<'_>,
+    tx: &Transaction<'_>,
+    row: &AttestationRow<'_>,
 ) -> Result<(), tokio_postgres::Error> {
+    let body = row.body.to_string();
+    tx.execute(
+        "INSERT INTO task_comments (id, task_id, author, author_type, body)
+         VALUES ($1, $2, $3, 'task_attestation', $4)",
+        &[&row.id, &row.task_id, &row.session_id, &body],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE tasks SET updated_at = $1 WHERE id = $2",
+        &[&row.recorded_at, &row.task_id],
+    )
+    .await?;
     Ok(())
 }
 
