@@ -22,6 +22,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use gobby_core::daemon_git::DaemonGit;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
@@ -191,6 +192,15 @@ pub fn claim_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
             build: write::claim_candidate,
         }),
     }]
+}
+
+/// The observed-files candidate, separate from the production registry until activation.
+pub fn observed_files_candidate_fragments(
+    _pool: Arc<Pool>,
+    _git: Arc<DaemonGit>,
+    _current_machine: String,
+) -> Vec<Fragment> {
+    Vec::new()
 }
 
 /// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no
