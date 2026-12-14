@@ -1,6 +1,6 @@
 //! The dormant `/api/chat` history route family.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
@@ -8,6 +8,7 @@ use axum::http::Method;
 use axum::http::request::Parts;
 use axum::routing::any;
 use gobby_core::admission::{Admission, Caller};
+use gobby_core::bootstrap::read_files_home_view_at;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::postgres_pool::Pool;
@@ -34,6 +35,9 @@ pub(crate) struct Services {
     /// True only when bootstrap.yaml reads as local datastore mode. A remote node's
     /// DELETE goes to its files owner, which Python still does.
     pub(crate) local_delete: bool,
+    /// The attachment root bootstrap.yaml names. Without one a DELETE skips attachment
+    /// cleanup, as Python's `get_files_home()` returning `None` does.
+    pub(crate) files_home: Option<PathBuf>,
 }
 
 /// How the family treats one admitted request.
@@ -129,6 +133,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ChatFamily {
                     .extension::<ConfinedHistory>()
                     .map_or_else(ConfinedHistory::default, |confined| *confined),
                 local_delete: local_datastore(ctx.home()),
+                files_home: read_files_home_view_at(&ctx.home().join("bootstrap.yaml"))
+                    .ok()
+                    .and_then(|view| view.files_home),
             });
             Ok(())
         })

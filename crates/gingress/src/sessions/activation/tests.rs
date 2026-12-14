@@ -6,6 +6,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 
 use super::*;
+use crate::handlers::agent::grok_pending::PendingComponent;
 
 fn event(source: SessionSource) -> HookEvent {
     HookEvent {
@@ -33,6 +34,44 @@ fn ready<T>(mut future: BoxFut<'_, T>) -> T {
         Poll::Ready(value) => value,
         Poll::Pending => panic!("scripted activation unexpectedly pending"),
     }
+}
+
+#[test]
+fn deferred_grok_pretool_flush_represents_pending_context_without_acknowledging_it() {
+    let mut event = event(SessionSource::Grok);
+    event.event_type = HookEventType::BeforeTool;
+    let component = PendingComponent {
+        id: "queued-briefing".into(),
+        text: "The queued session briefing.".into(),
+        message_ids: vec!["message-id".into()],
+        parts: vec![],
+        staged_effects: Default::default(),
+    };
+    let mut state = PendingState::default();
+    state.briefing.enqueue(component.clone());
+    let blocked = HookResponse {
+        decision: HookDecision::Block,
+        ..HookResponse::default()
+    };
+    assert!(
+        prepare_deferred_grok_pretool_flush(&event, &blocked, &mut state)
+            .expect("blocked calls leave context queued")
+            .is_none()
+    );
+    assert_eq!(state.briefing.pending(), std::slice::from_ref(&component));
+
+    let allowed = HookResponse::default();
+    let flush = prepare_deferred_grok_pretool_flush(&event, &allowed, &mut state)
+        .expect("the queued briefing is readable")
+        .expect("the allowed Grok tool response can carry pending context");
+    assert!(flush.text.contains(&component.text));
+    let staged = PendingComponent {
+        parts: vec![(component.id.clone(), component.text.clone())],
+        ..component
+    };
+    assert_eq!(flush.represented, [staged]);
+    assert_eq!(state.briefing.pending(), flush.represented.as_slice());
+    assert!(state.delivery.is_none());
 }
 
 struct Script {

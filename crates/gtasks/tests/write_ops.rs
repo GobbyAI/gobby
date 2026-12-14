@@ -286,7 +286,7 @@ fn operator_tools_refuse_non_operator_callers() -> Result<()> {
                 agent_run_id: None,
             }),
             Some(ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::unbound(),
             }),
             None,
         ];
