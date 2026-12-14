@@ -45,7 +45,7 @@ mod hub_store;
 mod project;
 mod project_path;
 
-pub use hub_store::HubDriverStore;
+pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
 
 /// The event metadata key rule conditions read the session id from.
 const PLATFORM_SESSION_ID: &str = "_platform_session_id";
