@@ -8835,7 +8835,7 @@ mod ownership_facts {
     use gobby_workflows::event::{HookEvent, SessionSource};
     use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
     use gobby_workflows::seams::PathKind;
-    use lifecycle_rewrite::{ScriptedPasses, Seams, replay};
+    use lifecycle_rewrite::{RecordingEnforcement, ScriptedPasses, Seams, replay};
     use observer_reads::event;
     use serde_json::Value;
     use time::OffsetDateTime;
@@ -9171,8 +9171,18 @@ mod ownership_facts {
         project: PassProject,
         pass: &mut OwnershipPass,
     ) -> DriverOutcome {
+        run_with(Seams::default(), hook, session_id, project, pass).await
+    }
+
+    async fn run_with(
+        seams: Seams,
+        hook: &HookEvent,
+        session_id: Option<Uuid>,
+        project: PassProject,
+        pass: &mut OwnershipPass,
+    ) -> DriverOutcome {
         DriverLifecycle::run(
-            &lifecycle_rewrite::subject(Seams::default()),
+            &lifecycle_rewrite::subject(seams),
             LifecycleContext {
                 event: hook,
                 session_id,
@@ -9428,6 +9438,35 @@ mod ownership_facts {
             assert_eq!(pass.conflicts(), [blank()], "{error:?}");
             assert_eq!(outcome.response.decision, HookDecision::Allow, "{error:?}");
         }
+    }
+
+    /// hooks.py:581-620 builds the facts, and applies their releases, before the observers
+    /// (:687) and before enforcement refuses the call (core.py:539-602). A refused native write
+    /// still releases the clean path its dirty-edit check found.
+    #[tokio::test]
+    async fn refused_by_enforcement_the_release_is_still_applied() {
+        let enforcement = Arc::new(RecordingEnforcement::default());
+        let mut pass = OwnershipPass::new(clean_foreign_ledger());
+        let outcome = run_with(
+            Seams {
+                enforcement: enforcement.clone(),
+                ..Seams::default()
+            },
+            &before_tool(json!({
+                "tool_name": "Write",
+                "tool_input": {"file_path": "a.rs", "content": "fixture"},
+                "canonical_tool_kind": "write",
+                "canonical_file_path": "a.rs",
+            })),
+            Some(SESSION),
+            PassProject::Project(PROJECT),
+            &mut pass,
+        )
+        .await;
+        assert_eq!(outcome.response.decision, HookDecision::Block);
+        assert_eq!(enforcement.calls().len(), 1, "refused at agent enforcement");
+        assert_eq!(pass.releases, [vec![release()]]);
+        assert_eq!(pass.log, ["release"], "the rules never run");
     }
 }
 
