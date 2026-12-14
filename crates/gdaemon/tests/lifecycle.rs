@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::FutureExt;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_daemon::lifecycle::shutdown_intent::{ExitReadHold, Intent, IntentMarker};
+use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::{
     lease::{ActiveDaemonLease, LeaseMode, NamedLock},
     lifecycle::{
@@ -80,6 +81,20 @@ fn backend_config(home: &Path, argv: &str) -> Result<BackendConfig> {
     // The environment is already seeded; a child must never sync protected files.
     config.environment.insert("UV_NO_SYNC".into(), "1".into());
     Ok(config)
+}
+
+fn marked_worker_environment() -> Result<impl FnOnce(&mut BackendConfig)> {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pythonpath = std::env::join_paths([
+        crate_dir.join("tests/fixtures"),
+        crate_dir.join("../../src"),
+    ])?;
+    Ok(move |config: &mut BackendConfig| {
+        config.environment.insert("PYTHONPATH".into(), pythonpath);
+        config
+            .environment
+            .insert("GOBBY_TEST_PROTECT".into(), "1".into());
+    })
 }
 
 #[test]
@@ -173,16 +188,9 @@ impl TestDb {
         script: &str,
         tune: impl FnOnce(&mut BackendConfig),
     ) -> Result<BackendSupervisor> {
-        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let pythonpath = std::env::join_paths([
-            crate_dir.join("tests/fixtures"),
-            crate_dir.join("../../src"),
-        ])?;
+        let configure_fixture = marked_worker_environment()?;
         self.supervisor_for_mode(home, script, RunnerMode::Rust, |config| {
-            config.environment.insert("PYTHONPATH".into(), pythonpath);
-            config
-                .environment
-                .insert("GOBBY_TEST_PROTECT".into(), "1".into());
+            configure_fixture(config);
             tune(config);
         })
         .await
@@ -1878,6 +1886,7 @@ impl RouteFamily<FrontDoorState> for PausesHooks {
 /// A runtime started through `RuntimeState::run` on a fresh lease, with its handles.
 struct Runtime {
     state: Arc<RuntimeState>,
+    worker: WorkerOps,
     lease: Arc<NamedLock<ActiveDaemonLease>>,
     observer: watch::Receiver<LeaseState>,
     application: String,
@@ -1941,6 +1950,7 @@ async fn start_runtime_serving(
     let write_token = config.write_token.clone();
     let supervisor =
         BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, runner);
+    let worker = supervisor.worker_ops();
     let state = Arc::new(RuntimeState {
         mode: RunMode::Hub,
         lease: Some(Arc::clone(&lease)),
@@ -1986,6 +1996,7 @@ async fn start_runtime_serving(
     });
     Ok(Runtime {
         state,
+        worker,
         lease,
         observer,
         application,
@@ -2093,8 +2104,8 @@ async fn a_promote_after_the_lease_is_released_and_before_the_services_stop_is_r
         let runtime = start_runtime(
             db,
             "stopping-owner",
-            (READY_UNTIL_EOF, RunnerMode::Python),
-            |_| {},
+            (IDLE_MARKED_WORKER, RunnerMode::Rust),
+            marked_worker_environment()?,
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
                     resume: Some(hook_resume),
@@ -2105,7 +2116,13 @@ async fn a_promote_after_the_lease_is_released_and_before_the_services_stop_is_r
         )
         .await?;
         let _abort = AbortOnDrop(runtime.task.abort_handle());
-        wait_for_file(&runtime.home.path().join("ready")).await?;
+        timeout(Duration::from_secs(60), async {
+            while runtime.worker.current().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("waiting for the marked worker attachment before stop")?;
         runtime.stop.send(true)?;
         timeout(Duration::from_secs(30), deactivating.notified())
             .await
@@ -2206,9 +2223,9 @@ async fn the_serve_pool_writes_only_inside_an_admitted_lifetime() -> Result<()> 
         let runtime = start_runtime_serving(
             db,
             "serve-pool-owner",
-            (READY_UNTIL_EOF, RunnerMode::Python),
+            (IDLE_MARKED_WORKER, RunnerMode::Rust),
             (Some(Arc::clone(&pool)), None),
-            |_| {},
+            marked_worker_environment()?,
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
                     activating: hooks.0,
