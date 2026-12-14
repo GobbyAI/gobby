@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use postgres::error::SqlState;
 use postgres::{Client, GenericClient, Transaction};
 
 use super::assets::{
@@ -61,6 +62,11 @@ impl<'a> SchemaRunner<'a> {
             catalog_lock_deadline: BASELINE_CATALOG_LOCK_TIMEOUT,
         })
     }
+
+    /// The catalog lock deadline every test that applies the schema passes to
+    /// [`Self::with_catalog_lock_wait`], so parallel fixtures on one loaded
+    /// cluster outwait each other's baselines.
+    pub const TEST_CATALOG_LOCK_DEADLINE: Duration = Duration::from_secs(240);
 
     /// Bound the wait for the cluster-wide catalog lock that a baseline takes:
     /// each lock attempt waits at most `attempt`, and attempts stop at
@@ -160,7 +166,6 @@ impl BaselineState {
 const APPLY_LOCK_POLL: Duration = Duration::from_millis(100);
 const APPLY_LOCK_TIMEOUT: Duration = Duration::from_secs(600);
 // Leave time for diagnostics and cleanup inside gdaemon callers' 300s timeout.
-const BASELINE_CATALOG_LOCK_TIMEOUT_MS: i64 = 30_000;
 const BASELINE_CATALOG_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Serialize every schema apply in the database on one session-level lock.
@@ -402,7 +407,8 @@ fn acquire_baseline_catalog_lock(
     transaction: &mut Transaction<'_>,
     wait: (Duration, Duration),
 ) -> Result<(), SchemaError> {
-    let _ = wait;
+    let (attempt, deadline) = wait;
+    let started = Instant::now();
     // Advisory locks are database-local, but every baseline updates the same
     // cluster-wide roles. Lock before reading them to avoid stale pg_authid
     // tuples in concurrent bootstraps. Baseline role DDL already needs superuser.
@@ -413,29 +419,52 @@ fn acquire_baseline_catalog_lock(
     )?;
     let previous: String = row.get(0);
     let previous_ms: i64 = row.get(1);
-    let timeout_ms = if previous_ms == 0 {
-        BASELINE_CATALOG_LOCK_TIMEOUT_MS
-    } else {
-        previous_ms.min(BASELINE_CATALOG_LOCK_TIMEOUT_MS)
+    let total = match u64::try_from(previous_ms) {
+        Ok(ms) if ms > 0 => deadline.min(Duration::from_millis(ms)),
+        _ => deadline,
     };
-    transaction.query_one(
-        "SELECT set_config('lock_timeout', $1, true)",
-        &[&format!("{timeout_ms}ms")],
-    )?;
-    transaction.batch_execute("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")?;
+    let mut wait_for = attempt.min(total);
+    loop {
+        // A zero lock_timeout would wait forever, so an attempt waits at least 1 ms.
+        let timeout_ms = wait_for.as_millis().max(1);
+        transaction.query_one(
+            "SELECT set_config('lock_timeout', $1, true)",
+            &[&format!("{timeout_ms}ms")],
+        )?;
+        // A failed LOCK aborts only its savepoint, so the next attempt can run.
+        let mut savepoint = transaction.transaction()?;
+        match savepoint.batch_execute("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")
+        {
+            Ok(()) => {
+                savepoint.commit()?;
+                break;
+            }
+            Err(error) if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => {
+                savepoint.rollback()?;
+                // The budget is read after the rollback, before any retry.
+                match catalog_lock_retry(attempt, total, started.elapsed()) {
+                    Some(next) => wait_for = next,
+                    None => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     transaction.query_one("SELECT set_config('lock_timeout', $1, true)", &[&previous])?;
     Ok(())
 }
 
 /// The wait for the next catalog lock attempt after one timed out, `elapsed`
-/// into a `total` budget, or `None` when no attempt is left.
-#[cfg_attr(not(test), allow(dead_code))]
+/// into a `total` budget, or `None` when no attempt is left: an attempt that
+/// covered the whole budget was the only one, and none starts with less than
+/// 1 ms of the budget left.
 pub(super) fn catalog_lock_retry(
     attempt: Duration,
     total: Duration,
     elapsed: Duration,
 ) -> Option<Duration> {
-    (elapsed < total).then(|| attempt.min(total - elapsed).max(Duration::from_millis(1)))
+    let remaining = total.saturating_sub(elapsed);
+    (attempt < total && remaining >= Duration::from_millis(1)).then(|| attempt.min(remaining))
 }
 
 /// Name of the agent-auth schema that serves the hub living in `schema`.

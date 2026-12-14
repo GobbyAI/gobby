@@ -14,7 +14,12 @@ fn retired_terminal_config_rows_are_deleted() -> anyhow::Result<()> {
         .iter()
         .position(|migration| migration.version == 502)
         .unwrap_or(MIGRATIONS.len());
-    SchemaRunner::with_migrations_for_test(&mut client, "public", &MIGRATIONS[..index])?.apply()?;
+    SchemaRunner::with_migrations_for_test(&mut client, "public", &MIGRATIONS[..index])?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     for key in [
         "tmux",
         "tmux.enabled",
@@ -34,7 +39,12 @@ fn retired_terminal_config_rows_are_deleted() -> anyhow::Result<()> {
     let before: i64 = client
         .query_one("SELECT revision FROM config_state WHERE id = true", &[])?
         .get(0);
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     let remaining: Vec<String> = client
         .query("SELECT key FROM config_store ORDER BY key", &[])?
         .iter()
@@ -53,6 +63,10 @@ fn retired_terminal_config_rows_are_deleted() -> anyhow::Result<()> {
     assert_eq!(after, before + 1);
     assert_eq!(
         SchemaRunner::new(&mut client, "public")?
+            .with_catalog_lock_wait(
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE
+            )
             .apply()?
             .migrations_applied,
         0
@@ -76,7 +90,12 @@ fn non_native_terminal_rows_are_deleted() -> anyhow::Result<()> {
         .iter()
         .position(|migration| migration.version == 502)
         .unwrap_or(MIGRATIONS.len());
-    SchemaRunner::with_migrations_for_test(&mut client, "public", &MIGRATIONS[..index])?.apply()?;
+    SchemaRunner::with_migrations_for_test(&mut client, "public", &MIGRATIONS[..index])?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     client.batch_execute(
         "INSERT INTO users (id, email, name, password_hash)
          VALUES ('99999999-9999-4999-8999-999999999999', 'terminal-migration@test.local', 'test', 'x');
@@ -99,7 +118,12 @@ fn non_native_terminal_rows_are_deleted() -> anyhow::Result<()> {
                  'cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'test', 'test',
                  'dddddddd-dddd-4ddd-8ddd-dddddddddddd');",
     )?;
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     let backends: Vec<String> = client
         .query("SELECT backend FROM terminals ORDER BY backend", &[])?
         .iter()

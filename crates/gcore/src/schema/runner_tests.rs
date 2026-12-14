@@ -495,7 +495,12 @@ fn scratch_drop_reaps_the_principal_roles_its_database_marked() -> anyhow::Resul
 }
 
 fn install_baseline(client: &mut Client) -> anyhow::Result<()> {
-    SchemaRunner::new(client, "public")?.apply()?;
+    SchemaRunner::new(client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     Ok(())
 }
 
