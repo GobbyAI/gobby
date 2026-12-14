@@ -104,9 +104,16 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
     let group = &manifest["groups"]["catalog_ai"][group_name];
     let (seen, requests) = mpsc::unbounded_channel();
     let mut authorities = BTreeMap::new();
-    for (name, _) in expected_requests(recording) {
-        let reply = &group["loopback_fakes"][&name]["replies"][0];
-        let path = reply["path"].as_str().expect("loopback route");
+    let loopbacks = group["loopback_fakes"]
+        .as_object()
+        .expect("recorded loopbacks");
+    for (name, fake) in loopbacks {
+        let reply = &fake["replies"][0];
+        if reply["path"] != "/v1/systemone" {
+            continue;
+        }
+        let name = name.to_owned();
+        let path = "/v1/systemone";
         let body = reply["body"].to_string();
         let status = reply["status"].as_u64().map_or(StatusCode::OK, |code| {
             StatusCode::from_u16(code.try_into().expect("HTTP status range"))
@@ -285,5 +292,65 @@ async fn decision_partial_success_matches_recorded_contract() {
     assert_eq!(
         result["success"], recording["response"]["success"],
         "the tool succeeds when an endpoint answers"
+    );
+}
+
+async fn replay_tool(recording: &Value, names: &[&str]) -> Value {
+    let (ai, requests) = fixture(recording).await;
+    let questions = questions(recording, names);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        gobby_ai::decisions::evaluate_tool(
+            &ai,
+            &recording["invocation"]["arguments"]["state"],
+            &questions,
+        ),
+    )
+    .await
+    .expect("decision evaluation completed");
+    assert_provider_requests(requests, recording);
+    result
+}
+
+#[tokio::test]
+async fn decision_equal_endpoints_match_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_equal_endpoints.json"
+    ))
+    .expect("v3 equal-endpoints recording");
+    let result = replay_tool(&recording, &["selection", "binary"]).await;
+    assert_eq!(result["success"], recording["response"]["success"]);
+    assert_eq!(
+        result["answers"],
+        recording["response"]["result"]["answers"]
+    );
+}
+
+#[tokio::test]
+async fn decision_unrouted_type_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_unrouted_type.json"
+    ))
+    .expect("v3 unrouted-type recording");
+    let result = replay_tool(&recording, &["selection", "binary", "ranking"]).await;
+    assert_eq!(result["success"], recording["response"]["success"]);
+    assert_eq!(
+        result["answers"], recording["response"]["result"]["answers"],
+        "the unrouted question reports its own type-specific failure"
+    );
+}
+
+#[tokio::test]
+async fn decision_all_failed_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_all_failed.json"
+    ))
+    .expect("v3 all-failed recording");
+    let result = replay_tool(&recording, &["ranking"]).await;
+    assert_eq!(result["answers"], recording["response"]["answers"]);
+    assert_eq!(result["success"], recording["response"]["success"]);
+    assert_eq!(
+        result, recording["response"],
+        "an all-failed call reports the first question's failure at the top level"
     );
 }
