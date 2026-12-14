@@ -605,6 +605,60 @@ async fn fixture_with_mcp_rule(body: &Value) -> Result<Fixture> {
 }
 
 #[tokio::test]
+async fn native_mcp_rule_mutations_publish_and_remove_global_export() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let yaml = fixture
+        .home()
+        .join("workflows/rules")
+        .join(format!("{PROBE}.yaml"));
+    let revision = stored(&fixture).await?["revision"]
+        .as_i64()
+        .unwrap_or_default();
+    let mut revisions = fixture.watch_revisions().await?;
+    let call = |tool, args| fixture.registry.call(SERVER, tool, session_caller(), args);
+
+    let created = call(
+        "create_rule",
+        json!({"name": PROBE, "definition": definition("synthetic-group"), "make_template": true}),
+    )
+    .await;
+    assert!(created.is_ok(), "native rule create: {created:?}");
+    let created = created?;
+    assert_eq!(created["success"], true);
+    assert_eq!(created["rule"]["name"], PROBE);
+    let initial = std::fs::read_to_string(&yaml)?;
+    assert!(initial.contains("rules:"), "{initial}");
+    assert!(initial.contains(PROBE), "{initial}");
+
+    let updated = call(
+        "update_rule",
+        json!({"name": PROBE, "description": "updated rule export", "make_template": true}),
+    )
+    .await?;
+    assert_eq!(updated["success"], true);
+    assert_eq!(updated["rule"]["id"], created["rule"]["id"]);
+    let exported = std::fs::read_to_string(&yaml)?;
+    assert!(exported.contains("updated rule export"), "{exported}");
+    assert_eq!(
+        stored(&fixture).await?["rules"][0]["description"],
+        "updated rule export"
+    );
+
+    let deleted = call("delete_rule", json!({"name": PROBE})).await?;
+    assert_eq!(deleted["success"], true);
+    assert_eq!(deleted["deleted"]["id"], created["rule"]["id"]);
+    assert!(!yaml.try_exists()?);
+    assert!(!stored(&fixture).await?["rules"][0]["deleted_at"].is_null());
+    assert_eq!(
+        revisions.through_fence().await?,
+        (1..=3)
+            .map(|offset| format!("rules:{}", revision + offset))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rule_mcp_mutations_relay_without_local_effects() -> Result<()> {
     let fixture = Fixture::open().await?;
     let mut revisions = fixture.watch_revisions().await?;

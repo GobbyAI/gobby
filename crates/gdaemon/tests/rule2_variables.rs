@@ -877,6 +877,58 @@ async fn variable_file_effects_stay_under_verified_root() -> Result<()> {
 }
 
 #[tokio::test]
+async fn native_mcp_variable_mutations_publish_and_remove_global_export() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let yaml = fixture
+        .home()
+        .join("workflows/variables")
+        .join(format!("{NAME}.yaml"));
+    let revision = stored(&fixture).await?["revision"]
+        .as_i64()
+        .unwrap_or_default();
+    let mut revisions = fixture.watch_revisions().await?;
+    let call = |tool, args| fixture.registry.call(SERVER, tool, operator(), args);
+
+    let created = call(
+        "create_variable",
+        json!({"name": NAME, "value": true, "make_template": true}),
+    )
+    .await;
+    assert!(created.is_ok(), "native variable create: {created:?}");
+    let created = created?;
+    assert_eq!(created["success"], true);
+    assert_eq!(created["variable"]["name"], NAME);
+    let initial = fs::read_to_string(&yaml)?;
+    assert!(initial.contains("type: variable"), "{initial}");
+    assert!(initial.contains("value: true"), "{initial}");
+
+    let updated = call(
+        "update_variable",
+        json!({"name": NAME, "value": null, "description": "updated variable export", "make_template": true}),
+    )
+    .await?;
+    assert_eq!(updated["success"], true);
+    assert_eq!(updated["variable"]["id"], created["variable"]["id"]);
+    let exported = fs::read_to_string(&yaml)?;
+    assert!(exported.contains("value: true"), "{exported}");
+    assert!(exported.contains("updated variable export"), "{exported}");
+    assert_eq!(stored(&fixture).await?["rows"][0]["default_value"], true);
+
+    let deleted = call("delete_variable", json!({"name": NAME})).await?;
+    assert_eq!(deleted["success"], true);
+    assert_eq!(deleted["deleted"]["id"], created["variable"]["id"]);
+    assert!(!yaml.try_exists()?);
+    assert!(!stored(&fixture).await?["rows"][0]["deleted_at"].is_null());
+    assert_eq!(
+        revisions.through_fence().await?,
+        (1..=3)
+            .map(|offset| format!("variables:{}", revision + offset))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn variable_s16_mcp_mutations_relay_without_local_effects() -> Result<()> {
     let fixture = Fixture::open().await?;
     let path = file_probe(&fixture)?;
