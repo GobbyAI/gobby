@@ -748,6 +748,13 @@ impl NodeCheckoutBackend for DeliveryNode {
 struct ArgumentHelpers;
 
 impl HelperHost for ArgumentHelpers {
+    fn task_id<'a>(
+        &'a self,
+        _reference: &'a str,
+    ) -> crate::condition::rule_queries::QueryFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
         Err(HelperError::UnavailableReader)
     }

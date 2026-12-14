@@ -7,6 +7,7 @@
 
 mod analysis;
 pub mod projection;
+pub(crate) mod rule;
 mod walk;
 mod yaml;
 
