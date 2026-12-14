@@ -973,3 +973,170 @@ async fn history_renewal_and_grant_callers_get_no_native_history() -> Result<()>
     assert_eq!(harness.python.calls(), 0);
     Ok(())
 }
+
+#[cfg(unix)]
+mod attachment_hygiene {
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::DirBuilderExt;
+
+    use chrono::{DateTime, Utc};
+    use gobby_chat::sweep::StaleUploads;
+    use gobby_core::periodic::NativeStop;
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const PROJECT: &str = "cc9c2f66-af89-45e3-ba50-78e66881751b";
+    const CUTOFF: &str = "2020-01-02T00:00:00Z";
+    const OLD: &str = "2020-01-01T00:00:00Z";
+    const TERMINAL: &str = "hygiene-terminal-conversation";
+    const BYTES: &[u8] = b"stale upload fixture";
+
+    type ClaimState = (Option<String>, Option<String>);
+
+    async fn claim_state(db: &Fixture, id: &str) -> Result<Option<ClaimState>> {
+        let row = db
+            .client
+            .query_opt(
+                "SELECT claim_token::text, claimed_at::text FROM chat_attachments
+                 WHERE id = $1::text::uuid",
+                &[&id],
+            )
+            .await?;
+        Ok(row.map(|row| (row.get(0), row.get(1))))
+    }
+
+    async fn check_sweep(
+        namespace: AttachmentNamespace,
+        directory: &str,
+        configure_home: bool,
+    ) -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        db.client
+            .batch_execute(
+                "INSERT INTO users (id, email, name, password_hash)
+                 VALUES ('cc9c2f66-af89-45e3-ba50-78e66881751a', 'sweep@example.test', 'Sweep', 'fixture');
+                 INSERT INTO machines (id, owner_user_id)
+                 VALUES ('cc9c2f66-af89-45e3-ba50-78e66881751a', 'cc9c2f66-af89-45e3-ba50-78e66881751a');
+                 INSERT INTO projects (id, name)
+                 VALUES ('cc9c2f66-af89-45e3-ba50-78e66881751b', 'Sweep');
+                 INSERT INTO chat_attachment_cleanup_fences (scope_kind, scope_id, state)
+                 VALUES ('conversation', 'hygiene-terminal-conversation', 'terminal');",
+            )
+            .await?;
+
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("files");
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let size = i32::try_from(BYTES.len())?;
+        let mut fixtures = Vec::new();
+        for (label, published, created, claimed, live_claim, conversation, eligible) in [
+            (
+                "expired unpublished",
+                false,
+                OLD,
+                Some(OLD),
+                false,
+                None,
+                true,
+            ),
+            ("expired unbound", true, OLD, None, false, None, true),
+            ("at cutoff", true, CUTOFF, None, false, None, false),
+            ("live claim", true, OLD, None, true, None, false),
+            (
+                "terminal bound",
+                true,
+                OLD,
+                None,
+                false,
+                Some(TERMINAL),
+                false,
+            ),
+            (
+                "ambiguous unpublished",
+                false,
+                OLD,
+                None,
+                false,
+                None,
+                false,
+            ),
+        ] {
+            let id = Uuid::new_v4().to_string();
+            let token = (claimed.is_some() || live_claim).then(|| Uuid::new_v4().to_string());
+            let parent = format!("{directory}/{PROJECT}/{}/{id}", &id[..2]);
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root.join(&parent))?;
+            let locator = format!("{parent}/fixture.png");
+            let path = root.join(&locator);
+            fs::write(&path, BYTES)?;
+            db.client
+                .execute(
+                    "INSERT INTO chat_attachments (id, machine_id, project_id, filename, mime_type,
+                        size_bytes, local_path, published, created_at, claim_token, claimed_at,
+                        conversation_id, bound_at)
+                     VALUES ($1::text::uuid, 'cc9c2f66-af89-45e3-ba50-78e66881751a', $2::text::uuid,
+                        'fixture.png', 'image/png', $3, $4, $5, $6::text::timestamptz,
+                        $7::text::uuid, CASE WHEN $8 THEN clock_timestamp() ELSE $9::text::timestamptz END,
+                        $10::text, CASE WHEN $10::text IS NULL THEN NULL ELSE $6::text::timestamptz END)",
+                    &[&id, &PROJECT, &size, &locator, &published, &created, &token, &live_claim,
+                      &claimed, &conversation],
+                )
+                .await?;
+            let claim = claim_state(&db, &id).await?;
+            assert!(claim.is_some(), "seeded {label} row");
+            assert_eq!(fs::read(&path)?, BYTES, "seeded {label} file");
+            fixtures.push((label, id, path, claim, eligible));
+        }
+
+        let mut bootstrap = "datastore_mode: local\n".to_owned();
+        if configure_home {
+            bootstrap.push_str(&format!("files_home: {}\n", json!(root)));
+        }
+        let harness = Harness::open_with_bootstrap(
+            Some(Arc::clone(&db.pool)),
+            namespace,
+            ConfinedHistory::default(),
+            None,
+            &bootstrap,
+        )
+        .await?;
+        let sweep = StaleUploads::new(Arc::clone(&db.pool), &harness.state.context);
+        let cutoff = CUTOFF.parse::<DateTime<Utc>>()?;
+        let (_sender, receiver) = watch::channel(false);
+        let removed = timeout(TIMEOUT, sweep.sweep(cutoff, &NativeStop(receiver))).await??;
+        assert_eq!(removed, if configure_home { 2 } else { 0 });
+
+        for (label, id, path, claim, eligible) in fixtures {
+            if eligible && configure_home {
+                assert_eq!(claim_state(&db, &id).await?, None, "removed {label} row");
+                assert!(!path.try_exists()?, "removed {label} file");
+            } else {
+                assert_eq!(claim_state(&db, &id).await?, claim, "kept {label} row");
+                assert_eq!(fs::read(&path)?, BYTES, "kept {label} file");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sweep_deletes_only_stale_uploads_in_the_legacy_layout() -> Result<()> {
+        check_sweep(AttachmentNamespace::Legacy, "_personal/attachments", true).await
+    }
+
+    #[tokio::test]
+    async fn sweep_deletes_only_stale_uploads_in_the_canonical_layout() -> Result<()> {
+        check_sweep(AttachmentNamespace::Canonical, "attachments", true).await
+    }
+
+    #[tokio::test]
+    async fn sweep_without_files_home_keeps_rows_and_files_in_both_layouts() -> Result<()> {
+        check_sweep(AttachmentNamespace::Legacy, "_personal/attachments", false).await?;
+        check_sweep(AttachmentNamespace::Canonical, "attachments", false).await
+    }
+}
