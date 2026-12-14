@@ -8890,7 +8890,8 @@ mod ownership_facts {
             Box::pin(async { Read::Missing })
         }
 
-        /// No operation in progress; the index and HEAD both differ in a.rs; status is clean.
+        /// No operation in progress; a.rs is tracked and clean: ls-files lists it, and neither
+        /// diff nor status reports it.
         fn git<'a>(
             &'a self,
             _cwd: &'a str,
@@ -8904,9 +8905,9 @@ mod ownership_facts {
                 git_reply(0, ".git/rebase-merge\n.git/rebase-apply\n")
             } else if has("--show-toplevel") {
                 git_reply(0, "/main\n")
-            } else if has("diff") {
+            } else if has("ls-files") {
                 git_reply(0, "a.rs\0")
-            } else if has("status") {
+            } else if has("diff") || has("status") {
                 git_reply(0, "")
             } else {
                 Err(GitChildError::SpawnFailed)
@@ -9388,7 +9389,7 @@ mod ownership_facts {
     async fn clean_releases_apply_once_before_the_rules() {
         let mut pass = OwnershipPass::new(clean_foreign_ledger());
         run(
-            &shell_write("git commit -a"),
+            &shell_write("git commit a.rs"),
             Some(SESSION),
             PassProject::Project(PROJECT),
             &mut pass,
@@ -9400,7 +9401,7 @@ mod ownership_facts {
 
         let mut pass = OwnershipPass::new(Some(World::default()));
         run(
-            &shell_write("git commit -a"),
+            &shell_write("git commit a.rs"),
             Some(SESSION),
             PassProject::Project(PROJECT),
             &mut pass,
@@ -9417,7 +9418,7 @@ mod ownership_facts {
             let mut pass = OwnershipPass::new(clean_foreign_ledger());
             pass.release_result = Err(error);
             let outcome = run(
-                &shell_write("git commit -a"),
+                &shell_write("git commit a.rs"),
                 Some(SESSION),
                 PassProject::Project(PROJECT),
                 &mut pass,
