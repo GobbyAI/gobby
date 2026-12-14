@@ -6,12 +6,13 @@
 //! door fails closed instead of treating it as an allow that skips the rule pass.
 
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use gobby_core::admission::AgentClaims;
 use gobby_core::family::FamilyContext;
+use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
@@ -20,12 +21,13 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
 };
 use gobby_ingress::adapters::agy::{
-    AgyDispatches, execution_num, merge_start, start_clears_help_deferral,
+    self, AgyDispatches, execution_num, merge_start, start_clears_help_deferral,
     strip_unbudgeted_force_continue,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
 use gobby_ingress::adapters::codex::CodexObservations;
+use gobby_ingress::adapters::droid;
 use gobby_ingress::adapters::grok::names_overflow;
 use gobby_ingress::adapters::{AdapterKind, select};
 use gobby_ingress::cwd_marker_checkout::{
@@ -62,7 +64,7 @@ use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCod
 
 mod steps;
 
-use steps::{CodexReads, GrokOverflow, Translator, forces_continue};
+use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
 
 /// The rule pass a delivery runs through. The driver owns audit records and session
 /// variables, and derives whether it may rewrite tool input from the event's source.
@@ -123,6 +125,26 @@ pub struct GrokSessionsRoot(pub Option<PathBuf>);
 /// names it; without a home no overflow file is read.
 pub fn grok_sessions_root(home: Option<&Path>) -> GrokSessionsRoot {
     GrokSessionsRoot(home.map(|home| home.join(".grok/sessions")))
+}
+
+/// The one directory a Droid session's transcript may be read under, as a context extension.
+/// While none is bound, no Droid transcript is read.
+pub struct DroidSessionsRoot(pub Option<PathBuf>);
+
+/// The production root: Droid's sessions directory under the OS `home`. A delivery never
+/// names it; without a home no transcript is read.
+pub fn droid_sessions_root(home: Option<&Path>) -> DroidSessionsRoot {
+    DroidSessionsRoot(home.map(|home| home.join(".factory/sessions")))
+}
+
+/// The one directory an AGY conversation's transcript may be read under, as a context
+/// extension. While none is bound, no AGY transcript is read.
+pub struct AgyBrainRoot(pub Option<PathBuf>);
+
+/// The production root: AGY's brain directory under the OS `home`. A delivery never names
+/// it; without a home no transcript is read.
+pub fn agy_brain_root(home: Option<&Path>) -> AgyBrainRoot {
+    AgyBrainRoot(home.map(|home| home.join(".gemini/antigravity-cli/brain")))
 }
 
 /// The projects domain's cwd-marker checkout writer, as a context extension.
@@ -271,10 +293,22 @@ impl HookExecution {
             _ => None,
         };
         let (overflow, overflow_permit) = overflow.unzip();
+        let transcript = self
+            .transcript(
+                &rows,
+                hub,
+                scope,
+                header.as_deref(),
+                kind,
+                &envelope.input_data,
+            )
+            .await;
+        let (transcript, transcript_permit) = transcript.unzip();
         let adapter = Arc::new(Translator {
             kind,
             saved_result,
             overflow,
+            transcript,
             envelope,
             admitted_header,
             live_decision_id,
@@ -288,7 +322,10 @@ impl HookExecution {
             response: Map::new(),
             evaluated: false,
         };
-        let Some(event) = adapter.translate(overflow_permit).await? else {
+        let Some(event) = adapter
+            .translate(overflow_permit.or(transcript_permit))
+            .await?
+        else {
             return Ok(empty);
         };
         let (start, mut event) = match adapter.dispatches(event) {
@@ -525,6 +562,86 @@ impl HookExecution {
         let permit = permits.acquire_owned().await.ok()?;
         let session = session.to_owned();
         Some((GrokOverflow { root, session }, permit))
+    }
+
+    /// The transcript a local Droid or AGY delivery's adapter may read, and the permit the
+    /// read holds. Only the hub's row of the session the admitted header names, carrying this
+    /// delivery's CLI session id and source, names it, and only in the CLI's own layout below
+    /// its root, as plain names (droid.py:179-206, agy.py:88-96). The payload's own path is
+    /// never read. `None` reads nothing.
+    async fn transcript(
+        &self,
+        rows: &HookRows<'_>,
+        hub: Uuid,
+        scope: EpochScope,
+        header: Option<&str>,
+        kind: AdapterKind,
+        input: &Value,
+    ) -> Option<(TranscriptRead, OwnedSemaphorePermit)> {
+        if scope != EpochScope::Local || hub.is_nil() {
+            return None;
+        }
+        // Each tail is the one its gsessions reader asks for, so its offsets line up.
+        let (external_id, source, root, tail) = match kind {
+            AdapterKind::Droid => {
+                let root = self.context.extension::<DroidSessionsRoot>()?.0.clone()?;
+                let id = droid::session_external_id(input.as_object()?)?;
+                (id, SessionSource::Droid, root, 262_144)
+            }
+            AdapterKind::Agy => {
+                let root = self.context.extension::<AgyBrainRoot>()?.0.clone()?;
+                let id = agy::session_external_id(input)?;
+                (id, SessionSource::Agy, root, 65_536)
+            }
+            _ => return None,
+        };
+        let transcripts = self.context.extension::<TranscriptHost>()?;
+        if !root.is_absolute() {
+            return None;
+        }
+        let row = bound_session(rows, header, hub, &external_id, source).await?;
+        let path = PathBuf::from(row.transcript_path?);
+        let parts: Vec<&str> = path
+            .strip_prefix(&root)
+            .ok()?
+            .components()
+            .map(|part| match part {
+                Component::Normal(name) => name.to_str(),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let own = match kind {
+            // <project folder>/<session id>.jsonl
+            AdapterKind::Droid => {
+                matches!(parts.as_slice(), [_, file] if *file == format!("{external_id}.jsonl"))
+            }
+            // <session id>/.system_generated/logs/transcript_full.jsonl
+            _ => {
+                parts
+                    == [
+                        external_id.as_str(),
+                        ".system_generated",
+                        "logs",
+                        "transcript_full.jsonl",
+                    ]
+            }
+        };
+        if !own {
+            return None;
+        }
+        let relative = RelPath::new(&parts.join("/")).ok()?;
+        let permit = Arc::clone(transcripts.permits())
+            .acquire_owned()
+            .await
+            .ok()?;
+        Some((
+            TranscriptRead {
+                root,
+                relative,
+                tail,
+            },
+            permit,
+        ))
     }
 }
 
