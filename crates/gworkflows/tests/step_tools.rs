@@ -2626,3 +2626,21 @@ fn before_handler_condition_applies_the_selection_fence_without_a_project() {
     ));
     assert_answers(rows);
 }
+
+#[test]
+fn before_handler_projection_is_empty_after_checking_arity() {
+    let (_checkout, root) = project_checkout();
+    std::fs::create_dir(root.join(".git")).expect("checkout marker");
+    let cwd = root.to_str().expect("test checkout path");
+    const EMPTY: &str = "projected_definition_pins({'file_path': 'tests/fixture.py', 'old_string': 'absent', 'new_string': 'value = 1'}) == []";
+    let adjust = |call: &mut Call| call.project = PassProject::Project(PROJECT);
+    let mut rows = Vec::new();
+    rows.extend(conditional(EMPTY, Some(cwd), Some(true), adjust));
+    rows.extend(conditional(
+        "projected_definition_pins(None, None, None)",
+        Some(cwd),
+        None,
+        adjust,
+    ));
+    assert_answers(rows);
+}

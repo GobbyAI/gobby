@@ -26,6 +26,9 @@ use uuid::Uuid;
 
 const OBSERVE: &str = "observe_context";
 
+#[path = "support/projected_definition_pins.rs"]
+mod projected_definition_pins;
+
 struct Rows(Vec<StoredRule>);
 
 impl CompiledRuleSource for Rows {
