@@ -33,12 +33,12 @@ fn collect_effects() -> (StatusSink, Arc<Mutex<Vec<StatusEffects>>>) {
     (sink, effects)
 }
 
-fn assert_session_updated(effects: &Mutex<Vec<StatusEffects>>, session_id: Uuid) {
+fn assert_session_updated(effects: &Mutex<Vec<StatusEffects>>, session_id: Uuid, project_id: Uuid) {
     let mut effects = effects.lock().expect("hook effects");
     assert_eq!(effects.len(), 1);
     let effect = effects.pop().expect("session update effect");
     assert_eq!(effect.session_id, session_id);
-    assert_eq!(effect.project_id, PROJECT);
+    assert_eq!(effect.project_id, project_id);
     assert_eq!(effect.event, "session_updated");
     assert!(effect.transition.is_none());
 }
@@ -390,8 +390,8 @@ fn hook_mutation_counters_match_storage() -> Result<()> {
         )?;
         assert!(patched.is_some());
         assert!(summarized.is_some());
-        assert_session_updated(&effects, SESSION);
-        assert_session_updated(&summary_effects, SESSION);
+        assert_session_updated(&effects, SESSION, PROJECT);
+        assert_session_updated(&summary_effects, SESSION, PROJECT);
         assert!(rows.reset_transcript_processed(SESSION).await?.is_some());
         assert!(rows.mark_had_edits(SESSION).await?.is_some());
         assert!(
@@ -541,7 +541,7 @@ fn scoped_backfill_requires_the_current_session_project() -> Result<()> {
             .await?
             .and_then(|row| row.terminal_context);
         assert_eq!(updated, Some(incoming));
-        assert_session_updated(&effects, SESSION);
+        assert_session_updated(&effects, SESSION, current.project_id);
         Ok(())
     })
 }
@@ -913,7 +913,7 @@ fn terminal_context_and_clear_successor_match_storage() -> Result<()> {
             .backfill_terminal_context(fixture.successor, backfill.as_object(), Some(&current))
             .await?
             .expect("backfilled row");
-        assert_session_updated(&effects, fixture.successor);
+        assert_session_updated(&effects, fixture.successor, PROJECT);
         let terminal = Uuid::new_v4();
         assert_eq!(
             backfilled.terminal_context.as_ref().expect("context")["keep"],
@@ -928,7 +928,7 @@ fn terminal_context_and_clear_successor_match_storage() -> Result<()> {
             .settle_terminal_context(fixture.successor, settled, "attach_state", "pending")
             .await?
             .expect("pending settlement");
-        assert_session_updated(&effects, fixture.successor);
+        assert_session_updated(&effects, fixture.successor, PROJECT);
         assert_eq!(
             won.terminal_context.expect("settled context")["gobby_terminal_id"],
             terminal.to_string()
@@ -943,7 +943,7 @@ fn terminal_context_and_clear_successor_match_storage() -> Result<()> {
             .clear_gobby_terminal_id(fixture.successor)
             .await?
             .expect("cleared row");
-        assert_session_updated(&effects, fixture.successor);
+        assert_session_updated(&effects, fixture.successor, PROJECT);
         let context = cleared.terminal_context.expect("preserved process");
         assert!(context.get("gobby_terminal_id").is_none());
         assert_eq!(context["parent_pid"], 410);
