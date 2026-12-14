@@ -126,6 +126,12 @@ fn python_text(value: &Value) -> Option<String> {
     }
 }
 
+/// The CLI session id an ACP delivery's event carries: its input's first truthy
+/// `session_id` or `sessionId`, as Python's `str()`.
+pub fn session_external_id(input: &Map<String, Value>) -> Option<String> {
+    first_truthy(input, &["session_id", "sessionId"]).and_then(python_text)
+}
+
 fn first_truthy<'a>(data: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
     keys.iter()
         .filter_map(|key| data.get(*key))
@@ -178,9 +184,7 @@ pub fn translate_event<B: NodeCheckoutBackend>(
         .event_hook(hook_type)
         .and_then(|hook| HookEventType::from_wire(hook.event_type))
         .unwrap_or(HookEventType::Notification);
-    let session_id = first_truthy(&input, &["session_id", "sessionId"])
-        .and_then(python_text)
-        .unwrap_or_default();
+    let session_id = session_external_id(&input).unwrap_or_default();
 
     let mut metadata = Map::new();
     if let Some(original) = first_truthy(&input, &["tool_name", "toolName"]).and_then(python_text) {

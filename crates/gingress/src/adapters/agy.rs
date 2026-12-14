@@ -129,6 +129,13 @@ fn native_hook_type<'d>(delivery: &'d AdapterDelivery<'_>) -> &'d str {
         .unwrap_or_default()
 }
 
+/// The CLI session id an AGY delivery's event carries, read after its payload aliases
+/// (`conversationId` is AGY's session id).
+pub fn session_external_id(input: &Value) -> Option<String> {
+    let (aliased, _) = contract::apply_payload_aliases(input.as_object().cloned()?);
+    acp::session_external_id(&aliased)
+}
+
 /// Python's `invocation_num in (0, "0", None)`, with an absent field read as 0.
 fn first_invocation(value: Option<&Value>) -> bool {
     match value {
