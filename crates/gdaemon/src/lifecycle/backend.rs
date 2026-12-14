@@ -842,6 +842,10 @@ async fn shutdown_signal(shutdown: &mut watch::Receiver<bool>) {
 mod tests;
 
 #[cfg(test)]
+#[path = "backend/ownership_tests.rs"]
+mod ownership_tests;
+
+#[cfg(test)]
 #[path = "backend/drain_tests.rs"]
 mod drain_tests;
 #[cfg(test)]
