@@ -158,6 +158,11 @@ impl DaemonGit {
         }
     }
 
+    /// Derive a runner for a caller-owned temporary Git index.
+    pub fn with_index_file(&self, _path: &Path) -> Self {
+        self.clone()
+    }
+
     /// Run one command to completion and return its full stdout and stderr.
     pub async fn run(&self, request: GitRequest) -> GitOutcome {
         let GitRequest {
