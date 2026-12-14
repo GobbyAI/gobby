@@ -10,6 +10,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 
 use gobby_core::postgres_pool::Pool;
 use serde_json::Value;
@@ -68,11 +69,11 @@ pub trait RuleDefinitionSource {
 
 /// The hub-backed rule source.
 pub struct RuleRepository {
-    pool: Pool,
+    pool: Arc<Pool>,
 }
 
 impl RuleRepository {
-    pub fn new(pool: Pool) -> Self {
+    pub fn new(pool: Arc<Pool>) -> Self {
         Self { pool }
     }
 
