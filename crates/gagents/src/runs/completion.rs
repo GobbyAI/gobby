@@ -26,7 +26,7 @@ pub struct ComposedResult {
 
 impl ComposedResult {
     /// The JSON object Python's waiters get, where an unset optional field has no key.
-    pub(crate) fn to_value(&self) -> Value {
+    pub fn to_value(&self) -> Value {
         let mut value = json!({
             "status": self.status,
             "run_id": self.run_id.to_string(),

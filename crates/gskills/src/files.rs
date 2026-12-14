@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -233,6 +234,24 @@ impl Registry {
             })
         }))
     }
+}
+
+/// Read complete companion bytes for an owner selected in this snapshot.
+pub(crate) async fn delivery_companions(
+    tx: &Transaction<'_>,
+    skill_id: Uuid,
+) -> Result<Vec<(String, String)>, TransactionError> {
+    let rows = tx
+        .query(
+            "SELECT path, content FROM skill_files
+              WHERE skill_id = $1 AND deleted_at IS NULL ORDER BY path",
+            &[&skill_id],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
 }
 
 /// The `file_snapshot` manifest and brief references over companion files
