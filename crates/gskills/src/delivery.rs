@@ -9,7 +9,11 @@ mod page;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::ToolContext;
-use serde_json::{Value, json};
+use gobby_core::session_skills::record_skills_used;
+use gobby_core::session_variables::{
+    SessionVariableError, SessionVariableMutation, append_to_set_variable_in, merge_variables_in,
+};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::files::{delivery_companions, document_projection, file_type, sha256_hex};
@@ -143,10 +147,47 @@ impl crate::registry::Registry {
     /// Persist the ordered completions from one page for an admitted session.
     pub async fn record_delivery_completion(
         &self,
-        _session_id: Uuid,
-        _completed: &[Completion<'_>],
+        session_id: Uuid,
+        completed: &[Completion<'_>],
     ) -> Result<(), DomainError> {
-        Ok(())
+        if completed.is_empty() {
+            return Ok(());
+        }
+        let mut skills = Vec::new();
+        let mut references = Vec::new();
+        let mut levels = Map::new();
+        for Completion { identity, level } in completed {
+            // Delivered reference identities use the validated `skill:path` form.
+            if identity.contains(':') {
+                references.push((*identity).to_owned());
+            } else {
+                skills.push((*identity).to_owned());
+                if let Some(level) = level {
+                    let key = format!("{}_level", identity.replace('-', "_"));
+                    levels.insert(key, Value::String((*level).to_owned()));
+                }
+            }
+        }
+        let lock = SessionVariableMutation { session_id };
+        self.pool()
+            .transaction(Some(&lock), async |tx| {
+                record_skills_used(tx, session_id, &skills).await?;
+                append_to_set_variable_in(tx, session_id, "loaded_skills", &skills, true).await?;
+                append_to_set_variable_in(
+                    tx,
+                    session_id,
+                    "loaded_skill_references",
+                    &references,
+                    true,
+                )
+                .await?;
+                merge_variables_in(tx, session_id, &levels).await
+            })
+            .await
+            .map_err(|error| match error {
+                SessionVariableError::Transaction(error) => Failure::from(error).into(),
+                error => DomainError::internal(error),
+            })
     }
 
     /// Capture one live skill by name using the gateway's project context.
