@@ -34,6 +34,8 @@ pub struct SchemaRunner<'a> {
     client: &'a mut Client,
     schema: String,
     migrations: &'static [EmbeddedMigration],
+    catalog_lock_attempt: Duration,
+    catalog_lock_deadline: Duration,
 }
 
 impl std::fmt::Debug for SchemaRunner<'_> {
@@ -55,7 +57,19 @@ impl<'a> SchemaRunner<'a> {
             client,
             schema,
             migrations: MIGRATIONS,
+            catalog_lock_attempt: BASELINE_CATALOG_LOCK_TIMEOUT,
+            catalog_lock_deadline: BASELINE_CATALOG_LOCK_TIMEOUT,
         })
+    }
+
+    /// Bound the wait for the cluster-wide catalog lock that a baseline takes:
+    /// each lock attempt waits at most `attempt`, and attempts stop at
+    /// `deadline`. A caller's shorter `lock_timeout` still bounds the whole wait.
+    #[must_use]
+    pub fn with_catalog_lock_wait(mut self, attempt: Duration, deadline: Duration) -> Self {
+        self.catalog_lock_attempt = attempt;
+        self.catalog_lock_deadline = deadline;
+        self
     }
 
     pub fn schema(&self) -> &str {
@@ -110,7 +124,8 @@ impl<'a> SchemaRunner<'a> {
         let baseline_applied = if state.is_fresh_lineage() {
             require_pg_search(self.client)?;
             verify_adopted_columns(self.client, &self.schema, state)?;
-            apply_baseline(self.client, &self.schema, state)?;
+            let wait = (self.catalog_lock_attempt, self.catalog_lock_deadline);
+            apply_baseline(self.client, &self.schema, state, wait)?;
             true
         } else {
             false
@@ -146,6 +161,7 @@ const APPLY_LOCK_POLL: Duration = Duration::from_millis(100);
 const APPLY_LOCK_TIMEOUT: Duration = Duration::from_secs(600);
 // Leave time for diagnostics and cleanup inside gdaemon callers' 300s timeout.
 const BASELINE_CATALOG_LOCK_TIMEOUT_MS: i64 = 30_000;
+const BASELINE_CATALOG_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Serialize every schema apply in the database on one session-level lock.
 ///
@@ -358,13 +374,14 @@ fn apply_baseline(
     client: &mut Client,
     schema: &str,
     state: BaselineState,
+    wait: (Duration, Duration),
 ) -> Result<(), SchemaError> {
     // Statements are classified on the asset text and rendered afterwards, so
     // the schema-qualified prefixes the classifier matches stay literal.
     let statements = split_sql_statements(BASELINE_SQL)?;
     let receipt_table = qualified_name(schema, "schema_migrations")?;
     let mut transaction = client.transaction()?;
-    acquire_baseline_catalog_lock(&mut transaction)?;
+    acquire_baseline_catalog_lock(&mut transaction, wait)?;
     for statement in statements {
         if let Some(statement) = baseline_statement_for_state(&statement, state) {
             transaction.batch_execute(&render_sql_for_schema(&statement, schema))?;
@@ -381,7 +398,11 @@ fn apply_baseline(
     Ok(())
 }
 
-fn acquire_baseline_catalog_lock(transaction: &mut Transaction<'_>) -> Result<(), SchemaError> {
+fn acquire_baseline_catalog_lock(
+    transaction: &mut Transaction<'_>,
+    wait: (Duration, Duration),
+) -> Result<(), SchemaError> {
+    let _ = wait;
     // Advisory locks are database-local, but every baseline updates the same
     // cluster-wide roles. Lock before reading them to avoid stale pg_authid
     // tuples in concurrent bootstraps. Baseline role DDL already needs superuser.

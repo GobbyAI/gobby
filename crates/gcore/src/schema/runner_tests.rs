@@ -2749,6 +2749,94 @@ fn baseline_catalog_lock_respects_shorter_timeout_and_recovers() -> anyhow::Resu
     Ok(())
 }
 
+/// Hold the catalog lock on `client` until `release` fires or `hold` passes,
+/// signalling `locked` once it is held.
+fn hold_catalog_lock(
+    client: &mut Client,
+    locked: mpsc::Sender<()>,
+    release: &mpsc::Receiver<()>,
+    hold: StdDuration,
+) -> Result<(), postgres::Error> {
+    let mut held = client.transaction()?;
+    held.batch_execute("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")?;
+    let _ = locked.send(());
+    let _ = release.recv_timeout(hold);
+    held.rollback()
+}
+
+#[test]
+fn baseline_catalog_lock_wait_stops_at_its_deadline() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_first_database, mut first)) = scratch_database()? else {
+        return Ok(());
+    };
+    let Some((_second_database, mut second)) = scratch_database()? else {
+        return Ok(());
+    };
+    second.batch_execute("SET statement_timeout = '30s'; SET lock_timeout = '20s'")?;
+    let (locked, on_locked) = mpsc::channel();
+    let (release, on_release) = mpsc::channel();
+    let outcome = std::thread::scope(|scope| -> anyhow::Result<_> {
+        // A wait that ignores its deadline gets the lock when this hold ends.
+        let holder = scope.spawn(move || {
+            hold_catalog_lock(&mut first, locked, &on_release, StdDuration::from_secs(5))
+        });
+        on_locked.recv_timeout(StdDuration::from_secs(30))?;
+        let outcome = SchemaRunner::new(&mut second, "deadline_baseline")?
+            .with_catalog_lock_wait(StdDuration::from_millis(100), StdDuration::from_millis(300))
+            .apply();
+        let _ = release.send(());
+        holder.join().expect("lock holder must not panic")?;
+        Ok(outcome)
+    })?;
+    let error = outcome.expect_err("the wait must stop at its deadline while the lock is held");
+    assert!(
+        matches!(error, SchemaError::Postgres(ref error) if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE))
+    );
+    let timeout: String = second.query_one("SHOW lock_timeout", &[])?.get(0);
+    assert_eq!(timeout, "20s");
+    Ok(())
+}
+
+#[test]
+fn baseline_catalog_lock_wait_outlasts_one_attempt() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_first_database, mut first)) = scratch_database()? else {
+        return Ok(());
+    };
+    let Some((_second_database, mut second)) = scratch_database()? else {
+        return Ok(());
+    };
+    second.batch_execute("SET statement_timeout = '30s'; SET lock_timeout = '20s'")?;
+    let (locked, on_locked) = mpsc::channel();
+    let (_release, on_release) = mpsc::channel();
+    let report = std::thread::scope(|scope| -> anyhow::Result<_> {
+        // Held across several 100 ms attempts, then released.
+        let holder = scope.spawn(move || {
+            hold_catalog_lock(
+                &mut first,
+                locked,
+                &on_release,
+                StdDuration::from_millis(600),
+            )
+        });
+        on_locked.recv_timeout(StdDuration::from_secs(30))?;
+        let report = SchemaRunner::new(&mut second, "retried_baseline")?
+            .with_catalog_lock_wait(StdDuration::from_millis(100), StdDuration::from_secs(20))
+            .apply()?;
+        holder.join().expect("lock holder must not panic")?;
+        Ok(report)
+    })?;
+    assert!(report.baseline_applied);
+    let timeout: String = second.query_one("SHOW lock_timeout", &[])?.get(0);
+    assert_eq!(timeout, "20s");
+    Ok(())
+}
+
 #[test]
 fn baseline_catalog_lock_releases_after_baseline_failure() -> anyhow::Result<()> {
     let _serial = DATABASE_TEST_LOCK
