@@ -14,6 +14,7 @@ use super::index_resume::{can_resume, ends_line};
 use super::index_sidecar_codec::{
     Checkpoint, Identity, Payload, append_suffix, sidecar_path, source_prefix,
 };
+use super::message_stats::MessageStats;
 use super::parser::CliFormat;
 use super::raw_read::TranscriptFile;
 use super::reader::LineSource;
@@ -51,6 +52,7 @@ pub(crate) struct ResumePoint {
     pub(crate) offset: u64,
     pub(crate) next_parser_index: usize,
     pub(crate) parser_state: Value,
+    pub(crate) stats: MessageStats,
     /// The last group, still open, when the index holds any.
     pub(crate) render: Option<RenderState>,
 }
@@ -83,6 +85,7 @@ pub(crate) fn load_resume_point(
         offset: index.size,
         next_parser_index: index.next_parser_index,
         parser_state: index.parser_state,
+        stats: index.session_stats,
         render: tail
             .groups
             .pop()

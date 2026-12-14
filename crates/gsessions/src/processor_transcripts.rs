@@ -6,7 +6,7 @@
 use std::fs::Metadata;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
@@ -14,18 +14,26 @@ use gobby_core::domain_error::DomainError;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::processor::{ProcessorEvent, ProcessorHost};
+use crate::processor::{ProcessorEvent, ProcessorHost, QuotaSignal};
+use crate::processor_usage::{
+    LiveWrite, SubagentCursors, fresh_records, ingest_subagents, observe_quota, plan_live,
+    store_counts, store_runs, store_tail, stored_session, write_live,
+};
+use crate::reported_usage::collect_runs;
 use crate::tail_cursor::latest_lifecycle_interrupt;
+use crate::transcript_processing::has_tokens;
 use crate::transcripts::index::file_identity;
 use crate::transcripts::index_sidecar::{
     ResumePoint, discard_index_sidecar, load_resume_point, persist_index_at,
 };
+use crate::transcripts::message_stats::{MessageStats, compute_message_stats};
 use crate::transcripts::normalize::normalize_transcript_records;
 use crate::transcripts::parser::{CliFormat, TranscriptParser};
 use crate::transcripts::protocol::TranscriptRecord;
 use crate::transcripts::raw_read::{ConfinedPrimary, TranscriptFile, regular_file_metadata};
 use crate::transcripts::reader::cli_format;
 use crate::transcripts::render::RenderState;
+use crate::usage_ledger::ReportedRun;
 
 /// The bytes after which a pass stops, so a long catch-up yields between passes. A
 /// single longer line is still read whole.
@@ -33,13 +41,13 @@ const CATCHUP_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The file a registration last read: its identity and modification time.
 #[derive(Clone, Copy)]
-struct FileState {
+pub(crate) struct FileState {
     identity: (u64, u64),
     modified: Option<SystemTime>,
 }
 
 impl FileState {
-    fn of(metadata: &Metadata) -> Self {
+    pub(crate) fn of(metadata: &Metadata) -> Self {
         Self {
             identity: file_identity(metadata),
             modified: metadata.modified().ok(),
@@ -71,6 +79,14 @@ pub(crate) struct Progress {
     /// The last turn marker read is an interrupt that a later record may still replace,
     /// because the pass that read it stopped before the end of the transcript.
     held_interrupt: bool,
+    /// The counts over every record read so far.
+    pub(crate) stats: Option<MessageStats>,
+    /// The last pass ended at the end of the transcript.
+    pub(crate) caught_up: bool,
+    pub(crate) subagents: SubagentCursors,
+    /// Droid reports a running total. The first one read from the start of a transcript
+    /// still holds what the session has stored before.
+    droid_total_read: bool,
 }
 
 impl Progress {
@@ -115,6 +131,8 @@ impl Progress {
         self.parser_state = Some(resume.parser_state);
         self.restored_render = resume.render.is_some();
         self.render = resume.render.unwrap_or_default();
+        self.stats = Some(resume.stats);
+        self.droid_total_read = true;
     }
 }
 
@@ -124,18 +142,29 @@ pub(crate) struct Registration {
     pub(crate) session_id: Uuid,
     pub(crate) path: PathBuf,
     pub(crate) source: String,
-    /// Held for a whole pass, and for a whole turn completion.
-    pub(crate) turn: tokio::sync::Mutex<()>,
+    /// Held for a whole pass, for a whole turn completion, and while a registration
+    /// publishes itself and stores its resumed counts. Every registration of the session
+    /// shares it, so one that replaces another waits for the other's work to finish.
+    pub(crate) turn: TurnLock,
     progress: Mutex<Progress>,
 }
 
+/// The turn lock that every registration of one session shares.
+pub(crate) type TurnLock = Arc<tokio::sync::Mutex<()>>;
+
 impl Registration {
-    pub(crate) fn new(session_id: Uuid, path: PathBuf, source: String, progress: Progress) -> Self {
+    pub(crate) fn new(
+        session_id: Uuid,
+        path: PathBuf,
+        source: String,
+        turn: TurnLock,
+        progress: Progress,
+    ) -> Self {
         Self {
             session_id,
             path,
             source,
-            turn: tokio::sync::Mutex::new(()),
+            turn,
             progress: Mutex::new(progress),
         }
     }
@@ -182,20 +211,32 @@ pub(crate) async fn run_pass(
     let Some((primary, batch)) = opened.await? else {
         return Ok(PassOutcome::IDLE);
     };
+    let session_id = registration.session_id;
+    let format = cli_format(&registration.source);
+    let (ledger, now) = (host.ledger(), host.wall_clock());
+    if batch.reset
+        && let Some(ledger) = &ledger
     {
+        // Before the reset itself, so a failed write leaves the reset to the next pass.
+        store_counts(ledger.pool, session_id, &MessageStats::default()).await?;
+    }
+    let (was_caught_up, mirrored, first_total) = {
         let mut progress = registration.progress();
         if batch.reset {
             *progress = Progress::starting_at(batch.metadata.len());
         }
         progress.file_state = Some(FileState::of(&batch.metadata));
-    }
-    let format = cli_format(&registration.source);
+        (
+            progress.caught_up,
+            progress.offset.unwrap_or(0) >= progress.mirror_start_offset,
+            format == CliFormat::Droid && !progress.droid_total_read,
+        )
+    };
     if batch.reset {
         let (path, cache) = (registration.path.clone(), cache_dir.to_path_buf());
         // A leftover index no longer matches the replaced file, so a failure is harmless.
         let _ = blocking(move || discard_index_sidecar(&path, &cache)).await?;
     }
-    let session_id = registration.session_id;
     let interrupted_turn = |cursor| ProcessorEvent::EndInterruptedTurn {
         session_id,
         source: format!("{}.transcript", format.name()),
@@ -207,23 +248,97 @@ pub(crate) async fn run_pass(
             host.observe(interrupted_turn(batch.end)).await?;
             registration.progress().held_interrupt = false;
         }
+        registration.progress().caught_up = batch.caught_up;
+        if let Some(ledger) = &ledger {
+            // Droid's settings and the subagent files change without the transcript.
+            if format == CliFormat::Droid
+                && let Some((row, _)) = stored_session(ledger.pool, session_id, false).await?
+            {
+                let started_at = row.created_at;
+                let runs = blocking(move || {
+                    collect_runs("droid", "", &[], primary.file(), started_at, now)
+                })
+                .await?;
+                store_runs(ledger.pool, session_id, &runs).await?;
+            }
+            if format == CliFormat::Claude {
+                let roots = host.transcript_roots();
+                ingest_subagents(ledger.pool, roots, registration, now).await;
+            }
+        }
         return Ok(PassOutcome::IDLE);
     }
 
     let _ = host.observe(ProcessorEvent::Revive(session_id)).await;
-    let (end, caught_up, metadata) = (batch.end, batch.caught_up, batch.metadata);
+    let stored = match &ledger {
+        Some(ledger) => stored_session(ledger.pool, session_id, first_total).await?,
+        None => None,
+    };
+    let (start, end, caught_up) = (batch.starts[0], batch.end, batch.caught_up);
+    let primary = match (&ledger, &stored) {
+        (Some(ledger), Some((row, _))) if batch.metadata.len() - start > CATCHUP_CHUNK_BYTES => {
+            store_tail(ledger, row, registration, primary, format, now).await?
+        }
+        _ => primary,
+    };
     let parsing = registration.clone();
-    let (parsed, primary) = blocking(move || {
-        let parsed = parse_batch(&parsing, primary.file(), format, &batch.lines);
-        (parsed, primary)
+    let started_at = stored.as_ref().map(|(row, _)| row.created_at);
+    let (parsed, metadata, primary) = blocking(move || {
+        let text = batch.lines.concat();
+        let mut parsed = parse_batch(&parsing, primary.file(), format, &batch.lines, &text);
+        if let Some(started_at) = started_at {
+            let (name, file) = (format.name(), primary.file());
+            parsed.runs = collect_runs(name, &text, &parsed.records, file, started_at, now);
+        }
+        // A catch-up reads history, whose quota is no longer the current one.
+        if was_caught_up && caught_up {
+            parsed.quota = fresh_records(&batch, now);
+        }
+        (parsed, batch.metadata, primary)
     })
     .await?;
+    if let Some(ledger) = &ledger
+        && format == CliFormat::Claude
+    {
+        let roots = host.transcript_roots();
+        ingest_subagents(ledger.pool, roots, registration, now).await;
+    }
     let interrupted = parsed.interrupted.unwrap_or(held_interrupt);
     if interrupted && caught_up {
         host.observe(interrupted_turn(end)).await?;
     }
+    observe_quota(host, session_id, format.name(), parsed.quota).await;
+    let mut stats = registration.progress().stats.clone();
     if parsed.has_activity {
         host.observe(ProcessorEvent::Touch(session_id)).await?;
+        let counted = compute_message_stats(format, &parsed.records);
+        stats.get_or_insert_default().extend(counted);
+    }
+    // Nothing after this transaction can fail the pass, so a retry repeats no event.
+    if let (Some(ledger), Some((row, totals))) = (&ledger, &stored) {
+        let activity = match &stats {
+            Some(stats) if parsed.has_activity => {
+                let records = &parsed.records;
+                let plan = plan_live(row, records, ledger.windows, *totals, caught_up, now).await;
+                Some((plan, stats, was_caught_up || mirrored))
+            }
+            _ => None,
+        };
+        let write = LiveWrite {
+            row,
+            runs: &parsed.runs,
+            activity,
+            records: &parsed.records,
+            now,
+        };
+        let frames = ledger
+            .pool
+            .transaction(None, async |tx| write_live(tx, write).await)
+            .await
+            .map_err(DomainError::internal)?;
+        for frame in frames {
+            let _ = host.observe(ProcessorEvent::Usage(frame)).await;
+        }
     }
 
     let completed_turn = {
@@ -233,6 +348,9 @@ pub(crate) async fn run_pass(
         progress.parser_state = Some(parsed.parser_state);
         progress.render = parsed.render;
         progress.held_interrupt = interrupted && !caught_up;
+        progress.stats = stats;
+        progress.caught_up = caught_up;
+        progress.droid_total_read |= parsed.has_usage;
         let completed_turn = parsed.closed_assistant && progress.completion.take().is_some();
         if parsed.has_user_input {
             progress.completion = None;
@@ -261,17 +379,19 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(DomainError::internal)
 }
 
-struct Batch {
+pub(crate) struct Batch {
     /// The file as it was before the first read.
-    metadata: Metadata,
+    pub(crate) metadata: Metadata,
     /// The file shrank or was replaced, so reading started over.
-    reset: bool,
-    lines: Vec<String>,
-    end: u64,
+    pub(crate) reset: bool,
+    pub(crate) lines: Vec<String>,
+    /// Where each line starts in the file.
+    pub(crate) starts: Vec<u64>,
+    pub(crate) end: u64,
     caught_up: bool,
 }
 
-fn read_batch(
+pub(crate) fn read_batch(
     file: TranscriptFile<'_>,
     previous: Option<FileState>,
     offset: u64,
@@ -289,6 +409,7 @@ fn read_batch(
         metadata,
         reset,
         lines: Vec::new(),
+        starts: Vec::new(),
         end: start,
         caught_up: false,
     };
@@ -301,6 +422,7 @@ fn read_batch(
             batch.caught_up = true;
             break;
         }
+        batch.starts.push(batch.end);
         batch.end += length as u64;
         batch
             .lines
@@ -311,6 +433,10 @@ fn read_batch(
 }
 
 struct ParsedBatch {
+    records: Vec<TranscriptRecord>,
+    runs: Vec<ReportedRun>,
+    quota: Vec<QuotaSignal>,
+    has_usage: bool,
     parser_state: Value,
     render: RenderState,
     last_message_index: Option<usize>,
@@ -327,6 +453,7 @@ fn parse_batch(
     file: TranscriptFile<'_>,
     format: CliFormat,
     lines: &[String],
+    text: &str,
 ) -> ParsedBatch {
     let (parser_state, mut render, start_index) = {
         let progress = registration.progress();
@@ -342,8 +469,7 @@ fn parse_batch(
     if let Some(state) = &parser_state {
         parser.hydrate_state(state);
     }
-    let records =
-        normalize_transcript_records(format, parser.parse_lines(&lines.concat(), start_index));
+    let records = normalize_transcript_records(format, parser.parse_lines(text, start_index));
     let messages = || {
         records.iter().filter_map(|record| match record {
             TranscriptRecord::Message(message) => Some(message),
@@ -367,8 +493,12 @@ fn parse_batch(
                     "tool_result" | "mcp_tool_result"
                 )
         }),
+        has_usage: messages().any(|message| message.usage.as_ref().is_some_and(has_tokens)),
         closed_assistant: closed.iter().any(|message| message.role == "assistant"),
         interrupted: latest_lifecycle_interrupt(Some(format.name()), lines),
         render,
+        runs: Vec::new(),
+        quota: Vec::new(),
+        records,
     }
 }

@@ -39,6 +39,7 @@ pub mod owner;
 pub mod ports;
 pub mod processor;
 mod processor_transcripts;
+mod processor_usage;
 pub mod progress;
 pub mod readonly_guard;
 mod readonly_params;

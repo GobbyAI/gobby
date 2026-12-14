@@ -22,7 +22,7 @@ use crate::reported_usage::{api_calls, collect_runs};
 use crate::store::session_row;
 use crate::token_events::event_timestamp;
 use crate::transcripts::index_sidecar::persist_index_at;
-use crate::transcripts::message_stats::compute_message_stats;
+use crate::transcripts::message_stats::{MessageStats, compute_message_stats};
 use crate::transcripts::normalize::normalize_transcript_records;
 use crate::transcripts::parser::{CliFormat, TranscriptParser};
 use crate::transcripts::paths::find_supplemental_transcripts;
@@ -35,7 +35,7 @@ use crate::usage_ledger::{
 };
 
 /// Older events count in the lifetime totals only.
-const RETENTION: TimeDelta = TimeDelta::days(180);
+pub(crate) const RETENTION: TimeDelta = TimeDelta::days(180);
 
 /// The AI family's answer for a model whose transcript and session report no window.
 pub trait ModelWindows: Send + Sync {
@@ -110,7 +110,16 @@ pub async fn persist_session_transcript(
         return Ok(persisted);
     }
 
-    let stats = async |tx: &Transaction<'_>| write_stats(tx, session_id, format, &records).await;
+    let stats = async |tx: &Transaction<'_>| {
+        let text = latest_assistant_text(&records).map(AssistantText::Reread);
+        write_stats(
+            tx,
+            session_id,
+            &compute_message_stats(format, &records),
+            text,
+        )
+        .await
+    };
     match host.pool.transaction(None, stats).await {
         Ok(changed) => persisted.activity_line_changed = changed,
         Err(error) => tracing::warn!(%session_id, %error, "Transcript stats were not stored"),
@@ -223,37 +232,49 @@ fn subagent_events(
             move || now,
         )
         .parse_lines(&String::from_utf8_lossy(&bytes), 0);
-        events.extend(messages(&records).filter_map(|message| {
-            let usage = message.usage.filter(has_tokens)?;
-            let metadata = json!({"content_type": message.content_type, "agent_id": agent});
-            Some(token_event(
-                row,
-                "claude",
-                message,
-                usage,
-                message.model.clone(),
-                None,
-                metadata,
-                now,
-            ))
-        }));
+        events.extend(subagent_usage(row, agent, &records, now));
     }
     events
 }
 
-fn messages(records: &[TranscriptRecord]) -> impl DoubleEndedIterator<Item = &ParsedMessage> {
+/// The token events of one subagent's records, stored under its parent session.
+pub(crate) fn subagent_usage(
+    row: &SessionRow,
+    agent: &str,
+    records: &[TranscriptRecord],
+    now: DateTime<Utc>,
+) -> impl Iterator<Item = TokenEvent> {
+    messages(records).filter_map(move |message| {
+        let usage = message.usage.filter(has_tokens)?;
+        let metadata = json!({"content_type": message.content_type, "agent_id": agent});
+        Some(token_event(
+            row,
+            "claude",
+            message,
+            usage,
+            message.model.clone(),
+            None,
+            metadata,
+            now,
+        ))
+    })
+}
+
+pub(crate) fn messages(
+    records: &[TranscriptRecord],
+) -> impl DoubleEndedIterator<Item = &ParsedMessage> {
     records.iter().filter_map(|record| match record {
         TranscriptRecord::Message(message) => Some(message),
         TranscriptRecord::ToolEvent(_) => None,
     })
 }
 
-fn has_tokens(usage: &TokenUsage) -> bool {
+pub(crate) fn has_tokens(usage: &TokenUsage) -> bool {
     *usage != TokenUsage::default()
 }
 
 #[expect(clippy::too_many_arguments, reason = "one argument per column group")]
-fn token_event(
+pub(crate) fn token_event(
     row: &SessionRow,
     source: &str,
     message: &ParsedMessage,
@@ -284,13 +305,12 @@ fn token_event(
 /// Stores the transcript's counts and last assistant text, and returns whether the text
 /// changed. Only a counter that rises is activity. The text was read again, not newly
 /// written, so a status line set over it stays.
-async fn write_stats(
+pub(crate) async fn write_stats(
     tx: &Transaction<'_>,
     session_id: Uuid,
-    format: CliFormat,
-    records: &[TranscriptRecord],
+    stats: &MessageStats,
+    text: Option<AssistantText<'_>>,
 ) -> Result<bool, TransactionError> {
-    let stats = compute_message_stats(format, records);
     let count = |count: usize| i32::try_from(count).unwrap_or(i32::MAX);
     tx.execute(
         "UPDATE sessions SET message_count = $2, turn_count = $3, tool_call_count = $4,
@@ -307,32 +327,54 @@ async fn write_stats(
         ],
     )
     .await?;
-    let text = messages(records)
-        .rev()
-        .filter(|message| message.role == "assistant" && message.content_type == "text")
-        .find_map(|message| Some(py_strip(message.content.as_str()?)).filter(|t| !t.is_empty()));
-    let Some(text) = text else {
-        return Ok(false);
-    };
-    let changed = tx
-        .execute(
+    let (statement, text) = match text {
+        None => return Ok(false),
+        Some(AssistantText::Seed(text)) => (
+            "UPDATE sessions SET last_assistant_content = $2
+             WHERE id = $1 AND last_assistant_content IS NULL",
+            text,
+        ),
+        Some(AssistantText::Reread(text)) => (
             "UPDATE sessions SET last_assistant_content = $2
              WHERE id = $1 AND last_assistant_content IS DISTINCT FROM $2",
-            &[&session_id, &text],
-        )
-        .await?;
-    Ok(changed > 0)
+            text,
+        ),
+        Some(AssistantText::Live(text)) => (
+            "UPDATE sessions SET last_assistant_content = $2, status_line = NULL
+             WHERE id = $1
+                 AND (last_assistant_content IS DISTINCT FROM $2 OR status_line IS NOT NULL)",
+            text,
+        ),
+    };
+    Ok(tx.execute(statement, &[&session_id, &text]).await? > 0)
+}
+
+/// The session's last assistant text, by how it was found.
+pub(crate) enum AssistantText<'a> {
+    /// From a saved index: fills an empty column only.
+    Seed(&'a str),
+    /// Read again from the transcript.
+    Reread(&'a str),
+    /// New, so it ends the status line that stood in for it.
+    Live(&'a str),
+}
+
+pub(crate) fn latest_assistant_text(records: &[TranscriptRecord]) -> Option<&str> {
+    messages(records)
+        .rev()
+        .filter(|message| message.role == "assistant" && message.content_type == "text")
+        .find_map(|message| Some(py_strip(message.content.as_str()?)).filter(|t| !t.is_empty()))
 }
 
 /// How full the context was at one message.
-struct Snapshot {
-    source: &'static str,
-    model: Option<String>,
-    window: Option<i32>,
-    used: Option<i64>,
+pub(crate) struct Snapshot {
+    pub(crate) source: &'static str,
+    pub(crate) model: Option<String>,
+    pub(crate) window: Option<i32>,
+    pub(crate) used: Option<i64>,
     /// The call the occupancy was summed from, when the provider did not report one.
-    call: Option<TokenUsage>,
-    epoch_reset: bool,
+    pub(crate) call: Option<TokenUsage>,
+    pub(crate) epoch_reset: bool,
 }
 
 enum Step {
@@ -373,17 +415,12 @@ async fn plan_usage(
             .of_message(source, plan.model.as_deref(), reported)
             .await;
         plan.window = window.or(plan.window);
-        let reported_use = |source, model: Option<&str>| Snapshot {
-            source,
-            model: model.map(str::to_owned),
-            window,
-            used: message.context_used_tokens.map(|used| used.max(0)),
-            call: None,
-            epoch_reset: message.context_epoch_reset,
-        };
         let shown = observed.or(plan.model.as_deref());
-        if source == "grok" && message.context_used_tokens.is_some() {
-            plan.steps.push(Step::Context(reported_use("grok", shown)));
+        if source == "grok"
+            && let Some(snapshot) =
+                Snapshot::reported("grok", shown.map(str::to_owned), window, message)
+        {
+            plan.steps.push(Step::Context(snapshot));
         }
         let Some(usage) = message.usage.filter(has_tokens) else {
             // These providers can omit a turn's usage and still show its window.
@@ -404,26 +441,14 @@ async fn plan_usage(
         let snapshot = match snapshot_source {
             None | Some("grok") => None,
             Some(source) if message.context_used_tokens.is_some() => {
-                Some(reported_use(source, plan.model.as_deref()))
+                Snapshot::reported(source, plan.model.clone(), window, message)
             }
-            Some(source) => Some(Snapshot {
-                source,
-                model: plan.model.clone(),
-                window: rules
+            Some(source) => {
+                let window = rules
                     .of_snapshot(source, plan.model.as_deref(), window)
-                    .await,
-                used: Some(
-                    [
-                        usage.input_tokens,
-                        usage.cache_read_tokens,
-                        usage.cache_creation_tokens,
-                    ]
-                    .into_iter()
-                    .fold(0, |used, tokens| used.saturating_add(tokens.max(0))),
-                ),
-                call: Some(usage),
-                epoch_reset: false,
-            }),
+                    .await;
+                Some(Snapshot::of_call(source, plan.model.clone(), window, usage))
+            }
         };
         plan.events.push(token_event(
             row,
@@ -441,7 +466,7 @@ async fn plan_usage(
 }
 
 /// Python's `normalize_context_usage_source`.
-fn snapshot_source(source: &str) -> Option<&'static str> {
+pub(crate) fn snapshot_source(source: &str) -> Option<&'static str> {
     let source = py_strip(source).to_lowercase().replace('-', "_");
     if source == "claude_code" {
         return Some("claude");
@@ -508,14 +533,7 @@ async fn write_usage(
     // A transcript without usage leaves totals from another source alone.
     if !plan.events.is_empty() || !known.iter().flatten().any(|tokens| *tokens > 0) {
         let totals = session_totals(tx, row.id).await?;
-        let usage = HookUsage {
-            input_tokens: totals.input_tokens,
-            output_tokens: totals.output_tokens,
-            cache_creation_tokens: totals.cache_creation_tokens,
-            cache_read_tokens: totals.cache_read_tokens,
-            context_window: plan.window,
-            model: plan.model.as_deref(),
-        };
+        let usage = session_usage(&totals, plan.window, plan.model.as_deref());
         write_session_usage(tx, row.id, &usage).await?;
     }
     if let Some(latest) = latest {
@@ -525,7 +543,49 @@ async fn write_usage(
 }
 
 impl Snapshot {
-    fn usage(&self, now: DateTime<Utc>) -> HookContextUsage<'_> {
+    /// The occupancy that the message itself reports.
+    pub(crate) fn reported(
+        source: &'static str,
+        model: Option<String>,
+        window: Option<i32>,
+        message: &ParsedMessage,
+    ) -> Option<Self> {
+        Some(Self {
+            source,
+            model,
+            window,
+            used: Some(message.context_used_tokens?.max(0)),
+            call: None,
+            epoch_reset: message.context_epoch_reset,
+        })
+    }
+
+    /// The occupancy after one call, summed from the prompt tokens it used.
+    pub(crate) fn of_call(
+        source: &'static str,
+        model: Option<String>,
+        window: Option<i32>,
+        usage: TokenUsage,
+    ) -> Self {
+        let prompt = [
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.cache_creation_tokens,
+        ];
+        let used = prompt
+            .into_iter()
+            .fold(0, |used: i64, tokens| used.saturating_add(tokens.max(0)));
+        Self {
+            source,
+            model,
+            window,
+            used: Some(used),
+            call: Some(usage),
+            epoch_reset: false,
+        }
+    }
+
+    pub(crate) fn usage(&self, now: DateTime<Utc>) -> HookContextUsage<'_> {
         let column = |tokens: i64| i32::try_from(tokens.max(0)).ok();
         let used = self.used.and_then(column);
         let call = |tokens: fn(&TokenUsage) -> i64| column(tokens(self.call.as_ref()?));
@@ -553,7 +613,7 @@ impl Snapshot {
 }
 
 /// Python's `build_token_event_payload`.
-fn frame(event: &TokenEvent, totals: &TokenUsage) -> Value {
+pub(crate) fn frame(event: &TokenEvent, totals: &TokenUsage) -> Value {
     json!({
         "type": "token_event",
         "session_id": event.session_id,
@@ -571,4 +631,19 @@ fn frame(event: &TokenEvent, totals: &TokenUsage) -> Value {
         "context_window": event.context_window,
         "session_totals": totals,
     })
+}
+
+pub(crate) fn session_usage<'a>(
+    totals: &TokenUsage,
+    context_window: Option<i32>,
+    model: Option<&'a str>,
+) -> HookUsage<'a> {
+    HookUsage {
+        input_tokens: totals.input_tokens,
+        output_tokens: totals.output_tokens,
+        cache_creation_tokens: totals.cache_creation_tokens,
+        cache_read_tokens: totals.cache_read_tokens,
+        context_window,
+        model,
+    }
 }

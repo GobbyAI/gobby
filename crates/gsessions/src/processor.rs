@@ -20,8 +20,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::processor_transcripts::{
-    Completion, PassOutcome, Progress, Registration, blocking, run_pass,
+    Completion, PassOutcome, Progress, Registration, TurnLock, blocking, run_pass,
 };
+use crate::processor_usage::store_counts;
 use crate::transcript_processing::ModelWindows;
 use crate::transcript_service::MISSING_TRANSCRIPT_PATH;
 use crate::transcripts::message_stats::MessageStats;
@@ -163,6 +164,8 @@ struct State {
     /// The newest registration call that took effect for each session, or the newest
     /// unregistration. An older call still in flight changes nothing.
     settled: HashMap<Uuid, u64>,
+    /// Each session's turn lock, kept while any registration of the session holds it.
+    turns: HashMap<Uuid, TurnLock>,
 }
 
 impl State {
@@ -187,6 +190,13 @@ impl State {
             self.settle(session_id, ticket);
         }
         same_path
+    }
+
+    /// The session's turn lock, shared with every other registration of it that is
+    /// still held anywhere. Locks that nothing else holds are dropped here.
+    fn turn(&mut self, session_id: Uuid) -> TurnLock {
+        self.turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        self.turns.entry(session_id).or_default().clone()
     }
 
     fn ticket(&mut self) -> u64 {
@@ -265,8 +275,8 @@ impl Processor {
             current_group: progress.render.current().map(|message| message.id.clone()),
             restored_render: progress.restored_render,
             pending_turn_completion: progress.completion.is_some(),
-            stats: None,
-            caught_up: false,
+            stats: progress.stats.clone(),
+            caught_up: progress.caught_up,
         })
     }
 
@@ -492,6 +502,13 @@ impl Inner {
         if self.state().keeps_existing(session_id, path, ticket) {
             return Ok(None);
         }
+        let turn = self.state().turn(session_id);
+        let ledger = self.host.ledger();
+        // The session's turn is shared by all its registrations. A pass, turn completion
+        // or count write of the one this replaces finishes first, so the resume snapshot
+        // below reads what it left, and no pass may store newer counts before the resumed
+        // ones are written.
+        let _turn = turn.lock().await;
         let (open_path, roots, cache_dir, open_source) = (
             path.to_path_buf(),
             self.host.transcript_roots(),
@@ -502,18 +519,31 @@ impl Inner {
             Progress::open(&open_path, &roots, &cache_dir, &open_source, session_id)
         })
         .await?;
-        let mut state = self.state();
-        if state.keeps_existing(session_id, path, ticket) || !state.settle(session_id, ticket) {
-            return Ok(None);
-        }
+        let resumed = progress.stats.clone();
         let registration = Arc::new(Registration::new(
             session_id,
             path.to_path_buf(),
             source.to_owned(),
+            turn.clone(),
             progress,
         ));
-        state.registrations.insert(session_id, registration.clone());
-        Ok(Some(registration))
+        {
+            let mut state = self.state();
+            if state.keeps_existing(session_id, path, ticket) || !state.settle(session_id, ticket) {
+                return Ok(None);
+            }
+            state.registrations.insert(session_id, registration.clone());
+        }
+        if let (Some(ledger), Some(stats)) = (ledger, resumed)
+            && let Err(error) = store_counts(ledger.pool, session_id, &stats).await
+        {
+            let mut state = self.state();
+            if state.is_current(&registration) {
+                state.registrations.remove(&session_id);
+            }
+            return Err(error);
+        }
+        Ok(Some(registration.clone()))
     }
 
     fn authorize(

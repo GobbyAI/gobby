@@ -96,6 +96,13 @@ pub(crate) fn event_timestamp(text: &str, now: DateTime<Utc>) -> DateTime<Utc> {
         .trunc_subsecs(0)
 }
 
+/// A timestamp that names its time zone.
+pub(crate) fn zoned_timestamp(text: &str) -> Option<DateTime<Utc>> {
+    // The first ten characters may hold the date's own hyphens.
+    text.get(10..)?.find(['Z', '+', '-'])?;
+    fromisoformat(&text.replace('Z', "+00:00"))
+}
+
 /// The UTC instant `datetime.fromisoformat` names, a naive value taken as UTC.
 pub(crate) fn fromisoformat(text: &str) -> Option<DateTime<Utc>> {
     let (date, suffix) = iso_date(text)?;
