@@ -2596,3 +2596,33 @@ fn before_handler_condition_reads_the_merged_tool_lease_ledger() {
     rows.extend(conditional("is_tool_unlocked()", None, None, with_lease));
     assert_answers(rows);
 }
+
+#[test]
+fn before_handler_condition_applies_the_selection_fence_without_a_project() {
+    const CALL: &str = "pending_selection_fence_calls(variables.requested_task)";
+    const ACTIVE: &str = "12345678-1234-4567-89ab-123456789abc";
+    let inherited = |call: &mut Call| {
+        call.variables[0]["requested_task"] = json!("#17");
+        call.variables[0]["active_task_id"] = json!(ACTIVE);
+        call.variables[0]["task_tool_bindings"] = json!({
+            "other": {"task_id": "87654321-4321-4abc-8def-123456789abc", "pending": true, "fences_switch": true},
+        });
+    };
+    let mut rows = Vec::new();
+    rows.extend(conditional(CALL, None, Some(true), inherited));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        inherited(call);
+        call.variables[1]["requested_task"] = json!(ACTIVE);
+    }));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        inherited(call);
+        call.variables[1]["task_tool_bindings"] = json!({});
+    }));
+    rows.extend(conditional(
+        "pending_selection_fence_calls()",
+        None,
+        None,
+        inherited,
+    ));
+    assert_answers(rows);
+}

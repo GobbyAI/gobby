@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::condition::helpers::{
     self, CHECKOUT_WRITE_PATHS_MATCH, assistant_response::assistant_response_text,
 };
+use crate::condition::rule_queries::QueryFuture;
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
@@ -68,6 +69,10 @@ pub struct HelperContext<'a> {
 /// Helpers the caller binds: everything the pass itself does not answer.
 pub trait HelperHost: Send + Sync {
     fn has_function(&self, name: &str) -> bool;
+    fn task_id<'a>(&'a self, _reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async { Err(HelperError::Seam) })
+    }
+
     /// Supplies the current UTC instant for rule evaluation.
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError>;
 
