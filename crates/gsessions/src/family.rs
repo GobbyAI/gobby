@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 use axum::Router;
 use axum::http::request::Parts;
 use chrono::Utc;
+use gobby_core::admission::BrowserScope;
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::family::{ConfigEpoch, FamilyContext, FramePublisher};
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::browser::SessionsScope;
 use crate::composer::ComposerReleasePort;
 use crate::events::StatusEffects;
 use crate::http;
@@ -190,6 +192,10 @@ impl<S: SessionsHost> RouteFamily<S> for SessionsFamily {
 
     fn claims(&self, parts: &Parts) -> bool {
         http::claims(parts)
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&SessionsScope)
     }
 
     fn websocket(&self, state: &S) -> WsFamilyPorts {

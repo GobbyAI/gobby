@@ -4662,4 +4662,68 @@ mod transcript_readers {
         assert!(wrong.is_empty(), "(case, observed): {wrong:#?}");
         Ok(())
     }
+
+    /// Sets each folder from `home` down through `relative` to `mode`.
+    fn open_up(home: &Path, relative: &str, mode: u32) -> Result<()> {
+        let mut path = home.to_path_buf();
+        for part in relative.split('/') {
+            path.push(part);
+            std::fs::set_permissions(&path, Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
+
+    /// The operator's ruling (b8b65b04): AGY's brain folder is read as AGY creates it, open
+    /// to other accounts (0755 with 0755 parents, as seen on the hub).
+    #[test]
+    fn an_agy_brain_folder_others_can_read_is_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        open_up(&home, ".gemini/antigravity-cli/brain", 0o755)?;
+        let hub = agy_hub(Some(&own))?;
+        let observed = saw(&hub, &home, &first_invocation(&hub, None))?;
+        assert_eq!(observed.prompt, Some(json!(PROMPT)));
+        Ok(())
+    }
+
+    /// Others may read AGY's brain folder, never write it. A writable one is refused in
+    /// place, even under private parents: AGY's hold never climbs to a parent.
+    #[test]
+    fn an_agy_brain_folder_others_can_write_is_not_read() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&agy_own(&home), &[agy_prompt()])?;
+        let mut read = Vec::new();
+        for mode in [0o775, 0o757] {
+            open_up(&home, ".gemini/antigravity-cli", 0o700)?;
+            std::fs::set_permissions(
+                home.join(".gemini/antigravity-cli/brain"),
+                Permissions::from_mode(mode),
+            )?;
+            let hub = agy_hub(Some(&own))?;
+            let observed = saw(&hub, &home, &first_invocation(&hub, None))?;
+            read.push((mode, observed.prompt.is_some()));
+        }
+        assert_eq!(read, [(0o775, false), (0o757, false)]);
+        Ok(())
+    }
+
+    /// Droid keeps the private hold: a sessions folder others can read is still read through
+    /// its private parent, and is refused once that parent is open too.
+    #[test]
+    fn droid_keeps_the_private_hold_and_its_parent_climb() -> Result<()> {
+        let (_guard, home) = os_home()?;
+        let own = transcript(&droid_own(&home), &[droid_call()])?;
+        let mut observed = Vec::new();
+        for (factory, sessions) in [(0o700, 0o755), (0o755, 0o755)] {
+            open_up(&home, ".factory", factory)?;
+            std::fs::set_permissions(
+                home.join(".factory/sessions"),
+                Permissions::from_mode(sessions),
+            )?;
+            let hub = droid_hub(Some(&own))?;
+            observed.push(saw(&hub, &home, &droid_wait(&hub, Some(SESSION), None))?.wait);
+        }
+        assert_eq!(observed, [Some(WaitKind::Approval), None]);
+        Ok(())
+    }
 }

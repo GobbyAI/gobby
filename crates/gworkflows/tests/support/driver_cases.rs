@@ -38,6 +38,7 @@ pub struct Seen {
 }
 
 type DefinitionAnswer = Result<Option<Result<DefinitionRecord, InvalidDefinition>>, HelperError>;
+type CommitAnswers = HashMap<(Uuid, Uuid), Result<bool, DriverError>>;
 
 #[derive(Default)]
 pub struct Probe {
@@ -57,6 +58,8 @@ pub struct Probe {
     pub project: Mutex<Option<Result<Option<ProjectRecord>, DriverError>>>,
     /// Project IDs requested by the driver, in order.
     pub project_reads: Mutex<Vec<Uuid>>,
+    pub commit_answers: Mutex<CommitAnswers>,
+    pub commit_reads: Mutex<Vec<(Uuid, Uuid)>>,
 }
 
 impl Probe {
@@ -259,6 +262,27 @@ impl DriverStore for ProbeStore {
             .push(project_id);
         let answer = self.0.project.lock().expect("fixture project").clone();
         Box::pin(ready(answer.unwrap_or(Ok(None))))
+    }
+
+    fn target_task_commit_presence(
+        &self,
+        project_id: Uuid,
+        task_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        Box::pin(async move {
+            self.0
+                .commit_reads
+                .lock()
+                .expect("fixture reads")
+                .push((project_id, task_id));
+            self.0
+                .commit_answers
+                .lock()
+                .expect("fixture answers")
+                .get(&(project_id, task_id))
+                .copied()
+                .transpose()
+        })
     }
 
     fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {

@@ -581,17 +581,18 @@ impl HookExecution {
         if scope != EpochScope::Local || hub.is_nil() {
             return None;
         }
-        // Each tail is the one its gsessions reader asks for, so its offsets line up.
-        let (external_id, source, root, tail) = match kind {
+        // Each tail is the one its gsessions reader asks for, so its offsets line up. AGY's
+        // root is read as AGY creates it, open to other accounts (operator ruling b8b65b04).
+        let (external_id, source, root, tail, readable) = match kind {
             AdapterKind::Droid => {
                 let root = self.context.extension::<DroidSessionsRoot>()?.0.clone()?;
                 let id = droid::session_external_id(input.as_object()?)?;
-                (id, SessionSource::Droid, root, 262_144)
+                (id, SessionSource::Droid, root, 262_144, false)
             }
             AdapterKind::Agy => {
                 let root = self.context.extension::<AgyBrainRoot>()?.0.clone()?;
                 let id = agy::session_external_id(input)?;
-                (id, SessionSource::Agy, root, 65_536)
+                (id, SessionSource::Agy, root, 65_536, true)
             }
             _ => return None,
         };
@@ -639,6 +640,7 @@ impl HookExecution {
                 root,
                 relative,
                 tail,
+                readable,
             },
             permit,
         ))

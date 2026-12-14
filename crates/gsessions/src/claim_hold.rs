@@ -30,6 +30,30 @@ const LIVE_HOLDER: &str = r"
       AND pg_input_is_valid(hold ->> 'created_at', 'timestamptz')
       AND hold ->> 'created_at' >= $3 AND hold ->> 'created_at' <= $4";
 
+/// Deletes the variables of sessions past their revival horizon. A live hold was promised a
+/// later expiry, so its row stays until the hold lapses.
+pub(crate) async fn delete_expired_variables(
+    txn: &Transaction<'_>,
+    now: DateTime<Utc>,
+) -> Result<u64, TransactionError> {
+    let earliest = (now - HORIZON).format(STAMP).to_string();
+    let latest = now.format(STAMP).to_string();
+    // The holder query's session is the row under deletion, which frees `$1` for `latest`.
+    let holder = LIVE_HOLDER
+        .replace("$1", "expired.session_id")
+        .replace("$4", "$1");
+    txn.execute(
+        &format!(
+            "DELETE FROM session_variables expired USING sessions s
+             WHERE expired.session_id = s.id AND s.status IN ('expired', 'deleted')
+               AND s.source <> 'system' AND s.updated_at < NOW() - INTERVAL '24 hours'
+               AND NOT EXISTS ({holder})"
+        ),
+        &[&latest, &HOLD, &earliest],
+    )
+    .await
+}
+
 fn refusal(code: &str, error: impl Into<String>) -> Value {
     json!({"success": false, "error": error.into(), "error_code": code})
 }

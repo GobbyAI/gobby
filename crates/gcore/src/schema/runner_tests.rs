@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::assets::{BASELINE_CHECKSUM, BASELINE_VERSION, EmbeddedMigration, MIGRATIONS};
 use super::error::SchemaError;
 use super::external::{ExternalPostgresObjectKind, gcode_postgres_objects};
-use super::runner::{SchemaRunner, auth_schema_for, render_sql_for_schema};
+use super::runner::{SchemaRunner, auth_schema_for, catalog_lock_retry, render_sql_for_schema};
 
 static RECOVERY_MIGRATION: EmbeddedMigration = EmbeddedMigration {
     version: 421,
@@ -495,7 +495,12 @@ fn scratch_drop_reaps_the_principal_roles_its_database_marked() -> anyhow::Resul
 }
 
 fn install_baseline(client: &mut Client) -> anyhow::Result<()> {
-    SchemaRunner::new(client, "public")?.apply()?;
+    SchemaRunner::new(client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     Ok(())
 }
 
@@ -2747,6 +2752,123 @@ fn baseline_catalog_lock_respects_shorter_timeout_and_recovers() -> anyhow::Resu
     let timeout: String = second.query_one("SHOW lock_timeout", &[])?.get(0);
     assert_eq!(timeout, "100ms");
     Ok(())
+}
+
+/// Hold the catalog lock on `client` until `release` fires or `hold` passes,
+/// signalling `locked` once it is held.
+fn hold_catalog_lock(
+    client: &mut Client,
+    locked: mpsc::Sender<()>,
+    release: &mpsc::Receiver<()>,
+    hold: StdDuration,
+) -> Result<(), postgres::Error> {
+    let mut held = client.transaction()?;
+    held.batch_execute("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")?;
+    let _ = locked.send(());
+    let _ = release.recv_timeout(hold);
+    held.rollback()
+}
+
+#[test]
+fn baseline_catalog_lock_wait_stops_at_its_deadline() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_first_database, mut first)) = scratch_database()? else {
+        return Ok(());
+    };
+    let Some((_second_database, mut second)) = scratch_database()? else {
+        return Ok(());
+    };
+    second.batch_execute("SET statement_timeout = '30s'; SET lock_timeout = '20s'")?;
+    let (locked, on_locked) = mpsc::channel();
+    let (release, on_release) = mpsc::channel();
+    let outcome = std::thread::scope(|scope| -> anyhow::Result<_> {
+        // A wait that ignores its deadline gets the lock when this hold ends.
+        let holder = scope.spawn(move || {
+            hold_catalog_lock(&mut first, locked, &on_release, StdDuration::from_secs(5))
+        });
+        on_locked.recv_timeout(StdDuration::from_secs(30))?;
+        let outcome = SchemaRunner::new(&mut second, "deadline_baseline")?
+            .with_catalog_lock_wait(StdDuration::from_millis(100), StdDuration::from_millis(300))
+            .apply();
+        let _ = release.send(());
+        holder.join().expect("lock holder must not panic")?;
+        Ok(outcome)
+    })?;
+    let error = outcome.expect_err("the wait must stop at its deadline while the lock is held");
+    assert!(
+        matches!(error, SchemaError::Postgres(ref error) if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE))
+    );
+    let timeout: String = second.query_one("SHOW lock_timeout", &[])?.get(0);
+    assert_eq!(timeout, "20s");
+    Ok(())
+}
+
+#[test]
+fn baseline_catalog_lock_wait_outlasts_one_attempt() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_first_database, mut first)) = scratch_database()? else {
+        return Ok(());
+    };
+    let Some((_second_database, mut second)) = scratch_database()? else {
+        return Ok(());
+    };
+    second.batch_execute("SET statement_timeout = '30s'; SET lock_timeout = '20s'")?;
+    let (locked, on_locked) = mpsc::channel();
+    let (_release, on_release) = mpsc::channel();
+    let report = std::thread::scope(|scope| -> anyhow::Result<_> {
+        // Held across several 100 ms attempts, then released.
+        let holder = scope.spawn(move || {
+            hold_catalog_lock(
+                &mut first,
+                locked,
+                &on_release,
+                StdDuration::from_millis(600),
+            )
+        });
+        on_locked.recv_timeout(StdDuration::from_secs(30))?;
+        let report = SchemaRunner::new(&mut second, "retried_baseline")?
+            .with_catalog_lock_wait(StdDuration::from_millis(100), StdDuration::from_secs(20))
+            .apply()?;
+        holder.join().expect("lock holder must not panic")?;
+        Ok(report)
+    })?;
+    assert!(report.baseline_applied);
+    let timeout: String = second.query_one("SHOW lock_timeout", &[])?.get(0);
+    assert_eq!(timeout, "20s");
+    Ok(())
+}
+
+#[test]
+fn baseline_catalog_lock_retry_follows_no_attempt_that_covered_the_budget() {
+    let ms = StdDuration::from_millis;
+    // The production default: one 30 s attempt, even when it ended with
+    // milliseconds of the budget left.
+    assert_eq!(
+        catalog_lock_retry(ms(30_000), ms(30_000), ms(30_000) - ms(2)),
+        None
+    );
+    // A caller's shorter lock_timeout is the whole budget of one attempt.
+    assert_eq!(
+        catalog_lock_retry(ms(30_000), ms(100), ms(100) - ms(2)),
+        None
+    );
+}
+
+#[test]
+fn baseline_catalog_lock_retry_starts_nothing_without_a_millisecond_left() {
+    let ms = StdDuration::from_millis;
+    let us = StdDuration::from_micros;
+    assert_eq!(
+        catalog_lock_retry(ms(100), ms(300), ms(300) - us(400)),
+        None
+    );
+    assert_eq!(catalog_lock_retry(ms(100), ms(300), ms(300)), None);
+    assert_eq!(catalog_lock_retry(ms(100), ms(300), ms(250)), Some(ms(50)));
+    assert_eq!(catalog_lock_retry(ms(100), ms(300), ms(100)), Some(ms(100)));
 }
 
 #[test]

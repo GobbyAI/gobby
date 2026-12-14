@@ -143,6 +143,9 @@ mod http_contracts;
 #[path = "sessions_artifact_dispatch.rs"]
 mod sessions_artifact_dispatch;
 
+#[path = "sessions_jobs.rs"]
+mod sessions_jobs;
+
 #[path = "sessions_message_dispatch.rs"]
 mod sessions_message_dispatch;
 

@@ -23,6 +23,7 @@ pub mod leases;
 pub mod native_write;
 pub mod reconcile;
 pub mod repository;
+pub mod session_links;
 pub mod turn_observer;
 pub mod write;
 pub mod write_api;
