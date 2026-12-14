@@ -1621,3 +1621,267 @@ async fn codex_capability_collector_stamps_cache_error_at_observation() {
         "failed cache attempt must use the collection observation and have no success timestamp"
     );
 }
+
+type GrokFixture<T> =
+    Arc<dyn Fn() -> BoxFut<'static, Result<T, gobby_ai::host::TransportError>> + Send + Sync>;
+type GrokFixtureStop = Arc<dyn Fn() -> BoxFut<'static, ()> + Send + Sync>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum GrokCatalogCall {
+    Clock,
+    CreateSession,
+    Stop,
+    Cache,
+}
+
+fn grok_fixture_collector(
+    session: Option<Value>,
+    cache: Option<Vec<Value>>,
+    calls: Arc<Mutex<Vec<GrokCatalogCall>>>,
+    observed: DateTime<Utc>,
+) -> Arc<dyn CapabilityCollector> {
+    let create_session: GrokFixture<Value> = {
+        let calls = calls.clone();
+        Arc::new(move || {
+            calls.lock().unwrap().push(GrokCatalogCall::CreateSession);
+            let session = session.clone();
+            Box::pin(async move {
+                session.ok_or_else(|| {
+                    gobby_ai::host::TransportError::Other("fixture source unavailable".into())
+                })
+            })
+        })
+    };
+    let stop: GrokFixtureStop = {
+        let calls = calls.clone();
+        Arc::new(move || {
+            let calls = calls.clone();
+            Box::pin(async move {
+                calls.lock().unwrap().push(GrokCatalogCall::Stop);
+            })
+        })
+    };
+    let cache: GrokFixture<Vec<Value>> = {
+        let calls = calls.clone();
+        Arc::new(move || {
+            calls.lock().unwrap().push(GrokCatalogCall::Cache);
+            let cache = cache.clone();
+            Box::pin(async move {
+                cache.ok_or_else(|| {
+                    gobby_ai::host::TransportError::Other("fixture cache is not readable".into())
+                })
+            })
+        })
+    };
+    let clock = Arc::new(move || {
+        calls.lock().unwrap().push(GrokCatalogCall::Clock);
+        observed
+    });
+    grok_fixture_adapter(create_session, stop, cache, clock)
+}
+
+struct GrokCatalogUnavailable;
+
+impl CapabilityCollector for GrokCatalogUnavailable {
+    fn sources(&self) -> Vec<SourceSpec> {
+        vector("collector_grok_ok")["expect"]["result"]["snapshot"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| SourceSpec {
+                key: source["source_key"].as_str().unwrap().into(),
+                url: source["source_url"].as_str().map(str::to_owned),
+                required: source["required"].as_bool().unwrap(),
+            })
+            .collect()
+    }
+
+    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
+        Box::pin(async { Err(CollectorFailure { source_key: None }) })
+    }
+}
+
+fn grok_fixture_adapter(
+    _create_session: GrokFixture<Value>,
+    _stop: GrokFixtureStop,
+    _cache: GrokFixture<Vec<Value>>,
+    _clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+) -> Arc<dyn CapabilityCollector> {
+    Arc::new(GrokCatalogUnavailable)
+}
+
+fn grok_catalog_coordinator(
+    pool: Arc<Pool>,
+    collector: Arc<dyn CapabilityCollector>,
+    observed: DateTime<Utc>,
+) -> CapabilityCoordinator {
+    CapabilityCoordinator::new(
+        pool,
+        BTreeMap::from([("grok".into(), collector)]),
+        Arc::new(move || observed),
+        Arc::new(|| Duration::from_secs(100)),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn grok_capability_collector_matches_python() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let case = vector("collector_grok_ok");
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let models: Vec<_> = case["kwargs"]["models"]["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| {
+            json!({
+                "modelId": model["value"],
+                "name": model["label"],
+                "_meta": {"totalContextTokens": model["context_length"]},
+            })
+        })
+        .collect();
+    let session = json!({
+        "models": {"availableModels": models},
+        "_meta": {"modelState": {"availableModels": [{"modelId": "synthetic-decoy"}]}},
+    });
+    let mut cache = case["kwargs"]["models_cache"]["result"]
+        .as_array()
+        .unwrap()
+        .clone();
+    cache.push(json!({"value": models[0]["modelId"], "context_length": 1024}));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = grok_fixture_collector(Some(session), Some(cache), calls.clone(), observed);
+    let service = grok_catalog_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("grok").await);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            GrokCatalogCall::Clock,
+            GrokCatalogCall::CreateSession,
+            GrokCatalogCall::Stop,
+            GrokCatalogCall::Cache,
+        ],
+    );
+    let snapshot = &case["expect"]["result"]["snapshot"];
+    let mut expected = snapshot["models"].as_array().unwrap().clone();
+    expected.sort_by_key(|model| model["canonical_model"].as_str().unwrap().to_owned());
+    assert_eq!(published_doc_models(&pool, "grok").await, expected);
+    for recorded in snapshot["sources"].as_array().unwrap() {
+        let key = recorded["source_key"].as_str().unwrap();
+        assert_eq!(
+            source(&pool, "grok", key).await,
+            Some(json!({
+                "state": recorded["state"],
+                "attempts": recorded["attempts"],
+                "last_error": recorded["last_error"],
+            })),
+        );
+    }
+}
+
+#[tokio::test]
+async fn grok_capability_collector_required_discovery_failure() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    insert_model(&pool, "grok", "synthetic-last-good").await;
+    let previous = published_doc_models(&pool, "grok").await;
+    let case = vector("collector_grok_source_failure");
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cache = case["kwargs"]["models_cache"]["result"].as_array().cloned();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = grok_fixture_collector(None, cache, calls.clone(), observed);
+    let key = case["expect"]["result"]["raised"]["source_key"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        collector.collect().await.unwrap_err().source_key.as_deref(),
+        Some(key)
+    );
+    let service = grok_catalog_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("grok").await);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            GrokCatalogCall::Clock,
+            GrokCatalogCall::CreateSession,
+            GrokCatalogCall::Stop,
+            GrokCatalogCall::Clock,
+            GrokCatalogCall::CreateSession,
+            GrokCatalogCall::Stop,
+        ],
+    );
+    assert_eq!(published_doc_models(&pool, "grok").await, previous);
+    assert_eq!(
+        source(&pool, "grok", key).await,
+        Some(
+            json!({"state": "stale", "attempts": 1, "last_error": "Provider capability refresh failed"})
+        ),
+    );
+    assert_eq!(source(&pool, "grok", "models-cache").await, None);
+    assert_eq!(source(&pool, "grok", "xai-reasoning-docs").await, None);
+}
+
+#[tokio::test]
+async fn grok_capability_collector_uses_metadata_fallback_and_documented_effort() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let observed: DateTime<Utc> = SEED_CLOCK.parse().unwrap();
+    let session = json!({
+        "models": {"availableModels": []},
+        "_meta": {"modelState": {"availableModels": [{"modelId": "grok-4.7"}]}},
+    });
+    let collector = grok_fixture_collector(Some(session), None, Arc::default(), observed);
+    let service = grok_catalog_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("grok").await);
+    assert_eq!(model_names(&pool, "grok").await, ["grok-4.7"]);
+    let models = published_doc_models(&pool, "grok").await;
+    let model = &models[0];
+    assert_eq!(model["display_name"], "grok-4.7");
+    assert_eq!(model["reasoning"], "known");
+    assert_eq!(
+        model["supported_efforts"],
+        json!(["low", "medium", "high", "xhigh"])
+    );
+    assert_eq!(model["default_effort"], "high");
+    for fact in ["reasoning", "supported_efforts", "default_effort"] {
+        assert_eq!(
+            model["provenance"][fact],
+            json!({
+                "source_key": "xai-reasoning-docs",
+                "source_url": "https://docs.x.ai/developers/model-capabilities/text/reasoning",
+                "observed_at": SEED_CLOCK,
+            }),
+        );
+    }
+    assert_eq!(
+        source(&pool, "grok", "models-cache").await,
+        Some(
+            json!({"state": "error", "attempts": 1, "last_error": "Provider capability refresh failed"})
+        ),
+    );
+}
