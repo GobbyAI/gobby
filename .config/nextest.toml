@@ -29,10 +29,10 @@ filter = 'package(gobby-ai) & (binary(cli_adapters) | binary(claude_initialize) 
 setup = 'gai-fake-child'
 
 # The isolation tests read a synthetic home (a fresh owner-only directory), a sentinel agent
-# token and a sentinel endpoint credential from their environment, since the crate forbids unsafe
-# and so cannot set its own.
+# token, a sentinel endpoint credential and a sentinel inherited provider credential from their
+# environment, since the crate forbids unsafe and so cannot set its own.
 [scripts.setup.gai-cli-isolation-env]
-command = ["sh", "-c", 'home=$(mktemp -d -t gai-cli-home-XXXXXX) && printf "HOME=%s\nGOBBY_AGENT_API_TOKEN=synthetic-agent-token-0001\nGOBBY_CODEX_ENDPOINT_API_KEY=synthetic-daemon-endpoint-value-0001\nCLAUDECODE=1\n" "$home" >> "$NEXTEST_ENV"']
+command = ["sh", "-c", 'home=$(mktemp -d -t gai-cli-home-XXXXXX) && printf "HOME=%s\nGOBBY_AGENT_API_TOKEN=synthetic-agent-token-0001\nGOBBY_CODEX_ENDPOINT_API_KEY=synthetic-daemon-endpoint-value-0001\nSYNTHETIC_PROVIDER_API_KEY=synthetic-inherited-provider-value-0001\nCLAUDECODE=1\n" "$home" >> "$NEXTEST_ENV"']
 
 [[profile.default.scripts]]
 filter = 'package(gobby-ai) & (binary(claude_initialize) | binary(cli_isolation))'

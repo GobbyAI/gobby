@@ -446,3 +446,63 @@ async fn endpoint_child_carries_its_own_credential_only() {
         "no child argument carries an endpoint credential"
     );
 }
+
+/// A provider credential the daemon process holds, which no isolation rule strips, so every
+/// child inherits it. The `gai-cli-isolation-env` nextest setup script supplies it.
+const INHERITED_KEY: &str = "SYNTHETIC_PROVIDER_API_KEY";
+const INHERITED_SENTINEL: &str = "synthetic-inherited-provider-value-0001";
+/// Ordinary child diagnostic text, no credential: it stays internal too.
+const CHILD_DIAGNOSTIC: &str = "synthetic-child-diagnostic-marker";
+
+/// A child that echoes an inherited credential on a failed exit, on stderr or on the stdout
+/// fallback, yields a generation error that keeps its category, provider label, exit code and
+/// Droid auth hint but carries neither the credential nor the child's own diagnostic text.
+#[tokio::test]
+async fn exit_message_never_carries_child_output_or_an_inherited_credential() {
+    isolated_process_env();
+    assert!(
+        std::env::var(INHERITED_KEY).as_deref() == Ok(INHERITED_SENTINEL),
+        "run under nextest: the gai-cli-isolation-env setup script supplies the inherited credential"
+    );
+    const HINT: &str = "Droid ran in an isolated temporary home; set FACTORY_API_KEY for headless \
+                        auth without reusing your real Droid session state.";
+    // The service reads the test process's FACTORY_API_KEY: the hint is due when it is absent
+    // or empty.
+    let hint_due = std::env::var_os("FACTORY_API_KEY").is_none_or(|key| key.is_empty());
+    for stream in ["stderr", "stdout"] {
+        let fixture = Fixture::new(
+            "droid",
+            &format!(
+                "launch *\n{stream} Error: 401 Unauthorized {CHILD_DIAGNOSTIC} {INHERITED_SENTINEL}\nexit 3\n"
+            ),
+        );
+        let result = generate_raw(&fixture, "droid", "claude-sonnet-4-6", None).await;
+        let record = fixture.record();
+        assert!(
+            record
+                .env
+                .iter()
+                .any(|(name, value)| name == INHERITED_KEY && value == INHERITED_SENTINEL),
+            "{stream}: the child inherited the synthetic credential"
+        );
+        let Err(GenerationError::Failed(message)) = result else {
+            panic!("{stream}: a failed exit is a Failed generation error");
+        };
+        assert!(
+            message.starts_with("Droid exec failed with exit code 3"),
+            "{stream}: the message keeps the Droid label and exit code"
+        );
+        assert!(
+            message.ends_with(HINT) == hint_due,
+            "{stream}: the Droid auth hint follows FACTORY_API_KEY"
+        );
+        assert!(
+            !message.contains(INHERITED_SENTINEL),
+            "{stream}: the message carries no inherited credential"
+        );
+        assert!(
+            !message.contains(CHILD_DIAGNOSTIC),
+            "{stream}: the message carries no child diagnostic text"
+        );
+    }
+}
