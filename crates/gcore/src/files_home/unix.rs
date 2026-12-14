@@ -20,6 +20,7 @@ use super::{
     Identity, Published, RelName, RelPath, Unlinked, Untrusted,
 };
 
+pub(super) mod held;
 mod tree;
 
 /// The size of one streamed read or write.
@@ -108,10 +109,17 @@ pub(crate) fn check_ancestor(status: &libc::stat, euid: libc::uid_t) -> Result<(
 }
 
 /// Holds `path`: walks from `/` to the root by `openat` without following a symlink, checks the
-/// writer boundary on each ancestor and on the root, and opens the sibling capture directory.
+/// writer boundary on each ancestor and on the root, and, when `capture`, opens or creates the
+/// sibling capture directory. Without `capture` nothing beside the root is opened or created.
 /// The root's parent is resolved first, so a symlinked ancestor is anchored at its target; the
-/// root itself is never followed.
-pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), FilesHomeError> {
+/// root itself is never followed. With `readable`, the root may carry group and other read and
+/// search bits, never their write bits.
+pub(super) fn hold(
+    path: &Path,
+    capture: bool,
+    readable: bool,
+    hooks: &Hooks,
+) -> Result<(Held, Vec<RelName>), FilesHomeError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -185,7 +193,8 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
     if owner != euid {
         return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
     }
-    if status.st_mode & 0o077 != 0 {
+    let refused_bits = if readable { 0o022 } else { 0o077 };
+    if status.st_mode & refused_bits != 0 {
         return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
     }
     walked.push(name);
@@ -194,15 +203,19 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
         identity: sys::identity(&status),
     };
 
-    let capture_name = capture_name(name.as_bytes())?;
-    let capture = open_capture(
-        &parent,
-        &capture_name,
-        root_anchor.identity.dev,
-        euid,
-        true,
-        hooks,
-    );
+    let capture = if capture {
+        let capture_name = capture_name(name.as_bytes())?;
+        open_capture(
+            &parent,
+            &capture_name,
+            root_anchor.identity.dev,
+            euid,
+            true,
+            hooks,
+        )
+    } else {
+        None
+    };
     let parked = match &capture {
         Some(capture) => list_parked(capture),
         None => Vec::new(),

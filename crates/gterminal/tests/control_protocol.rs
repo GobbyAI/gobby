@@ -783,6 +783,65 @@ fn attach_input_frames(
 }
 
 #[test]
+fn second_attach_on_the_same_frame_socket_retires_the_previous_id() {
+    use gobby_terminal::protocol::{
+        ClientMessage, ServerMessage, DEFAULT_MAX_ATTACHMENTS_PER_TERMINAL,
+    };
+
+    let dir = temp_socket_dir();
+    let token = "control-token-replace-frame";
+    write_token(dir.path(), token);
+    std::fs::write(
+        dir.path().join("bootstrap.yaml"),
+        format!("api_key: {}\n", embed_support::LOCAL),
+    )
+    .expect("write isolated frame credentials");
+    let (mut child, mut requests) = authed(dir.path(), token);
+    let pane = committed_pane(
+        &mut child,
+        &mut requests,
+        1,
+        "replace-frame",
+        "exec sleep 60",
+    );
+    let (mut frames, mut previous) = attach_input_frames(&child, &pane.host_terminal_id);
+
+    for _ in 0..DEFAULT_MAX_ATTACHMENTS_PER_TERMINAL {
+        embed_support::write_msg(
+            &mut frames,
+            &ClientMessage::AttachTerminal {
+                host_terminal_id: pane.host_terminal_id.clone(),
+                reservation_id: None,
+            },
+        );
+        let reply = frame_reply(&mut frames);
+        assert!(
+            matches!(&reply, ServerMessage::Attached { host_attachment_id, .. } if *host_attachment_id != previous),
+            "replacing one frame attachment consumed extra capacity: {reply:?}",
+        );
+        if let ServerMessage::Attached {
+            host_attachment_id, ..
+        } = reply
+        {
+            previous = host_attachment_id;
+        }
+    }
+    let ping = rpc(&mut requests, "ping", json!({}));
+    assert_eq!(ping["attachment_counts"]["total"], 1);
+    embed_support::write_msg(
+        &mut frames,
+        &ClientMessage::AttachTerminal {
+            host_terminal_id: "missing-pane".into(),
+            reservation_id: None,
+        },
+    );
+    let reply = frame_reply(&mut frames);
+    assert!(matches!(reply, ServerMessage::Error { code, .. } if code == "not_found"));
+    let ping = rpc(&mut requests, "ping", json!({}));
+    assert_eq!(ping["attachment_counts"]["total"], 1);
+}
+
+#[test]
 fn bound_input_emits_input_activity_without_a_grant() {
     use gobby_terminal::protocol::ClientMessage;
 
@@ -1139,6 +1198,78 @@ fn ping_carries_host_pid() {
     );
     let _ = recv_json(&mut stream);
     let _ = wait_exit(&mut child, Duration::from_secs(5));
+}
+
+#[test]
+fn ping_counts_live_frame_attachments_by_owner_kind() {
+    use gobby_terminal::protocol::{ClientMessage, ServerMessage};
+
+    let dir = temp_socket_dir();
+    let token = "control-token-frame-counts";
+    write_token(dir.path(), token);
+    std::fs::write(
+        dir.path().join("bootstrap.yaml"),
+        format!("api_key: {}\n", embed_support::LOCAL),
+    )
+    .expect("write isolated frame credentials");
+    let (mut child, mut requests) = authed(dir.path(), token);
+    let pane = committed_pane(
+        &mut child,
+        &mut requests,
+        1,
+        "frame-counts",
+        "exec sleep 60",
+    );
+    let (mut direct, _) = attach_input_frames(&child, &pane.host_terminal_id);
+    let mut proxy = connect_ansi_frames(&child);
+    embed_support::write_msg(
+        &mut proxy,
+        &ClientMessage::AttachProxyTerminal {
+            host_terminal_id: pane.host_terminal_id.clone(),
+        },
+    );
+    let attached = frame_reply(&mut proxy);
+    assert!(
+        matches!(attached, ServerMessage::Attached { .. }),
+        "{attached:?}"
+    );
+    let mut observer = connect_ansi_frames(&child);
+    embed_support::write_msg(
+        &mut observer,
+        &ClientMessage::AttachTerminal {
+            host_terminal_id: pane.host_terminal_id,
+            reservation_id: Some(pane.reservation_id),
+        },
+    );
+    let attached = frame_reply(&mut observer);
+    assert!(
+        matches!(attached, ServerMessage::Attached { .. }),
+        "{attached:?}"
+    );
+
+    let ping = rpc(&mut requests, "ping", json!({}));
+    assert_eq!(
+        ping["attachment_counts"],
+        json!({"total": 3, "direct": 1, "proxy": 1, "observer": 1})
+    );
+
+    embed_support::write_msg(&mut direct, &ClientMessage::Detach);
+    embed_support::write_msg(
+        &mut direct,
+        &ClientMessage::ReadText {
+            start_rows_from_live_edge: 0,
+            start_col: 0,
+            end_rows_from_live_edge: 0,
+            end_col: 0,
+        },
+    );
+    let after_detach = frame_reply(&mut direct);
+    assert!(matches!(after_detach, ServerMessage::Error { code, .. } if code == "attach_required"));
+    let ping = rpc(&mut requests, "ping", json!({}));
+    assert_eq!(
+        ping["attachment_counts"],
+        json!({"total": 2, "direct": 0, "proxy": 1, "observer": 1})
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! The native `gobby-sessions` read tools, ported from Python's
+//! The native `gobby-sessions` tools. The read tools are ported from Python's
 //! `mcp_proxy/tools/sessions/_crud.py` and `_commits.py`.
 //!
 //! The argument structs carry no doc comments and accept unknown fields, so their
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::composer::ComposerReleasePort;
 use crate::git_views::{self, CheckoutRead};
 use crate::list::{self, McpListFilters, list_mcp_sessions};
 use crate::lookup::find_current;
@@ -23,8 +24,17 @@ use crate::model::McpSession;
 use crate::ports::{ProjectScope, TaskRead};
 use crate::readonly_query::{self, DEFAULT_ROW_LIMIT};
 use crate::refs::{SessionReference, resolve_session_ref};
+use crate::status_line::{TranscriptFlush, TranscriptFlusher};
 use crate::store::session_row;
+use crate::transcript_service::TranscriptHost;
 use crate::usage::usage_breakdown;
+
+mod control;
+mod handoff;
+mod transcripts;
+mod writes;
+
+pub(crate) use transcripts::Transcripts;
 
 pub const SERVER: &str = "gobby-sessions";
 /// The server description every `gobby-sessions` contributor must register.
@@ -56,13 +66,16 @@ const QUERY_READONLY: &str = "Run one read-only SELECT or WITH on the daemon dat
 /// Reads this daemon's machine ID, at the call that needs it.
 pub type LocalMachine = fn() -> Result<String, MachineIdError>;
 
-/// The Sessions read tools over the shared pool and their owners' read ports.
+/// The Sessions tools over the shared pool, their owners' read ports and the transcript owner.
 #[derive(Clone)]
 pub struct SessionsTools {
     pool: Arc<Pool>,
     tasks: Arc<dyn TaskRead>,
     checkouts: Arc<dyn CheckoutRead>,
     machine: LocalMachine,
+    flusher: Arc<TranscriptFlusher>,
+    transcripts: Option<Arc<TranscriptHost>>,
+    composer_release: Option<ComposerReleasePort>,
 }
 
 impl SessionsTools {
@@ -77,7 +90,29 @@ impl SessionsTools {
             tasks,
             checkouts,
             machine,
+            flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
+            transcripts: None,
+            composer_release: None,
         }
+    }
+
+    /// Bind the transcript service the HTTP routes share. Unbound, the tools use the
+    /// family's.
+    pub fn with_transcripts(mut self, host: Arc<TranscriptHost>) -> Self {
+        self.transcripts = Some(host);
+        self
+    }
+
+    pub fn with_composer_release(mut self, port: ComposerReleasePort) -> Self {
+        self.composer_release = Some(port);
+        self
+    }
+
+    /// Bind the owner that catches up a session's transcript before its status line is set.
+    /// Without one, `set_status_line` refuses every line that is not blank.
+    pub fn with_transcript_flusher(mut self, flusher: Arc<TranscriptFlusher>) -> Self {
+        self.flusher = flusher;
+        self
     }
 
     /// A read-only tool that runs `handler` over its own copy of these services.
@@ -196,52 +231,61 @@ pub(crate) fn integer(_: &mut SchemaGenerator) -> Schema {
 
 impl ToolFamily for SessionsTools {
     fn server(&self) -> ToolServer {
-        ToolServer::new(
-            SERVER,
-            SERVER_DESCRIPTION,
-            vec![
-                self.read("get_session", GET_SESSION, get_session),
-                self.read(
-                    "get_current_session",
-                    GET_CURRENT_SESSION,
-                    get_current_session,
-                ),
-                self.read("list_sessions", LIST_SESSIONS, list_sessions),
-                self.read("session_stats", SESSION_STATS, session_stats),
-                self.read(
-                    "get_usage_breakdown",
-                    GET_USAGE_BREAKDOWN,
-                    get_usage_breakdown,
-                ),
-                self.read(
-                    "get_session_commits",
-                    GET_SESSION_COMMITS,
-                    get_session_commits,
-                ),
-                // Python registers this one without the read-only mark.
-                ToolDefinition::new("query_readonly", QUERY_READONLY, {
-                    let pool = Arc::clone(&self.pool);
-                    move |_: ToolContext, args: QueryReadonlyArgs| {
-                        let pool = Arc::clone(&pool);
-                        async move {
-                            let params = args.params.unwrap_or_default();
-                            readonly_query::query_readonly(
-                                &pool,
-                                &args.sql,
-                                &params,
-                                Some(&args.limit),
-                            )
+        let mut tools = vec![
+            self.read("get_session", GET_SESSION, get_session),
+            self.read(
+                "get_current_session",
+                GET_CURRENT_SESSION,
+                get_current_session,
+            ),
+            self.read("list_sessions", LIST_SESSIONS, list_sessions),
+            self.read("session_stats", SESSION_STATS, session_stats),
+            self.read(
+                "get_usage_breakdown",
+                GET_USAGE_BREAKDOWN,
+                get_usage_breakdown,
+            ),
+            self.read(
+                "get_session_commits",
+                GET_SESSION_COMMITS,
+                get_session_commits,
+            ),
+            // Python registers this one without the read-only mark.
+            ToolDefinition::new("query_readonly", QUERY_READONLY, {
+                let pool = Arc::clone(&self.pool);
+                move |_: ToolContext, args: QueryReadonlyArgs| {
+                    let pool = Arc::clone(&pool);
+                    async move {
+                        let params = args.params.unwrap_or_default();
+                        readonly_query::query_readonly(&pool, &args.sql, &params, Some(&args.limit))
                             .await
                             .map_err(domain_failed)
-                        }
                     }
-                }),
-            ],
-        )
+                }
+            }),
+        ];
+        tools.extend(writes::tools(&self.pool, &self.flusher));
+        tools.extend(handoff::tools(&self.pool));
+        tools.extend(control::tools(&self.pool, self.composer_release.as_ref()));
+        let transcripts = Transcripts::new(Arc::clone(&self.pool), self.transcripts.clone());
+        let message_reader = transcripts.clone();
+        tools.push(ToolDefinition::new(
+            "get_session_messages",
+            "Get messages for a session. Returns rendered messages with content blocks, paged by rendered group. Per-call usage and totals come from gobby-metrics:get_usage_ledger. Accepts <project>#N, local #N/N, UUID, or prefix for session_id.",
+            move |ctx, args| crate::messages::get_session_messages(message_reader.clone(), ctx, args),
+        ).read_only(true));
+        let message_search = transcripts.clone();
+        tools.push(ToolDefinition::new(
+            "search_session_messages",
+            "Search rendered transcript messages by substring. Accepts <project>#N, local #N/N, UUID, or prefix for session_id. Each call scans a bounded number of messages; when truncated, pass next_cursor back as cursor to continue.",
+            move |ctx, args| crate::message_search::search_session_messages(message_search.clone(), ctx, args),
+        ).read_only(true));
+        tools.extend(transcripts::tools(transcripts));
+        ToolServer::new(SERVER, SERVER_DESCRIPTION, tools)
     }
 }
 
-fn failed(error: impl Display) -> ToolError {
+pub(crate) fn failed(error: impl Display) -> ToolError {
     ToolError::Failed {
         code: "internal".into(),
         message: error.to_string(),
@@ -262,6 +306,17 @@ fn id(value: Option<&str>) -> Result<Option<Uuid>, ToolError> {
     value
         .filter(|id| !id.is_empty())
         .map(|id| Uuid::try_parse(id).map_err(failed))
+        .transpose()
+}
+
+/// The calling project as a uuid; an empty one is no project. A context project the
+/// hub cannot compare as a uuid fails the lookup's statement in Python, so it fails
+/// here.
+pub(crate) fn context_project(ctx: &ToolContext) -> Result<Option<Uuid>, ToolError> {
+    ctx.project_id
+        .as_deref()
+        .filter(|project| !project.is_empty())
+        .map(|project| Uuid::try_parse(project).map_err(failed))
         .transpose()
 }
 

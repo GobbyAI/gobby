@@ -850,6 +850,12 @@ session_lifecycle:
   transcript_processing_interval_minutes: 5
   transcript_processing_batch_size: 10
   transcript_archive_dir: null  # unset uses <GOBBY_HOME>/session_transcripts
+  # Where each CLI keeps its transcripts. Only the native daemon reads these five keys.
+  claude_transcript_dir: null  # unset uses ~/.claude/projects
+  codex_transcript_dir: null  # unset uses ~/.codex/sessions
+  droid_transcript_dir: null  # unset uses ~/.factory/sessions
+  grok_transcript_dir: null  # unset uses ~/.grok/sessions
+  agy_transcript_dir: null  # unset uses ~/.gemini/antigravity-cli/brain
 
 context_handoff:
   warn_tokens: 200000

@@ -9,40 +9,33 @@
 //! proxy in the worker form; the no-worker form answers them Python's 404.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
-use axum::http::response::Parts as ResponseParts;
-use axum::http::{HeaderMap, Method, Response, StatusCode};
-use bytes::Bytes;
-use futures_util::FutureExt;
-use gobby_core::admission::{Admission, Refusal, SignedOperation};
+use axum::http::{Method, Response};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::websocket::WsFamilyPorts;
-use gobby_core::route_family::{Credential, Gate, PathMatch, ProxiedCheck, RouteClaim};
+use gobby_core::route_family::{Credential, Gate, PathMatch, RouteClaim};
 use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
 use gobby_terminals::ws::TerminalWs;
-use http_body_util::BodyExt;
-use serde_json::Value;
 use tower_service::Service;
 
 use crate::websocket::registry::WsRegistry;
 
 use super::FrontDoorState;
 use super::browser_testing::{self, Step};
-use super::compare::{self, NativeFailure, Outcome, Record};
-use super::internal_call::VerifiedCredential;
-use super::proxy::{self, ForwardError};
+use super::proxy;
 use super::registry::surfaces;
 use super::{admission, claims, cors, request_path};
+
+mod compare_leg;
+
+use compare_leg::compare;
 
 pub use gobby_core::route_family::RouteFamily;
 
@@ -428,274 +421,14 @@ async fn call(router: &Router, request: Request) -> Response<Body> {
     }
 }
 
-/// Compare mode for a claimed request; the caller always receives the proxied
-/// response and every outcome is recorded. GET and HEAD run both legs and compare
-/// them. Any other method proxies once and runs the family's `check_proxied`, so a
-/// write never runs twice. Only this mode buffers bodies.
-///
-/// The admission reaches the native leg only. A GET or HEAD whose admission was refused
-/// runs no native leg: its observed native answer is the rendered `refusal`. A write is
-/// proxied once whatever its admission. Only an admitted GET or HEAD with no refusal
-/// reaches the family's read-point probe (`compare::paired`).
-async fn compare(
-    entry: &Entry,
-    state: &FrontDoorState,
-    request: Request,
-    refusal: Option<Refusal>,
-) -> Response<Body> {
-    let (parts, body) = request.into_parts();
-    let body = match body.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(error) => {
-            let mut response = Response::new(Body::from(format!("request body: {error}")));
-            *response.status_mut() = StatusCode::BAD_REQUEST;
-            return response;
-        }
-    };
-    let mut proxied_request = copy_request(&parts, body.clone());
-    if let Some(raw) = request_path::raw_target(&parts.extensions) {
-        *proxied_request.uri_mut() = raw.clone();
-    }
-
-    if parts.method == Method::GET || parts.method == Method::HEAD {
-        let mut native_request = copy_request(&parts, body);
-        if let Some(admission) = parts.extensions.get::<Admission>() {
-            native_request.extensions_mut().insert(admission.clone());
-        }
-        if let Some(credential) = parts.extensions.get::<VerifiedCredential>() {
-            native_request.extensions_mut().insert(credential.clone());
-        }
-        if let Some(operation) = parts.extensions.get::<SignedOperation>() {
-            native_request.extensions_mut().insert(*operation);
-        }
-        // Only an admitted caller with no scope refusal reaches the read-point probe.
-        let admitted = matches!(gobby_core::admission::of(&parts), Admission::Admitted(_));
-        let probe = (admitted && refusal.is_none()).then_some((entry.family, &parts));
-        let legs = async {
-            tokio::join!(
-                native_leg(&entry.router, native_request, refusal),
-                proxied_leg(state, proxied_request)
-            )
-        };
-        let (pair, (proxied_parts, proxied_body)) =
-            match compare::paired(probe, legs, difference).await {
-                Ok(paired) => paired,
-                Err(error) => return unanswered(entry, state, &parts, error).await,
-            };
-        let proxied_status = Some(proxied_parts.status);
-        record(
-            entry,
-            state,
-            &parts,
-            pair.outcome,
-            pair.native_status,
-            proxied_status,
-            pair.detail,
-        )
-        .await;
-        return Response::from_parts(proxied_parts, Body::from(proxied_body));
-    }
-
-    // Any other method may write: proxy once and let the family check Python's
-    // answer against the request bytes.
-    let (proxied_parts, proxied_body) = match proxied_leg(state, proxied_request).await {
-        Ok(proxied) => proxied,
-        Err(error) => return unanswered(entry, state, &parts, error).await,
-    };
-    let check = entry
-        .family
-        .check_proxied(&parts, &body, proxied_parts.status, &proxied_body)
-        .await;
-    let (outcome, detail) = match check {
-        ProxiedCheck::Skipped => (Outcome::Skipped, None),
-        ProxiedCheck::Verified => (Outcome::Verified, None),
-        ProxiedCheck::Mismatch(detail) => (Outcome::Mismatch, Some(detail)),
-    };
-    let proxied_status = Some(proxied_parts.status);
-    record(entry, state, &parts, outcome, None, proxied_status, detail).await;
-    Response::from_parts(proxied_parts, Body::from(proxied_body))
-}
-
-/// A request with `parts`' method, URI, version and headers over `body`.
-fn copy_request(parts: &Parts, body: Bytes) -> Request {
-    let mut request = Request::new(Body::from(body));
-    *request.method_mut() = parts.method.clone();
-    *request.uri_mut() = parts.uri.clone();
-    *request.version_mut() = parts.version;
-    *request.headers_mut() = parts.headers.clone();
-    request
-}
-
-/// Runs the native leg to a collected body, or renders `refusal` in its place. A panic
-/// stays inside this leg, so the caller still receives the proxied response.
-async fn native_leg(
-    router: &Router,
-    request: Request,
-    refusal: Option<Refusal>,
-) -> Result<(ResponseParts, Bytes), NativeFailure> {
-    let leg = async {
-        let response = match refusal {
-            Some(refusal) => refusal.into_response(),
-            None => call(router, request).await,
-        };
-        let (parts, body) = response.into_parts();
-        match body.collect().await {
-            Ok(collected) => Ok((parts, collected.to_bytes())),
-            Err(_) => Err(NativeFailure::Body(parts.status)),
-        }
-    };
-    AssertUnwindSafe(leg)
-        .catch_unwind()
-        .await
-        .unwrap_or(Err(NativeFailure::Panic))
-}
-
-/// Forwards to Python and collects its answer.
-async fn proxied_leg(
-    state: &FrontDoorState,
-    request: Request,
-) -> Result<(ResponseParts, Bytes), ForwardError> {
-    let (parts, body) = proxy::try_forward(state, request).await?.into_parts();
-    let body = body
-        .collect()
-        .await
-        .map_err(|error| ForwardError::BadGateway(error.into()))?;
-    Ok((parts, body.to_bytes()))
-}
-
-/// Python gave no answer to compare: record `skipped` and return the response
-/// `proxy::forward` builds for the same failure.
-async fn unanswered(
-    entry: &Entry,
-    state: &FrontDoorState,
-    parts: &Parts,
-    error: ForwardError,
-) -> Response<Body> {
-    let detail = match error {
-        ForwardError::Unavailable => "backend_unavailable",
-        ForwardError::BadGateway(_) => "bad_gateway",
-    };
-    record(
-        entry,
-        state,
-        parts,
-        Outcome::Skipped,
-        None,
-        None,
-        Some(detail.to_owned()),
-    )
-    .await;
-    error.into_response(state)
-}
-
-/// The first way the native response differs from the proxied one: `status`,
-/// `header:<name>`, the first differing JSON pointer when both bodies are JSON, or
-/// `bytes`. `None` when they match.
-fn difference(
-    native: &ResponseParts,
-    native_body: &[u8],
-    proxied: &ResponseParts,
-    proxied_body: &[u8],
-) -> Option<String> {
-    if native.status != proxied.status {
-        return Some("status".to_owned());
-    }
-    for name in [CONTENT_TYPE, CACHE_CONTROL] {
-        if !native
-            .headers
-            .get_all(&name)
-            .iter()
-            .eq(proxied.headers.get_all(&name))
-        {
-            return Some(format!("header:{name}"));
-        }
-    }
-    if is_json(&proxied.headers)
-        && let (Ok(native), Ok(proxied)) = (
-            serde_json::from_slice::<Value>(native_body),
-            serde_json::from_slice::<Value>(proxied_body),
-        )
-    {
-        return first_difference(&native, &proxied, String::new());
-    }
-    (native_body != proxied_body).then(|| "bytes".to_owned())
-}
-
-fn is_json(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
-}
-
-/// The JSON pointer of the first difference, visiting object keys in sorted order.
-fn first_difference(native: &Value, proxied: &Value, pointer: String) -> Option<String> {
-    match (native, proxied) {
-        (Value::Object(native), Value::Object(proxied)) => {
-            let keys: BTreeSet<&String> = native.keys().chain(proxied.keys()).collect();
-            keys.into_iter().find_map(|key| {
-                let escaped = key.replace('~', "~0").replace('/', "~1");
-                let pointer = format!("{pointer}/{escaped}");
-                match (native.get(key), proxied.get(key)) {
-                    (Some(native), Some(proxied)) => first_difference(native, proxied, pointer),
-                    _ => Some(pointer),
-                }
-            })
-        }
-        (Value::Array(native), Value::Array(proxied)) => (0..native.len().max(proxied.len()))
-            .find_map(|index| {
-                let pointer = format!("{pointer}/{index}");
-                match (native.get(index), proxied.get(index)) {
-                    (Some(native), Some(proxied)) => first_difference(native, proxied, pointer),
-                    _ => Some(pointer),
-                }
-            }),
-        _ => (native != proxied).then_some(pointer),
-    }
-}
-
-/// Appends one compare record on the blocking pool; the path drops its query and no body
-/// value is kept.
-async fn record(
-    entry: &Entry,
-    state: &FrontDoorState,
-    parts: &Parts,
-    outcome: Outcome,
-    native_status: Option<StatusCode>,
-    proxied_status: Option<StatusCode>,
-    detail: Option<String>,
-) {
-    let Some(log) = &state.compare_log else {
-        return;
-    };
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-        });
-    log.write(Record {
-        ts,
-        family: entry.family.name().to_owned(),
-        method: parts.method.to_string(),
-        path: parts.uri.path().to_owned(),
-        outcome,
-        native_status: native_status.map(|status| status.as_u16()),
-        proxied_status: proxied_status.map(|status| status.as_u16()),
-        detail,
-        waiver: None,
-        ledger_key: None,
-    })
-    .await;
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::http::HeaderValue;
+    use axum::http::{HeaderValue, StatusCode};
+    use http_body_util::BodyExt;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
@@ -836,10 +569,13 @@ mod tests {
     fn reports_native_routes_for_families_gdaemon_lacks() {
         let routes = BTreeMap::from([
             ("health".to_owned(), RouteBackend::Native),
-            ("sessions".to_owned(), RouteBackend::Compare),
+            ("unregistered_fixture".to_owned(), RouteBackend::Compare),
             ("terminal_ws".to_owned(), RouteBackend::Proxy),
         ]);
-        assert_eq!(unimplemented_families(FAMILIES, &routes), vec!["sessions"]);
+        assert_eq!(
+            unimplemented_families(FAMILIES, &routes),
+            vec!["unregistered_fixture"]
+        );
     }
 
     fn state_for(addr: SocketAddr) -> FrontDoorState {

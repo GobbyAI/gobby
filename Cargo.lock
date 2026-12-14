@@ -2608,8 +2608,18 @@ dependencies = [
 name = "gobby-agents"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "axum",
+ "chrono",
  "gobby-core",
+ "gobby-sessions",
+ "gobby-terminals",
+ "gobby-test-support",
+ "gobby-workflows",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
  "uuid",
 ]
 
@@ -2618,12 +2628,15 @@ name = "gobby-ai"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
  "gobby-core",
  "gobby-runtime",
  "gobby-test-support",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
+ "tower-service",
  "winapi-util",
 ]
 
@@ -2772,6 +2785,7 @@ dependencies = [
  "deadpool-postgres",
  "dirs",
  "fernet",
+ "flate2",
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",
@@ -2785,6 +2799,7 @@ dependencies = [
  "postgres-openssl",
  "rand 0.8.6",
  "redis",
+ "regex",
  "reqwest",
  "schemars",
  "scrypt",
@@ -2855,12 +2870,14 @@ dependencies = [
  "gobby-codeindex",
  "gobby-core",
  "gobby-cron",
+ "gobby-ingress",
  "gobby-obs",
  "gobby-projects",
  "gobby-runtime",
  "gobby-sessions",
  "gobby-source",
  "gobby-tasks",
+ "gobby-templates",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -2922,10 +2939,24 @@ dependencies = [
 name = "gobby-ingress"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
+ "axum",
  "chrono",
+ "gobby-agents",
+ "gobby-core",
+ "gobby-sessions",
+ "gobby-test-support",
+ "gobby-workflows",
+ "regex",
  "serde",
  "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
  "unicase",
+ "uuid",
+ "winapi-util",
 ]
 
 [[package]]
@@ -3033,19 +3064,31 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
+ "flate2",
+ "futures-util",
  "gobby-core",
  "gobby-tasks",
+ "gobby-templates",
  "gobby-test-support",
+ "httpdate",
+ "libc",
+ "md-5",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "shlex",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
  "tracing",
+ "unicode-properties",
  "uuid",
 ]
 
@@ -3091,6 +3134,7 @@ dependencies = [
  "deadpool-postgres",
  "gobby-core",
  "gobby-test-support",
+ "regex",
  "rustix",
  "schemars",
  "serde",
@@ -3098,6 +3142,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "tower-service",
  "tracing",
  "uuid",
 ]
@@ -3106,11 +3151,15 @@ dependencies = [
 name = "gobby-templates"
 version = "0.5.0"
 dependencies = [
+ "axum",
+ "chrono",
  "fancy-regex",
  "gobby-assets",
  "gobby-core",
  "gobby-test-support",
  "postgres",
+ "schemars",
+ "serde",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
@@ -3119,6 +3168,7 @@ dependencies = [
  "toml",
  "toml_parser",
  "unicode-properties",
+ "url",
  "uuid",
  "yaml_serde",
 ]
@@ -3195,21 +3245,35 @@ name = "gobby-workflows"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "chrono",
+ "chrono-tz",
  "fancy-regex",
  "gobby-assets",
  "gobby-core",
+ "gobby-runtime",
+ "gobby-sessions",
+ "gobby-tasks",
  "gobby-templates",
  "gobby-test-support",
  "gobby-workflows",
+ "icu_casemap",
+ "minijinja",
+ "minijinja-contrib",
  "nix 0.29.0",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
  "rand 0.8.6",
  "regex",
  "regex-syntax",
  "ruff_python_ast",
  "ruff_python_parser",
  "rustix",
+ "schemars",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
+ "stacker",
  "tempfile",
  "time",
  "tokio",
@@ -3218,6 +3282,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -4082,6 +4147,25 @@ checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
 dependencies = [
  "mime",
  "unicase",
+]
+
+[[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
+dependencies = [
+ "indexmap",
+ "percent-encoding",
+]
+
+[[package]]
+name = "minijinja-contrib"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64b62a39daf92d02b89f7888ab57f08d15d22dab862e5c95353253f91e9344f0"
+dependencies = [
+ "minijinja",
 ]
 
 [[package]]

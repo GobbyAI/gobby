@@ -1,6 +1,9 @@
 //! Task lookup interfaces and a scope-aware candidate classifier.
 
-use tokio_postgres::{Client, Error};
+use std::pin::Pin;
+
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{Client, Error, Row};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ScopedRefResolution<T> {
@@ -37,6 +40,26 @@ pub async fn resolve_task_reference(
     reference: &str,
     project: &str,
 ) -> Result<ScopedRefResolution<String>, Error> {
+    resolve_task_reference_with(
+        client,
+        |client, statement, params| Box::pin(client.query(statement, params)),
+        reference,
+        project,
+    )
+    .await
+}
+
+/// The rows of one query. Boxed as `Send`, because the compiler cannot prove that of an
+/// `AsyncFn`'s future in a spawned call.
+pub type QueryRows<'a, E> = Pin<Box<dyn Future<Output = Result<Vec<Row>, E>> + Send + 'a>>;
+
+/// [`resolve_task_reference`] on any connection, such as an open transaction, through its `query`.
+pub async fn resolve_task_reference_with<C, E: From<Error>>(
+    connection: &C,
+    query: impl for<'a> Fn(&'a C, &'a str, &'a [&'a (dyn ToSql + Sync)]) -> QueryRows<'a, E>,
+    reference: &str,
+    project: &str,
+) -> Result<ScopedRefResolution<String>, E> {
     const SEQUENCE: &str = "SELECT id::text, project_id::text FROM tasks
         WHERE project_id = $1::text::uuid AND seq_num = $2";
     const PATH: &str = "SELECT id::text, project_id::text FROM tasks
@@ -44,9 +67,9 @@ pub async fn resolve_task_reference(
     const ID: &str = "SELECT id::text, project_id::text FROM tasks WHERE id = $1::text::uuid";
 
     let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_numeric());
-    let rows = if let Some(sequence) = reference
-        .strip_prefix('#')
-        .or_else(|| digits(reference).then_some(reference))
+    let rows = if let Some((qualifier, sequence)) = reference
+        .split_once('#')
+        .or_else(|| digits(reference).then_some(("", reference)))
     {
         let Ok(sequence) = sequence.trim().parse::<i32>() else {
             return Ok(ScopedRefResolution::NotFound);
@@ -54,11 +77,25 @@ pub async fn resolve_task_reference(
         if sequence <= 0 {
             return Ok(ScopedRefResolution::NotFound);
         }
-        client.query(SEQUENCE, &[&project, &sequence]).await?
+        if !qualifier.is_empty() {
+            let rows = query(
+                connection,
+                "SELECT name FROM projects WHERE id = $1::text::uuid",
+                &[&project],
+            )
+            .await?;
+            let Some(row) = rows.first() else {
+                return Ok(ScopedRefResolution::NotFound);
+            };
+            if qualifier != row.try_get::<_, &str>(0)? {
+                return Ok(ScopedRefResolution::OutsideProject);
+            }
+        }
+        query(connection, SEQUENCE, &[&project, &sequence]).await?
     } else if reference.contains('.') && reference.split('.').all(digits) {
-        client.query(PATH, &[&project, &reference]).await?
+        query(connection, PATH, &[&project, &reference]).await?
     } else if reference.split('-').count() == 5 {
-        client.query(ID, &[&reference]).await?
+        query(connection, ID, &[&reference]).await?
     } else {
         return Ok(ScopedRefResolution::NotFound);
     };

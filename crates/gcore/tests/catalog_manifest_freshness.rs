@@ -92,7 +92,12 @@ fn embedded_runner_applies_fresh_and_idempotently() -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let first = SchemaRunner::new(&mut client, "public")?.apply()?;
+    let first = SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     assert!(first.baseline_applied);
     let identity = schema_identity();
     assert_eq!(
@@ -125,7 +130,12 @@ fn embedded_runner_applies_fresh_and_idempotently() -> anyhow::Result<()> {
         .get(0);
     assert!(!revision_column);
 
-    let second = SchemaRunner::new(&mut client, "public")?.apply()?;
+    let second = SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     assert!(!second.baseline_applied);
     assert_eq!(second.migrations_applied, 0);
     Ok(())
@@ -140,7 +150,10 @@ fn named_schema_apply_and_verify_are_isolated() -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let mut runner = SchemaRunner::new(&mut client, "tenant_schema")?;
+    let mut runner = SchemaRunner::new(&mut client, "tenant_schema")?.with_catalog_lock_wait(
+        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+    );
     let first = runner.apply()?;
     let second = runner.apply()?;
     let verified = runner.verify()?;
@@ -167,7 +180,12 @@ fn migration_retires_maintenance_epochs_and_login_guard() -> anyhow::Result<()> 
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     for relation in ["public.maintenance_epochs", "public.destructive_batches"] {
         let found: Option<String> = client
             .query_one("SELECT to_regclass($1)::text", &[&relation])?
@@ -294,7 +312,12 @@ fn verify_accepts_historical_auth_body_indentation() -> anyhow::Result<()> {
         ("public", "gobby_agent_auth"),
         ("history_hub", "history_hub_agent_auth"),
     ] {
-        SchemaRunner::new(&mut client, schema)?.apply()?;
+        SchemaRunner::new(&mut client, schema)?
+            .with_catalog_lock_wait(
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            )
+            .apply()?;
         let definition: String = client
             .query_one(
                 "SELECT pg_get_functiondef(p.oid) FROM pg_proc p
@@ -328,7 +351,12 @@ fn verify_detects_auth_function_body_signature_and_security_drift() -> anyhow::R
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     SchemaRunner::new(&mut client, "public")?.verify()?;
     for mutation in [
         "CREATE OR REPLACE FUNCTION gobby_agent_auth.current_machine_id() RETURNS uuid
@@ -391,7 +419,12 @@ fn verify_accepts_runtime_mutation_of_seed_fields() -> anyhow::Result<()> {
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     client.batch_execute(
         "UPDATE projects
          SET deleted_at = '2026-01-01T00:00:00Z'
@@ -426,7 +459,12 @@ fn catalog_manifest_is_fresh_for_embedded_assets() -> anyhow::Result<()> {
         );
     }
     let (_database, mut client) = ScratchDatabase::create(&database_url)?;
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
 
     let generated = render_catalog_manifest(&catalog_manifest(&mut client, "public")?)?;
     let checked_in = include_str!("../assets/schema/catalog.manifest.json");
@@ -448,7 +486,12 @@ fn migration_drops_stored_session_titles() -> anyhow::Result<()> {
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     let stored_title_columns: i64 = client
         .query_one(
             "SELECT count(*) FROM information_schema.columns \
@@ -469,7 +512,12 @@ fn migration_refuses_control_characters_in_status_line() -> anyhow::Result<()> {
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     client.batch_execute(
         "
         INSERT INTO users (id, email, name, password_hash)
@@ -538,7 +586,12 @@ fn migration_retires_ask_artifacts_and_index() -> anyhow::Result<()> {
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     let table: Option<String> = client
         .query_one("SELECT to_regclass('public.ask_artifacts')::text", &[])?
         .get(0);
@@ -561,7 +614,12 @@ fn migration_adds_api_keys_and_machine_liveness_columns() -> anyhow::Result<()> 
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     let columns: Vec<String> = client
         .query(
             "SELECT column_name::text FROM information_schema.columns \
@@ -611,7 +669,12 @@ fn validation_run_records_enforce_outcomes_reuse_and_runtime_grants() -> anyhow:
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
 
     let insert = "INSERT INTO public.validation_run_records \
         (id, project_id, session_id, agent_run_id, argv, cwd, repo_root, \
@@ -740,7 +803,12 @@ fn verify_contract_detects_workspace_constraint_drift() -> anyhow::Result<()> {
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
 
     for mutation in [
         "ALTER TABLE sessions RENAME CONSTRAINT sessions_id_machine_id_key \
@@ -770,7 +838,12 @@ fn verify_contract_detects_catalog_seed_and_bookkeeping_drift() -> anyhow::Resul
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     SchemaRunner::new(&mut client, "public")?.verify()?;
 
     for mutation in [
@@ -819,7 +892,12 @@ fn guard_test_rejects_a_database_newer_than_the_embedded_runner() -> anyhow::Res
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     let future_version = schema_identity().latest_asset.version + 1;
     client.execute(
         "INSERT INTO schema_migrations(version, filename, checksum) VALUES ($1, $2, $3)",
@@ -831,6 +909,10 @@ fn guard_test_rejects_a_database_newer_than_the_embedded_runner() -> anyhow::Res
     )?;
 
     let error = SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
         .apply()
         .expect_err("older runner must reject newer database");
     assert!(error.to_string().contains("newer than this runner"));
@@ -845,7 +927,12 @@ fn baseline_supports_machine_owned_attachments_and_prune_rows() -> anyhow::Resul
     let Some((_database, mut client)) = scratch_database()? else {
         return Ok(());
     };
-    SchemaRunner::new(&mut client, "public")?.apply()?;
+    SchemaRunner::new(&mut client, "public")?
+        .with_catalog_lock_wait(
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+        )
+        .apply()?;
     client.batch_execute(
         "
         INSERT INTO users (id, email, name, password_hash)
