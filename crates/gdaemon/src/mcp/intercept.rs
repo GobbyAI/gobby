@@ -9,7 +9,7 @@
 //! - its body is within the size limit and passes every SDK check, ending in one JSON-RPC
 //!   request;
 //! - that request is `tools/call` of the `call_tool`, `list_tools` or `get_tool_schema`
-//!   meta-tool;
+//!   meta-tool, or an explicitly Native `get_variable` or `set_variable` shortcut;
 //! - neither its body nor a JSON-object string the wrapper parses writes an integer
 //!   literal Python reads exactly and serde_json holds as a float (`-0`, or one beyond
 //!   64 bits);
@@ -52,7 +52,7 @@ use serde_json::{Map, Value, json};
 
 use super::argument_check;
 use super::authority::{AuthorityClass, DispatchedPair, EffectAuthority};
-use super::call_tool::{self, ClientGuard};
+use super::call_tool::{self, ClientGuard, WrapperRead};
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::completion::{self, Finish};
 use super::discovery;
@@ -62,6 +62,7 @@ use super::dispatch::{
 };
 use super::error_code;
 use super::guards::{self, Era, HostPolicy, Verdict};
+use super::in_process::{self, BoundDispatch};
 use super::leases::Leases;
 use super::metrics::Recorder;
 use super::preflight::Served;
@@ -270,21 +271,34 @@ impl Call<'_> {
             return Some(response);
         }
         match name {
-            "call_tool" => self.call_tool(&id, &parameters).await,
+            "call_tool" => {
+                self.call_tool(&id, call_tool::read_wrapper(&parameters)?, false)
+                    .await
+            }
+            "get_variable" | "set_variable" => {
+                let read = WrapperRead {
+                    server: "gobby".into(),
+                    tool: name.into(),
+                    session_id: Some(parameters.get("session_id")?.as_str()?.to_owned()),
+                    arguments: Ok(parameters),
+                    project_id: None,
+                    intent: None,
+                };
+                self.call_tool(&id, read, true).await
+            }
             "list_tools" => discovery::list_tools(self, &id, &parameters).await,
             "get_tool_schema" => discovery::get_tool_schema(self, &id, &parameters).await,
             _ => None,
         }
     }
 
-    /// The native answer to `call_tool` request `id` with `parameters`, or `None` when it
-    /// relays.
+    /// Serves a wrapper call or a native shortcut through the same policy and dispatch.
     async fn call_tool(
         &self,
         id: &Value,
-        parameters: &Map<String, Value>,
+        read: WrapperRead,
+        direct: bool,
     ) -> Option<Response<Body>> {
-        let read = call_tool::read_wrapper(parameters)?;
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
         let policy = match self.tools.table().dispatch(&read.server, &read.tool) {
@@ -297,7 +311,8 @@ impl Call<'_> {
                 }
                 policy
             }
-            Dispatch::Proxy => Arc::clone(self.tools.proxy()?.policy()),
+            Dispatch::Proxy if !direct => Arc::clone(self.tools.proxy()?.policy()),
+            Dispatch::Proxy => return None,
         };
         let reference = read.session_id.as_deref()?;
         let context = self
@@ -329,7 +344,7 @@ impl Call<'_> {
         self.table.check(&ticket).ok()?;
         let (server, tool) = (call.server.clone(), call.tool.clone());
         let caller = call.clone();
-        let proxy = self.tools.proxy();
+        let proxy = self.tools.proxy().filter(|_| !direct);
         let routed = policy_route(
             self.tools.table(),
             &*policy,
@@ -351,6 +366,12 @@ impl Call<'_> {
                         }
                         _ => leases.skip(&server, &tool),
                     }
+                }
+                if direct {
+                    return answer((
+                        vec![json!({"text": payload.to_string(), "type": "text"})],
+                        true,
+                    ));
                 }
                 return answer(call_tool::shape(payload, None));
             }
@@ -388,7 +409,7 @@ impl Call<'_> {
         let (server, tool) = (call.server.clone(), call.tool.clone());
         let capped = guard.capped;
         let work = async move {
-            let result = match (target, proxy) {
+            let (result, handler_reply) = match (target, proxy) {
                 (Target::Proxy, Some(proxy)) => {
                     let leg = McpLeg {
                         proxy: ProxyCall {
@@ -415,22 +436,27 @@ impl Call<'_> {
                         }
                     };
                     match answered {
-                        Some(McpAnswer::Shaped(result)) => result,
+                        Some(McpAnswer::Shaped(result)) => (result, false),
                         Some(tool_result) => return tool_result,
                         None => {
                             let timeout = guard.timeout.unwrap_or_default();
-                            call_tool::wrapper_timeout(&guard.tool, timeout)
+                            (call_tool::wrapper_timeout(&guard.tool, timeout), false)
                         }
                     }
                 }
                 _ => {
                     let pair = handler_pair(&context);
+                    let bound = context
+                        .authorized_scope
+                        .get()
+                        .and_then(|scope| in_process::bind_verified_dispatch(&inbound, scope).ok());
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
                         principal: handler_principal(&context),
                         caller: handler_caller(&context),
                         intent: read.intent.clone(),
+                        dispatch_authority: bound.as_ref().map(|bound| bound.authority().clone()),
                         ..ToolContext::default()
                     };
                     let dispatched = dispatch(
@@ -438,10 +464,12 @@ impl Call<'_> {
                         tool_context,
                         &call,
                         &guard,
-                        (effect, running),
+                        (effect, running, bound),
                         metrics_pool.as_ref(),
+                        direct,
                     );
-                    match dispatched.await {
+                    let (invoked, handler_reply) = dispatched.await;
+                    let result = match invoked {
                         Invoked::Dispatched(result) => {
                             let finish = Finish {
                                 served: Served::Mcp,
@@ -461,10 +489,24 @@ impl Call<'_> {
                             completion::finish(&**tools.post_dispatch(), finish, result).await
                         }
                         Invoked::Refused(refusal) => refusal,
-                    }
+                    };
+                    (result, handler_reply)
                 }
             };
             latch_schema_lease(&tools, &table, &ticket, &context, &call, &result).await;
+            // A returned tool payload uses the shortcut envelope even if it reports failure.
+            if direct
+                && handler_reply
+                && result.get("error_code").and_then(Value::as_str)
+                    != Some(completion::DISPATCH_SCOPE_MISMATCH)
+            {
+                let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+                return McpAnswer::ToolResult(json!({
+                    "content": [{"text": text, "type": "text"}],
+                    "isError": false,
+                    "structuredContent": result,
+                }));
+            }
             McpAnswer::Shaped(result)
         };
         match detached(&server, &tool, work)
@@ -680,28 +722,31 @@ pub(super) fn authority_principal(authority: &EffectAuthority) -> Option<String>
     }
 }
 
-/// Dispatches `call` with the handler's `tool_context`, holding the session `effect` and the
-/// cancel registration while the tool runs. A guarded call is awaited for its timeout plus
-/// the wrapper's grace, after which the wrapper's timeout payload answers and the call keeps
-/// running, still holding both; any other call is awaited in place.
+/// Dispatches `call` with the handler's `tool_context`, holding the session `effect`, the
+/// cancel registration and the invocation's dispatch receipt while the tool runs. A guarded
+/// call is awaited for its timeout plus the wrapper's grace, after which the wrapper's timeout
+/// payload answers and the call keeps running, still holding all three; any other call is
+/// awaited in place.
 async fn dispatch(
     tools: &Arc<NativeTools>,
     tool_context: ToolContext,
     call: &CanonicalCall,
     guard: &ClientGuard,
-    effect: (EffectGuard, Running),
+    effect: (EffectGuard, Running, Option<BoundDispatch>),
     metrics_pool: Option<&Arc<Pool>>,
-) -> Invoked {
+    direct: bool,
+) -> (Invoked, bool) {
     let arguments = Value::Object(call.arguments.clone());
     let (Some(limit), Some(timeout)) = (guard.limit(), guard.timeout) else {
         let _effect = effect;
-        return invoke(
+        return invoke_with_result_shape(
             tools.registry(),
             &call.server,
             &call.tool,
             tool_context,
             arguments,
             metrics_pool.map(Arc::as_ref),
+            direct,
         )
         .await;
     };
@@ -712,22 +757,24 @@ async fn dispatch(
         // The call's writes keep the write fence binding its request entered with.
         tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
             let _effect = effect;
-            invoke(
+            invoke_with_result_shape(
                 tools.registry(),
                 &server,
                 &tool,
                 tool_context,
                 arguments,
                 metrics_pool.as_deref(),
+                direct,
             )
             .await
         }))
     };
-    match tokio::time::timeout(limit, running).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => Invoked::Dispatched(no_result(&call.server, &call.tool, &error)),
-        Err(_) => Invoked::Dispatched(call_tool::wrapper_timeout(&guard.tool, timeout)),
-    }
+    let failure = match tokio::time::timeout(limit, running).await {
+        Ok(Ok(result)) => return result,
+        Ok(Err(error)) => no_result(&call.server, &call.tool, &error),
+        Err(_) => call_tool::wrapper_timeout(&guard.tool, timeout),
+    };
+    (Invoked::Dispatched(failure), false)
 }
 
 /// The tool's result, or Python's except-path payload for its error. Python checks the
@@ -742,9 +789,31 @@ pub(super) async fn invoke(
     server: &str,
     tool: &str,
     context: ToolContext,
-    mut arguments: Value,
+    arguments: Value,
     metrics_pool: Option<&Pool>,
 ) -> Invoked {
+    invoke_with_result_shape(
+        registry,
+        server,
+        tool,
+        context,
+        arguments,
+        metrics_pool,
+        false,
+    )
+    .await
+    .0
+}
+
+async fn invoke_with_result_shape(
+    registry: &ToolRegistry,
+    server: &str,
+    tool: &str,
+    context: ToolContext,
+    mut arguments: Value,
+    metrics_pool: Option<&Pool>,
+    direct: bool,
+) -> (Invoked, bool) {
     if let (Some(registered), Value::Object(map)) = (registry.tool(server, tool), &mut arguments) {
         let schema = registered.input_schema();
         argument_check::inject(
@@ -755,10 +824,21 @@ pub(super) async fn invoke(
         );
         let errors = argument_check::check(map, schema);
         if !errors.is_empty() {
-            return Invoked::Refused(argument_check::refusal(server, tool, errors, schema));
+            let refusal = argument_check::refusal(server, tool, errors, schema);
+            return (Invoked::Refused(refusal), false);
         }
     }
-    Invoked::Dispatched(dispatched(registry, server, tool, context, arguments, metrics_pool).await)
+    let (result, handler_reply) = dispatched(
+        registry,
+        server,
+        tool,
+        context,
+        arguments,
+        metrics_pool,
+        direct,
+    )
+    .await;
+    (Invoked::Dispatched(result), handler_reply)
 }
 
 /// The result of the dispatch of a call past Python's check, recorded in `metrics_pool`.
@@ -769,16 +849,17 @@ async fn dispatched(
     context: ToolContext,
     arguments: Value,
     metrics_pool: Option<&Pool>,
-) -> Value {
+    direct: bool,
+) -> (Value, bool) {
     let recorder = metrics_pool.and_then(|pool| Recorder::new(pool, &context));
     let started = Instant::now();
     let result = AssertUnwindSafe(registry.call(server, tool, context, arguments))
         .catch_unwind()
         .await;
+    let handler_reply = result.as_ref().is_ok_and(Result::is_ok);
     if let Some(recorder) = recorder {
-        let success = result.as_ref().is_ok_and(Result::is_ok);
         recorder
-            .record(server, tool, success, started.elapsed())
+            .record(server, tool, handler_reply, started.elapsed())
             .await;
     }
     let result = match result {
@@ -793,19 +874,30 @@ async fn dispatched(
             tracing::warn!(server, tool, "native MCP tool panicked");
             // Python's except path classifies the raised message and gives an argument
             // error the schema guidance (tool_execution.py:743-783).
-            if error_code::is_argument_error(message) {
-                return invalid_arguments(registry, server, tool, message.to_owned());
-            }
-            return failed(
-                server,
-                tool,
-                error_code::classify(message),
-                message.to_owned(),
-            );
+            let failure = if error_code::is_argument_error(message) {
+                invalid_arguments(registry, server, tool, message.to_owned())
+            } else {
+                failed(
+                    server,
+                    tool,
+                    error_code::classify(message),
+                    message.to_owned(),
+                )
+            };
+            return (failure, false);
         }
     };
-    match result {
-        Ok(result) => result,
+    let result = match result {
+        Ok(mut result) => {
+            // Python normalizes wrapper results before after-workflow and offload.
+            if !direct
+                && let Some(object) = result.as_object_mut()
+                && object.get("success") == Some(&Value::Bool(true))
+            {
+                object.shift_remove("success");
+            }
+            result
+        }
         Err(ToolError::InvalidArguments(message)) => {
             invalid_arguments(registry, server, tool, message)
         }
@@ -813,7 +905,8 @@ async fn dispatched(
             failed(server, tool, "TOOL_NOT_FOUND", error.to_string())
         }
         Err(ToolError::Failed { code, message }) => failed(server, tool, &code, message),
-    }
+    };
+    (result, handler_reply)
 }
 
 /// Python's schema guidance for an argument error (schema_guidance.py:68-96), with the

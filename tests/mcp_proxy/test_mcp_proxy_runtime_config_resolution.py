@@ -19,7 +19,11 @@ from gobby.mcp_proxy.tools.internal import InternalRegistryManager, InternalTool
 from gobby.servers.http import HTTPServer
 from gobby.storage.config_mutations import ConfigMutationResult, ConfigPatch
 from gobby.storage.hub.protocol import HubDatabase
-from gobby.utils.session_context import session_context_for_test
+from gobby.utils.session_context import (
+    reset_request_principal,
+    session_context_for_test,
+    set_request_principal,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -217,17 +221,24 @@ async def test_live_config_patch_changes_next_mcp_call(temp_db: HubDatabase) -> 
     manager.add_registry(probe)
     proxy = _proxy(manager)
 
-    with session_context_for_test(_SESSION_ID):
-        await proxy.call_tool("gobby-probe", "read_interval", {})
-        patch_result = await proxy.call_tool(
-            "gobby-config",
-            "patch_config_values",
-            {
-                "expected_revision": 1,
-                "values": {"daemon_health_check_interval": 17.0},
-            },
-        )
-        await proxy.call_tool("gobby-probe", "read_interval", {})
+    async def operator() -> None:
+        return None
+
+    principal = set_request_principal(operator)
+    try:
+        with session_context_for_test(_SESSION_ID):
+            await proxy.call_tool("gobby-probe", "read_interval", {})
+            patch_result = await proxy.call_tool(
+                "gobby-config",
+                "patch_config_values",
+                {
+                    "expected_revision": 1,
+                    "values": {"daemon_health_check_interval": 17.0},
+                },
+            )
+            await proxy.call_tool("gobby-probe", "read_interval", {})
+    finally:
+        reset_request_principal(principal)
 
     assert patch_result["committed"] is True
     assert patch_result["apply_status"] == "applied"

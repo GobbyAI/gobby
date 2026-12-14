@@ -23,10 +23,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
+
+use crate::write::WriteError;
 
 pub use listing::compact_page;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
@@ -238,6 +240,17 @@ pub(crate) fn raised(error: impl std::fmt::Display) -> ToolError {
     }
 }
 
+fn pool_failure(_error: PoolError) -> ToolError {
+    raised("Task storage is temporarily unavailable.")
+}
+
+fn write_failure(error: WriteError) -> ToolError {
+    match error {
+        WriteError::Transaction(TransactionError::Pool(error)) => pool_failure(error),
+        other => raised(other),
+    }
+}
+
 /// A tool's Python input schema, as recorded from Python's discovery answer.
 pub(crate) trait Recorded: Send + 'static {
     const NAME: &'static str;
@@ -337,4 +350,46 @@ where
         async move { call.await.map(bare) }
     })
     .brief(brief)
+}
+
+#[cfg(test)]
+mod error_tests {
+    use deadpool_postgres::HookError;
+    use gobby_core::postgres_pool::TransactionError;
+
+    use super::{PoolError, ToolError, WriteError, pool_failure, write_failure};
+
+    const STORAGE_UNAVAILABLE: &str = "Task storage is temporarily unavailable.";
+
+    fn assert_execution_error(error: ToolError, expected_message: &str) {
+        let ToolError::Failed { code, message } = error else {
+            panic!("expected a structured execution failure");
+        };
+        assert_eq!(code, "EXECUTION_ERROR");
+        assert_eq!(message, expected_message);
+    }
+
+    fn synthetic_pool_error() -> PoolError {
+        PoolError::RuntimeRoleUnavailable {
+            endpoint: "test-hub.invalid".into(),
+            source: HookError::message("synthetic role refusal"),
+        }
+    }
+
+    #[test]
+    fn direct_pool_failure_has_fixed_public_message() {
+        assert_execution_error(pool_failure(synthetic_pool_error()), STORAGE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn wrapped_pool_failure_has_fixed_public_message() {
+        let error = WriteError::Transaction(TransactionError::Pool(synthetic_pool_error()));
+        assert_execution_error(write_failure(error), STORAGE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn write_domain_failure_preserves_its_message() {
+        let error = WriteError::SelfDependency;
+        assert_execution_error(write_failure(error), "Task cannot depend on itself");
+    }
 }

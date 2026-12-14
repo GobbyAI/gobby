@@ -1,8 +1,8 @@
 //! The test grant claimant: a family that binds synthetic copies of three `_GRANT_ROUTES` rows
 //! (grant_auth.py:85-163), one of each requirement shape, and claims every request on them with
 //! `claims_row`, refusals included. Its handler records the admission and the verified
-//! credential the front door attached. No production family binds the runtime-grant class; this
-//! one exists only in tests.
+//! credential the front door attached. This family exists only in tests. In production only the
+//! code-index family binds the runtime-grant class.
 
 use std::sync::{Arc, Mutex};
 

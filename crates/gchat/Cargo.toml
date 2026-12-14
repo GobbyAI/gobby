@@ -1,0 +1,26 @@
+[package]
+name = "gobby-chat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private gdaemon chat conversation family"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = "0.4"
+gobby-core = { path = "../gcore", features = ["route-family"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+anyhow = "1"
+gobby-test-support = { path = "../gtest-support" }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time"] }

@@ -36,6 +36,7 @@ use crate::lifecycle::recovery::carry::{
     CallClass, StepRecords, agent_run_params, barrier_complete_params, classify, decode_ready,
     decode_records, hold_params, queued_hold_params, session_params,
 };
+use crate::lifecycle::services::record_reported_errors;
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
 };
@@ -399,6 +400,10 @@ impl RecoveryDriver {
                                 let records = decode_records(&value)
                                     .map_err(|violation| undecodable(op, violation))?;
                                 record_on_row(row, &records);
+                            } else if slot == RecoverySlot::CommunicationsStart {
+                                // A failed start returns normally with its id; an older
+                                // worker's null reply names none.
+                                record_reported_errors(&value, row);
                             }
                             self.succeed_slot(order.n, slot, channel, session).await?;
                         }

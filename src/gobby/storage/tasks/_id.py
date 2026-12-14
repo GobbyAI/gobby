@@ -39,6 +39,7 @@ def resolve_task_reference(db: HubDatabase, ref: str, project_id: str) -> str:
     Accepts multiple reference formats:
       - N: Plain seq_num (e.g., 47)
       - #N: Project-scoped seq_num (e.g., #47)
+      - <project>#N: Project-scoped seq_num qualified by the scoped project's name
       - 1.2.3: Path cache format
       - UUID: Direct UUID (validated to exist)
 
@@ -56,11 +57,12 @@ def resolve_task_reference(db: HubDatabase, ref: str, project_id: str) -> str:
     if not ref:
         raise TaskNotFoundError("Empty task reference")
 
-    # #N or plain N format: seq_num lookup
+    # #N, <project>#N, or plain N format: seq_num lookup
+    qualifier, sharp, sequence = ref.partition("#")
     seq_num: int | None = None
-    if ref.startswith("#"):
+    if sharp:
         try:
-            seq_num = int(ref[1:])
+            seq_num = int(sequence)
         except ValueError:
             raise TaskNotFoundError(f"Invalid seq_num format: {ref}") from None
     elif ref.isdigit():
@@ -69,6 +71,15 @@ def resolve_task_reference(db: HubDatabase, ref: str, project_id: str) -> str:
     if seq_num is not None:
         if seq_num <= 0:
             raise TaskNotFoundError(f"Invalid seq_num: {ref} (must be positive)")
+
+        if qualifier and sharp:
+            project = db.fetchone("SELECT name FROM projects WHERE id = %s", (project_id,))
+            if project is None:
+                raise TaskNotFoundError(f"Task reference '{ref}' has no scoped project")
+            if qualifier != project["name"]:
+                raise TaskNotFoundError(
+                    f"Task reference '{ref}' does not match scoped project '{project['name']}'"
+                )
 
         row = db.fetchone(
             "SELECT id FROM tasks WHERE project_id = %s AND seq_num = %s",

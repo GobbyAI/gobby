@@ -231,7 +231,7 @@ async fn withdraw_memory_reviews(pool: &Pool, task_id: &str) {
             let lock = SessionVariableMutation { session_id };
             pool.transaction(Some(&lock), async |tx| {
                 mutate_in(tx, session_id, MEMORY_REVIEW_KEYS, false, |variables| {
-                    withdraw_review(variables, task_id)
+                    ((), withdraw_review(variables, task_id))
                 })
                 .await
                 .map_err(WriteError::from)

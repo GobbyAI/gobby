@@ -12,7 +12,15 @@ from uuid import uuid4
 
 import pytest
 
-from gobby.storage.tasks import LocalTaskManager, TaskNotFoundError
+from gobby.mcp_proxy.tools.tasks import create_task_registry
+from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.projects import LocalProjectManager
+from gobby.storage.sessions import SessionManager
+from gobby.storage.tasks import LocalTaskManager, Task, TaskNotFoundError
+from gobby.utils.machine_id import require_machine_id
+from gobby.utils.project_context import reset_project_context, set_project_context
+from gobby.utils.session_context import session_context_for_test
+from gobby.workflows.engine.step_tool_input import step_tool_input
 
 pytestmark = pytest.mark.unit
 
@@ -284,3 +292,87 @@ class TestTaskIdResolver:
         # #2 should now fail (deleted)
         with pytest.raises(TaskNotFoundError):
             task_manager.resolve_task_reference("#2", project_id)
+
+
+@pytest.fixture
+def qualified_reference_task(temp_db: HubDatabase) -> Task:
+    project = LocalProjectManager(temp_db).create("gobby")
+    manager = LocalTaskManager(temp_db)
+    task = manager.create_task(
+        project.id,
+        title="Scoped task reference",
+        validation_criteria="The reference resolves in its owning project.",
+    )
+    with temp_db.transaction() as conn:
+        conn.execute("UPDATE tasks SET seq_num = 40 WHERE id = %s", (task.id,))
+    return manager.get_task(task.id)
+
+
+@pytest.mark.integration
+def test_resolve_qualified_task_reference(
+    temp_db: HubDatabase, qualified_reference_task: Task
+) -> None:
+    manager = LocalTaskManager(temp_db)
+    project_id = qualified_reference_task.project_id
+    assert manager.resolve_task_reference("gobby#40", project_id) == (
+        manager.resolve_task_reference("#40", project_id)
+    )
+
+
+@pytest.mark.integration
+def test_resolve_refuses_foreign_project_qualifier(
+    temp_db: HubDatabase, qualified_reference_task: Task
+) -> None:
+    manager = LocalTaskManager(temp_db)
+    with pytest.raises(TaskNotFoundError, match=r"(?=.*harbor#40)(?=.*gobby)"):
+        manager.resolve_task_reference("harbor#40", qualified_reference_task.project_id)
+
+
+@pytest.mark.integration
+def test_get_task_accepts_qualified_reference(
+    temp_db: HubDatabase, qualified_reference_task: Task
+) -> None:
+    manager = LocalTaskManager(temp_db)
+    task = qualified_reference_task
+    assert manager.get_task("gobby#40", task.project_id).id == task.id
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_claim_task_accepts_qualified_reference(
+    temp_db: HubDatabase, qualified_reference_task: Task
+) -> None:
+    task = qualified_reference_task
+    manager = LocalTaskManager(temp_db)
+    session = SessionManager(temp_db).register(
+        external_id="qualified-reference-claim",
+        machine_id=require_machine_id(),
+        source="codex",
+        project_id=task.project_id,
+    )
+    token = set_project_context({"id": task.project_id, "name": "gobby"})
+    try:
+        with session_context_for_test(session_id=session.id):
+            result = await create_task_registry(manager).call("claim_task", {"task_id": "gobby#40"})
+    finally:
+        reset_project_context(token)
+
+    assert result.get("success") is True, result
+    assert result["task_id"] == task.id
+    assert manager.get_task(task.id).claimed_by_session_id == session.id
+
+
+@pytest.mark.integration
+def test_step_tool_input_resolves_qualified_reference(
+    temp_db: HubDatabase, qualified_reference_task: Task
+) -> None:
+    task = qualified_reference_task
+    arguments = step_tool_input(
+        {
+            "server_name": "gobby-tasks",
+            "project_id": task.project_id,
+            "arguments": {"task_id": "gobby#40"},
+        },
+        temp_db,
+    )
+    assert arguments["task_id"] == task.id

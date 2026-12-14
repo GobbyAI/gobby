@@ -126,9 +126,10 @@ pub enum RunnerMode {
 /// default backend of the startup-progress and admin lifecycle rows.
 pub const RUNNER_DEFAULT: RunnerMode = RunnerMode::Rust;
 
-/// Which steps the `startup_content` phase runs. A false member is sent on that phase's request.
+/// Which Python content steps run. A false member is sent on its owning phase's request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentSteps {
+    pub check_bundled_content: bool,
     pub sync_bundled: bool,
     pub import_landed: bool,
 }
@@ -136,6 +137,7 @@ pub struct ContentSteps {
 impl ContentSteps {
     /// Every step runs: the full runner's content phase.
     pub const ALL: Self = Self {
+        check_bundled_content: true,
         sync_bundled: true,
         import_landed: true,
     };
@@ -173,11 +175,13 @@ pub enum SessionError {
     ZeroGeneration,
 }
 
-/// One worker generation's client state: the generation and the operation sequence.
+/// One worker generation's client state: the generation, the operation sequence and the op
+/// last sent, which names the op a retire cut.
 #[derive(Debug)]
 pub struct WorkerSession {
     generation: u64,
     next_seq: u64,
+    last_op: Option<String>,
 }
 
 impl WorkerSession {
@@ -189,7 +193,13 @@ impl WorkerSession {
         Ok(Self {
             generation,
             next_seq: 1,
+            last_op: None,
         })
+    }
+
+    /// The op of the last invoke sent on this session, if any.
+    pub fn last_op(&self) -> Option<&str> {
+        self.last_op.as_deref()
     }
 
     /// Starts a session for the generation the source assigns next.
@@ -415,7 +425,9 @@ pub async fn perform_handshake<C: WorkerChannel>(
 /// only when false, in the order `sync_bundled`, `import_landed`.
 fn initialize_body(phase: &str, steps: ContentSteps) -> Value {
     let mut body = json!({ "phase": phase });
-    if phase == INIT_PHASES[2] {
+    if phase == INIT_PHASES[1] && !steps.check_bundled_content {
+        body["check_bundled_content"] = Value::Bool(false);
+    } else if phase == INIT_PHASES[2] {
         for (member, on) in [
             ("sync_bundled", steps.sync_bundled),
             ("import_landed", steps.import_landed),
@@ -458,6 +470,7 @@ pub async fn perform_invoke<C: WorkerChannel>(
     op: &str,
     params: Value,
 ) -> Result<Value, WorkerCallError> {
+    session.last_op = Some(op.to_owned());
     let (call, reply) = exchange(
         channel,
         session,
@@ -480,6 +493,7 @@ pub async fn perform_recovery_invoke<C: WorkerChannel>(
     op: &str,
     params: Value,
 ) -> Result<Value, WorkerCallError> {
+    session.last_op = Some(op.to_owned());
     let (call, reply) = exchange(
         channel,
         session,

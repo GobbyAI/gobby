@@ -176,7 +176,7 @@ impl NativeStep for CutNative {
             NativeOutcome {
                 ok: true,
                 error: None,
-                count: None,
+                next_delay: None,
             }
         })
     }

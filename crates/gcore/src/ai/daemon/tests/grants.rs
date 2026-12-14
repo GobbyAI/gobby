@@ -2,7 +2,14 @@ use super::super::operations::{grant_error_from_ai, presented_grant};
 use super::*;
 use crate::ai_types::AiError;
 use crate::config::AiCapability;
-use crate::grant::GrantError;
+use crate::grant::{
+    CALLER_PROJECT_HEADER, GRANT_HEADER, GrantError, MACHINE_HEADER, TARGET_PROJECT_HEADER,
+};
+use crate::local_token::AUTHORIZATION_HEADER;
+use crate::test_http::read_http_request;
+use std::io::Write;
+use std::net::TcpListener;
+use std::sync::mpsc;
 
 fn context_without_grant() -> AiContext {
     let mut cfg = test_context(None);
@@ -181,4 +188,76 @@ fn generate_gates_acquired_bundle_capability() {
         }
         other => panic!("expected CapabilityUnavailable, got {other:?}"),
     }
+}
+
+/// Answers one request. Sends the listener's name and how many credential and identity
+/// headers it was sent before answering, and never the header values.
+fn answer_once(
+    name: &'static str,
+    status: &'static str,
+    headers: String,
+    sender: mpsc::Sender<(&'static str, usize)>,
+) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let address = listener.local_addr().expect("local addr");
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept a request");
+        let request = read_http_request(&mut stream).expect("read the request");
+        let sent = request
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .filter(|line| {
+                line.split_once(':').is_some_and(|(header, _)| {
+                    [
+                        AUTHORIZATION_HEADER,
+                        GRANT_HEADER,
+                        MACHINE_HEADER,
+                        CALLER_PROJECT_HEADER,
+                        TARGET_PROJECT_HEADER,
+                    ]
+                    .iter()
+                    .any(|expected| header.eq_ignore_ascii_case(expected))
+                })
+            })
+            .count();
+        sender.send((name, sent)).expect("record the request");
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{headers}content-length: 0\r\nconnection: close\r\n\r\n"
+        )
+        .expect("answer the request");
+    });
+    address
+}
+
+/// reqwest keeps custom headers on a redirect to another origin.
+#[test]
+fn daemon_request_does_not_follow_redirects() {
+    let (sender, requests) = mpsc::channel();
+    let target = answer_once("target", "200 OK", String::new(), sender.clone());
+    let daemon = answer_once(
+        "daemon",
+        "307 Temporary Redirect",
+        format!("location: http://{target}/\r\n"),
+        sender,
+    );
+    let home = temp_home();
+    let _env = EnvGuard::set_home(home.path());
+    write_daemon_files(home.path(), daemon.port(), "synthetic-token");
+
+    let result = embed_via_daemon(
+        &test_context(Some("project-123")),
+        &["query".to_string()],
+        false,
+    );
+
+    let status = match &result {
+        Err(AiError::HttpStatus { status, .. }) => Some(*status),
+        _ => None,
+    };
+    assert_eq!(
+        (status, requests.try_iter().collect::<Vec<_>>()),
+        (Some(307), vec![("daemon", 5)]),
+        "(status returned, credential and identity headers each listener was sent)"
+    );
 }

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::descriptors::*;
-use super::{Arguments, raised, recorded, scope, tool};
+use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
 use crate::write::backup::{self, BackupFile};
 use crate::write::dependencies::{self, DependencyType};
 use crate::write::{WriteError, ops};
@@ -253,7 +253,7 @@ async fn endpoints<R>(
     context: &ToolContext,
     arguments: &Arguments<R>,
 ) -> Result<Result<(String, String), Value>, ToolError> {
-    let client = pool.get().await.map_err(raised)?;
+    let client = pool.get().await.map_err(pool_failure)?;
     let mut ids = Vec::with_capacity(2);
     for key in ["task_id", "depends_on"] {
         let reference = arguments.str(key).unwrap_or_default();
@@ -292,7 +292,7 @@ async fn add_dependency(
         Err(error @ (WriteError::SelfDependency | WriteError::Invalid(_))) => {
             Ok(json!({"error": error.to_string()}))
         }
-        Err(error) => Err(raised(error)),
+        Err(error) => Err(write_failure(error)),
     }
 }
 
@@ -308,6 +308,6 @@ async fn remove_dependency(
     // Python answers `removed: true` whether or not an edge was deleted.
     dependencies::remove_dependency(&pool, &task_id, &depends_on, DependencyType::Blocks)
         .await
-        .map_err(raised)?;
+        .map_err(write_failure)?;
     Ok(json!({"removed": true, "task_id": task_id, "depends_on": depends_on}))
 }

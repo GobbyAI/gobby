@@ -29,8 +29,13 @@ fn write_tools_join_the_production_tasks_registry() -> Result<()> {
         },
     )?);
     let registry = production_registry(&mut ServeDeps {
+        composer_release: None,
         pool,
         services: &mut Extensions::new(),
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
     })?;
     let present = registry
         .tools("gobby-tasks")

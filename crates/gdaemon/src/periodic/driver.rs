@@ -1,8 +1,10 @@
 //! The lease's periodic command loop and the request surface it drives the worker through.
 //!
-//! The command loop holds the native-only groups for the lease and attaches and detaches
-//! worker generations. Each generation admits groups gated on recovery and runs the groups
-//! that need worker segments. The command loop never awaits a worker reply itself.
+//! The command loop holds the lease-native groups for the lease and attaches and detaches
+//! worker generations. Each generation admits groups gated on recovery, runs the groups that
+//! need worker segments and its ready generation-native groups; a replaced or detached
+//! generation's native groups are stopped and joined before the next generation admits. The
+//! command loop never awaits a worker reply itself.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -23,7 +25,9 @@ use crate::periodic::admission::{
     Admission, AdmittedGroup, PlanSegment, admit_generation, missing_slot,
 };
 use crate::periodic::native_tasks::NativeTasks;
-use crate::periodic::registry::{NativeFuture, NativeOutcome, Registry, SegmentSpec};
+use crate::periodic::registry::{
+    GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, Registry, SegmentSpec,
+};
 
 mod group_task;
 
@@ -39,7 +43,7 @@ pub(crate) const NATIVE_STOP_BOUND: Duration = Duration::from_secs(5);
 pub(crate) const DRAIN_BOUND: Duration = Duration::from_secs(35);
 /// The whole lease-loss teardown.
 pub(crate) const LEASE_LOSS_BOUND: Duration = Duration::from_secs(5);
-/// With no stop budget, the aborted tasks get this long past the stop bound to finish (T1).
+/// Time to join cancelled tasks after the stop bound on replacement or unbudgeted shutdown.
 const ABORT_JOIN_BOUND: Duration = Duration::from_millis(250);
 
 /// One `periodic.*` request. The exchange that carries it writes the frame.
@@ -107,7 +111,7 @@ pub trait WorkerPort: Send + Sync {
             NativeOutcome {
                 ok: false,
                 error: Some("worker port does not support scoped reclassification".to_owned()),
-                count: None,
+                next_delay: None,
             }
         })
     }
@@ -243,12 +247,59 @@ struct Generation {
     groups: JoinSet<()>,
     /// Each group task's group name, by task id.
     names: HashMap<Id, String>,
+    /// Stops this generation's native groups when it is replaced, detached or the lease ends.
+    native_stop: watch::Sender<bool>,
+    /// Groups with native work, keyed by row so each retirement can settle separately.
+    natives: BTreeMap<usize, NativeTasks>,
+    /// Rows still retiring at this generation's admission deadline.
+    withheld: BTreeSet<usize>,
 }
 
 impl Generation {
-    fn abort(mut self) {
+    /// Aborts admission and Python-only groups, then signals native-capable groups for joining.
+    fn retire(mut self) -> BTreeMap<usize, NativeTasks> {
         self.admission.abort();
         self.groups.abort_all();
+        self.native_stop.send_replace(true);
+        self.natives
+    }
+
+    fn spawn_native(
+        &mut self,
+        index: usize,
+        name: String,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.natives
+            .entry(index)
+            .or_insert_with(NativeTasks::new)
+            .spawn(name, task);
+    }
+}
+
+/// Marks an outgoing row unsettled until its join ends or the lease ends.
+struct Retirement {
+    unsettled: watch::Sender<BTreeSet<usize>>,
+    index: usize,
+}
+
+impl Retirement {
+    fn begin(unsettled: &watch::Sender<BTreeSet<usize>>, index: usize) -> Self {
+        unsettled.send_modify(|pending| {
+            pending.insert(index);
+        });
+        Self {
+            unsettled: unsettled.clone(),
+            index,
+        }
+    }
+}
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        self.unsettled.send_modify(|pending| {
+            pending.remove(&self.index);
+        });
     }
 }
 
@@ -261,12 +312,21 @@ struct Lease {
     native_started: BTreeSet<usize>,
     current: Option<Generation>,
     admitted: mpsc::UnboundedSender<Admitted>,
+    /// Joins of retiring rows. A row is cancelled at the stop deadline and stays unsettled
+    /// until its join returns, even if admission has already used up the join allowance.
+    retiring: JoinSet<()>,
+    /// The native groups whose outgoing generation's join has not ended. A new generation
+    /// admits nothing until the set is empty or `settle_by` passes, then withholds the rest.
+    unsettled: watch::Sender<BTreeSet<usize>>,
+    /// The latest retirement's stop deadline plus its abort-join allowance.
+    settle_by: Instant,
 }
 
 enum Admitted {
     Native {
         generation: u64,
         succeeded: BTreeSet<RecoverySlot>,
+        withheld: BTreeSet<usize>,
     },
     Worker(Admission),
 }
@@ -296,6 +356,9 @@ async fn command_loop(
         native_started: BTreeSet::new(),
         current: None,
         admitted,
+        retiring: JoinSet::new(),
+        unsettled: watch::channel(BTreeSet::new()).0,
+        settle_by: Instant::now(),
     };
     lease.start_natives(&BTreeSet::new());
     let (end, deadline) = loop {
@@ -307,11 +370,13 @@ async fn command_loop(
                 Some(Command::LeaseLost) | None => break (Mode::LeaseLost, None),
             },
             Some(admission) = admissions.recv() => match admission {
-                Admitted::Native { generation, succeeded } => {
-                    if *lease.mode.borrow() == Mode::Run
-                        && lease.current.as_ref().is_some_and(|current| current.id == generation)
+                Admitted::Native { generation, succeeded, withheld } => {
+                    if lease.running()
+                        && let Some(current) = lease.current.as_mut().filter(|current| current.id == generation)
                     {
+                        current.withheld = withheld;
                         lease.start_natives(&succeeded);
+                        lease.start_generation_natives(&succeeded);
                     }
                 }
                 Admitted::Worker(admission) => lease.admit(admission),
@@ -322,66 +387,154 @@ async fn command_loop(
 }
 
 impl Lease {
-    fn group_task(&self, index: usize) -> Option<GroupTask> {
-        let spec = self.registry.groups().get(index)?.clone();
-        Some(GroupTask {
+    fn group_task(&self, index: usize, spec: GroupSpec) -> GroupTask {
+        GroupTask {
             registry: Arc::clone(&self.registry),
             index,
             spec,
             mode: self.mode.subscribe(),
             native_stop: self.native_stop.subscribe(),
-        })
+            generation: None,
+        }
     }
 
-    /// Starts each bound native-only group once its recovery prerequisites have succeeded.
+    /// Starts each lease-native or generation-native group once its recovery prerequisites
+    /// have succeeded. A worker row, whatever its bound natives, starts only from admission.
     fn start_natives(&mut self, succeeded: &BTreeSet<RecoverySlot>) {
-        for index in 0..self.registry.groups().len() {
-            let Some(task) = self.group_task(index) else {
+        for (index, spec) in self.registry.groups().into_iter().enumerate() {
+            if spec.origin != GroupOrigin::LeaseNative || self.native_started.contains(&index) {
+                continue;
+            }
+            let Some(plan) = self.native_plan(index, &spec, succeeded, None) else {
                 continue;
             };
-            if !task.spec.is_native_only() || self.native_started.contains(&index) {
-                continue;
-            }
-            match missing_slot(&task.spec, succeeded, self.deps) {
-                None => {}
-                Some(Some(slot)) => {
-                    self.registry.update(index, None, |status| {
-                        status.withheld = Some(format!("withheld:{slot:?}"));
-                    });
-                    continue;
-                }
-                Some(None) => continue,
-            }
-            let mut plan = Vec::new();
-            for segment in &task.spec.segments {
-                if let SegmentSpec::Native {
-                    step,
-                    skip_rest_on_error,
-                    error_scope,
-                } = segment
-                {
-                    plan.push(PlanSegment::Native {
-                        step: step.clone(),
-                        skip_rest_on_error: *skip_rest_on_error,
-                        error_scope: error_scope.clone(),
-                    });
-                }
-            }
-            let bound = plan.iter().all(|segment| match segment {
-                PlanSegment::Native { step, .. } => self.registry.native(step).is_some(),
-                PlanSegment::Python => false,
-            });
-            if !bound {
-                continue;
-            }
             self.native_started.insert(index);
             self.registry.update(index, None, |status| {
                 status.enabled = true;
                 status.withheld = None;
             });
+            let task = self.group_task(index, spec);
             let first_run = task.spec.cadence.first_run;
             let name = task.spec.group.clone();
             self.natives.spawn(name, task.run(None, first_run, plan));
+        }
+    }
+
+    /// Starts the current generation's native groups whose slots succeeded, whose previous
+    /// owner settled and whose owner holds its ready receipt for the generation. Their results
+    /// are fenced to it.
+    fn start_generation_natives(&mut self, succeeded: &BTreeSet<RecoverySlot>) {
+        let Some(generation) = self.current.as_ref().map(|current| current.id) else {
+            return;
+        };
+        for (index, spec) in self.registry.groups().into_iter().enumerate() {
+            if spec.origin != GroupOrigin::GenerationNative
+                || self.current.as_ref().is_some_and(|current| {
+                    current.natives.contains_key(&index) || current.withheld.contains(&index)
+                })
+            {
+                continue;
+            }
+            let Some(plan) = self.native_plan(index, &spec, succeeded, Some(generation)) else {
+                continue;
+            };
+            if let Some(ready) = self.registry.ready(&spec.group)
+                && !ready(generation)
+            {
+                self.registry.update(index, Some(generation), |status| {
+                    status.withheld = Some("withheld:not_ready".to_owned());
+                });
+                continue;
+            }
+            let task = self.group_task(index, spec);
+            let Some(current) = self.current.as_mut() else {
+                return;
+            };
+            self.registry.update(index, Some(generation), |status| {
+                status.enabled = true;
+                status.withheld = None;
+            });
+            let task = GroupTask {
+                native_stop: current.native_stop.subscribe(),
+                generation: Some(generation),
+                ..task
+            };
+            let first_run = task.spec.cadence.first_run;
+            let name = task.spec.group.clone();
+            current.spawn_native(index, name, task.run(None, first_run, plan));
+        }
+    }
+
+    /// The native plan of group `index` when its slots succeeded and every step is bound. A
+    /// missing slot is shown as the group's withheld reason, fenced to `generation`.
+    fn native_plan(
+        &self,
+        index: usize,
+        spec: &GroupSpec,
+        succeeded: &BTreeSet<RecoverySlot>,
+        generation: Option<u64>,
+    ) -> Option<Vec<PlanSegment>> {
+        match missing_slot(spec, succeeded, self.deps) {
+            None => {}
+            Some(Some(slot)) => {
+                self.registry.update(index, generation, |status| {
+                    status.withheld = Some(format!("withheld:{slot:?}"));
+                });
+                return None;
+            }
+            Some(None) => return None,
+        }
+        let mut plan = Vec::new();
+        for segment in &spec.segments {
+            if let SegmentSpec::Native {
+                step,
+                skip_rest_on_error,
+                error_scope,
+            } = segment
+            {
+                plan.push(PlanSegment::Native {
+                    step: step.clone(),
+                    skip_rest_on_error: *skip_rest_on_error,
+                    error_scope: error_scope.clone(),
+                });
+            }
+        }
+        plan.iter()
+            .all(|segment| match segment {
+                PlanSegment::Native { step, .. } => self.registry.native(step).is_some(),
+                PlanSegment::Python => false,
+            })
+            .then_some(plan)
+    }
+
+    /// Tells `generation`'s native groups to stop and joins them in the background within
+    /// `NATIVE_STOP_BOUND`, cancelling any still running then, or at once when the lease
+    /// stops; either way the join waits for each cancelled future's drop, which the lease's
+    /// stop bounds. Its groups stay unsettled until the join ends: the next generation admits
+    /// nothing until they settle or the stop deadline passes, and withholds those still
+    /// unsettled then.
+    fn retire(&mut self, generation: Generation) {
+        while self.retiring.try_join_next().is_some() {}
+        let natives = generation.retire();
+        if natives.is_empty() {
+            return;
+        }
+        let stop_by = Instant::now() + NATIVE_STOP_BOUND;
+        self.settle_by = stop_by + ABORT_JOIN_BOUND;
+        for (index, mut native) in natives {
+            let pending = Retirement::begin(&self.unsettled, index);
+            let mut lease_stop = self.native_stop.subscribe();
+            self.retiring.spawn(async move {
+                let _pending = pending;
+                let joined = tokio::select! {
+                    joined = timeout_at(stop_by, native.join()) => joined.is_ok(),
+                    _ = lease_stop.wait_for(|stopped| *stopped) => false,
+                };
+                if !joined {
+                    native.cancel();
+                    native.join().await;
+                }
+            });
         }
     }
 
@@ -395,37 +548,56 @@ impl Lease {
         if !self.running() {
             return;
         }
-        if let Some(previous) = self.current.take() {
-            previous.abort();
-        }
         let Attachment {
             generation,
             port,
             succeeded,
             held,
         } = attachment;
+        // Fences the outgoing generation's late results before its groups are told to stop.
         self.registry.set_generation(Some(generation));
+        if let Some(previous) = self.current.take() {
+            self.retire(previous);
+        }
         self.registry.show_held(&held);
         let registry = Arc::clone(&self.registry);
         let deps = self.deps;
         let admitted = self.admitted.clone();
         let admission_port = Arc::clone(&port);
         let mut mode = self.mode.subscribe();
+        let mut unsettled = self.unsettled.subscribe();
+        let settle_by = self.settle_by;
         let admission = tokio::spawn(async move {
             // Ends at its next poll once the lease is fenced, before any further frame.
             let admission = tokio::select! {
                 biased;
                 _ = stopping(&mut mode) => None,
                 admission = async {
+                    // Wait out the stop and join allowance, then let the recovery gate open.
+                    // A row whose join finishes while the gate is closed is ready to admit.
+                    let _ = timeout_at(settle_by, unsettled.wait_for(BTreeSet::is_empty)).await;
                     if let Some((admission, round)) = gate {
                         admission.wait_open(round).await.ok()?;
                     }
+                    let withheld = unsettled.borrow().clone();
+                    let show_withheld = || {
+                        for &index in &withheld {
+                            registry.update(index, Some(generation), |status| {
+                                status.withheld = Some("withheld:previous_owner_unsettled".to_owned());
+                            });
+                        }
+                    };
+                    show_withheld();
                     // The local plan needs recovery, even if the worker stalls at periodic.schedule.
                     admitted.send(Admitted::Native {
                         generation,
                         succeeded: succeeded.clone(),
+                        withheld: withheld.clone(),
                     }).ok()?;
-                    admit_generation(generation, &*admission_port, &succeeded, &registry, deps).await
+                    let admission = admit_generation(generation, &*admission_port, &succeeded, &registry, deps).await;
+                    // Schedule validation can set a secondary withholding reason.
+                    show_withheld();
+                    admission
                 } => admission,
             };
             if let Some(admission) = admission {
@@ -438,6 +610,9 @@ impl Lease {
             admission,
             groups: JoinSet::new(),
             names: HashMap::new(),
+            native_stop: watch::channel(false).0,
+            natives: BTreeMap::new(),
+            withheld: BTreeSet::new(),
         });
     }
 
@@ -448,8 +623,8 @@ impl Lease {
             .is_some_and(|current| current.id == generation)
             && let Some(current) = self.current.take()
         {
-            current.abort();
             self.registry.set_generation(None);
+            self.retire(current);
         }
     }
 
@@ -463,6 +638,7 @@ impl Lease {
         if current.id != admission.generation {
             return;
         }
+        let specs = self.registry.groups();
         let mut tasks = Vec::new();
         for AdmittedGroup {
             index,
@@ -470,8 +646,10 @@ impl Lease {
             plan,
         } in admission.groups
         {
-            if let Some(task) = self.group_task(index) {
-                tasks.push((task, first_run, plan));
+            if !current.withheld.contains(&index)
+                && let Some(spec) = specs.get(index)
+            {
+                tasks.push((self.group_task(index, spec.clone()), first_run, plan));
             }
         }
         let Some(current) = self.current.as_mut() else {
@@ -486,10 +664,21 @@ impl Lease {
                 port: Arc::clone(&current.port),
             };
             let name = task.spec.group.clone();
-            let spawned = current
-                .groups
-                .spawn(task.run(Some(worker), first_run, plan));
-            current.names.insert(spawned.id(), name);
+            if plan
+                .iter()
+                .any(|part| matches!(part, PlanSegment::Native { .. }))
+            {
+                let task = GroupTask {
+                    native_stop: current.native_stop.subscribe(),
+                    ..task
+                };
+                current.spawn_native(index, name, task.run(Some(worker), first_run, plan));
+            } else {
+                let spawned = current
+                    .groups
+                    .spawn(task.run(Some(worker), first_run, plan));
+                current.names.insert(spawned.id(), name);
+            }
         }
     }
 
@@ -507,20 +696,27 @@ impl Lease {
         if let Some(deadline) = deadline {
             end = end.min(deadline);
         }
-        let (mut groups, mut names) = match self.current.take() {
-            Some(current) => {
-                current.admission.abort();
-                (current.groups, current.names)
-            }
-            None => (JoinSet::new(), HashMap::new()),
-        };
-        // Replaces an early Drain fence too, so a lease loss is never read as a drain.
+        // Publish the lease mode before stopping groups so an exchange in flight can honor
+        // Drain. Lease loss also replaces a Drain fence set by an earlier drain_by call.
         self.mode.send_replace(mode);
         self.native_stop.send_replace(true);
+        let (mut groups, mut names, mut generation_natives) = match self.current.take() {
+            Some(current) => {
+                current.admission.abort();
+                current.native_stop.send_replace(true);
+                (current.groups, current.names, current.natives)
+            }
+            None => (JoinSet::new(), HashMap::new(), BTreeMap::new()),
+        };
         let natives = &mut self.natives;
+        let retiring = &mut self.retiring;
         let running = &mut names;
         let joined = timeout_at(end, async {
             natives.join().await;
+            for group in generation_natives.values_mut() {
+                group.join().await;
+            }
+            while retiring.join_next().await.is_some() {}
             while let Some(joined) = groups.join_next_with_id().await {
                 running.remove(&joined_id(&joined));
             }
@@ -532,6 +728,11 @@ impl Lease {
                 names.remove(&joined_id(&joined));
             }
             let mut pending = self.natives.running();
+            pending.extend(
+                generation_natives
+                    .values_mut()
+                    .flat_map(NativeTasks::running),
+            );
             pending.extend(names.into_values());
             pending.sort_unstable();
             tracing::warn!(
@@ -543,18 +744,32 @@ impl Lease {
         // A native's thread drops its future there; the join below waits for that. A stop
         // budget's caller bounds it with its own T1. Without one it is bounded here, 250 ms
         // past the stop bound, and a drop that blocks is detached: dropping the set leaves its
-        // blocking threads to finish alone.
+        // blocking threads to finish alone. An outgoing generation's join has already cancelled
+        // its native groups at the lease's stop and is waiting for their drops the same way.
         self.natives.cancel();
+        for group in generation_natives.values() {
+            group.cancel();
+        }
         groups.abort_all();
         let natives = &mut self.natives;
+        let retiring = &mut self.retiring;
         let aborted = async {
             natives.join().await;
+            for group in generation_natives.values_mut() {
+                group.join().await;
+            }
+            while retiring.join_next().await.is_some() {}
             while groups.join_next().await.is_some() {}
         };
         if deadline.is_some() {
             aborted.await;
         } else if timeout_at(end + ABORT_JOIN_BOUND, aborted).await.is_err() {
-            let pending = self.natives.running();
+            let mut pending = self.natives.running();
+            pending.extend(
+                generation_natives
+                    .values_mut()
+                    .flat_map(NativeTasks::running),
+            );
             tracing::warn!(
                 ?mode,
                 ?pending,

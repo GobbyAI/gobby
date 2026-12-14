@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "ai.embeddings.local-recovery.option-like-model",
+      "surface": "HTTP POST /api/embeddings",
+      "behaviour": "Native local recovery refuses a request model that begins with '-' before any PATH lookup or process start, and the request fails as Python's does when the model is missing (400, Model not found: Error code: 404). Python passes such a model to `ollama pull` as an argument.",
+      "decision": "#25983",
+      "replacement": "Stricter only: native recovery starts fewer processes, never more."
+    }
+  ]
+}

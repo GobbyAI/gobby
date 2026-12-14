@@ -53,12 +53,19 @@ from tests.contracts.recorder_v3_support import (
 from tests.contracts.recorder_v3_support import (
     RecorderError as SupportRecorderError,
 )
-from tests.fixtures.hub_guard import HARNESS_DATABASE_PATTERN, HubGuardError, maintenance_url
+from tests.fixtures.hub_guard import (
+    HARNESS_DATABASE_PATTERN,
+    HubGuardError,
+    hub_database_url,
+    maintenance_url,
+)
 
 VECTORS: dict[str, Any] = json.loads(
     (Path(__file__).parent / "normalizer_vectors.json").read_text()
 )
 LIVE_HUB_URL = "postgresql://gobby:gobby@localhost:60891/gobby"
+# A literal only for the refusal that fires before any connection; every connecting test reads
+# the run's own test hub from hub_database_url().
 TEST_HUB_URL = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test"
 WINDOW = normalizers_v3.Window(
     start=datetime.fromisoformat(VECTORS["window"]["start"]),
@@ -183,23 +190,23 @@ def test_absent_order_is_a_loader_error(tmp_path: Path) -> None:
 @pytest.fixture
 def hub_run() -> Iterator[recorder_v3.RunDatabase]:
     """A per-run database on the isolated test hub, dropped at teardown."""
-    with recorder_v3.open_run_database(base_url=TEST_HUB_URL) as run:
+    with recorder_v3.open_run_database(base_url=hub_database_url()) as run:
         yield run
 
 
 def _database_exists(name: str) -> bool:
-    with psycopg.connect(maintenance_url(TEST_HUB_URL), autocommit=True) as connection:
+    with psycopg.connect(maintenance_url(hub_database_url()), autocommit=True) as connection:
         row = connection.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone()
     return row is not None
 
 
 def _create_database(name: str) -> None:
-    with psycopg.connect(maintenance_url(TEST_HUB_URL), autocommit=True) as connection:
+    with psycopg.connect(maintenance_url(hub_database_url()), autocommit=True) as connection:
         connection.execute(f'CREATE DATABASE "{name}"')
 
 
 def _drop_database(name: str) -> None:
-    with psycopg.connect(maintenance_url(TEST_HUB_URL), autocommit=True) as connection:
+    with psycopg.connect(maintenance_url(hub_database_url()), autocommit=True) as connection:
         connection.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
@@ -242,7 +249,7 @@ def test_recorder_refuses_a_redirecting_libpq_environment() -> None:
 
 @pytest.mark.integration
 def test_per_run_database_is_named_and_dropped_after_teardown() -> None:
-    with recorder_v3.open_run_database(base_url=TEST_HUB_URL) as run:
+    with recorder_v3.open_run_database(base_url=hub_database_url()) as run:
         name = run.name
         assert HARNESS_DATABASE_PATTERN.fullmatch(name) is not None
         assert _database_exists(name)
@@ -254,7 +261,7 @@ def test_dead_pid_database_is_swept_at_the_next_start() -> None:
     dead = f"gobby_harness_{_dead_pid()}_{uuid4().hex[:12]}"
     _create_database(dead)
     try:
-        with recorder_v3.open_run_database(base_url=TEST_HUB_URL):
+        with recorder_v3.open_run_database(base_url=hub_database_url()):
             assert not _database_exists(dead)
     finally:
         _drop_database(dead)
@@ -265,7 +272,7 @@ def test_live_pid_database_is_kept_by_the_sweep() -> None:
     live = f"gobby_harness_{os.getpid()}_{uuid4().hex[:12]}"
     _create_database(live)
     try:
-        assert recorder_v3.sweep_dead_runs(TEST_HUB_URL) == []
+        assert recorder_v3.sweep_dead_runs(hub_database_url()) == []
         assert _database_exists(live)
     finally:
         _drop_database(live)
@@ -1406,6 +1413,101 @@ def test_a_recorded_shutdown_marker_is_waited_for_and_one_that_never_comes_fails
     if written_at is not None:
         waited = written_at * recorder_admin.POLL_SECONDS
     assert sum(slept) == waited
+
+
+LATE_MARKER = {"source": "http_restart", "intent": "restart"}
+
+
+def _answer(status: int) -> dict[str, Any]:
+    return {"status": status, "headers": {}, "body": {}}
+
+
+def _final_read_after_the_answer(
+    tmp_path: Path, effect: Mapping[str, Any], status: int, *, late_marker: bool
+) -> dict[int, list[Any]]:
+    """The case's first marker read finds none; the final read runs after ``status`` answered."""
+    before = recorder_admin.marker_digest(tmp_path)
+    drained: dict[int, list[Any]] = {0: recorder_admin.marker_captures(tmp_path, before)}
+    assert drained == {0: []}
+    if late_marker:
+        (tmp_path / recorder_admin.SHUTDOWN_SOURCE_FILE).write_text(json.dumps(LATE_MARKER))
+    recorder_admin.final_marker_reads(
+        None, tmp_path, [effect], {0: before}, drained, response=_answer(status)
+    )
+    return drained
+
+
+def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_sleep(seconds: float) -> None:
+        raise AssertionError(f"the final read waited {seconds}s for a marker")
+
+    monkeypatch.setattr(
+        recorder_admin, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=no_sleep)
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("late_marker", [True, False])
+@pytest.mark.parametrize("status", [401, 403, 409, 422])
+def test_a_recording_whose_answer_is_not_2xx_rereads_its_marker_once_without_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, late_marker: bool
+) -> None:
+    """A refused request writes no marker, so record mode reads once and never waits."""
+    _no_sleep(monkeypatch)
+    drained = _final_read_after_the_answer(
+        tmp_path, {"channel": "shutdown_marker"}, status, late_marker=late_marker
+    )
+    assert drained == {0: [LATE_MARKER] if late_marker else []}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("written_at", [3, None])
+def test_a_recording_whose_answer_is_2xx_waits_within_the_bound_for_a_late_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written_at: int | None
+) -> None:
+    """gdaemon writes the marker just after a 2xx answer, so record mode waits for it.
+
+    A marker that lands during the wait is the case's; when none lands by the bound the case
+    records none.
+    """
+    slept: list[float] = []
+    marker_path = tmp_path / recorder_admin.SHUTDOWN_SOURCE_FILE
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if len(slept) == written_at:
+            marker_path.write_text(json.dumps(LATE_MARKER))
+
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=sleep)
+    monkeypatch.setattr(recorder_admin, "time", clock)
+
+    drained = _final_read_after_the_answer(
+        tmp_path, {"channel": "shutdown_marker"}, 200, late_marker=False
+    )
+
+    if written_at is None:
+        assert drained == {0: []}, "a 2xx with no marker recorded one"
+        assert sum(slept) == recorder_admin.PROTECTED_RUN_WAIT_SECONDS
+    else:
+        assert drained == {0: [LATE_MARKER]}, "a late marker after a 2xx was lost"
+        assert sum(slept) == written_at * recorder_admin.POLL_SECONDS
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("late_marker", [True, False])
+@pytest.mark.parametrize("status", [200, 409])
+def test_a_replay_whose_recording_holds_no_marker_never_waits_whatever_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, late_marker: bool
+) -> None:
+    """Replay keys on the recording alone: an empty recorded marker list never waits."""
+    _no_sleep(monkeypatch)
+    drained = _final_read_after_the_answer(
+        tmp_path,
+        {"channel": "shutdown_marker", "recorded": []},
+        status,
+        late_marker=late_marker,
+    )
+    assert drained == {0: [LATE_MARKER] if late_marker else []}
 
 
 @pytest.mark.unit

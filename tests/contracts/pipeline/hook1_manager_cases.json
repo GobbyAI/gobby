@@ -1,0 +1,143 @@
+{
+  "health": [
+    {
+      "id": "ordinary-refresh-once",
+      "event_type": "before_tool",
+      "refresh": [
+        true
+      ],
+      "restart": null,
+      "expect": {
+        "calls": [
+          "cached",
+          "check"
+        ],
+        "decision": null,
+        "raised": null,
+        "reason": null
+      },
+      "reason": "storage offline"
+    },
+    {
+      "id": "critical-recovers-on-second-check",
+      "event_type": "session_start",
+      "refresh": [
+        false,
+        true
+      ],
+      "restart": null,
+      "expect": {
+        "calls": [
+          "cached",
+          0.5,
+          "check",
+          1.0,
+          "check"
+        ],
+        "decision": null,
+        "raised": null,
+        "reason": null
+      },
+      "reason": "storage offline"
+    },
+    {
+      "id": "unavailable-stop-blocks",
+      "event_type": "stop",
+      "refresh": [
+        false,
+        false,
+        false
+      ],
+      "restart": null,
+      "expect": {
+        "calls": [
+          "cached",
+          0.5,
+          "check",
+          1.0,
+          "check",
+          2.0,
+          "check",
+          "cached",
+          "restart"
+        ],
+        "decision": "block",
+        "raised": null,
+        "reason": "Daemon unhealthy: storage offline"
+      },
+      "reason": "storage offline"
+    },
+    {
+      "id": "restart-retains-stop",
+      "event_type": "stop",
+      "refresh": [
+        false,
+        false,
+        false
+      ],
+      "restart": "cutover",
+      "expect": {
+        "calls": [
+          "cached",
+          0.5,
+          "check",
+          1.0,
+          "check",
+          2.0,
+          "check",
+          "cached",
+          "restart"
+        ],
+        "decision": null,
+        "raised": "Daemon restarting (cutover): storage offline",
+        "reason": null
+      },
+      "reason": "storage offline"
+    },
+    {
+      "id": "empty-health-reason-blocks-with-unknown",
+      "event_type": "stop",
+      "refresh": [
+        false,
+        false,
+        false
+      ],
+      "restart": null,
+      "reason": "",
+      "expect": {
+        "calls": [
+          "cached",
+          0.5,
+          "check",
+          1.0,
+          "check",
+          2.0,
+          "check",
+          "cached",
+          "restart"
+        ],
+        "decision": "block",
+        "raised": null,
+        "reason": "Daemon unhealthy: Unknown"
+      }
+    }
+  ],
+  "compaction": {
+    "held": [
+      "pre_compact",
+      "session_start",
+      "post_compact"
+    ],
+    "replayed": [
+      "pre_compact",
+      "session_start",
+      "post_compact"
+    ],
+    "settling_held": false,
+    "replay_marked": [
+      true,
+      true,
+      true
+    ]
+  }
+}

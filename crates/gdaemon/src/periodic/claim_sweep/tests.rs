@@ -4,6 +4,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tokio_postgres::NoTls;
 
 use super::*;
@@ -15,25 +16,30 @@ const STALE_TASK: &str = "50000000-0000-4000-8000-000000000001";
 const LIVE_TASK: &str = "50000000-0000-4000-8000-000000000002";
 const LIVE_OWNER: &str = "40000000-0000-4000-8000-000000000002";
 
-fn epoch(value: Value) -> watch::Receiver<ConfigEpoch> {
-    let (_publisher, receiver) = watch::channel(ConfigEpoch {
-        revision: 1,
-        active_values: Arc::new(Map::from_iter([(ENABLED.to_owned(), value)])),
-    });
-    receiver
+fn capture(value: Value) -> AttemptContext {
+    AttemptContext {
+        epoch: ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(Map::from_iter([(ENABLED.to_owned(), value)])),
+        },
+        utc_anchor: std::time::SystemTime::now(),
+    }
 }
 
 async fn run_unreachable(value: Option<Value>) -> Result<NativeOutcome> {
     let home = tempfile::tempdir()?;
-    let config = value.map(epoch);
+    let attempt = value.map(capture);
     let native = step(&NativeContext {
         database_url: UNREACHABLE,
         home: home.path(),
         fence: None,
-        config: config.as_ref(),
+        family: None,
+        clock: None,
     })?;
     let (_stop, stopped) = watch::channel(false);
-    Ok(native.run(NativeStop(stopped)).await)
+    Ok(native
+        .run_attempt(NativeStop(stopped), attempt.as_ref())
+        .await)
 }
 
 #[tokio::test]
@@ -43,7 +49,7 @@ async fn disabled_claim_sweep_needs_no_database() -> Result<()> {
         NativeOutcome {
             ok: true,
             error: None,
-            count: None
+            next_delay: None
         }
     );
     Ok(())
@@ -53,7 +59,6 @@ async fn disabled_claim_sweep_needs_no_database() -> Result<()> {
 async fn enabled_claim_sweep_reports_database_failure_without_credentials() -> Result<()> {
     let outcome = run_unreachable(Some(json!(true))).await?;
     assert!(!outcome.ok);
-    assert_eq!(outcome.count, None);
     let error = outcome.error.expect("enabled sweep reports the failure");
     assert!(!error.is_empty());
     assert!(!error.contains("synthetic-password"));
@@ -64,7 +69,6 @@ async fn enabled_claim_sweep_reports_database_failure_without_credentials() -> R
 async fn claim_sweep_defaults_enabled_without_config_epoch() -> Result<()> {
     let outcome = run_unreachable(None).await?;
     assert!(!outcome.ok);
-    assert_eq!(outcome.count, None);
     assert!(outcome.error.is_some_and(|error| !error.is_empty()));
     Ok(())
 }
@@ -76,7 +80,7 @@ async fn nonboolean_claim_sweep_setting_skips_release() -> Result<()> {
         NativeOutcome {
             ok: true,
             error: None,
-            count: None
+            next_delay: None
         }
     );
     Ok(())
@@ -106,7 +110,7 @@ fn enabled_claim_sweep_releases_stale_and_keeps_live_claim() -> Result<()> {
         },
     )?;
     let home = tempfile::tempdir()?;
-    let config = epoch(json!(true));
+    let attempt = capture(json!(true));
     let fence = WriteFence::new(FENCE, 1);
     let result: Result<()> = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -134,11 +138,12 @@ fn enabled_claim_sweep_releases_stale_and_keeps_live_claim() -> Result<()> {
                 database_url: database.url(),
                 home: home.path(),
                 fence: Some(&fence),
-                config: Some(&config),
+                family: None,
+                clock: None,
             })?;
             let (_stop, stopped) = watch::channel(false);
-            let outcome = native.run(NativeStop(stopped)).await;
-            assert_eq!(outcome, NativeOutcome { ok: true, error: None, count: Some(1) });
+            let outcome = native.run_attempt(NativeStop(stopped), Some(&attempt)).await;
+            assert_eq!(outcome, NativeOutcome { ok: true, error: None, next_delay: None });
             let stale: Option<String> = client.query_one(
                 "SELECT claimed_by_session_id::text FROM tasks WHERE id=$1::text::uuid", &[&STALE_TASK],
             ).await?.get(0);

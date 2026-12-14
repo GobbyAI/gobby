@@ -277,60 +277,64 @@ async def test_reference_contract_3_2_2(
         config_service, _runtime, config_mutations = config_scenarios._service(
             config_scenarios._snapshot(3), result=ConfigMutationResult(4, frozenset())
         )
-        config_registry = create_config_registry(lambda: config_service)
-        config_schema = config_registry.get_schema("patch_config_values")
-        assert config_schema is not None
-        assert config_schema["inputSchema"]["required"] == ["expected_revision"]
-        with pytest.raises(TypeError):
-            await config_registry.call("patch_config_values", {"values": {}})
-        config_managed = await config_registry.call(
-            "patch_config_values",
-            {"expected_revision": 3, "values": {"ai": {"embeddings": {"model": "replacement"}}}},
-        )
-        config_secret = await config_registry.call(
-            "patch_config_values",
-            {
-                "expected_revision": 3,
-                "values": {
-                    "ai": {
-                        "generation": {
-                            "endpoints": {"openrouter": {"api_key": "classified-secret"}}
-                        }
-                    }
+        with config_scenarios._principal(None):
+            config_registry = create_config_registry(lambda: config_service)
+            config_schema = config_registry.get_schema("patch_config_values")
+            assert config_schema is not None
+            assert config_schema["inputSchema"]["required"] == ["expected_revision"]
+            with pytest.raises(TypeError):
+                await config_registry.call("patch_config_values", {"values": {}})
+            config_managed = await config_registry.call(
+                "patch_config_values",
+                {
+                    "expected_revision": 3,
+                    "values": {"ai": {"embeddings": {"model": "replacement"}}},
                 },
-            },
-        )
-        assert config_managed["error"]["code"] == "managed_activation_required"
-        assert config_secret == {
-            "committed": True,
-            "revision": 4,
-            "changed_keys": [],
-            "apply_status": "applied",
-            "pending_restart_keys": [],
-            "failed_live_keys": {},
-        }
-        config_secret_patch = config_mutations.calls[-1][1]
-        assert config_secret_patch.values == {}
-        assert (
-            config_secret_patch.secrets["ai.generation.endpoints.openrouter.api_key"].plaintext
-            == "classified-secret"
-        )
-        config_conflict_service, _runtime, _mutations = config_scenarios._service(
-            config_scenarios._snapshot(4), error=ConfigConflictError(3, 4)
-        )
-        config_conflict = await create_config_registry(lambda: config_conflict_service).call(
-            "patch_config_values", {"expected_revision": 3, "values": {}}
-        )
-        assert config_conflict == {
-            "error": {
-                "code": "revision_conflict",
-                "message": "Configuration revision is stale",
-                "path": ["expected_revision"],
-                "retryable": True,
-                "expected_revision": 3,
-                "actual_revision": 4,
+            )
+            config_secret = await config_registry.call(
+                "patch_config_values",
+                {
+                    "expected_revision": 3,
+                    "values": {
+                        "ai": {
+                            "generation": {
+                                "endpoints": {"openrouter": {"api_key": "classified-secret"}}
+                            }
+                        }
+                    },
+                },
+            )
+            assert config_managed["error"]["code"] == "managed_activation_required"
+            assert config_secret == {
+                "committed": True,
+                "revision": 4,
+                "changed_keys": [],
+                "apply_status": "applied",
+                "pending_restart_keys": [],
+                "failed_live_keys": {},
             }
-        }
+            config_secret_patch = config_mutations.calls[-1][1]
+            assert config_secret_patch.values == {}
+            assert (
+                config_secret_patch.secrets["ai.generation.endpoints.openrouter.api_key"].plaintext
+                == "classified-secret"
+            )
+            config_conflict_service, _runtime, _mutations = config_scenarios._service(
+                config_scenarios._snapshot(4), error=ConfigConflictError(3, 4)
+            )
+            config_conflict = await create_config_registry(lambda: config_conflict_service).call(
+                "patch_config_values", {"expected_revision": 3, "values": {}}
+            )
+            assert config_conflict == {
+                "error": {
+                    "code": "revision_conflict",
+                    "message": "Configuration revision is stale",
+                    "path": ["expected_revision"],
+                    "retryable": True,
+                    "expected_revision": 3,
+                    "actual_revision": 4,
+                }
+            }
     elif scenario == "oversized-result":
         result_config = result_scenarios._config()
         result_store = ToolResultStore(temp_db, result_config)

@@ -117,6 +117,37 @@ def def_manager(db: HubDatabase) -> RuleDefinitionManager:
     return RuleDefinitionManager(db)
 
 
+def test_python_rule_inert_metadata_shape(
+    client: TestClient, def_manager: RuleDefinitionManager
+) -> None:
+    """Description belongs to the update envelope, not the authored rule body."""
+    name = "synthetic-rule2-inert-metadata"
+    description = "{{ 'x' | regex_search( }}"
+    definition = {
+        "event": "task_close",
+        "group": "synthetic-group",
+        "when": "False",
+        "effects": [{"type": "block", "reason": "synthetic"}],
+    }
+    nested = client.post(
+        "/api/rules",
+        json={"name": name, "definition": {**definition, "description": description}},
+    )
+    assert nested.status_code == 400, nested.json()
+    assert def_manager.get_by_name(name) is None
+    created = client.post("/api/rules", json={"name": name, "definition": definition})
+    assert created.status_code == 201, created.json()
+    before = def_manager.get_by_name(name)
+    assert before is not None
+    updated = client.put(f"/api/rules/{name}", json={"description": description})
+    assert updated.status_code == 200, updated.json()
+    assert updated.json()["rule"]["description"] == description
+    after = def_manager.get_by_name(name)
+    assert after is not None
+    assert after.definition_json == before.definition_json
+    assert after.description == description
+
+
 @pytest.fixture
 def client(db: HubDatabase) -> TestClient:
     server = create_http_server(database=db)

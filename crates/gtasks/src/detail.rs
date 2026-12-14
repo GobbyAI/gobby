@@ -6,13 +6,14 @@
 
 use std::fmt;
 
+use gobby_core::admission::py_strip;
 use gobby_core::session_ref::{py_int, py_isdigit};
 use serde_json::{Map, Value, json};
 use tokio_postgres::{Client, Error, Row};
 use uuid::Uuid;
 
 use crate::model::{task_projections, timestamp};
-use crate::query::projected_state;
+use crate::query::{BLOCKER, projected_state};
 use crate::write::task_history;
 
 /// Why a detail read produced no payload.
@@ -235,6 +236,103 @@ pub async fn get_task(
         Value::Array(task_history::records(client, &task_id).await?),
     );
     Ok(Value::Object(result))
+}
+
+/// Persisted task fields used by the hook rule helpers.
+pub struct RuleTaskRecord {
+    pub has_linked_commits: bool,
+    pub projected_state: String,
+    pub task_type: Option<String>,
+    pub labels: Vec<String>,
+}
+
+async fn read_rule_task_projection(
+    client: &Client,
+    reference: &str,
+    project: Option<Uuid>,
+    projection: &str,
+) -> Result<Option<Row>, Error> {
+    let (id, sequence) = match reference
+        .strip_prefix('#')
+        .or_else(|| py_isdigit(reference).then_some(reference))
+    {
+        Some(text) => match python_int(text).and_then(|number| i32::try_from(number).ok()) {
+            Some(number) => (None, Some(number)),
+            None => return Ok(None),
+        },
+        None => match Uuid::parse_str(reference) {
+            Ok(id) => (Some(id), None),
+            Err(_) => return Ok(None),
+        },
+    };
+    // Count matches before applying scope so confinement cannot hide ambiguity.
+    let sql = format!(
+        "WITH matches AS (
+             SELECT id FROM tasks WHERE id = $1::uuid OR seq_num = $2::integer LIMIT 2
+         )
+         SELECT {projection} FROM tasks t JOIN matches m ON m.id = t.id
+         WHERE (SELECT count(*) FROM matches) = 1
+           AND ($3::uuid IS NULL OR t.project_id = $3)"
+    );
+    client.query_opt(&sql, &[&id, &sequence, &project]).await
+}
+
+/// Resolve a globally unique task reference and apply the admitted project scope.
+pub async fn read_rule_task(
+    client: &Client,
+    reference: &str,
+    project: Option<Uuid>,
+) -> Result<Option<RuleTaskRecord>, ReadError> {
+    let projection = format!("t.*, {} AS projected_state", projected_state());
+    let Some(row) = read_rule_task_projection(client, reference, project, &projection).await?
+    else {
+        return Ok(None);
+    };
+    let (task, _) = task_projections(&row)?;
+    let projected_state = task["state"]["name"]
+        .as_str()
+        .ok_or_else(|| ReadError::Integrity("task projection has no state name".into()))?;
+    Ok(Some(RuleTaskRecord {
+        has_linked_commits: task["commits"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        projected_state: projected_state.to_owned(),
+        task_type: task["task_type"].as_str().map(str::to_owned),
+        labels: task["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    }))
+}
+
+/// Read durable stop-wait evidence for a unique task in the admitted project.
+///
+/// A missing, ambiguous, or out-of-project reference gives `None`.
+pub async fn read_task_durable_stop_wait(
+    client: &Client,
+    reference: &str,
+    project: Uuid,
+) -> Result<Option<bool>, ReadError> {
+    // condition_helpers.py:663–684 uses active external blockers or a documented escalation.
+    // storage/tasks/_models.py:274–290 treats an open task's escalation timestamp as a flag.
+    let projection = format!(
+        "{BLOCKER}, t.is_escalated OR (t.escalated_at IS NOT NULL AND t.closed_at IS NULL),
+         t.escalation_reason"
+    );
+    let Some(row) =
+        read_rule_task_projection(client, reference, Some(project), &projection).await?
+    else {
+        return Ok(None);
+    };
+    let blocked: bool = row.try_get(0)?;
+    let escalated: bool = row.try_get(1)?;
+    let reason: Option<&str> = row.try_get(2)?;
+    Ok(Some(
+        blocked || (escalated && reason.is_some_and(|reason| !py_strip(reason).is_empty())),
+    ))
 }
 
 fn task_id(task: &Map<String, Value>) -> String {

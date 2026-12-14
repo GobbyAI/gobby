@@ -629,3 +629,87 @@ fn classify_transport_error_text_recognizes_connect_and_timeout_failures() {
         DeliveryFailureKind::Other
     );
 }
+
+/// Answers one request. Sends the listener's name and how many Gobby identity and
+/// credential headers it was sent before answering, and never the header values.
+fn answer_once(
+    name: &'static str,
+    status: &'static str,
+    headers: String,
+    sender: std::sync::mpsc::Sender<(&'static str, usize)>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept a request");
+        let request = read_http_request(&mut stream);
+        let sent = request
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .filter(|line| {
+                line.split_once(':').is_some_and(|(header, _)| {
+                    header.to_ascii_lowercase().starts_with("x-gobby-")
+                        || header.eq_ignore_ascii_case(AUTHORIZATION_HEADER)
+                })
+            })
+            .count();
+        sender.send((name, sent)).expect("record the request");
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{headers}content-length: 0\r\nconnection: close\r\n\r\n"
+        )
+        .expect("answer the request");
+    });
+    url
+}
+
+/// ureq keeps custom headers on a redirect, so following one would send the hook's
+/// identity headers to another origin. A redirect is an ordinary HTTP failure instead:
+/// the envelope stays in the inbox for replay.
+#[test]
+fn post_and_cleanup_does_not_follow_redirects() {
+    let dir = tempdir().unwrap();
+    with_transport_test_env(dir.path(), || {
+        post_and_cleanup_does_not_follow_redirects_in(dir.path())
+    });
+}
+
+fn post_and_cleanup_does_not_follow_redirects_in(dir: &std::path::Path) {
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Gobby-Project-Id".to_string(), "project-test".to_string());
+    let envelope = Envelope::new(
+        false,
+        "PreToolUse".into(),
+        serde_json::json!({"session_id": "s"}),
+        "claude".into(),
+        headers,
+    );
+    let path = enqueue_to(&envelope, &dir.join("inbox")).unwrap();
+    let (sender, requests) = std::sync::mpsc::channel();
+    let target = answer_once("target", "200 OK", String::new(), sender.clone());
+    let daemon = answer_once(
+        "daemon",
+        "302 Found",
+        format!("location: {target}{HOOKS_ENDPOINT}\r\n"),
+        sender,
+    );
+
+    let report = post_and_cleanup(&envelope, &path, &daemon);
+
+    assert_eq!(
+        (
+            report.outcome,
+            report.failure_kind,
+            report.status_code,
+            requests.try_iter().collect::<Vec<_>>()
+        ),
+        (
+            DeliveryOutcome::Enqueued,
+            Some(DeliveryFailureKind::Http),
+            Some(302),
+            vec![("daemon", 2)]
+        ),
+        "(outcome, failure kind, status, identity headers each listener was sent)"
+    );
+    assert!(path.exists(), "the envelope stays in the inbox for replay");
+}

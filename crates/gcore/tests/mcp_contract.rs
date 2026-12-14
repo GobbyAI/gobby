@@ -270,6 +270,27 @@ fn registered_hash_covers_only_description_and_input_schema() {
     assert_eq!(output["properties"]["count"]["type"], json!("integer"));
 }
 
+#[test]
+fn terminal_control_is_registration_metadata() {
+    let registry = registry(vec![|| {
+        ToolServer::new(
+            "fixture-tools",
+            "Fixture tools.",
+            vec![noop("plain"), noop("terminal").terminal_control(true)],
+        )
+    }])
+    .expect("registry");
+
+    let plain = registry.tool("fixture-tools", "plain").expect("plain tool");
+    let terminal = registry
+        .tool("fixture-tools", "terminal")
+        .expect("terminal tool");
+    assert!(!plain.terminal_control());
+    assert!(terminal.terminal_control());
+    assert!(!terminal.read_only());
+    assert_eq!(plain.definition_hash(), terminal.definition_hash());
+}
+
 // 1.1.4 ---------------------------------------------------------------
 
 /// Stands in for any request field that leaks the caller context into the

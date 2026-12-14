@@ -12,7 +12,7 @@ use crate::db;
 use crate::graph::code_graph::{self, BatchOutcome, LazySnapshotHold};
 use crate::index::indexer::effective_excludes;
 use crate::index::walker::HistoryPathEligibility;
-use crate::index_lock::{IndexLockPolicy, lease_project_lock};
+use crate::index_lock::{IndexLockPolicy, ProjectIndexLock, lease_project_lock};
 use crate::vector::code_symbols;
 
 mod history;
@@ -59,7 +59,7 @@ pub(super) fn discover_content_gc(
     retention_days: u32,
 ) -> anyhow::Result<Vec<ContentGcCandidate>> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
-    let machine_id = db::id_param(&gobby_core::machine::read_local_machine_id()?)?;
+    let machine_id = db::id_param(&ctx.machine_id)?;
     let project_id = db::id_param(&ctx.project_id)?;
     let retention_days = i32::try_from(retention_days).context("GC retention days exceed i32")?;
     let rows = conn.query(
@@ -230,6 +230,16 @@ pub(super) fn prune_content_versions(
     })
 }
 
+/// The hub prune already owns the lock for every candidate in its selected project.
+pub(super) fn prune_content_versions_locked(
+    ctx: &Context,
+    candidates: &[ContentGcCandidate],
+    deadline: Option<Instant>,
+    lock: &ProjectIndexLock,
+) -> anyhow::Result<ContentGcTotals> {
+    prune_content_versions_with_snapshot(ctx, candidates, deadline, |_| Ok(ctx.clone()), Some(lock))
+}
+
 /// The production deletes and orphan sweeps, with the project service resolver injected. One
 /// snapshot hold is taken before the first graph delete and held to the end of the orphan sweeps,
 /// so a run that deletes nothing from the graph suspends nothing; every graph delete and sweep
@@ -240,8 +250,24 @@ fn prune_content_versions_holding(
     deadline: Option<Instant>,
     resolve_project_services: impl Fn(&str) -> anyhow::Result<Context>,
 ) -> anyhow::Result<ContentGcTotals> {
+    prune_content_versions_with_snapshot(
+        services,
+        candidates,
+        deadline,
+        resolve_project_services,
+        None,
+    )
+}
+
+fn prune_content_versions_with_snapshot(
+    services: &Context,
+    candidates: &[ContentGcCandidate],
+    deadline: Option<Instant>,
+    resolve_project_services: impl Fn(&str) -> anyhow::Result<Context>,
+    project_lock: Option<&ProjectIndexLock>,
+) -> anyhow::Result<ContentGcTotals> {
     let hold = RefCell::new(LazySnapshotHold::default());
-    prune_content_versions_with(
+    prune_content_versions_with_lock(
         services,
         candidates,
         || deadline.is_some_and(|deadline| Instant::now() >= deadline),
@@ -259,6 +285,7 @@ fn prune_content_versions_holding(
                 deadline,
             )
         },
+        project_lock,
     )
 }
 
@@ -267,19 +294,43 @@ fn deletes_graph_version(ctx: &Context, candidate: &ContentGcCandidate) -> bool 
     candidate.has_graph_facts && ctx.falkordb.is_some()
 }
 
+#[cfg(test)]
 fn prune_content_versions_with(
+    services: &Context,
+    candidates: &[ContentGcCandidate],
+    deadline_reached: impl FnMut() -> bool,
+    resolve_project_services: impl Fn(&str) -> anyhow::Result<Context>,
+    delete_projections: impl FnMut(&Context, &ContentGcCandidate) -> anyhow::Result<()>,
+    sweep_graph_orphans: impl FnMut(&Context) -> anyhow::Result<BatchOutcome>,
+) -> anyhow::Result<ContentGcTotals> {
+    prune_content_versions_with_lock(
+        services,
+        candidates,
+        deadline_reached,
+        resolve_project_services,
+        delete_projections,
+        sweep_graph_orphans,
+        None,
+    )
+}
+
+fn prune_content_versions_with_lock(
     services: &Context,
     candidates: &[ContentGcCandidate],
     mut deadline_reached: impl FnMut() -> bool,
     resolve_project_services: impl Fn(&str) -> anyhow::Result<Context>,
     mut delete_projections: impl FnMut(&Context, &ContentGcCandidate) -> anyhow::Result<()>,
     mut sweep_graph_orphans: impl FnMut(&Context) -> anyhow::Result<BatchOutcome>,
+    project_lock: Option<&ProjectIndexLock>,
 ) -> anyhow::Result<ContentGcTotals> {
     let mut conn = db::connect_readwrite(&services.database_url)?;
     // One lock session for the whole run: the project lock is leased per
     // candidate on it, so a backlog costs two hub connections rather than one
     // TLS session per version (#21085).
-    let mut lock_conn = db::connect_readwrite(&services.database_url)?;
+    let mut lock_conn = project_lock
+        .is_none()
+        .then(|| db::connect_readwrite(&services.database_url))
+        .transpose()?;
     let mut totals = ContentGcTotals::default();
     let mut project_contexts: HashMap<String, Option<Context>> = HashMap::new();
     // Projects whose graph facts were deleted get one orphan sweep after the
@@ -291,14 +342,19 @@ fn prune_content_versions_with(
             totals.deferred_versions = candidates.len() - index;
             break;
         }
-        let Some(_lock) = lease_project_lock(
-            &mut lock_conn,
-            &candidate.project_id,
-            IndexLockPolicy::maintenance_try(),
-        )?
-        else {
-            totals.busy_projects += 1;
-            continue;
+        let _lock = if let Some(lock_conn) = &mut lock_conn {
+            let Some(lock) = lease_project_lock(
+                lock_conn,
+                &candidate.project_id,
+                IndexLockPolicy::maintenance_try(),
+            )?
+            else {
+                totals.busy_projects += 1;
+                continue;
+            };
+            Some(lock)
+        } else {
+            None
         };
         if !content_is_unreferenced(&mut conn, &candidate.id)? {
             continue;

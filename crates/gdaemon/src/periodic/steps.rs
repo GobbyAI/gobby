@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use gobby_core::recovery_step::RecoverySlot as S;
 
-use crate::periodic::registry::{Cadence, GroupSpec, SegmentSpec};
+use crate::periodic::natives::DEFINITION_PURGE;
+use crate::periodic::registry::{Cadence, GroupOrigin, GroupSpec, SegmentSpec};
 use crate::periodic::sweep::sweep_group;
 
 /// One segment of a row: a run of Python steps, or one native step with its skip rule and
@@ -64,13 +65,15 @@ static ROWS: &[Row] = &[
         "expired-worktrees", "expired-clones", "remote-workspace-expiry",
         "missing-isolation-records", "isolation-registry-reconcile",
     ])]),
-    Row("session-expire", 0, HOUR, None, &[S::CoreServices], Some(&[S::NodeMachineLocalLifecycle]), false, &[Seg::Python(&[
-        "idle-inactive-sessions", "expire-orphaned-handoffs", "compact-workflow-prune",
-        "expired-session-state", "expire-stale-sessions", "retire-hook-effects",
-        "prune-startup-marks", "prune-thread-hosts", "expire-empty-sessions",
-        "prune-empty-sessions", "soft-deleted-definition-purge", "dream-hidden-purge",
-        "dream-run-history-prune", "prompt-file-cleanup",
-    ])]),
+    Row("session-expire", 0, HOUR, None, &[S::CoreServices], Some(&[S::NodeMachineLocalLifecycle]), false, &[
+        Seg::Python(&[
+            "idle-inactive-sessions", "expire-orphaned-handoffs", "compact-workflow-prune",
+            "expired-session-state", "expire-stale-sessions", "retire-hook-effects",
+            "prune-startup-marks", "prune-thread-hosts", "expire-empty-sessions", "prune-empty-sessions",
+        ]),
+        Seg::Native(DEFINITION_PURGE, false, "definition-purge"),
+        Seg::Python(&["dream-hidden-purge", "dream-run-history-prune", "prompt-file-cleanup"]),
+    ]),
     Row("session-process", 0, 5 * MINUTE, None, &[S::CoreServices], Some(&[S::NodeMachineLocalLifecycle]), false, &[Seg::Python(&["transcript-processing"])]),
     Row("session-kg", 0, 30 * MINUTE, None, &[S::CoreServices], None, true, &[Seg::Python(&["graph-queue"])]),
     Row("agent-monitor", 5_000, 30_000, None, &[S::AgentLifecycleMonitor], None, false, &[
@@ -87,14 +90,11 @@ static ROWS: &[Row] = &[
     ]),
     Row("cron-tick", 0, MINUTE, None, &[S::CronScheduler], None, true, &[Seg::Python(&["check-due-jobs"])]),
     Row("cron-cleanup", 6 * HOUR, 6 * HOUR, None, &[S::CronScheduler], None, true, &[Seg::Python(&["run-history-cleanup"])]),
-    Row("system-automation", 0, MINUTE, Some(120_000), &[S::SystemAutomationStart, S::PipelineRecovery], None, true, &[
-        Seg::Native("stale-claim-sweep", true, "tick"),
-        Seg::Python(&["pipeline-maintenance"]),
-    ]),
+    Row("system-automation", 0, MINUTE, Some(120_000), &[S::SystemAutomationStart, S::PipelineRecovery], None, true, &[Seg::Python(&["stale-claim-sweep", "pipeline-maintenance"])]),
     Row("model-metadata-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["fetch-models", "replace-model-metadata", "coverage-audit"])]),
     Row("provider-capability-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["provider-capability-refresh"])]),
     Row("mcp-oauth-keepalive", 0, MINUTE, None, &[], None, false, &[Seg::Python(&["oauth-keepalive"])]),
-    Row("code-index-maintenance", 0, HOUR, None, &[], None, true, &[Seg::Python(&["code-index-maintenance"])]),
+    Row("code-index-maintenance", HOUR, HOUR, None, &[], None, true, &[Seg::Python(&["code-index-maintenance"])]),
 ];
 
 impl Row {
@@ -103,6 +103,7 @@ impl Row {
             *self;
         GroupSpec {
             group: group.to_owned(),
+            origin: GroupOrigin::WorkerRow,
             segments: segments
                 .iter()
                 .map(|segment| match segment {
@@ -126,6 +127,81 @@ impl Row {
             },
         }
     }
+}
+
+/// The skip rule and error scope of the Python steps whose rule is not `(false, "pass")`,
+/// as the loop list gives them: (group, step, skip rest on error, error scope). A `None`
+/// step sets the group's default, and a named step overrides it. A native registration
+/// that replaces a Python step keeps its rule.
+static RULES: &[(&str, Option<&str>, bool, &str)] = &[
+    ("hook-inbox-drain", None, true, "pass"),
+    ("comms-message-cleanup", None, true, "pass"),
+    ("expired-isolation-cleanup", None, true, "pass"),
+    ("session-expire", None, true, "expire-pass"),
+    (
+        "session-expire",
+        Some("retire-hook-effects"),
+        false,
+        "expire-pass",
+    ),
+    (
+        "session-expire",
+        Some("dream-hidden-purge"),
+        false,
+        "dream-purge",
+    ),
+    (
+        "session-expire",
+        Some("dream-run-history-prune"),
+        false,
+        "dream-purge",
+    ),
+    (
+        "session-expire",
+        Some("prompt-file-cleanup"),
+        false,
+        "prompt-files",
+    ),
+    ("agent-monitor", None, true, "monitor-pass"),
+    (
+        "agent-monitor",
+        Some("closed-team-teardown"),
+        false,
+        "reconcile-callback",
+    ),
+    (
+        "agent-monitor",
+        Some("parked-non-task-resume"),
+        false,
+        "resume-callback",
+    ),
+    (
+        "agent-monitor",
+        Some("acknowledged-stale-sweep"),
+        false,
+        "monitor-pass",
+    ),
+    ("system-automation", None, true, "tick"),
+    ("model-metadata-refresh", None, true, "pass"),
+    (
+        "model-metadata-refresh",
+        Some("coverage-audit"),
+        false,
+        "pass",
+    ),
+];
+
+/// The skip rule and error scope of the Python step `step` of `group`.
+pub(crate) fn python_rule(group: &str, step: &str) -> (bool, &'static str) {
+    let rule = |wanted: Option<&str>| {
+        RULES
+            .iter()
+            .find(|(name, named, ..)| *name == group && *named == wanted)
+            .map(|&(.., skip_rest_on_error, error_scope)| (skip_rest_on_error, error_scope))
+    };
+    rule(Some(step))
+        .or_else(|| rule(None))
+        .unwrap_or((false, "pass"))
 }
 
 /// The lease's group table: the native test-schema sweep, then every op group.
