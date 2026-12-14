@@ -176,6 +176,26 @@ macro_rules! definition_row {
 }
 
 #[cfg(feature = "test-support")]
+pub(super) async fn list_definitions(
+    txn: &Transaction<'_>,
+    project: Option<&str>,
+    enabled: Option<bool>,
+    include_deleted: bool,
+) -> Result<Vec<DefinitionRow>, StoreError> {
+    let sql = format!(
+        "SELECT {COLUMNS}, {TIMESTAMPS} FROM {TABLE}
+         WHERE ($1 OR deleted_at IS NULL)
+           AND ($2::boolean IS NULL OR enabled = $2)
+           AND ($3::text IS NULL OR project_id IS NULL OR project_id = $3::text::uuid)
+         ORDER BY name"
+    );
+    let rows = txn
+        .query(&sql, &[&include_deleted, &enabled, &project])
+        .await?;
+    rows.iter().map(|row| definition_row!(row)).collect()
+}
+
+#[cfg(feature = "test-support")]
 pub(super) async fn lock_by_ref(
     txn: &Transaction<'_>,
     selector: &str,
@@ -192,6 +212,20 @@ pub(super) async fn lock_by_ref(
         .await?
         .ok_or(StoreError::NotFound)?;
     variable_row!(&row)
+}
+
+#[cfg(feature = "test-support")]
+pub(super) async fn delete_locked(txn: &Transaction<'_>, id: &str) -> Result<(), StoreError> {
+    let sql = format!(
+        "UPDATE {TABLE}
+         SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+         WHERE id = $1::text::uuid AND deleted_at IS NULL"
+    );
+    if txn.execute(&sql, &[&id]).await? == 0 {
+        return Err(StoreError::NotFound);
+    }
+    touch_revision_in_pool(txn, "variables").await?;
+    Ok(())
 }
 
 #[cfg(feature = "test-support")]

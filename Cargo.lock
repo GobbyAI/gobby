@@ -2627,12 +2627,15 @@ name = "gobby-ai"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
  "gobby-core",
  "gobby-runtime",
  "gobby-test-support",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
+ "tower-service",
  "winapi-util",
 ]
 
@@ -3107,6 +3110,7 @@ dependencies = [
  "deadpool-postgres",
  "gobby-core",
  "gobby-test-support",
+ "regex",
  "rustix",
  "schemars",
  "serde",
@@ -3114,6 +3118,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "tower-service",
  "tracing",
  "uuid",
 ]
