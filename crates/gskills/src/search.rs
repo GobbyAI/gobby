@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::future::Future;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::TransactionError;
@@ -29,10 +30,30 @@ const VISIBLE_CANDIDATES: &str = "SELECT id, name, description, metadata::text F
       ORDER BY name, (project_id IS NOT NULL) DESC
  ) AS visible ORDER BY name LIMIT $2";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SearchMode {
     Keyword,
     EmbeddingPreferred,
+    Embedding,
+    Hybrid {
+        keyword_weight: f64,
+        embedding_weight: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddingIntent {
+    Document,
+    Query,
+}
+
+/// A caller-supplied embedding service for already scoped search inputs.
+pub trait Embedder {
+    fn embed(
+        &self,
+        texts: &[&str],
+        intent: EmbeddingIntent,
+    ) -> impl Future<Output = Result<Vec<Vec<f32>>, DomainError>> + Send;
 }
 
 #[derive(Debug)]
@@ -64,6 +85,15 @@ struct Candidate {
 }
 
 impl Registry {
+    pub async fn search_with_embedder(
+        &self,
+        project: Option<Uuid>,
+        query: SearchQuery<'_>,
+        _embedder: &impl Embedder,
+    ) -> Result<Vec<SearchHit>, DomainError> {
+        self.search(project, query).await
+    }
+
     /// Python `search_skills`: enabled live skills in the caller's scope, one per name
     /// with the project row first, ranked within that visible set.
     pub async fn search(
@@ -90,7 +120,13 @@ impl Registry {
                     .await?;
                 (rows, Ok(Vec::new()))
             }
-            SearchMode::EmbeddingPreferred => {
+            SearchMode::Embedding => {
+                return Err(DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "Skill embeddings are unavailable",
+                ));
+            }
+            SearchMode::EmbeddingPreferred | SearchMode::Hybrid { .. } => {
                 async {
                     let mut client = self.pool().get().await.map_err(TransactionError::from)?;
                     let tx = client.transaction().await.map_err(TransactionError::from)?;
