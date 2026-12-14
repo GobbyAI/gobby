@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -40,7 +41,19 @@ impl HubRelay {
 
     pub(in crate::front_door) fn has_history_origin(&self) -> bool {
         self.origin.parse::<Uri>().is_ok_and(|origin| {
-            matches!(origin.scheme_str(), Some("http" | "https"))
+            let permitted_transport = match origin.scheme_str() {
+                Some("https") => self.tls.is_some(),
+                // Check the actual dial endpoint without resolving a hostname.
+                Some("http") => {
+                    self.tls.is_none()
+                        && self
+                            .dial
+                            .parse::<SocketAddr>()
+                            .is_ok_and(|address| address.ip().is_loopback())
+                }
+                _ => false,
+            };
+            permitted_transport
                 && origin
                     .authority()
                     .is_some_and(|authority| !authority.as_str().contains('@'))
