@@ -2203,31 +2203,18 @@ mod gate {
                     lease_name,
                 },
             );
-            let supervisor = supervisor_over(
-                hub.home.path(),
-                Some(lease),
-                RunnerMode::Python,
-                EXIT_AT_ONCE,
-            )
-            .with_gate(gate.clone());
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            // Python mode starts no lease work, so the lifetime stops once its gate has run.
-            let mut supervisor = recording(supervisor, &log, None);
-            let gated = log.clone();
+            let mut supervisor = recording(supervisor, &log, Some(stop));
 
-            let exit = run_beside(&mut supervisor, stopped, async move {
-                let until = Instant::now() + Duration::from_secs(10);
-                while gated.entries().is_empty() && Instant::now() < until {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                stop.send_replace(true);
-            })
-            .await;
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
 
             assert_eq!(
                 log.entries(),
-                entries(&["gate after SELECT 1"]),
-                "the gate follows the entry heartbeat, and Python mode admits no lease work"
+                entries(&["gate after SELECT 1", "admit"]),
+                "the gate follows the entry heartbeat and precedes lease work admission"
             );
             assert_eq!(describe(&exit), "Stopped");
             Ok(())
@@ -2341,7 +2328,7 @@ mod gate {
             let log = Log::default();
             let gate = ScriptedGate::new(&log, Script::ObserveWorker(marker.clone()));
             let supervisor =
-                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Python, &command)
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, &command)
                     .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
             let mut supervisor = recording(supervisor, &log, None);
