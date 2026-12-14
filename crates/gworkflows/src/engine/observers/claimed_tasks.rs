@@ -10,7 +10,8 @@ use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
 use uuid::Uuid;
 
 use super::extra_skills::refresh;
-use super::{ObserverReads, ObserverResult, Read, SessionRow, TaskRow};
+use super::reads::ReadDeadline;
+use super::{ClaimRepair, ObserverRead, ObserverReads, ObserverResult, SessionRow, TaskRow};
 use crate::normalize::segments::truthy;
 
 /// found_work_gate.py:50 `FOUND_WORK_GATE_ARMED_AT_VARIABLE`.
@@ -27,7 +28,10 @@ pub(super) async fn observe(
     let mut assigned = Map::new();
     // The arm from persisted claim and close links (observers.py:300-311,
     // found_work_gate.py:84-107). Python logs a failed link read and goes on.
-    if let Read::Available(links) = reads.session_task_links(session_id).await
+    let Ok(links) = reads.session_task_links(session_id).await.check_deadline() else {
+        return ObserverResult::Deadline;
+    };
+    if let ObserverRead::Available(links) = links
         && let Some(earliest) = links
             .iter()
             .filter(|link| matches!(link.action.as_str(), "claimed" | "closed"))
@@ -51,9 +55,10 @@ pub(super) async fn observe(
         // The rebuild from the session's owned tasks (:364-384). The read raises on a store
         // error (:370-371).
         let tasks = match reads.claimed_tasks_of(session_id).await {
-            Read::Available(tasks) => tasks,
-            Read::Missing => Vec::new(),
-            Read::Unavailable => return ObserverResult::Failed,
+            ObserverRead::Available(tasks) => tasks,
+            ObserverRead::Missing => Vec::new(),
+            ObserverRead::Unavailable => return ObserverResult::Failed,
+            ObserverRead::Deadline => return ObserverResult::Deadline,
         };
         let rebuilt: Map<String, Value> = tasks
             .iter()
@@ -70,12 +75,16 @@ pub(super) async fn observe(
         let mut kept = Map::new();
         for (task_id, held_ref) in held {
             let keep = match reads.task(&task_id).await {
-                Read::Available(task) => {
-                    claimed_by(&task, &owner)
-                        || preserve_lineage_claim(reads, &task, session_id).await
+                ObserverRead::Available(task) if claimed_by(&task, &owner) => true,
+                ObserverRead::Available(task) => {
+                    match preserve_lineage_claim(reads, &task, session_id).await {
+                        Ok(keep) => keep,
+                        Err(ReadDeadline) => return ObserverResult::Deadline,
+                    }
                 }
-                Read::Missing => false,
-                Read::Unavailable => return ObserverResult::Failed,
+                ObserverRead::Missing => false,
+                ObserverRead::Unavailable => return ObserverResult::Failed,
+                ObserverRead::Deadline => return ObserverResult::Deadline,
             };
             if keep {
                 kept.insert(task_id, held_ref);
@@ -94,7 +103,9 @@ pub(super) async fn observe(
     let task_claimed = Value::Bool(!claimed.is_empty());
     let claimed = Value::Object(claimed);
     // The extra-skill refresh over the reconciled claims (:388).
-    let refreshed = refresh(reads, variables, Some(&claimed)).await;
+    let Ok(refreshed) = refresh(reads, variables, Some(&claimed)).await else {
+        return ObserverResult::Deadline;
+    };
     let values = [
         (CLAIMED.to_owned(), claimed),
         (TASK_CLAIMED.to_owned(), task_claimed),
@@ -126,7 +137,7 @@ async fn preserve_lineage_claim(
     reads: &dyn ObserverReads,
     task: &TaskRow,
     session_id: Uuid,
-) -> bool {
+) -> Result<bool, ReadDeadline> {
     // `is_task_actively_claimed(task, owner)` (tasks/state_semantics.py:166-172): a named
     // owner, and the task open and not escalated.
     let Some(owner) = task
@@ -134,22 +145,31 @@ async fn preserve_lineage_claim(
         .as_deref()
         .filter(|owner| !owner.is_empty())
     else {
-        return false;
+        return Ok(false);
     };
     if task.closed_at.is_some() || task.is_escalated || task.escalated_at.is_some() {
-        return false;
+        return Ok(false);
     }
     // An owner that is not a session id shares no lineage (ruling S2).
     let Ok(owner_id) = Uuid::parse_str(owner) else {
-        return false;
+        return Ok(false);
     };
-    if !sessions_share_lineage(reads, owner, owner_id, session_id).await {
-        return false;
+    if !sessions_share_lineage(reads, owner, owner_id, session_id).await? {
+        return Ok(false);
     }
-    let force = owner != session_id.to_string();
-    let _ = reads.claim_task(&task.id, session_id, force).await;
-    let _ = reads.link_task(session_id, &task.id, "claimed").await;
-    true
+    if reads
+        .claim_task(&task.id, session_id, owner_id)
+        .await
+        .check_deadline()?
+        == ObserverRead::Available(ClaimRepair::Stale)
+    {
+        return Ok(false);
+    }
+    reads
+        .link_task(session_id, &task.id, "claimed")
+        .await
+        .check_deadline()?;
+    Ok(true)
 }
 
 /// `_sessions_share_lineage` (:447-493): related by the parent chain or a parent link, and on
@@ -159,41 +179,50 @@ async fn sessions_share_lineage(
     owner: &str,
     owner_id: Uuid,
     session_id: Uuid,
-) -> bool {
+) -> Result<bool, ReadDeadline> {
     // Python asks both directions and counts them only when neither raised; a raise from the
     // first skips the second (:456-471).
-    let by_ancestry = match reads.is_ancestor(owner_id, session_id).await {
-        Read::Unavailable => false,
+    let by_ancestry = match reads
+        .is_ancestor(owner_id, session_id)
+        .await
+        .check_deadline()?
+    {
+        ObserverRead::Unavailable => false,
         owner_first => {
-            let session_first = reads.is_ancestor(session_id, owner_id).await;
-            !matches!(session_first, Read::Unavailable)
-                && (matches!(owner_first, Read::Available(true))
-                    || matches!(session_first, Read::Available(true)))
+            let session_first = reads
+                .is_ancestor(session_id, owner_id)
+                .await
+                .check_deadline()?;
+            !matches!(session_first, ObserverRead::Unavailable)
+                && (matches!(owner_first, ObserverRead::Available(true))
+                    || matches!(session_first, ObserverRead::Available(true)))
         }
     };
     // A raise from either session read is unrelated (:473-484); a missing row reads as None.
     let current = match reads.session(session_id).await {
-        Read::Available(row) => Some(row),
-        Read::Missing => None,
-        Read::Unavailable => return false,
+        ObserverRead::Available(row) => Some(row),
+        ObserverRead::Missing => None,
+        ObserverRead::Unavailable => return Ok(false),
+        ObserverRead::Deadline => return Err(ReadDeadline),
     };
     let owner_row = match reads.session(owner_id).await {
-        Read::Available(row) => Some(row),
-        Read::Missing => None,
-        Read::Unavailable => return false,
+        ObserverRead::Available(row) => Some(row),
+        ObserverRead::Missing => None,
+        ObserverRead::Unavailable => return Ok(false),
+        ObserverRead::Deadline => return Err(ReadDeadline),
     };
     let session = session_id.to_string();
     let parent = |row: Option<&SessionRow>| row?.parent_session_id.clone();
     let related = by_ancestry
         || parent(current.as_ref()).as_deref() == Some(owner)
         || parent(owner_row.as_ref()).as_deref() == Some(session.as_str());
-    related
+    Ok(related
         && continuous_terminal(
             terminal_context(current.as_ref()),
             &session,
             terminal_context(owner_row.as_ref()),
             owner,
-        )
+        ))
 }
 
 /// `sessions_have_continuous_terminal_context` (sessions/handoff_identity.py:28-41) with

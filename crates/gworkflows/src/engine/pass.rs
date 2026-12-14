@@ -9,8 +9,12 @@ use serde_json::{Map, Value as Json, json};
 use uuid::Uuid;
 
 use crate::condition::helpers::{
-    self, CHECKOUT_WRITE_PATHS_MATCH, assistant_response::assistant_response_text,
+    self, CHECKOUT_WRITE_PATHS_MATCH,
+    assistant_response::assistant_response_text,
+    sessions::{HelperQueries, Reads},
 };
+use crate::condition::regex_specs::NativeCompiler;
+use crate::condition::rule_queries::{QueryFuture, TaskQueries};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
@@ -68,6 +72,10 @@ pub struct HelperContext<'a> {
 /// Helpers the caller binds: everything the pass itself does not answer.
 pub trait HelperHost: Send + Sync {
     fn has_function(&self, name: &str) -> bool;
+    fn task_id<'a>(&'a self, _reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async { Err(HelperError::Seam) })
+    }
+
     /// Supplies the current UTC instant for rule evaluation.
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError>;
 
@@ -147,7 +155,11 @@ impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
 
 /// One event's verified inputs.
 pub struct PassInput<'a> {
-    pub event: RuleTriggerEvent,
+    /// The resolved trigger list; one pass runs over the union of their rules
+    /// (rule_selection.py:28-64).
+    pub triggers: &'a [RuleTriggerEvent],
+    /// The hook's own event type, which rules read as `event.event_type` (evaluation.py:580).
+    pub event_type: &'a str,
     /// The project the caller verified; never read from the payload.
     pub project_id: Option<Uuid>,
     /// The checkout path the caller verified, if any; never read from a rule variable.
@@ -161,6 +173,8 @@ pub struct PassInput<'a> {
     pub agent: Option<&'a Selection<'a>>,
     pub tool_classes: &'a ToolClassPolicy,
     pub host: &'a dyn HelperHost,
+    /// Verified per-hook path authorities supplied by the caller.
+    pub path_host: Option<&'a helpers::paths::PathHost>,
     /// Whether the provider runs a rewritten input, as normalization needs to know.
     pub can_rewrite_input: bool,
 }
@@ -226,11 +240,12 @@ pub enum PassMode {
 }
 
 /// How far one rule loop goes.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct LoopScope {
+pub(super) struct LoopScope<'q, 't> {
     pub(super) mode: PassMode,
     /// When false, the first blocking rule ends the loop.
     pub(super) aggregate_blocks: bool,
+    pub(super) session_queries: Option<&'q mut (dyn HelperQueries + Send + 'q)>,
+    pub(super) task_queries: Option<&'t mut (dyn TaskQueries + Send + 't)>,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -246,10 +261,10 @@ impl PassDriver {
     pub async fn load<S: CompiledRuleSource>(
         &self,
         source: &S,
-        event: RuleTriggerEvent,
+        triggers: &[RuleTriggerEvent],
         project_id: Option<Uuid>,
     ) -> Result<CompiledLoad, PassError> {
-        self.rules.load(source, event, project_id).await
+        self.rules.load(source, triggers, project_id).await
     }
 
     /// Run the pass. The event data is first normalized with the caller's checkout reads, so
@@ -260,6 +275,8 @@ impl PassDriver {
         source: &S,
         input: &PassInput<'_>,
         reads: &mut CheckoutReads<'_, B>,
+        session_queries: Option<&mut (dyn HelperQueries + Send)>,
+        task_queries: Option<&mut (dyn TaskQueries + Send)>,
     ) -> Result<PassOutcome, PassError> {
         let mut data = input.data.clone();
         normalize_tool_fields(reads, &mut data, input.can_rewrite_input)
@@ -271,6 +288,8 @@ impl PassDriver {
         let scope = LoopScope {
             mode: PassMode::Full,
             aggregate_blocks: true,
+            session_queries,
+            task_queries,
         };
         self.evaluate_normalized(source, input, &Map::new(), reads, scope, None)
             .await
@@ -286,15 +305,17 @@ impl PassDriver {
         input: &PassInput<'_>,
         facts: &Map<String, Json>,
         reads: &mut CheckoutReads<'_, B>,
-        scope: LoopScope,
+        scope: LoopScope<'_, '_>,
         mut allow_evaluations: Option<&mut Vec<AllowEvaluation>>,
     ) -> Result<PassOutcome, PassError> {
-        let load = self.load(source, input.event, input.project_id).await?;
+        let load = self.load(source, input.triggers, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,
             input,
             facts,
             reads,
+            session_queries: scope.session_queries,
+            task_queries: scope.task_queries,
             mode: scope.mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
@@ -320,11 +341,13 @@ impl PassDriver {
     }
 }
 
-pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
+pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     rules: &'p CompiledRules,
     input: &'p PassInput<'i>,
     facts: &'p Map<String, Json>,
     reads: &'p mut CheckoutReads<'c, B>,
+    session_queries: Option<&'p mut (dyn HelperQueries + Send + 'q)>,
+    task_queries: Option<&'p mut (dyn TaskQueries + Send + 't)>,
     mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
@@ -333,7 +356,7 @@ pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) proxy_hooks: Vec<DeferredProxyHook>,
 }
 
-impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
+impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, B> {
     /// One rule through the loop; true when it applied an effect or blocked.
     async fn rule_applies(
         &mut self,
@@ -514,12 +537,14 @@ impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
         condition.evaluate(&mut self.scope()).await
     }
 
-    fn scope(&mut self) -> PassScope<'_, 'i, 'c, B> {
+    fn scope(&mut self) -> PassScope<'_, 'q, 't, 'i, 'c, B> {
         PassScope {
             input: self.input,
             facts: self.facts,
             variables: &self.variables,
             reads: self.reads,
+            session_queries: self.session_queries.as_deref_mut(),
+            task_queries: self.task_queries.as_deref_mut(),
         }
     }
 
@@ -618,7 +643,7 @@ fn named(
                 .collect(),
         ),
         "event" => json!({
-            "event_type": input.event.as_str(),
+            "event_type": input.event_type,
             "data": input.data,
             "metadata": input.metadata,
             "source": null,
@@ -638,11 +663,13 @@ fn named(
     })
 }
 
-struct PassScope<'s, 'i, 'c, B: NodeCheckoutBackend> {
+struct PassScope<'s, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     input: &'s PassInput<'i>,
     facts: &'s Map<String, Json>,
     variables: &'s Map<String, Json>,
     reads: &'s mut CheckoutReads<'c, B>,
+    session_queries: Option<&'s mut (dyn HelperQueries + Send + 'q)>,
+    task_queries: Option<&'s mut (dyn TaskQueries + Send + 't)>,
 }
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
@@ -652,6 +679,11 @@ const CONTEXT_INSTRUCTIONS: &str = "context_instructions";
 const FIRST_UNLOADED_INSTRUCTION: &str = "first_unloaded_instruction";
 const MISSING_CLAIMED_TASK_EXTRA_SKILLS: &str = "missing_claimed_task_extra_skills";
 const TIME_IN_WINDOWS: &str = "time_in_windows";
+const PATHS_WRITTEN_THIS_TURN: &str = "paths_written_this_turn";
+const IS_TOOL_UNLOCKED: &str = "is_tool_unlocked";
+const PENDING_SELECTION_FENCE_CALLS: &str = "pending_selection_fence_calls";
+const PROJECTED_DEFINITION_PINS: &str = "projected_definition_pins";
+const WRAPPED_VALIDATION_COMMAND: &str = "wrapped_validation_command";
 const MCP_CALLED: &str = "mcp_called";
 const MCP_RESULT_IS_NULL: &str = "mcp_result_is_null";
 const MCP_FAILED: &str = "mcp_failed";
@@ -661,14 +693,18 @@ const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
 const TOOL_CALL_FAILED: &str = "tool_call_failed";
 const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
-impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
+impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
         let json = named(self.input, self.facts, self.variables, name)?;
         Value::from_json(&json).ok()
     }
 
     fn has_function(&self, name: &str) -> bool {
-        is_checkout_helper(name) || has_helper(self.input.host, name)
+        is_checkout_helper(name)
+            || helpers::is_path_helper(name)
+            || helpers::is_session_helper(name)
+            || helpers::is_task_helper(name)
+            || has_helper(self.input.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
@@ -681,9 +717,61 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
             );
             return Box::pin(async move { result });
         }
+        if helpers::is_path_helper(name) {
+            let Some(host) = self.input.path_host else {
+                return Box::pin(async { Err(HelperError::UnavailableReader) });
+            };
+            let result =
+                helpers::call_path_helper(self.reads, host, &mut NativeCompiler, name, &args)
+                    .unwrap_or(Err(HelperError::Exception));
+            return Box::pin(async move { result });
+        }
+        if helpers::is_session_helper(name) {
+            let Some(queries) = self.session_queries.as_deref_mut() else {
+                return Box::pin(async { Err(HelperError::UnavailableReader) });
+            };
+            return Box::pin(async move {
+                let mut reads = Reads::new(queries);
+                helpers::call_session_helper(&mut reads, name, &args)
+                    .await
+                    .unwrap_or(Err(HelperError::Exception))
+            });
+        }
+        if helpers::is_task_helper(name) {
+            let Some(queries) = self.task_queries.as_deref_mut() else {
+                return Box::pin(async { Err(HelperError::UnavailableReader) });
+            };
+            return Box::pin(async move {
+                helpers::call_task_helper(queries, name, &args)
+                    .await
+                    .unwrap_or(Err(HelperError::Exception))
+            });
+        }
         if name == NAVIGATION_REQUIRES_INDEX {
             let result =
                 helpers::navigation::navigation_requires_index(self.reads, self.variables, &args);
+            return Box::pin(async move { result });
+        }
+        if name == PROJECTED_DEFINITION_PINS {
+            let result = helpers::definition_pins::rule::projected_definition_pins(
+                self.reads,
+                self.input.project_id,
+                super::selection::tool_input(self.input.data),
+                self.input.data,
+                &args,
+            );
+            return Box::pin(async move { result });
+        }
+        if name == WRAPPED_VALIDATION_COMMAND {
+            let result = helpers::validation_wrapper::with_checkout(
+                self.reads,
+                self.input.project_id,
+                &args,
+                |marker| {
+                    super::facts::resolve_rule_validation_config(marker)
+                        .map_err(|_| HelperError::Exception)
+                },
+            );
             return Box::pin(async move { result });
         }
         let context = HelperContext {
@@ -698,6 +786,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
             self.input.host,
             self.input.tool_classes,
             context,
+            self.input.project_id,
             name,
             args,
         )
@@ -723,6 +812,11 @@ pub(super) fn has_helper(host: &dyn HelperHost, name: &str) -> bool {
         || name == FIRST_UNLOADED_INSTRUCTION
         || name == MISSING_CLAIMED_TASK_EXTRA_SKILLS
         || name == TIME_IN_WINDOWS
+        || name == PATHS_WRITTEN_THIS_TURN
+        || name == IS_TOOL_UNLOCKED
+        || name == PENDING_SELECTION_FENCE_CALLS
+        || name == PROJECTED_DEFINITION_PINS
+        || name == WRAPPED_VALIDATION_COMMAND
         || name == MCP_CALLED
         || name == MCP_RESULT_IS_NULL
         || name == MCP_FAILED
@@ -738,12 +832,32 @@ pub(super) fn call_helper<'a>(
     host: &'a dyn HelperHost,
     tool_classes: &ToolClassPolicy,
     context: HelperContext<'a>,
+    project_id: Option<Uuid>,
     name: &'a str,
     args: Args,
 ) -> HelperFuture<'a> {
     if let Some(fact) = wait_fact(name) {
         let result = helpers::wait_holds(context.facts, fact, &args);
         return Box::pin(async move { result });
+    }
+    if name == PENDING_SELECTION_FENCE_CALLS {
+        return Box::pin(async move {
+            use helpers::selection_fence::{
+                SelectionTarget, pending_selection_fence_calls, selection_target,
+            };
+            let target = match selection_target(&args)? {
+                SelectionTarget::Unknown => None,
+                SelectionTarget::Known(id) => Some(id),
+                SelectionTarget::Alias(reference) if project_id.is_some() => {
+                    host.task_id(&reference).await?
+                }
+                SelectionTarget::Alias(_) => None,
+            };
+            Ok(pending_selection_fence_calls(
+                context.variables,
+                target.as_deref(),
+            ))
+        });
     }
     let result = match name {
         IS_OPERATOR_TOOL => tool_classes.call(&args),
@@ -758,6 +872,12 @@ pub(super) fn call_helper<'a>(
             helpers::instructions::missing_claimed_task_extra_skills(context.variables, &args)
         }
         TIME_IN_WINDOWS => helpers::time_windows::time_in_windows(&args, || host.rule_now()),
+        PATHS_WRITTEN_THIS_TURN => {
+            helpers::paths::paths_written_this_turn(context.variables, &args)
+        }
+        IS_TOOL_UNLOCKED => helpers::is_tool_unlocked(context.variables, &args),
+        PROJECTED_DEFINITION_PINS => helpers::definition_pins::rule::without_project(&args),
+        WRAPPED_VALIDATION_COMMAND => helpers::validation_wrapper::without_checkout(&args),
         MCP_CALLED => helpers::mcp_conditions::mcp_called(context.variables, &args),
         MCP_RESULT_IS_NULL => helpers::mcp_conditions::mcp_result_is_null(context.variables, &args),
         MCP_FAILED => helpers::mcp_conditions::mcp_failed(context.variables, &args),

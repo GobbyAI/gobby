@@ -15,7 +15,7 @@ from tests.contracts.sessions_3b_jobs import record_jobs
 from tests.contracts.sessions_3b_processor import record_processor
 from tests.contracts.sessions_3b_public import record_public
 
-CORPUS_DIR = Path(__file__).with_name("sessions_3b")
+CORPUS_DIR = Path(__file__).resolve().parent / "sessions_3b"
 REPO_ROOT = CORPUS_DIR.parents[2]
 
 

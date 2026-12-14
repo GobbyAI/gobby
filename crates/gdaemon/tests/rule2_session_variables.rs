@@ -400,7 +400,7 @@ async fn variable_tools_refuse_unverified_or_foreign_targets() -> Result<()> {
             user_id: USER.into(),
         },
         ToolCaller::DaemonOwned {
-            launcher: LauncherScope::Unbound,
+            launcher: LauncherScope::unbound(),
         },
     ] {
         let context = ToolContext {

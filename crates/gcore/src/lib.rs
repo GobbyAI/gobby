@@ -34,6 +34,8 @@ pub mod descriptor_seal;
 pub mod durable_file;
 pub mod files_home;
 pub mod grant;
+#[cfg(unix)]
+pub mod held_directory;
 pub mod host_usage;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
@@ -97,6 +99,8 @@ pub mod daemon_git;
 
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
+#[cfg(feature = "postgres-pool")]
+pub mod project_fence;
 #[cfg(feature = "postgres-pool")]
 pub mod session_lineage;
 #[cfg(feature = "postgres-pool")]

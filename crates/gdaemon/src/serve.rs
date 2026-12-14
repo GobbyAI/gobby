@@ -637,6 +637,7 @@ where
         });
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
+            supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
         }
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)

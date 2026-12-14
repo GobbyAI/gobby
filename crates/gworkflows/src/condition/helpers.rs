@@ -3,7 +3,7 @@
 //! name outside it is no helper.
 
 pub(super) mod arguments;
-pub(crate) use arguments::{call_argument_helper, has_argument_helper};
+pub(crate) use arguments::{call_argument_helper, has_argument_helper, is_tool_unlocked};
 pub mod assistant_response;
 pub mod credential_file;
 pub mod definition_pins;
@@ -18,13 +18,15 @@ pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
 pub mod seats;
+pub(crate) mod selection_fence;
 pub mod sessions;
 pub mod spawn;
 mod tasks;
 pub(crate) mod time_windows;
 pub(crate) mod tool_outcomes;
+pub(crate) mod validation_wrapper;
 
-pub use tasks::call_task_helper;
+pub use tasks::{call_task_helper, is_task_helper};
 
 #[cfg(test)]
 #[path = "helpers/tests.rs"]
@@ -175,14 +177,9 @@ const UNBOUND: &[(&str, UnboundOwner)] = {
     use UnboundOwner::{Dormant, Gates, Unwired};
     &[
         ("dev_pod_launch_refusal", Dormant),
-        ("is_tool_unlocked", Unwired),
         ("outstanding_monolith_paths", Gates),
-        ("paths_written_this_turn", Unwired),
-        ("pending_selection_fence_calls", Unwired),
-        ("projected_definition_pins", Unwired),
         ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
-        ("wrapped_validation_command", Gates),
     ]
 };
 
@@ -270,6 +267,29 @@ pub fn assistant_response_matches_any(response: &str, args: &Args) -> Result<Val
         assistant_response::first_response_match(response, patterns, super::value::truthy(&regex))
             .map_err(|_| HelperError::Exception)?;
     Ok(found.map_or(Value::None, |found| Value::Str(Arc::from(found))))
+}
+
+/// Whether the rule pass dispatches this helper through its session reader.
+pub fn is_session_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "has_pending_messages"
+            | "has_stop_signal"
+            | "is_message_delivery_tool"
+            | "network_override_allowed"
+            | "operator_session"
+            | "pending_message_count"
+            | "seat_readiness_completed"
+            | "send_keys_target_in_scope"
+            | "send_message_target_allowed"
+            | "session_composer_state"
+            | "session_declared_paths_cover"
+            | "session_has_capability"
+            | "session_refs_equal"
+            | "spawn_capabilities_allowed"
+            | "spawn_target_allowed"
+            | "spawner_admitted"
+    )
 }
 
 /// Call a bound session-backed helper; `None` when `name` is not one of them.
@@ -432,6 +452,23 @@ async fn call_authority_helper(
         },
         _ => return None,
     })
+}
+
+/// Whether the rule pass dispatches this helper through its PathHost.
+pub fn is_path_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "agent_workspace_write_dirs"
+            | "credential_file_access"
+            | "is_current_plan_artifact"
+            | "plan_write_paths_allowed"
+            | "requires_task_for_any_touched_file"
+            | "session_transcript_write"
+            | "temp_scratchpad_write"
+            | "temp_write_admitted_dirs"
+            | "touches_docker_policy_path"
+            | "write_paths_within"
+    )
 }
 
 /// The path helpers (`PATH_CONDITION_HELPERS`) bound so far, reading through the delivery's

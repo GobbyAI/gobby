@@ -282,7 +282,11 @@ impl RulePass for EngineRulePass {
         let source = RepositorySource(Mutex::new(repo));
         let load = self
             .driver
-            .load(&source, input.event, project_id(input))
+            .load(
+                &source,
+                std::slice::from_ref(&input.event),
+                project_id(input),
+            )
             .await
             .map_err(pass_error)?;
         Ok(LoadReport {
@@ -316,7 +320,8 @@ impl RulePass for EngineRulePass {
         let mut node = ScriptedCheckout::new(std::iter::empty());
         let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
         let pass_input = EnginePassInput {
-            event: input.event,
+            triggers: std::slice::from_ref(&input.event),
+            event_type: input.event.as_str(),
             project_id: project_id(input),
             project_path: None,
             data: &input.data,
@@ -326,11 +331,12 @@ impl RulePass for EngineRulePass {
             agent: None,
             tool_classes: &tool_classes,
             host: &host,
+            path_host: None,
             can_rewrite_input: false,
         };
         let result = self
             .driver
-            .evaluate(&source, &pass_input, &mut reads)
+            .evaluate(&source, &pass_input, &mut reads, None, None)
             .await
             .map_err(pass_error)?;
         Ok(PassResult {

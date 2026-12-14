@@ -172,7 +172,7 @@ pub(crate) async fn scoped_reference(
 }
 
 /// Load `Task.to_dict()` with its projected blocking state (`model::task_projections`).
-async fn load_task(client: &Client, id: &str) -> Result<Option<Map<String, Value>>, Error> {
+pub async fn load_task(client: &Client, id: &str) -> Result<Option<Map<String, Value>>, Error> {
     let Ok(id) = Uuid::parse_str(id) else {
         return Ok(None);
     };

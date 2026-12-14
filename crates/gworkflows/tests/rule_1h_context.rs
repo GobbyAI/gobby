@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use gobby_core::hook_ledger::EpochScope;
+use gobby_workflows::condition::rule_queries::{QueryFuture, TaskQueries, TaskRecord};
 use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, Condition, HelperError, HelperFuture, Scope};
 use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
@@ -24,6 +25,17 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 const OBSERVE: &str = "observe_context";
+
+#[path = "support/path_dispatch.rs"]
+mod path_dispatch;
+#[path = "support/projected_definition_pins.rs"]
+mod projected_definition_pins;
+#[path = "support/session_dispatch.rs"]
+mod session_dispatch;
+#[path = "support/task_dispatch.rs"]
+mod task_dispatch;
+#[path = "support/wrapped_validation_command.rs"]
+mod wrapped_validation_command;
 
 struct Rows(Vec<StoredRule>);
 
@@ -109,7 +121,8 @@ async fn observed(data: Value, project_path: Option<&str>) -> Vec<Value> {
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: None,
         project_path,
         data: &map(data),
@@ -119,10 +132,11 @@ async fn observed(data: Value, project_path: Option<&str>) -> Vec<Value> {
         agent: None,
         tool_classes: &tool_classes,
         host: &host,
+        path_host: None,
         can_rewrite_input: false,
     };
     driver
-        .evaluate(&rows(), &input, &mut reads)
+        .evaluate(&rows(), &input, &mut reads, None, None)
         .await
         .expect("the pass completes");
     host.0.into_inner().unwrap()
@@ -190,18 +204,30 @@ fn skill_rule(id: u128, condition: Option<&str>, effects: Value) -> StoredRule {
 }
 
 async fn skill_pass(rules: Vec<StoredRule>, variables: &Map<String, Value>) -> PassOutcome {
+    let host = Recorder::default();
+    let outcome = context_pass(rules, variables, None, &host).await;
+    assert!(host.0.into_inner().unwrap().is_empty());
+    outcome
+}
+
+async fn context_pass(
+    rules: Vec<StoredRule>,
+    variables: &Map<String, Value>,
+    project_id: Option<Uuid>,
+    host: &dyn HelperHost,
+) -> PassOutcome {
     let driver = PassDriver::new(CompiledRules::new(
         Arc::new(rule_functions),
         Arc::new(Templates::new()),
     ));
-    let host = Recorder::default();
     let tool_classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let local = LocalCheckout::default();
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
-        project_id: None,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
+        project_id,
         project_path: None,
         data: &Map::new(),
         metadata: &Map::new(),
@@ -209,15 +235,14 @@ async fn skill_pass(rules: Vec<StoredRule>, variables: &Map<String, Value>) -> P
         is_spawned_agent: false,
         agent: None,
         tool_classes: &tool_classes,
-        host: &host,
+        host,
+        path_host: None,
         can_rewrite_input: false,
     };
-    let outcome = driver
-        .evaluate(&Rows(rules), &input, &mut reads)
+    driver
+        .evaluate(&Rows(rules), &input, &mut reads, None, None)
         .await
-        .expect("instruction fixture pass completes");
-    assert!(host.0.into_inner().unwrap().is_empty());
-    outcome
+        .expect("rule fixture pass completes")
 }
 
 #[derive(serde::Deserialize)]
@@ -391,7 +416,8 @@ async fn time_window_expression(
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: None,
         project_path: None,
         data: &Map::new(),
@@ -401,10 +427,11 @@ async fn time_window_expression(
         agent: None,
         tool_classes: &tool_classes,
         host: &clock,
+        path_host: None,
         can_rewrite_input: false,
     };
     let pass = driver
-        .evaluate(&definitions, &input, &mut reads)
+        .evaluate(&definitions, &input, &mut reads, None, None)
         .await
         .expect("time-window rule pass completes");
     let answer = pass
@@ -645,5 +672,342 @@ async fn navigation_conditions_see_an_earlier_set_variable_effect() {
             outcome.eager_changes.get("after_write"),
         ),
         (Some(&Value::Bool(true)), Some(&Value::Bool(true))),
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct WrittenPathsCase {
+    label: String,
+    variables: Map<String, Value>,
+    expression: String,
+    python: Value,
+}
+
+#[tokio::test]
+async fn paths_written_this_turn_matches_the_python_rule_table() {
+    let cases: Vec<WrittenPathsCase> = serde_json::from_str(include_str!(
+        "fixtures/rule_1h/paths_written_this_turn.json"
+    ))
+    .expect("Python written paths oracle");
+    let mut mismatches = Vec::new();
+    for case in cases {
+        let rule = skill_rule(
+            1,
+            None,
+            json!([
+                {"when": case.expression, "type": "set_variable", "variable": "path_checked", "value": true},
+                {"when": case.expression, "type": "block", "reason": "Written paths fixture"},
+            ]),
+        );
+        let outcome = skill_pass(vec![rule], &case.variables).await;
+        // True does both, false does neither, and a bind error blocks but skips the write.
+        let expected = match case.python.as_bool() {
+            Some(answer) => (answer, answer),
+            None => {
+                assert_eq!(case.python, "TypeError", "{}", case.label);
+                (true, false)
+            }
+        };
+        let actual = (
+            outcome.outcome == Outcome::Block,
+            outcome.eager_changes.get("path_checked") == Some(&Value::Bool(true)),
+        );
+        if actual != expected {
+            mismatches.push((case.label, expected, actual));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn paths_written_this_turn_reads_an_earlier_write_in_the_pass() {
+    let rules = vec![
+        skill_rule(
+            1,
+            Some("not paths_written_this_turn('src/a.rs')"),
+            json!([{"type": "set_variable", "variable": "before_write", "value": true}]),
+        ),
+        skill_rule(
+            2,
+            None,
+            json!([{"type": "set_variable", "variable": "turn_written_paths", "value": ["src/a.rs"]}]),
+        ),
+        skill_rule(
+            3,
+            Some("paths_written_this_turn('src/a.rs')"),
+            json!([{"type": "set_variable", "variable": "after_write", "value": true}]),
+        ),
+    ];
+    let outcome = skill_pass(rules, &map(json!({"turn_written_paths": []}))).await;
+    assert_eq!(
+        outcome.eager_changes.get("turn_written_paths"),
+        Some(&json!(["src/a.rs"]))
+    );
+    assert_eq!(
+        (
+            outcome.eager_changes.get("before_write"),
+            outcome.eager_changes.get("after_write"),
+        ),
+        (Some(&Value::Bool(true)), Some(&Value::Bool(true))),
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct ToolLeaseCase {
+    label: String,
+    variables: Map<String, Value>,
+    expression: String,
+    native: Value,
+}
+
+#[tokio::test]
+async fn is_tool_unlocked_matches_the_rule_lease_table() {
+    let cases: Vec<ToolLeaseCase> =
+        serde_json::from_str(include_str!("fixtures/rule_1h/is_tool_unlocked.json"))
+            .expect("tool lease oracle");
+    let mut mismatches = Vec::new();
+    for case in cases {
+        let rule = skill_rule(
+            1,
+            None,
+            json!([
+                {"when": case.expression, "type": "set_variable", "variable": "lease_checked", "value": true},
+                {"when": case.expression, "type": "block", "reason": "Tool lease fixture"},
+            ]),
+        );
+        let outcome = skill_pass(vec![rule], &case.variables).await;
+        let expected = match case.native.as_bool() {
+            Some(answer) => (answer, answer),
+            None => {
+                assert_eq!(case.native, "TypeError", "{}", case.label);
+                (true, false)
+            }
+        };
+        let actual = (
+            outcome.outcome == Outcome::Block,
+            outcome.eager_changes.get("lease_checked") == Some(&Value::Bool(true)),
+        );
+        if actual != expected {
+            mismatches.push((case.label, expected, actual));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn is_tool_unlocked_admits_a_leased_tool_through_a_negated_gate() {
+    let rule = skill_rule(
+        1,
+        Some("not is_tool_unlocked(variables.requested_tool)"),
+        json!([{"type": "block", "reason": "Tool lease required"}]),
+    );
+    let mut variables = Map::from_iter([(
+        "requested_tool".into(),
+        json!({"server_name": "fixture", "tool_name": "read"}),
+    )]);
+
+    let unleased = skill_pass(vec![rule.clone()], &variables).await;
+    let unleased_outcome = unleased.outcome;
+
+    variables.insert("unlocked_tools".into(), json!(["fixture:read"]));
+    let leased = skill_pass(vec![rule], &variables).await;
+    assert_eq!(
+        (unleased_outcome, leased.outcome),
+        (Outcome::Block, Outcome::ZeroMatch)
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct SelectionFenceCase {
+    label: String,
+    expression: String,
+    variables: Map<String, Value>,
+    verified_project: Option<Uuid>,
+    native_resolver: SelectionFenceResolver,
+    native: Value,
+    native_queries: Vec<(String, Uuid)>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SelectionFenceResolver {
+    Unused,
+    FoundA,
+    FoundB,
+    Missing,
+    Foreign,
+    Ambiguous,
+    Unparsed,
+    ReadError,
+}
+
+struct SelectionFenceHost {
+    project: Uuid,
+    resolver: SelectionFenceResolver,
+    reads: Mutex<Vec<(String, Uuid)>>,
+}
+
+impl TaskQueries for &SelectionFenceHost {
+    fn task<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
+        Box::pin(async { Err(HelperError::Seam) })
+    }
+
+    fn task_id<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((reference.to_owned(), self.project));
+        let resolver = self.resolver;
+        Box::pin(async move {
+            match resolver {
+                SelectionFenceResolver::FoundA => {
+                    Ok(Some("12345678-1234-4567-89ab-123456789abc".into()))
+                }
+                SelectionFenceResolver::FoundB => {
+                    Ok(Some("87654321-4321-4abc-8def-123456789abc".into()))
+                }
+                SelectionFenceResolver::Unused | SelectionFenceResolver::ReadError => {
+                    Err(HelperError::Seam)
+                }
+                SelectionFenceResolver::Missing
+                | SelectionFenceResolver::Foreign
+                | SelectionFenceResolver::Ambiguous
+                | SelectionFenceResolver::Unparsed => Ok(None),
+            }
+        })
+    }
+
+    fn label_update_allowed<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async { Err(HelperError::Seam) })
+    }
+}
+
+impl HelperHost for SelectionFenceHost {
+    fn has_function(&self, _: &str) -> bool {
+        false
+    }
+
+    fn task_id<'a>(&'a self, reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let mut queries = self;
+            TaskQueries::task_id(&mut queries, reference).await
+        })
+    }
+
+    fn rule_now(&self) -> Result<DateTime<Utc>, HelperError> {
+        Err(HelperError::Seam)
+    }
+
+    fn call<'a>(&'a self, _: HelperContext<'a>, _: &'a str, _: Args) -> HelperFuture<'a> {
+        Box::pin(async { Err(HelperError::Seam) })
+    }
+}
+
+fn selection_fence_cases() -> Vec<SelectionFenceCase> {
+    serde_json::from_str(include_str!(
+        "fixtures/rule_1h/pending_selection_fence_calls.json"
+    ))
+    .expect("selection fence oracle")
+}
+
+#[tokio::test]
+async fn pending_selection_fence_calls_matches_the_rule_table() {
+    let mut mismatches = Vec::new();
+    for case in selection_fence_cases() {
+        let host = SelectionFenceHost {
+            project: case.verified_project.unwrap_or_default(),
+            resolver: case.native_resolver,
+            reads: Mutex::default(),
+        };
+        let rule = skill_rule(
+            1,
+            None,
+            json!([
+                {
+                    "type": "set_variable",
+                    "variable": "selection_fence_answer",
+                    "value": format!("False or {}", case.expression),
+                },
+                {
+                    "type": "block",
+                    "reason": "Pending synthetic work",
+                    "when": case.expression,
+                },
+            ]),
+        );
+        let outcome = context_pass(vec![rule], &case.variables, case.verified_project, &host).await;
+        // The value expression and block condition each evaluate the helper.
+        let expected_reads = [
+            case.native_queries.as_slice(),
+            case.native_queries.as_slice(),
+        ]
+        .concat();
+        let actual_reads = host.reads.into_inner().unwrap();
+        let expected = if let Some(calls) = case.native.as_array() {
+            (!calls.is_empty(), Some(&case.native))
+        } else {
+            assert!(
+                matches!(case.native.as_str(), Some("TypeError" | "ReadError")),
+                "{}: {}",
+                case.label,
+                case.native
+            );
+            (true, None)
+        };
+        let actual = (
+            outcome.outcome == Outcome::Block,
+            outcome.eager_changes.get("selection_fence_answer"),
+        );
+        if actual != expected || actual_reads != expected_reads {
+            mismatches.push((
+                case.label,
+                expected.0,
+                expected.1.cloned(),
+                actual.0,
+                actual.1.cloned(),
+                expected_reads,
+                actual_reads,
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[tokio::test]
+async fn pending_selection_fence_calls_renders_sorted_reasons_and_admits_the_active_task() {
+    let cases = selection_fence_cases();
+    let rule = skill_rule(
+        1,
+        Some("pending_selection_fence_calls(variables.requested_task)"),
+        json!([{
+            "type": "block",
+            "reason": "Still running: {{ pending_selection_fence_calls(variables.requested_task) | join(' / ') }}",
+        }]),
+    );
+    let variables_for = |label: &str| {
+        &cases
+            .iter()
+            .find(|case| case.label == label)
+            .expect("named selection fixture")
+            .variables
+    };
+    let blocked = skill_pass(vec![rule.clone()], variables_for("new task target")).await;
+    let admitted = skill_pass(
+        vec![rule],
+        variables_for("UUID active task ignores stale bindings"),
+    )
+    .await;
+    let reasons: Vec<_> = blocked
+        .gates
+        .iter()
+        .map(|gate| gate.reason.as_str())
+        .collect();
+    assert_eq!(
+        (blocked.outcome, reasons.as_slice(), admitted.outcome),
+        (
+            Outcome::Block,
+            ["Still running: a:other / z:old"].as_slice(),
+            Outcome::ZeroMatch
+        ),
     );
 }

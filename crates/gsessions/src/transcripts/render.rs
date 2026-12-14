@@ -119,6 +119,13 @@ impl RenderState {
         Some((group, active))
     }
 
+    /// Forgets the open group, as a restored group already delivered is forgotten
+    /// (sessions/processor_transcripts.py:194-198).
+    pub(crate) fn discard_current(&mut self) {
+        self.current = None;
+        self.seen.clear();
+    }
+
     pub fn finish(self) -> Option<RenderedMessage> {
         self.current.map(|(_, message)| message)
     }
