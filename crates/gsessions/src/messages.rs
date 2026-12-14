@@ -5,13 +5,13 @@
 //! before any transcript path is opened.
 
 use std::io;
-use std::path::PathBuf;
 use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Path as RoutePath, Request, State};
 use axum::http::{Response, StatusCode};
 use gobby_core::admission::{self, Admission, Caller, query_pairs};
+use gobby_core::family::ConfigEpoch;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError};
 use gobby_core::postgres_pool::{Pool, TransactionError};
@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::SESSIONS;
+use crate::browser::{MESSAGES, session_read};
 use crate::family::{SessionServices, SessionsHost};
 use crate::mcp::{Transcripts, context_project, failed};
 use crate::model::SessionRow;
@@ -121,11 +122,12 @@ pub(crate) async fn tool_row(
 /// Open `row`'s snapshot and render one window under a shared blocking permit.
 async fn read_window(
     host: &TranscriptHost,
+    config: Option<&ConfigEpoch>,
     row: SessionRow,
-    archive: PathBuf,
     request: WindowRequest,
 ) -> io::Result<WindowResult> {
-    host.blocking(move || match Snapshot::open(&row, &archive)? {
+    let (live, archive) = (host.transcript_roots(config), host.archive_root(config));
+    host.blocking(move || match Snapshot::open(&row, &live, &archive)? {
         Some(snapshot) => snapshot.window(request),
         None => Ok(empty()),
     })
@@ -165,9 +167,8 @@ pub(crate) async fn get_session_messages(
                 return Ok(refused(error));
             }
             let (host, config) = transcripts.host().ok_or_else(|| failed(NO_READER))?;
-            let archive = host.archive_root(config.as_ref());
             let request = request(WindowOrder::Head, limit, args.offset);
-            match read_window(&host, row, archive, request).await {
+            match read_window(&host, config.as_ref(), row, request).await {
                 Ok(window) => window,
                 Err(error) => return Ok(refused(error.to_string())),
             }
@@ -213,19 +214,9 @@ impl RenderedQuery {
     }
 }
 
-/// The native routes claim the rendered GET for every caller but a confined browser,
-/// which Python serves (the S3 divergence stays recorded until the operator decides).
+/// The native routes claim the rendered GET for every caller, a confined browser included.
 pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
-    let path = parts.uri.path();
-    parts.method == axum::http::Method::GET
-        && path
-            .strip_prefix("/api/sessions/")
-            .and_then(|rest| rest.strip_suffix("/messages"))
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
-        && !matches!(
-            admission::of(parts),
-            Admission::Admitted(Caller::BrowserConfined(_))
-        )
+    session_read(&parts.method, parts.uri.path(), MESSAGES).is_some()
 }
 
 fn detail(status: StatusCode, message: &str) -> Response<Body> {
@@ -258,6 +249,10 @@ pub(crate) async fn rendered<S: SessionsHost>(
     let Some(query) = RenderedQuery::parse(parts.uri.query()) else {
         return detail(StatusCode::UNPROCESSABLE_ENTITY, "Invalid query");
     };
+    let confined = matches!(
+        admission::of(&parts),
+        Admission::Admitted(Caller::BrowserConfined(_))
+    );
     // A row outside a confined caller's project, or no row, reads as 404 to that caller;
     // the unconfined caller reads a missing session as an empty window, as Python does.
     let scoped = admission::scoped_get(&parts, || async {
@@ -266,7 +261,9 @@ pub(crate) async fn rendered<S: SessionsHost>(
             None => None,
         };
         let project = row.as_ref().map(|row| row.project_id.to_string());
-        Ok::<_, TransactionError>(Some((row, project)))
+        // An object with no project is visible to every caller, so a missing row is no object.
+        let found = row.is_some() || !confined;
+        Ok::<_, TransactionError>(found.then_some((row, project)))
     })
     .await;
     let row = match scoped {
@@ -288,8 +285,9 @@ pub(crate) async fn rendered<S: SessionsHost>(
             let Some(host) = services.transcripts() else {
                 return detail(StatusCode::SERVICE_UNAVAILABLE, NO_READER);
             };
-            let archive = host.archive_root(Some(&services.config_epoch()));
-            match read_window(&host, row, archive, request(order, limit, query.offset)).await {
+            let config = services.config_epoch();
+            let request = request(order, limit, query.offset);
+            match read_window(&host, Some(&config), row, request).await {
                 Ok(window) => window,
                 Err(_) => return internal_error(),
             }

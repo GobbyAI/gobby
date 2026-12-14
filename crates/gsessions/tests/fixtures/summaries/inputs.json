@@ -1,0 +1,2443 @@
+{
+  "analyzer": [
+    {
+      "source": "claude",
+      "label": "goals, commits and capped history",
+      "records": [
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Skip metadata"
+          },
+          "isMeta": true
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Skip compact summary"
+          },
+          "isCompactSummary": true
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Build a sample report"
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "claim",
+                "name": "mcp__gobby__call_tool",
+                "input": {
+                  "server_name": "gobby-tasks",
+                  "tool_name": "claim_task",
+                  "arguments": {
+                    "task_id": "#101",
+                    "title": "Sample report"
+                  }
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "success",
+                "name": "Bash",
+                "input": {
+                  "command": "git commit -m 'write sample'"
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "failure",
+                "name": "Bash",
+                "input": {
+                  "command": "git commit -m 'failed sample'"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "success",
+                "content": "[example a1b2c3d] write sample",
+                "is_error": false
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "failure",
+                "content": "nothing to commit",
+                "is_error": true
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "attach",
+                "name": "mcp__gobby__call_tool",
+                "input": {
+                  "server_name": "gobby-tasks",
+                  "tool_name": "link_commit",
+                  "arguments": {
+                    "task_id": "#101",
+                    "commit_sha": "abcd1234"
+                  }
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "close",
+                "name": "mcp__gobby__call_tool",
+                "input": {
+                  "server_name": "gobby-tasks",
+                  "tool_name": "close_task",
+                  "arguments": {
+                    "task_id": "#101",
+                    "commit_sha": "efac5678"
+                  }
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "failed-task",
+                "name": "mcp__gobby__call_tool",
+                "input": {
+                  "server_name": "gobby-tasks",
+                  "tool_name": "get_task",
+                  "arguments": {
+                    "task_id": "#102"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "failed-task",
+                "content": "synthetic lookup failed",
+                "is_error": true
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-0",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/z.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 1."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-1",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/a.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 2."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-2",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/m.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 3."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-3",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/z.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 4."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-4",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/a.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 5."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-5",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/m.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 6."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-6",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/z.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 7."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-7",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/a.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 8."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-8",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/m.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 9."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-9",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/z.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 10."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-10",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/a.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 11."
+              }
+            ]
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "write-11",
+                "name": "Write",
+                "input": {
+                  "file_path": "src/m.txt"
+                }
+              },
+              {
+                "type": "text",
+                "text": "Decided to use sample 12."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "source": "claude",
+      "label": "supplied goal",
+      "initial_goal": "Use the supplied goal",
+      "records": [
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Skip metadata"
+          },
+          "isMeta": true
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Skip compact summary"
+          },
+          "isCompactSummary": true
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Build a sample report"
+          }
+        }
+      ]
+    },
+    {
+      "source": "claude",
+      "label": "supplied empty goal",
+      "initial_goal": "",
+      "records": [
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Skip metadata"
+          },
+          "isMeta": true
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Skip compact summary"
+          },
+          "isCompactSummary": true
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Build a sample report"
+          }
+        }
+      ]
+    },
+    {
+      "source": "claude",
+      "label": "tool descriptions",
+      "records": [
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "read",
+                "name": "Read",
+                "input": {
+                  "file_path": "src/example.txt"
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "glob",
+                "name": "Glob",
+                "input": {
+                  "pattern": "src/**/*.txt"
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "grep",
+                "name": "Grep",
+                "input": {
+                  "pattern": "éééééééééééééééééééééééééééééééééééééééééééneedle"
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "task-known",
+                "name": "Task",
+                "input": {
+                  "subagent_type": "synthetic-kind",
+                  "description": "Check the sample"
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "task-untyped",
+                "name": "Task",
+                "input": {
+                  "description": "Review the result"
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "shell",
+                "name": "Bash",
+                "input": {
+                  "command": "printf '%s' sample sample sample sample sample sample sample sample sample "
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "create",
+                "name": "mcp__gobby__call_tool",
+                "input": {
+                  "server_name": "gobby-tasks",
+                  "tool_name": "create_task",
+                  "arguments": {
+                    "title": "Create a sample",
+                    "parent_task_id": "#101"
+                  }
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "close-with-reason",
+                "name": "mcp__gobby__call_tool",
+                "input": {
+                  "server_name": "gobby-tasks",
+                  "tool_name": "close_task",
+                  "arguments": {
+                    "task_id": "#101",
+                    "reason": "Verification covered all of the synthetic sample paths."
+                  }
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "query",
+                "name": "mcp__gobby__call_tool",
+                "input": {
+                  "server_name": "sample-search",
+                  "tool_name": "find",
+                  "arguments": {
+                    "query": "example report"
+                  }
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "unknown",
+                "name": "UnknownSynthetic",
+                "input": {}
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "source": "codex",
+      "label": "exec and item replacement",
+      "records": [
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Inspect a synthetic report"
+              }
+            ]
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "custom_tool_call",
+            "call_id": "exec-report",
+            "name": "functions.exec",
+            "input": "const r = await tools.exec_command({cmd:\"git status\"}); text(r);"
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "custom_tool_call_output",
+            "call_id": "exec-report",
+            "output": "{\"exit_code\":0,\"output\":\"clean\"}"
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "function_call",
+            "call_id": "matching-task",
+            "name": "mcp__gobby__call_tool",
+            "arguments": "{\"server_name\":\"gobby-tasks\",\"tool_name\":\"get_task\",\"arguments\":{\"task_id\":\"#201\"}}"
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "item_completed",
+            "item": {
+              "type": "McpToolCall",
+              "server": "gobby",
+              "tool": "call_tool",
+              "arguments": {
+                "server_name": "gobby-tasks",
+                "tool_name": "get_task",
+                "arguments": {
+                  "task_id": "#201"
+                }
+              },
+              "status": "completed",
+              "result": {
+                "success": true
+              }
+            }
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "function_call",
+            "name": "Bash",
+            "call_id": "matching-bash",
+            "arguments": "{\"command\":\"git diff --name-only\"}"
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "function_call_output",
+            "call_id": "matching-bash",
+            "output": "previous output"
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "item_completed",
+            "item": {
+              "type": "CommandExecution",
+              "command": [
+                "git",
+                "diff",
+                "--name-only"
+              ],
+              "exit_code": 0,
+              "stdout": "replacement result"
+            }
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "function_call",
+            "name": "Bash",
+            "call_id": "commit-report",
+            "arguments": "{\"command\":\"git commit -m 'catalog example'\"}"
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "function_call_output",
+            "call_id": "commit-report",
+            "output": "[example b2c3d4e] catalog example\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\nSynthetic commit detail.\n"
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "item_completed",
+            "item": {
+              "type": "CommandExecution",
+              "command": [
+                "git",
+                "diff",
+                "--stat"
+              ],
+              "exit_code": 0,
+              "stdout": "one file"
+            }
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Decided to keep the example small."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "source": "droid",
+      "label": "message blocks",
+      "records": [
+        {
+          "type": "message",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Check a sample"
+              }
+            ]
+          }
+        },
+        {
+          "type": "message",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "droid-edit",
+                "name": "Edit",
+                "input": {
+                  "file_path": "src/droid-example.txt"
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "droid-commit",
+                "name": "Execute",
+                "input": {
+                  "command": "git commit -m 'check sample'"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "message",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "droid-edit",
+                "content": "edited sample",
+                "is_error": false
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "droid-commit",
+                "content": "[example d3e4f5a] check sample",
+                "is_error": false
+              }
+            ]
+          }
+        },
+        {
+          "type": "message",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Decided to check it in memory."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "source": "grok",
+      "label": "ACP updates",
+      "records": [
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "user_message_chunk",
+            "content": {
+              "type": "text",
+              "text": "Review a sample"
+            }
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "grok-edit",
+            "title": "Edit",
+            "rawInput": {
+              "file_path": "src/grok-example.txt"
+            }
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "grok-edit",
+            "status": "completed",
+            "content": [
+              {
+                "type": "content",
+                "content": {
+                  "type": "text",
+                  "text": "edited sample"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "grok-shell",
+            "title": "run_terminal_command",
+            "rawInput": {
+              "command": "printf sample"
+            }
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "grok-shell",
+            "status": "completed",
+            "content": [
+              {
+                "type": "content",
+                "content": {
+                  "type": "text",
+                  "text": "sample"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+              "type": "text",
+              "text": "Decided to keep the sample."
+            }
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "turn_completed",
+            "content": {
+              "type": "text",
+              "text": ""
+            }
+          }
+        }
+      ]
+    },
+    {
+      "source": "agy",
+      "label": "planner response",
+      "records": [
+        {
+          "source": "USER_EXPLICIT",
+          "type": "USER_INPUT",
+          "content": "Summarize a sample",
+          "created_at": "2026-01-02T03:04:05Z"
+        },
+        {
+          "source": "MODEL",
+          "type": "PLANNER_RESPONSE",
+          "content": "Decided to keep the heading.",
+          "created_at": "2026-01-02T03:04:05Z"
+        },
+        {
+          "source": "MODEL",
+          "type": "PLANNER_RESPONSE",
+          "step_index": 2,
+          "created_at": "2026-01-02T03:04:05Z",
+          "status": "DONE",
+          "tool_calls": [
+            {
+              "name": "replace_file_content",
+              "args": {
+                "TargetFile": "src/agy-example.txt"
+              }
+            },
+            {
+              "name": "run_command",
+              "args": {
+                "CommandLine": "printf sample",
+                "WaitMsBeforeAsync": 2000
+              }
+            }
+          ]
+        },
+        {
+          "source": "MODEL",
+          "type": "GENERIC",
+          "step_index": 3,
+          "created_at": "2026-01-02T03:04:05Z",
+          "status": "DONE",
+          "content": "edited sample"
+        },
+        {
+          "source": "MODEL",
+          "type": "GENERIC",
+          "step_index": 4,
+          "created_at": "2026-01-02T03:04:05Z",
+          "status": "DONE",
+          "content": "sample"
+        }
+      ]
+    }
+  ],
+  "sections_by_rule": [
+    {
+      "source": "claude",
+      "label": "clear, orphan result and injected blocks",
+      "records": [
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Old conversation"
+          }
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "<command-name>/clear</command-name>\n<command-message>clear</command-message>"
+          }
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Between clears"
+          }
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "<command-name>/clear</command-name>\n<command-message>clear</command-message>"
+          }
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "missing",
+                "content": "orphan marker",
+                "is_error": false
+              },
+              {
+                "type": "text",
+                "text": "Before\n<!-- gobby:injected-context:begin -->\nDROP paired\n<!-- gobby:injected-context:end -->\nAfter"
+              }
+            ]
+          }
+        },
+        {
+          "type": "progress",
+          "timestamp": "2026-01-02T03:04:05Z"
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": "DROP prior text\n<!-- gobby:injected-context:end -->\nText after the end marker"
+          }
+        },
+        {
+          "type": "user",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": "Text before the begin marker\n<!-- gobby:injected-context:begin -->\nDROP trailing text"
+          }
+        },
+        {
+          "type": "assistant",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": "### Previous Session Context\n\n*Injected by Gobby for the sample*\nDROP legacy block\n\n### Turn 4\nKeep this heading"
+          }
+        }
+      ]
+    },
+    {
+      "source": "codex",
+      "label": "instruction dump",
+      "records": [
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "message",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Synthetic setup"
+              }
+            ]
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<user_instructions>synthetic dump</user_instructions>"
+              }
+            ]
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Current Codex goal"
+              }
+            ]
+          }
+        },
+        {
+          "type": "response_item",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "payload": {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Current Codex reply"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "source": "droid",
+      "label": "Droid sections",
+      "records": [
+        {
+          "type": "message",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Check a sample"
+              }
+            ]
+          }
+        },
+        {
+          "type": "message",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "section-edit",
+                "name": "Edit",
+                "input": {
+                  "file_path": "src/droid-example.txt"
+                }
+              },
+              {
+                "type": "tool_use",
+                "id": "section-commit",
+                "name": "Execute",
+                "input": {
+                  "command": "git commit -m 'check sample'"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "type": "message",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "section-edit",
+                "content": "edited sample",
+                "is_error": false
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "section-commit",
+                "content": "[example d3e4f5a] check sample",
+                "is_error": false
+              }
+            ]
+          }
+        },
+        {
+          "type": "message",
+          "timestamp": "2026-01-02T03:04:05Z",
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Decided to check it in memory."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "source": "grok",
+      "label": "Grok sections",
+      "records": [
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "user_message_chunk",
+            "content": {
+              "type": "text",
+              "text": "Review a sample"
+            }
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+              "type": "text",
+              "text": "Decided to keep the sample."
+            }
+          }
+        },
+        {
+          "timestamp": "2026-01-02T03:04:05Z",
+          "update": {
+            "sessionUpdate": "turn_completed",
+            "content": {
+              "type": "text",
+              "text": ""
+            }
+          }
+        }
+      ]
+    },
+    {
+      "source": "agy",
+      "label": "AGY sections",
+      "records": [
+        {
+          "source": "USER_EXPLICIT",
+          "type": "USER_INPUT",
+          "content": "Summarize a sample",
+          "created_at": "2026-01-02T03:04:05Z"
+        },
+        {
+          "source": "MODEL",
+          "type": "PLANNER_RESPONSE",
+          "content": "Decided to keep the heading.",
+          "created_at": "2026-01-02T03:04:05Z"
+        }
+      ]
+    },
+    {
+      "source": "claude",
+      "label": "80-turn cap and numbering",
+      "records": [
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 1"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 2"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 3"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 4"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 5"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 6"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 7"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 8"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 9"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 10"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 11"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 12"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 13"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 14"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 15"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 16"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 17"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 18"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 19"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 20"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 21"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 22"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 23"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 24"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 25"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 26"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 27"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 28"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 29"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 30"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 31"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 32"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 33"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 34"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 35"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 36"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 37"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 38"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 39"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 40"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 41"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 42"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 43"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 44"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 45"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 46"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 47"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 48"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 49"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 50"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 51"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 52"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 53"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 54"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 55"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 56"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 57"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 58"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 59"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 60"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 61"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 62"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 63"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 64"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 65"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 66"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 67"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 68"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 69"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 70"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 71"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 72"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 73"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 74"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 75"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 76"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 77"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 78"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 79"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 80"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "Sample turn 81"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "Sample turn 82"
+          }
+        }
+      ]
+    },
+    {
+      "source": "claude",
+      "label": "24,000-character cap",
+      "records": [
+        {
+          "message": {
+            "role": "assistant",
+            "content": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxé🧪yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "second turn"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "third turn"
+          }
+        },
+        {
+          "message": {
+            "role": "user",
+            "content": "fourth turn"
+          }
+        },
+        {
+          "message": {
+            "role": "assistant",
+            "content": "fifth turn"
+          }
+        }
+      ]
+    }
+  ],
+  "turn_formats": [
+    [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          "Synthetic text",
+          {
+            "ok": true
+          },
+          null
+        ]
+      },
+      {
+        "type": "init",
+        "content": "skip"
+      },
+      {
+        "type": "tool_use",
+        "tool_name": "Read",
+        "parameters": {
+          "path": "src/example.txt",
+          "enabled": false
+        }
+      },
+      {
+        "type": "tool_result",
+        "tool_name": "Read",
+        "output": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      {
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "thinking",
+              "thinking": "Inspect the sample"
+            },
+            {
+              "type": "text",
+              "text": "Sample text"
+            },
+            {
+              "type": "tool_use",
+              "id": "read",
+              "name": "Read",
+              "input": {}
+            },
+            {
+              "type": "tool_result",
+              "tool_use_id": "read",
+              "content": "Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+              "is_error": false
+            }
+          ]
+        }
+      },
+      {
+        "type": "result",
+        "content": "skip"
+      },
+      {
+        "type": "message",
+        "role": "model",
+        "content": {
+          "count": 3
+        }
+      },
+      {
+        "type": "other",
+        "content": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+      },
+      {
+        "type": "tool_result",
+        "tool_name": "Shell",
+        "output": "PASSED pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+      },
+      {
+        "type": "tool_result",
+        "tool_name": "Shell",
+        "output": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqError after the cutoff"
+      }
+    ]
+  ],
+  "structured": [
+    {
+      "active_gobby_task": {
+        "id": "101",
+        "title": "Example report",
+        "status": "claimed"
+      },
+      "task_progress": [
+        {
+          "id": "101",
+          "action": "claim_task",
+          "title": "Example report 1"
+        },
+        {
+          "id": "102",
+          "action": "claim_task",
+          "title": "Example report 2"
+        },
+        {
+          "id": "103",
+          "action": "claim_task",
+          "title": "Example report 3"
+        },
+        {
+          "id": "104",
+          "action": "claim_task",
+          "title": "Example report 4"
+        },
+        {
+          "id": "105",
+          "action": "claim_task",
+          "title": "Example report 5"
+        },
+        {
+          "id": "106",
+          "action": "claim_task",
+          "title": "Example report 6"
+        },
+        {
+          "id": "107",
+          "action": "claim_task",
+          "title": "Example report 7"
+        },
+        {
+          "id": "108",
+          "action": "claim_task",
+          "title": "Example report 8"
+        },
+        {
+          "id": "109",
+          "action": "claim_task",
+          "title": "Example report 9"
+        },
+        {
+          "id": "110",
+          "action": "claim_task",
+          "title": "Example report 10"
+        },
+        {
+          "id": "111",
+          "action": "claim_task",
+          "title": "Example report 11"
+        },
+        {
+          "id": "112",
+          "action": "claim_task",
+          "title": "Example report 12"
+        },
+        {
+          "id": "113",
+          "action": "claim_task",
+          "title": "Example report 13"
+        },
+        {
+          "id": "114",
+          "action": "claim_task",
+          "title": "Example report 14"
+        },
+        {
+          "id": "115",
+          "action": "claim_task",
+          "title": "Example report 15"
+        },
+        {
+          "id": "116",
+          "action": "claim_task",
+          "title": "Example report 16"
+        },
+        {
+          "id": "117",
+          "action": "claim_task",
+          "title": "Example report 17"
+        }
+      ],
+      "files_modified": [
+        "src/example.txt"
+      ],
+      "git_commits": [
+        {
+          "hash": "abcd500ff",
+          "message": "Write example 1"
+        },
+        {
+          "hash": "abcd501ff",
+          "message": "Write example 2"
+        },
+        {
+          "hash": "abcd502ff",
+          "message": "Write example 3"
+        },
+        {
+          "hash": "abcd503ff",
+          "message": "Write example 4"
+        },
+        {
+          "hash": "abcd504ff",
+          "message": "Write example 5"
+        },
+        {
+          "hash": "abcd505ff",
+          "message": "Write example 6"
+        },
+        {
+          "hash": "abcd506ff",
+          "message": "Write example 7"
+        },
+        {
+          "hash": "abcd507ff",
+          "message": "Write example 8"
+        },
+        {
+          "hash": "abcd508ff",
+          "message": "Write example 9"
+        },
+        {
+          "hash": "abcd509ff",
+          "message": "Write example 10"
+        },
+        {
+          "hash": "abcd510ff",
+          "message": "Write example 11"
+        },
+        {
+          "hash": "abcd511ff",
+          "message": "Write example 12"
+        }
+      ],
+      "git_status": " M src/example.txt",
+      "initial_goal": "Summarize a synthetic report. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. Review the sample details. ",
+      "recent_activity": [
+        "Read example 1",
+        "Read example 2",
+        "Read example 3",
+        "Read example 4",
+        "Read example 5",
+        "Read example 6",
+        "Read example 7",
+        "Read example 8",
+        "Read example 9",
+        "Read example 10",
+        "Read example 11",
+        "Read example 12"
+      ],
+      "key_decisions": [
+        "Decided to retain summaries."
+      ],
+      "unresolved_errors": [
+        {
+          "tool": "Read",
+          "target_key": "src/example.txt",
+          "error": "Synthetic failure: ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé end-of-preview",
+          "first_at": "2026-01-02T03:04:05Z",
+          "last_at": "2026-01-02T03:04:05Z",
+          "count": 2
+        }
+      ],
+      "active_worktree": {
+        "name": "synthetic"
+      }
+    },
+    {}
+  ],
+  "errors": [
+    [
+      {
+        "tool": "Read",
+        "target_key": "src/example.txt",
+        "error": "Synthetic failure: ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé end-of-preview",
+        "first_at": "2026-01-02T03:04:05Z",
+        "last_at": "2026-01-02T03:04:05Z",
+        "count": 2
+      },
+      {
+        "tool": "Malformed fixture",
+        "error": "DROP missing fields"
+      }
+    ],
+    [
+      {
+        "tool": "Malformed fixture"
+      }
+    ]
+  ],
+  "prompts": [
+    {
+      "template": ""
+    },
+    {
+      "template": "mode={{\tmode \t}}; unknown={{ missing }}; literal={mode}\r\nnext\r\n",
+      "context": {
+        "mode": "review"
+      }
+    },
+    {
+      "template": "{{name}}\n\n",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{transcript_summary}|{last_messages}|{none_value}|{list_value}|{dict_value}",
+      "context": {
+        "transcript_summary": null,
+        "last_messages": [
+          "message"
+        ],
+        "none_value": null,
+        "list_value": [
+          true,
+          "sample"
+        ],
+        "dict_value": {
+          "a": 1
+        },
+        "turns": [
+          "drop"
+        ],
+        "session": {
+          "id": "drop"
+        }
+      }
+    },
+    {
+      "template": "{transcript_summary}|{git_status}|{file_changes}|{git_diff_summary}|{structured_context}|{claimed_tasks}|{session_memories}|{first_digest_turn}|{recent_digest_turns}|{session_tasks}|{todo_list}|{previous_summary}|{mode}|{last_messages}"
+    },
+    {
+      "template": "{{ turns }}|{{ session }}",
+      "context": {
+        "turns": [
+          "drop"
+        ],
+        "session": {
+          "id": "drop"
+        }
+      }
+    },
+    {
+      "template": "{turns}",
+      "context": {
+        "turns": [
+          "drop"
+        ]
+      }
+    },
+    {
+      "template": "{session}",
+      "context": {
+        "session": {
+          "id": "drop"
+        }
+      }
+    },
+    {
+      "template": "{literal name}",
+      "context": {
+        "literal name": "kept"
+      }
+    },
+    {
+      "template": "{missing name}"
+    },
+    {
+      "template": "{}"
+    },
+    {
+      "template": "{0}"
+    },
+    {
+      "template": "{a.b}",
+      "context": {
+        "a": [
+          "first",
+          "second"
+        ]
+      }
+    },
+    {
+      "template": "{a[0]}",
+      "context": {
+        "a": [
+          "first",
+          "second"
+        ]
+      }
+    },
+    {
+      "template": "{a!r}",
+      "context": {
+        "a": "line\nbreak"
+      }
+    },
+    {
+      "template": "{a:>5}",
+      "context": {
+        "a": "x"
+      }
+    },
+    {
+      "template": "{"
+    },
+    {
+      "template": "}"
+    },
+    {
+      "template": "before {name"
+    },
+    {
+      "template": "close }}"
+    },
+    {
+      "template": "{unknown} {a!r}",
+      "context": {
+        "a": "x"
+      }
+    },
+    {
+      "template": "{a!r} {unknown}",
+      "context": {
+        "a": "x"
+      }
+    },
+    {
+      "template": "{{ name|upper }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ name.attr }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ name() }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ name[0] }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ 7 }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ \"word\" }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{% if name %}yes{% endif %}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{# comment #}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{- name }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ name -}}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ name",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ true }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ false }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ none }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ True }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ False }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ None }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ and }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ or }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ not }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ in }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ is }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ if }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ else }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ self }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ range }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ dict }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ lipsum }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ cycler }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ joiner }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ namespace }}",
+      "context": {
+        "name": "sample"
+      }
+    },
+    {
+      "template": "{{ payload }}",
+      "context": {
+        "payload": "literal {{ mode }} and {mode}",
+        "mode": "must not substitute"
+      }
+    },
+    {
+      "template": "{payload}",
+      "context": {
+        "payload": "literal {{ mode }} and {mode}",
+        "mode": "must not substitute"
+      }
+    }
+  ],
+  "hashes": [
+    {
+      "prompt_template": "Résumé {{ name }}",
+      "summary_context": {
+        "zeta": "café 🧪",
+        "session_source": null,
+        "alpha": {
+          "last": true,
+          "first": "é"
+        }
+      },
+      "last_assistant_content": "Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. Prefix discarded by the tail. <!-- gobby:injected-context:begin -->\nHidden text inside the marker pair. Hidden text inside the marker pair. Hidden text inside the marker pair. Hidden text inside the marker pair. Hidden text inside the marker pair. Hidden text inside the marker pair. Hidden text inside the marker pair. Hidden text inside the marker pair. Hidden text inside the marker pair. Hidden text inside the marker pair. \n<!-- gobby:injected-context:end -->\nVisible trailing café 🧪."
+    },
+    {
+      "prompt_template": "Résumé {{ name }}",
+      "summary_context": {
+        "zeta": "café 🧪",
+        "session_source": null,
+        "alpha": {
+          "last": true,
+          "first": "é"
+        }
+      },
+      "last_assistant_content": null
+    },
+    {
+      "prompt_template": "Résumé {{ name }}",
+      "summary_context": {
+        "zeta": "café 🧪",
+        "session_source": null,
+        "alpha": {
+          "last": true,
+          "first": "é"
+        }
+      },
+      "last_assistant_content": " \t\n "
+    }
+  ]
+}

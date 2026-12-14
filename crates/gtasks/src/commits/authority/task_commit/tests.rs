@@ -450,3 +450,59 @@ fn unlink_refuses_landed_or_unproven_commits_and_a_blank_reason() -> Result<()> 
         Ok(())
     })
 }
+
+#[test]
+fn the_unlink_tool_carries_the_verified_session_into_storage() -> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, feature, .. } = commits(&fx)?;
+        claim(&fx.client, ROOT, CALLER).await?;
+        fx.client
+            .execute(
+                "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([&feature])],
+            )
+            .await?;
+        let ctx = fx.tool(Some(session_caller(CALLER, PROJECT)), CALLER);
+        let request = crate::commits::UnlinkCommitRequest {
+            task_id: "#1",
+            commit_sha: &feature,
+            reason: " split ",
+            project_path: None,
+            machine_id: MACHINE,
+        };
+        let result = crate::commits::service::unlink_task_commit_with(
+            &fx.pool,
+            &ctx,
+            &request,
+            &repo.backend(),
+        )
+        .await?;
+        assert_eq!(
+            result,
+            json!({"task_id": ROOT, "commits": [], "unlinked": &feature})
+        );
+        let stored: Option<serde_json::Value> = fx
+            .client
+            .query_one(
+                "SELECT commits FROM tasks WHERE id = $1::text::uuid",
+                &[&ROOT],
+            )
+            .await?
+            .try_get(0)?;
+        assert_eq!(stored, None);
+        let row = fx
+            .client
+            .query_one(
+                "SELECT reason, by_actor FROM task_lifecycle_events
+                 WHERE task_id = $1::text::uuid AND to_state = 'commit:unlinked'",
+                &[&ROOT],
+            )
+            .await?;
+        assert_eq!(
+            row.try_get::<_, String>(0)?,
+            format!("Unlinked {feature}: split")
+        );
+        assert_eq!(row.try_get::<_, &str>(1)?, CALLER);
+        Ok(())
+    })
+}

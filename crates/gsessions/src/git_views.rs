@@ -222,16 +222,26 @@ async fn is_dir(path: &Path) -> bool {
 /// Stripped stdout of one Git command in the workspace, or Python's failure text.
 async fn git(workspace: &Workspace, args: &[&str]) -> Result<String, String> {
     let request = GitRequest::new(&workspace.directory, args, CHANGES_TIMEOUT);
-    let (stderr, status) = match DaemonGit::new().run(request).await {
+    git_output(DaemonGit::new().run(request).await)
+        .map(|stdout| py_strip(&stdout).to_owned())
+        .map_err(|detail| format!("Git command failed: {detail}"))
+}
+
+/// What Git printed, or why it failed.
+pub(crate) fn git_output(outcome: GitOutcome) -> Result<String, String> {
+    let (stderr, status) = match outcome {
         GitOutcome::Exited {
             code: 0, stdout, ..
-        } => return Ok(stripped(&stdout)),
+        } => return Ok(String::from_utf8_lossy(&stdout).into_owned()),
         GitOutcome::Exited { stderr, .. } => (stripped(&stderr), "failed"),
         GitOutcome::SpawnFailed(failure) => (failure.to_string(), "failed"),
         GitOutcome::TimedOut { stderr, .. } => (stripped(stderr.as_bytes()), "timeout"),
     };
-    let detail = if stderr.is_empty() { status } else { &stderr };
-    Err(format!("Git command failed: {detail}"))
+    Err(if stderr.is_empty() {
+        status.to_owned()
+    } else {
+        stderr
+    })
 }
 
 fn stripped(output: &[u8]) -> String {
@@ -410,7 +420,7 @@ fn resolve_inside(directory: &Path, path: &Path) -> Option<PathBuf> {
 /// POSIX `realpath`: each component resolves before a following `..` pops, and a
 /// missing one is kept as written so that `..` pops it too.
 #[cfg(not(windows))]
-fn resolve_from(base: PathBuf, path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_from(base: PathBuf, path: &Path) -> Option<PathBuf> {
     /// Links that resolve to nothing are followed by hand, this many deep.
     const MAX_LINKS: u8 = 40;
 
@@ -443,7 +453,7 @@ fn resolve_from(base: PathBuf, path: &Path) -> Option<PathBuf> {
 /// resolves. A path on another drive or share is refused, and a rooted or
 /// drive-relative one stays on the directory's volume.
 #[cfg(windows)]
-fn resolve_from(base: PathBuf, path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_from(base: PathBuf, path: &Path) -> Option<PathBuf> {
     use std::path::Prefix;
 
     fn volume(prefix: Prefix<'_>) -> Option<String> {

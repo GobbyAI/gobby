@@ -1,10 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use chrono::DateTime;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -21,6 +20,11 @@ use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::json;
 use uuid::Uuid;
+
+#[path = "support/git.rs"]
+mod git_support;
+
+use git_support::git;
 
 const PROJECT: Uuid = Uuid::from_u128(0x10000000_0000_0000_0000_000000000001);
 const AWAY_PROJECT: Uuid = Uuid::from_u128(0x10000000_0000_0000_0000_000000000002);
@@ -132,41 +136,6 @@ INSERT INTO sessions (id, external_id, source, project_id, machine_id, seq_num, 
     drop(pool);
     db.teardown()?;
     result
-}
-
-fn git(dir: &Path, args: &[&str], date: Option<&str>) -> Result<String> {
-    let mut command = Command::new("git");
-    command
-        .env_clear()
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "")
-        .args([
-            "-c",
-            "user.name=Session Fixture",
-            "-c",
-            "user.email=session@example.test",
-            "-c",
-            "commit.gpgSign=false",
-        ])
-        .args(args);
-    for name in ["PATH", "SystemRoot"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    if let Some(date) = date {
-        command
-            .env("GIT_AUTHOR_DATE", date)
-            .env("GIT_COMMITTER_DATE", date);
-    }
-    let output = command.output()?;
-    ensure!(
-        output.status.success(),
-        "fixture Git command failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
 }
 
 fn window() -> CommitWindow {
