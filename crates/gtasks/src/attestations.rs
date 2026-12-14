@@ -1,7 +1,7 @@
 //! Storage for task evidence. Admission and tool registration are separate from persistence.
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 
@@ -11,6 +11,19 @@ struct AttestationRow<'a> {
     session_id: &'a str,
     body: Value,
     recorded_at: DateTime<Utc>,
+}
+
+impl AttestationRow<'_> {
+    fn prepare_body(
+        &mut self,
+        submission: Map<String, Value>,
+        _sequence: i64,
+        _agent_definition: &str,
+        _agent_definition_hash: &str,
+        _agent_capabilities: &[String],
+    ) {
+        self.body = Value::Object(submission);
+    }
 }
 
 /// Persist the prepared record in the caller's task transaction.
@@ -36,7 +49,7 @@ async fn persist_attestation(
 mod tests {
     use anyhow::Result;
     use chrono::{DateTime, SecondsFormat, Utc};
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
     use uuid::Uuid;
 
     use super::{AttestationRow, persist_attestation};
@@ -70,6 +83,41 @@ mod tests {
                 "created_at": recorded_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             }),
         })
+    }
+
+    #[test]
+    fn attestation_body_matches_python_record_fields() -> Result<()> {
+        let mut record = attestation()?;
+        let submission: Map<String, Value> = serde_json::from_value(json!({
+            "kind": "evidence-kind",
+            "result": "evidence-result",
+            "summary": "Stored evidence fixture",
+            "evidence": {"checked": true},
+            "reference": null,
+            "supersedes_id": null,
+            "idempotency_key": null,
+        }))?;
+        let expected = record.body.to_string();
+        record.prepare_body(submission, 1, "fixture-author", "fixture-digest", &[]);
+        assert_eq!(record.body.to_string(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn attestation_body_preserves_python_microsecond_precision() -> Result<()> {
+        let mut record = attestation()?;
+        record.recorded_at = "2026-02-01T12:00:00.123Z".parse()?;
+        record.prepare_body(
+            Map::new(),
+            2,
+            "fixture-author",
+            "fixture-digest",
+            &["read".to_owned()],
+        );
+        assert_eq!(record.body["created_at"], "2026-02-01T12:00:00.123000Z");
+        assert_eq!(record.body["sequence"], 2);
+        assert_eq!(record.body["agent_capabilities"], json!(["read"]));
+        Ok(())
     }
 
     #[test]
