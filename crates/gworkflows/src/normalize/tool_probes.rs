@@ -294,7 +294,7 @@ fn call_tool_entry(
             Ok(Value::Object(data.clone()))
         }
         "gobby.hooks.code_navigation_recovery.annotate_navigation_outcome" => {
-            annotate_navigation_outcome(&mut data);
+            annotate_navigation_outcome(reads, &mut data);
             Ok(Value::Null)
         }
         "gobby.hooks.tool_outcomes.classify_raw_tool_result" => {

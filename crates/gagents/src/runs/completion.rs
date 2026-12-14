@@ -5,6 +5,7 @@
 
 use gobby_core::json::quote;
 use gobby_core::route_family::BoxFut;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// The structured exit result, as `build_agent_exit_notification` in
@@ -21,6 +22,29 @@ pub struct ComposedResult {
     pub signoff_message: Option<String>,
     /// The stored error, when another writer ended the run first and not as a success.
     pub error: Option<String>,
+}
+
+impl ComposedResult {
+    /// The JSON object Python's waiters get, where an unset optional field has no key.
+    pub(crate) fn to_value(&self) -> Value {
+        let mut value = json!({
+            "status": self.status,
+            "run_id": self.run_id.to_string(),
+            "dirty_paths": self.dirty_paths,
+        });
+        for (key, text) in [
+            ("terminal_reason", &self.terminal_reason),
+            ("incomplete_step", &self.incomplete_step),
+            ("remediation", &self.remediation),
+            ("signoff_message", &self.signoff_message),
+            ("error", &self.error),
+        ] {
+            if let Some(text) = text {
+                value[key] = json!(text);
+            }
+        }
+        value
+    }
 }
 
 /// What the ending agent's session and worktree say about its exit.

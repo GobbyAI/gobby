@@ -1,3 +1,5 @@
+use serde_json::{Map, Value as Json};
+
 use crate::condition::helpers::{bind, paths::field};
 use crate::condition::value::{Value, require_hashable, truthy};
 use crate::condition::{Args, HelperError};
@@ -20,6 +22,23 @@ const DISCOVERY_TOOLS: &[&str] = &[
 pub(super) fn schema_lease_key(args: &Args) -> Result<Value, HelperError> {
     let [tool_input] = bind(args, &["tool_input"])?;
     Ok(Value::Str(lease_key(&tool_input).into()))
+}
+
+pub(crate) fn is_tool_unlocked(
+    variables: &Map<String, Json>,
+    args: &Args,
+) -> Result<Value, HelperError> {
+    let [tool_input] = bind(args, &["ti"])?;
+    let Some(Json::Array(unlocked)) = variables.get("unlocked_tools") else {
+        return Ok(Value::Bool(false));
+    };
+    let key = lease_key(&tool_input);
+    Ok(Value::Bool(
+        !key.is_empty()
+            && unlocked
+                .iter()
+                .any(|entry| entry.as_str() == Some(key.as_str())),
+    ))
 }
 
 pub(super) fn is_argumentless_proxy_tool(args: &Args) -> Result<Value, HelperError> {

@@ -3,6 +3,7 @@ import type { ChatAttachment, ChatMessage } from "../../types/chat";
 import { cn } from "../../lib/utils";
 import { extractImageSrc } from "../../lib/imageSources";
 import {
+  CHAT_ATTACHMENT_API_PATH,
   formatAttachmentSize,
   normalizeAttachmentUrl,
 } from "../../lib/chatAttachments";
@@ -34,7 +35,11 @@ function safeAttachmentHref(contentUrl: string): string | null {
     const parsed = new URL(contentUrl, origin);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
       return null;
-    if (!parsed.pathname.startsWith("/api/chat/attachments/")) return null;
+    if (
+      !parsed.pathname.startsWith(`${CHAT_ATTACHMENT_API_PATH}/`) &&
+      !parsed.pathname.startsWith("/api/chat/attachments/")
+    )
+      return null;
     if (parsed.origin === origin && contentUrl.startsWith("/")) {
       return `${parsed.pathname}${parsed.search}${parsed.hash}`;
     }

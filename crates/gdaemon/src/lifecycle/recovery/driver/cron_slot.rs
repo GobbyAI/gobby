@@ -13,6 +13,7 @@ use serde_json::json;
 use super::{OrderState, Ran, RecoveryDriver, WRONG_OUTPUT, undecodable};
 use crate::admin_lifecycle::bindings::RUNS_WAIT;
 use crate::cron_runtime::CronLease;
+use crate::lifecycle::ownership::OwnerSelection;
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::cron::{
     CRON_RECONCILE_MALFORMED, CRON_RECONCILE_OP, HeldRun, decode_cron_output,
@@ -132,7 +133,9 @@ impl RecoveryDriver {
             self.progress.publish(order.n, slot);
             return Ok(());
         }
-        if let Some(lease) = self.cron_lease() {
+        if matches!(self.owner_for(slot), OwnerSelection::Legacy)
+            && let Some(lease) = self.cron_lease()
+        {
             match lease.recover().await {
                 Ok(report) => {
                     self.record_cron_held(
