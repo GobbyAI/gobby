@@ -194,15 +194,21 @@ impl<'a> HookRuleTaskQueries<'a> {
 
 /// Evaluate the dormant hook pass with the daemon's task-query boundary.
 pub async fn evaluate_hook_task_pass<S: CompiledRuleSource, B: NodeCheckoutBackend + Send>(
-    _pool: &Pool,
+    pool: &Pool,
     driver: &PassDriver,
     source: &S,
     input: &PassInput<'_>,
     reads: &mut CheckoutReads<'_, B>,
     session_queries: Option<&mut (dyn HelperQueries + Send)>,
 ) -> Result<PassOutcome, PassError> {
+    let mut task_queries = input
+        .project_id
+        .map(|project| HookRuleTaskQueries::new(pool, ProjectScope::Confined(project)));
+    let task_queries = task_queries
+        .as_mut()
+        .map(|queries| queries as &mut (dyn TaskQueries + Send));
     driver
-        .evaluate(source, input, reads, session_queries, None)
+        .evaluate(source, input, reads, session_queries, task_queries)
         .await
 }
 
