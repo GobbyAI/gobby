@@ -1,6 +1,66 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io;
+use std::process::{ExitStatus, Stdio};
+
+pub(super) const FIXTURE_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) async fn wait_for_fixture_exit(
+    child: &mut Child,
+    deadline: Duration,
+) -> io::Result<ExitStatus> {
+    match timeout(deadline, child.wait()).await {
+        Ok(status) => status,
+        Err(_) => {
+            kill_and_reap_fixture(child).await?;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "fixture child did not exit before the deadline",
+            ))
+        }
+    }
+}
+
+pub(super) async fn kill_and_reap_fixture(child: &mut Child) -> io::Result<()> {
+    timeout(FIXTURE_EXIT_TIMEOUT, child.kill())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "fixture child did not reap after kill",
+            )
+        })?
+}
+
+#[tokio::test]
+async fn fixture_exit_deadline_reaps_the_waited_child() {
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn blocked fixture");
+    // Keep the write end open independently of Child::wait, which closes stdin.
+    let _stdin = child.stdin.take().expect("fixture stdin");
+    let result = timeout(
+        FIXTURE_EXIT_TIMEOUT,
+        wait_for_fixture_exit(&mut child, Duration::ZERO),
+    )
+    .await;
+    let reaped = child.id().is_none();
+    if !reaped {
+        kill_and_reap_fixture(&mut child)
+            .await
+            .expect("reap fixture after the watchdog");
+    }
+
+    let error_kind = result.ok().and_then(Result::err).map(|error| error.kind());
+    assert_eq!(error_kind, Some(io::ErrorKind::TimedOut));
+    assert!(
+        reaped,
+        "the deadline wait reaps its fixture before returning"
+    );
+}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -21,19 +81,22 @@ async fn host_command_inherits_home_and_path() {
         socket_dir: root.path().join("sockets"),
         ..HostOptions::default()
     };
-    let output = host_command(
+    let stdout_path = root.path().join("stdout");
+    let mut child = host_command(
         &options,
-        tempfile::tempfile().expect("stdout"),
+        std::fs::File::create(&stdout_path).expect("stdout"),
         tempfile::tempfile().expect("stderr"),
     )
-    .stdout(std::process::Stdio::piped())
-    .output()
-    .await
-    .expect("execute host fixture");
+    .kill_on_drop(true)
+    .spawn()
+    .expect("spawn host fixture");
+    let status = wait_for_fixture_exit(&mut child, FIXTURE_EXIT_TIMEOUT)
+        .await
+        .expect("wait for host fixture");
 
-    assert!(output.status.success());
+    assert!(status.success());
     assert_eq!(
-        String::from_utf8(output.stdout).expect("host environment"),
+        std::fs::read_to_string(stdout_path).expect("host environment"),
         format!(
             "{}\n{}\n",
             std::env::var("HOME").expect("test HOME"),

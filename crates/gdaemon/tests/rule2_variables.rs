@@ -9,7 +9,7 @@ use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_templates::rule_digest::compute_definition_hash;
 use gobby_templates::sync::variables::EmbeddedVariableTemplate;
 use gobby_workflows::registry::variable_test_support::{
-    list_variable_definitions, restore_variable,
+    delete_variable, list_variable_definitions, restore_variable, toggle_variable,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -295,6 +295,150 @@ async fn variable_list_annotates_drift_after_visibility_filtering() -> Result<()
     let (status, body) = list().await;
     assert_eq!(status, 200);
     assert_eq!(body["variables"][0]["has_template_update"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn variable_toggle_pins_enabled_and_publishes_one_revision() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let id = seed(&fixture, NAME, None, &json!(47), "installed", false)
+        .await?
+        .to_string();
+    seed(&fixture, &id, None, &json!(22), "custom", false).await?;
+    seed(&fixture, NAME, Some(CLAIM), &json!(12), "custom", false).await?;
+    let tombstone = "synthetic_toggle_tombstone";
+    seed(&fixture, tombstone, None, &Value::Null, "custom", true).await?;
+    let mut expected = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    for (selector, enabled) in [(id.as_str(), false), (NAME, true)] {
+        let (status, body) = toggle_variable(&fixture.pool, selector).await;
+        assert_eq!(status, 200, "toggle by {selector}: {body}");
+        assert_eq!(body["status"], "success");
+        assert_eq!(body["variable"]["id"], id);
+        assert_eq!(body["variable"]["enabled"], enabled);
+
+        let actual = stored(&fixture).await?;
+        let updated = actual["rows"]
+            .as_array()
+            .context("stored rows")?
+            .iter()
+            .find(|row| row["id"] == id)
+            .context("toggled row")?;
+        let row = expected["rows"]
+            .as_array_mut()
+            .context("original rows")?
+            .iter_mut()
+            .find(|row| row["id"] == id)
+            .context("original row")?;
+        assert_ne!(updated["updated_at"], row["updated_at"]);
+        row["enabled"] = json!(enabled);
+        row["enabled_pinned"] = json!(true);
+        row["updated_at"] = updated["updated_at"].clone();
+        let revision = expected["revision"].as_i64().unwrap_or_default() + 1;
+        expected["revision"] = json!(revision);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            revisions.through_fence().await?,
+            [format!("variables:{revision}")]
+        );
+    }
+
+    for selector in [tombstone, "synthetic_missing_toggle"] {
+        let (status, body) = toggle_variable(&fixture.pool, selector).await;
+        assert_eq!(status, 404);
+        assert_eq!(
+            body,
+            json!({"detail": format!("Session variable default {selector} not found")})
+        );
+    }
+    assert_eq!(stored(&fixture).await?, expected);
+    assert!(revisions.through_fence().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn variable_delete_sets_tombstone_and_publishes_one_revision() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let id = seed(&fixture, NAME, None, &json!(29), "custom", false)
+        .await?
+        .to_string();
+    let uuid_target = seed(
+        &fixture,
+        "synthetic_delete_by_uuid",
+        None,
+        &json!(31),
+        "custom",
+        false,
+    )
+    .await?
+    .to_string();
+    let shadow = seed(&fixture, &uuid_target, None, &json!(33), "custom", false)
+        .await?
+        .to_string();
+    let mut expected = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+
+    for (selector, target) in [
+        (NAME, id.as_str()),
+        (uuid_target.as_str(), uuid_target.as_str()),
+    ] {
+        let (status, body) = delete_variable(&fixture.pool, selector).await;
+        assert_eq!(status, 200, "delete by {selector}: {body}");
+        assert_eq!(body, json!({"status": "success", "deleted": true}));
+
+        let actual = stored(&fixture).await?;
+        let deleted = actual["rows"]
+            .as_array()
+            .context("stored rows")?
+            .iter()
+            .find(|row| row["id"] == target)
+            .context("deleted row")?;
+        let row = expected["rows"]
+            .as_array_mut()
+            .context("original rows")?
+            .iter_mut()
+            .find(|row| row["id"] == target)
+            .context("original row")?;
+        assert!(deleted["deleted_at"].is_string());
+        assert_eq!(deleted["deleted_at"], deleted["updated_at"]);
+        assert_ne!(deleted["updated_at"], row["updated_at"]);
+        row["deleted_at"] = deleted["deleted_at"].clone();
+        row["updated_at"] = deleted["updated_at"].clone();
+        let revision = expected["revision"].as_i64().unwrap_or_default() + 1;
+        expected["revision"] = json!(revision);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            revisions.through_fence().await?,
+            [format!("variables:{revision}")]
+        );
+    }
+
+    let (status, body) =
+        list_variable_definitions(&fixture.pool, None, None, false, synthetic_template).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["variables"][0]["id"], shadow);
+    let (status, body) =
+        list_variable_definitions(&fixture.pool, None, None, true, synthetic_template).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["count"], 3);
+    let rows = body["variables"]
+        .as_array()
+        .context("listed variable rows")?;
+    for expected_id in [&id, &uuid_target, &shadow] {
+        assert!(rows.iter().any(|row| row["id"] == expected_id.as_str()));
+    }
+
+    for selector in [NAME, "synthetic_missing_delete"] {
+        let (status, body) = delete_variable(&fixture.pool, selector).await;
+        assert_eq!(status, 404);
+        assert_eq!(
+            body,
+            json!({"detail": format!("Session variable default {selector} not found")})
+        );
+    }
+    assert_eq!(stored(&fixture).await?, expected);
+    assert!(revisions.through_fence().await?.is_empty());
     Ok(())
 }
 
