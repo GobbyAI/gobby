@@ -283,7 +283,9 @@ async fn a_malformed_row_is_logged_without_its_stored_value() -> Result<()> {
         let family = family(&db.url, home.path())?;
         let logged = Logged::default();
         let installed = tracing::subscriber::set_default(logged.clone());
-        for route in ROUTES {
+        // `/api/config/effective` reads the same row and logs the same failure.
+        let routes: Vec<&str> = ROUTES.into_iter().chain(["effective"]).collect();
+        for route in routes.iter().copied() {
             let detail = if route == "tool-approvals/global" {
                 "Failed to load approval rules"
             } else {
@@ -299,7 +301,7 @@ async fn a_malformed_row_is_logged_without_its_stored_value() -> Result<()> {
             .filter(|event| event.contains("config active state read failed"))
             .count();
         let leaks = events.iter().filter(|event| event.contains(marker)).count();
-        assert_eq!((failures, leaks), (ROUTES.len(), 0));
+        assert_eq!((failures, leaks), (routes.len(), 0));
         Ok(())
     })
     .await
