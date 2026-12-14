@@ -199,7 +199,18 @@ fn tool_fields_and_outcomes_replay_equal() {
 }
 
 #[test]
-fn composed_tool_fields_use_d18_scope_verdicts() {
+fn composed_tool_fields_use_d18_cwd_scope_verdict() {
+    assert_composed_d18_scope_verdicts(&["known-bad-vector-b36c9397a142"], false);
+}
+
+#[test]
+fn composed_tool_fields_prove_uv_lock_scope_for_standalone_project() {
+    assert_composed_d18_scope_verdicts(&[UV_LOCK_VECTOR], true);
+}
+
+const UV_LOCK_VECTOR: &str = "known-bad-vector-4ceb0723b8f9";
+
+fn assert_composed_d18_scope_verdicts(ids: &[&str], standalone_project: bool) {
     const ENTRY: &str = "gobby.hooks.normalization.normalize_tool_fields";
     let run = require_tool_handler("tool_fields_and_outcomes");
     let oracle = crate::normalization_oracle();
@@ -217,8 +228,13 @@ fn composed_tool_fields_use_d18_scope_verdicts() {
     assert_eq!(vectors.len(), 3, "D18 rows for the composed facade");
 
     let mut mismatches = Vec::new();
-    for vector in vectors {
-        let id = vector["id"].as_str().expect("vector ID");
+    for id in ids.iter().copied() {
+        let vector = vectors
+            .iter()
+            .copied()
+            .find(|vector| vector["id"] == id)
+            .expect("D18 vector ID");
+
         let tags = vector["known_bad"].as_array().expect("D18 tags");
         assert_eq!(tags.len(), 1, "{id}");
         let row = registry_rows
@@ -232,15 +248,33 @@ fn composed_tool_fields_use_d18_scope_verdicts() {
             "{id}"
         );
         assert_eq!(vector["expect"][field], row["python_observed"], "{id}");
-        let correct = row["correct"].as_bool().expect("correct scope verdict");
-        assert_eq!(vector["known_bad_expect"][0]["correct"], correct, "{id}");
+        let registered = row["correct"].as_bool().expect("registered scope verdict");
+        assert_eq!(vector["known_bad_expect"][0]["correct"], registered, "{id}");
+        let (label, result) = if standalone_project {
+            // Supplemental case. The recorded Python and native fixture remains unchanged.
+            let mut proven = vector.clone();
+            proven["setup"]["files"]["pyproject.toml"] = json!(
+                r#"[project]
+name = "test-project"
+version = "0.1.0"
+"#
+            );
+            let result = run(&proven);
+            assert_eq!(
+                result["value"]["canonical_write_file_paths"],
+                json!(["{repo}/uv.lock"]),
+                "{id}: proven lock destination"
+            );
+            ("standalone project control", result)
+        } else {
+            ("recorded checkout", run(vector))
+        };
 
-        let result = run(vector);
         let mut control = vector.clone();
         control["input"]["args"][0]["tool_input"]["command"] = row["control"]["input"].clone();
         let checked_control = run(&control);
         for (label, data, expected) in [
-            ("D18", &result["value"], correct),
+            (label, &result["value"], registered),
             (
                 "control",
                 &checked_control["value"],
