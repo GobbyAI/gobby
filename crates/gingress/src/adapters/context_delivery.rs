@@ -1,15 +1,16 @@
 //! In-order context delivery with lossless paging and a continuation breadcrumb.
 
-use std::{borrow::Cow, collections::VecDeque, sync::OnceLock};
+use std::{borrow::Cow, collections::VecDeque};
+
+use gobby_core::config::context_delivery::{CONTINUATION_PREFIX, label_budget, page_room};
+pub use gobby_core::config::context_delivery::{
+    MAX_CONTEXT_LABEL_CHARS, minimum_additional_context_limit,
+};
 
 use super::degradation::{ContextError, ContextPiece};
 
 pub const ADDITIONAL_CONTEXT_LIMIT: usize = 9_950;
 pub const INLINE_CONTEXT_HEADROOM: usize = 450;
-pub const MAX_CONTEXT_LABEL_CHARS: usize = 200;
-const PAGE_NUMBER_DIGITS: usize = 6;
-const CONTINUATION_LABEL_BUDGET: usize = 400;
-const CONTINUATION_PREFIX: &str = "context continues on the next delivery: ";
 const SEPARATORS: &[&str] = &["\n\n", "\n", " "];
 
 impl ContextPiece {
@@ -31,27 +32,6 @@ impl ContextPiece {
             Cow::Owned(format!("[{}]\n{}", self.label(), self.body))
         }
     }
-}
-
-fn label_budget(limit: usize) -> usize {
-    (limit / 4).clamp(1, CONTINUATION_LABEL_BUDGET)
-}
-
-fn page_room(limit: usize) -> usize {
-    let reserve = CONTINUATION_PREFIX.len() + label_budget(limit) + " (+999999 more)".len();
-    limit.saturating_sub(reserve + "\n\n".len())
-}
-
-pub fn minimum_additional_context_limit() -> usize {
-    static MINIMUM: OnceLock<usize> = OnceLock::new();
-    *MINIMUM.get_or_init(|| {
-        let header = MAX_CONTEXT_LABEL_CHARS + 2 * PAGE_NUMBER_DIGITS + "[ (page /)]\n".len();
-        let mut limit = header + 1;
-        while page_room(limit) <= header {
-            limit += 1;
-        }
-        limit
-    })
 }
 
 fn continuation(queue: &VecDeque<ContextPiece>, skip: usize, limit: usize) -> String {

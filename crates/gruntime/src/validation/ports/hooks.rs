@@ -1,6 +1,6 @@
-//! `gobby.config.hooks.HookTimeoutConfig` validators, using the ingress context-limit floor.
+//! `gobby.config.hooks.HookTimeoutConfig` validators, using the shared context-limit floor.
 
-use gobby_ingress::adapters::context_delivery::{
+use gobby_core::config::context_delivery::{
     MAX_CONTEXT_LABEL_CHARS, minimum_additional_context_limit,
 };
 use num_bigint::BigInt;
