@@ -9,6 +9,7 @@ use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::raw_read::{TranscriptReference, TranscriptRoots};
 use gobby_sessions::variables::effective_agent_role;
 use gobby_tasks::detail::read_rule_task;
+use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
 use gobby_workflows::condition::HelperError;
 use gobby_workflows::condition::rule_queries::{
     AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord, SessionRole,
@@ -187,6 +188,31 @@ impl<'a> HookRuleTaskQueries<'a> {
 }
 
 impl TaskQueries for HookRuleTaskQueries<'_> {
+    fn task_id<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let ProjectScope::Confined(project) = self.scope else {
+                return Ok(None);
+            };
+            // Reject malformed UUID candidates before the owner resolver's SQL cast.
+            if !reference.contains('#')
+                && reference.split('-').count() == 5
+                && Uuid::parse_str(reference).is_err()
+            {
+                return Ok(None);
+            }
+            let client = self.pool.get().await.map_err(|_| HelperError::Seam)?;
+            let resolved = resolve_task_reference(&client, reference, &project.to_string())
+                .await
+                .map_err(|_| HelperError::Seam)?;
+            Ok(match resolved {
+                ScopedRefResolution::Found(id) => Some(id),
+                ScopedRefResolution::NotFound
+                | ScopedRefResolution::OutsideProject
+                | ScopedRefResolution::Ambiguous(_) => None,
+            })
+        })
+    }
+
     fn task<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
         Box::pin(async move {
             let project = match self.scope {

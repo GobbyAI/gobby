@@ -212,7 +212,7 @@ async fn require_owned(
         _ => None,
     };
     let Caller::DaemonOwned {
-        launcher: LauncherScope::Bound { user_id },
+        launcher: LauncherScope::Bound { user_id, .. },
         ..
     } = Caller::daemon_owned(Some(caller), agent_owner, None)
     else {

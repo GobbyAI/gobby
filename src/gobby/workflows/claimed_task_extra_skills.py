@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import psycopg
 
+from gobby.config.tasks import workflow_tdd_skill_default
 from gobby.skills.instruction_requirements import (
     instruction_is_loaded,
     parse_instruction_requirement,
@@ -30,7 +31,7 @@ CLAIMED_TASK_IS_SOURCE_WORK_VARIABLE = "claimed_task_is_source_work"
 # The claimed category is the whole signal: a docs or research claim owes nothing
 # here; configured write-admission rules still govern what it may write.
 SOURCE_WORK_CATEGORIES = frozenset({"code", "refactor", "test"})
-TDD_SKILL = "test-driven-development"
+TDD_SKILL = workflow_tdd_skill_default()
 
 
 def task_requires_tdd(

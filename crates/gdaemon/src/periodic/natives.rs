@@ -17,6 +17,7 @@ use crate::periodic::registry::{
 };
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
+use crate::sessions_jobs;
 
 /// Builds a native step from the lease's context.
 pub type Construct = fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>;
@@ -162,8 +163,8 @@ fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
 
 pub const LOOP_PROGRESS_CLEANUP: &str = "loop-progress-cleanup";
 
-/// The cut the loop list gives the cleanup step.
-const PROGRESS_CLEANUP_CUT: &str = "CP-WAVE2-CUT";
+/// The cut the loop list gives the cleanup step and the owned session expiry steps.
+const SESSIONS_CUT: &str = "CP-WAVE2-CUT";
 
 struct LoopProgressCleanup(Arc<Pool>);
 
@@ -201,10 +202,10 @@ fn progress_cleanup(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeSte
     Ok(Arc::new(LoopProgressCleanup(pool)))
 }
 
-/// Accepts only [`PROGRESS_CLEANUP_CUT`]. It adds no second switch: the sessions family's
-/// Native backend activates the cut.
-fn progress_cleanup_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
-    id == PROGRESS_CLEANUP_CUT
+/// Accepts only [`SESSIONS_CUT`]. It adds no second switch: the sessions family's Native
+/// backend activates the cut.
+fn sessions_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == SESSIONS_CUT
 }
 
 pub(super) const DEFINITION_PURGE: &str = "soft-deleted-definition-purge";
@@ -328,6 +329,13 @@ impl NativeStep for ChatAttachmentSweep {
     }
 }
 
+/// One owned session expiry step: hub-only, on the sessions cut, in the expiry cohort.
+const fn expiry(construct: Construct, step: &'static str) -> NativeEntry {
+    NativeEntry::existing("session-expire", step, Some("sessions"), true, construct)
+        .cut(SESSIONS_CUT, sessions_cut_active)
+        .cohort(sessions_jobs::EXPIRY_COHORT)
+}
+
 /// Every native step, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
@@ -346,7 +354,12 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         true,
         progress_cleanup,
     )
-    .cut(PROGRESS_CLEANUP_CUT, progress_cleanup_cut_active),
+    .cut(SESSIONS_CUT, sessions_cut_active),
+    expiry(sessions_jobs::idle_inactive, "idle-inactive-sessions"),
+    expiry(sessions_jobs::orphaned_handoffs, "expire-orphaned-handoffs"),
+    expiry(sessions_jobs::stale_sessions, "expire-stale-sessions"),
+    expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
+    expiry(sessions_jobs::prune_empty, "prune-empty-sessions"),
     NativeEntry::existing(
         "session-expire",
         DEFINITION_PURGE,

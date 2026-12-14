@@ -547,7 +547,7 @@ pub fn navigation_full_file_scope(input: &Value) -> Value {
 pub fn navigation_recovery_scope(input: &Value) -> Value {
     replay(input, default_local, |reads, query, _| {
         let mut data = query["event"].as_object().cloned().unwrap_or_default();
-        annotate_navigation_outcome(&mut data);
+        annotate_navigation_outcome(reads, &mut data);
         let field = |key: &str| data.get(key).cloned().unwrap_or_else(|| json!([]));
         let (attempts, verified, recovery) = (
             field("canonical_code_index_attempts"),
