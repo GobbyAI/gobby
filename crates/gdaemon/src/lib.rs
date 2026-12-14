@@ -14,6 +14,7 @@ pub mod heartbeat;
 pub mod hook_definition_reads;
 pub mod hook_fact_reads;
 pub mod hook_preparation;
+pub mod hook_preparation_composition;
 pub mod hook_preparation_reads;
 pub mod hook_resume_finalize;
 pub mod hook_rule_queries;
