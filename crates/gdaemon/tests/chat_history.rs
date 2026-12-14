@@ -445,6 +445,119 @@ async fn history_operator_delete_mutates_the_same_seeded_conversation() -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
+mod local_attachment_delete {
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::DirBuilderExt;
+
+    use super::*;
+
+    const PROJECT: &str = "ea47971f-2322-4894-a876-25d6cd9af602";
+    const ATTACHMENT_IDS: [&str; 2] = [CONVERSATION_ATTACHMENT, MESSAGE_ATTACHMENT];
+    const BYTES: &[u8] = b"attachment fixture";
+
+    async fn attachment_count(db: &Fixture) -> Result<i64> {
+        let row = db
+            .client
+            .query_one(
+                "SELECT count(*) FROM chat_attachments WHERE id IN ($1::text::uuid, $2::text::uuid)",
+                &[&ATTACHMENT_IDS[0], &ATTACHMENT_IDS[1]],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    async fn check_delete(namespace: AttachmentNamespace, directory: &str) -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        db.client.batch_execute(DELETE_SQL).await?;
+        db.client
+            .batch_execute(
+                "INSERT INTO users (id, email, name, password_hash)
+                 VALUES ('ea47971f-2322-4894-a876-25d6cd9af601', 'chat@example.test', 'Chat', 'fixture');
+                 INSERT INTO machines (id, owner_user_id)
+                 VALUES ('ea47971f-2322-4894-a876-25d6cd9af601', 'ea47971f-2322-4894-a876-25d6cd9af601');
+                 INSERT INTO projects (id, name)
+                 VALUES ('ea47971f-2322-4894-a876-25d6cd9af602', 'Chat');",
+            )
+            .await?;
+        let message: String = db
+            .client
+            .query_one(
+                "SELECT id::text FROM chat_messages WHERE conversation_id = $1 AND seq = 1",
+                &[&DELETE_KEY],
+            )
+            .await?
+            .get(0);
+        let files = tempfile::tempdir()?;
+        let root = files.path().join("files");
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let mut paths = Vec::new();
+        let size_bytes = i32::try_from(BYTES.len())?;
+        for (id, conversation, message_id) in [
+            (ATTACHMENT_IDS[0], Some(DELETE_KEY), None),
+            (ATTACHMENT_IDS[1], None, Some(message.as_str())),
+        ] {
+            let parent = format!("{directory}/{PROJECT}/{}/{id}", &id[..2]);
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root.join(&parent))?;
+            let locator = format!("{parent}/fixture.png");
+            let path = root.join(&locator);
+            fs::write(&path, BYTES)?;
+            db.client
+                .execute(
+                    "INSERT INTO chat_attachments (id, machine_id, project_id, conversation_id,
+                        message_id, filename, mime_type, size_bytes, local_path, bound_at, published)
+                     VALUES ($1::text::uuid, 'ea47971f-2322-4894-a876-25d6cd9af601', $2::text::uuid,
+                        $3, $4, 'fixture.png', 'image/png', $5, $6, now(), true)",
+                    &[&id, &PROJECT, &conversation, &message_id, &size_bytes, &locator],
+                )
+                .await?;
+            assert_eq!(fs::read(&path)?, BYTES);
+            paths.push(path);
+        }
+        assert_eq!(db.count(DELETE_KEY).await?, 2);
+        assert_eq!(attachment_count(&db).await?, 2);
+        let bootstrap = format!("datastore_mode: local\nfiles_home: {}\n", json!(root));
+        let harness = Harness::open_with_bootstrap(
+            Some(Arc::clone(&db.pool)),
+            namespace,
+            ConfinedHistory::default(),
+            None,
+            &bootstrap,
+        )
+        .await?;
+        assert_eq!(
+            harness.operator(Method::DELETE, DELETE_PATH).await?,
+            (StatusCode::OK, json!({"deleted": 2}))
+        );
+        assert_eq!(db.count(DELETE_KEY).await?, 0);
+        assert_eq!(db.count("corpus-chat-kept").await?, 1);
+        assert_eq!(attachment_count(&db).await?, 0, "attachment rows remain");
+        for path in paths {
+            assert!(
+                !path.try_exists()?,
+                "attachment remains at {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_delete_removes_rows_and_bytes_in_legacy_layout() -> Result<()> {
+        check_delete(AttachmentNamespace::Legacy, "_personal/attachments").await
+    }
+
+    #[tokio::test]
+    async fn history_delete_removes_rows_and_bytes_in_canonical_layout() -> Result<()> {
+        check_delete(AttachmentNamespace::Canonical, "attachments").await
+    }
+}
+
 #[tokio::test]
 async fn history_remote_datastore_proxies_delete_and_keeps_native_get() -> Result<()> {
     let Some(db) = Fixture::open().await? else {
