@@ -1,15 +1,67 @@
 use super::*;
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
+use crate::lifecycle::worker_ops::WorkerOps;
 use tokio::time::timeout;
 
-/// The first spawn's leader exits at once and leaves a group member that finishes its work 0.5 s
-/// later, as a pool's cleanup process outlives its parent briefly. A respawn idles until stopped.
-const LEADER_EXITS_FIRST: &str = r#"h="$GOBBY_HOME"
-if [ -e "$h/first" ]; then exec sleep 60; fi
-printf %s "$$" > "$h/first.tmp" && mv "$h/first.tmp" "$h/first"
-( sleep 0.5; : > "$h/finished" ) &
-exit 1
+/// After attachment, the first worker exits and leaves a group member that finishes 0.5 s later.
+/// A respawn serves until stopped.
+const MARKED_LEADER_EXITS_FIRST: &str = r#"
+import asyncio
+import os
+import subprocess
+
+import recovery_worker as worker
+
+async def exit_with_member(spawn):
+    if spawn != 1:
+        return
+    while not (worker.HOME / "exit-leader").exists():
+        await asyncio.sleep(worker.POLL_SECONDS)
+    subprocess.Popen(["/bin/sh", "-c", 'sleep 0.5; : > "$1"',
+                      "group-member", str(worker.HOME / "finished")])
+    first = worker.HOME / "first.tmp"
+    first.write_text(str(os.getpid()))
+    first.replace(worker.HOME / "first")
+    os._exit(1)
+
+worker._exit_on_spawn_marker = exit_with_member
+worker.main()
 "#;
+
+fn exiting_worker_config(home: &Path) -> anyhow::Result<BackendConfig> {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = crate_dir.join("../..");
+    std::fs::write(
+        home.join("fixture.json"),
+        r#"{"exit_on_spawn_marker":true}"#,
+    )?;
+    let command = serde_json::json!([
+        root.join(".venv/bin/python"),
+        "-c",
+        MARKED_LEADER_EXITS_FIRST
+    ]);
+    let mut config = BackendConfig::from_command_json(home, Some(&command.to_string()))?;
+    config.environment.insert(
+        "PYTHONPATH".into(),
+        std::env::join_paths([crate_dir.join("tests/fixtures"), root.join("src")])?,
+    );
+    config
+        .environment
+        .insert("GOBBY_TEST_PROTECT".into(), "1".into());
+    Ok(config)
+}
+
+async fn release_attached_leader(home: &Path, worker: &WorkerOps) -> anyhow::Result<()> {
+    timeout(Duration::from_secs(60), async {
+        while worker.current().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("waiting for the marked group-exit worker to attach")?;
+    std::fs::write(home.join("exit-leader"), "")?;
+    Ok(())
+}
 
 /// Whether `pid` still names a process, a zombie included: only ESRCH means it is gone.
 fn pid_allocated(pid: i32) -> bool {
@@ -23,14 +75,15 @@ fn pid_allocated(pid: i32) -> bool {
 #[tokio::test]
 async fn an_exited_leader_keeps_its_group_id_while_a_member_lives() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
-    let command = serde_json::to_string(&["/bin/sh", "-c", LEADER_EXITS_FIRST])?;
-    let config = BackendConfig::from_command_json(home.path(), Some(&command))?;
+    let config = exiting_worker_config(home.path())?;
     let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
         .ok_or_else(|| anyhow::anyhow!("fresh pid file is claimable"))?;
-    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust);
+    let worker = supervisor.worker_ops();
     let mut state = supervisor.subscribe();
     let (stop, stopping) = watch::channel(false);
     let task = tokio::spawn(async move { supervisor.run(stopping).await });
+    release_attached_leader(home.path(), &worker).await?;
     let first = home.path().join("first");
     let leader: i32 = timeout(Duration::from_secs(10), async {
         loop {
@@ -183,14 +236,15 @@ async fn a_dropped_backend_s_lingering_group_is_killed_within_the_wait() -> anyh
 #[tokio::test]
 async fn an_unexpected_exit_lets_the_group_finish_before_it_is_killed() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
-    let command = serde_json::to_string(&["/bin/sh", "-c", LEADER_EXITS_FIRST])?;
-    let config = BackendConfig::from_command_json(home.path(), Some(&command))?;
+    let config = exiting_worker_config(home.path())?;
     let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
         .ok_or_else(|| anyhow::anyhow!("fresh pid file is claimable"))?;
-    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust);
+    let worker = supervisor.worker_ops();
     let mut state = supervisor.subscribe();
     let (stop, stopping) = watch::channel(false);
     let task = tokio::spawn(async move { supervisor.run(stopping).await });
+    release_attached_leader(home.path(), &worker).await?;
     // Backoff is published only after the exited group is cleaned up.
     timeout(
         Duration::from_secs(10),
