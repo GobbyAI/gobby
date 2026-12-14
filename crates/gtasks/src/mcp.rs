@@ -10,6 +10,7 @@
 //! of its transports. The gateway shapes it for `/mcp`.
 
 mod descriptors;
+mod evidence;
 mod isoformat;
 mod listing;
 mod observed_files;
@@ -178,8 +179,20 @@ pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
         fragment(Slot::TasksCrud, write::crud),
         fragment(Slot::TasksLifecycle, write::lifecycle),
         fragment(Slot::TasksDependency, write::dependency),
-        fragment(Slot::TasksBackup, write::backup),
     ]
+}
+
+/// The dormant backup candidate, separate from the production registry until activation.
+pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
+    Fragment {
+        slot: Slot::TasksBackup,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: write::backup,
+        }),
+    }
 }
 
 /// The dormant claim candidate, separate from the production registry until activation.
@@ -193,15 +206,6 @@ pub fn claim_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
             build: write::claim_candidate,
         }),
     }]
-}
-
-/// The observed-files candidate, separate from the production registry until activation.
-pub fn observed_files_candidate_fragments(
-    pool: Arc<Pool>,
-    git: Arc<DaemonGit>,
-    current_machine: String,
-) -> Vec<Fragment> {
-    vec![observed_files::fragment(pool, git, current_machine)]
 }
 
 /// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no
@@ -222,6 +226,28 @@ pub fn operator_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
         fragment(Slot::OpsValidationHistory, write::validation_history),
         fragment(Slot::OpsRestore, write::restore),
     ]
+}
+
+/// The observed-files candidate, separate from the production registry until activation.
+pub fn observed_files_candidate_fragments(
+    pool: Arc<Pool>,
+    git: Arc<DaemonGit>,
+    current_machine: String,
+) -> Vec<Fragment> {
+    vec![observed_files::fragment(pool, git, current_machine)]
+}
+
+/// Dormant task evidence reads for explicit composition.
+pub fn attestation_fragment(pool: Arc<Pool>) -> Fragment {
+    Fragment {
+        slot: Slot::TasksAttestations,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: tools::attestations,
+        }),
+    }
 }
 
 /// One server contribution whose tools run over `pool`.

@@ -45,6 +45,10 @@ pub(super) const GET_TASK_DIFF_DESCRIPTION: &str = r#"Get one byte-oriented page
 pub(super) const GET_TASK_DIFF_BRIEF: &str =
     r#"Get one byte-oriented page of linked task changes. Requires: task_id"#;
 pub(super) const GET_TASK_DIFF_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference: #N, N (seq_num), path (1.2.3), or UUID"},"include_uncommitted":{"type":"boolean","description":"Include uncommitted changes in the diff","default":false},"project_path":{"type":"string","description":"Repository path that contains the linked commits. Optional; defaults to the task project repository.","default":null},"commit":{"type":"string","description":"Optional linked commit SHA selecting one commit view","default":null},"path_selector":{"type":"string","description":"Opaque selector returned by a manifest item","default":null},"offset_bytes":{"type":"integer","minimum":0,"maximum":9223372036854775807,"default":0},"limit_bytes":{"type":"integer","minimum":4,"maximum":30000,"default":30000},"commits_offset":{"type":"integer","minimum":0,"maximum":9223372036854775807,"default":0},"commits_limit":{"type":"integer","minimum":0,"maximum":100,"default":100},"manifest_offset":{"type":"integer","minimum":0,"maximum":9223372036854775807,"default":0},"manifest_limit":{"type":"integer","minimum":0,"maximum":200,"default":200},"snapshot_hash":{"type":"string","description":"Snapshot token from the first page","default":null},"view_hash":{"type":"string","description":"View token from the first page","default":null}},"required":["task_id"]}"#;
+pub(super) const LIST_ATTESTATIONS_DESCRIPTION: &str = "List immutable task evidence history.";
+pub(super) const LIST_ATTESTATIONS_BRIEF: &str =
+    "List immutable task evidence history. Requires: task_id";
+pub(super) const LIST_ATTESTATIONS_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false}"#;
 // ---- gobby-tasks-ops
 pub(super) const GET_AFFECTED_FILES_DESCRIPTION: &str = r#"Get affected files for a task."#;
 pub(super) const GET_AFFECTED_FILES_BRIEF: &str =

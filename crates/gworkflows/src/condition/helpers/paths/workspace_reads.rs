@@ -72,8 +72,8 @@ fn placeholder_folder(canonical: &[String], root: &[String]) -> bool {
 
 /// The containment judge over the delivery's checkout facts.
 struct Judge<'j, 'r, B: NodeCheckoutBackend> {
-    reads: &'j CheckoutReads<'r, B>,
-    identities: &'j mut dyn FileIdentities,
+    reads: &'j mut CheckoutReads<'r, B>,
+    identities: &'j mut (dyn FileIdentities + Send),
 }
 
 impl<B: NodeCheckoutBackend> Judge<'_, '_, B> {
@@ -159,7 +159,7 @@ pub async fn agent_workspace_read_violation<B: NodeCheckoutBackend>(
     queries: &mut Reads<'_, impl HelperQueries + ?Sized>,
     checkout: &mut CheckoutReads<'_, B>,
     host: &PathHost,
-    identities: &mut dyn FileIdentities,
+    identities: &mut (dyn FileIdentities + Send),
     bound: &[Value; 4],
 ) -> Result<bool, HelperError> {
     let [event_data, tool_input, variables, caller] = bound;

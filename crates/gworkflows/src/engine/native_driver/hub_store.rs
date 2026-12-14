@@ -3,18 +3,26 @@
 use std::collections::BTreeSet;
 
 use gobby_core::json::{CANONICAL, Json, dumps};
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
+use gobby_tasks::detail::{ReadError, read_rule_task};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::{BlockAuditRow, ClaimMerge, DriverError, DriverStore, ProjectRecord, project};
+use super::{
+    BlockAuditRow, ClaimMerge, CleanLedgerRelease, DriverError, DriverStore, ProjectRecord,
+    ReleaseError, project,
+};
+use crate::engine::observers::{
+    MalformedLiveStarts, RELEASE_KEYS, normalize_task_checkout_root, release_session_dirty_files,
+};
 
 /// The hub store: `session_variables` and block rows in `workflow_audit_log`.
 pub struct HubDriverStore<'p> {
     pool: &'p Pool,
     machine_id: Option<Uuid>,
+    task_commit_presence_bound: bool,
 }
 
 impl<'p> HubDriverStore<'p> {
@@ -22,7 +30,14 @@ impl<'p> HubDriverStore<'p> {
         Self {
             pool,
             machine_id: None,
+            task_commit_presence_bound: false,
         }
+    }
+
+    /// Bind the task-commit read for callers that explicitly enable it.
+    pub fn with_task_commit_presence(mut self) -> Self {
+        self.task_commit_presence_bound = true;
+        self
     }
 
     /// Name the machine whose checkout roots the project read returns. Without one, no project
@@ -104,6 +119,78 @@ impl<'p> HubDriverStore<'p> {
     }
 }
 
+impl HubDriverStore<'_> {
+    /// session_edit_ledger.py:163-221 for one owner. The root is normalized here, off the async
+    /// thread and before the transaction (task_claim_state.py:148-155).
+    async fn release_owner(&self, release: &CleanLedgerRelease) -> Result<(), ReleaseError> {
+        let owner = &release.owner_session_id;
+        let Ok(session_id) = Uuid::parse_str(owner) else {
+            warn_release(owner, "not a session id");
+            return Ok(());
+        };
+        let raw = release.checkout_root.clone();
+        let Ok(root) =
+            tokio::task::spawn_blocking(move || normalize_task_checkout_root(&raw)).await
+        else {
+            warn_release(owner, "checkout root unavailable");
+            return Ok(());
+        };
+        let lock = SessionVariableMutation { session_id };
+        let outcome = self
+            .pool
+            .transaction(Some(&lock), async |txn| {
+                mutate_in(txn, session_id, &RELEASE_KEYS, true, |variables| {
+                    match release_session_dirty_files(variables, &release.paths, root.as_deref()) {
+                        Ok((_, write)) => (Ok(()), write),
+                        Err(malformed) => (Err(malformed), false),
+                    }
+                })
+                .await
+            })
+            .await;
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(MalformedLiveStarts)) => {
+                warn_release(owner, "malformed task_live_edit_starts");
+                Ok(())
+            }
+            Err(error) => {
+                let error = release_error(&error);
+                warn_release(
+                    owner,
+                    match error {
+                        ReleaseError::TimedOut => "timed out",
+                        ReleaseError::Database => "database",
+                    },
+                );
+                Err(error)
+            }
+        }
+    }
+}
+
+/// commit_guard.py:750-754, with the error class in place of the traceback.
+fn warn_release(owner: &str, class: &str) {
+    tracing::warn!("Could not release stale clean ledger entries for session {owner:?}: {class}");
+}
+
+/// commit_guard.py:749: a pool acquire timeout or a canceled statement (SQLSTATE 57014) is a
+/// timeout;
+/// any other store error is a database failure.
+fn release_error(error: &SessionVariableError) -> ReleaseError {
+    match error {
+        SessionVariableError::Transaction(TransactionError::Pool(PoolError::AcquireTimeout)) => {
+            ReleaseError::TimedOut
+        }
+        SessionVariableError::Transaction(TransactionError::Server(error))
+            if error.code().map(|code| code.code()) == Some("57014") =>
+        {
+            ReleaseError::TimedOut
+        }
+        _ => ReleaseError::Database,
+    }
+}
+
 /// task_claim_projection.py:16-26 `_claim_ids`: a malformed id is not a claim.
 fn claim_ids(variables: &Map<String, Value>) -> BTreeSet<String> {
     variables
@@ -149,6 +236,51 @@ const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, ev
 impl DriverStore for HubDriverStore<'_> {
     fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
         Box::pin(project::read(self.pool, self.machine_id, project_id))
+    }
+
+    fn target_task_commit_presence(
+        &self,
+        project_id: Uuid,
+        task_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
+        Box::pin(async move {
+            if !self.task_commit_presence_bound {
+                return Ok(None);
+            }
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            let task = read_rule_task(&client, &task_id.to_string(), Some(project_id))
+                .await
+                .map_err(|error| match error {
+                    ReadError::Database(error) => {
+                        statement_error(error.code().map(|code| code.code()))
+                    }
+                    _ => DriverError::SeamUnavailable,
+                })?;
+            Ok(task.map(|task| task.has_linked_commits))
+        })
+    }
+
+    /// commit_guard.py:731-754: one transaction per owner, in order. A failed owner is warned
+    /// about as Python warns (:750-754) and the rest are still tried; the first store error is
+    /// answered after the last. An owner that is no session id, or whose live starts Python
+    /// would raise on, is warned about and left as stored with no store error.
+    fn release_clean_ledger<'a>(
+        &'a self,
+        releases: &'a [CleanLedgerRelease],
+    ) -> BoxFut<'a, Result<(), ReleaseError>> {
+        Box::pin(async move {
+            let mut first = None;
+            for release in releases {
+                if let Err(error) = self.release_owner(release).await {
+                    first.get_or_insert(error);
+                }
+            }
+            first.map_or(Ok(()), Err)
+        })
     }
 
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {

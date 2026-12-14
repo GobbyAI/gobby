@@ -14,6 +14,8 @@ mod collection;
 mod deletion;
 #[cfg(feature = "ai")]
 mod embedding;
+#[cfg(feature = "ai")]
+mod embedding_byte_budget;
 mod module_scope;
 mod payload;
 #[cfg(feature = "ai")]

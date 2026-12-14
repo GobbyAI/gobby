@@ -16,14 +16,15 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gobby_core::mcp::{
-    RegistryError, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
+    RegistryError, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_tasks::mcp::{
-    CompactRow, Fragment, Slot, compact_page, compose, read_fragments, write_fragments,
+    CompactRow, Fragment, Slot, attestation_fragment, backup_candidate_fragment, compact_page,
+    compose, read_fragments, write_fragments,
 };
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -169,6 +170,7 @@ fn recorded_schema(tool: &str) -> Value {
         "get_affected_files" => contract!("tasks_mcp_schema_get_affected_files"),
         "find_file_overlaps" => contract!("tasks_mcp_schema_find_file_overlaps"),
         "get_artifacts" => contract!("tasks_mcp_schema_get_artifacts"),
+        "list_attestations" => contract!("tasks_mcp_schema_list_attestations"),
         other => panic!("no recorded schema for {other}"),
     };
     structured(json)["tool"].clone()
@@ -543,9 +545,83 @@ fn tasks_mcp_read_descriptors_and_projection_match() -> Result<()> {
 }
 
 #[test]
+fn list_attestations_fragment_is_dormant() -> Result<()> {
+    with_database_url(async |url, _client| {
+        let pool = pool(&url)?;
+        let mut fragments = read_fragments(Arc::clone(&pool));
+        fragments.extend(write_fragments(pool));
+        let registry = registry(fragments)?;
+        assert!(registry.tool(TASKS, "list_attestations").is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn list_attestations_descriptor_matches_recording() -> Result<()> {
+    with_database_url(async |url, _client| {
+        let registry = registry(vec![attestation_fragment(pool(&url)?)])?;
+        let tool = registry
+            .tool(TASKS, "list_attestations")
+            .expect("dormant fragment supplies list_attestations");
+        let schema = recorded_schema("list_attestations");
+        assert_eq!(tool.description(), schema["description"]);
+        assert_eq!(tool.input_schema(), &schema["inputSchema"]);
+        let brief = recorded_listing(TASKS)
+            .into_iter()
+            .find(|entry| entry["name"] == "list_attestations")
+            .expect("recorded listing includes task evidence");
+        assert_eq!(tool.brief().map(Value::from), Some(brief["brief"].clone()));
+        assert!(tool.read_only());
+        assert_eq!(names(&registry, TASKS), ["list_attestations"]);
+        Ok(())
+    })
+}
+
+fn replay_list_attestations(case: Case) -> Result<()> {
+    with_database_url(async |url, client| {
+        const READER: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e01";
+        seed_machine(&client).await?;
+        let mut context = replay(&client, &case).await?;
+        let external_id = format!("{}/reader", case.name);
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num) \
+                 VALUES ($1::text::uuid, $2, $3::text::uuid, 'claude', $4::text::uuid, 'active', 1)",
+                &[&READER, &external_id, &MACHINE, &case.project],
+            )
+            .await?;
+        context.session_id = Some(READER.to_owned());
+        context.caller = Some(ToolCaller::Session {
+            session_id: READER.to_owned(),
+            project_id: case.project.to_owned(),
+            user_id: None,
+        });
+        let registry = registry(vec![attestation_fragment(pool(&url)?)])?;
+        call(&registry, &case, context).await
+    })
+}
+
+#[test]
+fn list_attestations_matches_recorded_history() -> Result<()> {
+    replay_list_attestations(seeded!(
+        "tasks_mcp_list_attestations_ok",
+        "c5ea7dd0-e6c4-5a8a-b779-cd2924f6f2f1"
+    ))
+}
+
+#[test]
+fn list_attestations_matches_recorded_not_found() -> Result<()> {
+    replay_list_attestations(unseeded!(
+        "tasks_mcp_list_attestations_not_found",
+        "6875b1d1-b09d-5223-a6ab-a6bec7ea7bcd"
+    ))
+}
+
+#[test]
 fn tasks_mcp_write_descriptors_match_python_listing() -> Result<()> {
     let pool = pool("postgresql://test@127.0.0.1:1/test")?;
     let mut fragments = write_fragments(Arc::clone(&pool));
+    fragments.push(backup_candidate_fragment(Arc::clone(&pool)));
     fragments.extend(read_fragments(pool));
     let registry = registry(fragments)?;
     let writes = [

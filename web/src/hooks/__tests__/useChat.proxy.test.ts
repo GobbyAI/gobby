@@ -496,7 +496,7 @@ describe("useChat proxy session messaging", () => {
             filename: "note.txt",
             mime_type: "text/plain",
             size_bytes: 5,
-            content_url: "/api/chat/attachments/att-1/content",
+            content_url: "/api/hub/chat/attachments/att-1/content",
           },
           error: null,
           uploadAbort: null,
@@ -516,6 +516,28 @@ describe("useChat proxy session messaging", () => {
           id: "att-1",
         },
       ],
+    });
+
+    act(() => {
+      ws.simulateMessage({
+        type: "send_to_cli_session_result",
+        session_id: "sess-proxy",
+        client_message_id: sentMsg.client_message_id,
+        delivered: false,
+        delivery_method: "hook_piggyback",
+      });
+    });
+
+    expect(result.current.messages[0].contentBlocks).toContainEqual({
+      type: "attachment",
+      attachment: {
+        id: "att-1",
+        project_id: "proj-1",
+        filename: "note.txt",
+        mime_type: "text/plain",
+        size_bytes: 5,
+        content_url: "/api/hub/chat/attachments/att-1/content",
+      },
     });
   });
 

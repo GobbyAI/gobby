@@ -18,6 +18,34 @@ pub enum Read<T> {
     Unavailable,
 }
 
+/// The outcome of an observer port call. A deadline stops the lifecycle pass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObserverRead<T> {
+    Available(T),
+    Missing,
+    Unavailable,
+    /// The read reached a database deadline or was canceled by the database.
+    Deadline,
+}
+
+/// The result of comparing a lineage claim with the observed owner before repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimRepair {
+    Applied,
+    Stale,
+}
+
+pub(super) struct ReadDeadline;
+
+impl<T> ObserverRead<T> {
+    pub(super) fn check_deadline(self) -> Result<Self, ReadDeadline> {
+        match self {
+            Self::Deadline => Err(ReadDeadline),
+            answer => Ok(answer),
+        }
+    }
+}
+
 /// The stored session fields the observers read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionRow {
@@ -136,13 +164,11 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 ///   (storage/sessions/_lineage_discovery.py:107-135): whether `ancestor` is on
 ///   `descendant`'s parent chain, a session not being its own ancestor. `Unavailable` is a
 ///   store that raised.
-/// - `claim_task(task_id, session_id, force)` is `LocalTaskManager.claim_task` with its default
-///   `select_claim=True` (storage/tasks/_transitions.py:142-234). In one transaction it moves
-///   the task's owner to `session_id` (from any open owner when `force`, else only from none
-///   or this session), records the claim, releases the prior owner's claim from that
-///   session's stored variables, and selects the claim in this session's stored
-///   `claimed_tasks` and `active_task_id`. `Unavailable` is any raise: a closed task, another
-///   owner, or a store error.
+/// - `claim_task(task_id, session_id, expected_owner)` repairs an observed lineage claim.
+///   The Tasks writer compares the owner and eligibility in the same transaction that moves
+///   ownership, records the claim and updates both sessions' claim state. If the comparison
+///   fails, it reports `ClaimRepair::Stale` without writing. Python's forced repair updates
+///   the owner without comparing it to the observed owner (storage/tasks/_transitions.py:162-168).
 /// - `link_task(session_id, task_id, action)` is `SessionTaskManager.link_task`
 ///   (storage/session_tasks.py:140-171): the session-task link, kept once per action.
 ///   `Unavailable` is a raise.
@@ -150,9 +176,13 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 ///   session's extra skills, or `None` when none is declared. Python hardcodes it
 ///   (workflows/claimed_task_extra_skills.py:33).
 pub trait ObserverReads: Send + Sync {
-    fn session<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<SessionRow>>;
-    fn terminal_live<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<bool>>;
-    fn transcript<'a>(&'a self, path: &'a str, tail: Option<u64>) -> BoxFut<'a, Read<String>>;
+    fn session<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, ObserverRead<SessionRow>>;
+    fn terminal_live<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, ObserverRead<bool>>;
+    fn transcript<'a>(
+        &'a self,
+        path: &'a str,
+        tail: Option<u64>,
+    ) -> BoxFut<'a, ObserverRead<String>>;
     fn context_config(&self) -> Option<ContextConfig>;
     fn tdd_skill(&self) -> Option<String>;
     fn mutate_variables<'a>(
@@ -160,32 +190,39 @@ pub trait ObserverReads: Send + Sync {
         session_id: Uuid,
         keys: &'a [&'a str],
         mutator: VariableMutator<'a>,
-    ) -> BoxFut<'a, Read<()>>;
+    ) -> BoxFut<'a, ObserverRead<()>>;
     fn variable_subset<'a>(
         &'a self,
         session_id: Uuid,
         keys: &'a [&'a str],
-    ) -> BoxFut<'a, Read<Map<String, Value>>>;
-    fn task<'a>(&'a self, task_id: &'a str) -> BoxFut<'a, Read<TaskRow>>;
+    ) -> BoxFut<'a, ObserverRead<Map<String, Value>>>;
+    fn task<'a>(&'a self, task_id: &'a str) -> BoxFut<'a, ObserverRead<TaskRow>>;
     fn task_by_ref<'a>(
         &'a self,
         project_id: Option<&'a str>,
         task_ref: &'a str,
-    ) -> BoxFut<'a, Read<TaskRow>>;
-    fn checkout_root<'a>(&'a self, raw: &'a str) -> BoxFut<'a, Read<String>>;
-    fn claimed_tasks_of<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskRow>>>;
-    fn session_task_links<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskLink>>>;
-    fn is_ancestor<'a>(&'a self, ancestor: Uuid, descendant: Uuid) -> BoxFut<'a, Read<bool>>;
+    ) -> BoxFut<'a, ObserverRead<TaskRow>>;
+    fn checkout_root<'a>(&'a self, raw: &'a str) -> BoxFut<'a, ObserverRead<String>>;
+    fn claimed_tasks_of<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, ObserverRead<Vec<TaskRow>>>;
+    fn session_task_links<'a>(
+        &'a self,
+        session_id: Uuid,
+    ) -> BoxFut<'a, ObserverRead<Vec<TaskLink>>>;
+    fn is_ancestor<'a>(
+        &'a self,
+        ancestor: Uuid,
+        descendant: Uuid,
+    ) -> BoxFut<'a, ObserverRead<bool>>;
     fn claim_task<'a>(
         &'a self,
         task_id: &'a str,
         session_id: Uuid,
-        force: bool,
-    ) -> BoxFut<'a, Read<()>>;
+        expected_owner: Uuid,
+    ) -> BoxFut<'a, ObserverRead<ClaimRepair>>;
     fn link_task<'a>(
         &'a self,
         session_id: Uuid,
         task_id: &'a str,
         action: &'a str,
-    ) -> BoxFut<'a, Read<()>>;
+    ) -> BoxFut<'a, ObserverRead<()>>;
 }

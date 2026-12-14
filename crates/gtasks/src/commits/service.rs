@@ -1,16 +1,24 @@
-//! Auto-link service on an already-admitted checkout and project.
+//! Auto-link, link and unlink storage on an already-admitted checkout and task.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::time::Duration;
 
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::mcp::ToolContext;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::session_ref::py_int;
 use serde_json::Value;
 
-use super::authority::{AuthorizedAutoLink, auto_link_commit_available, require_claim_authority};
-use super::history::{link_by_history, task_refs};
-use super::{AutoLinkResult, CommitError};
+use super::authority::task_commit::{
+    AuthorizedTaskCommit, CommitAction, TaskCommitRequest, UNLINK_SESSION, admit_link_commit,
+    admit_unlink_commit, authorize_task_commit,
+};
+use super::authority::{
+    AuthorizedAutoLink, SESSION_REQUIRED, auto_link_commit_available, require_claim_authority,
+};
+use super::history::{link_by_history, same_commit, task_refs};
+use super::{AutoLinkResult, CommitError, LinkCommitRequest, UnlinkCommitRequest};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -237,13 +245,8 @@ async fn record_link(
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "service/tests.rs"]
-mod tests;
-
-#[cfg(test)]
 async fn locked_commit_links(
-    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    tx: &Transaction<'_>,
     task_id: &str,
 ) -> Result<Vec<String>, CommitError> {
     let row = tx
@@ -257,9 +260,8 @@ async fn locked_commit_links(
         .map_err(|error| CommitError::Git(format!("Invalid stored task commits: {error}")))
 }
 
-#[cfg(test)]
 async fn write_commit_links(
-    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    tx: &Transaction<'_>,
     task_id: &str,
     links: &[String],
 ) -> Result<(), CommitError> {
@@ -272,8 +274,7 @@ async fn write_commit_links(
     Ok(())
 }
 
-#[cfg(test)]
-async fn is_ancestor(git: &DaemonGit, checkout: &std::path::Path, base: &str, tip: &str) -> bool {
+async fn is_ancestor(git: &DaemonGit, checkout: &Path, base: &str, tip: &str) -> bool {
     let args = ["merge-base", "--is-ancestor", "--", base, tip];
     matches!(
         git.run(GitRequest::new(checkout, args, GIT_TIMEOUT)).await,
@@ -281,17 +282,14 @@ async fn is_ancestor(git: &DaemonGit, checkout: &std::path::Path, base: &str, ti
     )
 }
 
-#[cfg(test)]
 async fn persist_admitted_link(
-    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    tx: &Transaction<'_>,
     task_id: &str,
     sha: &str,
     declared_candidate: bool,
-    checkout: &std::path::Path,
+    checkout: &Path,
     git: &DaemonGit,
 ) -> Result<Value, CommitError> {
-    use super::history::same_commit;
-
     let mut links = locked_commit_links(tx, task_id).await?;
     let linked = links.iter().any(|link| same_commit(link, sha));
     if declared_candidate {
@@ -338,9 +336,8 @@ async fn persist_admitted_link(
     }))
 }
 
-#[cfg(test)]
 async fn persist_admitted_unlink(
-    tx: &gobby_core::postgres_pool::Transaction<'_>,
+    tx: &Transaction<'_>,
     task_id: &str,
     sha: &str,
     reason: &str,
@@ -348,7 +345,7 @@ async fn persist_admitted_unlink(
 ) -> Result<Value, CommitError> {
     let mut links = locked_commit_links(tx, task_id).await?;
     let prior_len = links.len();
-    links.retain(|linked| !super::history::same_commit(linked, sha));
+    links.retain(|linked| !same_commit(linked, sha));
     if links.len() == prior_len {
         return Err(CommitError::Git(format!(
             "Commit {sha} is not linked to task {task_id}"
@@ -365,3 +362,130 @@ async fn persist_admitted_unlink(
     .await?;
     Ok(serde_json::json!({"task_id": task_id, "commits": links, "unlinked": sha}))
 }
+
+/// The `link_commit` tool, under the dispatcher's verified caller context.
+pub async fn link_task_commit(
+    pool: &Pool,
+    ctx: &ToolContext,
+    request: &LinkCommitRequest<'_>,
+) -> Result<Value, CommitError> {
+    let task = authorize(
+        pool,
+        ctx,
+        &TaskCommitRequest {
+            action: CommitAction::Link,
+            task_ref: request.task_id,
+            project_path: request.project_path,
+            current_machine: request.machine_id,
+        },
+    )
+    .await?;
+    let git = DaemonGit::new();
+    let (machine, sha) = (request.machine_id, request.commit_sha);
+    link_authorized(pool, &task, machine, sha, request.candidate, &git).await
+}
+
+/// The `unlink_commit` tool, under the dispatcher's verified caller context.
+pub async fn unlink_task_commit(
+    pool: &Pool,
+    ctx: &ToolContext,
+    request: &UnlinkCommitRequest<'_>,
+) -> Result<Value, CommitError> {
+    unlink_task_commit_with(pool, ctx, request, &DaemonGit::new()).await
+}
+
+/// [`unlink_task_commit`] with `git`.
+pub(super) async fn unlink_task_commit_with(
+    pool: &Pool,
+    ctx: &ToolContext,
+    request: &UnlinkCommitRequest<'_>,
+    git: &DaemonGit,
+) -> Result<Value, CommitError> {
+    let task = authorize(
+        pool,
+        ctx,
+        &TaskCommitRequest {
+            action: CommitAction::Unlink,
+            task_ref: request.task_id,
+            project_path: request.project_path,
+            current_machine: request.machine_id,
+        },
+    )
+    .await?;
+    let (machine, sha) = (request.machine_id, request.commit_sha);
+    unlink_authorized(pool, &task, machine, sha, request.reason, git).await
+}
+
+/// Admit the call on a pooled connection, returned before storage takes its own.
+async fn authorize(
+    pool: &Pool,
+    ctx: &ToolContext,
+    request: &TaskCommitRequest<'_>,
+) -> Result<AuthorizedTaskCommit, CommitError> {
+    let client = pool.get().await.map_err(TransactionError::from)?;
+    authorize_task_commit(&client, ctx, request).await
+}
+
+/// Lock the task row, then recheck the caller's claim under that lock.
+async fn recheck_under_lock(
+    tx: &Transaction<'_>,
+    task: &AuthorizedTaskCommit,
+    action: CommitAction,
+) -> Result<(), CommitError> {
+    tx.query_opt(
+        "SELECT 1 FROM tasks WHERE id::text = $1 FOR UPDATE",
+        &[&task.task_id],
+    )
+    .await?;
+    require_claim_authority(tx, &task.task_id, &task.claim_actor, action.name()).await
+}
+
+/// Link an admitted task's commit: recheck, admit and store in one transaction.
+async fn link_authorized(
+    pool: &Pool,
+    task: &AuthorizedTaskCommit,
+    current_machine: &str,
+    commit_sha: &str,
+    candidate: bool,
+    git: &DaemonGit,
+) -> Result<Value, CommitError> {
+    pool.transaction(None, async |tx| {
+        recheck_under_lock(tx, task, CommitAction::Link).await?;
+        let admitted =
+            admit_link_commit(tx, task, current_machine, commit_sha, candidate, git).await?;
+        let (sha, declared) = (&admitted.sha, admitted.declared_candidate);
+        persist_admitted_link(tx, &task.task_id, sha, declared, &task.checkout, git).await
+    })
+    .await
+}
+
+/// Unlink an admitted task's commit: recheck, admit, store and audit in one transaction.
+async fn unlink_authorized(
+    pool: &Pool,
+    task: &AuthorizedTaskCommit,
+    current_machine: &str,
+    commit_sha: &str,
+    reason: &str,
+    git: &DaemonGit,
+) -> Result<Value, CommitError> {
+    // Admission refuses a session-less unlink; the audit actor never defaults.
+    let actor = task
+        .session
+        .as_deref()
+        .ok_or_else(|| CommitError::Refused {
+            code: SESSION_REQUIRED,
+            message: UNLINK_SESSION.into(),
+            details: None,
+        })?;
+    pool.transaction(None, async |tx| {
+        recheck_under_lock(tx, task, CommitAction::Unlink).await?;
+        let admitted =
+            admit_unlink_commit(tx, task, current_machine, commit_sha, reason, git).await?;
+        persist_admitted_unlink(tx, &task.task_id, &admitted.sha, &admitted.reason, actor).await
+    })
+    .await
+}
+
+#[cfg(test)]
+#[path = "service/tests.rs"]
+mod tests;

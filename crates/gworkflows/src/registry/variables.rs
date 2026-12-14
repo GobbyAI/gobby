@@ -1,50 +1,46 @@
 //! Wire projections and mutation admission for variable definitions.
 
 use gobby_core::json::{Json, PYTHON, Style, dumps};
-#[cfg(feature = "test-support")]
 use gobby_core::postgres_pool::{Pool, TransactionError};
-#[cfg(feature = "test-support")]
+use gobby_core::presence::Presence;
 use gobby_sessions::variables::{RESERVED, RESERVED_PREFIXES};
 use gobby_templates::rule_digest::compute_definition_hash;
 use gobby_templates::sync::variables::EmbeddedVariableTemplate;
-#[cfg(feature = "test-support")]
 use serde::de::DeserializeOwned;
-#[cfg(feature = "test-support")]
-use serde_json::Map;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-#[cfg(feature = "test-support")]
-use super::variable_store::{self, VariableUpdate};
-use super::variable_store::{DefinitionRow, StoreError};
+use super::variable_store::{self, DefinitionRow, StoreError, VariableCreate, VariableUpdate};
 
-#[cfg(feature = "test-support")]
-enum Failure {
+pub(super) enum Failure {
     Invalid(&'static str),
+    MissingName,
     EmptyUpdate,
     Reserved(String),
     MissingTemplate(String),
+    Conflict {
+        name: String,
+        project_id: Option<String>,
+    },
     Store(StoreError),
 }
 
-#[cfg(feature = "test-support")]
 impl From<StoreError> for Failure {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
     }
 }
 
-#[cfg(feature = "test-support")]
 impl From<TransactionError> for Failure {
     fn from(error: TransactionError) -> Self {
         Self::Store(error.into())
     }
 }
 
-#[cfg(feature = "test-support")]
 impl Failure {
-    fn detail(self, selector: &str) -> (u16, String) {
+    pub(super) fn detail(self, selector: &str) -> (u16, String) {
         match self {
             Self::Invalid(field) => (422, format!("Invalid variable field '{field}'")),
+            Self::MissingName => (422, "Field required".into()),
             Self::EmptyUpdate => (400, "No fields to update".into()),
             Self::Reserved(name) => (
                 400,
@@ -56,6 +52,17 @@ impl Failure {
                 409,
                 format!("Session variable default '{selector}' already exists in global"),
             ),
+            Self::Conflict { name, project_id } => {
+                let scope =
+                    project_id.map_or_else(|| "global".into(), |id| format!("project {id}"));
+                (
+                    409,
+                    format!(
+                        "Session variable default '{}' already exists in {scope}",
+                        name
+                    ),
+                )
+            }
             Self::Store(StoreError::NotFound) => (
                 404,
                 format!("Session variable default {selector} not found"),
@@ -69,8 +76,7 @@ impl Failure {
     }
 }
 
-#[cfg(feature = "test-support")]
-fn check_name(name: &str) -> Result<(), Failure> {
+pub(super) fn check_name(name: &str) -> Result<(), Failure> {
     if RESERVED.contains(&name)
         || RESERVED_PREFIXES
             .iter()
@@ -81,7 +87,6 @@ fn check_name(name: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-#[cfg(feature = "test-support")]
 fn fields(body: Value) -> Result<Map<String, Value>, Failure> {
     match body {
         Value::Object(fields) => Ok(fields),
@@ -89,7 +94,6 @@ fn fields(body: Value) -> Result<Map<String, Value>, Failure> {
     }
 }
 
-#[cfg(feature = "test-support")]
 fn take<T: DeserializeOwned>(
     fields: &mut Map<String, Value>,
     field: &'static str,
@@ -100,19 +104,74 @@ fn take<T: DeserializeOwned>(
         .transpose()
 }
 
-#[cfg(feature = "test-support")]
 fn update_body(body: Value) -> Result<VariableUpdate, Failure> {
     let mut fields = fields(body)?;
+    let value = take(&mut fields, "value")?.unwrap_or_default();
+    let description = take(&mut fields, "description")?;
+    let enabled = fields
+        .remove("enabled")
+        .as_ref()
+        .map(optional_enabled)
+        .transpose()?;
     Ok(VariableUpdate {
-        value: fields.remove("value"),
-        description: take(&mut fields, "description")?,
-        enabled: take(&mut fields, "enabled")?,
+        value,
+        description,
+        enabled,
         tags: take(&mut fields, "tags")?,
+        pin_enabled: enabled.is_some(),
     })
 }
 
-#[cfg(feature = "test-support")]
-async fn update(pool: &Pool, selector: &str, body: Value) -> Result<DefinitionRow, Failure> {
+fn optional_enabled(value: &Value) -> Result<Option<bool>, Failure> {
+    let enabled = match value {
+        Value::Null => return Ok(None),
+        Value::Bool(value) => Some(*value),
+        Value::Number(value) => match value.as_f64() {
+            Some(0.0) => Some(false),
+            Some(1.0) => Some(true),
+            _ => None,
+        },
+        Value::String(value) => super::rules::parse_flag(value),
+        _ => None,
+    };
+    enabled.map(Some).ok_or(Failure::Invalid("enabled"))
+}
+
+pub(super) async fn create(pool: &Pool, body: Value) -> Result<DefinitionRow, Failure> {
+    let mut fields = fields(body)?;
+    let name: String = take(&mut fields, "name")?.ok_or(Failure::MissingName)?;
+    let request = VariableCreate {
+        name,
+        project_id: take(&mut fields, "project_id")?.flatten(),
+        description: take(&mut fields, "description")?.flatten(),
+        enabled: fields
+            .remove("enabled")
+            .map(|value| optional_enabled(&value)?.ok_or(Failure::Invalid("enabled")))
+            .transpose()?
+            .unwrap_or(true),
+        value: fields.remove("value").unwrap_or(Value::Null),
+        tags: take(&mut fields, "tags")?.flatten(),
+    };
+    check_name(&request.name)?;
+    let result = pool
+        .transaction(None, async |txn| {
+            variable_store::insert(txn, &request).await
+        })
+        .await;
+    match result {
+        Err(StoreError::Conflict) => Err(Failure::Conflict {
+            name: request.name,
+            project_id: request.project_id,
+        }),
+        result => result.map_err(Failure::from),
+    }
+}
+
+pub(super) async fn update(
+    pool: &Pool,
+    selector: &str,
+    body: Value,
+) -> Result<DefinitionRow, Failure> {
     let update = update_body(body)?;
     pool.transaction(None, async |txn| {
         let row = variable_store::lock_by_ref(txn, selector).await?;
@@ -123,6 +182,54 @@ async fn update(pool: &Pool, selector: &str, body: Value) -> Result<DefinitionRo
         Ok(variable_store::update_locked(txn, &row.id, &update).await?)
     })
     .await
+}
+
+pub(super) async fn toggle(pool: &Pool, selector: &str) -> Result<DefinitionRow, Failure> {
+    pool.transaction(None, async |txn| {
+        let row = variable_store::lock_by_ref(txn, selector).await?;
+        let update = VariableUpdate {
+            enabled: Some(Some(!row.enabled)),
+            pin_enabled: true,
+            ..VariableUpdate::default()
+        };
+        Ok(variable_store::update_locked(txn, &row.id, &update).await?)
+    })
+    .await
+}
+
+pub(super) async fn delete(pool: &Pool, selector: &str) -> Result<(), Failure> {
+    pool.transaction(None, async |txn| {
+        let row = variable_store::lock_by_ref(txn, selector).await?;
+        variable_store::delete_locked(txn, &row.id).await
+    })
+    .await
+    .map_err(Failure::from)
+}
+
+pub(super) async fn restore(
+    pool: &Pool,
+    selector: &str,
+    lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
+) -> Result<DefinitionRow, Failure> {
+    pool.transaction(None, async |txn| {
+        let row = variable_store::lock_by_ref(txn, selector).await?;
+        let template = lookup(&row.name).ok_or(Failure::MissingTemplate(row.name))?;
+        let value = match template.default_value {
+            Value::Null => Presence::Null,
+            value => Presence::Value(value),
+        };
+        let update = VariableUpdate {
+            value,
+            description: Some(template.description),
+            ..VariableUpdate::default()
+        };
+        Ok(variable_store::update_locked(txn, &row.id, &update).await?)
+    })
+    .await
+}
+
+pub(super) fn definition_reply(row: &DefinitionRow) -> Value {
+    json!({"status": "success", "variable": definition(row)})
 }
 
 fn definition(row: &DefinitionRow) -> Value {
@@ -171,10 +278,7 @@ pub mod test_support {
 
     fn reply(result: Result<DefinitionRow, Failure>, selector: &str) -> (u16, Value) {
         match result {
-            Ok(row) => (
-                200,
-                json!({"status": "success", "variable": definition(&row)}),
-            ),
+            Ok(row) => (200, definition_reply(&row)),
             Err(error) => {
                 let (status, detail) = error.detail(selector);
                 (status, json!({"detail": detail}))
@@ -189,31 +293,15 @@ pub mod test_support {
 
     /// Exercise toggle before binding the HTTP route.
     pub async fn toggle_variable(pool: &Pool, selector: &str) -> (u16, Value) {
-        let result = pool
-            .transaction(None, async |txn| {
-                let row = variable_store::lock_by_ref(txn, selector).await?;
-                let update = VariableUpdate {
-                    enabled: Some(Some(!row.enabled)),
-                    ..VariableUpdate::default()
-                };
-                Ok(variable_store::update_locked(txn, &row.id, &update).await?)
-            })
-            .await;
-        reply(result, selector)
+        reply(toggle(pool, selector).await, selector)
     }
 
     /// Exercise soft delete before binding the HTTP route.
     pub async fn delete_variable(pool: &Pool, selector: &str) -> (u16, Value) {
-        let result = pool
-            .transaction(None, async |txn| {
-                let row = variable_store::lock_by_ref(txn, selector).await?;
-                variable_store::delete_locked(txn, &row.id).await
-            })
-            .await;
-        match result {
+        match delete(pool, selector).await {
             Ok(()) => (200, json!({"status": "success", "deleted": true})),
             Err(error) => {
-                let (status, detail) = Failure::from(error).detail(selector);
+                let (status, detail) = error.detail(selector);
                 (status, json!({"detail": detail}))
             }
         }
@@ -225,19 +313,7 @@ pub mod test_support {
         selector: &str,
         lookup: fn(&str) -> Option<EmbeddedVariableTemplate>,
     ) -> (u16, Value) {
-        let result = pool
-            .transaction(None, async |txn| {
-                let row = variable_store::lock_by_ref(txn, selector).await?;
-                let template = lookup(&row.name).ok_or(Failure::MissingTemplate(row.name))?;
-                let update = VariableUpdate {
-                    value: Some(template.default_value),
-                    description: Some(template.description),
-                    ..VariableUpdate::default()
-                };
-                Ok(variable_store::update_locked(txn, &row.id, &update).await?)
-            })
-            .await;
-        reply(result, selector)
+        reply(restore(pool, selector, lookup).await, selector)
     }
 
     /// Exercise template annotation before binding the HTTP list route.
@@ -269,7 +345,18 @@ pub mod test_support {
         }
         let result = pool
             .transaction(None, async |txn| {
-                variable_store::replace(txn, name, value).await
+                variable_store::replace(
+                    txn,
+                    &VariableCreate {
+                        name: name.to_owned(),
+                        project_id: None,
+                        description: None,
+                        enabled: true,
+                        value: value.clone(),
+                        tags: Some(vec!["user".into()]),
+                    },
+                )
+                .await
             })
             .await;
         reply(result.map_err(Failure::from), name)
