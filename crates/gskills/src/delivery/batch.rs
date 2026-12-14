@@ -8,7 +8,10 @@ use serde_json::Value;
 
 use super::cursor::{BatchCursor, batch_hash, decode_batch_cursor};
 use super::page::build_batch_page;
-use super::{Completion, DeliveryDocument, Tracker, error, fail, resolve_level, success};
+use super::{
+    Completion, DeliveryDocument, Tracker, error, fail, resolve_level, serve_scan_error, success,
+};
+use crate::scanner::Scanner;
 
 /// Python `MAX_BATCH_NAMES`.
 const MAX_BATCH_NAMES: usize = 24;
@@ -75,6 +78,7 @@ pub(super) fn deliver_batch(
     names: Option<&Value>,
     levels: Option<&Value>,
     cursor: Option<&str>,
+    scanner: &mut Scanner,
     track: Tracker<'_>,
 ) -> Result<Value, Value> {
     let (names, levels, state) = match cursor {
@@ -127,7 +131,7 @@ pub(super) fn deliver_batch(
         bodies,
         unavailable,
         effective_levels,
-    } = resolve(documents, &names, &levels)?;
+    } = resolve(documents, &names, &levels, scanner)?;
     let digest = batch_hash(&bodies);
     let state = match state {
         None => BatchCursor {
@@ -179,6 +183,7 @@ fn resolve(
     documents: &[DeliveryDocument],
     names: &[String],
     levels: &BTreeMap<String, String>,
+    scanner: &mut Scanner,
 ) -> Result<Resolved, Value> {
     let mut seen = HashSet::new();
     let mut bodies = Vec::new();
@@ -195,7 +200,7 @@ fn resolve(
                 continue;
             }
         };
-        let content = match requirement.path {
+        let (skill, content, level) = match requirement.path {
             None => {
                 let Some(skill) = documents
                     .iter()
@@ -208,14 +213,11 @@ fn resolve(
                     .map_err(|message| {
                         error("invalid_level", &format!("{identity}: {message}"), None)
                     })?;
-                match level {
-                    Some(level) => {
-                        let content = format!("Active level: {level}\n\n{}", skill.content);
-                        effective_levels.insert(identity.clone(), level);
-                        content
-                    }
+                let content = match &level {
+                    Some(level) => format!("Active level: {level}\n\n{}", skill.content),
                     None => skill.content.clone(),
-                }
+                };
+                (skill, content, level)
             }
             Some(path) => {
                 let Some(skill) = documents
@@ -231,9 +233,24 @@ fn resolve(
                     unavailable.push(unavailable_entry(identity, "not_found", "File not found"));
                     continue;
                 };
-                file.content.clone()
+                let owner = documents
+                    .iter()
+                    .find(|document| document.id == skill.id && document.path.is_none())
+                    .unwrap_or(skill);
+                (owner, file.content.clone(), None)
             }
         };
+        if let Some(message) = serve_scan_error(scanner, skill, requirement.path, &content) {
+            unavailable.push(unavailable_entry(
+                identity,
+                "security_scan_failed",
+                &message,
+            ));
+            continue;
+        }
+        if let Some(level) = level {
+            effective_levels.insert(identity.clone(), level);
+        }
         bodies.push((identity.clone(), marked_body(identity, &content)));
     }
     Ok(Resolved {

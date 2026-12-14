@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::files::{document_projection, file_type, sha256_hex};
 use crate::model::SkillSummary;
 use crate::registry::Failure;
-use crate::scanner::Scanner;
+use crate::scanner::{ScanFile, Scanner, ServeMode};
 use cursor::{BATCH_PREFIX, CursorState, Fail, Kind, View, decode_cursor};
 use page::build_content_page;
 
@@ -66,7 +66,7 @@ pub fn deliver(
     documents: &[DeliveryDocument],
     tool: DeliveryTool,
     request: &Value,
-    _scanner: &mut Scanner,
+    scanner: &mut Scanner,
     mut track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
     mut diagnose_tracking_failure: impl FnMut(&DomainError),
 ) -> Value {
@@ -76,11 +76,39 @@ pub fn deliver(
         }
     };
     let outcome = match tool {
-        DeliveryTool::Entry => entry(documents, request, &mut track_page),
-        DeliveryTool::Reference => reference(documents, request, &mut track_page),
+        DeliveryTool::Entry => entry(documents, request, scanner, &mut track_page),
+        DeliveryTool::Reference => reference(documents, request, scanner, &mut track_page),
     };
     match outcome {
         Ok(page) | Err(page) => page,
+    }
+}
+
+fn serve_scan_error(
+    scanner: &mut Scanner,
+    skill: &DeliveryDocument,
+    path: Option<&str>,
+    content: &str,
+) -> Option<String> {
+    let source = skill.source_type.as_deref()?;
+    if !matches!(source, "hub" | "github" | "zip" | "url") {
+        return None;
+    }
+    let (mode, path) = match path {
+        Some(path) => (ServeMode::Companion, path),
+        None => (ServeMode::Entry, "SKILL.md"),
+    };
+    // The cache also keys on mode, path and the digest of the complete content.
+    match scanner.scan_served(&skill.id.to_string(), mode, ScanFile { path, content }) {
+        Ok(report) if report.is_safe => None,
+        Ok(report) => Some(format!(
+            "Skill '{}' content at {path} failed security scan (max severity: {}); refusing to serve",
+            skill.name, report.max_severity,
+        )),
+        Err(_) => Some(format!(
+            "clawcare is not installed; refusing to serve skill '{}' from external source ({source}) without a security scan",
+            skill.name,
+        )),
     }
 }
 
@@ -107,6 +135,7 @@ impl crate::registry::Registry {
 fn entry(
     documents: &[DeliveryDocument],
     request: &Value,
+    scanner: &mut Scanner,
     track: Tracker<'_>,
 ) -> Result<Value, Value> {
     let cursor = text(request, "cursor")?;
@@ -126,7 +155,7 @@ fn entry(
                 None,
             ));
         }
-        return batch::deliver_batch(documents, names, levels, cursor, track);
+        return batch::deliver_batch(documents, names, levels, cursor, scanner, track);
     }
     let name = text(request, "name")?;
     let mut skill_id = text(request, "skill_id")?.map(str::to_owned);
@@ -196,6 +225,9 @@ fn entry(
             "Skill content changed after the cursor was issued",
             Some(RESTART_ENTRY),
         ));
+    }
+    if let Some(message) = serve_scan_error(scanner, skill, None, &content) {
+        return Err(error("security_scan_failed", &message, None));
     }
     let state = state.unwrap_or_else(|| CursorState {
         kind: Kind::Skill,
@@ -296,6 +328,7 @@ fn brief_skill(skill: &DeliveryDocument, content: &str) -> Value {
 fn reference(
     documents: &[DeliveryDocument],
     request: &Value,
+    scanner: &mut Scanner,
     track: Tracker<'_>,
 ) -> Result<Value, Value> {
     let cursor = text(request, "cursor")?;
@@ -334,7 +367,12 @@ fn reference(
     let by_id = skill_id
         .as_deref()
         .and_then(|skill_id| Uuid::parse_str(skill_id).ok())
-        .and_then(|skill_id| documents.iter().find(|document| document.id == skill_id));
+        .and_then(|skill_id| {
+            documents
+                .iter()
+                .filter(|document| document.id == skill_id)
+                .min_by_key(|document| document.path.is_some())
+        });
     let found = by_id.or_else(|| {
         name.filter(|name| !name.is_empty()).and_then(|name| {
             documents
@@ -381,6 +419,9 @@ fn reference(
             "Skill file content changed after the cursor was issued",
             Some(RESTART_FILE),
         ));
+    }
+    if let Some(message) = serve_scan_error(scanner, skill, Some(wanted), &file.content) {
+        return Err(error("security_scan_failed", &message, None));
     }
     let view = state
         .as_ref()
