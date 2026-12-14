@@ -372,6 +372,41 @@ fn link_refuses_a_merge_whose_delivered_paths_another_held_task_is_editing() -> 
 }
 
 #[test]
+fn link_refuses_a_merge_whose_first_parent_carries_paths_another_held_task_is_editing() -> Result<()>
+{
+    with_fixture(async |fx| {
+        let Commits { repo, .. } = commits(&fx)?;
+        // The integration branch moves on a path the feature never touches.
+        std::fs::write(fx.checkout.join("src/trunk.rs"), "trunk\n")?;
+        repo.git(&["add", "-A"], None)?;
+        repo.commit("trunk", FEATURE_DATE)?;
+        // The feature merges the integration branch in: the feature is the first parent, and
+        // nothing records which parent the merge will be delivered to.
+        repo.git(&["checkout", "-q", "feature"], None)?;
+        repo.git(
+            &["merge", "-q", "--no-ff", "-m", "merge trunk", "trunk"],
+            Some(FEATURE_DATE),
+        )?;
+        let merge = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+        claim(&fx.client, ROOT, OWNER).await?;
+        owner_holds_child(&fx, json!({"src/shared.rs": 100.0})).await?;
+        // Delivered onto the integration branch, the merge carries the feature's edit, so the
+        // child's live edit of that path refuses it whichever parent it lands on.
+        let result = link(&fx, &repo, &merge, false).await;
+        assert!(
+            result.is_err(),
+            "a merge that can deliver a held path is refused"
+        );
+        let (code, message) = refusal(result);
+        assert_eq!(
+            (code, message.as_str()),
+            (COMMIT_PATHS, refused_for("src/shared.rs").as_str())
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn a_candidate_is_declared_only_off_the_integration_branch() -> Result<()> {
     with_fixture(async |fx| {
         let Commits {
