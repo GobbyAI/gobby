@@ -123,7 +123,10 @@ pub async fn evaluate(
 /// Assemble the tool result from the per-question outcomes.
 pub async fn evaluate_tool(ai: &AiState, state: &Value, questions: &[(String, Value)]) -> Value {
     let answers: Map<String, Value> = evaluate(ai, state, questions).await.into_iter().collect();
-    json!({"answers": answers})
+    let success = answers
+        .values()
+        .any(|outcome| outcome["success"].as_bool() == Some(true));
+    json!({"success": success, "answers": answers})
 }
 
 fn prepare_question(name: &str, input: &Value) -> Option<(DecisionKind, Value)> {
