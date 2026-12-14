@@ -177,6 +177,30 @@ async fn unlinked_missing_and_foreign_tasks_keep_the_gate() {
 }
 
 #[tokio::test]
+async fn malformed_ledger_key_does_not_shadow_claimed_alias() {
+    let probe = probe(true, false);
+    probe.persisted.lock().expect("fixture variables")["task_edited_files"]["#73"] =
+        json!("not a file list");
+    let outcome = deliver(
+        &probe,
+        HookEventType::BeforeTool,
+        json!({
+            "tool_name": "mcp__gobby-tasks__close_task",
+            "tool_input": {"task_id": "#73"},
+        }),
+        PassProject::Project(PROJECT),
+        (true, false),
+    )
+    .await
+    .expect("fixture verdict");
+    decision(outcome, HookDecision::Block);
+    assert_eq!(
+        *probe.commit_reads.lock().expect("fixture reads"),
+        [(PROJECT, TARGET)]
+    );
+}
+
+#[tokio::test]
 async fn linked_commit_read_failure_stays_typed() {
     let probe = probe(true, false);
     probe
