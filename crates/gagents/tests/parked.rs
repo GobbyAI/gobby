@@ -1,13 +1,15 @@
-//! The durable parked check, against the schema.
+//! The parked checks; the durable one against the schema.
 
+use std::cell::Cell;
 use std::time::Duration;
 
-use gobby_agents::parked::has_active_agent_wait;
+use gobby_agents::parked::{has_active_agent_wait, parked_on_completion};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{HubGuard, check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const PARENT: Uuid = Uuid::from_u128(301);
@@ -170,4 +172,93 @@ fn a_parked_check_that_cannot_read_is_an_error() {
     let answers = fixture.parked(&[PARENT]);
     fixture.teardown();
     assert!(matches!(answers[..], [Err(_)]), "{answers:?}");
+}
+
+/// A stagnation finding reads the in-memory waits, a tool loop finding marked as a passive wait
+/// reads the durable subscriptions (a failed read is not parked), and no other finding is parked
+/// or reads either source (`src/gobby/agents/lifecycle_monitor.py:705-721`).
+#[tokio::test]
+async fn parked_checks_durable_and_memory_sources() {
+    let passive = json!({"passive_wait": true});
+    let cases = [
+        (
+            "progress_stagnation",
+            json!({}),
+            true,
+            Ok(false),
+            (true, true, false),
+        ),
+        (
+            "progress_stagnation",
+            passive.clone(),
+            false,
+            Ok(true),
+            (false, true, false),
+        ),
+        (
+            "tool_loop",
+            passive.clone(),
+            false,
+            Ok(true),
+            (true, false, true),
+        ),
+        (
+            "tool_loop",
+            passive.clone(),
+            true,
+            Ok(false),
+            (false, false, true),
+        ),
+        (
+            "tool_loop",
+            passive.clone(),
+            true,
+            Err(()),
+            (false, false, true),
+        ),
+        (
+            "tool_loop",
+            json!({"passive_wait": "true"}),
+            true,
+            Ok(true),
+            (false, false, false),
+        ),
+        (
+            "tool_loop",
+            json!({"passive_wait": false}),
+            true,
+            Ok(true),
+            (false, false, false),
+        ),
+        (
+            "tool_loop",
+            Value::Null,
+            true,
+            Ok(true),
+            (false, false, false),
+        ),
+        ("task_loop", passive, true, Ok(true), (false, false, false)),
+    ];
+    for (layer, details, memory, durable, expected) in cases {
+        let memory_read = Cell::new(false);
+        let durable_read = Cell::new(false);
+        let parked = parked_on_completion(
+            layer,
+            &details,
+            || {
+                memory_read.set(true);
+                memory
+            },
+            async {
+                durable_read.set(true);
+                durable
+            },
+        )
+        .await;
+        assert_eq!(
+            (parked, memory_read.get(), durable_read.get()),
+            expected,
+            "{layer} {details}"
+        );
+    }
 }

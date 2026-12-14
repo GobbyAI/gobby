@@ -47,3 +47,19 @@ pub async fn has_active_agent_wait(
     })
     .await
 }
+
+/// Whether a stuck finding is quiet because its session awaits a completion it subscribed to,
+/// as `LifecycleMonitor._parked_on_completion` decides it
+/// (`src/gobby/agents/lifecycle_monitor.py:705-721`).
+///
+/// A progress stagnation finding reads the in-memory waits. A tool loop finding whose details
+/// mark a passive wait reads the durable subscriptions, and a failed read answers not parked.
+/// No other finding is parked. A source is read only when the finding's layer needs it.
+pub async fn parked_on_completion<E>(
+    _layer: &str,
+    _details: &serde_json::Value,
+    _awaiting_in_memory: impl FnOnce() -> bool,
+    _durable: impl Future<Output = Result<bool, E>>,
+) -> bool {
+    false
+}
