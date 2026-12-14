@@ -13,7 +13,7 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 
 use super::descriptors::*;
-use super::{Arguments, raised, recorded, scope, tool};
+use super::{Arguments, raised, recorded, scope, tool, write_failure};
 use crate::write::WriteError;
 use crate::write::dependencies::{self, DependencyType};
 
@@ -110,7 +110,7 @@ async fn add_dependency(
         Err(error @ (WriteError::SelfDependency | WriteError::Invalid(_))) => {
             Ok(json!({"error": error.to_string()}))
         }
-        Err(error) => Err(raised(error)),
+        Err(error) => Err(write_failure(error)),
     }
 }
 
