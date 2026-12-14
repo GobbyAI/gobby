@@ -177,8 +177,21 @@ pub(crate) async fn effective(State(state): State<Arc<RuntimeState>>) -> Respons
             response
         }
         Ok(None) => runtime_starting(),
+        // A parse error's text can quote the rejected stored value, so only its position is
+        // logged.
         Err(error) => {
-            tracing::error!(target: "gobby.runtime", "config active state read failed: {error}");
+            match error.downcast_ref::<serde_json::Error>() {
+                Some(parse) => tracing::error!(
+                    target: "gobby.runtime",
+                    "config active state read failed: stored state does not parse at line {} column {}",
+                    parse.line(),
+                    parse.column(),
+                ),
+                None => tracing::error!(
+                    target: "gobby.runtime",
+                    "config active state read failed: {error}"
+                ),
+            }
             json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"detail": "Internal server error"}),
