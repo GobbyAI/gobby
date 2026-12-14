@@ -971,9 +971,7 @@ fn every_caller_class() -> Vec<Caller> {
         },
         Caller::DaemonOwned {
             pipeline_execution_id: Some("execution".into()),
-            launcher: LauncherScope::Bound {
-                user_id: Some("user".into()),
-            },
+            launcher: LauncherScope::bound(Some("user".into())),
         },
     ]
 }

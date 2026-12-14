@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from gobby.config.sessions import ContextHandoffConfig
 from gobby.hooks.events import HookEvent, HookEventType, SessionSource
 from gobby.sessions.handoff import (
     HANDOFF_DELIVERY_FAILURES_VARIABLE,
@@ -120,12 +121,13 @@ def _after_tool(
 @pytest.mark.parametrize(
     ("window", "expected"),
     [
-        (None, (200_000, 256_000, 5)),
-        (0, (200_000, 256_000, 5)),
+        (None, (200_000, 225_000, 5)),
+        (0, (200_000, 225_000, 5)),
         (255_999, (128_000, 191_999, 5)),
-        (256_000, (200_000, 256_000, 5)),
-        (258_400, (200_000, 256_000, 5)),
-        (499_999, (200_000, 256_000, 5)),
+        (256_000, (200_000, 225_000, 5)),
+        (258_400, (200_000, 225_000, 5)),
+        (475_000, (200_000, 225_000, 5)),
+        (499_999, (200_000, 225_000, 5)),
         (500_000, (250_000, 300_000, 5)),
         (1_000_000, (250_000, 300_000, 5)),
     ],
@@ -135,6 +137,13 @@ def test_threshold_matrix_uses_window_classes(
     expected: tuple[int, int, int],
 ) -> None:
     assert _thresholds(None, window) == expected
+
+
+def test_custom_extended_window_boundary_preserves_extended_thresholds() -> None:
+    config = ContextHandoffConfig(extended_window_tokens=475_000)
+    assert _thresholds(config, 258_400) == (200_000, 225_000, 5)
+    assert _thresholds(config, 475_000) == (250_000, 300_000, 5)
+    assert _thresholds(config, 1_000_000) == (250_000, 300_000, 5)
 
 
 def test_threshold_overrides_reconfigure_every_field_and_boundary() -> None:
@@ -160,8 +169,9 @@ def test_threshold_overrides_reconfigure_every_field_and_boundary() -> None:
     ("window", "warn_threshold", "block_threshold"),
     [
         (128_000, 64_000, 96_000),
-        (None, 200_000, 256_000),
-        (256_000, 200_000, 256_000),
+        (None, 200_000, 225_000),
+        (256_000, 200_000, 225_000),
+        (258_400, 200_000, 225_000),
         (500_000, 250_000, 300_000),
     ],
 )

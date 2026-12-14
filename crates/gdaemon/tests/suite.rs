@@ -81,6 +81,9 @@ mod auth_family;
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
+#[path = "chat_history.rs"]
+mod chat_history;
+
 #[cfg(unix)]
 #[path = "child_watchdog.rs"]
 mod child_watchdog;

@@ -41,6 +41,18 @@ impl OutputFiles {
         Ok(())
     }
 
+    pub(crate) fn open_stored(
+        &self,
+        run: Uuid,
+        reference: &str,
+        bytes_seen: u64,
+    ) -> Result<gobby_core::files_home::Admitted<std::fs::File>, FilesHomeError> {
+        let receipt = self.read_receipt(run)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "cron output receipt missing")
+        })?;
+        self.open_published(run, reference, receipt.raw, bytes_seen)
+    }
+
     fn read_receipt(&self, run_id: Uuid) -> Result<Option<OutputReceipt>, FilesHomeError> {
         let file = match self.0.open_read(&receipt_path(run_id)?) {
             Ok(file) => file,

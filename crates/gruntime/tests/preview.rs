@@ -178,7 +178,7 @@ fn admissions() -> Vec<(&'static str, Admission)> {
             "daemon_owned",
             Caller::DaemonOwned {
                 pipeline_execution_id: None,
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::unbound(),
             },
         ),
     ];
