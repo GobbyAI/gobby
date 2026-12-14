@@ -397,6 +397,10 @@ impl DriverLifecycle for NativeLifecycle {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(self.evaluate(context, pass))
     }
+
+    fn enforces_tools(&self) -> bool {
+        true
+    }
 }
 
 /// End the event on an agent or step refusal. `state` already holds the step check's writes, so
