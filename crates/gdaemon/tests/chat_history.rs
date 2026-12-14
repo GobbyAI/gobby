@@ -995,6 +995,13 @@ mod attachment_hygiene {
 
     type ClaimState = (Option<String>, Option<String>);
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SweepHome {
+        Available,
+        Unconfigured,
+        MissingDirectory,
+    }
+
     async fn claim_state(db: &Fixture, id: &str) -> Result<Option<ClaimState>> {
         let row = db
             .client
@@ -1010,7 +1017,7 @@ mod attachment_hygiene {
     async fn check_sweep(
         namespace: AttachmentNamespace,
         directory: &str,
-        configure_home: bool,
+        files_home: SweepHome,
     ) -> Result<()> {
         let Some(db) = Fixture::open().await? else {
             return Ok(());
@@ -1095,7 +1102,7 @@ mod attachment_hygiene {
         }
 
         let mut bootstrap = "datastore_mode: local\n".to_owned();
-        if configure_home {
+        if files_home != SweepHome::Unconfigured {
             bootstrap.push_str(&format!("files_home: {}\n", json!(root)));
         }
         let harness = Harness::open_with_bootstrap(
@@ -1107,17 +1114,33 @@ mod attachment_hygiene {
         )
         .await?;
         let sweep = StaleUploads::new(Arc::clone(&db.pool), &harness.state.context);
+        let retained_root = home.path().join("retained-files");
+        if files_home == SweepHome::MissingDirectory {
+            fs::rename(&root, &retained_root)?;
+            assert!(!root.try_exists()?, "the configured files home is missing");
+        }
         let cutoff = CUTOFF.parse::<DateTime<Utc>>()?;
         let (_sender, receiver) = watch::channel(false);
         let removed = timeout(TIMEOUT, sweep.sweep(cutoff, &NativeStop(receiver))).await??;
-        assert_eq!(removed, if configure_home { 2 } else { 0 });
+        let available = files_home == SweepHome::Available;
+        assert_eq!(removed, if available { 2 } else { 0 });
+        if files_home == SweepHome::MissingDirectory {
+            assert!(!root.try_exists()?, "the sweep left the missing home alone");
+            fs::rename(&retained_root, &root)?;
+        }
 
         for (label, id, path, claim, eligible) in fixtures {
-            if eligible && configure_home {
+            if eligible && available {
                 assert_eq!(claim_state(&db, &id).await?, None, "removed {label} row");
                 assert!(!path.try_exists()?, "removed {label} file");
             } else {
-                assert_eq!(claim_state(&db, &id).await?, claim, "kept {label} row");
+                let expected = if eligible && files_home == SweepHome::MissingDirectory {
+                    // Failed cleanup releases its claim and preserves the age of an abandoned upload.
+                    claim.map(|(_, claimed_at)| (None, claimed_at))
+                } else {
+                    claim
+                };
+                assert_eq!(claim_state(&db, &id).await?, expected, "kept {label} row");
                 assert_eq!(fs::read(&path)?, BYTES, "kept {label} file");
             }
         }
@@ -1126,17 +1149,53 @@ mod attachment_hygiene {
 
     #[tokio::test]
     async fn sweep_deletes_only_stale_uploads_in_the_legacy_layout() -> Result<()> {
-        check_sweep(AttachmentNamespace::Legacy, "_personal/attachments", true).await
+        check_sweep(
+            AttachmentNamespace::Legacy,
+            "_personal/attachments",
+            SweepHome::Available,
+        )
+        .await
     }
 
     #[tokio::test]
     async fn sweep_deletes_only_stale_uploads_in_the_canonical_layout() -> Result<()> {
-        check_sweep(AttachmentNamespace::Canonical, "attachments", true).await
+        check_sweep(
+            AttachmentNamespace::Canonical,
+            "attachments",
+            SweepHome::Available,
+        )
+        .await
     }
 
     #[tokio::test]
     async fn sweep_without_files_home_keeps_rows_and_files_in_both_layouts() -> Result<()> {
-        check_sweep(AttachmentNamespace::Legacy, "_personal/attachments", false).await?;
-        check_sweep(AttachmentNamespace::Canonical, "attachments", false).await
+        check_sweep(
+            AttachmentNamespace::Legacy,
+            "_personal/attachments",
+            SweepHome::Unconfigured,
+        )
+        .await?;
+        check_sweep(
+            AttachmentNamespace::Canonical,
+            "attachments",
+            SweepHome::Unconfigured,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn sweep_missing_files_home_releases_claims_and_retains_attachments() -> Result<()> {
+        check_sweep(
+            AttachmentNamespace::Legacy,
+            "_personal/attachments",
+            SweepHome::MissingDirectory,
+        )
+        .await?;
+        check_sweep(
+            AttachmentNamespace::Canonical,
+            "attachments",
+            SweepHome::MissingDirectory,
+        )
+        .await
     }
 }
