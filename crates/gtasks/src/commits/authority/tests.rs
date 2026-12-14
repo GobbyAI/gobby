@@ -227,6 +227,29 @@ pub(super) fn session_caller(session: &str, project: &str) -> ToolCaller {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn checkout_root_normalization_matches_filesystem_order() -> Result<()> {
+    let root = temp_dir("path-normalization")?;
+    let archive = root.join("archive");
+    let current = archive.join("current");
+    std::fs::create_dir_all(&current)?;
+    let alias = root.join("latest");
+    std::os::unix::fs::symlink(&current, &alias)?;
+
+    let reference = alias.join("..");
+    let existing = std::fs::canonicalize(&reference)?;
+    let normalized = normalize_checkout_root(reference.to_str().expect("fixture path is UTF-8"));
+    let missing = root.join("future").join("checkout");
+    let normalized_missing =
+        normalize_checkout_root(missing.to_str().expect("fixture path is UTF-8"));
+    std::fs::remove_dir_all(root)?;
+
+    assert_eq!(normalized_missing.as_deref(), missing.to_str());
+    assert_eq!(normalized.as_deref(), existing.to_str());
+    Ok(())
+}
+
 fn temp_dir(label: &str) -> Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("gobby-commit-{label}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&path)?;
