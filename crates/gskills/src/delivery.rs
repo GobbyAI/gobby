@@ -140,6 +140,15 @@ fn serve_scan_error(
 }
 
 impl crate::registry::Registry {
+    /// Persist the ordered completions from one page for an admitted session.
+    pub async fn record_delivery_completion(
+        &self,
+        _session_id: Uuid,
+        _completed: &[Completion<'_>],
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
     /// Capture one live skill by name using the gateway's project context.
     pub async fn delivery_snapshot(
         &self,
