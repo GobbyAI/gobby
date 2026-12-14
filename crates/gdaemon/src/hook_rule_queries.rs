@@ -11,11 +11,16 @@ use gobby_sessions::variables::effective_agent_role;
 use gobby_tasks::detail::read_rule_task;
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
 use gobby_workflows::condition::HelperError;
+use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::{
     AgentRunRecord, MessageRecord, QueryFuture, SessionQueries, SessionRecord, SessionRole,
     TaskQueries, TaskRecord,
 };
+use gobby_workflows::engine::PassError;
+use gobby_workflows::engine::compiled::CompiledRuleSource;
+use gobby_workflows::engine::pass::{PassDriver, PassInput, PassOutcome};
 use gobby_workflows::evidence::{EvidenceReadUnavailable, SessionTranscript, TranscriptScope};
+use gobby_workflows::seams::{CheckoutReads, NodeCheckoutBackend};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -185,6 +190,20 @@ impl<'a> HookRuleTaskQueries<'a> {
     pub fn new(pool: &'a Pool, scope: ProjectScope) -> Self {
         Self { pool, scope }
     }
+}
+
+/// Evaluate the dormant hook pass with the daemon's task-query boundary.
+pub async fn evaluate_hook_task_pass<S: CompiledRuleSource, B: NodeCheckoutBackend + Send>(
+    _pool: &Pool,
+    driver: &PassDriver,
+    source: &S,
+    input: &PassInput<'_>,
+    reads: &mut CheckoutReads<'_, B>,
+    session_queries: Option<&mut (dyn HelperQueries + Send)>,
+) -> Result<PassOutcome, PassError> {
+    driver
+        .evaluate(source, input, reads, session_queries, None)
+        .await
 }
 
 impl TaskQueries for HookRuleTaskQueries<'_> {
