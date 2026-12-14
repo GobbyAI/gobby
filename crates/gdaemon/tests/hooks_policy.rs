@@ -57,7 +57,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::hook_execution::{
-    Checkouts, Delivery, EXTERNAL, HUB, Hub, PROJECT, SESSION, admitted, uuid,
+    Checkouts, Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, SESSION, admitted, uuid,
 };
 
 const BLOCK_RULE: &str = "fixture-policy-block-read";
@@ -473,6 +473,130 @@ fn mixed_hook_gateway_fifo_all_cli() -> Result<()> {
          the gateway after the hook"
     );
     Ok(())
+}
+
+/// A spawned session's active step reaches the composed pass's rules. An after-tool call reads
+/// the stored step and leaves a lost task binding alone; a prompt rewinds the step to the
+/// binding one, and the prompt's rule reads that (gworkflows tests/support/current_step.rs:79,
+/// :221).
+#[test]
+fn rule_pass_reads_the_hub_active_step() -> Result<()> {
+    const LOST_TASK: &str = "99999999-8888-4777-8666-555555555555";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let snapshot = json!({"steps": [
+        {"name": "bind", "on_mcp_success": [
+            {"server": "gobby-tasks", "tool": "claim_task", "variable": "assigned_task_id"}
+        ]},
+        {"name": "work"}
+    ]});
+    let variables = json!({"is_spawned_agent": true, "assigned_task_id": LOST_TASK});
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[&SESSION, &variables.to_string()],
+    )?;
+    admin.execute(
+        "INSERT INTO agent_step_instances (id, session_id, agent_name, current_step, snapshot_json)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-seat', 'work', $2::text::jsonb)",
+        &[&SESSION, &snapshot.to_string()],
+    )?;
+    drop(admin);
+    for (name, event, variable) in [
+        (
+            "fixture-policy-after-step",
+            "after_tool",
+            "fixture_after_step",
+        ),
+        (
+            "fixture-policy-agent-step",
+            "before_agent",
+            "fixture_agent_step",
+        ),
+    ] {
+        let body = json!({"event": event, "effects": [
+            {"type": "set_variable", "variable": variable, "value": "{{ current_step }}"},
+        ]});
+        seed_rule(&hub, name, 10, body)?;
+    }
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+
+    let after_tool = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Glob",
+        "tool_input": {"pattern": "*.md"},
+        "tool_response": "README.md",
+    });
+    let outcome = run(
+        &port,
+        &Delivery::claude("post-tool-use", EpochScope::Local, after_tool).header(SESSION),
+    )?;
+    ensure!(outcome.is_ok(), "the after-tool delivery ran: {outcome:?}");
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_after_step"),
+        Some(&json!("work")),
+        "an after-tool rule reads the stored step"
+    );
+    assert_eq!(
+        stored_step(&hub)?.as_deref(),
+        Some("work"),
+        "an after-tool read leaves the lost binding alone"
+    );
+
+    let prompt = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "continue",
+    });
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        run(
+            &port,
+            &Delivery::claude("user-prompt-submit", EpochScope::Local, prompt).header(SESSION),
+        )
+    })?;
+    ensure!(outcome.is_ok(), "the prompt delivery ran: {outcome:?}");
+    let failed: Vec<String> = logs
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("Workflow evaluation failed"))
+        .collect();
+    assert!(failed.is_empty(), "the prompt's pass ran: {failed:?}");
+    assert_eq!(
+        stored_step(&hub)?.as_deref(),
+        Some("bind"),
+        "the rewind is stored"
+    );
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_agent_step"),
+        Some(&json!("bind")),
+        "the prompt's rule reads the rewound step"
+    );
+    Ok(())
+}
+
+fn stored_step(hub: &Hub) -> Result<Option<String>> {
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let row = admin.query_one(
+        "SELECT current_step FROM agent_step_instances WHERE session_id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    Ok(row.try_get(0)?)
 }
 
 /// A before-tool delivery of `session` in `source`'s own payload keys.
