@@ -156,6 +156,11 @@ fn tool_fields_and_outcomes_replay_equal() {
         "entry-normalize_tool_fields-alias",
         "entry-normalize_tool_fields-mcp",
         "entry-normalize_tool_fields-mcp-context",
+        "caller-shell_stdin_arguments",
+        "caller-case_arm_tokens",
+        "caller-case_pattern_process_bodies",
+        "caller-process_substitution_bodies",
+        "contrast-_normalization_tools.normalize_tool_fields",
         "negative-test_refused_outline_opens_only_requested_read[0]",
         "negative-test_refused_outline_opens_only_requested_read[1]",
         "hand-_normalization_notifications.normalize_notification_input",
@@ -165,7 +170,9 @@ fn tool_fields_and_outcomes_replay_equal() {
         "required-gobby.hooks.tool_outcomes.hook_event_tool_outcome",
         "hand-tool_outcomes.hook_event_tool_outcome",
         "contrast-tool_outcomes.tool_outcome_from_data",
+        "required-gobby.hooks.code_navigation_recovery.annotate_navigation_outcome",
         "required-gobby.hooks.code_navigation_recovery.annotate_navigation_outcome-verified",
+        "contrast-code_navigation_recovery.annotate_navigation_outcome",
     ] {
         let row = rows.iter().find(|row| row["id"] == id).expect(id);
         let observed = run(&json!({
@@ -196,6 +203,147 @@ fn tool_fields_and_outcomes_replay_equal() {
             "type": "turn_end", "exit_code": 7, "canonical_code_navigation_segments": [],
         })
     );
+}
+
+#[test]
+fn composed_tool_fields_use_d18_cwd_scope_verdict() {
+    assert_composed_d18_scope_verdicts(&["known-bad-vector-b36c9397a142"], false);
+}
+
+#[test]
+fn composed_tool_fields_prove_uv_lock_scope_for_standalone_project() {
+    assert_composed_d18_scope_verdicts(&[UV_LOCK_VECTOR], true);
+}
+
+#[test]
+fn composed_tool_fields_use_d18_uv_scope_on_recorded_checkouts() {
+    assert_composed_d18_scope_verdicts(&[UV_LOCK_VECTOR, "known-bad-vector-857c833813e4"], false);
+}
+
+#[test]
+fn composed_uv_redirects_keep_mutation_scope_unknown() {
+    let run = require_tool_handler("tool_fields_and_outcomes");
+    let oracle = crate::normalization_oracle();
+    let mut vector = oracle["vectors"]
+        .as_array()
+        .expect("normalizer vectors")
+        .iter()
+        .find(|row| row["id"] == UV_LOCK_VECTOR)
+        .expect("lock fixture")
+        .clone();
+    let project = "[project]\nname = 'fixture'\nversion = '0.1.0'\n";
+    vector["setup"]["files"]["pyproject.toml"] = json!(project);
+    vector["setup"]["files"]["sub/pyproject.toml"] = json!(project);
+    vector["setup"]["files"]["sub/script.py"] = json!("# /// script\n# dependencies = []\n# ///\n");
+    for command in [
+        "uv lock --script sub/script.py",
+        "uv sync --directory sub",
+        "UV_PROJECT_ENVIRONMENT=../other uv sync",
+    ] {
+        vector["input"]["args"][0]["tool_input"]["command"] = json!(command);
+        let result = run(&vector);
+        assert_eq!(
+            result["value"]["canonical_repo_mutation"], true,
+            "{command}"
+        );
+        assert_eq!(
+            result["value"]["canonical_repo_mutation_scope_unknown"], true,
+            "{command}"
+        );
+    }
+}
+
+const UV_LOCK_VECTOR: &str = "known-bad-vector-4ceb0723b8f9";
+
+fn assert_composed_d18_scope_verdicts(ids: &[&str], standalone_project: bool) {
+    const ENTRY: &str = "gobby.hooks.normalization.normalize_tool_fields";
+    let run = require_tool_handler("tool_fields_and_outcomes");
+    let oracle = crate::normalization_oracle();
+    let registry: Value = serde_json::from_str(include_str!(
+        "../../../../tests/contracts/rules_known_bad.json"
+    ))
+    .expect("D18 registry");
+    let registry_rows = registry["rows"].as_array().expect("registry rows");
+    let vectors: Vec<_> = oracle["vectors"]
+        .as_array()
+        .expect("normalizer vectors")
+        .iter()
+        .filter(|row| row["entry"] == ENTRY && row.get("known_bad").is_some())
+        .collect();
+    assert_eq!(vectors.len(), 3, "D18 rows for the composed facade");
+
+    let mut mismatches = Vec::new();
+    for id in ids.iter().copied() {
+        let vector = vectors
+            .iter()
+            .copied()
+            .find(|vector| vector["id"] == id)
+            .expect("D18 vector ID");
+
+        let tags = vector["known_bad"].as_array().expect("D18 tags");
+        assert_eq!(tags.len(), 1, "{id}");
+        let row = registry_rows
+            .iter()
+            .find(|row| row["id"] == tags[0])
+            .expect("linked registry row");
+        let field = row["field"].as_str().expect("normalized scope field");
+        assert_eq!(row["entry"], ENTRY, "{id}");
+        assert_eq!(
+            vector["input"]["args"][0]["tool_input"]["command"], row["input"],
+            "{id}"
+        );
+        assert_eq!(vector["expect"][field], row["python_observed"], "{id}");
+        let registered = row["correct"].as_bool().expect("registered scope verdict");
+        assert_eq!(vector["known_bad_expect"][0]["correct"], registered, "{id}");
+        let (label, result) = if standalone_project {
+            // Supplemental case. The recorded Python and native fixture remains unchanged.
+            let mut proven = vector.clone();
+            proven["setup"]["files"]["pyproject.toml"] = json!(
+                r#"[project]
+name = "test-project"
+version = "0.1.0"
+"#
+            );
+            let result = run(&proven);
+            assert_eq!(
+                result["value"]["canonical_write_file_paths"],
+                json!(["{repo}/uv.lock"]),
+                "{id}: proven lock destination"
+            );
+            ("standalone project control", result)
+        } else {
+            ("recorded checkout", run(vector))
+        };
+
+        let mut control = vector.clone();
+        control["input"]["args"][0]["tool_input"]["command"] = row["control"]["input"].clone();
+        let checked_control = run(&control);
+        for (label, data, expected) in [
+            (label, &result["value"], registered),
+            (
+                "control",
+                &checked_control["value"],
+                row["control"]["python_observed"] == true,
+            ),
+        ] {
+            assert_eq!(
+                data["tool_name"], "Bash",
+                "{id} {label}: expected a normalized Bash event"
+            );
+
+            let scope = &data[field];
+            let scope_matches = scope == expected || (!expected && scope.is_null());
+            if !scope_matches {
+                mismatches.push(format!(
+                    "{id} {label}: expected unknown={expected}, got {scope}"
+                ));
+            }
+        }
+        if result["value"]["canonical_repo_mutation"] != true {
+            mismatches.push(format!("{id}: expected a repository mutation"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 fn normalize(run: Handler, data: Value) -> Value {

@@ -640,18 +640,16 @@ async fn forward_daemon_owned_sends_one_fixed_request_with_the_typed_authority()
     let caller = caller(backend);
     let body = json!({"surface": "daemon", "server_name": "synthetic-server", "tool_name": "synthetic_tool", "arguments": {}});
     let scopes = [
-        ("unbound", LauncherScope::Unbound, false, Json::Null),
+        ("unbound", LauncherScope::unbound(), false, Json::Null),
         (
             "bound with a user",
-            LauncherScope::Bound {
-                user_id: Some(USER.into()),
-            },
+            LauncherScope::bound(Some(USER.into())),
             true,
             json!(USER),
         ),
         (
             "bound with no user",
-            LauncherScope::Bound { user_id: None },
+            LauncherScope::bound(None),
             true,
             Json::Null,
         ),
@@ -708,7 +706,7 @@ async fn forward_daemon_owned_sends_one_fixed_request_with_the_typed_authority()
 async fn forward_daemon_owned_refuses_a_body_that_already_carries_an_authority() {
     let (backend, seen) = recording_backend("{\"compat\":1}").await;
     let caller = caller(backend);
-    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::Unbound));
+    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::unbound()));
     let body = json!({"surface": "daemon", "authority": {"class": "daemon_owned"}});
 
     let outcome = match &authority {
@@ -794,7 +792,7 @@ fn from_caller_is_some_only_for_daemon_owned_and_copies_the_launcher() {
 async fn call_daemon_owned_answers_the_endpoint_reply() {
     let (backend, seen) = recording_backend("{\"compat\":1,\"dispatched\":true}").await;
     let client = client(backend);
-    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::Unbound));
+    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::unbound()));
 
     let outcome = match &authority {
         Some(authority) => client
@@ -852,7 +850,8 @@ async fn a_call_whose_reply_is_lost_after_it_was_sent_is_dispatch_unknown_and_se
         )
         .await
         .map(|outcome| outcome.map(|r| r.reply));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The backend counts a request before it closes or holds, and the client's outcome
+        // follows that close or its deadline.
         let sent = *count.lock().expect("request count");
         actual.push((label, outcome, sent));
     }
@@ -1275,7 +1274,7 @@ async fn a_request_over_the_request_bound_is_unavailable_and_never_sent() {
     call.arguments = json!({"value": oversized_value()});
     let mut context = context_req();
     context.arguments = json!({"value": oversized_value()});
-    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::Unbound))
+    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::unbound()))
         .expect("a daemon-owned authority");
 
     let mut actual = Vec::new();
@@ -1300,7 +1299,8 @@ async fn a_request_over_the_request_bound_is_unavailable_and_never_sent() {
         .await
         .map(|outcome| outcome.map(|r| r.reply)),
     ));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A request that reached the holding backend would end in a deadline outcome, never
+    // Unavailable, so the outcomes alone show none was sent; the count is a second witness.
     let sent = *count.lock().expect("request count");
 
     assert_eq!(
@@ -1343,7 +1343,7 @@ async fn a_request_of_exactly_the_bound_is_sent_and_the_authority_overhead_alone
     let (backend, seen) = recording_backend("{\"compat\":1}").await;
     let client = client(backend);
     let parts = api_key_inbound(&[]);
-    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::Unbound))
+    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::unbound()))
         .expect("a daemon-owned authority");
     let added = ",\"authority\":".len()
         + serde_json::to_vec(&authority.to_wire())

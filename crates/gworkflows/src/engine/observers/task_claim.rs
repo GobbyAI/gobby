@@ -11,6 +11,10 @@
 //! Not ported: `_record_unresolved_close_ref` (:82-99), a process-global counter that only
 //! throttles a debug log. Python logs here; the native observers log nothing.
 
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -466,6 +470,253 @@ pub(in crate::engine) fn normalize_task_edited_path(value: &Value) -> Option<Str
         return None;
     }
     Some(path)
+}
+
+/// A `task_live_edit_starts` value that Python's release raises on
+/// (task_claim_state.py:480-494), which leaves the owner's row as stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) struct MalformedLiveStarts;
+
+/// The keys `release_session_dirty_files` mutates (session_edit_ledger.py:227).
+pub(in crate::engine) const RELEASE_KEYS: [&str; 3] = [DIRTY_FILES, DIRTY_CHECKOUTS, LIVE_STARTS];
+const DIRTY_FILES: &str = "session_dirty_files";
+const DIRTY_CHECKOUTS: &str = "session_dirty_file_checkouts";
+const LIVE_STARTS: &str = "task_live_edit_starts";
+
+/// The mutator of `release_session_dirty_files` (session_edit_ledger.py:163-221) over the
+/// stored `session_dirty_files`, `session_dirty_file_checkouts` and `task_live_edit_starts`.
+/// `root` is already normalized. The answer is the released paths and whether to write; a
+/// live-starts value Python raises on is `MalformedLiveStarts`, and nothing is written.
+pub(in crate::engine) fn release_session_dirty_files(
+    variables: &mut Map<String, Value>,
+    requested: &BTreeSet<String>,
+    root: Option<&str>,
+) -> Result<(Vec<String>, bool), MalformedLiveStarts> {
+    let requested: BTreeSet<String> = requested
+        .iter()
+        .filter_map(|path| normalize_task_edited_path(&Value::from(path.as_str())))
+        .collect();
+    let mut checkouts = session_dirty_file_checkouts(variables);
+    let mut checkouts_changed = false;
+    if let Some(root) = root
+        && let Some(index) = checkouts.iter().position(|(checkout, _)| checkout == root)
+    {
+        let paths = &mut checkouts[index].1;
+        let before = paths.len();
+        paths.retain(|path| !requested.contains(path));
+        checkouts_changed = paths.len() != before;
+        if paths.is_empty() {
+            checkouts.remove(index);
+        }
+    }
+    let elsewhere: BTreeSet<&str> = checkouts
+        .iter()
+        .flat_map(|(_, paths)| paths.iter().map(String::as_str))
+        .collect();
+    let mut released: Vec<String> = Vec::new();
+    let mut remaining: Vec<String> = Vec::new();
+    if let Some(Value::Array(values)) = variables.get(DIRTY_FILES) {
+        for path in values.iter().filter_map(normalize_task_edited_path) {
+            let bucket = if requested.contains(&path) && !elsewhere.contains(path.as_str()) {
+                &mut released
+            } else {
+                &mut remaining
+            };
+            if !bucket.contains(&path) {
+                bucket.push(path);
+            }
+        }
+    }
+    if released.is_empty() && !checkouts_changed {
+        return Ok((released, false));
+    }
+    // :216: clean dirt ends each task's live interval.
+    let clean: Vec<String> = match root {
+        Some(_) => requested.into_iter().collect(),
+        None => released.clone(),
+    };
+    release_task_live_edit_starts(variables, &clean, root)?;
+    let checkouts: Map<String, Value> = checkouts
+        .into_iter()
+        .map(|(checkout, paths)| (checkout, Value::from(paths)))
+        .collect();
+    variables.insert(DIRTY_FILES.to_owned(), Value::from(remaining));
+    variables.insert(DIRTY_CHECKOUTS.to_owned(), Value::Object(checkouts));
+    Ok((released, true))
+}
+
+/// `_session_dirty_file_checkouts` (session_edit_ledger.py:17-26): each listed root's truthy
+/// paths as Python text, first occurrence kept.
+fn session_dirty_file_checkouts(variables: &Map<String, Value>) -> Vec<(String, Vec<String>)> {
+    let Some(Value::Object(raw)) = variables.get(DIRTY_CHECKOUTS) else {
+        return Vec::new();
+    };
+    raw.iter()
+        .filter_map(|(root, paths)| {
+            let mut kept: Vec<String> = Vec::new();
+            for path in paths.as_array()?.iter().filter(|path| truthy(path)) {
+                let path = py_str(path);
+                if !kept.contains(&path) {
+                    kept.push(path);
+                }
+            }
+            Some((root.clone(), kept))
+        })
+        .collect()
+}
+
+/// The loop of session_edit_ledger.py:218-219 over `release_task_live_edit_starts`
+/// (task_claim_state.py:480-494): `paths` end under `root`, or under every checkout without
+/// one, and emptied checkouts and tasks are dropped. Each value Python's `list()`, `.get`,
+/// indexing or `.pop` raises on is `MalformedLiveStarts`; a list or string entry is only
+/// read where Python indexes it, and any such index raises or is treated as raising.
+fn release_task_live_edit_starts(
+    variables: &mut Map<String, Value>,
+    paths: &[String],
+    root: Option<&str>,
+) -> Result<(), MalformedLiveStarts> {
+    let starts = match variables.get_mut(LIVE_STARTS) {
+        None => return Ok(()),
+        Some(Value::Object(starts)) => starts,
+        Some(Value::Array(items)) if items.is_empty() => return Ok(()),
+        Some(Value::String(text)) if text.is_empty() => return Ok(()),
+        Some(_) => return Err(MalformedLiveStarts),
+    };
+    let reached = |checkout: Option<&str>| root.is_none_or(|root| checkout == Some(root));
+    let task_ids: Vec<String> = starts.keys().cloned().collect();
+    for task_id in task_ids {
+        let Some(entry) = starts.get_mut(&task_id) else {
+            continue;
+        };
+        let emptied = match entry {
+            Value::Object(checkouts) => {
+                let names: Vec<String> = checkouts.keys().cloned().collect();
+                for name in names.into_iter().filter(|name| reached(Some(name))) {
+                    let Some(Value::Object(starts_by_path)) = checkouts.get_mut(&name) else {
+                        return Err(MalformedLiveStarts);
+                    };
+                    for path in paths {
+                        starts_by_path.remove(path);
+                    }
+                    if starts_by_path.is_empty() {
+                        checkouts.remove(&name);
+                    }
+                }
+                checkouts.is_empty()
+            }
+            Value::Array(items) => {
+                if items.iter().any(|item| reached(item.as_str())) {
+                    return Err(MalformedLiveStarts);
+                }
+                items.is_empty()
+            }
+            Value::String(text) => {
+                let mut buffer = [0; 4];
+                if text
+                    .chars()
+                    .any(|ch| reached(Some(ch.encode_utf8(&mut buffer))))
+                {
+                    return Err(MalformedLiveStarts);
+                }
+                text.is_empty()
+            }
+            _ => return Err(MalformedLiveStarts),
+        };
+        if emptied {
+            starts.remove(&task_id);
+        }
+    }
+    Ok(())
+}
+
+/// `normalize_task_checkout_root` (task_claim_state.py:148-155): the caller's own `~`
+/// expanded, absolute only, then `resolve(strict=False)`, which resolves each link before a
+/// following `..`. Another user's `~name` and an unknown home are refused, as the landed ports
+/// refuse them. It reads the filesystem, so call it off the async thread.
+pub(in crate::engine) fn normalize_task_checkout_root(value: &str) -> Option<String> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    let expanded = match value.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            std::env::home_dir()?.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(value),
+    };
+    if !expanded.is_absolute() {
+        return None;
+    }
+    resolve_non_strict(&expanded)
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+/// One entry of `resolve_non_strict`'s stack: a name still to join, or the end of a link's
+/// target, which records what the link resolved to.
+enum Pending {
+    Name(OsString),
+    LinkDone(PathBuf),
+}
+
+/// `os.path.realpath(path, strict=False)` (posixpath.py `realpath`, Python 3.13) of an absolute
+/// path: components left to right, `..` leaving the resolved parent, each link replaced by its
+/// target before the next component, and a missing or unreadable component kept as named.
+/// Links resolved once are remembered in `seen`; a link met again while its own target is
+/// still being resolved is a loop and is kept as named, as Python keeps it.
+fn resolve_non_strict(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::from("/");
+    let mut pending: Vec<Pending> = Vec::new();
+    push_components(&mut pending, path);
+    let mut seen: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    while let Some(part) = pending.pop() {
+        let name = match part {
+            Pending::LinkDone(link) => {
+                seen.insert(link, Some(resolved.clone()));
+                continue;
+            }
+            Pending::Name(name) => name,
+        };
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next = resolved.join(&name);
+        match seen.get(&next) {
+            Some(Some(target)) => {
+                resolved = target.clone();
+                continue;
+            }
+            Some(None) => {
+                resolved = next;
+                continue;
+            }
+            None => {}
+        }
+        match std::fs::read_link(&next) {
+            Ok(target) => {
+                seen.insert(next.clone(), None);
+                pending.push(Pending::LinkDone(next));
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                push_components(&mut pending, &target);
+            }
+            Err(_) => resolved = next,
+        }
+    }
+    resolved
+}
+
+/// Push `path`'s names onto a stack popped in path order; `.` and the root are dropped.
+fn push_components(pending: &mut Vec<Pending>, path: &Path) {
+    for component in path.components().rev() {
+        match component {
+            Component::Normal(name) => pending.push(Pending::Name(name.to_owned())),
+            Component::ParentDir => pending.push(Pending::Name("..".into())),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
 }
 
 /// `posixpath.normpath`: `.` and empty segments dropped, `..` folded into its parent where one

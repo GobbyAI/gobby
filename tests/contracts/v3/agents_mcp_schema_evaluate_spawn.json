@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_evaluate_spawn",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8654b06686f84247a4d777c14e2875a45302f33a"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "evaluate_spawn",
+      "project_id": "d56e5a40-0fed-5933-8aa7-c77781141a5a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"evaluate_spawn\",\n    \"description\": \"Dry-run evaluation of spawn_agent. Defaults parent_session_id to current session.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"agent\": {\n          \"type\": \"string\",\n          \"default\": \"default\"\n        },\n        \"workflow\": {\n          \"type\": \"string\"\n        },\n        \"task_id\": {\n          \"type\": \"string\"\n        },\n        \"checkout_mode\": {\n          \"type\": \"string\"\n        },\n        \"provider\": {\n          \"type\": \"string\"\n        },\n        \"model\": {\n          \"type\": \"string\"\n        },\n        \"branch_name\": {\n          \"type\": \"string\"\n        },\n        \"base_branch\": {\n          \"type\": \"string\"\n        },\n        \"parent_session_id\": {\n          \"type\": \"string\"\n        },\n        \"project_path\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "evaluate_spawn",
+          "description": "Dry-run evaluation of spawn_agent. Defaults parent_session_id to current session.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "agent": {
+                "type": "string",
+                "default": "default"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "task_id": {
+                "type": "string"
+              },
+              "checkout_mode": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "branch_name": {
+                "type": "string"
+              },
+              "base_branch": {
+                "type": "string"
+              },
+              "parent_session_id": {
+                "type": "string"
+              },
+              "project_path": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

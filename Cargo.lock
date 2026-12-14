@@ -2613,6 +2613,7 @@ dependencies = [
  "chrono",
  "gobby-core",
  "gobby-sessions",
+ "gobby-templates",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -2620,6 +2621,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+ "unicode-properties",
  "uuid",
 ]
 
@@ -2658,15 +2660,20 @@ name = "gobby-chat"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
+ "form_urlencoded",
  "gobby-core",
+ "gobby-projects",
  "gobby-test-support",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2869,10 +2876,12 @@ dependencies = [
  "deadpool-postgres",
  "dirs",
  "fancy-regex",
+ "flate2",
  "form_urlencoded",
  "futures-util",
  "gobby-agents",
  "gobby-ai",
+ "gobby-chat",
  "gobby-codeindex",
  "gobby-core",
  "gobby-cron",
@@ -2900,6 +2909,7 @@ dependencies = [
  "postgres",
  "rand 0.8.6",
  "rcgen",
+ "regex",
  "ring",
  "schemars",
  "serde",
@@ -3105,6 +3115,29 @@ dependencies = [
  "tracing",
  "unicode-properties",
  "uuid",
+]
+
+[[package]]
+name = "gobby-skills"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "fancy-regex",
+ "gobby-core",
+ "gobby-test-support",
+ "pulldown-cmark",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tokio",
+ "tokio-postgres",
+ "tree-sitter",
+ "tree-sitter-python",
+ "tree-sitter-yaml",
+ "unicode-normalization",
+ "uuid",
+ "yaml_serde",
 ]
 
 [[package]]

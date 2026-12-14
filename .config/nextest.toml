@@ -143,7 +143,8 @@ test-group = 'gterm-pty'
 # (#24228) leaked in 13 of 80 full-binary iterations, 3 of them on explicit_drain;
 # the same probe leaked 0 of 40 with this group and 0 of 40 for explicit_drain
 # run alone. Group it with the other host_lifecycle module.
-filter = 'package(gobby-terminals) & binary(suite) & test(/^host_lifecycle::/)'
+# Host unit tests also spawn fixture children, so share the same group.
+filter = 'package(gobby-terminals) & ((binary(suite) & test(/^host_lifecycle::/)) | test(/^host::/))'
 test-group = 'gterm-pty'
 
 [[profile.default.overrides]]

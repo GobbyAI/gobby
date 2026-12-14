@@ -20,6 +20,7 @@ pub mod comments;
 pub mod create;
 pub mod crud;
 pub mod dependencies;
+pub mod observed_files;
 pub mod transitions;
 
 pub(crate) use crate::model::isoformat;

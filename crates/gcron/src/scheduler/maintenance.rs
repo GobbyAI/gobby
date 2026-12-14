@@ -245,6 +245,7 @@ pub(super) async fn finish(
     };
     let changed = if let Some(capture) = capture {
         let bytes_seen = i64::try_from(capture.bytes_seen).map_err(DomainError::internal)?;
+        let raw_ref = capture.input_error.is_none().then_some(capture.reference.as_str());
         tx.execute(
             "UPDATE cron_runs SET status = $4, completed_at = $5, error = $6, output = $7,
                  output_bytes_seen = $8, output_truncated = $9, output_raw_ref = $10
@@ -260,7 +261,7 @@ pub(super) async fn finish(
                 &output,
                 &bytes_seen,
                 &capture.truncated,
-                &capture.reference,
+                &raw_ref,
             ],
         )
         .await

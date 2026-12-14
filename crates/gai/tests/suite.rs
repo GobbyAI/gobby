@@ -10,6 +10,8 @@ mod generation;
 mod maintenance;
 #[path = "providers.rs"]
 mod providers;
+#[path = "quota_signals.rs"]
+mod quota_signals;
 #[path = "readiness.rs"]
 mod readiness;
 #[path = "readiness_credentials.rs"]
