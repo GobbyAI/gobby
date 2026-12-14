@@ -45,6 +45,8 @@ pub struct Probe {
     pub base_merge_branches: Mutex<HashMap<(Uuid, Uuid, PathBuf), BaseMergeBranches>>,
     pub seen: Mutex<Vec<Seen>>,
     pub loads: AtomicUsize,
+    /// The trigger list of every rule load, in order.
+    pub load_triggers: Mutex<Vec<Vec<RuleTriggerEvent>>>,
     pub block_audit: Mutex<Vec<(String, String)>>,
     // Green binds subject() to a single in-memory implementation of the native
     // session-variable and audit store seam, reading and writing this map.
@@ -220,6 +222,11 @@ impl CompiledRuleSource for Source {
         _project_id: Option<Uuid>,
     ) -> impl Future<Output = Result<Vec<StoredRule>, DefinitionsUnavailable>> + Send {
         self.probe.loads.fetch_add(1, Ordering::SeqCst);
+        self.probe
+            .load_triggers
+            .lock()
+            .expect("fixture load triggers")
+            .push(triggers.to_vec());
         ready(Ok(self
             .rows
             .iter()

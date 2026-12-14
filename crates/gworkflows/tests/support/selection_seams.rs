@@ -213,7 +213,8 @@ pub async fn applied_notes(
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::TurnEnd,
+        triggers: &[RuleTriggerEvent::TurnEnd],
+        event_type: RuleTriggerEvent::TurnEnd.as_str(),
         project_id,
         project_path: None,
         data: &empty,
