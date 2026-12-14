@@ -67,26 +67,110 @@ fn nfc_os(value: &OsStr) -> OsString {
 /// `str(PurePosixPath(path))`, with Python's `.` as the empty path so a join reads as
 /// pathlib's does.
 fn pure_path(path: &OsStr) -> PathBuf {
-    PathBuf::from(path)
+    let (initial, parts) = posix_parts(path.as_bytes());
+    join_parts(initial, &parts)
+}
+
+/// A POSIX path's leading slashes as Python keeps them (exactly two stay two), and its
+/// parts with `.` and empty parts dropped.
+fn posix_parts(path: &[u8]) -> (&'static [u8], Vec<&[u8]>) {
+    let initial: &'static [u8] = match path.iter().take_while(|byte| **byte == b'/').count() {
+        0 => b"",
+        2 => b"//",
+        _ => b"/",
+    };
+    let parts = path
+        .split(|byte| *byte == b'/')
+        .filter(|part| !matches!(*part, b"" | b"."))
+        .collect();
+    (initial, parts)
+}
+
+fn join_parts(initial: &[u8], parts: &[&[u8]]) -> PathBuf {
+    let mut out = initial.to_vec();
+    out.extend_from_slice(&parts.join(&b'/'));
+    PathBuf::from(OsString::from_vec(out))
 }
 
 /// `posixpath.abspath`: `normpath(join(os.getcwd(), path))`.
 fn abspath(path: &OsStr, cwd: &Path) -> PathBuf {
-    let _ = cwd;
-    PathBuf::from(path)
+    let path = path.as_bytes();
+    let mut joined = Vec::new();
+    if !path.starts_with(b"/") {
+        joined.extend_from_slice(cwd.as_os_str().as_bytes());
+        if !joined.is_empty() && !joined.ends_with(b"/") {
+            joined.push(b'/');
+        }
+    }
+    joined.extend_from_slice(path);
+    let (initial, parts) = posix_parts(&joined);
+    let mut folded: Vec<&[u8]> = Vec::new();
+    for part in parts {
+        match part {
+            b".." if folded.last().is_some_and(|last| *last != b"..") => {
+                folded.pop();
+            }
+            b".." if !initial.is_empty() => {}
+            _ => folded.push(part),
+        }
+    }
+    join_parts(initial, &folded)
 }
 
 /// `tempfile.gettempdir()` (CPython 3.14.3 `_candidate_tempdir_list` and
-/// `_get_default_tempdir`): the first usable candidate, made absolute.
+/// `_get_default_tempdir`): the first usable candidate, made absolute unless it is exactly
+/// `os.curdir`, which is probed relative to `cwd` and returned as given.
 fn temp_dir(var: &dyn Fn(&str) -> Option<OsString>, cwd: &Path) -> Option<PathBuf> {
-    let _ = var;
-    std::iter::once(abspath(cwd.as_os_str(), cwd)).find(|dir| usable(dir))
+    ["TMPDIR", "TEMP", "TMP"]
+        .into_iter()
+        .filter_map(var)
+        .filter(|dirname| !dirname.is_empty())
+        .chain(["/tmp", "/var/tmp", "/usr/tmp"].map(OsString::from))
+        .chain(std::iter::once(cwd.as_os_str().to_owned()))
+        .map(|dir| {
+            if dir == "." {
+                PathBuf::from(dir)
+            } else {
+                abspath(&dir, cwd)
+            }
+        })
+        .find(|dir| usable(&cwd.join(dir)))
 }
 
-/// Whether a file can be created, written and removed in `dir`.
+/// `_RandomNameSequence`'s alphabet.
+const NAME_CHARACTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_";
+
+/// Whether a file can be created, written and removed in `dir`: up to 100 fresh names, any
+/// refusal but an existing name ending the directory's turn.
 fn usable(dir: &Path) -> bool {
-    let _ = dir;
-    true
+    use rand::Rng as _;
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut rng = rand::thread_rng();
+    for _ in 0..100 {
+        let name: String = (0..8)
+            .map(|_| char::from(NAME_CHARACTERS[rng.gen_range(0..NAME_CHARACTERS.len())]))
+            .collect();
+        let path = dir.join(name);
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path);
+        match opened {
+            Ok(mut file) => {
+                let wrote = file.write(b"blat");
+                drop(file);
+                return std::fs::remove_file(&path).is_ok() && wrote.is_ok();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -22,7 +22,9 @@ pub fn lower(value: &str) -> String {
 
 /// Python's `unicodedata.normalize("NFC", value)`.
 pub fn nfc(value: &str) -> String {
-    value.to_owned()
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(value)
+        .into_owned()
 }
 
 /// Python's `str.isspace` for one code point: Unicode `White_Space` plus the
