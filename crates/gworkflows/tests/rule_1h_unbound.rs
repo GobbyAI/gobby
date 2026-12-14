@@ -102,7 +102,6 @@ const PYTHON_HELPERS: &[&str] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
     Evidence,
-    Gates,
     Ag5,
     Unwired,
 }
@@ -111,9 +110,6 @@ enum Owner {
 enum Failure {
     Unbound(Owner),
 }
-
-// Each row records the helper's Python source and its port commit.
-const DEFERRED: &[(&str, u8, Owner)] = &[];
 
 // AG-5 owns the dormant pod binding; it is not part of the commit 13 ratchet.
 // condition_helpers_pods.py:19-73; condition_helpers_sessions.py:543-621.
@@ -230,26 +226,10 @@ fn unbound(name: &str) -> Option<Failure> {
     );
     let owner = match owner {
         UnboundOwner::Evidence => Owner::Evidence,
-        UnboundOwner::Gates => Owner::Gates,
         UnboundOwner::Dormant => Owner::Ag5,
         UnboundOwner::Unwired => Owner::Unwired,
     };
     Some(Failure::Unbound(owner))
-}
-
-#[test]
-fn deferred_helpers_fail_closed_with_owner() {
-    for &(name, commit, owner) in DEFERRED {
-        assert!(
-            PYTHON_HELPERS.contains(&name),
-            "unknown inventory name: {name}"
-        );
-        assert_eq!(
-            unbound(name),
-            Some(Failure::Unbound(owner)),
-            "{name}: owned by commit {commit}",
-        );
-    }
 }
 
 #[test]
@@ -292,14 +272,13 @@ fn answered_helpers_are_not_unbound() {
 fn every_inventory_name_has_one_disposition() {
     let inventory = gobby_workflows::condition::helpers::INVENTORY;
     assert_eq!(
-        DEFERRED.len() + DORMANT.len() + UNWIRED.len() + ANSWERED.len(),
+        DORMANT.len() + UNWIRED.len() + ANSWERED.len(),
         inventory.len(),
     );
     for &name in inventory {
-        let listed = DEFERRED
+        let listed = DORMANT
             .iter()
-            .map(|&(entry, _, _)| entry)
-            .chain(DORMANT.iter().copied())
+            .copied()
             .chain(UNWIRED.iter().copied())
             .chain(ANSWERED.iter().copied())
             .filter(|&entry| entry == name)

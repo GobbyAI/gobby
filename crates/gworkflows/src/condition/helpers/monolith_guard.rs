@@ -18,10 +18,14 @@ const LINE_LIMIT: usize = 1_000;
 const NODE_READ_LIMIT: usize = 8_388_608;
 const NODE_READ_BATCH: usize = 1_000;
 
+mod projection;
+pub(crate) use projection::projected_monolith_paths;
+
 struct Projection {
     relative: String,
     current_count: usize,
     unavailable: Option<String>,
+    bytes: Option<Vec<u8>>,
 }
 
 pub(crate) fn outstanding_monolith_paths<B: NodeCheckoutBackend>(
@@ -123,15 +127,18 @@ fn projection_for_path<B: NodeCheckoutBackend>(
         return node_projection(checkout, root, absolute);
     }
     let path = Path::new(absolute).canonicalize().ok()?;
-    let relative = guard_relative(root, &path)?;
+    local_projection(root, &path)
+}
+
+fn local_projection(root: &Path, path: &Path) -> Option<Projection> {
+    let relative = guard_relative(root, path)?;
     // Confined read (security hold b85b604a); errors drop as parity, hard links and non-unix included.
-    let current_count = crate::seams::read_checkout_source(root, &path, usize::MAX)
-        .ok()?
-        .map_or(0, |bytes| line_count(&bytes));
+    let bytes = crate::seams::read_checkout_source(root, path, usize::MAX).ok()?;
     Some(Projection {
         relative,
-        current_count,
+        current_count: bytes.as_deref().map_or(0, line_count),
         unavailable: None,
+        bytes,
     })
 }
 
@@ -149,6 +156,7 @@ fn node_projection<B: NodeCheckoutBackend>(
                 relative,
                 current_count: 0,
                 unavailable: Some(node_diagnostic(&error.code, Some(error.machine_id))),
+                bytes: None,
             });
         }
         Err(CheckoutReadError::NotNodeDelivery) => return None,
@@ -158,17 +166,19 @@ fn node_projection<B: NodeCheckoutBackend>(
         return None;
     }
     let relative = node_relative(root, &fact.resolved)?;
-    let current_count = if fact.kind == PathKind::File {
-        line_count(fact.data.as_deref().unwrap_or_default())
+    let bytes = if fact.kind == PathKind::File {
+        fact.data
     } else {
-        0
+        None
     };
+    let current_count = bytes.as_deref().map_or(0, line_count);
     let unavailable = (fact.truncated && current_count < LINE_LIMIT)
         .then(|| node_diagnostic(&CheckoutReadCode::Truncated, checkout.node_machine_id()));
     Some(Projection {
         relative,
         current_count,
         unavailable,
+        bytes,
     })
 }
 

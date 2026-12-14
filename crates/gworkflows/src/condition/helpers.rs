@@ -154,8 +154,6 @@ pub fn is_helper(name: &str) -> bool {
 pub enum UnboundOwner {
     /// Transcript evidence.
     Evidence,
-    /// Gates.
-    Gates,
     /// Served by Python until its team binding.
     Dormant,
     /// No module dispatches it yet.
@@ -166,7 +164,6 @@ impl UnboundOwner {
     fn reason(self) -> &'static str {
         match self {
             Self::Evidence => "helper owned by the transcript evidence module is not bound",
-            Self::Gates => "helper owned by the gate module is not bound",
             Self::Dormant => "helper served by Python until its team binding",
             Self::Unwired => "helper has no dispatcher yet",
         }
@@ -175,10 +172,9 @@ impl UnboundOwner {
 
 /// Helpers whose owning module is not bound yet; a call fails closed.
 const UNBOUND: &[(&str, UnboundOwner)] = {
-    use UnboundOwner::{Dormant, Gates, Unwired};
+    use UnboundOwner::{Dormant, Unwired};
     &[
         ("dev_pod_launch_refusal", Dormant),
-        ("projected_monolith_paths", Gates),
         ("remote_fetch_execution", Unwired),
     ]
 };

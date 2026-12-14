@@ -103,12 +103,16 @@ pub trait CheckoutHelpers: Send {
 }
 
 const OUTSTANDING_MONOLITH_PATHS: &str = "outstanding_monolith_paths";
+const PROJECTED_MONOLITH_PATHS: &str = "projected_monolith_paths";
 
 /// Whether a helper needs the delivery's checkout reads.
 pub(super) fn is_checkout_helper(name: &str) -> bool {
     matches!(
         name,
-        CHECKOUT_WRITE_PATHS_MATCH | NAVIGATION_REQUIRES_INDEX | OUTSTANDING_MONOLITH_PATHS
+        CHECKOUT_WRITE_PATHS_MATCH
+            | NAVIGATION_REQUIRES_INDEX
+            | OUTSTANDING_MONOLITH_PATHS
+            | PROJECTED_MONOLITH_PATHS
     )
 }
 
@@ -128,6 +132,15 @@ impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
                 self,
                 project_path,
                 variables,
+                &args,
+            );
+        }
+        if name == PROJECTED_MONOLITH_PATHS {
+            return helpers::monolith_guard::projected_monolith_paths(
+                self,
+                project_path,
+                None,
+                None,
                 &args,
             );
         }
@@ -741,6 +754,16 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
                 self.variables,
                 name,
                 args,
+            );
+            return Box::pin(async move { result });
+        }
+        if name == PROJECTED_MONOLITH_PATHS {
+            let result = helpers::monolith_guard::projected_monolith_paths(
+                self.reads,
+                self.input.project_path,
+                super::selection::tool_input(self.input.data),
+                Some(self.input.data),
+                &args,
             );
             return Box::pin(async move { result });
         }
