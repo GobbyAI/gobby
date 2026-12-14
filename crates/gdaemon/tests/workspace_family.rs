@@ -875,3 +875,6 @@ fn recorded_input_schema(row: &McpRow) -> Value {
     required.sort_unstable();
     json!({"type":"object","properties":properties,"required":required})
 }
+
+#[path = "workspace_family/read_ws.rs"]
+mod read_ws;
