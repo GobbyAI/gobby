@@ -216,6 +216,12 @@ fn typed_navigation_outages_require_attributable_output() {
             [false, true],
         ),
         (
+            "gcode outline source.rs | head -n 5 < notes.txt",
+            None,
+            None,
+            [false, true],
+        ),
+        (
             "echo \"$(cat notes.txt)\"; gcode outline source.rs",
             None,
             None,
