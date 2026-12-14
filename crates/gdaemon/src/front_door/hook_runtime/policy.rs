@@ -3,7 +3,6 @@
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 
 use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::Pool;
@@ -12,7 +11,7 @@ use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_sessions::SessionServices;
 use gobby_sessions::mutate::StatusSink;
 use gobby_workflows::engine::compiled::HubRuleSource;
-use gobby_workflows::engine::driver::DriverError;
+use gobby_workflows::engine::driver::{DriverError, RuleDriver};
 use gobby_workflows::engine::eval_context::ProjectRecord;
 use gobby_workflows::engine::hub_enforcement::{
     HubToolEnforcement, RunTermination, ToolRegistrations,
@@ -32,7 +31,8 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::super::hook_execution::{HookExecution, RulePass};
-use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
+use super::gateway::GatewayPolicy;
+use crate::mcp::dispatch::PreDispatch;
 
 /// The rule pass's collaborators that no production owner provides yet.
 pub struct PolicySeams {
@@ -73,7 +73,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         helpers,
         definitions,
         runs,
-        pending_tool_contexts: _,
+        pending_tool_contexts,
     } = seams;
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
@@ -91,33 +91,27 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     .with_active_step_read(Arc::new(HubActiveStepRead::new(Arc::clone(&pool))));
     let driver = NativeRuleDriver::new(
         HubRuleSource::new(Arc::clone(&pool)),
-        HubStore { pool, hub },
+        HubStore {
+            pool: Arc::clone(&pool),
+            hub,
+        },
         definitions,
         Arc::new(lifecycle),
     );
+    let driver: Arc<dyn RuleDriver> = Arc::new(driver);
+    let tool_classes = ToolClassPolicy::default();
     RulePasses {
+        gateway: Arc::new(GatewayPolicy {
+            driver: Arc::clone(&driver),
+            tool_classes: tool_classes.clone(),
+            pending: pending_tool_contexts,
+            pool,
+            hub,
+        }),
         hook: RulePass {
-            driver: Arc::new(driver),
-            tool_classes: ToolClassPolicy::default(),
+            driver,
+            tool_classes,
         },
-        gateway: Arc::new(GatewayPolicy),
-    }
-}
-
-/// The gateway's pre-dispatch policy.
-struct GatewayPolicy;
-
-impl PreDispatch for GatewayPolicy {
-    fn deadline(&self) -> Duration {
-        Duration::ZERO
-    }
-
-    fn before<'a>(
-        &'a self,
-        _ctx: &'a CallContext,
-        _call: &'a CanonicalCall,
-    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
-        Box::pin(async { Err(PolicyError::Unavailable) })
     }
 }
 
