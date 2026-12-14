@@ -5,12 +5,14 @@ pub mod health;
 pub mod list;
 mod models;
 pub mod usage;
+mod usage_route;
 pub mod version_gate;
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::Path;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Response};
@@ -19,6 +21,7 @@ use gobby_core::route_family::RouteFamily;
 
 use crate::AiState;
 use health::WebChatHealth;
+use usage::UsageService;
 
 const LIST: &str = "/api/providers";
 const MODELS: &str = "/api/providers/models";
@@ -28,11 +31,12 @@ const MODELS: &str = "/api/providers/models";
 struct ProvidersServices {
     health: Arc<dyn WebChatHealth>,
     ai: Arc<AiState>,
+    usage: Option<Arc<UsageService>>,
 }
 
 /// The `providers` family. It owns `/api/providers`. Without services it mounts no route
 /// and claims no request, so the front door proxies every request under it to Python.
-/// With services it serves the provider list and model catalog.
+/// With services it serves the provider list, model catalog and usage.
 pub struct ProvidersFamily {
     services: Option<ProvidersServices>,
 }
@@ -44,8 +48,14 @@ impl ProvidersFamily {
 
     /// A family that reads `health` for web chat availability and `ai` for the registry.
     pub fn with_services(health: Arc<dyn WebChatHealth>, ai: Arc<AiState>) -> Self {
+        let usage = ai.local_store().map(|store| {
+            Arc::new(UsageService::new(
+                Arc::clone(&store.pool),
+                &store.machine_id,
+            ))
+        });
         Self {
-            services: Some(ProvidersServices { health, ai }),
+            services: Some(ProvidersServices { health, ai, usage }),
         }
     }
 }
@@ -64,6 +74,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProvidersFamily {
             return Router::new();
         };
         let list_services = services.clone();
+        let usage = services.usage.clone();
         Router::new()
             .route(
                 LIST,
@@ -85,12 +96,19 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProvidersFamily {
                     }
                 }),
             )
+            .route(
+                usage_route::PATH,
+                get(move |Path(provider): Path<String>| {
+                    let usage = usage.clone();
+                    async move { usage_route::response(usage.as_ref(), &provider).await }
+                }),
+            )
     }
 
     fn claims(&self, parts: &Parts) -> bool {
         self.services.is_some()
             && parts.method == Method::GET
-            && matches!(parts.uri.path(), LIST | MODELS)
+            && (matches!(parts.uri.path(), LIST | MODELS) || usage_route::matches(parts.uri.path()))
     }
 }
 
