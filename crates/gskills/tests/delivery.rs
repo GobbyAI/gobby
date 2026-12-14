@@ -189,6 +189,132 @@ fn scanner() -> Scanner {
 }
 
 #[test]
+fn external_entry_refuses_before_serving_any_page() {
+    let content = format!("{}\nsynthetic marker\n", unicode_body());
+    let mut entry = document("external-entry", None, &content);
+    entry.source_type = Some("hub".into());
+    let response = deliver(
+        &[entry],
+        DeliveryTool::Entry,
+        &json!({"name":"external-entry"}),
+        &mut scanner(),
+        no_tracking,
+    );
+    assert_eq!(
+        response,
+        failure(
+            "security_scan_failed",
+            "Skill 'external-entry' content at SKILL.md failed security scan (max severity: HIGH); refusing to serve",
+            None,
+        ),
+    );
+}
+
+#[test]
+fn external_reference_uses_owning_skill_source() {
+    let mut entry = document("external-reference", None, "Ordinary instructions.");
+    entry.source_type = Some("github".into());
+    let mut reference = document(
+        "external-reference",
+        Some("references/guide.md"),
+        "synthetic marker",
+    );
+    reference.id = entry.id;
+    let mut tracked = Vec::new();
+    let response = deliver(
+        &[entry, reference],
+        DeliveryTool::Reference,
+        &json!({"name":"external-reference","path":"references/guide.md"}),
+        &mut scanner(),
+        |ids| {
+            tracked.extend_from_slice(ids);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        response,
+        failure(
+            "security_scan_failed",
+            "Skill 'external-reference' content at references/guide.md failed security scan (max severity: HIGH); refusing to serve",
+            None,
+        ),
+    );
+    assert!(tracked.is_empty());
+}
+
+#[test]
+fn external_batch_refuses_items_before_completion() {
+    let mut entry = document("external-batch", None, "synthetic marker");
+    entry.source_type = Some("zip".into());
+    let mut reference = document(
+        "external-batch",
+        Some("references/guide.md"),
+        "synthetic marker",
+    );
+    reference.id = entry.id;
+    let mut clean = document("external-clean", None, "Ordinary instructions.");
+    clean.source_type = Some("hub".into());
+    let mut tracked = Vec::new();
+    let response = deliver(
+        &[entry, reference, clean],
+        DeliveryTool::Entry,
+        &json!({"names":["external-batch","external-batch:references/guide.md","external-clean"]}),
+        &mut scanner(),
+        |ids| {
+            tracked.extend_from_slice(ids);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        result(&response)["unavailable"],
+        json!([
+            {"identity":"external-batch","error_code":"security_scan_failed","message":"Skill 'external-batch' content at SKILL.md failed security scan (max severity: HIGH); refusing to serve"},
+            {"identity":"external-batch:references/guide.md","error_code":"security_scan_failed","message":"Skill 'external-batch' content at references/guide.md failed security scan (max severity: HIGH); refusing to serve"}
+        ]),
+    );
+    assert_batch_stream(&[response], &[("external-clean", "Ordinary instructions.")]);
+    assert_eq!(tracked, ["external-clean"]);
+}
+
+#[test]
+fn external_entry_refuses_when_scanner_is_unavailable() {
+    let mut entry = document("external-unavailable", None, "Ordinary instructions.");
+    entry.source_type = Some("url".into());
+    let response = deliver(
+        &[entry],
+        DeliveryTool::Entry,
+        &json!({"name":"external-unavailable"}),
+        &mut Scanner::from_rules_json("invalid rules"),
+        no_tracking,
+    );
+    assert_eq!(
+        response,
+        failure(
+            "security_scan_failed",
+            "clawcare is not installed; refusing to serve skill 'external-unavailable' from external source (url) without a security scan",
+            None,
+        ),
+    );
+}
+
+#[test]
+fn local_entry_does_not_require_an_external_scanner() {
+    let mut entry = document("local-entry", None, "Ordinary instructions.");
+    entry.source_type = Some("local".into());
+    let response = deliver(
+        &[entry],
+        DeliveryTool::Entry,
+        &json!({"name":"local-entry"}),
+        &mut Scanner::from_rules_json("invalid rules"),
+        no_tracking,
+    );
+    assert_eq!(
+        result(&response)["skill"]["content"],
+        "Ordinary instructions."
+    );
+}
+
+#[test]
 fn brief_entry_projects_only_present_compatibility_and_tools() {
     let mut with_compatibility = document("alpha", None, "Body.");
     with_compatibility.description = "Full-view description".to_owned();
