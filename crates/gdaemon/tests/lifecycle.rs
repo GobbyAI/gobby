@@ -528,18 +528,94 @@ fn crash_backoff_caps_at_thirty_seconds() {
     assert_eq!(crash_delay(u32::MAX), Duration::from_secs(30));
 }
 
+const MARKED_INTENT_EXIT: &str = r#"import asyncio
+import json
+import os
+import time
+from pathlib import Path
+
+with (Path(os.environ['GOBBY_HOME']) / 'starts').open('a') as starts:
+    starts.write('a')
+
+import recovery_worker as worker
+from gobby.shutdown_intent import write_shutdown_intent
+
+async def write_intent_then_exit(_spawn):
+    while not (worker.HOME / 'release-marker-exit').exists():
+        await asyncio.sleep(worker.POLL_SECONDS)
+    marker = worker._script()['shutdown_marker']
+    if 'source' in marker:
+        write_shutdown_intent(**marker, home=worker.HOME)
+    else:
+        marker['timestamp'] = time.time()
+        (worker.HOME / 'shutdown_intent_active.json').write_text(json.dumps(marker))
+    os._exit(0)
+
+worker._exit_on_spawn_marker = write_intent_then_exit
+worker.main()
+"#;
+
+async fn marker_exit_supervisor(
+    db: &TestDb,
+    home: &Path,
+    marker: serde_json::Value,
+) -> Result<BackendSupervisor> {
+    fs::write(
+        home.join("fixture.json"),
+        serde_json::to_vec(&json!({"exit_on_spawn_marker": true, "shutdown_marker": marker}))?,
+    )?;
+    db.marked_supervisor_with(home, MARKED_INTENT_EXIT, |_| {})
+        .await
+}
+
+async fn wait_for_marker_exit(
+    supervisor: &mut BackendSupervisor,
+    home: &Path,
+    shutdown: watch::Receiver<bool>,
+    deadline: Duration,
+) -> Result<SupervisorExit> {
+    let worker = supervisor.worker_ops();
+    let release = async {
+        while worker.current().is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        fs::write(home.join("release-marker-exit"), "")?;
+        Ok(())
+    };
+    let (outcome, ()) = timeout(deadline, async {
+        tokio::try_join!(supervisor.run(shutdown), release)
+    })
+    .await??;
+    Ok(outcome)
+}
+
 #[tokio::test]
 async fn terminal_drain_marker_reaches_runtime_owner() -> Result<()> {
     database_case(async |db| {
-        for (intent, expected) in [("stop", SupervisorExit::StopTerminals), ("restart", SupervisorExit::RestartTerminals)] {
+        for (intent, expected) in [
+            ("stop", SupervisorExit::StopTerminals),
+            ("restart", SupervisorExit::RestartTerminals),
+        ] {
             let home = TempDir::new()?;
-            let script = format!("import os,pathlib,json,time; p=pathlib.Path(os.environ['GOBBY_HOME']); (p/'shutdown_intent_active.json').write_text(json.dumps({{'intent':'{intent}','timestamp':time.time(),'details':{{'drain_terminals':True}}}})); raise SystemExit(0)");
-            let mut supervisor = db.supervisor(home.path(), &script).await?;
+            let marker = json!({"intent": intent, "details": {"drain_terminals": true}});
+            let mut supervisor = marker_exit_supervisor(db, home.path(), marker).await?;
             let (stop, rx) = watch::channel(false);
-            assert_eq!(timeout(Duration::from_secs(5), supervisor.run(rx.clone())).await??, expected);
+            assert_eq!(
+                wait_for_marker_exit(
+                    &mut supervisor,
+                    home.path(),
+                    rx.clone(),
+                    Duration::from_secs(5)
+                )
+                .await?,
+                expected
+            );
             let pid_file = home.path().join("gobby.pid");
             if expected == SupervisorExit::RestartTerminals {
-                assert!(claim_pid_file(&pid_file, Role::Daemon)?.is_none(), "host restart lost native PID ownership");
+                assert!(
+                    claim_pid_file(&pid_file, Role::Daemon)?.is_none(),
+                    "host restart lost native PID ownership"
+                );
                 stop.send(true)?;
                 assert_eq!(supervisor.run(rx).await?, SupervisorExit::Stopped);
             }
@@ -549,7 +625,8 @@ async fn terminal_drain_marker_reaches_runtime_owner() -> Result<()> {
             drop(successor);
         }
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[tokio::test]
@@ -1181,17 +1258,11 @@ raise SystemExit(0 if n!=2 else 1)
 async fn backend_stop_marker_exits_without_respawn() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
-        let script = r#"import os,pathlib
-from gobby.shutdown_intent import write_shutdown_intent
-home=pathlib.Path(os.environ['GOBBY_HOME']); starts=home/'starts'
-with starts.open('a') as output: output.write('a')
-write_shutdown_intent('test_stop','stop',home=home)
-raise SystemExit(0)
-"#;
-        let mut supervisor = db.supervisor(home.path(), script).await?;
+        let marker = json!({"source": "test_stop", "intent": "stop"});
+        let mut supervisor = marker_exit_supervisor(db, home.path(), marker).await?;
         let (_tx, rx) = watch::channel(false);
         assert_eq!(
-            timeout(Duration::from_secs(10), supervisor.run(rx)).await??,
+            wait_for_marker_exit(&mut supervisor, home.path(), rx, Duration::from_secs(10)).await?,
             SupervisorExit::Stopped
         );
         assert_eq!(fs::read_to_string(home.path().join("starts"))?, "a");
@@ -1206,17 +1277,15 @@ raise SystemExit(0)
 async fn full_restart_marker_exits_without_respawn_and_survives_for_successor() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
-        let script = r#"import os,pathlib
-from gobby.shutdown_intent import write_shutdown_intent
-home=pathlib.Path(os.environ['GOBBY_HOME']); starts=home/'starts'
-with starts.open('a') as output: output.write('a')
-write_shutdown_intent('cli_restart','restart',home=home,details={'restart_scope':'supervisor'})
-raise SystemExit(0)
-"#;
-        let mut supervisor = db.supervisor(home.path(), script).await?;
+        let marker = json!({
+            "source": "cli_restart",
+            "intent": "restart",
+            "details": {"restart_scope": "supervisor"}
+        });
+        let mut supervisor = marker_exit_supervisor(db, home.path(), marker).await?;
         let (_tx, rx) = watch::channel(false);
         assert_eq!(
-            timeout(Duration::from_secs(10), supervisor.run(rx)).await??,
+            wait_for_marker_exit(&mut supervisor, home.path(), rx, Duration::from_secs(10)).await?,
             SupervisorExit::Stopped
         );
         assert_eq!(fs::read_to_string(home.path().join("starts"))?, "a");
@@ -1462,10 +1531,10 @@ async fn lease_lock_held_by_another_task_fails_the_supervisor_at_its_bound() -> 
     .await
 }
 
-/// While a backend has not exited, the supervisor reports what it waits on at the configured
-/// cadence, so a stuck start is visible in the daemon log instead of silent.
 const IDLE_MARKED_WORKER: &str = "import recovery_worker\nrecovery_worker.main()";
 
+/// While a backend has not exited, the supervisor reports what it waits on at the configured
+/// cadence, so a stuck start is visible in the daemon log instead of silent.
 #[tokio::test]
 async fn silent_backend_wait_is_reported_each_interval() -> Result<()> {
     database_case(async |db| {
