@@ -2,9 +2,12 @@
 //! does not schedule refreshes.
 
 pub mod collectors;
+mod context_window;
 pub mod coverage;
 mod seed;
 mod store;
+
+pub use context_window::resolve_context_window;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

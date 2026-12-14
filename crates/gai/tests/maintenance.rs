@@ -1941,12 +1941,14 @@ async fn grok_catalog_parser_coerces_truthy_id_before_aliases() {
 type MetadataAliases = BTreeMap<(String, String), String>;
 
 fn context_window_fixture_adapter<'a>(
-    _pool: &'a Pool,
-    _aliases: &'a MetadataAliases,
-    _provider: &'a str,
-    _model: &'a str,
+    pool: &'a Pool,
+    aliases: &'a MetadataAliases,
+    provider: &'a str,
+    model: &'a str,
 ) -> BoxFut<'a, Option<i32>> {
-    Box::pin(async { None })
+    Box::pin(gobby_ai::providers::capabilities::resolve_context_window(
+        pool, aliases, provider, model,
+    ))
 }
 
 async fn insert_context_metadata(pool: &Pool, model: &str, context_length: i32) {
