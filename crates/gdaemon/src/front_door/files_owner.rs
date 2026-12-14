@@ -169,6 +169,57 @@ mod tests {
         assert!(!read.get());
     }
 
+    #[tokio::test]
+    async fn history_owner_transport_refuses_non_loopback_http_before_reading_credentials() {
+        use std::cell::Cell;
+
+        for origin in ["http://192.0.2.10:9", "http://hub.example.invalid:9"] {
+            let relay = HubRelay::new(origin, None).unwrap();
+            let credential_read = Cell::new(false);
+            let request = Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/chat/conversation/messages")
+                .body(Body::empty())
+                .unwrap();
+            let result = forward_history_delete(Some(&relay), request, async || {
+                credential_read.set(true);
+                Err(HistoryDeleteError::Unavailable)
+            })
+            .await;
+
+            assert!(matches!(result, Err(HistoryDeleteError::Unavailable)));
+            assert!(!credential_read.get(), "credential lookup for {origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn history_owner_transport_accepts_pinned_https_and_numeric_loopback_http() {
+        let hostname = "hub.example.invalid";
+        let cert = rcgen::generate_simple_self_signed(vec![hostname.to_owned()]).unwrap();
+        let pem = cert.cert.pem();
+        for (origin, pinned_pem) in [
+            ("https://hub.example.invalid:9", Some(pem.as_bytes())),
+            ("http://127.0.0.1:9", None),
+            ("http://[::1]:9", None),
+        ] {
+            let relay = HubRelay::new(origin, pinned_pem).unwrap();
+            let request = Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/chat/conversation/messages")
+                .body(Body::empty())
+                .unwrap();
+            let result = forward_history_delete(Some(&relay), request, async || {
+                Err(HistoryDeleteError::Transport)
+            })
+            .await;
+
+            assert!(
+                matches!(result, Err(HistoryDeleteError::Transport)),
+                "{origin}"
+            );
+        }
+    }
+
     #[test]
     fn only_a_native_projects_family_serves_attachments() {
         assert!(
