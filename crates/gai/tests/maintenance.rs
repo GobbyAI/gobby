@@ -1,4 +1,6 @@
 //! Dormant model-capability maintenance, exercised only with synthetic catalog data.
+#[path = "maintenance/endpoint_health.rs"]
+mod endpoint_health;
 #[path = "maintenance/metadata.rs"]
 mod metadata;
 
