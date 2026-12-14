@@ -6,7 +6,8 @@
 //! (src/gobby/storage/hub/postgres_pool.py, `advisory_lock_keys`) and stores
 //! the row delta of `SessionVariableManager.append_to_set_variable` with
 //! `preserve_order=True` (src/gobby/workflows/state_manager.py,
-//! `_mutate_variables` with `apply_defaults=True`).
+//! `_mutate_variables` with `apply_defaults=True`). `mutate_in` is that
+//! `_mutate_variables` for any declared key scope, inside a caller's transaction.
 
 use serde_json::{Map, Value};
 use uuid::Uuid;

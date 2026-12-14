@@ -56,7 +56,7 @@ use gobby_workflows::engine::driver::{
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookDecision, HookResponse};
+use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -440,9 +440,9 @@ fn codex_port(built: &Built) -> CodexObservationsPort {
 }
 
 /// The handles a binding is built over; each case removes the one it tests.
-struct Parts {
+struct Parts<D = Recorder> {
     pool: bool,
-    pass: Option<Arc<Recorder>>,
+    pass: Option<Arc<D>>,
     sink: bool,
     codex: Option<CodexObservationsPort>,
     projects: Option<ClaudeProjectsRoot>,
@@ -453,8 +453,8 @@ struct Parts {
     receipts: Option<Arc<dyn ReceiptPreparation>>,
 }
 
-impl Parts {
-    fn with(pass: &Arc<Recorder>) -> Self {
+impl<D> Parts<D> {
+    fn with(pass: &Arc<D>) -> Self {
         Self {
             pool: true,
             pass: Some(Arc::clone(pass)),
@@ -477,7 +477,7 @@ fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
     }
 }
 
-fn binding(hub: &Hub, parts: Parts) -> HookExecution {
+fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution {
     let mut extensions = ContextExtensions::new();
     if let Some(driver) = parts.pass {
         extensions.insert(RulePass {
@@ -2710,23 +2710,631 @@ fn a_droid_session_start_without_a_session_id_warns_with_key_names_only() -> Res
     Ok(())
 }
 
+/// AGY deliveries. Every PreInvocation runs a synthesized start pass and then its own, and
+/// answers both in one response (src/gobby/adapters/agy.py:127-204).
+mod agy {
+    use super::*;
+
+    /// What one rule pass saw. `released` counts the admission's releases when it began.
+    #[derive(Debug, PartialEq)]
+    struct Pass {
+        event: HookEventType,
+        synthetic: bool,
+        session_id: Option<Uuid>,
+        project: PassProject,
+        released: usize,
+    }
+
+    /// A rule pass that answers a session start with `start` and any other event with
+    /// `original`, and frees its admission when it ends, as the native driver does.
+    struct Passes {
+        seen: Mutex<Vec<Pass>>,
+        start: Reply,
+        original: Reply,
+        released: Arc<AtomicUsize>,
+    }
+
+    impl RuleDriver for Passes {
+        fn evaluate<'a>(
+            &'a self,
+            input: DriverInput<'a>,
+        ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+            let event = input.event.event_type;
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push(Pass {
+                    event,
+                    synthetic: input
+                        .event
+                        .metadata
+                        .contains_key("_synthetic_session_start"),
+                    session_id: input.session_id,
+                    project: input.project,
+                    released: self.released.load(Ordering::SeqCst),
+                });
+            }
+            input.admission.release();
+            let reply = if event == HookEventType::SessionStart {
+                (self.start)()
+            } else {
+                (self.original)()
+            };
+            Box::pin(async move { reply })
+        }
+
+        fn outcome_snapshot(&self) -> OutcomeSnapshot {
+            OutcomeSnapshot::new()
+        }
+    }
+
+    /// The rendered response and whether it is a verdict.
+    type Answer = Result<(Value, bool), AdapterExecutionError>;
+
+    /// One delivery's answer, its passes, and its admission's releases at the end.
+    type Run = (Answer, Vec<Pass>, usize);
+
+    /// Runs `delivery` with `start` and `original` as its passes' answers.
+    fn run_passes(
+        hub: &Hub,
+        delivery: &Delivery,
+        (start, original): (Reply, Reply),
+        receipts: Option<Arc<dyn ReceiptPreparation>>,
+    ) -> Result<Run> {
+        let passes = Arc::new(Passes {
+            seen: Mutex::default(),
+            start,
+            original,
+            released: Arc::clone(&delivery.released),
+        });
+        let parts = Parts {
+            receipts,
+            ..Parts::with(&passes)
+        };
+        let answer = run(&binding(hub, parts), delivery)?
+            .map(|outcome| (json!(outcome.response), outcome.evaluated));
+        let seen = passes
+            .seen
+            .lock()
+            .map(|mut seen| std::mem::take(&mut *seen))
+            .unwrap_or_default();
+        Ok((answer, seen, delivery.released.load(Ordering::SeqCst)))
+    }
+
+    /// A hub that holds the AGY session `EXTERNAL` as `SESSION`.
+    fn agy_hub() -> Result<Hub> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+        Ok(hub)
+    }
+
+    /// A hub delivery of the bound session in AGY's own payload keys, with `fields` added.
+    fn agy(hub: &Hub, hook_type: &'static str, fields: Value) -> Delivery {
+        let mut input = json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [hub.project_dir],
+            "machine_id": HUB,
+        });
+        if let (Some(input), Value::Object(fields)) = (input.as_object_mut(), fields) {
+            input.extend(fields);
+        }
+        let mut delivery = Delivery::claude(hook_type, EpochScope::Local, input)
+            .header(SESSION)
+            .envelope(ENVELOPE);
+        delivery.source = "agy";
+        delivery
+    }
+
+    fn read_call() -> Value {
+        json!({"toolCall": {"name": "view_file", "args": {"file_path": "README.md"}}})
+    }
+
+    /// A pass of the bound session that begins while the admission is still held.
+    fn bound_pass(event: HookEventType, synthetic: bool) -> Result<Pass> {
+        Ok(Pass {
+            event,
+            synthetic,
+            session_id: Some(uuid(SESSION)?),
+            project: PassProject::Project(uuid(PROJECT)?),
+            released: 0,
+        })
+    }
+
+    /// `response` with the receipt `counted` prepares.
+    fn receipted(mut response: Value) -> Value {
+        response["_gobby_delivery_receipt"] = json!({
+            "receipt_id": "r-door-1",
+            "original_envelope_id": ENVELOPE,
+            "delivery_generation": 2,
+        });
+        response
+    }
+
+    fn counted(count: u32) -> Result<Option<PreparedReceipt>, DispatchError> {
+        Ok(prepared()?.map(|receipt| PreparedReceipt {
+            force_continue_count: Some(count),
+            ..receipt
+        }))
+    }
+
+    /// AGY's answer to a denied PostInvocation.
+    fn forced() -> Value {
+        json!({
+            "terminationBehavior": "force_continue",
+            "injectSteps": [{"ephemeralMessage": DENY_REASON}],
+        })
+    }
+
+    /// The same answer without its marker: the turn ends, and the reason is still shown.
+    fn unforced() -> Value {
+        json!({"injectSteps": [{"ephemeralMessage": DENY_REASON}]})
+    }
+
+    /// The failure of an answer whose `contributors` contexts need two pages in all.
+    fn uncarried(contributors: &str) -> Answer {
+        Err(AdapterExecutionError::Failed {
+            message: format!("cannot carry context without a readable queue: {contributors}"),
+        })
+    }
+
+    const TWO_PAGES: &str = "response.context (page 1/2), response.context (page 2/2)";
+
+    fn turn_context() -> Result<DriverOutcome, DriverError> {
+        carrying(allow(), "Turn context.".to_owned())
+    }
+
+    /// Every hook but PreInvocation runs one pass and renders AGY's own shape.
+    #[test]
+    fn a_hook_with_one_dispatch_runs_one_pass_and_renders_its_answer() -> Result<()> {
+        use HookEventType::{AfterAgent, AfterTool, BeforeTool, SessionStart, Stop};
+
+        let hub = agy_hub()?;
+        let (local, remote) = (EpochScope::Local, node()?);
+        let bound = Some(SESSION);
+        let nothing = json!({});
+        let denied = json!({"decision": "deny", "reason": DENY_REASON});
+        let continued = json!({"decision": "continue", "reason": DENY_REASON});
+        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        let (allow, deny, context): (Reply, Reply, Reply) = (allow, deny, turn_context);
+
+        let mut wrong = Vec::new();
+        for (name, hook_type, event, scope, session, reply, want) in [
+            (
+                "tool allow",
+                "PreToolUse",
+                BeforeTool,
+                local,
+                bound,
+                allow,
+                &nothing,
+            ),
+            (
+                "tool deny",
+                "PreToolUse",
+                BeforeTool,
+                local,
+                bound,
+                deny,
+                &denied,
+            ),
+            (
+                "tool deny unbound",
+                "PreToolUse",
+                BeforeTool,
+                local,
+                None,
+                deny,
+                &denied,
+            ),
+            (
+                "tool deny node",
+                "PreToolUse",
+                BeforeTool,
+                remote,
+                None,
+                deny,
+                &denied,
+            ),
+            (
+                "tool result",
+                "PostToolUse",
+                AfterTool,
+                local,
+                bound,
+                deny,
+                &nothing,
+            ),
+            ("stop allow", "Stop", Stop, local, bound, allow, &nothing),
+            ("stop deny", "Stop", Stop, local, bound, deny, &continued),
+            (
+                "turn end",
+                "PostInvocation",
+                AfterAgent,
+                local,
+                bound,
+                context,
+                &shown,
+            ),
+            (
+                "session start",
+                "SessionStart",
+                SessionStart,
+                local,
+                bound,
+                context,
+                &shown,
+            ),
+        ] {
+            let mut delivery = agy(&hub, hook_type, read_call());
+            delivery.scope = scope;
+            delivery.header = session.map(str::to_owned);
+            let mut project = PROJECT;
+            if scope != local {
+                project = NODE_PROJECT;
+                delivery.input["workspacePaths"] = json!(["/srv/node-app"]);
+                delivery.input["machine_id"] = json!(NODE);
+            }
+            let observed = run_passes(&hub, &delivery, (reply, reply), None)?;
+            let expected: Run = (
+                Ok((want.clone(), event == BeforeTool && session.is_some())),
+                vec![Pass {
+                    event,
+                    synthetic: false,
+                    session_id: session.map(uuid).transpose()?,
+                    project: PassProject::Project(uuid(project)?),
+                    released: 0,
+                }],
+                1,
+            );
+            if observed != expected {
+                wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A denied PostInvocation forces another turn only with a counted receipt of at most ten
+    /// (receipt_redelivery.py:102-154). Python also keeps the marker on a receipt without a
+    /// count; nothing would cap that one, so it is stripped here.
+    #[test]
+    fn force_continue_needs_a_counted_receipt_within_its_budget() -> Result<()> {
+        let hub = agy_hub()?;
+        let bound = Some(SESSION);
+        let rows: [(_, Option<Prepare>, _, _); 8] = [
+            ("first", Some(|| counted(1)), bound, receipted(forced())),
+            ("tenth", Some(|| counted(10)), bound, receipted(forced())),
+            (
+                "eleventh",
+                Some(|| counted(11)),
+                bound,
+                receipted(unforced()),
+            ),
+            ("uncounted", Some(prepared), bound, receipted(unforced())),
+            ("no receipt", Some(no_receipt), bound, unforced()),
+            ("store error", Some(receipt_store_down), bound, unforced()),
+            ("no store", None, bound, unforced()),
+            ("no session", Some(|| counted(1)), None, unforced()),
+        ];
+        let mut wrong = Vec::new();
+        for (name, prepare, session, want) in rows {
+            let mut delivery = agy(&hub, "PostInvocation", json!({"executionNum": 7}));
+            delivery.header = session.map(str::to_owned);
+            let receipts = prepare.map(Receipts::new);
+            let store = receipts
+                .clone()
+                .map(|store| store as Arc<dyn ReceiptPreparation>);
+            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), store)?;
+            let asks = receipts.map(|receipts| receipts.seen());
+            let expected_asks = prepare.map(|_| {
+                session
+                    .map(|session| Prepared {
+                        execution_num: Some(7),
+                        ..asked(session, ENVELOPE, json!({}), false)
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            });
+            let observed = (answer, asks);
+            let expected = (Ok((want, false)), expected_asks);
+            if observed != expected {
+                wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// The hub's own store counts one execution's continuations across deliveries.
+    #[test]
+    fn the_hub_store_ends_an_execution_after_ten_continuations() -> Result<()> {
+        let hub = agy_hub()?;
+        let mut forced = Vec::new();
+        for (turn, execution) in (1..=11).map(|turn| (turn, 7)).chain([(12, 8)]) {
+            let delivery = agy(&hub, "PostInvocation", json!({"executionNum": execution}))
+                .envelope(&format!("n-1767225600000-agy-{turn}"));
+            let store =
+                HubReceiptPreparation::new(Arc::clone(&hub.pool), Arc::new(chrono::Utc::now));
+            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), Some(Arc::new(store)))?;
+            let (response, _) = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            assert_eq!(response["injectSteps"], unforced()["injectSteps"]);
+            forced.push(response["terminationBehavior"] == json!("force_continue"));
+        }
+        let mut expected = vec![true; 12];
+        expected[10] = false;
+        assert_eq!(forced, expected);
+        Ok(())
+    }
+
+    /// agy_contract.py:55-70, and hooks.py:284: only a forced continuation spends budget.
+    #[test]
+    fn only_a_forced_continuation_asks_with_its_execution_number() -> Result<()> {
+        let hub = agy_hub()?;
+        let (allow, deny): (Reply, Reply) = (allow, deny);
+        let turn_end = "PostInvocation";
+        let mut wrong = Vec::new();
+        for (name, hook_type, fields, reply, want) in [
+            (
+                "integer",
+                turn_end,
+                json!({"executionNum": 7}),
+                deny,
+                Some(7),
+            ),
+            (
+                "text",
+                turn_end,
+                json!({"executionNum": "7"}),
+                deny,
+                Some(7),
+            ),
+            (
+                "padded",
+                turn_end,
+                json!({"executionNum": " 7 "}),
+                deny,
+                Some(7),
+            ),
+            (
+                "negative",
+                turn_end,
+                json!({"executionNum": "-3"}),
+                deny,
+                Some(-3),
+            ),
+            (
+                "canonical key first",
+                turn_end,
+                json!({"execution_num": 4, "executionNum": 7}),
+                deny,
+                Some(4),
+            ),
+            (
+                "boolean",
+                turn_end,
+                json!({"executionNum": true}),
+                deny,
+                None,
+            ),
+            ("float", turn_end, json!({"executionNum": 7.0}), deny, None),
+            (
+                "word",
+                turn_end,
+                json!({"executionNum": "seven"}),
+                deny,
+                None,
+            ),
+            ("absent", turn_end, json!({}), deny, None),
+            ("allowed", turn_end, json!({"executionNum": 7}), allow, None),
+            ("stop", "Stop", json!({"executionNum": 7}), deny, None),
+        ] {
+            let receipts = Receipts::new(no_receipt);
+            let delivery = agy(&hub, hook_type, fields);
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (reply, reply), Some(receipts.clone()))?;
+            ensure!(answer.is_ok(), "{name}: {answer:?}");
+            let observed: Vec<_> = receipts
+                .seen()
+                .into_iter()
+                .map(|ask| ask.execution_num)
+                .collect();
+            if observed != [want] {
+                wrong.push((name, observed, want));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A denied PostInvocation stands without the context it cannot carry, and that pass's
+    /// staged effects go with the context. Every other answer keeps the error, so the
+    /// fallback never turns into an allow.
+    #[test]
+    fn only_a_denied_post_invocation_stands_without_its_context() -> Result<()> {
+        let hub = agy_hub()?;
+        let allowed: Reply = || carrying(staging(), two_pages());
+        let denied: Reply = || carrying(staging_deny(), two_pages());
+        let mut wrong = Vec::new();
+        for (name, hook_type, reply, want) in [
+            (
+                "denied turn end",
+                "PostInvocation",
+                denied,
+                Ok((receipted(forced()), false)),
+            ),
+            (
+                "allowed turn end",
+                "PostInvocation",
+                allowed,
+                uncarried(TWO_PAGES),
+            ),
+            (
+                "denied turn start",
+                "PreInvocation",
+                denied,
+                uncarried(TWO_PAGES),
+            ),
+        ] {
+            let receipts = Receipts::new(|| counted(1));
+            let delivery = agy(&hub, hook_type, json!({"executionNum": 7}));
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (allow, reply), Some(receipts.clone()))?;
+            let asks = want
+                .is_ok()
+                .then(|| Prepared {
+                    execution_num: Some(7),
+                    ..asked(SESSION, ENVELOPE, json!({}), false)
+                })
+                .into_iter()
+                .collect::<Vec<_>>();
+            let observed = (answer, receipts.seen());
+            let expected = (want, asks);
+            if observed != expected {
+                wrong.push((name, observed, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// Both passes run on the delivery's one admission: the start pass leaves it held, and
+    /// the original pass frees it. One receipt carries both passes' effects and the start's
+    /// cleared help deferral (agy.py:178-187). Python clears it at once, receipt or none.
+    #[test]
+    fn a_pre_invocation_runs_a_start_pass_and_then_its_own() -> Result<()> {
+        let hub = agy_hub()?;
+        let start: Reply = || carrying(staging(), "Start context.".to_owned());
+        let original: Reply = || {
+            let mut outcome = turn_context()?;
+            outcome.staged_effects.pending_message_ids = Some(json!(["m-2"]));
+            Ok(outcome)
+        };
+        for (fields, event) in [
+            (json!({}), HookEventType::BeforeAgent),
+            (json!({"invocationNum": 0}), HookEventType::BeforeAgent),
+            (json!({"invocationNum": 3}), HookEventType::BeforeModel),
+        ] {
+            let receipts = Receipts::new(prepared);
+            let delivery = agy(&hub, "PreInvocation", fields);
+            let observed = run_passes(&hub, &delivery, (start, original), Some(receipts.clone()))?;
+            let merged = json!({
+                "injectSteps": [{"ephemeralMessage": "Start context.\n\nTurn context."}],
+            });
+            let passes = vec![
+                bound_pass(HookEventType::SessionStart, true)?,
+                bound_pass(event, false)?,
+            ];
+            let effects = json!({
+                "pending_message_ids": ["m-1", "m-2"],
+                "session_variables": {"_help_deferred_activation": false},
+            });
+            assert_eq!(
+                (observed, receipts.seen()),
+                (
+                    (Ok((receipted(merged), false)), passes, 1),
+                    vec![asked(SESSION, ENVELOPE, effects, false)],
+                )
+            );
+        }
+        Ok(())
+    }
+
+    /// agy.py:178-182: only an allowed start that shows context clears the help deferral.
+    #[test]
+    fn a_start_without_shown_context_leaves_the_help_deferral() -> Result<()> {
+        let hub = agy_hub()?;
+        let silent: Reply = allow;
+        let denied: Reply = || carrying(deny(), "Start context.".to_owned());
+        for (name, start) in [("no context", silent), ("denied", denied)] {
+            let receipts = Receipts::new(no_receipt);
+            let delivery = agy(&hub, "PreInvocation", json!({}));
+            let (answer, _, _) =
+                run_passes(&hub, &delivery, (start, allow), Some(receipts.clone()))?;
+            ensure!(answer.is_ok(), "{name}: {answer:?}");
+            assert_eq!(
+                receipts.seen(),
+                vec![asked(SESSION, ENVELOPE, json!({}), false)],
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Both passes look up the session themselves; a miss leaves both without one, and the
+    /// merged answer still renders, with no receipt.
+    #[test]
+    fn an_unbound_pre_invocation_runs_both_passes_without_a_session() -> Result<()> {
+        let hub = agy_hub()?;
+        let receipts = Receipts::new(prepared);
+        let mut delivery = agy(&hub, "PreInvocation", json!({}));
+        delivery.header = None;
+        let observed = run_passes(
+            &hub,
+            &delivery,
+            (turn_context, allow),
+            Some(receipts.clone()),
+        )?;
+        let passes = [
+            bound_pass(HookEventType::SessionStart, true)?,
+            bound_pass(HookEventType::BeforeAgent, false)?,
+        ]
+        .map(|pass| Pass {
+            session_id: None,
+            ..pass
+        });
+        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        assert_eq!(
+            (observed, receipts.seen()),
+            ((Ok((shown, false)), Vec::from(passes), 1), Vec::new())
+        );
+        Ok(())
+    }
+
+    /// A start pass past its deadline ends the run: the original never starts, and the
+    /// admission stays held for the worker's end to free. Any other start failure continues
+    /// (rule_evaluator.py:185-203), so the original pass runs.
+    #[test]
+    fn a_failed_start_pass_stops_the_original_only_on_its_deadline() -> Result<()> {
+        let hub = agy_hub()?;
+        let late: Reply = || Err(DriverError::DeadlineExceeded);
+        let broken: Reply = || Err(DriverError::SeamUnavailable);
+
+        let delivery = agy(&hub, "PreInvocation", json!({}));
+        assert_eq!(
+            run_passes(&hub, &delivery, (late, turn_context), None)?,
+            (
+                Err(AdapterExecutionError::EvaluationTimedOut {
+                    message: "DeadlineExceeded".to_owned(),
+                }),
+                vec![bound_pass(HookEventType::SessionStart, true)?],
+                0,
+            )
+        );
+
+        let delivery = agy(&hub, "PreInvocation", json!({}));
+        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        assert_eq!(
+            run_passes(&hub, &delivery, (broken, turn_context), None)?,
+            (
+                Ok((shown, false)),
+                vec![
+                    bound_pass(HookEventType::SessionStart, true)?,
+                    bound_pass(HookEventType::BeforeAgent, false)?,
+                ],
+                1,
+            )
+        );
+        Ok(())
+    }
+}
+
 #[test]
 fn other_clis_are_unavailable() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let pass = Recorder::new(allow);
-    let binding = binding(&hub, Parts::with(&pass));
-    let mut answers = Vec::new();
-    for source in ["agy", "git"] {
-        let mut delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call("/"));
-        delivery.source = source;
-        answers.push(run(&binding, &delivery)?);
-    }
+    let mut delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call("/"));
+    delivery.source = "git";
     assert_eq!(
-        answers,
-        vec![
-            unavailable("no adapter execution for agy"),
-            unavailable("no adapter execution for git"),
-        ]
+        run(&binding(&hub, Parts::with(&pass)), &delivery)?,
+        unavailable("no adapter execution for git")
     );
     Ok(())
 }
@@ -2734,7 +3342,7 @@ fn other_clis_are_unavailable() -> Result<()> {
 #[test]
 fn a_missing_rule_pass_is_unavailable() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
-    let parts = Parts {
+    let parts = Parts::<Recorder> {
         pool: true,
         pass: None,
         sink: true,
