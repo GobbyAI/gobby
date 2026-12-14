@@ -159,8 +159,13 @@ impl DaemonGit {
     }
 
     /// Derive a runner for a caller-owned temporary Git index.
-    pub fn with_index_file(&self, _path: &Path) -> Self {
-        self.clone()
+    /// A request with an explicit environment still uses that environment.
+    pub fn with_index_file(&self, path: &Path) -> Self {
+        let mut git = self.clone();
+        git.base_env.retain(|(name, _)| name != "GIT_INDEX_FILE");
+        git.base_env
+            .push(("GIT_INDEX_FILE".into(), path.as_os_str().to_owned()));
+        git
     }
 
     /// Run one command to completion and return its full stdout and stderr.
