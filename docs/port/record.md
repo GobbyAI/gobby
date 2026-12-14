@@ -155,11 +155,11 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 ### D10: #21564 runbook-seat MCP surfaces admit_team and check_runbook_seats: port or drop? (#25828 removed the third, cold_start_admin, before the cut.)
 
-**Default:** Port them, with get_team and team_progress, in AG-5 after PIPE-2. Per-tool routing (D26) lets the pilot soak gobby-tasks tools while get_team and team_progress stay proxied until AG-5.
+**Default:** Superseded by ruling 47 (2026-12-14): drop them. Rust ports none of admit_team, check_runbook_seats, get_team or team_progress. AG-5 migrates the example pipelines and their dependents off the tools, then removes the providers. Until then the four tools stay proxied to Python (D26). The original default was to port them, with get_team and team_progress, in AG-5 after PIPE-2.
 
-**Rationale:** Bundled team pipelines depend on them, so dropping them breaks runbooks when Python stops serving at CP-PREDELETE-CUT. admit_team runs only from a team pipeline's admit step, so it follows PIPE-2. Admission policy stays declared in YAML (AGENTS rule 16).
+**Rationale:** Ruling 47: teams and team admission are example content, and the engine carries no runbook-specific concept. Migrating the examples first keeps them working when Python stops serving at CP-PREDELETE-CUT.
 
-**Resolved by:** none recorded
+**Resolved by:** Ruling 47 (Josh, 2026-12-14).
 
 ### D11: Owners for POST /api/nodes/report and the node runs rows (#21564 or Stage 4 #25269).
 
@@ -1753,6 +1753,32 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     The grouping in map-v2 is runner, gateway, template, waves 1–3, waves 4–5,
     pre-delete with final, and node with post-clean. Each checkpoint retains its review,
     evidence and approval.
+47. Engine code carries no runbook-specific concept, and teams are removed from the port
+    (Josh, 2026-12-14, through his helper gobby#23326, relayed by the coordinator gobby#23332
+    at 1:32 PM Central). Josh: "The agents still appear to be hardcoding runbook specific
+    concepts in code. Runbooks are custom and specific to user workflows. we provide rhe engine
+    and examples, but concepts like teams and team admission (not Microsoft Teams) need to be
+    further audited and removed. all we care about is whether the engine works and the yaml
+    validates. we have had so many commits addressing this issue and we still have agents
+    doing it. talk to 23332, get it fixed". On timing, earlier the same day at 12:29 PM
+    Central: "1. Rework, but after the rust runner cutover."
+    - Teams, team admission, team managers, plan-review or reviewer slots, seat hierarchy and
+      task-closure policy tied to a roster are example content. None of them belongs in `.rs`
+      or `.py` code, tests or comments, whatever it is named. Ruling 39 named the definitions;
+      this ruling extends it to the concepts they carry.
+    - What stays is generally useful engine operations (cancellation, task links, workspace
+      safety, authorization, lifecycle APIs) and generic validation of every example: syntax,
+      resolved tool and data references, and an engine dry run. Behavior tests use synthetic
+      definitions only.
+    - Every freeze note, static read and port handoff asks: "Would the behavior still make
+      sense if all example workflows, names and roles were absent?" A reader who answers no
+      returns HOLD. A name scan does not answer it.
+    - D10 and AG-5 are superseded (map-v2, "Changed on 2026-12-14"). Rust does not port
+      admit_team, check_runbook_seats, get_team or team_progress. The example pipelines,
+      agents, rules, skill text and fixtures that depend on those tools migrate first. The
+      providers are removed after that.
+    - The removal starts after the Rust runner cutover. Until then, nothing team-specific is
+      added to 0.9.0.
 
 ## Rulings from memory
 
@@ -5009,11 +5035,11 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 <!-- gport:kept debt:PIPE-2 -->
 <!-- gport:end debt:PIPE-2 -->
 
-### AG-5: Teams and runbook seats
+### AG-5: Teams and runbook seats: removal (ruling 47)
 
 - kind: `family`
 - depends on: `PIPE-2`, `AG-3`
-- python edits: None.
+- python edits: Under ruling 47: the example YAML, skill text and tests migrate off the team tools, and the Python team providers and modules are removed.
 
 #### Owned rows
 
@@ -5047,7 +5073,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 <!-- gport:kept debt:NODEHUB -->
 <!-- gport:end debt:NODEHUB -->
 
-### CP-WAVE4-REVIEW: Checkpoint review: Stage 2 wave 4 (hot path, pipelines, teams, node endpoints)
+### CP-WAVE4-REVIEW: Checkpoint review: Stage 2 wave 4 (hot path, pipelines, node endpoints)
 
 - kind: `checkpoint`
 - depends on: `HOOK-3`, `AG-5`, `NODEHUB`, `CP-WAVE3-CUT`
