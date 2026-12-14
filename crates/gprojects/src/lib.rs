@@ -118,10 +118,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
         Box::pin(async move {
             let path = request.uri().path();
             if path.starts_with(attachments::PATH) {
-                return attachments::serve(self.services(), request).await;
+                return attachments::serve(self.services(), request)
+                    .await
+                    .map_err(|response| *response);
             }
             if path == projects::FILES_PATH || path.starts_with(projects::PATH) {
-                return projects::serve(self.services(), request).await;
+                return projects::serve(self.services(), request)
+                    .await
+                    .map_err(|response| *response);
             }
             Err(match path {
                 user_document::PATH => user_document::serve(self.services(), request).await,

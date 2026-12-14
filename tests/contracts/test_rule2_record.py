@@ -229,8 +229,7 @@ def test_python_rule_mcp_template_round_trip(tmp_path: Path) -> None:
             assert not path.exists()
             with run.connect() as database:
                 row = database.execute(
-                    "SELECT id::text, deleted_at IS NOT NULL "
-                    "FROM rule_definitions WHERE name = %s",
+                    "SELECT id::text, deleted_at IS NOT NULL FROM rule_definitions WHERE name = %s",
                     (name,),
                 ).fetchone()
                 assert row == (rule["id"], True)

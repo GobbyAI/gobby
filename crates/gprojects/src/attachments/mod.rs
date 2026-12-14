@@ -3,6 +3,7 @@
 //! The bytes live in the files owner's `files_home` and the rows in the hub database. A
 //! remote-mode daemon answers the limits itself and relays every other route to the owner.
 
+pub mod cleanup;
 pub(crate) mod content;
 mod delete;
 mod form;
@@ -58,7 +59,7 @@ const DEFAULT_NAME: &str = "attachment";
 pub async fn serve(
     services: Option<&ProjectServices>,
     request: Request<Body>,
-) -> Result<Request<Body>, Response<Body>> {
+) -> Result<Request<Body>, Box<Response<Body>>> {
     let route = AttachmentRoute::of(request.method(), request.uri().path());
     let is_limits = request.method() == Method::GET && request.uri().path() == LIMITS_PATH;
     if route.is_none() && !is_limits {
@@ -68,24 +69,27 @@ pub async fn serve(
     let services = admitted(services, &parts).map_err(|refusal| refusal.into_response())?;
     let Some(route) = route else {
         let limit = max_file_bytes(&services.config_epoch());
-        return Err(reply(StatusCode::OK, &json!({ "max_file_bytes": limit })));
+        return Err(Box::new(reply(
+            StatusCode::OK,
+            &json!({ "max_file_bytes": limit }),
+        )));
     };
     let request = Request::from_parts(parts, body);
     let root = match owned_root(services.home()).await {
         Ok(root) => root,
         Err(Refused::RemoteTarget) => {
-            return Err(match services.files_owner() {
+            return Err(Box::new(match services.files_owner() {
                 Some(owner) => relay(&*owner, route, request).await,
                 None => unavailable("files owner unavailable").into_response(),
-            });
+            }));
         }
-        Err(refused) => return Err(refused.into_response()),
+        Err(refused) => return Err(Box::new(refused.into_response())),
     };
-    Err(match route {
+    Err(Box::new(match route {
         AttachmentRoute::Upload => upload::serve(services, root, request).await,
         AttachmentRoute::Content => content::serve(services, root, request).await,
         AttachmentRoute::Delete => delete::serve(services, root, request).await,
-    })
+    }))
 }
 
 fn unavailable(detail: &str) -> Refused {

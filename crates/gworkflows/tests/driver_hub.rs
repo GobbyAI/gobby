@@ -19,6 +19,7 @@ use gobby_workflows::engine::{
     driver::{DriverError, DriverOutcome, RuleDriver},
     eval_context::ProjectRecord,
     native_driver::{DriverStore, HubDriverStore},
+    observers::{HubObserverReads, ObserverRead, SessionRow},
     pass::Outcome,
     tool_class::ToolClassPolicy,
 };
@@ -35,6 +36,186 @@ fn hub_subject(pool: &Pool, probe: Arc<Probe>, rows: Vec<StoredRule>) -> impl Ru
         Arc::new(ObserveNote::standard(probe)),
         HubDriverStore::new(pool),
     )
+}
+
+#[test]
+fn isolated_observer_session_read_projects_the_stored_row() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(225);
+    seed_step_fixture(db.url(), session);
+    let pool = Arc::new(fixture_pool(db.url()));
+    let reads = HubObserverReads::new(pool.clone());
+    fixture_runtime().block_on(async {
+        let context = json!({"tmux_pane": "%42"});
+        let client = pool.get().await.expect("fixture client");
+        client
+            .execute(
+                "UPDATE sessions SET session_type = 'terminal', chat_mode = 'plan',
+                 transcript_path = 'fixture.jsonl', context_used_tokens = 700,
+                 context_window = 1000, terminal_context = $2 WHERE id = $1",
+                &[&session, &context],
+            )
+            .await
+            .expect("seed the stored observer fields");
+        drop(client);
+
+        assert_eq!(
+            reads.session(session).await,
+            ObserverRead::Available(SessionRow {
+                session_type: "terminal".into(),
+                chat_mode: Some("plan".into()),
+                transcript_path: Some("fixture.jsonl".into()),
+                context_used_tokens: Some(700),
+                context_window: Some(1000),
+                parent_session_id: None,
+                terminal_context: Some(context),
+            })
+        );
+        assert_eq!(
+            reads.session(Uuid::from_u128(226)).await,
+            ObserverRead::Missing
+        );
+    });
+}
+
+#[test]
+fn isolated_observer_session_read_surfaces_statement_deadline() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let pool = Arc::new(fixture_pool(db.url()));
+    let reads = HubObserverReads::new(pool.clone());
+    fixture_runtime().block_on(async {
+        let holder = pool.get().await.expect("fixture lock holder");
+        holder
+            .batch_execute("BEGIN; RESET ROLE; LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("hold the fixture sessions table lock");
+        let reader = pool.get().await.expect("fixture reader");
+        reader
+            .batch_execute("SET statement_timeout = '1s'")
+            .await
+            .expect("bound the fixture reader's statements");
+        drop(reader);
+
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(4), reads.session(Uuid::nil())).await;
+        holder
+            .batch_execute("ROLLBACK")
+            .await
+            .expect("release the fixture lock");
+        assert_eq!(
+            outcome.expect("the observer read returns"),
+            ObserverRead::Deadline
+        );
+    });
+}
+
+#[test]
+fn isolated_observer_session_read_keeps_ordinary_unavailability() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let pool = Arc::new(fixture_pool(db.url()));
+    let reads = HubObserverReads::new(pool.clone());
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        client
+            .batch_execute(
+                "RESET ROLE; ALTER TABLE sessions RENAME TO fixture_unavailable_sessions",
+            )
+            .await
+            .expect("make the sessions table unavailable in the isolated database");
+        drop(client);
+        assert_eq!(reads.session(Uuid::nil()).await, ObserverRead::Unavailable);
+    });
+}
+
+#[test]
+fn isolated_target_task_commit_presence_is_project_scoped() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    seed_step_fixture(db.url(), Uuid::from_u128(220));
+    let pool = fixture_pool(db.url());
+    let project = Uuid::from_u128(45);
+    let foreign = Uuid::from_u128(221);
+    let linked = Uuid::from_u128(222);
+    let unlinked = Uuid::from_u128(223);
+    let missing = Uuid::from_u128(224);
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'other fixture')",
+                &[&foreign.to_string()],
+            )
+            .await
+            .expect("seed the other project");
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, title, commits) VALUES
+                 ($1::text::uuid, $3::text::uuid, 'linked fixture', $4::text::jsonb),
+                 ($2::text::uuid, $3::text::uuid, 'unlinked fixture', '[]'::jsonb)",
+                &[
+                    &linked.to_string(),
+                    &unlinked.to_string(),
+                    &project.to_string(),
+                    &json!(["0123456789abcdef0123456789abcdef01234567"]).to_string(),
+                ],
+            )
+            .await
+            .expect("seed both tasks");
+        drop(client);
+
+        let unbound = HubDriverStore::new(&pool);
+        let bound = HubDriverStore::new(&pool).with_task_commit_presence();
+        assert_eq!(
+            unbound.target_task_commit_presence(project, linked).await,
+            Ok(None)
+        );
+        assert_eq!(
+            bound.target_task_commit_presence(project, linked).await,
+            Ok(Some(true))
+        );
+        assert_eq!(
+            bound.target_task_commit_presence(project, unlinked).await,
+            Ok(Some(false))
+        );
+        assert_eq!(
+            bound.target_task_commit_presence(foreign, linked).await,
+            Ok(None)
+        );
+        assert_eq!(
+            bound.target_task_commit_presence(project, missing).await,
+            Ok(None)
+        );
+    });
+}
+
+#[test]
+fn isolated_target_task_commit_presence_surfaces_read_failure() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let pool = fixture_pool(db.url());
+    fixture_runtime().block_on(async {
+        let client = pool.get().await.expect("fixture client");
+        client
+            .batch_execute("RESET ROLE; ALTER TABLE tasks RENAME TO fixture_unavailable_tasks")
+            .await
+            .expect("make the tasks table unavailable in the isolated database");
+
+        let bound = HubDriverStore::new(&pool).with_task_commit_presence();
+        assert_eq!(
+            bound
+                .target_task_commit_presence(Uuid::from_u128(45), Uuid::from_u128(222))
+                .await,
+            Err(DriverError::SeamUnavailable)
+        );
+    });
 }
 
 /// Run one pass whose merge waits on the session's variable lock while another writer changes

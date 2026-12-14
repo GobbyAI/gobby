@@ -38,7 +38,7 @@ const MAX_READ_SIZE: u64 = 16 * DEFAULT_MAX_SIZE;
 const MAX_INT_LENGTH: usize = 4300;
 
 /// The projects that own no checkout: orphaned, migrated, global and personal.
-const CHECKOUT_FREE: [&str; 4] = [
+pub(crate) const CHECKOUT_FREE: [&str; 4] = [
     "00000000-0000-0000-0000-000000000000",
     "00000000-0000-0000-0000-000000000001",
     "00000000-0000-0000-0000-000000000002",
@@ -74,7 +74,9 @@ pub async fn serve(services: Option<&ProjectServices>, request: Request<Body>) -
                 &json!({ "detail": errors }),
             )
         })?;
-        let root = checkout_root(services, &query.project).await?;
+        let root = checkout_root(services, &query.project)
+            .await
+            .map_err(|response| *response)?;
         files::answer(root, query, &parts.headers)
             .await
             .map_err(Refused::into_response)
@@ -229,7 +231,7 @@ fn integer(text: &str) -> Option<String> {
 async fn checkout_root(
     services: &ProjectServices,
     project: &str,
-) -> Result<String, Response<Body>> {
+) -> Result<String, Box<Response<Body>>> {
     let pool = services.serve_pool().ok_or_else(|| {
         refused(
             DomainErrorClass::Unavailable,
@@ -247,22 +249,26 @@ async fn checkout_root(
     };
     let Some(root) = found else {
         let message = format!("Project not found: {project}");
-        return Err(refused(DomainErrorClass::Missing, message).into_response());
+        return Err(Box::new(
+            refused(DomainErrorClass::Missing, message).into_response(),
+        ));
     };
     let Some(machine) = machine.filter(|_| machine_id.is_some()) else {
-        return Err(Refused::Internal("this machine's id is unknown".into()).into_response());
+        return Err(Box::new(
+            Refused::Internal("this machine's id is unknown".into()).into_response(),
+        ));
     };
     if CHECKOUT_FREE.contains(&project) {
-        return Err(no_checkout(
+        return Err(Box::new(no_checkout(
             "CheckoutSentinelRejectedError",
             format!("checkout-free sentinel project {project} cannot own a checkout"),
-        ));
+        )));
     }
     root.ok_or_else(|| {
-        no_checkout(
+        Box::new(no_checkout(
             "CheckoutNotFoundError",
             format!("no checkout for machine {machine} project {project}"),
-        )
+        ))
     })
 }
 

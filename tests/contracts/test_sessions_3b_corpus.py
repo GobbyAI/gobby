@@ -144,12 +144,16 @@ CANDIDATE_CASES = {
     "generate_summary.route_source_exception",
 }
 
-POSITIVE_EFFECT_CASES = JOB_CASES | PROCESSOR_CASES | {
-    "update_summary.success",
-    "update_summary.notify_after_commit",
-    "generate_summary.no_body",
-    "generate_summary.concurrent_join",
-}
+POSITIVE_EFFECT_CASES = (
+    JOB_CASES
+    | PROCESSOR_CASES
+    | {
+        "update_summary.success",
+        "update_summary.notify_after_commit",
+        "generate_summary.no_body",
+        "generate_summary.concurrent_join",
+    }
+)
 
 
 def _recorded_cases(manifest_path: Path) -> dict[str, Any]:

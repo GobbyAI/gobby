@@ -12,6 +12,9 @@ mod attachment_upload;
 #[cfg(unix)]
 #[path = "checkout_reads.rs"]
 mod checkout_reads;
+#[cfg(unix)]
+#[path = "cwd_marker_checkout.rs"]
+mod cwd_marker_checkout;
 #[path = "family.rs"]
 mod family;
 #[cfg(unix)]
