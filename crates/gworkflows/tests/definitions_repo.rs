@@ -131,7 +131,7 @@ fn lists_global_and_same_project_rows_in_order() {
     drop(client);
     let pool = fixture_pool(run.url());
     fixture_runtime().block_on(async {
-        let repo = RuleRepository::new(pool);
+        let repo = RuleRepository::new(Arc::new(pool));
         let triggers = [BeforeTool, AfterTool, BeforeTool];
         let rows = repo
             .load(&triggers, Some(project))
@@ -417,7 +417,7 @@ fn undecodable_bodies_are_skipped_and_their_siblings_kept() {
     drop(client);
     let (log, _subscriber) = capture_warnings();
     fixture_runtime().block_on(async {
-        let repo = RuleRepository::new(fixture_pool(run.url()));
+        let repo = RuleRepository::new(Arc::new(fixture_pool(run.url())));
         let rows = repo
             .load(&[BeforeTool], None)
             .await
