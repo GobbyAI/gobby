@@ -1924,11 +1924,11 @@ impl Runtime {
 async fn start_runtime(
     db: &TestDb,
     machine: &str,
-    worker: (&str, RunnerMode),
+    script: &str,
     tune: impl FnOnce(&mut BackendConfig),
     family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
 ) -> Result<Runtime> {
-    start_runtime_serving(db, machine, worker, (None, None), tune, family).await
+    start_runtime_serving(db, machine, script, (None, None), tune, family).await
 }
 
 fn hub_bootstrap() -> HubDatabaseBootstrap {
@@ -1951,7 +1951,7 @@ fn hub_bootstrap() -> HubDatabaseBootstrap {
 async fn start_runtime_serving(
     db: &TestDb,
     machine: &str,
-    (script, runner): (&str, RunnerMode),
+    script: &str,
     (serve_pool, native_ws): (Option<Arc<Pool>>, Option<NativeWs>),
     tune: impl FnOnce(&mut BackendConfig),
     family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
@@ -1973,7 +1973,7 @@ async fn start_runtime_serving(
     tune(&mut config);
     let write_token = config.write_token.clone();
     let supervisor =
-        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, runner);
+        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, RunnerMode::Rust);
     let worker = supervisor.worker_ops();
     let state = Arc::new(RuntimeState {
         mode: RunMode::Hub,
@@ -2058,22 +2058,34 @@ worker._exit_on_spawn_marker = restart_after_attachment
 worker.main()
 "#;
 
+const LINGERS_DURING_FIRST_DRAIN: &str = r#"import os
+from pathlib import Path
+
+home = Path(os.environ['GOBBY_HOME'])
+(home / 'fixture.json').write_text(
+    '{"by_spawn":{"1":{"on_sigterm":"ignore","linger_after_eof":true}}}'
+)
+
+import stop_worker
+
+stop_worker.main()
+"#;
+
 #[tokio::test]
 async fn a_promote_while_a_lost_lease_drains_is_refused_and_installs_no_epoch() -> Result<()> {
     database_case(async |db| {
         let runtime = start_runtime(
             db,
             "drain-promote-owner",
-            (IGNORE_TERM, RunnerMode::Python),
-            |config| config.drain_timeout = Duration::from_secs(5),
+            LINGERS_DURING_FIRST_DRAIN,
+            marked_worker_environment()?,
             |lease| Box::leak(Box::new(PausesHooks::new(lease))),
         )
         .await?;
         let _abort = AbortOnDrop(runtime.task.abort_handle());
         let mut observer = runtime.observer.clone();
-        let pid: i32 = wait_for_file(&runtime.home.path().join("ready"))
-            .await?
-            .parse()?;
+        runtime.wait_for_worker_attachment(None).await?;
+        let pid: i32 = fs::read_to_string(runtime.home.path().join("fixture-booted"))?.parse()?;
         ensure!(
             db.epoch().await? == 1,
             "the runtime did not acquire the first epoch"
@@ -2085,7 +2097,10 @@ async fn a_promote_while_a_lost_lease_drains_is_refused_and_installs_no_epoch() 
         )
         .await
         .context("the lost lease was never published")??;
-        wait_for_file(&runtime.home.path().join("term")).await?;
+        let signals = wait_for_file(&runtime.home.path().join("sigterm.jsonl")).await?;
+        let received: serde_json::Value =
+            serde_json::from_str(signals.lines().next().context("missing SIGTERM record")?)?;
+        assert_eq!(received["pid"], pid);
         wait_until_unowned(db).await?;
         ensure!(
             !runtime.task.is_finished(),
@@ -2114,7 +2129,7 @@ async fn a_promote_while_a_lost_lease_drains_is_refused_and_installs_no_epoch() 
             "a recover during the lost lease's drain was not refused: {body}"
         );
         timeout(
-            Duration::from_secs(30),
+            budget::ESCALATION + Duration::from_secs(10),
             observer.wait_for(|state| *state == LeaseState::Active),
         )
         .await
@@ -2141,7 +2156,7 @@ async fn a_promote_after_the_lease_is_released_and_before_the_services_stop_is_r
         let runtime = start_runtime(
             db,
             "stopping-owner",
-            (IDLE_MARKED_WORKER, RunnerMode::Rust),
+            IDLE_MARKED_WORKER,
             marked_worker_environment()?,
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
@@ -2254,7 +2269,7 @@ async fn the_serve_pool_writes_only_inside_an_admitted_lifetime() -> Result<()> 
         let runtime = start_runtime_serving(
             db,
             "serve-pool-owner",
-            (IDLE_MARKED_WORKER, RunnerMode::Rust),
+            IDLE_MARKED_WORKER,
             (Some(Arc::clone(&pool)), None),
             marked_worker_environment()?,
             move |lease| {
@@ -2384,7 +2399,7 @@ async fn a_restart_of_the_terminals_hands_the_lease_to_the_next_lifetime_at_the_
         let runtime = start_runtime(
             db,
             "restart-owner",
-            (RESTARTS_TERMINALS_ONCE, RunnerMode::Rust),
+            RESTARTS_TERMINALS_ONCE,
             marked_worker_environment()?,
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
@@ -2460,7 +2475,7 @@ async fn a_restart_of_the_terminals_keeps_the_sockets_open_until_the_stop() -> R
         let runtime = start_runtime_serving(
             db,
             "restart-sockets-owner",
-            (RESTARTS_TERMINALS_ONCE, RunnerMode::Rust),
+            RESTARTS_TERMINALS_ONCE,
             (None, Some(socket.native())),
             marked_worker_environment()?,
             |lease| Box::leak(Box::new(PausesHooks::new(lease))),
@@ -2526,7 +2541,7 @@ async fn a_lease_session_that_ends_during_activation_leaves_no_active_watch_at_t
         let runtime = start_runtime(
             db,
             "activation-owner",
-            (READY_UNTIL_EOF, RunnerMode::Rust),
+            READY_UNTIL_EOF,
             |_| {},
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
@@ -2573,7 +2588,7 @@ async fn a_lease_lock_error_at_the_lifetime_start_leaves_no_active_watch_at_the_
         let runtime = start_runtime(
             db,
             "entry-lock-owner",
-            (READY_UNTIL_EOF, RunnerMode::Rust),
+            READY_UNTIL_EOF,
             |config| config.lease_lock_limit = Duration::from_millis(500),
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
