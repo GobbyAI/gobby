@@ -198,6 +198,75 @@ fn tool_fields_and_outcomes_replay_equal() {
     );
 }
 
+#[test]
+fn composed_tool_fields_use_d18_scope_verdicts() {
+    const ENTRY: &str = "gobby.hooks.normalization.normalize_tool_fields";
+    let run = require_tool_handler("tool_fields_and_outcomes");
+    let oracle = crate::normalization_oracle();
+    let registry: Value = serde_json::from_str(include_str!(
+        "../../../../tests/contracts/rules_known_bad.json"
+    ))
+    .expect("D18 registry");
+    let registry_rows = registry["rows"].as_array().expect("registry rows");
+    let vectors: Vec<_> = oracle["vectors"]
+        .as_array()
+        .expect("normalizer vectors")
+        .iter()
+        .filter(|row| row["entry"] == ENTRY && row.get("known_bad").is_some())
+        .collect();
+    assert_eq!(vectors.len(), 3, "D18 rows for the composed facade");
+
+    let mut mismatches = Vec::new();
+    for vector in vectors {
+        let id = vector["id"].as_str().expect("vector ID");
+        let tags = vector["known_bad"].as_array().expect("D18 tags");
+        assert_eq!(tags.len(), 1, "{id}");
+        let row = registry_rows
+            .iter()
+            .find(|row| row["id"] == tags[0])
+            .expect("linked registry row");
+        let field = row["field"].as_str().expect("normalized scope field");
+        assert_eq!(row["entry"], ENTRY, "{id}");
+        assert_eq!(
+            vector["input"]["args"][0]["tool_input"]["command"], row["input"],
+            "{id}"
+        );
+        assert_eq!(vector["expect"][field], row["python_observed"], "{id}");
+        let correct = row["correct"].as_bool().expect("correct scope verdict");
+        assert_eq!(vector["known_bad_expect"][0]["correct"], correct, "{id}");
+
+        let result = run(vector);
+        let mut control = vector.clone();
+        control["input"]["args"][0]["tool_input"]["command"] = row["control"]["input"].clone();
+        let checked_control = run(&control);
+        for (label, data, expected) in [
+            ("D18", &result["value"], correct),
+            (
+                "control",
+                &checked_control["value"],
+                row["control"]["python_observed"] == true,
+            ),
+        ] {
+            assert_eq!(
+                data["tool_name"], "Bash",
+                "{id} {label}: expected a normalized Bash event"
+            );
+
+            let scope = &data[field];
+            let scope_matches = scope == expected || (!expected && scope.is_null());
+            if !scope_matches {
+                mismatches.push(format!(
+                    "{id} {label}: expected unknown={expected}, got {scope}"
+                ));
+            }
+        }
+        if result["value"]["canonical_repo_mutation"] != true {
+            mismatches.push(format!("{id}: expected a repository mutation"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 fn normalize(run: Handler, data: Value) -> Value {
     run(&json!({
         "entry": "gobby.hooks._normalization_tools.normalize_tool_fields",
