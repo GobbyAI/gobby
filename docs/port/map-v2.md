@@ -14,6 +14,20 @@ Approved. Josh, 2026-11-05: "chunk map is approved, but we can't begin until all
 - Landing freezes: each runs from its cut's step 3 to its close. The observation windows alone are at least 128 hours: 9 of at least 8 hours, 2 of 12 hours, and at least 16 hours each for CP-TEMPLATE-CUT and CP-PREDELETE-CUT. Backup, rehearsal, the CI wait, any fix-forward and, at CP-NODE-CUT and POST-CLEAN, your tag pushes add to each. Other sessions' finished chunks queue during a freeze.
 - Reviews: Every fix round was adversarially verified. A lens review read every brief: 81 findings kept and 38 more from its verifiers. A completeness critic then walked the fleet's path from approval to 1.0, swept the code for behavior no chunk owned, and read the merged whole: 44 findings and 24 more from its verifiers, 6 of them blockers. Its one allowed repeat ran on the fixed map: 56 findings kept and 19 more from its verifiers, 4 of them blockers, with no disposition changed. A real spawned session confirmed the sandbox's limits: Workflow, seat spawn, parent messages, crates.io, PyPI and cargo pass; GitHub, gh and Docker fail. It did not try a worktree spawn, land_commit, the isolated harness or a restart, so the first chunks prove those. Every finding is fixed in the map or listed in Appendix A or C, and the last review's stated limits are below.
 
+## Changed on 2026-12-14 (ruling 47)
+
+Task #26032. Ruling 47 in docs/port/rulings.md governs. Where a row in the sections below disagrees, the ruling wins.
+
+- **D10 superseded.** Its default (port admit_team and check_runbook_seats, with get_team and team_progress, in AG-5) and its rationale are withdrawn. The example pipelines that call these tools are example content. They migrate off the tools before Python stops serving them at CP-PREDELETE-CUT, so the cut breaks no example.
+- **AG-5 superseded.** AG-5 becomes a removal chunk. Its goal (team admission, runbook seats, team scope and lifecycle, epic team branches, team teardown) is withdrawn. The work runs after the Rust runner cutover in this order:
+  1. Migrate the four example pipelines' references to the retiring tools, together with the dependent agent, rule and skill text, the schema field's web editor and the fixture consumers.
+  2. Remove the providers.
+  3. Remove the team module that landed dormant on 0.9.0 (crates/gagents/src/team/), with red-then-green pairs (ruling 38).
+  4. Replace the bundled dry-run test that demands one launch and tab format with synthetic behavior tests: an arbitrary pipeline with unrelated step ids and no roster, a custom policy that varies only by YAML, and the normal ownership and refusal tests.
+- **Work kept out of integration.** The unmerged seat guard and task #26207 (dormant team teardown domain) stay out of 0.9.0.
+- **Oracle.** AG-5's oracle (REC-SESSIONS-AGENTS' team cases) retires. Its record line goes through the record slot.
+- **Rows this overrides.** In the sections below: D10, and AG-5's goal, engines and oracle. Each row gets a status line pointing here. The rest of its text is not rewritten.
+
 ## Changed on 2026-12-02 (ruling 43)
 
 The coordinator reads the one-month deadline as shipping the entire port through POST-CLEAN by 2027-01-02. The coordinator reads Josh's words as lifting ruling 37's condition for preparation and build only; open with Josh. In that reading, preparation starts immediately and a chunk can build once the code or corpus it needs is on 0.9.0 or on the in-flight branch it stacks on. The pilot Compare day, checkpoint reviews and other ordering-only prerequisites govern activation and any stated landing conditions. The owner sequence, review obligations and cutover procedure continue to apply.
@@ -1842,6 +1856,7 @@ Ruling 37 runs the port in parallel. Every unblocked chunk runs at once. Each ru
 
 ### AG-5: Teams and runbook seats
 
+- **status:** Superseded by ruling 47 (2026-12-14): a removal chunk. See "Changed on 2026-12-14".
 - **kind:** family
 - **goal:** D10: admit_team (callable only from a team pipeline's admit step), check_runbook_seats, get_team and team_progress; team scope and lifecycle (team_scope.py, team_lifecycle.py) including epic team branches (epic/<seq>/main). Admission policy stays declared in YAML. The team_progress tool reads the turn lifecycle through AG-3's reducer read (src/gobby/agents/team_progress.py:182; D73). Its seat reads follow agents-family Decision 16: the live seat query (src/gobby/agents/runbook_seats.py:313-348) reads sessions through gsessions' live-session listing and variable reads in one read-only snapshot, with no join on sessions or session_variables (agents-family 7.1). Closed-team teardown (src/gobby/runner_lifecycle_callbacks.py:30-42, src/gobby/agents/team_teardown.py), which runs on the lifecycle monitor's cadence and which the agents plan does not name, is this chunk's job on R4's registry at CP-WAVE4-CUT's activation, in place of Python's op, and S3-DELETE deletes the op (D14). Since #25687 teardown only ends a closed team's seats and keeps its tree and branch, which the completion owner's delete_worktree retires (src/gobby/agents/team_teardown.py:1, 351-401).
 - **ledger_selectors:** ^MCP gobby-tasks:(get_team|team_progress)$, ^MCP gobby-agents:(admit_team|check_runbook_seats)$
@@ -2481,6 +2496,7 @@ Ruling 37 runs the port in parallel. Every unblocked chunk runs at once. Each ru
 - **rationale:** Josh reserved the call; the trait keeps the engine swappable without blocking the surfaces.
 
 ### D10: #21564 runbook-seat MCP surfaces admit_team and check_runbook_seats: port or drop? (#25828 removed the third, cold_start_admin, before the cut.)
+- **status:** Superseded by ruling 47 (2026-12-14): neither tool is ported. See "Changed on 2026-12-14".
 - **recommended_default:** Port them, with get_team and team_progress, in AG-5 after PIPE-2. Per-tool routing (D26) lets the pilot soak gobby-tasks tools while get_team and team_progress stay proxied until AG-5.
 - **rationale:** Bundled team pipelines depend on them, so dropping them breaks runbooks when Python stops serving at CP-PREDELETE-CUT. admit_team runs only from a team pipeline's admit step, so it follows PIPE-2. Admission policy stays declared in YAML (AGENTS rule 16).
 
