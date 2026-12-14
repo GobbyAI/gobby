@@ -859,7 +859,7 @@ session_lifecycle:
 
 context_handoff:
   warn_tokens: 200000
-  block_tokens: 256000
+  block_tokens: 225000
   small_window_tokens: 256000
   small_window_warn_ratio: 0.50
   small_window_block_ratio: 0.75
