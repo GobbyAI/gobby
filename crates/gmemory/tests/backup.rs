@@ -193,6 +193,65 @@ async fn empty_export_keeps_existing_backup() {
     assert_eq!(fs::read(&path).unwrap(), b"previous snapshot\n");
 }
 
+async fn assert_trusted_target_round_trip(path: &Path, project: Option<&str>) {
+    let source = database(true).await;
+    let source_family = family(&source).await;
+    assert_eq!(
+        source_family
+            .backup_file_fixture(path, project, ready(()))
+            .await,
+        Ok(1)
+    );
+    let content = fs::read_to_string(path).unwrap();
+    let record: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(record["id"], MEMORY);
+
+    let destination = database(false).await;
+    seed_project(&destination).await;
+    let destination_family = family(&destination).await;
+    assert_eq!(destination_family.restore_file_fixture(path).await, Ok(1));
+    let (status, restored) = get(&destination_family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(restored["content"], record["content"]);
+    assert_eq!(restored["project_id"], record["project_id"]);
+}
+
+#[tokio::test]
+async fn trusted_project_target() {
+    let daemon_home = BackupFile::new();
+    let daemon_working_directory = BackupFile::new();
+    let project = uuid::Uuid::parse_str(PROJECT).unwrap();
+    let expected = daemon_home
+        .0
+        .join("backups")
+        .join(PROJECT)
+        .join("memories.jsonl");
+    let actual = MemoryFamily::default_backup_path_fixture(
+        &daemon_home.0,
+        &daemon_working_directory.0,
+        Some(project),
+    );
+    assert_eq!(actual.as_ref(), Ok(&expected), "default project target");
+    assert_trusted_target_round_trip(&actual.unwrap(), Some(PROJECT)).await;
+}
+
+#[tokio::test]
+async fn trusted_daemon_target() {
+    let daemon_home = BackupFile::new();
+    let daemon_working_directory = BackupFile::new();
+    let expected = daemon_working_directory
+        .0
+        .join(".gobby")
+        .join("memories.jsonl");
+    let actual = MemoryFamily::default_backup_path_fixture(
+        &daemon_home.0,
+        &daemon_working_directory.0,
+        None,
+    );
+    assert_eq!(actual.as_ref(), Ok(&expected), "default daemon target");
+    assert_trusted_target_round_trip(&actual.unwrap(), None).await;
+}
+
 #[cfg(unix)]
 struct PythonLock(std::process::Child);
 
