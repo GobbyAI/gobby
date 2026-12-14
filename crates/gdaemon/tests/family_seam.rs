@@ -781,7 +781,13 @@ fn only_rules_owns_route_table_preflights() {
             }
         }
     }
-    assert_eq!(owning, [("rules", "GET".to_owned(), "/api/rules")]);
+    assert_eq!(
+        owning,
+        [
+            ("rules", "GET".to_owned(), "/api/rules"),
+            ("rules", "GET".to_owned(), "/api/variables"),
+        ]
+    );
 }
 
 /// Only the families answering a route Python serves to a caller a class B cookie
