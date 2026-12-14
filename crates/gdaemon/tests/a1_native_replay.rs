@@ -1136,7 +1136,7 @@ fn compare(
     observed: &Value,
     db_delta: &[Value],
     side_effects: &[Value],
-    _run_url: &str,
+    run_url: &str,
     bodiless: bool,
 ) -> Result<Option<String>, String> {
     let window = open_window();
@@ -1149,6 +1149,20 @@ fn compare(
     let mut recorded: Value =
         serde_json::from_str(&recorded.to_string().replace(VECTORS_TOKEN, VECTORS_URL))
             .map_err(|error| error.to_string())?;
+    // The recorded hub port follows the isolated database selected for this run.
+    // Preserve the rest of the recorded DSN, including its redaction placeholders.
+    if let Some(dsn) = recorded.pointer_mut("/body/grant/capabilities/postgres/dsn")
+        && let Some((prefix, suffix)) = dsn.as_str().and_then(|dsn| dsn.split_once(" port=60892"))
+        && (suffix.is_empty() || suffix.starts_with(" "))
+    {
+        let config = run_url
+            .parse::<tokio_postgres::Config>()
+            .map_err(|_| "invalid PostgreSQL replay URL")?;
+        let [port] = config.get_ports() else {
+            return Err("PostgreSQL replay URL must specify one hub port".into());
+        };
+        *dsn = Value::String(format!("{prefix} port={port}{suffix}"));
+    }
     // A grant's schema identity is build-derived: the build that answers decides it, as the v2
     // replay's `REPLAY_BUILD_MASKS` says (tests/contracts/http_corpus.py). The recorded identity
     // is the recording head's, so the expected one is this build's.
