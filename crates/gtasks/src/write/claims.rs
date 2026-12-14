@@ -44,6 +44,33 @@ pub struct Claim<'a> {
     pub handed: bool,
 }
 
+/// The session-task links written by lifecycle observers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObserverLinkAction {
+    Claimed,
+    WorkedOn,
+}
+
+/// Repair a claim from the owner observed by the lineage reconciler.
+pub async fn claim_lineage_task(
+    _pool: &Pool,
+    _task_id: Uuid,
+    _claimant: Uuid,
+    _expected_owner: Uuid,
+) -> Result<bool, WriteError> {
+    Ok(false)
+}
+
+/// Link a session and task for the given observer action.
+pub async fn link_session_task(
+    _pool: &Pool,
+    _session_id: Uuid,
+    _task_id: Uuid,
+    _action: ObserverLinkAction,
+) -> Result<(), WriteError> {
+    Ok(())
+}
+
 /// Python's `AgentTaskClaimMutation` (src/gobby/storage/hub/protocol.py:96-101).
 struct AgentTaskClaimMutation<'a>(&'a str);
 

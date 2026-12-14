@@ -9,7 +9,10 @@ use gobby_core::route_family::RouteFamily;
 use gobby_core::write_fence::WriteFence;
 use gobby_tasks::family::TasksFamily;
 use gobby_tasks::write::WriteError;
-use gobby_tasks::write::claims::{Claim, ClaimMode, ClaimPath, claim_task, release_task_claim};
+use gobby_tasks::write::claims::{
+    Claim, ClaimMode, ClaimPath, ObserverLinkAction, claim_lineage_task, claim_task,
+    link_session_task, release_task_claim,
+};
 use gobby_tasks::write::transitions::{de_escalate_task, escalate_task, reopen_task};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
@@ -206,6 +209,69 @@ fn claim_and_transfer_require_live_authority() -> Result<()> {
         );
         assert_eq!(client.query_one("SELECT count(*) FROM session_tasks WHERE task_id=$1::text::uuid AND action='claimed'", &[&ROOT]).await?.get::<_, i64>(0), 2);
         assert_eq!(client.query_one("SELECT count(*) FROM task_lifecycle_events WHERE task_id=$1::text::uuid AND to_state='claim:started'", &[&ROOT]).await?.get::<_, i64>(0), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn observer_lineage_claim_compares_the_exact_owner() -> Result<()> {
+    with_claims(async |client, pool| {
+        client
+            .execute(
+                "UPDATE sessions SET parent_session_id = $1::text::uuid WHERE id = $2::text::uuid",
+                &[&FIRST, &SECOND],
+            )
+            .await?;
+        claim_task(&pool, &claim(ROOT, FIRST, ClaimMode::Guarded)).await?;
+
+        let task_id = ROOT.parse()?;
+        let prior = FIRST.parse()?;
+        let successor = SECOND.parse()?;
+        assert!(
+            claim_lineage_task(&pool, task_id, successor, prior).await?,
+            "the observed owner still holds the task, so lineage repair transfers it"
+        );
+        assert_eq!(owner(&client, ROOT).await?.as_deref(), Some(SECOND));
+        assert_eq!(
+            variables(&client, FIRST).await?["active_task_id"],
+            Value::Null
+        );
+        assert_eq!(variables(&client, SECOND).await?["active_task_id"], ROOT);
+        assert_eq!(
+            links(&client, ROOT).await?,
+            json!([[FIRST, "claimed"], [SECOND, "claimed"]])
+        );
+
+        let after = snapshot(&client).await?;
+        assert!(!claim_lineage_task(&pool, task_id, successor, prior).await?);
+        assert!(!claim_lineage_task(&pool, CHILD.parse()?, successor, prior).await?);
+        assert_eq!(snapshot(&client).await?, after);
+        Ok(())
+    })
+}
+
+#[test]
+fn observer_session_task_links_are_typed_and_idempotent() -> Result<()> {
+    with_claims(async |client, pool| {
+        let task_id = ROOT.parse()?;
+        let session_id = FIRST.parse()?;
+        link_session_task(&pool, session_id, task_id, ObserverLinkAction::WorkedOn).await?;
+        assert_eq!(
+            links(&client, ROOT).await?,
+            json!([[FIRST, "worked_on"]]),
+            "the worked-on action writes a session-task link"
+        );
+        link_session_task(&pool, session_id, task_id, ObserverLinkAction::Claimed).await?;
+        assert_eq!(
+            links(&client, ROOT).await?,
+            json!([[FIRST, "claimed"], [FIRST, "worked_on"]])
+        );
+        assert_eq!(owner(&client, ROOT).await?, None);
+
+        let after = snapshot(&client).await?;
+        link_session_task(&pool, session_id, task_id, ObserverLinkAction::Claimed).await?;
+        link_session_task(&pool, session_id, task_id, ObserverLinkAction::WorkedOn).await?;
+        assert_eq!(snapshot(&client).await?, after);
         Ok(())
     })
 }
