@@ -684,6 +684,12 @@ impl ReadOnlyFilesHome {
         }
     }
 
+    /// Holds `path` as a read-only root that group and other may read and search but never
+    /// write. Red stub: until the fix it refuses such a root exactly as [`Self::hold`] does.
+    pub fn hold_readable(path: &Path) -> Result<Self, FilesHomeError> {
+        Self::hold(path)
+    }
+
     /// Opens `rel` for reading and admits it only when it is a regular file with one link.
     pub fn open_read(&self, rel: &RelPath) -> Result<Admitted<File>, FilesHomeError> {
         self.home.open_read(rel)

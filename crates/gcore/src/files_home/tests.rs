@@ -1668,6 +1668,53 @@ fn read_only_hold_keeps_the_root_and_ancestor_boundary() {
     );
 }
 
+/// A readable hold admits a root that group and other may read and search, and reads below it.
+/// It keeps every other boundary: a root group or other may write, a symlinked root and a root
+/// under a writable non-sticky parent are refused as `hold` refuses them.
+#[test]
+fn readable_hold_admits_an_open_root_and_keeps_the_writer_boundary() {
+    let (_temp, base) = scratch();
+    let open = dir_with_mode(&base.join("open"), 0o755);
+    fs::write(open.join("f.txt"), OLD_BYTES).expect("a file");
+    let group = dir_with_mode(&base.join("group"), 0o775);
+    let other = dir_with_mode(&base.join("other"), 0o757);
+    let target = private_root(&base);
+    let link = base.join("parent").join("link");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink the root");
+    let writable = dir_with_mode(&base.join("writable"), 0o755);
+    let under = dir_with_mode(&writable.join("root"), 0o755);
+    fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).expect("chmod parent");
+
+    let read = ReadOnlyFilesHome::hold_readable(&open).and_then(|home| {
+        let file = home.open_read(&rel("f.txt"))?;
+        let mut out = Vec::new();
+        home.read_range(&file, 0..file.len(), &mut out)?;
+        Ok(out)
+    });
+    let refused = [&group, &other, &link, &under].map(|path| {
+        ReadOnlyFilesHome::hold_readable(path)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
+
+    assert_eq!(
+        read.map_err(|error| error.to_string()),
+        Ok(OLD_BYTES.to_vec()),
+        "a 0755 root is held readable and its file is read"
+    );
+    assert_eq!(
+        refused,
+        [
+            Err(FilesHomeError::Untrusted(Untrusted::RootMode).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::RootMode).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::NotDirectory).to_string()),
+            Err(FilesHomeError::Untrusted(Untrusted::AncestorWritable).to_string()),
+        ],
+        "0775 and 0757 roots: RootMode; symlinked root: NotDirectory; writable parent: \
+         AncestorWritable"
+    );
+}
+
 /// A read-only hold admits only a regular single-link leaf: a symlink, a second hard link and a
 /// FIFO are refused, and the FIFO open never blocks.
 #[test]
