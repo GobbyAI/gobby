@@ -35,6 +35,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 mod edit_targets;
+mod ownership;
 mod scratchpad_scope;
 mod stop_evidence;
 
@@ -410,11 +411,11 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn live_path_owners<'a>(
         &'a self,
-        _root: &'a str,
-        _exclude_session_id: &'a str,
-        _paths: Option<&'a BTreeSet<String>>,
+        root: &'a str,
+        exclude_session_id: &'a str,
+        paths: Option<&'a BTreeSet<String>>,
     ) -> BoxFut<'a, Result<PathOwners, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(self.read_live_path_owners(root, exclude_session_id, paths))
     }
 
     fn operation_identity<'a>(
@@ -576,11 +577,11 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn claimed_task_carriers<'a>(
         &'a self,
-        _session_id: &'a str,
-        _root: &'a str,
-        _paths: &'a BTreeSet<String>,
+        session_id: &'a str,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
     ) -> BoxFut<'a, Result<ClaimedTaskCarriers, OwnershipReadError>> {
-        Box::pin(async { Err(ownership_unserved()) })
+        Box::pin(self.read_claimed_task_carriers(session_id, root, paths))
     }
 
     fn has_calls_in_flight<'a>(
@@ -588,43 +589,7 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
         root: &'a str,
         current_execution_id: Option<&'a str>,
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async move {
-            let available = async {
-                let client = self.pool.get().await.ok()?;
-                let rows = client
-                    .query(
-                        "SELECT call.entry FROM session_variables AS vars
-                         CROSS JOIN LATERAL jsonb_each(CASE
-                             WHEN jsonb_typeof(vars.variables -> 'worktree_shell_calls') = 'object'
-                             THEN vars.variables -> 'worktree_shell_calls' ELSE '{}'::jsonb END
-                         ) AS call(id, entry)
-                         WHERE call.entry -> 'root' = to_jsonb($1::text)
-                           AND ($2::text IS NULL OR (call.id <> $2 AND NOT starts_with(call.id, 'edit:' || $2 || ':')))",
-                        &[&root, &current_execution_id],
-                    )
-                    .await
-                    .ok()?;
-                let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-                for row in rows {
-                    let entry: Value = row.try_get(0).ok()?;
-                    if entry["pending_receipt"] == true || entry["output_path"].is_string() {
-                        return Some(true);
-                    }
-                    let started_at = match entry.get("started_at") {
-                        None => Some(0.0),
-                        Some(Value::Bool(flag)) => Some(f64::from(u8::from(*flag))),
-                        Some(Value::String(text)) => text.trim().parse().ok(),
-                        Some(value) => value.as_f64(),
-                    }
-                    .filter(|at| at.is_finite())?;
-                    if now - started_at < 600.0 {
-                        return Some(true);
-                    }
-                }
-                Some(false)
-            }.await;
-            available.map_or(Read::Unavailable, Read::Available)
-        })
+        Box::pin(self.read_calls_in_flight(root, current_execution_id))
     }
 
     fn unclaimed_found_work_candidates<'a>(
@@ -808,10 +773,6 @@ fn found_work_timestamp(
 ) -> Result<OffsetDateTime, time::error::ComponentRange> {
     OffsetDateTime::from_unix_timestamp(timestamp.timestamp())?
         .replace_nanosecond(timestamp.timestamp_subsec_nanos())
-}
-
-fn ownership_unserved() -> OwnershipReadError {
-    OwnershipReadError::Unavailable("ownership reads are not served".into())
 }
 
 fn ownership_unavailable(detail: impl Into<String>) -> OwnershipReadError {
