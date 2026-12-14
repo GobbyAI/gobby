@@ -193,14 +193,14 @@ impl BackendSupervisor {
         Self::with_lease(Some(Arc::new(NamedLock::new(lease))), pid_claim, config)
     }
 
-    /// Builds a Python-mode supervisor, which runs no worker handshake. The daemon builds its own
-    /// through [`Self::with_runner`].
+    /// Builds a Rust-mode supervisor, whose every spawn launches the marked worker and runs its
+    /// handshake.
     pub fn with_lease(
         lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
         pid_claim: PidFileClaim,
         config: BackendConfig,
     ) -> Self {
-        Self::with_runner(lease, pid_claim, config, RunnerMode::Python)
+        Self::with_runner(lease, pid_claim, config, RunnerMode::Rust)
     }
 
     /// Builds a supervisor whose worker handshake runs for `mode`.

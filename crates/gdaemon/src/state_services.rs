@@ -726,6 +726,7 @@ pub(crate) mod tests {
         use crate::lifecycle::{
             backend::{BackendConfig, BackendSupervisor},
             pid_file::{Role, claim_pid_file},
+            worker_handshake::RunnerMode,
         };
         let fixture_home = tempfile::tempdir()?;
         let runtime = fixture_home.path().join("uv-environment");
@@ -806,7 +807,8 @@ pub(crate) mod tests {
             }
             let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
                 .context("test claim")?;
-            let mut supervisor = BackendSupervisor::with_lease(None, claim, config);
+            let mut supervisor =
+                BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
             let (_stop, shutdown) = watch::channel(false);
             let outcome =
                 tokio::time::timeout(Duration::from_secs(5), supervisor.run(shutdown)).await??;

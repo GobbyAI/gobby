@@ -27,7 +27,7 @@ async fn an_exited_leader_keeps_its_group_id_while_a_member_lives() -> anyhow::R
     let config = BackendConfig::from_command_json(home.path(), Some(&command))?;
     let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
         .ok_or_else(|| anyhow::anyhow!("fresh pid file is claimable"))?;
-    let mut supervisor = BackendSupervisor::with_lease(None, claim, config);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
     let mut state = supervisor.subscribe();
     let (stop, stopping) = watch::channel(false);
     let task = tokio::spawn(async move { supervisor.run(stopping).await });
@@ -187,7 +187,7 @@ async fn an_unexpected_exit_lets_the_group_finish_before_it_is_killed() -> anyho
     let config = BackendConfig::from_command_json(home.path(), Some(&command))?;
     let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
         .ok_or_else(|| anyhow::anyhow!("fresh pid file is claimable"))?;
-    let mut supervisor = BackendSupervisor::with_lease(None, claim, config);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
     let mut state = supervisor.subscribe();
     let (stop, stopping) = watch::channel(false);
     let task = tokio::spawn(async move { supervisor.run(stopping).await });

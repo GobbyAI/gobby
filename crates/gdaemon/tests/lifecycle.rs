@@ -147,7 +147,12 @@ impl TestDb {
         config.exit_grace = Duration::from_secs(5);
         config.report_interval = Duration::from_secs(60);
         tune(&mut config);
-        Ok(BackendSupervisor::new(lease, claim, config))
+        Ok(BackendSupervisor::with_runner(
+            Some(Arc::new(NamedLock::new(lease))),
+            claim,
+            config,
+            RunnerMode::Python,
+        ))
     }
 }
 
@@ -337,7 +342,7 @@ async fn refused_daemon_releases_lease_to_standby() -> Result<()> {
         let argv=serde_json::to_string(&["uv","run","--no-sync","python","-c",script])?;
         let mut config=backend_config(healthy_home.path(), &argv)?;
         config.drain_timeout=Duration::from_millis(100);
-        let mut healthy=BackendSupervisor::new(standby,claim,config);
+        let mut healthy=BackendSupervisor::with_runner(Some(Arc::new(NamedLock::new(standby))),claim,config,RunnerMode::Python);
         let (stop,stop_rx)=watch::channel(false);
         let task=tokio::spawn(async move {healthy.run(stop_rx).await});
         let _abort=AbortOnDrop(task.abort_handle());
@@ -364,7 +369,7 @@ async fn lifecycle_backend_disables_environment_sync() -> Result<()> {
     let script = "import os,pathlib,sys; (pathlib.Path(os.environ['GOBBY_HOME'])/'sync').write_text(os.environ.get('UV_NO_SYNC', 'missing')); sys.exit(78)";
     let argv = serde_json::to_string(&["uv", "run", "--no-sync", "python", "-c", script])?;
     let config = backend_config(home.path(), &argv)?;
-    let mut supervisor = BackendSupervisor::with_lease(None, claim, config);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
     let (_stop, rx) = watch::channel(false);
     assert_eq!(
         timeout(Duration::from_secs(10), supervisor.run(rx)).await??,
@@ -455,7 +460,7 @@ os.read(fd,1)
         config.drain_timeout = Duration::from_millis(100);
         let slot = config.write_token.clone();
         assert_eq!(slot.authorize(None), Err(WriteRefused::NoBackend));
-        let mut supervisor = BackendSupervisor::new(lease, claim, config);
+        let mut supervisor = BackendSupervisor::with_runner(Some(Arc::new(NamedLock::new(lease))), claim, config, RunnerMode::Python);
         let (stop, stop_rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(stop_rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
@@ -534,7 +539,7 @@ raise SystemExit(1)
     config.drain_timeout = Duration::from_millis(100);
     let claim =
         claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("test PID claim")?;
-    let mut supervisor = BackendSupervisor::with_lease(None, claim, config);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
     let mut state = supervisor.subscribe();
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(async move { supervisor.run(rx).await });
@@ -592,7 +597,8 @@ raise SystemExit({code})
         config.drain_timeout = Duration::from_millis(100);
         let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
             .context("test PID claim")?;
-        let mut supervisor = BackendSupervisor::with_lease(None, claim, config);
+        let mut supervisor =
+            BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
         let mut state = supervisor.subscribe();
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
@@ -664,7 +670,12 @@ async fn standby_does_not_spawn_a_backend() -> Result<()> {
             "raise RuntimeError('standby spawned')",
         ])?;
         let config = backend_config(home.path(), &command)?;
-        let mut supervisor = BackendSupervisor::new(lease, claim, config);
+        let mut supervisor = BackendSupervisor::with_runner(
+            Some(Arc::new(NamedLock::new(lease))),
+            claim,
+            config,
+            RunnerMode::Python,
+        );
         let (_tx, rx) = watch::channel(false);
         assert_eq!(supervisor.run(rx).await?, SupervisorExit::Standby);
         assert_eq!(*supervisor.subscribe().borrow(), BackendStatus::Standby);
@@ -760,7 +771,12 @@ async fn lease_loss_drains_the_backend_before_releasing_pid() -> Result<()> {
             .insert("HOME".into(), home.path().as_os_str().to_owned());
         config.drain_timeout = TERM_GRACE;
         config.heartbeat_interval = Duration::from_millis(100);
-        let mut supervisor = BackendSupervisor::new(lease, claim, config);
+        let mut supervisor = BackendSupervisor::with_runner(
+            Some(Arc::new(NamedLock::new(lease))),
+            claim,
+            config,
+            RunnerMode::Python,
+        );
         let (_tx, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
@@ -870,7 +886,13 @@ async fn childless(db: &TestDb, machine: &str) -> Result<ChildlessRun> {
         home,
         application,
         observer,
-        supervisor: BackendSupervisor::new(lease, claim, config).without_child(),
+        supervisor: BackendSupervisor::with_runner(
+            Some(Arc::new(NamedLock::new(lease))),
+            claim,
+            config,
+            RunnerMode::Python,
+        )
+        .without_child(),
     })
 }
 
@@ -1237,7 +1259,7 @@ async fn front_door_secret_reaches_backend_only_on_its_pipe() -> Result<()> {
     let mut config = backend_config(home.path(), &argv)?;
     config.front_door_secret = Some(FRONT_DOOR_SECRET.into());
     config.drain_timeout = Duration::from_millis(100);
-    let mut supervisor = BackendSupervisor::with_lease(None, claim, config);
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
     let (stop, stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move { supervisor.run(stop_rx).await });
     let _abort = AbortOnDrop(task.abort_handle());
@@ -1311,7 +1333,8 @@ async fn lease_lock_held_by_another_task_fails_the_supervisor_at_its_bound() -> 
         let mut config = backend_config(home.path(), &argv)?;
         config.lease_lock_limit = Duration::from_millis(300);
         config.report_interval = Duration::from_millis(100);
-        let mut supervisor = BackendSupervisor::with_lease(Some(lease.clone()), claim, config);
+        let mut supervisor =
+            BackendSupervisor::with_runner(Some(lease.clone()), claim, config, RunnerMode::Python);
         let (_stop, rx) = watch::channel(false);
         // The wait reason the front door reports, observed while the supervisor waits.
         let mut wait = supervisor.subscribe_wait();
@@ -1463,7 +1486,8 @@ async fn lease_lock_wait_writes_progress_to_startup_timings() -> Result<()> {
         let mut config = backend_config(home.path(), &argv)?;
         config.lease_lock_limit = Duration::from_secs(1);
         config.report_interval = Duration::from_millis(100);
-        let mut supervisor = BackendSupervisor::with_lease(Some(lease.clone()), claim, config);
+        let mut supervisor =
+            BackendSupervisor::with_runner(Some(lease.clone()), claim, config, RunnerMode::Python);
         let (_stop, rx) = watch::channel(false);
         let outcome = timeout(Duration::from_secs(10), supervisor.run(rx)).await?;
         outcome.expect_err("a lock held past the bound must fail the supervisor");
@@ -1745,7 +1769,8 @@ async fn start_runtime_serving(
     config.heartbeat_interval = Duration::from_millis(100);
     tune(&mut config);
     let write_token = config.write_token.clone();
-    let supervisor = BackendSupervisor::with_lease(Some(Arc::clone(&lease)), claim, config);
+    let supervisor =
+        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, RunnerMode::Python);
     let state = Arc::new(RuntimeState {
         mode: RunMode::Hub,
         lease: Some(Arc::clone(&lease)),
@@ -2086,7 +2111,12 @@ async fn a_lease_lock_wait_that_ends_supervision_publishes_the_lease_as_lost() -
         config.drain_timeout = TERM_GRACE;
         config.heartbeat_interval = Duration::from_millis(100);
         config.lease_lock_limit = Duration::from_millis(500);
-        let mut supervisor = BackendSupervisor::with_lease(Some(Arc::clone(&lease)), claim, config);
+        let mut supervisor = BackendSupervisor::with_runner(
+            Some(Arc::clone(&lease)),
+            claim,
+            config,
+            RunnerMode::Python,
+        );
         let (_stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
@@ -2388,7 +2418,8 @@ async fn the_supervised_lifetime_spawns_only_after_a_heartbeat_on_the_lease_sess
             .environment
             .insert("HOME".into(), home.path().as_os_str().to_owned());
         config.heartbeat_interval = Duration::from_secs(3600);
-        let mut supervisor = BackendSupervisor::with_lease(Some(lease), claim, config);
+        let mut supervisor =
+            BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Python);
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
@@ -2530,7 +2561,8 @@ async fn supervised(
         let _ = line_tx.send(line.to_owned());
     });
     tune(&mut config);
-    let supervisor = BackendSupervisor::with_lease(Some(Arc::clone(&lease)), claim, config);
+    let supervisor =
+        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, RunnerMode::Python);
     Ok(Supervised {
         home,
         lease,

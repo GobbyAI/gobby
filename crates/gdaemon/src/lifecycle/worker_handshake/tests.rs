@@ -482,7 +482,7 @@ fn supervisor_in(home: &tempfile::TempDir) -> BackendSupervisor {
         .expect("fresh pid file is claimable");
     let config = BackendConfig::from_command_json(home.path(), Some(r#"["python3","-c","pass"]"#))
         .expect("backend config");
-    BackendSupervisor::with_lease(None, claim, config)
+    BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python)
 }
 
 #[cfg(unix)]
