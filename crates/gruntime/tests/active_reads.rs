@@ -1,5 +1,8 @@
 //! Public reads over the active configuration row and the recorded Python responses.
 
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
+
 use anyhow::Result;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header::CONTENT_TYPE};
@@ -203,6 +206,100 @@ async fn no_plaintext_secret_in_values() -> Result<()> {
             }});
             assert_answer(&family, "values", &expected, "synthetic redaction").await?;
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_malformed_masked_value_is_never_served() -> Result<()> {
+    database_case(async |db| {
+        let marker = "synthetic-read-redaction-marker";
+        for (stored, shown) in [
+            (json!(marker), Value::Null),
+            (json!({"api_key": marker}), Value::Null),
+            (
+                json!([marker, {"api_key": marker}]),
+                json!([null, {"api_key": "********"}]),
+            ),
+        ] {
+            let flat = json!({"voice.openai_compatible_audio": stored});
+            let mut state = vector("empty")["state"].clone();
+            state["desired_values"] = flat.clone();
+            state["active_values"] = flat;
+            let home = tempfile::tempdir()?;
+            publish(db, &deployment_token(home.path()), 7, &state).await?;
+            let family = family(&db.url, home.path())?;
+            let projection = json!({"voice": {"openai_compatible_audio": shown}});
+            let expected = json!({"status": 200, "body": {
+                "revision": 7, "desired": projection, "active": projection,
+                "secret_set": {}, "pending_restart_keys": [], "failed_live_keys": {},
+            }});
+            assert_answer(&family, "values", &expected, "malformed masked value").await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Every event logged on this thread while installed, as `field=value` text.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<String>>>);
+
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for Logged {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = String::new();
+        event.record(&mut Fields(&mut text));
+        self.0.lock().expect("log capture").push(text);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn a_malformed_row_is_logged_without_its_stored_value() -> Result<()> {
+    database_case(async |db| {
+        let marker = "synthetic-parse-redaction-marker";
+        let home = tempfile::tempdir()?;
+        let mut malformed = vector("empty")["state"].clone();
+        malformed["active_values"] = json!(marker);
+        publish(db, &deployment_token(home.path()), 7, &malformed).await?;
+        let family = family(&db.url, home.path())?;
+        let logged = Logged::default();
+        let installed = tracing::subscriber::set_default(logged.clone());
+        for route in ROUTES {
+            let detail = if route == "tool-approvals/global" {
+                "Failed to load approval rules"
+            } else {
+                "Internal server error"
+            };
+            let expected = json!({"status": 500, "body": {"detail": detail}});
+            assert_answer(&family, route, &expected, "malformed row").await?;
+        }
+        drop(installed);
+        let events = logged.0.lock().expect("log capture").clone();
+        let failures = events
+            .iter()
+            .filter(|event| event.contains("config active state read failed"))
+            .count();
+        let leaks = events.iter().filter(|event| event.contains(marker)).count();
+        assert_eq!((failures, leaks), (ROUTES.len(), 0));
         Ok(())
     })
     .await

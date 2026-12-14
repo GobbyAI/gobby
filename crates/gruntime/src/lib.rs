@@ -2,6 +2,7 @@
 //! gdaemon from Python's published state, with Python as the proxy target.
 
 pub mod active_credentials;
+mod active_reads;
 pub mod capabilities;
 mod challenge;
 pub mod classifier;
@@ -59,11 +60,25 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     NativeRoute {
         method: Method::GET,
         path: "/api/config/schema",
-        callers: &[
-            CallerClass::ApiKey,
-            CallerClass::BreakGlass,
-            CallerClass::Browser,
-        ],
+        callers: CONFIG_READ_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/values",
+        callers: CONFIG_READ_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/ui-settings",
+        callers: CONFIG_READ_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/tool-approvals/global",
+        callers: CONFIG_READ_CALLERS,
         gate: None,
     },
     NativeRoute {
@@ -141,6 +156,13 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
 /// The prompt, secret and preview rows serve the operator: an API key or an unconfined
 /// browser session. Every other class, agents included, is forwarded to Python.
 const OPERATOR_CALLERS: &[CallerClass] = &[CallerClass::ApiKey, CallerClass::Browser];
+
+/// The public config reads (R23). Confined browsers join with their project selector (row 14).
+const CONFIG_READ_CALLERS: &[CallerClass] = &[
+    CallerClass::ApiKey,
+    CallerClass::BreakGlass,
+    CallerClass::Browser,
+];
 
 pub(crate) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
 const CONFIG_PATH: &str = "/api/runtime/config";
@@ -229,6 +251,11 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         .expect("native routes use standard HTTP methods");
     match (&row.method, row.path) {
         (&Method::GET, "/api/config/schema") => on(filter, config::schema),
+        (&Method::GET, "/api/config/values") => on(filter, active_reads::values),
+        (&Method::GET, "/api/config/ui-settings") => on(filter, active_reads::ui_settings),
+        (&Method::GET, "/api/config/tool-approvals/global") => {
+            on(filter, active_reads::global_approvals)
+        }
         (_, "/api/config/effective") => on(filter, config::effective),
         (_, CONFIG_PATH) => on(filter, grant::runtime_config),
         (_, HANDSHAKE_PATH) => on(filter, handshake::handshake),
