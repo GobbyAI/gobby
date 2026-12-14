@@ -166,6 +166,8 @@ pub struct PassInput<'a> {
     pub agent: Option<&'a Selection<'a>>,
     pub tool_classes: &'a ToolClassPolicy,
     pub host: &'a dyn HelperHost,
+    /// Verified per-hook path authorities supplied by the caller.
+    pub path_host: Option<&'a helpers::paths::PathHost>,
     /// Whether the provider runs a rewritten input, as normalization needs to know.
     pub can_rewrite_input: bool,
 }
