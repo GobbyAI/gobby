@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::repository::{self as terminals, State, Terminal};
-use crate::write::Coordinator;
-use crate::write::verified_submit::{ComposerProbe, VerifiedSubmitOutcome};
+use crate::write::verified_submit::{ComposerProbe, VerifiedSubmitOutcome, VerifiedSubmitRequest};
+use crate::write::{Coordinator, Refusal};
 
 use super::{model, repository};
 
@@ -107,7 +107,7 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
         &self,
         pane: &str,
         admits: impl AsyncFn(&Terminal) -> bool,
-    ) -> Result<Terminal, PaneIoError> {
+    ) -> Result<(Uuid, Terminal), PaneIoError> {
         let pane = repository::resolve(self.pool, self.local_machine, pane)
             .await?
             .require_local(self.local_machine)?
@@ -125,21 +125,49 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
                 ),
             ));
         }
-        Ok(terminal)
+        Ok((pane.id, terminal))
     }
 
-    /// Submits text for a pane after the caller's terminal admission check.
+    /// Submits text for an admitted pane. Retry with the same resolved key and text.
     pub async fn submit_text(
         &self,
         pane: &str,
-        _text: &str,
-        _idempotency_key: &str,
-        _coordinator: &Coordinator,
-        _probe: &dyn ComposerProbe,
+        text: &str,
+        idempotency_key: &str,
+        coordinator: &Coordinator,
+        probe: &dyn ComposerProbe,
         admits: impl AsyncFn(&Terminal) -> bool,
     ) -> Result<VerifiedSubmitOutcome, PaneIoError> {
-        self.terminal(pane, admits).await?;
-        Err(PaneIoError::new("terminal_failed", "Pane write failed"))
+        if idempotency_key.is_empty()
+            || idempotency_key.len() > 128
+            || !idempotency_key.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
+            })
+        {
+            return Err(PaneIoError::new(
+                "invalid_op",
+                "idempotency_key must be 1 to 128 characters from [A-Za-z0-9._:-]",
+            ));
+        }
+        let (pane_id, terminal) = self.terminal(pane, admits).await?;
+        coordinator
+            .submit_verified(
+                VerifiedSubmitRequest {
+                    terminal_id: terminal.id,
+                    action_key: format!("workspace-pane-send:{pane_id}:{idempotency_key}"),
+                    idempotency_key: idempotency_key.to_owned(),
+                    text: text.to_owned(),
+                },
+                probe,
+            )
+            .await
+            .map_err(|error| match error {
+                Refusal::IdempotencyConflict => PaneIoError::new(
+                    "invalid_op",
+                    "idempotency key was already used with a different payload",
+                ),
+                _ => PaneIoError::new("terminal_failed", "Pane write failed"),
+            })
     }
 
     pub async fn read(
@@ -155,7 +183,7 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
                 format!("Pane read lines must be positive, not {lines}"),
             ));
         }
-        let terminal = self.terminal(pane, admits).await?;
+        let (_, terminal) = self.terminal(pane, admits).await?;
         self.capture
             .capture(terminal.id, lines)
             .await
@@ -196,7 +224,7 @@ impl<C: PaneCapture> WorkspacePaneIo<'_, C> {
             ));
         }
         let matcher = Matcher::new(options.pattern)?;
-        let terminal = self.terminal(pane, admits).await?;
+        let (_, terminal) = self.terminal(pane, admits).await?;
         let interval = Duration::from_secs_f64(options.poll_interval_seconds.clamp(0.1, 30.0));
         let deadline =
             elapsed() + Duration::from_secs_f64(options.timeout_seconds.clamp(0.0, 300.0));

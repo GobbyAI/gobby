@@ -20,7 +20,7 @@ const KEY: &str = "workspace-submit-retry";
 struct Script {
     probes: Mutex<VecDeque<ComposerState>>,
     deliveries: Mutex<VecDeque<Delivery>>,
-    writes: Mutex<Vec<Step>>,
+    writes: Mutex<Vec<(Step, Delivery)>>,
 }
 
 impl Script {
@@ -33,6 +33,12 @@ impl Script {
             deliveries: Mutex::new(deliveries.into_iter().collect()),
             writes: Mutex::new(Vec::new()),
         }
+    }
+
+    fn assert_steps(&self, expected: &[Step]) {
+        let writes = self.writes.lock().unwrap();
+        let steps: Vec<&Step> = writes.iter().map(|(step, _)| step).collect();
+        assert_eq!(steps, expected.iter().collect::<Vec<_>>());
     }
 }
 
@@ -50,11 +56,15 @@ impl ComposerProbe for Script {
     fn read<'a>(&'a self, terminal: &'a Terminal) -> BoxFuture<'a, ComposerState> {
         Box::pin(async move {
             assert_eq!(terminal.id.to_string(), TERMINAL);
-            self.probes
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("composer read was scripted")
+            if let Some(frame) = self.probes.lock().unwrap().pop_front() {
+                return frame;
+            }
+            assert_eq!(
+                self.writes.lock().unwrap().last(),
+                Some(&(enter(), Delivery::Delivered)),
+                "a composer read before acknowledged Enter must be scripted"
+            );
+            ComposerState::Empty
         })
     }
 }
@@ -67,13 +77,17 @@ impl Runtime for Script {
     ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
         Box::pin(async move {
             assert_eq!(terminal.id.to_string(), TERMINAL);
-            self.writes.lock().unwrap().push(step.clone());
-            Ok(self
+            let delivery = self
                 .deliveries
                 .lock()
                 .unwrap()
                 .pop_front()
-                .expect("host write was scripted"))
+                .expect("host write was scripted");
+            self.writes
+                .lock()
+                .unwrap()
+                .push((step.clone(), delivery.clone()));
+            Ok(delivery)
         })
     }
 }
@@ -141,7 +155,7 @@ fn text() -> Step {
 #[tokio::test]
 async fn workspace_submit_verifies_fresh_text_with_separate_enter() -> anyhow::Result<()> {
     let script = Arc::new(Script::new(
-        [ComposerState::Empty, ComposerState::Empty],
+        [ComposerState::Empty],
         [Delivery::Delivered, Delivery::Delivered],
     ));
     let (fixture, coordinator) = prepared(&script).await?;
@@ -149,7 +163,7 @@ async fn workspace_submit_verifies_fresh_text_with_separate_enter() -> anyhow::R
         submit(&fixture, &coordinator, &script, PROJECT, TEXT).await,
         Ok(VerifiedSubmitOutcome::Verified)
     );
-    assert_eq!(*script.writes.lock().unwrap(), [text(), enter()]);
+    script.assert_steps(&[text(), enter()]);
     assert!(script.probes.lock().unwrap().is_empty());
     Ok(())
 }
@@ -157,11 +171,7 @@ async fn workspace_submit_verifies_fresh_text_with_separate_enter() -> anyhow::R
 #[tokio::test]
 async fn workspace_submit_resumes_exact_held_text_without_retyping() -> anyhow::Result<()> {
     let script = Arc::new(Script::new(
-        [
-            ComposerState::Empty,
-            ComposerState::Draft(TEXT.into()),
-            ComposerState::Empty,
-        ],
+        [ComposerState::Empty, ComposerState::Draft(TEXT.into())],
         [
             Delivery::Delivered,
             Delivery::Uncertain {
@@ -210,7 +220,7 @@ async fn workspace_submit_resumes_exact_held_text_without_retyping() -> anyhow::
             .get(&action)
             .is_none()
     );
-    assert_eq!(*script.writes.lock().unwrap(), [text(), enter(), enter()]);
+    script.assert_steps(&[text(), enter(), enter()]);
     assert!(script.probes.lock().unwrap().is_empty());
     Ok(())
 }
