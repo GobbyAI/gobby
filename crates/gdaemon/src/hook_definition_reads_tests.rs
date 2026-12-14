@@ -93,13 +93,14 @@ async fn definitions_database() -> Result<(RunDatabase, Arc<Pool>)> {
             None,
             "fixture-lead",
             true,
-            r#"{"name": "fixture-lead", "workflows": {"rule_selectors": {}}}"#,
+            r#"{"name": "fixture-lead", "prompts": {"agent": "fixture prompt"},
+                "workflows": {"rule_selectors": {}}}"#,
         ),
         (
             Some(PROJECT),
             "fixture-lead",
             true,
-            r#"{"name": "fixture-lead",
+            r#"{"name": "fixture-lead", "prompts": {"agent": "fixture prompt"},
                 "workflows": {"rules": ["fixture-rule"],
                               "rule_selectors": {"include": ["tag:fixture"],
                                                  "exclude": ["fixture-off"]}},
@@ -114,7 +115,8 @@ async fn definitions_database() -> Result<(RunDatabase, Arc<Pool>)> {
             Some(PROJECT),
             "fixture-off",
             false,
-            r#"{"name": "fixture-off", "workflows": {"rule_selectors": {}}}"#,
+            r#"{"name": "fixture-off", "prompts": {"agent": "fixture prompt"},
+                "workflows": {"rule_selectors": {}}}"#,
         ),
         (
             Some(PROJECT),
@@ -127,13 +129,15 @@ async fn definitions_database() -> Result<(RunDatabase, Arc<Pool>)> {
             "fixture-legacy",
             true,
             r#"{"name": "fixture-legacy", "terminal_backend": "fixture",
+                "prompts": {"agent": "fixture prompt"},
                 "workflows": {"rule_selectors": {}}}"#,
         ),
         (
             Some(OTHER_PROJECT),
             "fixture-elsewhere",
             true,
-            r#"{"name": "fixture-elsewhere", "workflows": {"rule_selectors": {}}}"#,
+            r#"{"name": "fixture-elsewhere", "prompts": {"agent": "fixture prompt"},
+                "workflows": {"rule_selectors": {}}}"#,
         ),
     ];
     for (project, name, enabled, body) in rows {
