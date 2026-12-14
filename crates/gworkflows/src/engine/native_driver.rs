@@ -102,6 +102,12 @@ pub trait PassRunner: Send {
         None
     }
 
+    /// Whether the delivery came from a node's checkout. A runner that cannot tell answers yes,
+    /// so its proxy hooks leave the command unchanged.
+    fn node_origin(&mut self) -> bool {
+        true
+    }
+
     /// Read the admitted project.
     fn project(&mut self) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
         Box::pin(async { Ok(None) })
@@ -615,6 +621,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         // Prove the second parent of the commit actually read, even if HEAD moves.
         checkout_revision(&mut self.checkout, cwd, &format!("{head}^2"), self.deadline)?;
         Some(head)
+    }
+
+    fn node_origin(&mut self) -> bool {
+        self.checkout.node_origin()
     }
 
     fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {

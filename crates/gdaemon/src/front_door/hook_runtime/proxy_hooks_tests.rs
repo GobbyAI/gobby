@@ -1,13 +1,17 @@
 //! The keep-original guards of the RTK rewrite (tests/workflows/test_proxy_hooks.py vectors).
 //! Each test checks its controls before the commands its guard keeps.
 
+use std::ffi::OsString;
 use std::fs;
+use std::time::{Duration, Instant};
 
+use gobby_core::child::ProviderEnvironment;
+use gobby_ingress::integrations::rtk::ProbeRunner;
 use gobby_workflows::event::SessionSource;
 use tempfile::TempDir;
 
 use super::{
-    detaches_shell_context, drops_package_manager_launcher, is_plausible_rewrite,
+    ChildProbeRunner, detaches_shell_context, drops_package_manager_launcher, is_plausible_rewrite,
     is_refused_worktree_git_rewrite, pytest_collection_command,
 };
 
@@ -210,6 +214,96 @@ fn claude_git_stays_bare_in_a_linked_worktree() -> std::io::Result<()> {
         assert!(
             is_refused_worktree_git_rewrite(SessionSource::Claude, Some(cwd), transformed),
             "{transformed:?} stays bare in the linked worktree"
+        );
+    }
+    Ok(())
+}
+
+fn probe_runner(cutoff: Instant) -> ChildProbeRunner {
+    ChildProbeRunner {
+        cwd: std::env::temp_dir(),
+        base: ProviderEnvironment::new(),
+        cutoff,
+    }
+}
+
+#[test]
+fn an_expired_probe_budget_starts_no_child() -> std::io::Result<()> {
+    let root = TempDir::new()?;
+    let argv = |marker: &str| -> Vec<OsString> {
+        ["/bin/sh", "-c", "/usr/bin/touch \"$0\"", marker]
+            .map(OsString::from)
+            .to_vec()
+    };
+    let control = root.path().join("control");
+    let control_argv = argv(control.to_str().expect("utf-8 temp path"));
+    let ran = probe_runner(Instant::now() + Duration::from_secs(30))
+        .run(&control_argv, Duration::from_secs(10));
+    assert!(ran.is_some(), "a live budget runs the probe");
+    assert!(control.exists(), "a live budget starts the child");
+
+    let marker = root.path().join("expired");
+    let expired_argv = argv(marker.to_str().expect("utf-8 temp path"));
+    let ran = probe_runner(Instant::now()).run(&expired_argv, Duration::from_secs(10));
+    assert!(ran.is_none(), "an expired budget yields no probe");
+    assert!(!marker.exists(), "an expired budget starts no child");
+    Ok(())
+}
+
+#[test]
+fn the_delivery_cutoff_ends_a_slow_probe() {
+    let argv = ["/bin/sh", "-c", "exec /bin/sleep 5"].map(OsString::from);
+    let started = Instant::now();
+    let ran =
+        probe_runner(started + Duration::from_millis(200)).run(&argv, Duration::from_secs(10));
+    assert!(
+        ran.is_none(),
+        "a probe cut off by the delivery yields nothing"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the cutoff ends the probe before its own timeout: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn an_unclassifiable_checkout_keeps_bare_git() -> std::io::Result<()> {
+    let root = TempDir::new()?;
+    // A `gitdir:` outside `.git/worktrees`: read as a plain file, the checkout is no linked
+    // worktree, so the rewrite applies.
+    let admin = root
+        .path()
+        .join("main")
+        .join(".git")
+        .join("modules")
+        .join("lane");
+    fs::create_dir_all(&admin)?;
+    let gitdir = format!("gitdir: {}\n", admin.display());
+    let target = root.path().join("gitdir-target");
+    fs::write(&target, &gitdir)?;
+
+    let plain = root.path().join("plain");
+    fs::create_dir_all(&plain)?;
+    fs::write(plain.join(".git"), &gitdir)?;
+    let linked = root.path().join("linked");
+    fs::create_dir_all(&linked)?;
+    std::os::unix::fs::symlink(&target, linked.join(".git"))?;
+    let oversized = root.path().join("oversized");
+    fs::create_dir_all(&oversized)?;
+    fs::write(
+        oversized.join(".git"),
+        format!("{gitdir}{}", " ".repeat(8192)),
+    )?;
+
+    assert!(
+        !is_refused_worktree_git_rewrite(SessionSource::Claude, Some(&plain), "rtk git status"),
+        "a plain gitdir file outside .git/worktrees lets the rewrite apply"
+    );
+    for cwd in [&linked, &oversized] {
+        assert!(
+            is_refused_worktree_git_rewrite(SessionSource::Claude, Some(cwd), "rtk git status"),
+            "{cwd:?} cannot be classified, so bare git stays"
         );
     }
     Ok(())

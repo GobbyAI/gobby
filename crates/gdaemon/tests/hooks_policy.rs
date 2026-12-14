@@ -44,7 +44,7 @@ use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement::{RunTermination, ToolRegistrations};
-use gobby_workflows::engine::lifecycle::{ProxyHooks, ProxyResult};
+use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
 use gobby_workflows::engine::observers::{
     ClaimRepair, ContextConfig, ObserverRead, ObserverReads, SessionRow, TaskLink, TaskRow,
     VariableMutator,
@@ -1059,6 +1059,7 @@ impl ProxyHooks for Gate {
         &'a self,
         _hooks: &'a [DeferredProxyHook],
         _data: &'a Map<String, Value>,
+        _context: ProxyContext<'a>,
     ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
         Box::pin(async move {
             self.entries.fetch_add(1, Ordering::SeqCst);
@@ -1097,6 +1098,7 @@ impl ProxyHooks for NoProxies {
         &'a self,
         _hooks: &'a [DeferredProxyHook],
         _data: &'a Map<String, Value>,
+        _context: ProxyContext<'a>,
     ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
         Box::pin(async { Ok(ProxyResult::Unchanged) })
     }
