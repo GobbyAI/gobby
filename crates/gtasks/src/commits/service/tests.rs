@@ -707,6 +707,88 @@ async fn net_patch_landing_merge_includes_its_second_parent_delivery_once() -> R
     Ok(())
 }
 
+#[cfg(unix)]
+async fn commit_tree_with_raw_paths(repo: &Repo, parent: &str, paths: &[&[u8]]) -> Result<String> {
+    use gobby_core::daemon_git::{GitOutcome, GitRequest};
+
+    // The worktree volume need not accept the filenames that a Git object can hold.
+    let blob = repo.git(&["hash-object", "-w", "/dev/null"], None)?;
+    let header = format!("100644 blob {blob}\t");
+    let mut entries = Vec::new();
+    for path in paths {
+        entries.extend_from_slice(header.as_bytes());
+        entries.extend_from_slice(path);
+        entries.push(0);
+    }
+    let request =
+        GitRequest::new(&repo.cwd, ["mktree", "-z"], Duration::from_secs(5)).with_stdin(entries);
+    let GitOutcome::Exited {
+        code: 0, stdout, ..
+    } = repo.backend().run(request).await
+    else {
+        anyhow::bail!("could not create a Git tree with literal fixture paths");
+    };
+    let tree = String::from_utf8(stdout)?;
+    repo.git(
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            parent,
+            "-m",
+            "literal path fixture",
+        ],
+        Some("2026-01-02T00:00:00Z"),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn net_patch_unix_distinguishes_a_deleted_path_from_a_raw_tree_entry() -> Result<()> {
+    let repo = Repo::new()?;
+    let root = repo.commit("root", "2026-01-01T00:00:00Z")?;
+    let deleted = "name-\u{fffd}";
+    let unrelated = b"name-\xff";
+    let base = commit_tree_with_raw_paths(&repo, &root, &[deleted.as_bytes(), unrelated]).await?;
+    let candidate = commit_tree_with_raw_paths(&repo, &base, &[unrelated]).await?;
+
+    let net = collect_net_commit_paths(
+        &repo.backend(),
+        &repo.cwd,
+        std::slice::from_ref(&candidate),
+        Some(&candidate),
+    )
+    .await
+    .expect("an unrelated non-UTF-8 path does not prevent proving the deletion");
+    assert_eq!(
+        net,
+        NetCommitPaths {
+            changed: BTreeSet::from([deleted.into()]),
+            deleted: BTreeSet::from([deleted.into()]),
+            ..NetCommitPaths::default()
+        }
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn net_patch_unix_refuses_an_unrepresentable_changed_path() -> Result<()> {
+    let repo = Repo::new()?;
+    let base = repo.commit("base", "2026-01-01T00:00:00Z")?;
+    let candidate = commit_tree_with_raw_paths(&repo, &base, &[b"raw-\xff"]).await?;
+
+    let net = collect_net_commit_paths(
+        &repo.backend(),
+        &repo.cwd,
+        std::slice::from_ref(&candidate),
+        Some(&candidate),
+    )
+    .await;
+    assert!(net.is_err(), "required path must be representable: {net:?}");
+    Ok(())
+}
+
 #[test]
 fn link_binding_rechecks_the_claim_under_the_row_lock() -> Result<()> {
     with_service(async |client, pool| {
