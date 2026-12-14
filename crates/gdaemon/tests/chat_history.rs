@@ -982,6 +982,9 @@ mod attachment_hygiene {
     use chrono::{DateTime, Utc};
     use gobby_chat::sweep::StaleUploads;
     use gobby_core::periodic::NativeStop;
+    use gobby_projects::attachments::cleanup::{
+        AttachmentOwner, CleanupOutcome, CleanupScope, remove_owned_attachment,
+    };
     use tokio::sync::watch;
     use uuid::Uuid;
 
@@ -1014,14 +1017,7 @@ mod attachment_hygiene {
         Ok(row.map(|row| (row.get(0), row.get(1))))
     }
 
-    async fn check_sweep(
-        namespace: AttachmentNamespace,
-        directory: &str,
-        files_home: SweepHome,
-    ) -> Result<()> {
-        let Some(db) = Fixture::open().await? else {
-            return Ok(());
-        };
+    async fn seed_sweep_world(db: &Fixture) -> Result<()> {
         db.client
             .batch_execute(
                 "INSERT INTO users (id, email, name, password_hash)
@@ -1034,6 +1030,18 @@ mod attachment_hygiene {
                  VALUES ('conversation', 'hygiene-terminal-conversation', 'terminal');",
             )
             .await?;
+        Ok(())
+    }
+
+    async fn check_sweep(
+        namespace: AttachmentNamespace,
+        directory: &str,
+        files_home: SweepHome,
+    ) -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        seed_sweep_world(&db).await?;
 
         let home = tempfile::tempdir()?;
         let root = home.path().join("files");
@@ -1197,5 +1205,105 @@ mod attachment_hygiene {
             SweepHome::MissingDirectory,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn sweep_rechecks_claim_and_binding_before_cleanup() -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        seed_sweep_world(&db).await?;
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("files");
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let project_id = Uuid::parse_str(PROJECT)?;
+        let cutoff = CUTOFF.parse::<DateTime<Utc>>()?;
+        let size = i32::try_from(BYTES.len())?;
+        let candidates = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let [leased, bound, unchanged] = candidates.map(|id| id.to_string());
+        let locator = |id: &str| format!("attachments/{PROJECT}/{}/{id}/fixture.png", &id[..2]);
+        for id in [&leased, &bound, &unchanged] {
+            let relative = locator(id);
+            let path = root.join(&relative);
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().expect("the fixture file has a parent"))?;
+            fs::write(&path, BYTES)?;
+            db.client
+                .execute(
+                    "INSERT INTO chat_attachments (id, machine_id, project_id, filename, mime_type,
+                    size_bytes, local_path, published, created_at)
+                     VALUES ($1::text::uuid, 'cc9c2f66-af89-45e3-ba50-78e66881751a', $2::text::uuid,
+                        'fixture.png', 'image/png', $3, $4, TRUE, $5::text::timestamptz)",
+                    &[id, &PROJECT, &size, &relative, &OLD],
+                )
+                .await?;
+        }
+
+        // The seeded IDs start out eligible. Commit the owner state changes before handing
+        // those same candidates to the cleanup boundary.
+        let token = Uuid::new_v4().to_string();
+        let claimed = db
+            .client
+            .query_one(
+                "UPDATE chat_attachments SET claim_token = $2::text::uuid, claimed_at = clock_timestamp()
+                 WHERE id = $1::text::uuid RETURNING claim_token::text, claimed_at::text",
+                &[&leased, &token],
+            )
+            .await?;
+        let expected_lease: ClaimState = (claimed.get(0), claimed.get(1));
+        assert_eq!(expected_lease.0.as_deref(), Some(token.as_str()));
+        assert!(expected_lease.1.is_some());
+        assert_eq!(
+            db.client
+                .execute(
+                    "UPDATE chat_attachments SET conversation_id = $2, bound_at = clock_timestamp()
+                     WHERE id = $1::text::uuid",
+                    &[&bound, &TERMINAL],
+                )
+                .await?,
+            1
+        );
+
+        let owner = AttachmentOwner {
+            pool: &db.pool,
+            files_home: Some(&root),
+            namespace: AttachmentNamespace::Canonical,
+        };
+        for (id, expected) in candidates.into_iter().zip([
+            CleanupOutcome::Ineligible,
+            CleanupOutcome::Ineligible,
+            CleanupOutcome::Removed,
+        ]) {
+            let result = timeout(
+                TIMEOUT,
+                remove_owned_attachment(
+                    &owner,
+                    id,
+                    project_id,
+                    CleanupScope::StaleUpload { cutoff },
+                ),
+            )
+            .await??;
+            assert_eq!(result, expected, "candidate {id}");
+        }
+        assert_eq!(claim_state(&db, &leased).await?, Some(expected_lease));
+        assert_eq!(claim_state(&db, &bound).await?, Some((None, None)));
+        let stored_binding: Option<String> = db
+            .client
+            .query_one(
+                "SELECT conversation_id FROM chat_attachments WHERE id = $1::text::uuid",
+                &[&bound],
+            )
+            .await?
+            .get(0);
+        assert_eq!(stored_binding.as_deref(), Some(TERMINAL));
+        for id in [&leased, &bound] {
+            assert_eq!(fs::read(root.join(locator(id)))?, BYTES);
+        }
+        assert_eq!(claim_state(&db, &unchanged).await?, None);
+        assert!(!root.join(locator(&unchanged)).try_exists()?);
+        Ok(())
     }
 }
