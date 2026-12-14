@@ -2,9 +2,11 @@
 //! store and lifecycle over the run database, and the session status sink. The seams with no
 //! production owner yet are test fixtures here and nowhere else.
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use chrono::Utc;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
@@ -13,16 +15,20 @@ use gobby_core::family::{
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::hook_execution::CwdMarkerCheckouts;
+use gobby_daemon::front_door::hook_execution::{CwdMarkerCheckouts, UnboundCheckoutBackend};
+use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
     PolicySeams, adapter_execution, rule_pass, status_sink,
 };
 use gobby_ingress::adapter_execution::{AdapterExecutionPort, AdapterOutcome};
 use gobby_sessions::StatusWorker;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
+use gobby_workflows::condition::helpers::{self, read_path_patterns::HostEnvironment};
+use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture,
 };
+use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement::{RunTermination, ToolRegistrations};
@@ -32,6 +38,8 @@ use gobby_workflows::engine::observers::{
 };
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::normalize::PROVIDER_USER_DIRECTORIES;
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -407,4 +415,130 @@ impl RunTermination for NoRuns {
     fn fail<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async { Ok(()) })
     }
+}
+
+/// `Path.resolve(strict=False)` of a root that may not exist on this host.
+fn resolved(path: &str) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+}
+
+/// Each hub input is a link to a real directory, so a root kept as given differs from the
+/// same root resolved.
+#[cfg(unix)]
+#[test]
+fn path_host_is_filled_from_hub_facts() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let base = std::fs::canonicalize(scratch.path())?;
+    let linked = |name: &str| -> Result<(PathBuf, PathBuf)> {
+        let real = base.join(format!("{name}-real"));
+        std::fs::create_dir(&real)?;
+        let given = base.join(name);
+        std::os::unix::fs::symlink(&real, &given)?;
+        Ok((given, real))
+    };
+    let (home, home_real) = linked("home")?;
+    let (gobby_home, gobby_real) = linked("gobby")?;
+    let (claude, claude_real) = linked("claude")?;
+    let (temp, temp_real) = linked("temp")?;
+    let environment = HostEnvironment::new([("HOME".to_owned(), home.display().to_string())]);
+    let host = path_host(HubPathFacts {
+        home: home.clone(),
+        gobby_home: gobby_home.clone(),
+        claude_config_home: claude.clone(),
+        temp_dir: temp.clone(),
+        cwd: base.clone(),
+        environment: environment.clone(),
+    });
+
+    assert_eq!(host.resolved_home, home_real, "Path.home().resolve()");
+    let temp_roots: BTreeSet<PathBuf> = host.temp_roots.iter().cloned().collect();
+    assert_eq!(
+        temp_roots,
+        BTreeSet::from([temp_real, resolved("/tmp"), resolved("/private/tmp")]),
+        "_temp_scratchpad_roots(), each resolved"
+    );
+    let transcript_roots: BTreeSet<&str> =
+        host.transcript_roots.iter().map(String::as_str).collect();
+    let expected = [
+        claude.join("projects"),
+        claude_real.join("projects"),
+        home.join(".claude/projects"),
+        home_real.join(".claude/projects"),
+    ];
+    assert_eq!(
+        transcript_roots,
+        expected
+            .iter()
+            .map(|root| root.to_str().expect("utf-8 root"))
+            .collect::<BTreeSet<_>>(),
+        "each transcript root as given and as its realpath"
+    );
+    assert_eq!(
+        host.workspaces_root,
+        Some(gobby_home.join("agents_workspaces")),
+        "workspaces_root()"
+    );
+    assert_eq!(
+        host.environment, environment,
+        "the hub process's environment"
+    );
+    let credential_roots: BTreeSet<PathBuf> = host.credential_roots.iter().cloned().collect();
+    assert_eq!(
+        credential_roots,
+        BTreeSet::from([
+            gobby_real.clone(),
+            home_real.join(".gobby"),
+            gobby_home.clone(),
+            home.join(".gobby"),
+        ]),
+        "get_gobby_home() and home/.gobby, each resolved and absolute"
+    );
+    let provider_dirs: Vec<(&str, &str)> = host
+        .plan_provider_dirs
+        .iter()
+        .map(|(name, directory)| (name.as_str(), directory.as_str()))
+        .collect();
+    assert_eq!(
+        provider_dirs, PROVIDER_USER_DIRECTORIES,
+        "every provider, registry order"
+    );
+    assert_eq!(host.plan_temp_root, Some(temp), "tempfile.gettempdir()");
+    assert_eq!(host.plan_project_path, None, "a per-hook fact");
+    assert_eq!(host.plan_canonical_file_path, None, "a per-hook fact");
+
+    let cwd = base.to_str().expect("utf-8 scratch");
+    let credential_read = |path: &Path| -> Result<serde_json::Value> {
+        let positional = [json!({"tool_name": "Read"}), json!({"file_path": path})]
+            .iter()
+            .map(|value| Native::from_json(value).map_err(|error| anyhow!("{error:?}")))
+            .collect::<Result<Vec<_>>>()?;
+        let args = Args {
+            positional,
+            keywords: Vec::new(),
+        };
+        let local = LocalCheckout::default();
+        let mut node = UnboundCheckoutBackend;
+        let mut reads = CheckoutReads::new(EpochScope::Local, cwd, &local, &mut node);
+        helpers::call_path_helper(
+            &mut reads,
+            &host,
+            &mut NativeCompiler,
+            "credential_file_access",
+            &args,
+        )
+        .context("credential_file_access is bound")?
+        .map(|value| value.to_json())
+        .map_err(|error| anyhow!("{error:?}"))
+    };
+    assert_eq!(
+        credential_read(&gobby_home.join("token.json"))?,
+        json!(true),
+        "a read under a credential root is protected"
+    );
+    assert_eq!(
+        credential_read(&base.join("notes/plan.txt"))?,
+        json!(false),
+        "an ordinary read outside the roots is not"
+    );
+    Ok(())
 }
