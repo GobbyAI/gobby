@@ -1,6 +1,7 @@
 //! Project structured writes onto the current checkout without modifying it.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -8,7 +9,8 @@ use serde_json::{Map, Value as Json};
 
 use super::super::{bind_with, text};
 use super::{
-    LINE_LIMIT, Projection, absolute_path, listed_path, local_projection, node_projection,
+    LINE_LIMIT, Projection, absolute_path, checkout_relative, guard_relative,
+    is_monolith_guard_path, listed_path, local_projection, local_unavailable, node_projection,
     project_root, py_splitlines, py_strip,
 };
 use crate::condition::value::{Dict, Value, truthy};
@@ -123,13 +125,18 @@ impl<B: NodeCheckoutBackend> Projections<'_, '_, B> {
         let mut source = if node_origin {
             node_projection(self.checkout, &self.root, &absolute)?
         } else {
-            let path = resolve_candidate(Path::new(&absolute))?;
-            local_projection(&self.root, &path)?
+            local_projected_path(&self.root, Path::new(&absolute))?
         };
-        let position = *self
-            .positions
-            .entry(source.relative.clone())
-            .or_insert_with(|| {
+        let position = match self.positions.entry(source.relative.clone()) {
+            Entry::Occupied(entry) => {
+                let position = *entry.get();
+                let stored = &mut self.files[position].source;
+                if stored.unavailable.is_none() {
+                    stored.unavailable = source.unavailable;
+                }
+                position
+            }
+            Entry::Vacant(entry) => {
                 let text = source.bytes.take().map(|bytes| {
                     let text = String::from_utf8_lossy(&bytes);
                     // The local Python text reader translates universal newlines.
@@ -145,8 +152,10 @@ impl<B: NodeCheckoutBackend> Projections<'_, '_, B> {
                     source,
                     text,
                 });
+                entry.insert(position);
                 position
-            });
+            }
+        };
         self.files.get_mut(position)
     }
 
@@ -192,7 +201,7 @@ impl<B: NodeCheckoutBackend> Projections<'_, '_, B> {
     }
 }
 
-fn resolve_candidate(path: &Path) -> Option<PathBuf> {
+fn local_projected_path(root: &Path, path: &Path) -> Option<Projection> {
     let mut ancestor = path;
     let mut missing = Vec::new();
     loop {
@@ -201,24 +210,56 @@ fn resolve_candidate(path: &Path) -> Option<PathBuf> {
                 if !missing.is_empty() && !resolved.is_dir() {
                     return None;
                 }
-                resolved.extend(missing.into_iter().rev());
-                return Some(resolved);
+                let mut parent_traversal = false;
+                for component in missing.into_iter().rev() {
+                    match component {
+                        Component::ParentDir => {
+                            parent_traversal = true;
+                            resolved.pop();
+                        }
+                        Component::Normal(name) => resolved.push(name),
+                        _ => return None,
+                    }
+                }
+                return if parent_traversal {
+                    let relative = guard_relative(root, &resolved)?;
+                    Some(local_unavailable(relative, "parent_traversal"))
+                } else {
+                    local_projection(root, &resolved)
+                };
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                // An existing link with an unresolvable target cannot be a missing component.
                 match ancestor.symlink_metadata() {
+                    Ok(metadata) if metadata.is_symlink() => {
+                        return dangling_link_projection(root, ancestor);
+                    }
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
                     _ => return None,
                 }
-                let Component::Normal(name) = ancestor.components().next_back()? else {
-                    return None;
-                };
-                missing.push(name);
+                missing.push(ancestor.components().next_back()?);
                 ancestor = ancestor.parent()?;
             }
             _ => return None,
         }
     }
+}
+
+fn dangling_link_projection(root: &Path, link: &Path) -> Option<Projection> {
+    let parent = link.parent()?.canonicalize().ok()?;
+    let link = parent.join(link.file_name()?);
+    let relative = checkout_relative(root, &link)?;
+    let target = parent.join(link.read_link().ok()?);
+    let mut folded = PathBuf::new();
+    for component in target.components() {
+        if component == Component::ParentDir {
+            folded.pop();
+        } else {
+            folded.push(component.as_os_str());
+        }
+    }
+    let target_relative = checkout_relative(root, &folded)?;
+    (is_monolith_guard_path(&relative) || is_monolith_guard_path(&target_relative))
+        .then(|| local_unavailable(relative, "dangling_link"))
 }
 
 struct ProjectedFile {

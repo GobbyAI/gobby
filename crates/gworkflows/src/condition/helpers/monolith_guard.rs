@@ -1,6 +1,7 @@
 //! Outstanding task-edited source files, using the delivery's checkout origin.
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json};
@@ -11,7 +12,8 @@ use crate::condition::value::Value;
 use crate::condition::{Args, HelperError};
 use crate::normalize::pyre::{py_splitlines, py_strip};
 use crate::seams::{
-    CheckoutReadCode, CheckoutReadError, CheckoutReads, NodeCheckoutBackend, PathKind,
+    CheckoutReadCode, CheckoutReadError, CheckoutReads, CheckoutSourceError, NodeCheckoutBackend,
+    PathKind, read_checkout_source,
 };
 
 const LINE_LIMIT: usize = 1_000;
@@ -132,14 +134,49 @@ fn projection_for_path<B: NodeCheckoutBackend>(
 
 fn local_projection(root: &Path, path: &Path) -> Option<Projection> {
     let relative = guard_relative(root, path)?;
-    // Confined read (security hold b85b604a); errors drop as parity, hard links and non-unix included.
-    let bytes = crate::seams::read_checkout_source(root, path, usize::MAX).ok()?;
+    let bytes = match path.symlink_metadata() {
+        Ok(metadata) if !metadata.is_file() => return None,
+        Ok(metadata) => match read_checkout_source(root, path, usize::MAX) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Some(local_unavailable(
+                    relative,
+                    local_read_code(error, &metadata),
+                ));
+            }
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(_) => return Some(local_unavailable(relative, "unreadable")),
+    };
     Some(Projection {
         relative,
         current_count: bytes.as_deref().map_or(0, line_count),
         unavailable: None,
         bytes,
     })
+}
+
+fn local_read_code(error: CheckoutSourceError, metadata: &std::fs::Metadata) -> &'static str {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if error == CheckoutSourceError::NotRegular && metadata.nlink() > 1 {
+            return "hard_link";
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (error, metadata);
+    "unreadable"
+}
+
+fn local_unavailable(relative: String, code: &str) -> Projection {
+    Projection {
+        relative,
+        current_count: 0,
+        unavailable: Some(format!("checkout_read_unavailable: {code} (local)")),
+        bytes: None,
+    }
 }
 
 fn node_projection<B: NodeCheckoutBackend>(
@@ -207,14 +244,19 @@ fn listed_path(projection: Projection) -> String {
 }
 
 fn guard_relative(root: &Path, path: &Path) -> Option<String> {
-    let relative = path
-        .strip_prefix(root)
-        .ok()?
-        .components()
-        .map(|component| component.as_os_str().to_str())
-        .collect::<Option<Vec<_>>>()?
-        .join("/");
+    let relative = checkout_relative(root, path)?;
     is_monolith_guard_path(&relative).then_some(relative)
+}
+
+fn checkout_relative(root: &Path, path: &Path) -> Option<String> {
+    Some(
+        path.strip_prefix(root)
+            .ok()?
+            .components()
+            .map(|component| component.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>()?
+            .join("/"),
+    )
 }
 
 fn node_relative(root: &Path, path: &str) -> Option<String> {
