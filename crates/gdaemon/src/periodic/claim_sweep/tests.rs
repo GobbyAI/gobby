@@ -49,7 +49,8 @@ async fn disabled_claim_sweep_needs_no_database() -> Result<()> {
         NativeOutcome {
             ok: true,
             error: None,
-            next_delay: None
+            next_delay: None,
+            count: None,
         }
     );
     Ok(())
@@ -59,6 +60,7 @@ async fn disabled_claim_sweep_needs_no_database() -> Result<()> {
 async fn enabled_claim_sweep_reports_database_failure_without_credentials() -> Result<()> {
     let outcome = run_unreachable(Some(json!(true))).await?;
     assert!(!outcome.ok);
+    assert_eq!(outcome.count, None);
     let error = outcome.error.expect("enabled sweep reports the failure");
     assert!(!error.is_empty());
     assert!(!error.contains("synthetic-password"));
@@ -69,6 +71,7 @@ async fn enabled_claim_sweep_reports_database_failure_without_credentials() -> R
 async fn claim_sweep_defaults_enabled_without_config_epoch() -> Result<()> {
     let outcome = run_unreachable(None).await?;
     assert!(!outcome.ok);
+    assert_eq!(outcome.count, None);
     assert!(outcome.error.is_some_and(|error| !error.is_empty()));
     Ok(())
 }
@@ -80,7 +83,8 @@ async fn nonboolean_claim_sweep_setting_skips_release() -> Result<()> {
         NativeOutcome {
             ok: true,
             error: None,
-            next_delay: None
+            next_delay: None,
+            count: None,
         }
     );
     Ok(())
@@ -143,7 +147,9 @@ fn enabled_claim_sweep_releases_stale_and_keeps_live_claim() -> Result<()> {
             })?;
             let (_stop, stopped) = watch::channel(false);
             let outcome = native.run_attempt(NativeStop(stopped), Some(&attempt)).await;
-            assert_eq!(outcome, NativeOutcome { ok: true, error: None, next_delay: None });
+            assert!(outcome.ok, "claim sweep failed: {:?}", outcome.error);
+            assert_eq!(outcome.error, None);
+            assert_eq!(outcome.next_delay, None);
             let stale: Option<String> = client.query_one(
                 "SELECT claimed_by_session_id::text FROM tasks WHERE id=$1::text::uuid", &[&STALE_TASK],
             ).await?.get(0);
@@ -152,6 +158,7 @@ fn enabled_claim_sweep_releases_stale_and_keeps_live_claim() -> Result<()> {
             ).await?.get(0);
             assert_eq!(stale, None);
             assert_eq!(live.as_deref(), Some(LIVE_OWNER));
+            assert_eq!(outcome.count, Some(1));
             drop(native);
             drop(client);
             connection.await??;

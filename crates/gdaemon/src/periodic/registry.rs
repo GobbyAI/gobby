@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gobby_core::family::ConfigEpoch;
 use gobby_core::recovery_step::RecoverySlot;
 
@@ -180,6 +181,8 @@ pub struct LastResult {
     pub error: Option<String>,
     pub timed_out: bool,
     pub skipped_rest: bool,
+    /// Counts reported by native steps in this iteration, keyed by step name.
+    pub counts: BTreeMap<String, u64>,
 }
 
 /// A Python segment's start-skew bound: `started_received_at - dispatched_at - start_wait`.
@@ -211,6 +214,10 @@ pub struct GroupStatus {
     pub enabled: bool,
     pub interval: Option<Duration>,
     pub last_result: Option<LastResult>,
+    /// Number of completed iterations, including errors and timeouts.
+    pub tick_count: u64,
+    pub last_tick_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
     /// The latest result per stable native step key. A scope skip leaves it intact.
     pub native_results: BTreeMap<String, StepResult>,
     /// `withheld:<slot>` or `withheld:not_built`.
@@ -228,6 +235,9 @@ impl GroupStatus {
             enabled: false,
             interval: Some(spec.cadence.next),
             last_result: None,
+            tick_count: 0,
+            last_tick_at: None,
+            last_success_at: None,
             native_results: BTreeMap::new(),
             withheld: None,
             refused: None,

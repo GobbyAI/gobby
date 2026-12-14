@@ -1,5 +1,6 @@
 //! Execution and cadence for one admitted periodic group.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -295,6 +296,7 @@ impl GroupTask {
             error: None,
             timed_out: false,
             skipped_rest: false,
+            counts: BTreeMap::new(),
         };
         let mut finish = Instant::now();
         let mut next_delay = None;

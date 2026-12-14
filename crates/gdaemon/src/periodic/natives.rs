@@ -178,12 +178,14 @@ impl NativeStep for LoopProgressCleanup {
                         ok: true,
                         error: None,
                         next_delay: None,
+                        count: None,
                     }
                 }
                 Err(error) => NativeOutcome {
                     ok: false,
                     error: Some(error.to_string()),
                     next_delay: None,
+                    count: None,
                 },
             }
         })
@@ -240,6 +242,7 @@ impl NativeStep for DefinitionPurge {
                 ok: true,
                 error: None,
                 next_delay: None,
+                count: None,
             }
         })
     }
