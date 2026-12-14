@@ -113,10 +113,7 @@ enum Failure {
 }
 
 // Each row records the helper's Python source and its port commit.
-const DEFERRED: &[(&str, u8, Owner)] = &[
-    // Gates: safe_evaluator.py:700-713,728-732.
-    ("projected_monolith_paths", 13, Owner::Gates),
-];
+const DEFERRED: &[(&str, u8, Owner)] = &[];
 
 // AG-5 owns the dormant pod binding; it is not part of the commit 13 ratchet.
 // condition_helpers_pods.py:19-73; condition_helpers_sessions.py:543-621.
@@ -181,6 +178,7 @@ const ANSWERED: &[&str] = &[
     "pending_selection_fence_calls",
     "plan_write_paths_allowed",
     "projected_definition_pins",
+    "projected_monolith_paths",
     "requires_task_for_any_touched_file",
     "schema_lease_key",
     "seat_readiness_completed",

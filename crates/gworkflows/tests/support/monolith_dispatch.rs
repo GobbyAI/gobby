@@ -69,6 +69,25 @@ async fn assert_pass(
     vars: &Value,
     expected: &[&str],
 ) {
+    assert_monolith_pass(
+        reads,
+        project_path,
+        vars,
+        &Map::new(),
+        "outstanding_monolith_paths()",
+        expected,
+    )
+    .await;
+}
+
+async fn assert_monolith_pass(
+    reads: &mut CheckoutReads<'_, ScriptedCheckout>,
+    project_path: Option<&str>,
+    vars: &Value,
+    data: &Map<String, Value>,
+    call: &str,
+    expected: &[&str],
+) {
     let driver = PassDriver::new(CompiledRules::new(
         Arc::new(rule_functions),
         Arc::new(Templates::new()),
@@ -81,7 +100,7 @@ async fn assert_pass(
         event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: None,
         project_path,
-        data: &Map::new(),
+        data,
         metadata: &Map::new(),
         variables,
         is_spawned_agent: false,
@@ -93,10 +112,10 @@ async fn assert_pass(
     };
     let rule = skill_rule(
         1,
-        Some("bool(outstanding_monolith_paths())"),
+        Some(&format!("bool({call})")),
         json!([{
             "type": "block",
-            "reason": "Over budget: {{ outstanding_monolith_paths() | join(', ') }}",
+            "reason": format!("{REASON_PREFIX}{{{{ {call} | join(', ') }}}}"),
         }]),
     );
     let outcome = driver
@@ -129,6 +148,132 @@ async fn assert_local(cwd: &Path, project_path: Option<&str>, vars: &Value, expe
     let mut reads = CheckoutReads::new(EpochScope::Local, cwd.to_str().unwrap(), &local, &mut node);
     assert_pass(&mut reads, project_path, vars, expected).await;
     assert!(node.is_complete());
+}
+
+async fn assert_projected(fixture: &Fixture, data: Value, call: &str, expected: &[&str]) {
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::new([]);
+    let cwd = fixture.root.to_str().expect("fixture checkout path");
+    let mut reads = CheckoutReads::new(EpochScope::Local, cwd, &local, &mut node);
+    assert_monolith_pass(
+        &mut reads,
+        Some(cwd),
+        &json!({}),
+        data.as_object().expect("fixture event data"),
+        call,
+        expected,
+    )
+    .await;
+    assert!(node.is_complete());
+}
+
+#[tokio::test]
+async fn projected_monolith_lists_a_missing_file_with_projected_content() {
+    let fixture = Fixture::new();
+    assert_projected(
+        &fixture,
+        json!({"tool_input": {"file_path": "new/nested/source.py", "content": "x\n".repeat(1000)}}),
+        "projected_monolith_paths()",
+        &["new/nested/source.py"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn projected_monolith_lists_current_and_projected_limits_in_change_order() {
+    let fixture = Fixture::new();
+    fixture.source("shrink.py", 1000);
+    assert_projected(
+        &fixture,
+        json!({"tool_input": {"changes": [
+            {"path": "below.py", "content": "x\n".repeat(999)},
+            {"path": "shrink.py", "content": "short\n"},
+            false,
+            {"file_path": "cross.py", "content": "x\n".repeat(1000),
+             "edits": [{"old": "x\n", "new": "", "replace_all": true}]},
+            {"path": "./cross.py"}
+        ]}}),
+        "projected_monolith_paths()",
+        &["shrink.py", "cross.py"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn projected_monolith_applies_ordered_edits_using_the_updated_text() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "sequence.py",
+        format!("{}anchor\nanchor\n", "x\n".repeat(996)),
+    );
+    assert_projected(
+        &fixture,
+        json!({"tool_input": {"file_path": "sequence.py", "edits": [
+            {"old_string": "anchor\n", "new_string": "intermediate\n", "replace_all": true},
+            {"old_text": "intermediate\n", "new_text": "one\ntwo\n", "replace_all": true}
+        ]}}),
+        "projected_monolith_paths()",
+        &["sequence.py"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn projected_monolith_distinguishes_first_edit_from_replace_all() {
+    let fixture = Fixture::new();
+    let text = format!("{}anchor\nanchor\n", "x\n".repeat(996));
+    fixture.write("first.py", &text);
+    fixture.write("all.py", &text);
+    assert_projected(
+        &fixture,
+        json!({"tool_input": {"changes": [
+            {"file_path": "first.py", "old": "anchor\n", "new": "anchor\nadded\n"},
+            {"file_path": "all.py", "old": "anchor\n", "new": "anchor\nadded\n", "replace_all": true}
+        ]}}),
+        "projected_monolith_paths()",
+        &["all.py"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn projected_monolith_counts_patch_add_update_move_and_delete() {
+    let fixture = Fixture::new();
+    fixture.source("original.py", 999);
+    fixture.source("deleted.py", 1000);
+    let patch = format!(
+        "*** Begin Patch\n*** Add File: below.py\n{}+++ ignored\n\
+         *** Add File: added.py\n{}\
+         *** Update File: original.py\n*** Move to: nested/moved.py\n@@\n-x\n+y\n+z\n\
+         *** Delete File: deleted.py\n*** End Patch\n",
+        "+x\n".repeat(999),
+        "+x\n".repeat(1000),
+    );
+    assert_projected(
+        &fixture,
+        json!({"tool_input": {"patch": patch}}),
+        "projected_monolith_paths()",
+        &["added.py", "original.py", "nested/moved.py", "deleted.py"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn projected_monolith_uses_explicit_arguments_and_deduplicates_fallback_paths() {
+    let fixture = Fixture::new();
+    for path in ["context.py", "event.py", "input.py"] {
+        fixture.source(path, 1000);
+    }
+    assert_projected(
+        &fixture,
+        json!({
+            "tool_input": {"file_path": "context.py"},
+            "canonical_file_paths": ["context.py"]
+        }),
+        "projected_monolith_paths(tool_input={'file_paths': ['./event.py', 'input.py']}, event_data={'canonical_file_paths': ['event.py']})",
+        &["event.py", "input.py"],
+    )
+    .await;
 }
 
 #[tokio::test]
