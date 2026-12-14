@@ -129,8 +129,17 @@ fn document(name: &str, path: Option<&str>, content: &str) -> DeliveryDocument {
         name: name.to_owned(),
         path: path.map(str::to_owned),
         content: content.to_owned(),
+        description: String::new(),
+        version: None,
+        license: None,
+        compatibility: None,
+        allowed_tools: Vec::new(),
         metadata: Value::Null,
+        enabled: true,
+        source_scope: "installed".to_owned(),
         source_type: None,
+        source_path: None,
+        source_ref: None,
     }
 }
 
@@ -177,6 +186,96 @@ const SCAN_RULES: &str = r#"[
 
 fn scanner() -> Scanner {
     Scanner::from_rules_json(SCAN_RULES)
+}
+
+#[test]
+fn brief_entry_projects_only_present_compatibility_and_tools() {
+    let mut with_compatibility = document("alpha", None, "Body.");
+    with_compatibility.description = "Full-view description".to_owned();
+    with_compatibility.compatibility = Some("Needs a terminal".to_owned());
+    with_compatibility.source_type = Some("local".to_owned());
+    let mut with_tools = document("alpha", None, "Body.");
+    with_tools.compatibility = Some(String::new());
+    with_tools.allowed_tools = vec!["synthetic_read".to_owned()];
+    let actual: Vec<_> = [
+        document("alpha", None, "Body."),
+        with_compatibility,
+        with_tools,
+    ]
+    .into_iter()
+    .map(|doc| {
+        let page = deliver(
+            &[doc],
+            DeliveryTool::Entry,
+            &json!({"name":"alpha"}),
+            &mut scanner(),
+            no_tracking,
+        );
+        assert_eq!(result(&page)["view"], "brief");
+        result(&page)["skill"].clone()
+    })
+    .collect();
+    // Python get_skill.py:192-198 projects each optional field independently.
+    assert_eq!(
+        actual,
+        [
+            json!({"name":"alpha", "content":"Body."}),
+            json!({"name":"alpha", "content":"Body.", "compatibility":"Needs a terminal"}),
+            json!({"name":"alpha", "content":"Body.", "allowed_tools":["synthetic_read"]}),
+        ],
+    );
+}
+
+#[test]
+fn full_entry_projects_python_skill_fields_and_defaults() {
+    let minimal = document("alpha", None, "Body.");
+    let minimal_id = minimal.id.to_string();
+    let mut populated = document("alpha", None, "Body.");
+    let populated_id = populated.id.to_string();
+    populated.description = "Full-view description".to_owned();
+    populated.version = Some("1.2.3".to_owned());
+    populated.license = Some("MIT".to_owned());
+    populated.compatibility = Some("Needs a terminal".to_owned());
+    populated.allowed_tools = vec!["synthetic_read".to_owned(), "synthetic_list".to_owned()];
+    populated.metadata = json!({"category":"synthetic"});
+    populated.enabled = false;
+    populated.source_scope = "project".to_owned();
+    populated.source_type = Some("local".to_owned());
+    populated.source_path = Some("/synthetic/alpha/SKILL.md".to_owned());
+    populated.source_ref = Some("synthetic-revision".to_owned());
+    let actual: Vec<_> = [minimal, populated]
+        .into_iter()
+        .map(|doc| {
+            let page = deliver(
+                &[doc],
+                DeliveryTool::Entry,
+                &json!({"name":"alpha", "brief":false}),
+                &mut scanner(),
+                no_tracking,
+            );
+            assert_eq!(result(&page)["view"], "full");
+            result(&page)["skill"].clone()
+        })
+        .collect();
+    // Python get_skill.py:201-219 retains null keys and defaults collections.
+    assert_eq!(
+        actual,
+        [
+            json!({
+                "id":minimal_id, "name":"alpha", "description":"", "content":"Body.",
+                "version":null, "license":null, "compatibility":null, "allowed_tools":[],
+                "metadata":{}, "enabled":true,
+                "source":{"scope":"installed", "type":null, "path":null, "ref":null},
+            }),
+            json!({
+                "id":populated_id, "name":"alpha", "description":"Full-view description", "content":"Body.",
+                "version":"1.2.3", "license":"MIT", "compatibility":"Needs a terminal",
+                "allowed_tools":["synthetic_read", "synthetic_list"],
+                "metadata":{"category":"synthetic"}, "enabled":false,
+                "source":{"scope":"project", "type":"local", "path":"/synthetic/alpha/SKILL.md", "ref":"synthetic-revision"},
+            }),
+        ],
+    );
 }
 
 fn stream(documents: &[DeliveryDocument], tool: DeliveryTool, first: Value) -> Vec<Value> {

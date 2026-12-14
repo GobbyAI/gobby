@@ -37,9 +37,18 @@ pub struct DeliveryDocument {
     pub name: String,
     pub path: Option<String>,
     pub content: String,
+    pub description: String,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub compatibility: Option<String>,
+    pub allowed_tools: Vec<String>,
     pub metadata: Value,
+    pub enabled: bool,
+    pub source_scope: String,
     /// The skill's `source_type`, as Python's skill row stores it.
     pub source_type: Option<String>,
+    pub source_path: Option<String>,
+    pub source_ref: Option<String>,
 }
 
 type Tracker<'a> = &'a mut dyn FnMut(&[Completion<'_>]);
