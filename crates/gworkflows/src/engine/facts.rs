@@ -323,6 +323,7 @@ mod ownership_evidence;
 mod stop_analysis;
 mod stop_foreign_paths;
 mod stop_validation_config;
+pub(super) use stop_validation_config::resolve_rule_validation_config;
 mod stop_wait;
 mod unclaimed_found_work;
 mod validation_cover;

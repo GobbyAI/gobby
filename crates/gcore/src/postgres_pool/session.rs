@@ -19,6 +19,10 @@ impl Pool {
 }
 
 impl DedicatedSession {
+    pub(crate) fn cancel_token(&self) -> tokio_postgres::CancelToken {
+        self.client().cancel_token()
+    }
+
     /// Run a PostgreSQL simple query on this session.
     pub async fn simple_query(&self, query: &str) -> Result<Vec<SimpleQueryMessage>, Error> {
         self.client().simple_query(query).await

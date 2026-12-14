@@ -663,6 +663,7 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 agent: agent.as_ref(),
                 tool_classes: self.classes,
                 host: &RuleHelpers,
+                path_host: None,
                 can_rewrite_input: self.can_rewrite_input,
             };
             let outcome = driver
@@ -808,6 +809,13 @@ impl RuleHelpers {
 }
 
 impl HelperHost for RuleHelpers {
+    fn task_id<'a>(
+        &'a self,
+        _reference: &'a str,
+    ) -> crate::condition::rule_queries::QueryFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// `datetime.now(UTC)`, read on each call (`time_windows.py:95`).
     fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
         Ok(chrono::Utc::now())

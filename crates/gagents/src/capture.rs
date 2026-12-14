@@ -12,6 +12,7 @@ use gobby_terminals::repository::get_for_update;
 use uuid::Uuid;
 
 use crate::effects::EffectFailure;
+use crate::runs::completion::ComposedResult;
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
     IntentOutcome, RunEnding, SandboxViolations, TerminalCapture, TerminationIntent,
@@ -190,7 +191,7 @@ pub async fn terminate_run(
     request: &RunTermination<'_>,
 ) -> Result<EndedRun, StopFailure> {
     let stopped = capture_then_stop(pool, terminal, &request.intent).await?;
-    let (ended, _) = end_stopped_run(pool, sessions, request, &stopped).await?;
+    let (ended, _) = end_stopped_run(pool, sessions, request, &stopped, None).await?;
     Ok(ended)
 }
 
@@ -200,11 +201,12 @@ pub(crate) async fn end_stopped_run(
     sessions: StatusSink,
     request: &RunTermination<'_>,
     stopped: &StoppedTerminal,
+    composed: Option<&ComposedResult>,
 ) -> Result<(EndedRun, StoredEnding), StopFailure> {
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
     let (status, ended_here, stored) = pool
         .fenced_transaction(None, async |tx| {
-            end_run(tx, sessions, request, &error).await
+            end_run(tx, sessions, request, &error, composed).await
         })
         .await
         .map_err(StopFailure::Ending)?
@@ -224,6 +226,7 @@ async fn end_run(
     sessions: StatusSink,
     request: &RunTermination<'_>,
     error: &str,
+    composed: Option<&ComposedResult>,
 ) -> Result<Option<(RunStatus, bool, StoredEnding)>, RunReadError> {
     let intent = &request.intent;
     let Some(row) = tx
@@ -271,6 +274,7 @@ async fn end_run(
         counters: (!cancelled).then_some(request.counters),
         sandbox_violations: request.sandbox_violations,
         held_terminals: request.held_terminals,
+        composed,
     };
     store_ending(tx, sessions, &ending).await?;
     // A cancelled run keeps its stored error.

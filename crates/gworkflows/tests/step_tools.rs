@@ -1242,6 +1242,43 @@ fn conditional(
     ]
 }
 
+#[test]
+fn before_handler_condition_reads_paths_written_this_turn() {
+    const CALL: &str = "paths_written_this_turn('src/a.rs')";
+    let written = json!(["src/a.rs"]);
+    let mut rows = Vec::new();
+    rows.extend(conditional(CALL, None, Some(true), |call| {
+        call.variables[0]["turn_written_paths"] = written.clone();
+    }));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        call.variables[0]["turn_written_paths"] = written.clone();
+        call.variables[1]["turn_written_paths"] = json!(["src/b.rs"]);
+    }));
+    rows.extend(conditional(
+        "paths_written_this_turn('src/a.rs', ['src/a.rs'])",
+        None,
+        None,
+        |call| {
+            call.variables[0]["turn_written_paths"] = written.clone();
+        },
+    ));
+
+    let call = erase(json!([
+        {"when": format!("not {CALL}"), "variable": "before_write", "value": true},
+        write("turn_written_paths", written.clone()),
+        {"when": CALL, "variable": "after_write", "value": true},
+    ]));
+    rows.push((
+        call,
+        wrote(&[
+            ("before_write", json!(true)),
+            ("turn_written_paths", written),
+            ("after_write", json!(true)),
+        ]),
+    ));
+    assert_answers(rows);
+}
+
 /// A directory that holds the fixture project's marker, and its resolved path.
 fn project_checkout() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().expect("temporary checkout");
@@ -2599,4 +2636,71 @@ fn production_host_reads_the_clock_for_a_handler_condition() {
             stopped_by_default(&[]),
         ),
     ]);
+}
+
+#[test]
+fn before_handler_condition_reads_the_merged_tool_lease_ledger() {
+    const CALL: &str = "is_tool_unlocked(variables.requested_tool)";
+    let request = json!({"server_name": "fixture", "tool_name": "read"});
+    let ledger = json!(["fixture:read"]);
+    let with_lease = |call: &mut Call| {
+        call.variables[0]["requested_tool"] = request.clone();
+        call.variables[0]["unlocked_tools"] = ledger.clone();
+    };
+    let mut rows = Vec::new();
+    rows.extend(conditional(CALL, None, Some(true), with_lease));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        with_lease(call);
+        call.variables[1]["unlocked_tools"] = json!(["fixture:write"]);
+    }));
+    rows.extend(conditional("is_tool_unlocked()", None, None, with_lease));
+    assert_answers(rows);
+}
+
+#[test]
+fn before_handler_condition_applies_the_selection_fence_without_a_project() {
+    const CALL: &str = "pending_selection_fence_calls(variables.requested_task)";
+    const ACTIVE: &str = "12345678-1234-4567-89ab-123456789abc";
+    let inherited = |call: &mut Call| {
+        call.variables[0]["requested_task"] = json!("#17");
+        call.variables[0]["active_task_id"] = json!(ACTIVE);
+        call.variables[0]["task_tool_bindings"] = json!({
+            "other": {"task_id": "87654321-4321-4abc-8def-123456789abc", "pending": true, "fences_switch": true},
+        });
+    };
+    let mut rows = Vec::new();
+    rows.extend(conditional(CALL, None, Some(true), inherited));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        inherited(call);
+        call.variables[1]["requested_task"] = json!(ACTIVE);
+    }));
+    rows.extend(conditional(CALL, None, Some(false), |call| {
+        inherited(call);
+        call.variables[1]["task_tool_bindings"] = json!({});
+    }));
+    rows.extend(conditional(
+        "pending_selection_fence_calls()",
+        None,
+        None,
+        inherited,
+    ));
+    assert_answers(rows);
+}
+
+#[test]
+fn before_handler_projection_is_empty_after_checking_arity() {
+    let (_checkout, root) = project_checkout();
+    std::fs::create_dir(root.join(".git")).expect("checkout marker");
+    let cwd = root.to_str().expect("test checkout path");
+    const EMPTY: &str = "projected_definition_pins({'file_path': 'tests/fixture.py', 'old_string': 'absent', 'new_string': 'value = 1'}) == []";
+    let adjust = |call: &mut Call| call.project = PassProject::Project(PROJECT);
+    let mut rows = Vec::new();
+    rows.extend(conditional(EMPTY, Some(cwd), Some(true), adjust));
+    rows.extend(conditional(
+        "projected_definition_pins(None, None, None)",
+        Some(cwd),
+        None,
+        adjust,
+    ));
+    assert_answers(rows);
 }

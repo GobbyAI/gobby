@@ -203,7 +203,7 @@ impl Shared {
             },
         };
         let sessions = Arc::clone(&self.sessions);
-        let (ended, _) = end_stopped_run(&self.pool, sessions, &request, &stopped).await?;
+        let (ended, _) = end_stopped_run(&self.pool, sessions, &request, &stopped, None).await?;
         if ended.status == RunStatus::Queued {
             return Err(StopFailure::NotActive {
                 status: ended.status,

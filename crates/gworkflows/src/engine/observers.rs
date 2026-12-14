@@ -21,6 +21,7 @@ mod context;
 mod extra_skills;
 mod found_work;
 mod handoff_epoch;
+mod hub_reads;
 mod interrupt;
 mod mcp;
 pub(crate) mod mcp_skills;
@@ -49,6 +50,7 @@ use crate::event::HookEvent;
 
 use super::native_driver::PassRunner;
 
+pub use hub_reads::HubObserverReads;
 pub use reads::{
     ContextConfig, ObserverRead, ObserverReads, Read, SessionRow, TaskLink, TaskRow,
     VariableMutator,
