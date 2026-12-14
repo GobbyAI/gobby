@@ -452,7 +452,7 @@ pub(crate) fn sort(name: Option<&str>) -> Result<TaskSort, String> {
 }
 
 /// `TASK_TYPE_CHOICES` (`tasks/task_types.py:6-17`).
-const TASK_TYPES: [&str; 10] = [
+pub(crate) const TASK_TYPES: [&str; 10] = [
     "task",
     "bug",
     "feature",
@@ -466,7 +466,7 @@ const TASK_TYPES: [&str; 10] = [
 ];
 
 /// `TASK_TYPE_ALIASES` (`tasks/task_types.py:19-27`).
-const TASK_TYPE_ALIASES: [(&str, &str); 7] = [
+pub(crate) const TASK_TYPE_ALIASES: [(&str, &str); 7] = [
     ("documentation", "chore"),
     ("docs", "chore"),
     ("fix", "simple_fix"),

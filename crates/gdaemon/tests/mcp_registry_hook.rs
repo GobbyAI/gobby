@@ -58,12 +58,15 @@ impl ToolFamily for Family {
     }
 }
 
-/// The task read fragments `production_families` composes first, in listing order.
+/// The task fragments `production_families` composes first, in listing order.
 fn task_fragments() -> Vec<(String, Vec<String>)> {
-    let expected: [(&str, &[&str]); 9] = [
+    let expected: [(&str, &[&str]); 12] = [
+        ("gobby-tasks", &["create_task"]),
         ("gobby-tasks", &["get_task", "list_tasks"]),
+        ("gobby-tasks", &["delete_task"]),
         ("gobby-tasks", &["get_session_tasks", "get_task_sessions"]),
         ("gobby-tasks", &["search_tasks"]),
+        ("gobby-tasks", &["add_dependency", "remove_dependency"]),
         (
             "gobby-tasks",
             &["get_dependency_tree", "check_dependency_cycles"],
@@ -339,7 +342,10 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     );
     assert_eq!(
         BackendTable::compiled_default(&registry).entries().count(),
-        task_tool_count() + session_tool_count() + 3
+        task_tool_count()
+            + session_tool_count()
+            + RULE_WORKFLOW_TOOLS.len()
+            + SESSION_VARIABLE_TOOLS.len()
     );
 }
 
