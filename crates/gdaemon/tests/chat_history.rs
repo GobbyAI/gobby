@@ -201,6 +201,25 @@ impl Harness {
         compare_delete_pool: Option<Arc<Pool>>,
         bootstrap: &str,
     ) -> Result<Self> {
+        Self::open_with_owner(
+            pool,
+            namespace,
+            confined,
+            compare_delete_pool,
+            bootstrap,
+            None,
+        )
+        .await
+    }
+
+    async fn open_with_owner(
+        pool: Option<Arc<Pool>>,
+        namespace: AttachmentNamespace,
+        confined: ConfinedHistory,
+        compare_delete_pool: Option<Arc<Pool>>,
+        bootstrap: &str,
+        owner: Option<Arc<dyn gobby_projects::files_owner::FilesOwner>>,
+    ) -> Result<Self> {
         let home = tempfile::tempdir()?;
         std::fs::write(home.path().join("bootstrap.yaml"), bootstrap)?;
         let python = Python::start(compare_delete_pool).await?;
@@ -213,6 +232,9 @@ impl Harness {
         let mut extensions = Extensions::new();
         extensions.insert(namespace);
         extensions.insert(confined);
+        if let Some(owner) = owner {
+            extensions.insert(owner);
+        }
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         state.context = Arc::new(FamilyContext::new(ContextParts {
             publisher: state.context.publisher(),
@@ -599,6 +621,251 @@ async fn history_remote_datastore_proxies_delete_and_keeps_native_get() -> Resul
     );
     assert_eq!(harness.python.calls(), 1);
     Ok(())
+}
+
+mod remote_history_owner {
+    use std::sync::Mutex;
+
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Uri};
+    use gobby_core::route_family::BoxFut;
+    use gobby_projects::files_owner::{
+        FilesOwner, HOP_HEADER, HistoryDeleteError, PreparedHistoryDelete,
+    };
+
+    use super::*;
+
+    const REMOTE_WITH_OWNER: &str = "datastore_mode: remote\nhub_daemon_url: http://127.0.0.1:9\n";
+    const AUTH_REFUSAL: &str = "Daemon authentication failed: API key missing or stale; run 'gobby auth login' to provision this machine's bootstrap key";
+
+    struct OwnerDelete {
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    }
+
+    struct OwnerProbe {
+        requests: Mutex<Vec<OwnerDelete>>,
+        status: StatusCode,
+        body: &'static str,
+    }
+
+    impl OwnerProbe {
+        fn new(status: StatusCode, body: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+                status,
+                body,
+            })
+        }
+
+        fn take_requests(&self) -> Vec<OwnerDelete> {
+            std::mem::take(&mut *self.requests.lock().expect("owner probe request lock"))
+        }
+    }
+
+    impl FilesOwner for OwnerProbe {
+        fn forward(&self, _request: Request<Body>) -> BoxFut<'_, Response<Body>> {
+            Box::pin(async {
+                Response::builder()
+                    .status(StatusCode::NOT_IMPLEMENTED)
+                    .body(Body::empty())
+                    .expect("static fixture response")
+            })
+        }
+
+        fn forward_history_delete(
+            &self,
+            request: PreparedHistoryDelete,
+        ) -> BoxFut<'_, Result<Response<Body>, HistoryDeleteError>> {
+            Box::pin(async move {
+                let (parts, body) = request.into_request().into_parts();
+                let body = to_bytes(body, 4096)
+                    .await
+                    .map_err(|_| HistoryDeleteError::Transport)?;
+                self.requests
+                    .lock()
+                    .expect("owner probe request lock")
+                    .push(OwnerDelete {
+                        method: parts.method,
+                        uri: parts.uri,
+                        headers: parts.headers,
+                        body,
+                    });
+                Response::builder()
+                    .status(self.status)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(self.body))
+                    .map_err(|_| HistoryDeleteError::Transport)
+            })
+        }
+    }
+
+    async fn remote_fixture(db: &Fixture, owner: Option<Arc<dyn FilesOwner>>) -> Result<Harness> {
+        db.client.batch_execute(DELETE_SQL).await?;
+        let bootstrap = if owner.is_some() {
+            REMOTE_WITH_OWNER
+        } else {
+            "datastore_mode: remote\n"
+        };
+        Harness::open_with_owner(
+            Some(Arc::clone(&db.pool)),
+            AttachmentNamespace::Legacy,
+            ConfinedHistory::PythonOwned,
+            None,
+            bootstrap,
+            owner,
+        )
+        .await
+    }
+
+    async fn delete(harness: &Harness, request: Request<Body>) -> Result<(StatusCode, Value)> {
+        harness
+            .call(&[&CHAT], Some(RouteBackend::Native), request)
+            .await
+    }
+
+    #[tokio::test]
+    async fn remote_get_reads_locally() -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        db.client.batch_execute(FULL_SQL).await?;
+        let owner = OwnerProbe::new(StatusCode::OK, r#"{"deleted":3}"#);
+        let harness = remote_fixture(&db, Some(owner.clone())).await?;
+        let (method, target, status, body) = corpus(FULL)?;
+        assert_eq!(harness.operator(method, &target).await?, (status, body));
+        assert!(owner.take_requests().is_empty());
+        assert_eq!(db.count(DELETE_KEY).await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_delete_forwards_once_without_local_write() -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        let owner = OwnerProbe::new(StatusCode::OK, r#"{"deleted":3}"#);
+        let harness = remote_fixture(&db, Some(owner.clone())).await?;
+        let target = format!("{DELETE_PATH}?filter=first&filter=last&scope=history");
+        let mut incoming = request(Method::DELETE, &target)?;
+        let allowed = [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::RANGE, "bytes=0-10"),
+            (header::IF_NONE_MATCH, "\"history-fixture\""),
+            (header::IF_MODIFIED_SINCE, "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ];
+        for (name, value) in &allowed {
+            incoming.headers_mut().insert(name.clone(), value.parse()?);
+        }
+        incoming
+            .headers_mut()
+            .insert("x-fixture-trace", "caller-side".parse()?);
+        *incoming.body_mut() = Body::from("test-only request body");
+        assert_eq!(
+            delete(&harness, incoming).await?,
+            (StatusCode::OK, json!({"deleted": 3})),
+            "remote DELETE should use the configured owner"
+        );
+        assert_eq!(db.count(DELETE_KEY).await?, 2);
+        assert_eq!(harness.python.calls(), 0);
+        let requests = owner.take_requests();
+        let [observed] = requests.as_slice() else {
+            anyhow::bail!("expected one owner request, got {}", requests.len());
+        };
+        assert_eq!(observed.method, Method::DELETE);
+        assert_eq!(observed.uri.path(), DELETE_PATH);
+        let mut query = observed
+            .uri
+            .query()
+            .expect("owner query")
+            .split('&')
+            .collect::<Vec<_>>();
+        query.sort_unstable();
+        assert_eq!(query, ["filter=last", "scope=history"]);
+        assert!(observed.body.is_empty());
+        assert_eq!(observed.headers.len(), allowed.len() + 1);
+        for (name, value) in allowed {
+            assert_eq!(observed.headers[name], value);
+        }
+        assert!(observed.headers.contains_key(HOP_HEADER));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_delete_missing_origin_is_generic_500() -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        let harness = remote_fixture(&db, None).await?;
+        assert_eq!(
+            delete(&harness, request(Method::DELETE, DELETE_PATH)?).await?,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"detail": "Internal Server Error"})
+            ),
+            "remote DELETE without an owner needs a fixed error"
+        );
+        assert_eq!(db.count(DELETE_KEY).await?, 2);
+        assert_eq!(harness.python.calls(), 0);
+        Ok(())
+    }
+
+    async fn check_owner_failure(
+        upstream_status: StatusCode,
+        upstream_body: &'static str,
+        status: StatusCode,
+        detail: &str,
+    ) -> Result<()> {
+        let Some(db) = Fixture::open().await? else {
+            return Ok(());
+        };
+        let owner = OwnerProbe::new(upstream_status, upstream_body);
+        let harness = remote_fixture(&db, Some(owner.clone())).await?;
+        assert_eq!(
+            delete(&harness, request(Method::DELETE, DELETE_PATH)?).await?,
+            (status, json!({"detail": detail})),
+            "remote DELETE should map the owner response to fixed details"
+        );
+        assert_eq!(db.count(DELETE_KEY).await?, 2);
+        assert_eq!(harness.python.calls(), 0);
+        assert_eq!(owner.take_requests().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_401_omits_exception_sentinel() -> Result<()> {
+        check_owner_failure(
+            StatusCode::UNAUTHORIZED,
+            r#"{"detail":"synthetic-auth-diagnostic"}"#,
+            StatusCode::UNAUTHORIZED,
+            AUTH_REFUSAL,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn owner_502_omits_exception_sentinel() -> Result<()> {
+        check_owner_failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"detail":"synthetic-upstream-diagnostic"}"#,
+            StatusCode::BAD_GATEWAY,
+            "Daemon returned HTTP 503 for the files owner request",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn remote_delete_rejects_a_non_object_owner_reply() -> Result<()> {
+        check_owner_failure(
+            StatusCode::OK,
+            "[]",
+            StatusCode::BAD_GATEWAY,
+            "hub returned a non-object JSON body",
+        )
+        .await
+    }
 }
 
 #[tokio::test]
