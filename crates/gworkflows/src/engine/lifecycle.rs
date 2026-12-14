@@ -316,6 +316,9 @@ impl NativeLifecycle {
         // core.py:697-702.
         let mut facts = eval_context::facts(&context);
         facts.extend(ownership);
+        let target =
+            eval_context::project_target_task(&context, pass, &data, &state.vars, None).await?;
+        target.write_facts(&mut facts);
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;
@@ -335,6 +338,7 @@ impl NativeLifecycle {
                 proxies: self.proxies.as_ref(),
                 triggers: &rule_events,
                 facts: &facts,
+                target,
             };
             match rewrite
                 .run(

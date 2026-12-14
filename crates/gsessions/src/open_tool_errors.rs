@@ -68,7 +68,7 @@ fn normalize_record(value: &Value) -> Option<(DateTime<Utc>, OpenToolError)> {
     Some((last, record))
 }
 
-fn python_str(value: &Value) -> String {
+pub(crate) fn python_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => python_repr(other),

@@ -3244,7 +3244,47 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "session_lifecycle.agy_transcript_dir",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "session_lifecycle.claude_transcript_dir",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "session_lifecycle.codex_transcript_dir",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "session_lifecycle.droid_transcript_dir",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "session_lifecycle.expire_check_interval_minutes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "session_lifecycle.grok_transcript_dir",
       "public": "plain",
       "removed": false
     },

@@ -582,7 +582,6 @@ async fn http_variable_list_confines_browser_before_counting() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "HTTP variable registration is held by e8fe24c4 and f315b06f"]
 async fn variable_definition_matrix_preserves_presence_and_provenance() -> Result<()> {
     let fixture = Fixture::open().await?;
     let before = stored(&fixture).await?["revision"].as_i64();
@@ -619,25 +618,6 @@ async fn variable_definition_matrix_preserves_presence_and_provenance() -> Resul
         .await?;
     assert_status(&duplicate, 409, "HTTP create conflict");
     assert_eq!(stored(&fixture).await?, state);
-
-    let omitted = update_in_isolation(&fixture, id, &json!({"description": "Updated."})).await?;
-    assert_status(&omitted, 200, "HTTP update by id with omitted value");
-    assert_eq!(omitted.body["variable"]["value"], payload["value"]);
-    assert_eq!(omitted.body["variable"]["description"], "Updated.");
-    let explicit_null = update_in_isolation(&fixture, NAME, &json!({"value": null})).await?;
-    assert_status(
-        &explicit_null,
-        200,
-        "HTTP update by name with explicit null",
-    );
-    assert_eq!(explicit_null.body["variable"]["value"], Value::Null);
-    assert_eq!(
-        stored(&fixture).await?["rows"][0]["default_value"],
-        Value::Null
-    );
-    let empty = update_in_isolation(&fixture, NAME, &json!({})).await?;
-    assert_status(&empty, 400, "HTTP update with no fields");
-    assert_eq!(empty.body, json!({"detail": "No fields to update"}));
 
     let toggled = fixture
         .send(
@@ -701,6 +681,69 @@ async fn variable_definition_matrix_preserves_presence_and_provenance() -> Resul
         .await?;
     assert_status(&all, 200, "HTTP list includes requested tombstones");
     assert_eq!(all.body["variables"][0]["id"], id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_variable_put_distinguishes_absent_null_and_value() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let initial = json!({"flag": true});
+    let id = seed(&fixture, NAME, None, &initial, "custom", false).await?;
+    let before = stored(&fixture).await?;
+    assert_eq!(before["rows"][0]["enabled_pinned"], false);
+    let revision = before["revision"].as_i64().unwrap_or_default();
+    let mut revisions = fixture.watch_revisions().await?;
+    let by_id = format!("{VARIABLES}/{id}");
+    let by_name = format!("{VARIABLES}/{NAME}");
+
+    let omitted = fixture
+        .send(
+            Method::PUT,
+            &by_id,
+            &json!({"description": "Updated.", "enabled": false}),
+            None,
+        )
+        .await?;
+    assert_status(&omitted, 200, "HTTP update by id with omitted value");
+    assert_eq!(omitted.body["variable"]["value"], initial);
+    assert_eq!(omitted.body["variable"]["description"], "Updated.");
+    assert_eq!(stored(&fixture).await?["rows"][0]["enabled_pinned"], true);
+
+    let explicit_null = fixture
+        .send(Method::PUT, &by_name, &json!({"value": null}), None)
+        .await?;
+    assert_status(
+        &explicit_null,
+        200,
+        "HTTP update by name with explicit null",
+    );
+    assert_eq!(explicit_null.body["variable"]["value"], Value::Null);
+    let after_null = stored(&fixture).await?;
+    assert_eq!(after_null["rows"][0]["default_value"], Value::Null);
+    assert_eq!(after_null["rows"][0]["enabled_pinned"], true);
+
+    let supplied = fixture
+        .send(Method::PUT, &by_id, &json!({"value": false}), None)
+        .await?;
+    assert_status(&supplied, 200, "HTTP update by id with an explicit value");
+    assert_eq!(supplied.body["variable"]["value"], false);
+    let after_writes = stored(&fixture).await?;
+    assert_eq!(after_writes["rows"][0]["default_value"], false);
+    assert_eq!(after_writes["revision"], revision + 3);
+
+    let empty = fixture
+        .send(Method::PUT, &by_name, &json!({}), None)
+        .await?;
+    assert_status(&empty, 400, "HTTP update with no fields");
+    assert_eq!(empty.body, json!({"detail": "No fields to update"}));
+    assert_eq!(stored(&fixture).await?, after_writes);
+    assert_eq!(fixture.relays(), 0);
+    assert_eq!(
+        revisions.through_fence().await?,
+        (1..=3)
+            .map(|offset| format!("variables:{}", revision + offset))
+            .collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -834,37 +877,26 @@ async fn variable_file_effects_stay_under_verified_root() -> Result<()> {
 }
 
 #[tokio::test]
-async fn variable_s10_update_and_s16_mutations_relay() -> Result<()> {
+async fn variable_s16_mcp_mutations_relay_without_local_effects() -> Result<()> {
     let fixture = Fixture::open().await?;
     let path = file_probe(&fixture)?;
     let before = stored(&fixture).await?;
     let mut revisions = fixture.watch_revisions().await?;
-    for (method, uri, args) in [
+    for (uri, args) in [
         (
-            Method::PUT,
-            format!("{VARIABLES}/{NAME}"),
-            json!({"value": null}),
-        ),
-        (
-            Method::POST,
             format!("{TOOLS}/create_variable"),
             json!({"name": NAME, "value": true}),
         ),
         (
-            Method::POST,
             format!("{TOOLS}/update_variable"),
             json!({"name": NAME, "value": null}),
         ),
-        (
-            Method::POST,
-            format!("{TOOLS}/delete_variable"),
-            json!({"name": NAME}),
-        ),
+        (format!("{TOOLS}/delete_variable"), json!({"name": NAME})),
     ] {
-        let reply = fixture.send(method, &uri, &args, None).await?;
+        let reply = fixture.send(Method::POST, &uri, &args, None).await?;
         assert_eq!(reply.body, json!({"backend": "proxy"}), "{uri}");
     }
-    assert_eq!(fixture.relays(), 4);
+    assert_eq!(fixture.relays(), 3);
     assert_eq!(stored(&fixture).await?, before);
     assert!(revisions.through_fence().await?.is_empty());
     assert_eq!(fs::read(&path)?, b"existing fixture\n");
@@ -882,7 +914,6 @@ fn assert_reserved(reply: &Reply, name: &str) {
 }
 
 #[tokio::test]
-#[ignore = "HTTP variable registration is held by e8fe24c4 and f315b06f"]
 async fn http_variable_create_refuses_reserved_default() -> Result<()> {
     let fixture = Fixture::open().await?;
     let path = file_probe(&fixture)?;
@@ -983,7 +1014,6 @@ async fn variable_insert_failure_keeps_tombstone() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "HTTP variable registration is held by e8fe24c4 and f315b06f"]
 async fn variable_browser_list_filters_and_writes_refuse_at_door() -> Result<()> {
     let fixture = Fixture::open().await?;
     for (name, project, source) in [

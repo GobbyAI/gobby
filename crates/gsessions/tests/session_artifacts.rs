@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
@@ -567,5 +568,98 @@ fn token_events_confined_cross_project_returns_not_found() -> Result<()> {
         admitted.0 >= 500,
         "probe control: an admitted caller's event read meets the held lock, got {admitted:?}"
     );
+    Ok(())
+}
+
+/// A session that leaves the confined caller's project after the scope check and before
+/// the event read reads as missing. The event read waits on a held table lock, and the
+/// transaction that holds it moves the session.
+#[test]
+fn token_events_confined_answer_follows_a_project_move() -> Result<()> {
+    let corpus = oracle()?;
+    let declared = &corpus[CONFINED_TOKEN_EVENTS.case][CONFINED_TOKEN_EVENTS.candidate];
+    let missing = (
+        u16::try_from(declared["status"].as_u64().expect("candidate status"))?,
+        declared["body"].clone(),
+    );
+    let own = Caller::BrowserConfined(Confinement {
+        user_id: USER.to_string(),
+        project_id: PROJECT.to_string(),
+        session_id: None,
+        run_id: None,
+        expires_at: i64::MAX,
+    });
+    let path = format!("/api/sessions/{SESSION}/token-events");
+    let answer = with_fixture("active", async |pool, _| {
+        seed_events(&pool).await?;
+        let pool = Arc::new(pool);
+        let router = forced_router(services(Arc::clone(&pool), Arc::new(SilentPublisher)));
+        let mut mover = pool.get().await?;
+        let lock = mover.transaction().await?;
+        lock.batch_execute(&format!(
+            "INSERT INTO projects (id, name) VALUES ('{FOREIGN_PROJECT}', 'synthetic-foreign');
+             LOCK TABLE token_events IN ACCESS EXCLUSIVE MODE"
+        ))
+        .await?;
+        let move_session = async {
+            while !lock
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                     WHERE relation = 'token_events'::regclass AND NOT granted)",
+                    &[],
+                )
+                .await?
+                .get::<_, bool>(0)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            lock.batch_execute(&format!(
+                "UPDATE sessions SET project_id = '{FOREIGN_PROJECT}' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+            lock.commit().await?;
+            anyhow::Ok(())
+        };
+        let read = request(&router, Method::GET, &path, None, None, own);
+        let (answer, moved) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(read, move_session)
+        })
+        .await?;
+        moved?;
+        answer
+    })?;
+    assert_eq!(
+        answer, missing,
+        "events of a session that left the caller's project are not served"
+    );
+    Ok(())
+}
+
+/// A session in the confined caller's project is found and empty when it has no events or
+/// none at or after `since`. The 404 for a missing or moved session must not swallow it.
+#[test]
+fn token_events_confined_own_session_without_events_is_empty() -> Result<()> {
+    let own = Caller::BrowserConfined(Confinement {
+        user_id: USER.to_string(),
+        project_id: PROJECT.to_string(),
+        session_id: None,
+        run_id: None,
+        expires_at: i64::MAX,
+    });
+    let path = format!("/api/sessions/{SESSION}/token-events");
+    let later = format!("{path}?since=2026-01-02T00:00:00Z");
+    let answers = with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let router = forced_router(services(Arc::clone(&pool), Arc::new(SilentPublisher)));
+        let none = request(&router, Method::GET, &path, None, None, own.clone()).await?;
+        seed_events(&pool).await?;
+        let filtered = request(&router, Method::GET, &later, None, None, own).await?;
+        Ok([none, filtered])
+    })?;
+    let empty = (
+        200,
+        json!({ "session_id": SESSION.to_string(), "count": 0, "events": [] }),
+    );
+    assert_eq!(answers, [empty.clone(), empty]);
     Ok(())
 }
