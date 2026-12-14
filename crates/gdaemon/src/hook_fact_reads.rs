@@ -585,10 +585,46 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn has_calls_in_flight<'a>(
         &'a self,
-        _root: &'a str,
-        _current_execution_id: Option<&'a str>,
+        root: &'a str,
+        current_execution_id: Option<&'a str>,
     ) -> BoxFut<'a, Read<bool>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async move {
+            let available = async {
+                let client = self.pool.get().await.ok()?;
+                let rows = client
+                    .query(
+                        "SELECT call.entry FROM session_variables AS vars
+                         CROSS JOIN LATERAL jsonb_each(CASE
+                             WHEN jsonb_typeof(vars.variables -> 'worktree_shell_calls') = 'object'
+                             THEN vars.variables -> 'worktree_shell_calls' ELSE '{}'::jsonb END
+                         ) AS call(id, entry)
+                         WHERE call.entry -> 'root' = to_jsonb($1::text)
+                           AND ($2::text IS NULL OR (call.id <> $2 AND NOT starts_with(call.id, 'edit:' || $2 || ':')))",
+                        &[&root, &current_execution_id],
+                    )
+                    .await
+                    .ok()?;
+                let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+                for row in rows {
+                    let entry: Value = row.try_get(0).ok()?;
+                    if entry["pending_receipt"] == true || entry["output_path"].is_string() {
+                        return Some(true);
+                    }
+                    let started_at = match entry.get("started_at") {
+                        None => Some(0.0),
+                        Some(Value::Bool(flag)) => Some(f64::from(u8::from(*flag))),
+                        Some(Value::String(text)) => text.trim().parse().ok(),
+                        Some(value) => value.as_f64(),
+                    }
+                    .filter(|at| at.is_finite())?;
+                    if now - started_at < 600.0 {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }.await;
+            available.map_or(Read::Unavailable, Read::Available)
+        })
     }
 
     fn unclaimed_found_work_candidates<'a>(
