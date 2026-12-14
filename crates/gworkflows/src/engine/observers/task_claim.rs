@@ -17,8 +17,9 @@ use uuid::Uuid;
 use super::claimed_tasks::{ARMED_AT, arm_time, isoformat_utc};
 use super::commit::{envelope_failed, successful_close_result};
 use super::extra_skills::refresh;
+use super::reads::ReadDeadline;
 use super::task_bindings::py_str;
-use super::{ObserverReads, ObserverResult, Read};
+use super::{ObserverRead, ObserverReads, ObserverResult};
 use crate::event::HookEvent;
 use crate::normalize::pyre::py_str_isdigit;
 use crate::normalize::segments::truthy;
@@ -34,6 +35,16 @@ const TIMED_LEDGERS: [&str; 2] = ["task_edited_file_times", "task_live_edit_star
 
 /// A Python raise inside the tracking: an observer failure (observers.py:167).
 struct Raised;
+
+enum CloseError {
+    Failed(Map<String, Value>),
+    Deadline,
+}
+
+enum CheckoutReadError {
+    Unavailable,
+    Deadline,
+}
 
 pub(super) async fn observe(
     reads: &dyn ObserverReads,
@@ -60,8 +71,9 @@ pub(super) async fn observe(
         return match close(reads, event, variables, tool_input, tool_output, project_id).await {
             Ok(delta) if delta.is_empty() => ObserverResult::Unchanged,
             Ok(delta) => ObserverResult::Changed(delta),
-            Err(written) if written.is_empty() => ObserverResult::Failed,
-            Err(written) => ObserverResult::FailedAfter(written),
+            Err(CloseError::Failed(written)) if written.is_empty() => ObserverResult::Failed,
+            Err(CloseError::Failed(written)) => ObserverResult::FailedAfter(written),
+            Err(CloseError::Deadline) => ObserverResult::Deadline,
         };
     }
     let Some(tool @ ("create_task" | "claim_task" | "update_task")) = tool else {
@@ -94,12 +106,12 @@ pub(super) async fn observe(
             if !first.is_some_and(truthy) {
                 return ObserverResult::Unchanged;
             }
-            tool_output
+            Ok(tool_output
                 .get("result")
                 .and_then(Value::as_object)
                 .and_then(|result| result.get("id"))
                 .filter(|id| truthy(id))
-                .map(py_str)
+                .map(py_str))
         }
         // :228-248. Any other status only refreshes the held claims, whose criteria, labels or
         // skills the update may have edited.
@@ -107,12 +119,18 @@ pub(super) async fn observe(
             if first.and_then(Value::as_str) != Some("in_progress") {
                 let held = variables.get(CLAIMED).filter(|held| truthy(held));
                 return match held {
-                    Some(_) => ObserverResult::Changed(refresh(reads, variables, held).await),
+                    Some(_) => match refresh(reads, variables, held).await {
+                        Ok(delta) => ObserverResult::Changed(delta),
+                        Err(ReadDeadline) => ObserverResult::Deadline,
+                    },
                     None => ObserverResult::Unchanged,
                 };
             }
             resolve_ref(reads, project_id, arguments.get("task_id")).await
         }
+    };
+    let Ok(task_id) = task_id else {
+        return ObserverResult::Deadline;
     };
     // :250-252.
     let Some(task_id) = task_id.filter(|id| !id.is_empty()) else {
@@ -123,9 +141,10 @@ pub(super) async fn observe(
     // store raise propagates after :256 observed the id and before anything was written, so the
     // id still reaches the fence with nothing assigned.
     let task = match reads.task_by_ref(project_id, &task_id).await {
-        Read::Available(task) => Some(task),
-        Read::Missing => None,
-        Read::Unavailable => {
+        ObserverRead::Available(task) => Some(task),
+        ObserverRead::Missing => None,
+        ObserverRead::Deadline => return ObserverResult::Deadline,
+        ObserverRead::Unavailable => {
             return ObserverResult::ClaimObserved {
                 delta: Map::new(),
                 task_id,
@@ -138,7 +157,9 @@ pub(super) async fn observe(
     else {
         // :267-271: a lost claim result releases the claim.
         let mut delta = release_claimed_task(variables, &task_id);
-        let refreshed = refresh(reads, variables, delta.get(CLAIMED)).await;
+        let Ok(refreshed) = refresh(reads, variables, delta.get(CLAIMED)).await else {
+            return ObserverResult::Deadline;
+        };
         delta.extend(refreshed);
         return ObserverResult::ClaimObserved { delta, task_id };
     };
@@ -149,12 +170,16 @@ pub(super) async fn observe(
         _ => task_id.clone(),
     };
     delta.extend(add_claimed_task(variables, &task_id, task_ref));
-    let refreshed = refresh(reads, variables, delta.get(CLAIMED)).await;
+    let Ok(refreshed) = refresh(reads, variables, delta.get(CLAIMED)).await else {
+        return ObserverResult::Deadline;
+    };
     delta.extend(refreshed);
     // :282-289: a raised link is logged and the claim stands. The ValueError re-raise is for
     // an invalid action, and "worked_on" is valid.
-    if tool == "claim_task" {
-        let _ = reads.link_task(session_id, &task_id, "worked_on").await;
+    if tool == "claim_task"
+        && reads.link_task(session_id, &task_id, "worked_on").await == ObserverRead::Deadline
+    {
+        return ObserverResult::Deadline;
     }
     ObserverResult::ClaimObserved { delta, task_id }
 }
@@ -169,15 +194,15 @@ async fn close(
     tool_input: &Value,
     tool_output: &Value,
     project_id: Option<&str>,
-) -> Result<Map<String, Value>, Map<String, Value>> {
-    let arguments = arguments_of(tool_input).map_err(|Raised| Map::new())?;
+) -> Result<Map<String, Value>, CloseError> {
+    let arguments = arguments_of(tool_input).map_err(|Raised| CloseError::Failed(Map::new()))?;
     if !successful_close_result(tool_output) {
         return Ok(Map::new());
     }
     let mut delta = arm_found_work_gate(event, variables);
     // `arguments.get("task_id")` (:148) raises on a truthy non-mapping, after the arm.
     let Ok(raw_close_id) = get(arguments, "task_id") else {
-        return Err(delta);
+        return Err(CloseError::Failed(delta));
     };
     let raw_close_id = raw_close_id.filter(|id| truthy(id));
     let Some(raw_close_id) = raw_close_id else {
@@ -186,16 +211,22 @@ async fn close(
     let closed_task_id = match claimed_task_id_for_ref(variables, raw_close_id) {
         Some(task_id) => Some(task_id),
         // :151-163: a ref not found and a store raise are both logged and skipped.
-        None => resolve_ref(reads, project_id, Some(raw_close_id)).await,
+        None => resolve_ref(reads, project_id, Some(raw_close_id))
+            .await
+            .map_err(|ReadDeadline| CloseError::Deadline)?,
     };
     if let Some(task_id) = closed_task_id {
         // `remove_claimed_task` raises (:168) before `variables.update` (:169).
-        let Ok(merge) = remove_claimed_task(reads, variables, &task_id).await else {
-            return Err(delta);
+        let merge = match remove_claimed_task(reads, variables, &task_id).await {
+            Ok(merge) => merge,
+            Err(CheckoutReadError::Unavailable) => return Err(CloseError::Failed(delta)),
+            Err(CheckoutReadError::Deadline) => return Err(CloseError::Deadline),
         };
         delta.extend(merge);
         // :170.
-        let refreshed = refresh(reads, variables, delta.get(CLAIMED)).await;
+        let refreshed = refresh(reads, variables, delta.get(CLAIMED))
+            .await
+            .map_err(|ReadDeadline| CloseError::Deadline)?;
         delta.extend(refreshed);
     }
     Ok(delta)
@@ -226,11 +257,15 @@ async fn resolve_ref(
     reads: &dyn ObserverReads,
     project_id: Option<&str>,
     raw_ref: Option<&Value>,
-) -> Option<String> {
-    let raw_ref = py_str(raw_ref.filter(|raw| truthy(raw))?);
+) -> Result<Option<String>, ReadDeadline> {
+    let Some(raw_ref) = raw_ref.filter(|raw| truthy(raw)) else {
+        return Ok(None);
+    };
+    let raw_ref = py_str(raw_ref);
     match reads.task_by_ref(project_id, &raw_ref).await {
-        Read::Available(task) => Some(task.id),
-        Read::Missing | Read::Unavailable => None,
+        ObserverRead::Available(task) => Ok(Some(task.id)),
+        ObserverRead::Missing | ObserverRead::Unavailable => Ok(None),
+        ObserverRead::Deadline => Err(ReadDeadline),
     }
 }
 
@@ -341,7 +376,7 @@ async fn remove_claimed_task(
     reads: &dyn ObserverReads,
     variables: &Map<String, Value>,
     task_id: &str,
-) -> Result<Map<String, Value>, Raised> {
+) -> Result<Map<String, Value>, CheckoutReadError> {
     let mut task_files = task_edited_files(variables);
     task_files.shift_remove(task_id);
     let mut task_checkouts = task_edited_file_checkouts(reads, variables).await?;
@@ -388,7 +423,7 @@ pub(in crate::engine) fn task_edited_files(variables: &Map<String, Value>) -> Ma
 async fn task_edited_file_checkouts(
     reads: &dyn ObserverReads,
     variables: &Map<String, Value>,
-) -> Result<Map<String, Value>, Raised> {
+) -> Result<Map<String, Value>, CheckoutReadError> {
     let mut result = Map::new();
     let Some(Value::Object(raw)) = variables.get(EDITED_CHECKOUTS) else {
         return Ok(result);
@@ -401,9 +436,10 @@ async fn task_edited_file_checkouts(
         for (raw_root, raw_files) in raw_checkouts {
             // `normalize_task_checkout_root` (:148-155).
             let root = match reads.checkout_root(raw_root).await {
-                Read::Available(root) => root,
-                Read::Missing => continue,
-                Read::Unavailable => return Err(Raised),
+                ObserverRead::Available(root) => root,
+                ObserverRead::Missing => continue,
+                ObserverRead::Unavailable => return Err(CheckoutReadError::Unavailable),
+                ObserverRead::Deadline => return Err(CheckoutReadError::Deadline),
             };
             let Value::Array(raw_files) = raw_files else {
                 continue;

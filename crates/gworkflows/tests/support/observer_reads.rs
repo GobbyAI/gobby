@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::lifecycle_fixtures::{ObservationKind, ObserverResult, Observers, hook};
 
 pub use gobby_workflows::engine::observers::{
-    ContextConfig, ObserverReads, Read, SessionRow, TaskLink, TaskRow, VariableMutator,
+    ContextConfig, ObserverRead as Read, ObserverReads, SessionRow, TaskLink, TaskRow,
+    VariableMutator,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,17 +127,17 @@ impl Default for ScriptedReads {
     }
 }
 
-/// The scripted outcome of a store call that did not go through.
 pub fn deadline_read<T>() -> Read<T> {
-    // The current seam can only return ordinary unavailability for a timed-out read.
-    Read::Unavailable
+    Read::Deadline
 }
 
+/// The scripted outcome of a store call that did not go through.
 fn refused<T>(outcome: &Read<()>) -> Option<Read<T>> {
     match outcome {
         Read::Available(()) => None,
         Read::Missing => Some(Read::Missing),
         Read::Unavailable => Some(Read::Unavailable),
+        Read::Deadline => Some(Read::Deadline),
     }
 }
 
