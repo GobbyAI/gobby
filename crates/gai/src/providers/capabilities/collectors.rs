@@ -11,6 +11,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod droid;
+pub mod grok;
 
 /// A declared source of model facts.
 #[derive(Clone, Debug)]

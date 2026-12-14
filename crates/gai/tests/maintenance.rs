@@ -1680,34 +1680,20 @@ fn grok_fixture_collector(
     grok_fixture_adapter(create_session, stop, cache, clock)
 }
 
-struct GrokCatalogUnavailable;
-
-impl CapabilityCollector for GrokCatalogUnavailable {
-    fn sources(&self) -> Vec<SourceSpec> {
-        vector("collector_grok_ok")["expect"]["result"]["snapshot"]["sources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|source| SourceSpec {
-                key: source["source_key"].as_str().unwrap().into(),
-                url: source["source_url"].as_str().map(str::to_owned),
-                required: source["required"].as_bool().unwrap(),
-            })
-            .collect()
-    }
-
-    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
-        Box::pin(async { Err(CollectorFailure { source_key: None }) })
-    }
-}
-
 fn grok_fixture_adapter(
-    _create_session: GrokFixture<Value>,
-    _stop: GrokFixtureStop,
-    _cache: GrokFixture<Vec<Value>>,
-    _clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    create_session: GrokFixture<Value>,
+    stop: GrokFixtureStop,
+    cache: GrokFixture<Vec<Value>>,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 ) -> Arc<dyn CapabilityCollector> {
-    Arc::new(GrokCatalogUnavailable)
+    Arc::new(
+        gobby_ai::providers::capabilities::collectors::grok::GrokCollector::new(
+            create_session,
+            stop,
+            cache,
+            clock,
+        ),
+    )
 }
 
 fn grok_catalog_coordinator(
