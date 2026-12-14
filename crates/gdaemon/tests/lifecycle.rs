@@ -137,20 +137,6 @@ impl TestDb {
         ActiveDaemonLease::new(self.pool()?, machine, "lifecycle-test", LeaseMode::Hub)
     }
 
-    async fn supervisor(&self, home: &Path, script: &str) -> Result<BackendSupervisor> {
-        self.supervisor_with(home, script, |_| {}).await
-    }
-
-    async fn supervisor_with(
-        &self,
-        home: &Path,
-        script: &str,
-        tune: impl FnOnce(&mut BackendConfig),
-    ) -> Result<BackendSupervisor> {
-        self.supervisor_for_mode(home, script, RunnerMode::Python, tune)
-            .await
-    }
-
     async fn supervisor_for_mode(
         &self,
         home: &Path,
@@ -731,43 +717,65 @@ worker.main()
 
 #[tokio::test]
 async fn exited_backend_leaves_no_process_group_descendant() -> Result<()> {
+    use gobby_daemon::lifecycle::worker_channel::WORKER_FENCING_EPOCH_ENV;
     use tokio::io::AsyncWriteExt;
     for code in [1, 78, 0] {
         let home = TempDir::new()?;
         let control = tokio::net::UnixListener::bind(home.path().join("exit.sock"))?;
         let script = format!(
-            r#"import os,pathlib,socket,subprocess,sys
-home=pathlib.Path(os.environ['GOBBY_HOME'])
-if (home/'first').exists():
-    open(int(os.environ['GOBBY_SUPERVISOR_FD']),'rb').read()
-    raise SystemExit(0)
-(home/'first').write_text('first')
-child=subprocess.Popen([sys.executable,'-c','import signal; signal.pause()'])
-(home/'descendant').write_text(str(child.pid))
-control=socket.socket(socket.AF_UNIX)
-control.connect(str(home/'exit.sock'))
-control.recv(1)
-if {code}==0:
-    import json,time
-    (home/'shutdown_intent_active.json').write_text(json.dumps({{'source':'test','intent':'restart','timestamp':time.time()}}))
-raise SystemExit({code})
+            r#"import asyncio
+import os
+import subprocess
+import sys
+
+import recovery_worker as worker
+from gobby.shutdown_intent import write_shutdown_intent
+
+async def exit_with_descendant(spawn):
+    if spawn != 1:
+        return
+    child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])
+    (worker.HOME / 'descendant').write_text(str(child.pid))
+    reader, writer = await asyncio.open_unix_connection(worker.HOME / 'exit.sock')
+    await reader.readexactly(1)
+    if {code} == 0:
+        write_shutdown_intent('test', 'restart', home=worker.HOME)
+    os._exit({code})
+
+worker._exit_on_spawn_marker = exit_with_descendant
+worker.main()
 "#
         );
-        let argv = serde_json::to_string(&["uv", "run", "--no-sync", "python", "-c", &script])?;
+        fs::write(
+            home.path().join("fixture.json"),
+            r#"{"exit_on_spawn_marker":true}"#,
+        )?;
+        let argv = backend_argv(&script)?;
         let mut config = backend_config(home.path(), &argv)?;
-        config.drain_timeout = Duration::from_millis(100);
+        marked_worker_environment()?(&mut config);
+        config
+            .environment
+            .insert(WORKER_FENCING_EPOCH_ENV.into(), "1".into());
         let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
             .context("test PID claim")?;
-        let mut supervisor =
-            BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+        let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust);
         let mut state = supervisor.subscribe();
+        let worker = supervisor.worker_ops();
+        let attachment = async |previous| {
+            timeout(
+                Duration::from_secs(15),
+                next_marked_generation(&worker, previous),
+            )
+            .await
+            .context("waiting for a marked worker with a distinct generation")
+        };
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
         let pid: i32 = wait_for_file(&home.path().join("descendant"))
             .await?
             .parse()?;
-        let first_backend = state.borrow().clone();
+        let first_generation = attachment(None).await?;
         let (mut control, _) = timeout(Duration::from_secs(5), control.accept()).await??;
         control.write_all(b"x").await?;
         if code == 78 {
@@ -775,10 +783,7 @@ raise SystemExit({code})
         } else if code == 1 {
             wait_for_status(&mut state, |s| matches!(s, BackendStatus::Backoff { .. })).await?;
         } else {
-            wait_for_status(&mut state, |s| {
-                matches!(s, BackendStatus::Starting { .. }) && s != &first_backend
-            })
-            .await?;
+            attachment(Some(first_generation)).await?;
         }
         if code != 78 {
             stop.send(true)?;
@@ -1249,34 +1254,136 @@ async fn supervisor_death_gives_backend_eof() -> Result<()> {
     .await
 }
 
+const MARKED_SHUTDOWN_SEQUENCE: &str = r#"import asyncio
+import json
+import os
+import time
+from pathlib import Path
+
+home = Path(os.environ['GOBBY_HOME'])
+with (home / 'starts').open('a') as starts:
+    starts.write('a')
+
+import recovery_worker as worker
+from gobby.shutdown_intent import write_shutdown_intent
+
+async def apply_shutdown_step(spawn):
+    sequence = worker._script()['shutdown_sequence']
+    if spawn > len(sequence):
+        return
+    while not (home / f'release-shutdown-{spawn}').exists():
+        await asyncio.sleep(worker.POLL_SECONDS)
+    step = sequence[spawn - 1]
+    if step.get('future'):
+        marker = {'intent': step['intent'], 'timestamp': time.time() + 60}
+        (home / 'shutdown_intent_active.json').write_text(json.dumps(marker))
+    elif 'intent' in step:
+        write_shutdown_intent('test', step['intent'], home=home)
+    if 'exit_code' in step:
+        os._exit(step['exit_code'])
+
+worker._exit_on_spawn_marker = apply_shutdown_step
+worker.main()
+"#;
+
+async fn marked_shutdown_sequence(
+    db: &TestDb,
+    home: &Path,
+    sequence: serde_json::Value,
+    tune: impl FnOnce(&mut BackendConfig),
+) -> Result<BackendSupervisor> {
+    fs::write(
+        home.join("fixture.json"),
+        serde_json::to_vec(&json!({"exit_on_spawn_marker": true, "shutdown_sequence": sequence}))?,
+    )?;
+    db.marked_supervisor_with(home, MARKED_SHUTDOWN_SEQUENCE, tune)
+        .await
+}
+
+async fn next_marked_generation(worker: &WorkerOps, previous: Option<u64>) -> u64 {
+    loop {
+        if let Some(client) = worker.current()
+            && Some(client.generation()) != previous
+        {
+            return client.generation();
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn release_shutdown_steps(worker: &WorkerOps, home: &Path, count: usize) -> Result<()> {
+    let mut previous = None;
+    for spawn in 1..=count {
+        previous = Some(next_marked_generation(worker, previous).await);
+        fs::write(home.join(format!("release-shutdown-{spawn}")), "")?;
+    }
+    Ok(())
+}
+
+async fn run_shutdown_sequence(
+    supervisor: &mut BackendSupervisor,
+    home: &Path,
+    shutdown: watch::Receiver<bool>,
+    count: usize,
+) -> Result<SupervisorExit> {
+    let worker = supervisor.worker_ops();
+    let (outcome, ()) = timeout(Duration::from_secs(15), async {
+        tokio::try_join!(
+            supervisor.run(shutdown),
+            release_shutdown_steps(&worker, home, count)
+        )
+    })
+    .await??;
+    Ok(outcome)
+}
+
 #[tokio::test]
 async fn shutdown_intent_marker_drives_respawn() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
-        let script=r#"import os,pathlib,time
-from gobby.shutdown_intent import write_shutdown_intent
-home=pathlib.Path(os.environ['GOBBY_HOME']); p=home/'starts'
-n=len(p.read_text())+1 if p.exists() else 1
-p.write_text('a'*n)
-if n==1: write_shutdown_intent('test_restart','restart',home=home)
-if n==3: write_shutdown_intent('test_stop','stop',home=home)
-raise SystemExit(0 if n!=2 else 1)
-"#;
-        let mut supervisor=db.supervisor(home.path(),script).await?;
-        let (_tx,rx)=watch::channel(false);
-        let started=Instant::now();
-        // Hang guard for three interpreter starts plus the 1 s crash backoff.
-        // The whole test finished in 6.5 s at 1-minute load about 50. Import
-        // time grew with load; supervisor transitions stayed under 0.3 s.
-        // 15 s is 8.5 s over that completion.
-        assert_eq!(timeout(Duration::from_secs(15),supervisor.run(rx)).await??,SupervisorExit::Stopped);
-        assert!(started.elapsed()>=Duration::from_secs(1), "consumed restart must back off second crash");
-        assert_eq!(fs::read_to_string(home.path().join("starts"))?,"aaa");
-        let epoch:i64=db.admin.query_one(&format!("SELECT fencing_epoch FROM {}.deployment_runtime WHERE deployment_token='lifecycle-test'",db.schema),&[]).await?.get(0);
-        assert_eq!(epoch,1,"backend-only restart preserves lease epoch");
-        assert!(claim_pid_file(&home.path().join("gobby.pid"),Role::Maintenance)?.is_some(),"stop releases PID ownership");
+        let mut supervisor = marked_shutdown_sequence(
+            db,
+            home.path(),
+            json!([{"intent":"restart","exit_code":0}, {"exit_code":1}, {"intent":"stop","exit_code":0}]),
+            |_| {},
+        )
+        .await?;
+        let mut status = supervisor.subscribe();
+        let worker = supervisor.worker_ops();
+        let (_tx, rx) = watch::channel(false);
+        let started = Instant::now();
+        let drive = async {
+            let is_backoff = |state: &BackendStatus| matches!(state, BackendStatus::Backoff { .. });
+            let first = next_marked_generation(&worker, None).await;
+            fs::write(home.path().join("release-shutdown-1"), "")?;
+            let second = tokio::select! {
+                biased;
+                backoff = wait_for_status(&mut status, is_backoff) => {
+                    anyhow::bail!("the announced restart entered crash backoff: {:?}", backoff?);
+                }
+                generation = next_marked_generation(&worker, Some(first)) => generation,
+            };
+            fs::write(home.path().join("release-shutdown-2"), "")?;
+            assert_eq!(
+                wait_for_status(&mut status, is_backoff).await?,
+                BackendStatus::Backoff { delay: Duration::from_secs(1) }
+            );
+            next_marked_generation(&worker, Some(second)).await;
+            fs::write(home.path().join("release-shutdown-3"), "")?;
+            Ok(())
+        };
+        let (outcome, ()) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(supervisor.run(rx), drive)
+        })
+        .await??;
+        assert_eq!(outcome, SupervisorExit::Stopped);
+        assert!(started.elapsed() >= Duration::from_secs(1), "consumed restart must back off second crash");
+        assert_eq!(fs::read_to_string(home.path().join("starts"))?, "aaa");
+        assert_eq!(db.epoch().await?, 1, "backend-only restart preserves lease epoch");
+        assert!(claim_pid_file(&home.path().join("gobby.pid"), Role::Maintenance)?.is_some(), "stop releases PID ownership");
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[tokio::test]
@@ -1337,21 +1444,42 @@ async fn full_restart_marker_exits_without_respawn_and_survives_for_successor() 
 async fn future_shutdown_marker_uses_crash_backoff() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
-        let script = "import os,pathlib,json,time; p=pathlib.Path(os.environ['GOBBY_HOME']); (p/'shutdown_intent_active.json').write_text(json.dumps({'intent':'restart','timestamp':time.time()+1})); raise SystemExit(1)";
-        let mut supervisor = db.supervisor(home.path(), script).await?;
+        let mut supervisor = marked_shutdown_sequence(
+            db,
+            home.path(),
+            json!([{"intent":"restart","future":true,"exit_code":1}]),
+            |_| {},
+        )
+        .await?;
+        let worker = supervisor.worker_ops();
         let mut state = supervisor.subscribe();
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
+        timeout(
+            Duration::from_secs(15),
+            release_shutdown_steps(&worker, home.path(), 1),
+        )
+        .await??;
         assert_eq!(
-            wait_for_status(&mut state, |status| matches!(status, BackendStatus::Backoff { .. })).await?,
-            BackendStatus::Backoff { delay: Duration::from_secs(1) }
+            wait_for_status(&mut state, |status| matches!(
+                status,
+                BackendStatus::Backoff { .. }
+            ))
+            .await?,
+            BackendStatus::Backoff {
+                delay: Duration::from_secs(1)
+            }
         );
         stop.send(true)?;
-        assert_eq!(timeout(Duration::from_secs(5), task).await???, SupervisorExit::Stopped);
+        assert_eq!(
+            timeout(Duration::from_secs(5), task).await???,
+            SupervisorExit::Stopped
+        );
         assert!(home.path().join("shutdown_intent_active.json").is_file());
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[tokio::test]
@@ -1477,23 +1605,16 @@ async fn front_door_secret_reaches_backend_only_on_its_pipe() -> Result<()> {
 async fn lingering_backend_after_announced_restart_is_drained_and_respawned() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
-        let script = r#"import os,pathlib,signal
-from gobby.shutdown_intent import write_shutdown_intent
-home=pathlib.Path(os.environ['GOBBY_HOME']); p=home/'starts'
-n=len(p.read_text())+1 if p.exists() else 1
-p.write_text('a'*n)
-write_shutdown_intent('test_restart' if n==1 else 'test_stop', 'restart' if n==1 else 'stop', home=home)
-while True:
-    signal.pause()
-"#;
-        let mut supervisor = db
-            .supervisor_with(home.path(), script, |config| {
-                config.exit_grace = Duration::from_millis(100);
-            })
-            .await?;
+        let mut supervisor = marked_shutdown_sequence(
+            db,
+            home.path(),
+            json!([{"intent":"restart"}, {"intent":"stop"}]),
+            |config| config.exit_grace = Duration::from_millis(100),
+        )
+        .await?;
         let (_tx, rx) = watch::channel(false);
         assert_eq!(
-            timeout(Duration::from_secs(15), supervisor.run(rx)).await??,
+            run_shutdown_sequence(&mut supervisor, home.path(), rx, 2).await?,
             SupervisorExit::Stopped,
             "the announced restart and stop are applied to lingering backends"
         );
