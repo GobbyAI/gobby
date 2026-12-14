@@ -150,19 +150,25 @@ impl LocalSession {
             let relative = RelPath::new(&parts.join("/")).ok()?;
             Some((root, relative))
         })?;
-        read_held(root, relative, window)
+        read_held(root, relative, window, false)
     }
 }
 
 /// The `window` of the file at `relative` below the held `root`, and its start offset in the
 /// file. No part may be a link; the file must be regular with one link and must not change
-/// during the read.
+/// during the read. A `readable` root may be open to group and other reads and is held in
+/// place; a private one may climb to its private parent.
 pub(crate) fn read_held(
     root: &Path,
     relative: RelPath,
     window: ReadWindow,
+    readable: bool,
 ) -> Option<(Vec<u8>, u64)> {
-    let (home, relative) = hold_rollout_root(root, relative)?;
+    let (home, relative) = if readable {
+        (ReadOnlyFilesHome::hold_readable(root).ok()?, relative)
+    } else {
+        hold_rollout_root(root, relative)?
+    };
     let file = home.open_read(&relative).ok()?;
     let before = file.get().metadata().ok()?;
     let length = file.len();
