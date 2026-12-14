@@ -112,6 +112,7 @@ impl GatewayPolicy {
                 tool_classes: &self.tool_classes,
                 deadline,
                 admission: &mut NoAdmission,
+                ownership: None,
             })
             .await;
         let response = match evaluated {

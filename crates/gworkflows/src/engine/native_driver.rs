@@ -556,6 +556,7 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
                 tool_classes,
                 deadline,
                 admission,
+                ownership: _,
             } = input;
             let _release = Release(admission);
             let event: &HookEvent = event;
