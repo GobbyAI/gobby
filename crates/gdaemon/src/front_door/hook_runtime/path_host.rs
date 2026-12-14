@@ -1,6 +1,7 @@
 //! The hub's process facts for the path helpers (`PathHost`), derived from injected
-//! `Path.home()`, `get_gobby_home()`, `claude_config_home()` and `tempfile.gettempdir()`.
-//! Dormant: only the policy test calls it until the joint switch binds the pass.
+//! `Path.home()`, `get_gobby_home()`, `claude_config_home()` and `tempfile.gettempdir()`,
+//! which `HubPathFacts::from_process` reads from the hub process.
+//! Dormant: only tests call it until the joint switch binds the pass.
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,9 @@ use gobby_workflows::normalize::{EXTRA_TEMP_ROOTS, PROVIDER_USER_DIRECTORIES};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 
 use crate::front_door::hook_execution::UnboundCheckoutBackend;
+
+#[cfg(unix)]
+mod process;
 
 /// The hub inputs `PathHost` derives from.
 pub struct HubPathFacts {
@@ -26,6 +30,15 @@ pub struct HubPathFacts {
     pub cwd: PathBuf,
     /// The hub process's environment.
     pub environment: HostEnvironment,
+}
+
+#[cfg(not(unix))]
+impl HubPathFacts {
+    /// No non-POSIX `Path.home()` or `tempfile.gettempdir()` is ported, so there are no
+    /// facts.
+    pub fn from_process() -> Option<Self> {
+        None
+    }
 }
 
 /// The process-level `PathHost`. The two per-hook plan fields stay `None`.
