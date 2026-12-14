@@ -12,6 +12,7 @@
 mod descriptors;
 mod isoformat;
 mod listing;
+mod observed_files;
 mod ops;
 mod scope;
 mod tools;
@@ -196,11 +197,11 @@ pub fn claim_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
 
 /// The observed-files candidate, separate from the production registry until activation.
 pub fn observed_files_candidate_fragments(
-    _pool: Arc<Pool>,
-    _git: Arc<DaemonGit>,
-    _current_machine: String,
+    pool: Arc<Pool>,
+    git: Arc<DaemonGit>,
+    current_machine: String,
 ) -> Vec<Fragment> {
-    Vec::new()
+    vec![observed_files::fragment(pool, git, current_machine)]
 }
 
 /// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no
