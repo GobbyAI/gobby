@@ -7269,6 +7269,21 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": "test-driven-development",
+      "description": "Skill loaded for claimed tasks that require test-driven development",
+      "key": "workflow.tdd_skill",
+      "machineExport": false,
+      "namespace": "workflow",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "null"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 24.0,
       "description": "Finite workflow timeout in seconds; zero selects the default",
       "key": "workflow.timeout",

@@ -1,12 +1,12 @@
 //! The agent run domain: the run row, the read that joins a caller's transaction, and the
 //! completion hand-off.
 //!
-//! Dormant. [`hub_read::HubRunRows`] is the hub's [`RunRowRead`] and gdaemon's deliverer
-//! implements [`completion::CompletionDelivery`]; no production path calls either yet.
+//! [`store::HubRuns`] implements [`RunRowRead`] for the hub. Production callers
+//! will bind it when the run list and detail routes move to Rust.
 
 pub mod completion;
-pub mod hub_read;
 pub mod row;
+pub mod store;
 
 use std::fmt;
 

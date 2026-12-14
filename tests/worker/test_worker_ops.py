@@ -245,6 +245,7 @@ def test_op_table_at_this_head() -> None:
     assert set(ops.OPS) == {
         "mcp_tool_policy",
         "release_composer",
+        "finalize_resume_handoff",
         "recovery.hook_inbox_drain",
         "recovery.hook_barrier_classification",
         "recovery.restart_recovery_ready",
@@ -321,6 +322,18 @@ def test_op_table_at_this_head() -> None:
         "agents.deliver_existing_terminal_run",
         "agents.deliver_composed_terminal_run",
     }
+
+
+def test_provisional_resume_finalization_op_accepts_only_handoff_ids() -> None:
+    registration = ops.OPS.get("finalize_resume_handoff")
+
+    assert registration is not None
+    assert set(registration.params) == {
+        "original_run_id",
+        "successor_run_id",
+        "child_session_id",
+    }
+    assert inspect.iscoroutinefunction(resolve(registration))
 
 
 def test_a_var_keyword_op_is_refused_at_registration() -> None:

@@ -101,7 +101,7 @@ impl NodeServices {
         } else {
             None
         };
-        let relay = HubRelay::new(hub_daemon_url, pem.as_deref())?;
+        let relay = HubRelay::new(hub_daemon_url, pem.as_deref())?.with_history_bootstrap(path);
         let Some(claim) = held_or_direct(home, claim)? else {
             return Ok(None);
         };

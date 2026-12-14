@@ -9,16 +9,21 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use gobby_core::daemon_git::DaemonGit;
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_tasks::detail::{
     get_session_tasks, get_task, get_task_sessions, read_task_durable_stop_wait, task_comments,
 };
 use gobby_tasks::diff::{DiffRequest, get_task_diff, task_diff_page};
 use gobby_tasks::files::{find_file_overlaps, get_affected_files, get_artifacts};
 use gobby_tasks::git::{CheckoutScope, RepoPathRefusal, resolve_task_repo_path};
+use gobby_tasks::mcp::{TASKS_SERVER, compose, observed_files_candidate_fragments};
 use gobby_tasks::suggest::{SuggestOptions, suggest_next_task};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
@@ -27,6 +32,7 @@ use uuid::Uuid;
 mod support;
 use support::{
     BLOCKED, BLOCKER, CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, add_edge, with_database,
+    with_database_url,
 };
 
 const MACHINE: &str = "30000000-0000-0000-0000-000000000001";
@@ -652,6 +658,120 @@ fn build_repo(home: &Path) -> (PathBuf, [String; 3]) {
     git(&["commit", "-q", "-m", "third"]);
     let third = git(&["rev-parse", "HEAD"]);
     (repo, [first, second, third])
+}
+
+#[test]
+fn observed_files_mcp_replaces_only_observed_paths_from_linked_commits() -> Result<()> {
+    let scratch = Scratch::new();
+    let (repo, [_, linked, _]) = build_repo(&scratch.0);
+    let repo = repo.to_str().expect("UTF-8 fixture path");
+    with_database_url(async |client, url| {
+        seed_machines(&client).await?;
+        client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
+                &[&MACHINE, &PROJECT, &repo],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2::jsonb WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([linked])],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
+                 VALUES ($1::text::uuid, 'notes.txt', 'manual'),
+                        ($1::text::uuid, 'old.txt', 'observed')",
+                &[&ROOT],
+            )
+            .await?;
+        let pool = Arc::new(Pool::build(
+            &url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-observed-files-test".to_owned(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?);
+        let git = Arc::new(DaemonGit::with_environment(oracle_env(&scratch.0)));
+        let registry = ToolRegistry::new(compose(observed_files_candidate_fragments(
+            pool,
+            git,
+            MACHINE.to_owned(),
+        )))?;
+        let context = ToolContext {
+            session_id: Some(SESSION.to_owned()),
+            project_id: Some(PROJECT.to_owned()),
+            machine_id: Some(MACHINE.to_owned()),
+            caller: Some(ToolCaller::Session {
+                session_id: SESSION.to_owned(),
+                user_id: None,
+                project_id: PROJECT.to_owned(),
+            }),
+            ..ToolContext::default()
+        };
+        let response = registry
+            .call(
+                TASKS_SERVER,
+                "update_observed_files",
+                context.clone(),
+                json!({"task_id": ROOT, "require_commits": true}),
+            )
+            .await
+            .expect("the dormant candidate handles update_observed_files");
+        assert_eq!(
+            response,
+            json!({
+                "task_id": ROOT,
+                "commits_processed": 1,
+                "files_observed": 2,
+                "files": ["dir/accent.txt", "notes.txt"]
+            })
+        );
+        let stored: Vec<(String, String)> = client
+            .query(
+                "SELECT file_path, annotation_source FROM task_affected_files
+                 WHERE task_id = $1::text::uuid ORDER BY file_path",
+                &[&ROOT],
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                ("dir/accent.txt".to_owned(), "observed".to_owned()),
+                ("notes.txt".to_owned(), "manual".to_owned()),
+            ]
+        );
+        for (arguments, expected) in [
+            (
+                json!({"task_id": CHILD}),
+                json!({"task_id": CHILD, "commits_processed": 0, "files_observed": 0, "files": []}),
+            ),
+            (
+                json!({"task_id": CHILD, "require_commits": true}),
+                json!({"error": "No linked commits found for task. Commits are required for this action."}),
+            ),
+        ] {
+            assert_eq!(
+                registry
+                    .call(
+                        TASKS_SERVER,
+                        "update_observed_files",
+                        context.clone(),
+                        arguments,
+                    )
+                    .await?,
+                expected
+            );
+        }
+        Ok(())
+    })
 }
 
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {

@@ -15,6 +15,13 @@ const UNRESOLVABLE: &str = "unresolvable_claimed_task_extra_skills";
 /// The categories whose deliverable is source (:32).
 const SOURCE_WORK: [&str; 3] = ["code", "refactor", "test"];
 
+/// Read the optional TDD skill name from the host's flat active configuration values.
+pub fn tdd_skill_from_config(values: &Map<String, Value>) -> Option<String> {
+    let declared = values.get("workflow.tdd_skill")?.as_str()?;
+    let (name, is_reference) = instruction_identity(declared)?;
+    (!is_reference).then_some(name)
+}
+
 /// `refresh_claimed_task_extra_skills` (:99-106) over `claimed`, the `claimed_tasks` value after
 /// the change. Anything but a mapping claims nothing. The result holds all four variables.
 pub(super) async fn refresh(
@@ -101,6 +108,43 @@ fn extend_unique(items: &mut Vec<String>, values: impl IntoIterator<Item = Strin
     for value in values {
         if !items.contains(&value) {
             items.push(value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tdd_skill_from_config;
+    use serde_json::{Map, Value, json};
+
+    #[test]
+    fn tdd_skill_config_preserves_the_declared_name() {
+        let names = ["fixture-check-2", "fixture-other"];
+        let observed = names.map(|name| {
+            tdd_skill_from_config(&Map::from_iter([
+                ("workflow.tdd_skill".into(), json!(name)),
+                ("tdd_skill".into(), json!("fixture-ignored")),
+            ]))
+        });
+        assert_eq!(observed, names.map(|name| Some(name.to_owned())));
+    }
+
+    #[test]
+    fn tdd_skill_config_skips_missing_or_invalid_declarations() {
+        assert_eq!(tdd_skill_from_config(&Map::new()), None);
+        let unqualified = Map::from_iter([("tdd_skill".into(), json!("fixture-check"))]);
+        assert_eq!(tdd_skill_from_config(&unqualified), None);
+        for value in [
+            Value::Null,
+            json!(false),
+            json!(["fixture-check"]),
+            json!(""),
+            json!(" fixture-check "),
+            json!("Fixture/check"),
+            json!("fixture-check:references/entry.md"),
+        ] {
+            let values = Map::from_iter([("workflow.tdd_skill".into(), value.clone())]);
+            assert_eq!(tdd_skill_from_config(&values), None, "{value}");
         }
     }
 }
