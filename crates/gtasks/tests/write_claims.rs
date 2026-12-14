@@ -16,6 +16,7 @@ use gobby_tasks::write::claims::{
 use gobby_tasks::write::transitions::{de_escalate_task, escalate_task, reopen_task};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
+use uuid::Uuid;
 
 use support::{CHILD, PROJECT, ROOT, with_database_url};
 
@@ -245,7 +246,18 @@ fn observer_lineage_claim_compares_the_exact_owner() -> Result<()> {
         let after = snapshot(&client).await?;
         assert!(!claim_lineage_task(&pool, task_id, successor, prior).await?);
         assert!(!claim_lineage_task(&pool, CHILD.parse()?, successor, prior).await?);
+        assert!(!claim_lineage_task(&pool, Uuid::nil(), successor, prior).await?);
         assert_eq!(snapshot(&client).await?, after);
+
+        client
+            .execute(
+                "UPDATE tasks SET is_escalated = TRUE WHERE id = $1",
+                &[&task_id],
+            )
+            .await?;
+        let escalated = snapshot(&client).await?;
+        assert!(!claim_lineage_task(&pool, task_id, prior, successor).await?);
+        assert_eq!(snapshot(&client).await?, escalated);
         Ok(())
     })
 }
