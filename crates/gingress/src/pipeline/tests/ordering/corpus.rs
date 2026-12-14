@@ -51,7 +51,8 @@ impl RecordedRule {
         let mut backend = ScriptedCheckout::default();
         let mut reads = CheckoutReads::new(input.checkout_origin, "", &local, &mut backend);
         let pass = PassInput {
-            event: RuleTriggerEvent::BeforeTool,
+            triggers: &[RuleTriggerEvent::BeforeTool],
+            event_type: "before_tool",
             project_id: None,
             project_path: None,
             data: &input.event.data,

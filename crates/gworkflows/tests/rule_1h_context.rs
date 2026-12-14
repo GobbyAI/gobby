@@ -34,6 +34,8 @@ mod projected_definition_pins;
 mod session_dispatch;
 #[path = "support/task_dispatch.rs"]
 mod task_dispatch;
+#[path = "support/workspace_dispatch.rs"]
+mod workspace_dispatch;
 #[path = "support/wrapped_validation_command.rs"]
 mod wrapped_validation_command;
 
@@ -121,7 +123,8 @@ async fn observed(data: Value, project_path: Option<&str>) -> Vec<Value> {
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: None,
         project_path,
         data: &map(data),
@@ -224,7 +227,8 @@ async fn context_pass(
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id,
         project_path: None,
         data: &Map::new(),
@@ -414,7 +418,8 @@ async fn time_window_expression(
     let mut node = ScriptedCheckout::new(std::iter::empty());
     let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: None,
         project_path: None,
         data: &Map::new(),

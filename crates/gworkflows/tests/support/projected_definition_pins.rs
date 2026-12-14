@@ -106,7 +106,8 @@ async fn evaluate(
     let cwd = root.to_str().expect("test checkout path");
     let mut reads = CheckoutReads::new(origin, cwd, &local, &mut node);
     let input = PassInput {
-        event: RuleTriggerEvent::BeforeTool,
+        triggers: &[RuleTriggerEvent::BeforeTool],
+        event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id: project,
         project_path: None,
         data,

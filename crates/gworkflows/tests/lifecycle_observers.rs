@@ -5747,13 +5747,17 @@ fn lineage_calls(tail: Vec<observer_reads::ReadCall>) -> Vec<observer_reads::Rea
     calls
 }
 
-/// The forced claim repair and the claimed link of a preserved claim, then the refresh's read.
+/// The repair request carries the owner from the reconciler's task read.
+fn lineage_repair_request() -> observer_reads::ReadCall {
+    observer_reads::ReadCall::ClaimTask {
+        id: LINEAGE_TASK.into(),
+        expected_owner: LINEAGE_OWNER,
+    }
+}
+
 fn lineage_repair() -> Vec<observer_reads::ReadCall> {
     vec![
-        observer_reads::ReadCall::ClaimTask {
-            id: LINEAGE_TASK.into(),
-            force: true,
-        },
+        lineage_repair_request(),
         observer_reads::ReadCall::LinkTask {
             id: LINEAGE_TASK.into(),
             action: "claimed".into(),
@@ -5776,7 +5780,7 @@ fn lineage_dropped() -> ObserverResult {
 // (observers.py:406-444). Python compares the lineage both ways, then loads this session and
 // the owner (:456-484). Nothing differs from the held values, so nothing is assigned.
 #[tokio::test]
-async fn claimed_tasks_lineage_forces_the_owners_claim() {
+async fn claimed_tasks_lineage_repairs_the_observed_owners_claim() {
     let (result, calls, asked) = observer_reads::observe_as(
         lineage_sessions(owner_is_ancestor()),
         Kind::ClaimedTasks,
@@ -6015,7 +6019,7 @@ async fn claimed_tasks_lineage_keeps_the_claim_when_repair_fails() {
         ),
         (
             "link raised",
-            observer_reads::Read::Available(()),
+            observer_reads::Read::Available(observer_reads::ClaimRepair::Applied),
             observer_reads::Read::Unavailable,
         ),
     ] {
@@ -6036,6 +6040,46 @@ async fn claimed_tasks_lineage_keeps_the_claim_when_repair_fails() {
         ));
     }
     assert_eq!(observed, expected);
+}
+
+#[tokio::test]
+async fn claimed_tasks_lineage_drops_a_stale_repair_without_linking() {
+    let result = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            claim: observer_reads::Read::Available(observer_reads::ClaimRepair::Stale),
+            ..lineage_sessions(owner_is_ancestor())
+        },
+        &lineage_held(),
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        (
+            lineage_dropped(),
+            lineage_calls(vec![lineage_repair_request()])
+        )
+    );
+}
+
+#[tokio::test]
+async fn claimed_tasks_lineage_aborts_on_a_repair_deadline_without_linking() {
+    let result = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            claim: observer_reads::Read::Deadline,
+            ..lineage_sessions(owner_is_ancestor())
+        },
+        &lineage_held(),
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        (
+            ObserverResult::Deadline,
+            lineage_calls(vec![lineage_repair_request()])
+        )
+    );
 }
 
 // Born passing: an owner whose task is escalated is not actively claiming it, so the claim
@@ -6926,8 +6970,8 @@ fn refresh_criteria(criteria: &str) -> observer_reads::TaskRow {
     }
 }
 
-/// Run each case with its tasks claimed in order, and assert every row's result and reads once.
-async fn refresh_table(cases: Vec<RefreshCase>) {
+/// Run each case with its tasks claimed in order and collect the observed and expected rows.
+async fn refresh_table(cases: Vec<RefreshCase>) -> (Vec<ClaimRow>, Vec<ClaimRow>) {
     let mut observed: Vec<ClaimRow> = Vec::new();
     let mut expected: Vec<ClaimRow> = Vec::new();
     for (label, declared, unresolvable, tasks, values) in cases {
@@ -6958,7 +7002,7 @@ async fn refresh_table(cases: Vec<RefreshCase>) {
             ids.iter().map(|id| claimed_task_call(id)).collect(),
         ));
     }
-    assert_eq!(observed, expected);
+    (observed, expected)
 }
 
 // Extras keep first-seen order over the claims: a task's own skills, stripped, then the declared
@@ -6967,7 +7011,7 @@ async fn refresh_table(cases: Vec<RefreshCase>) {
 #[tokio::test]
 async fn extra_skills_keep_claim_order_once() {
     let tdd = Some(REFRESH_TDD);
-    refresh_table(vec![
+    let (observed, expected) = refresh_table(vec![
         (
             "a task's skills, then its TDD skill, then the next task's",
             tdd,
@@ -7023,6 +7067,7 @@ async fn extra_skills_keep_claim_order_once() {
         ),
     ])
     .await;
+    assert_eq!(observed, expected);
 }
 
 // What makes a claimed task need TDD (:36-51): the label, the declared skill listed or named in
@@ -7062,7 +7107,7 @@ async fn extra_skills_select_tdd_from_the_task() {
             refresh_values(extras, json!([]), needs_tdd, false),
         )
     };
-    refresh_table(
+    let (observed, expected) = refresh_table(
         required
             .into_iter()
             .map(|row| case(row, json!([REFRESH_TDD]), true))
@@ -7074,13 +7119,14 @@ async fn extra_skills_select_tdd_from_the_task() {
             .collect(),
     )
     .await;
+    assert_eq!(observed, expected);
 }
 
 // With no TDD skill declared the label and the phrases still mark the task, nothing is added to
 // the extras, and a listed or named skill selects nothing. Python always has a name (:33).
 #[tokio::test]
 async fn extra_skills_without_a_declared_tdd_skill() {
-    refresh_table(vec![
+    let (observed, expected) = refresh_table(vec![
         (
             "label",
             None,
@@ -7111,13 +7157,14 @@ async fn extra_skills_without_a_declared_tdd_skill() {
         ),
     ])
     .await;
+    assert_eq!(observed, expected);
 }
 
 // Held unresolvable skills come first and stay only while still an extra; an extra that is not
 // an instruction identity can never load, so it joins them (:88-93).
 #[tokio::test]
 async fn extra_skills_carry_the_unresolvable_ones() {
-    refresh_table(vec![
+    let (observed, expected) = refresh_table(vec![
         (
             "held and malformed",
             Some(REFRESH_TDD),
@@ -7161,6 +7208,7 @@ async fn extra_skills_carry_the_unresolvable_ones() {
         ),
     ])
     .await;
+    assert_eq!(observed, expected);
 }
 
 // A claimed code, refactor or test task is source work (:32, :74-76). A task that is gone or
@@ -7203,7 +7251,8 @@ async fn extra_skills_mark_source_work_and_skip_unread_tasks() {
         ],
         refresh_values(json!(["skill-a"]), json!([]), false, true),
     ));
-    refresh_table(cases).await;
+    let (observed, expected) = refresh_table(cases).await;
+    assert_eq!(observed, expected);
 }
 
 // The refresh on an update needs only a truthy `claimed_tasks` and any status but in_progress,

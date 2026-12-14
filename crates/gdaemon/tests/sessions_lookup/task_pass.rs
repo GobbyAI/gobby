@@ -96,7 +96,8 @@ fn scoped_task_predicates_use_the_daemon_reader_in_the_dormant_pass() {
         let mut node = ScriptedCheckout::default();
         let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
         let input = PassInput {
-            event: RuleTriggerEvent::BeforeTool,
+            triggers: &[RuleTriggerEvent::BeforeTool],
+            event_type: "before_tool",
             project_id: Some(project),
             project_path: None,
             data: &Map::new(),
@@ -179,7 +180,8 @@ fn scoped_task_alias_resolves_in_the_dormant_selection_fence() {
                 ),
             ]);
             let input = PassInput {
-                event: RuleTriggerEvent::BeforeTool,
+                triggers: &[RuleTriggerEvent::BeforeTool],
+                event_type: "before_tool",
                 project_id,
                 project_path: None,
                 data: &Map::new(),
