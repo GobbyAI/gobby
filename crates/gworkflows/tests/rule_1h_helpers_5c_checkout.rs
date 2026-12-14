@@ -2,13 +2,10 @@
 
 use std::{fs, path::Path};
 
-// Green binds definition_pins::projection::read_checkout_source. No test
+// Green binds seams::read_checkout_source. No test
 // creates links or special files; the only filesystem state is the fixture.
 fn read_checkout_source(root: &Path, path: &Path, limit: usize) -> Result<Option<Vec<u8>>, ()> {
-    gobby_workflows::condition::helpers::definition_pins::projection::read_checkout_source(
-        root, path, limit,
-    )
-    .map_err(|_| ())
+    gobby_workflows::seams::read_checkout_source(root, path, limit).map_err(|_| ())
 }
 
 #[test]

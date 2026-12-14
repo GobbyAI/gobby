@@ -4,6 +4,7 @@ mod checkout;
 mod latch;
 mod local_checkout;
 pub mod memory;
+mod source;
 
 pub use checkout::{
     CheckoutFacts, CheckoutReads, LocalProof, NodeCheckoutBackend, NodeGitResult, NodeReadError,
@@ -15,6 +16,7 @@ pub use local_checkout::ApplyReads;
 pub use local_checkout::LocalCheckout;
 #[cfg(test)]
 pub(crate) use local_checkout::TestProofs;
+pub use source::{CheckoutSourceError, MAX_SOURCE_BYTES, read_checkout_source};
 
 #[cfg(test)]
 #[path = "seams/checkout_tests.rs"]

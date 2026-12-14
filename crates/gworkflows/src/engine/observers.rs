@@ -21,6 +21,7 @@ mod context;
 mod extra_skills;
 mod found_work;
 mod handoff_epoch;
+mod hub_reads;
 mod interrupt;
 mod mcp;
 pub(crate) mod mcp_skills;
@@ -33,8 +34,10 @@ mod terminal;
 mod turn_prompt;
 mod values;
 pub(super) use claimed_tasks::arm_time;
+pub(in crate::engine) use commit::shell_command;
 pub(in crate::engine) use task_claim::{
-    normalize_task_edited_path, target_task_id_for_ref, task_edited_files,
+    MalformedLiveStarts, RELEASE_KEYS, normalize_task_checkout_root, normalize_task_edited_path,
+    release_session_dirty_files, target_task_id_for_ref, task_edited_files,
 };
 
 use std::sync::Arc;
@@ -47,6 +50,7 @@ use crate::event::HookEvent;
 
 use super::native_driver::PassRunner;
 
+pub use hub_reads::HubObserverReads;
 pub use reads::{
     ContextConfig, ObserverRead, ObserverReads, Read, SessionRow, TaskLink, TaskRow,
     VariableMutator,
