@@ -1715,6 +1715,26 @@ fn readable_hold_admits_an_open_root_and_keeps_the_writer_boundary() {
     );
 }
 
+/// A readable hold still refuses a root another uid owns, even one group and other may only
+/// read; the owner comes from a stub on the root's fstat.
+#[test]
+fn readable_hold_refuses_a_foreign_owned_root() {
+    let (_temp, base) = scratch();
+    let root = dir_with_mode(&base.join("open"), 0o755);
+
+    let held = FilesHome::hold_with(
+        &root,
+        false,
+        true,
+        std::sync::Mutex::new(Some(once_at(Point::HoldRoot, || Action::ForeignOwner))),
+    );
+
+    assert!(
+        matches!(held, Err(FilesHomeError::Untrusted(Untrusted::RootOwner))),
+        "a readable root another uid owns is refused as RootOwner: {held:?}"
+    );
+}
+
 /// A read-only hold admits only a regular single-link leaf: a symlink, a second hard link and a
 /// FIFO are refused, and the FIFO open never blocks.
 #[test]

@@ -13,7 +13,8 @@
 //! ancestor above it is owned by uid 0 or the effective uid with `0o022` clear, except that an
 //! ancestor writable by group or other is accepted when it is owned by uid 0 and sticky. So only
 //! processes running as the daemon's uid write under the root; of those, this module and
-//! Python's paths.py helpers are in model.
+//! Python's paths.py helpers are in model. `ReadOnlyFilesHome::hold_readable` keeps that model
+//! but lets group and other read and search the root (`0o022` clear instead of `0o077`).
 //!
 //! Native Windows (`files_home::windows`) holds the root by handle: each component is opened
 //! relative to its parent with reparse processing disabled and kept open without delete
@@ -333,11 +334,11 @@ impl FilesHome {
     pub fn hold(path: &Path) -> Result<Self, FilesHomeError> {
         #[cfg(unix)]
         {
-            Self::hold_with(path, true, Hooks::default())
+            Self::hold_with(path, true, false, Hooks::default())
         }
         #[cfg(windows)]
         {
-            Self::hold_with(path, true, Hooks::default())
+            Self::hold_with(path, true, false, Hooks::default())
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -346,13 +347,23 @@ impl FilesHome {
         }
     }
 
-    /// `hold` that, without `capture`, neither opens nor creates the capture directory.
+    /// `hold` that, without `capture`, neither opens nor creates the capture directory. With
+    /// `readable`, group and other may read and search the root, never write it; Windows has
+    /// no mode test, so there it changes nothing.
     #[cfg(any(unix, windows))]
-    fn hold_with(path: &Path, capture: bool, hooks: Hooks) -> Result<Self, FilesHomeError> {
+    fn hold_with(
+        path: &Path,
+        capture: bool,
+        readable: bool,
+        hooks: Hooks,
+    ) -> Result<Self, FilesHomeError> {
         #[cfg(unix)]
-        let (held, parked) = unix::hold(path, capture, &hooks)?;
+        let (held, parked) = unix::hold(path, capture, readable, &hooks)?;
         #[cfg(windows)]
-        let (held, parked) = windows::hold(path, false, &[], false, capture)?;
+        let (held, parked) = {
+            let _ = readable;
+            windows::hold(path, false, &[], false, capture)?
+        };
         Ok(Self {
             held,
             parked,
@@ -675,7 +686,7 @@ impl ReadOnlyFilesHome {
     pub fn hold(path: &Path) -> Result<Self, FilesHomeError> {
         #[cfg(any(unix, windows))]
         {
-            FilesHome::hold_with(path, false, Hooks::default()).map(|home| Self { home })
+            FilesHome::hold_with(path, false, false, Hooks::default()).map(|home| Self { home })
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -685,9 +696,17 @@ impl ReadOnlyFilesHome {
     }
 
     /// Holds `path` as a read-only root that group and other may read and search but never
-    /// write. Red stub: until the fix it refuses such a root exactly as [`Self::hold`] does.
+    /// write. The owner and every ancestor are checked as [`Self::hold`] checks them.
     pub fn hold_readable(path: &Path) -> Result<Self, FilesHomeError> {
-        Self::hold(path)
+        #[cfg(any(unix, windows))]
+        {
+            FilesHome::hold_with(path, false, true, Hooks::default()).map(|home| Self { home })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
     /// Opens `rel` for reading and admits it only when it is a regular file with one link.
@@ -833,7 +852,7 @@ pub mod hook {
         ) -> Result<Self, super::FilesHomeError> {
             #[cfg(any(unix, windows))]
             {
-                Self::hold_with(path, true, std::sync::Mutex::new(Some(hook)))
+                Self::hold_with(path, true, false, std::sync::Mutex::new(Some(hook)))
             }
             #[cfg(not(any(unix, windows)))]
             {
