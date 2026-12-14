@@ -269,3 +269,17 @@ async def terminate_terminal(terminal_id: str) -> dict[str, Any]:
         logger.warning("terminal kill failed for %s", terminal_id, exc_info=True)
         return {"killed": False, "error": str(exc) or type(exc).__name__}
     return {"killed": settled is not None, "error": None}
+
+
+def release_composer(*, session_id: str, caller_session_id: str | None) -> str | dict[str, str]:
+    """Release the target through the current worker's terminal manager."""
+    from gobby.terminals import composer_ledger
+
+    try:
+        return composer_ledger.release_composer(
+            _runner().terminal_manager,
+            session_id,
+            caller_session_id=caller_session_id,
+        )
+    except composer_ledger.ComposerReleaseError as exc:
+        return {"error_code": exc.code, "error": str(exc)}

@@ -1,0 +1,361 @@
+{
+  "version": 1,
+  "vectors": {
+    "empty_bound": {
+      "schedule": {
+        "request": {"generation": 7, "bound_natives": []},
+        "reply": {"groups": [{"group": "synthetic-beta", "first_run_ms": 5000, "segments": [{"segment": 0, "kind": "python"}]}]}
+      },
+      "rows": {
+        "synthetic-beta": {
+          "first_run_ms": 5000,
+          "partition": [{"segment": 0, "kind": "python", "steps": ["b1"]}]
+        }
+      },
+      "calls": [
+        {
+          "start": {
+            "request": {"group": "synthetic-beta", "attempt": "7:synthetic-beta:1", "segment": 0, "deadline_ms": null, "skip_scopes": []},
+            "reply": {"status": "started", "start_wait_ms": 125}
+          },
+          "poll": {
+            "request": {"group": "synthetic-beta", "attempt": "7:synthetic-beta:1", "segment": 0},
+            "reply": {
+              "status": "finished",
+              "segment": 0,
+              "ok": true,
+              "error": null,
+              "elapsed_ms": 0,
+              "next_delay_ms": 60000,
+              "skip_rest": false,
+              "timed_out": false
+            }
+          }
+        }
+      ]
+    },
+    "sole_split": {
+      "schedule": {
+        "request": {"generation": 7, "bound_natives": ["b1"]},
+        "reply": {"groups": [{"group": "synthetic-beta", "first_run_ms": 5000, "segments": [{"segment": 0, "kind": "native", "step": "b1"}]}]}
+      },
+      "rows": {
+        "synthetic-beta": {
+          "first_run_ms": 5000,
+          "partition": [{"segment": 0, "kind": "native", "step": "b1", "steps": ["b1"]}]
+        }
+      },
+      "calls": [
+        {
+          "start": {
+            "request": {"group": "synthetic-beta", "attempt": "7:synthetic-beta:1", "segment": 0, "deadline_ms": null, "skip_scopes": []},
+            "reply": {"status": "refused", "reason": "out_of_order"}
+          },
+          "poll": {
+            "request": {"group": "synthetic-beta", "attempt": "7:synthetic-beta:1", "segment": 0},
+            "reply": {"status": "refused", "reason": "stale_segment"}
+          }
+        }
+      ]
+    },
+    "mixed_split": {
+      "schedule": {
+        "request": {"generation": 7, "bound_natives": ["a2"]},
+        "reply": {
+          "groups": [
+            {
+              "group": "synthetic-alpha",
+              "first_run_ms": 0,
+              "segments": [{"segment": 0, "kind": "python"}, {"segment": 1, "kind": "native", "step": "a2"}, {"segment": 2, "kind": "python"}]
+            },
+            {
+              "group": "synthetic-beta",
+              "first_run_ms": 5000,
+              "segments": [{"segment": 0, "kind": "python"}]
+            }
+          ]
+        }
+      },
+      "rows": {
+        "synthetic-alpha": {
+          "first_run_ms": 0,
+          "partition": [
+            {
+              "segment": 0,
+              "kind": "python",
+              "steps": ["a1"]
+            },
+            {
+              "segment": 1,
+              "kind": "native",
+              "step": "a2",
+              "steps": ["a2"]
+            },
+            {
+              "segment": 2,
+              "kind": "python",
+              "steps": ["a3"]
+            }
+          ]
+        },
+        "synthetic-beta": {
+          "first_run_ms": 5000,
+          "partition": [{"segment": 0, "kind": "python", "steps": ["b1"]}]
+        }
+      },
+      "calls": [
+        {
+          "start": {
+            "request": {"group": "synthetic-alpha", "attempt": "7:synthetic-alpha:1", "segment": 0, "deadline_ms": null, "skip_scopes": []},
+            "reply": {"status": "started", "start_wait_ms": 125}
+          },
+          "poll": {
+            "request": {"group": "synthetic-alpha", "attempt": "7:synthetic-alpha:1", "segment": 0},
+            "reply": {
+              "status": "finished",
+              "segment": 0,
+              "ok": true,
+              "error": null,
+              "elapsed_ms": 250,
+              "next_delay_ms": 60000,
+              "skip_rest": false,
+              "timed_out": false
+            }
+          }
+        },
+        {
+          "start": {
+            "request": {"group": "synthetic-alpha", "attempt": "7:synthetic-alpha:1", "segment": 2, "deadline_ms": null, "skip_scopes": []},
+            "reply": {"status": "started", "start_wait_ms": 125}
+          },
+          "poll": {
+            "request": {"group": "synthetic-alpha", "attempt": "7:synthetic-alpha:1", "segment": 2},
+            "reply": {
+              "status": "finished",
+              "segment": 2,
+              "ok": false,
+              "error": "synthetic step failed",
+              "elapsed_ms": 0,
+              "next_delay_ms": 60000,
+              "skip_rest": true,
+              "timed_out": false
+            }
+          }
+        }
+      ]
+    },
+    "memory_offset": {
+      "schedule": {
+        "request": {"generation": 7, "bound_natives": []},
+        "reply": {"groups": [{"group": "memory-reconcile", "first_run_ms": 221000, "segments": [{"segment": 0, "kind": "python"}]}]}
+      },
+      "rows": {
+        "memory-reconcile": {
+          "first_run_ms": 221000,
+          "partition": [{"segment": 0, "kind": "python", "steps": ["memory-reconcile"]}]
+        }
+      },
+      "calls": [
+        {
+          "start": {
+            "request": {"group": "memory-reconcile", "attempt": "7:memory-reconcile:1", "segment": 0, "deadline_ms": null, "skip_scopes": []},
+            "reply": {"status": "started", "start_wait_ms": 125}
+          },
+          "poll": {
+            "request": {"group": "memory-reconcile", "attempt": "7:memory-reconcile:1", "segment": 0},
+            "reply": {
+              "status": "finished",
+              "segment": 0,
+              "ok": true,
+              "error": null,
+              "elapsed_ms": 0,
+              "next_delay_ms": 86400000,
+              "skip_rest": false,
+              "timed_out": false
+            }
+          }
+        },
+        {
+          "start": {
+            "request": {"group": "memory-reconcile", "attempt": "7:memory-reconcile:2", "segment": 0, "deadline_ms": null, "skip_scopes": []},
+            "reply": {"status": "started", "start_wait_ms": 125}
+          },
+          "poll": {
+            "request": {"group": "memory-reconcile", "attempt": "7:memory-reconcile:2", "segment": 0},
+            "reply": {
+              "status": "finished",
+              "segment": 0,
+              "ok": false,
+              "error": "synthetic memory failure",
+              "elapsed_ms": 0,
+              "next_delay_ms": 300000,
+              "skip_rest": false,
+              "timed_out": false
+            }
+          }
+        },
+        {
+          "start": {
+            "request": {"group": "memory-reconcile", "attempt": "7:memory-reconcile:3", "segment": 0, "deadline_ms": null, "skip_scopes": []},
+            "reply": {"status": "started", "start_wait_ms": 125}
+          },
+          "poll": {
+            "request": {"group": "memory-reconcile", "attempt": "7:memory-reconcile:3", "segment": 0},
+            "reply": {
+              "status": "finished",
+              "segment": 0,
+              "ok": true,
+              "error": null,
+              "elapsed_ms": 0,
+              "next_delay_ms": 300000,
+              "skip_rest": false,
+              "timed_out": false
+            }
+          }
+        }
+      ]
+    },
+    "agent_monitor_order": {
+      "schedule": {
+        "request": {"generation": 7, "bound_natives": ["credential-rotation", "reconciliation-pending-reclassify"]},
+        "reply": {
+          "groups": [
+            {
+              "group": "agent-monitor",
+              "first_run_ms": 5000,
+              "segments": [
+                {
+                  "segment": 0,
+                  "kind": "native",
+                  "step": "credential-rotation"
+                },
+                {
+                  "segment": 1,
+                  "kind": "native",
+                  "step": "reconciliation-pending-reclassify"
+                },
+                {
+                  "segment": 2,
+                  "kind": "python"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "rows": {
+        "agent-monitor": {
+          "first_run_ms": 5000,
+          "partition": [
+            {
+              "segment": 0,
+              "kind": "native",
+              "step": "credential-rotation",
+              "steps": ["credential-rotation"]
+            },
+            {
+              "segment": 1,
+              "kind": "native",
+              "step": "reconciliation-pending-reclassify",
+              "steps": ["reconciliation-pending-reclassify"]
+            },
+            {
+              "segment": 2,
+              "kind": "python",
+              "steps": [
+                "closed-team-teardown",
+                "parked-non-task-resume",
+                "reconcile-pending-terminations",
+                "reap-stale-pending",
+                "trust-prompts",
+                "loop-prompts",
+                "approval-prompts",
+                "queued-continuation-prompts",
+                "periodic-enters",
+                "attention-agents",
+                "unhealthy-agents",
+                "daemon-stop-orphans",
+                "terminal-run-sessions",
+                "initialization-timeout",
+                "idle-agents",
+                "provider-stalls",
+                "completed-task-agents",
+                "autonomous-stuck-agents",
+                "dispatch-mutex-refresh",
+                "acknowledged-stale-sweep"
+              ]
+            }
+          ]
+        }
+      },
+      "calls": [
+        {
+          "start": {
+            "request": {"group": "agent-monitor", "attempt": "7:agent-monitor:1", "segment": 2, "deadline_ms": null, "skip_scopes": []},
+            "reply": {"status": "started", "start_wait_ms": 125}
+          },
+          "poll": {
+            "request": {"group": "agent-monitor", "attempt": "7:agent-monitor:1", "segment": 2},
+            "reply": {
+              "status": "finished",
+              "segment": 2,
+              "ok": true,
+              "error": null,
+              "elapsed_ms": 0,
+              "next_delay_ms": 30000,
+              "skip_rest": false,
+              "timed_out": false
+            }
+          }
+        }
+      ]
+    },
+    "disabled_omitted_row": {
+      "schedule": {
+        "request": {"generation": 7, "bound_natives": ["provider-capability-refresh"]},
+        "reply": {
+          "groups": [
+            {
+              "group": "model-metadata-refresh",
+              "first_run_ms": 0,
+              "segments": [{"segment": 0, "kind": "python"}]
+            },
+            {
+              "group": "mcp-oauth-keepalive",
+              "first_run_ms": 0,
+              "segments": [{"segment": 0, "kind": "python"}]
+            }
+          ]
+        }
+      },
+      "rows": {
+        "model-metadata-refresh": {
+          "first_run_ms": 0,
+          "partition": [{"segment": 0, "kind": "python", "steps": ["fetch-models", "replace-model-metadata", "coverage-audit"]}]
+        },
+        "mcp-oauth-keepalive": {
+          "first_run_ms": 0,
+          "partition": [{"segment": 0, "kind": "python", "steps": ["oauth-keepalive"]}]
+        }
+      },
+      "calls": [
+        {
+          "start": {
+            "request": {
+              "group": "provider-capability-refresh",
+              "attempt": "7:provider-capability-refresh:1",
+              "segment": 0,
+              "deadline_ms": null,
+              "skip_scopes": []
+            },
+            "reply": {"status": "refused", "reason": "unknown_group"}
+          },
+          "poll": {
+            "request": {"group": "provider-capability-refresh", "attempt": "7:provider-capability-refresh:1", "segment": 0},
+            "reply": {"status": "refused", "reason": "unknown_group"}
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,5 +1,6 @@
 //! Library surface of `gdaemon`, shared by the binary and its integration tests.
 #![deny(clippy::print_stderr)]
+#![recursion_limit = "256"]
 
 pub mod admin_lifecycle;
 pub mod auth_family;
@@ -8,6 +9,9 @@ pub mod cron_runtime;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
+pub mod hook_fact_reads;
+pub mod hook_rule_queries;
+pub mod hook_session_end;
 pub mod lease;
 pub mod lifecycle;
 pub mod logging;
@@ -19,6 +23,8 @@ pub mod pane_detection;
 pub mod periodic;
 mod retention;
 pub mod serve;
+pub mod sessions_jobs;
+pub mod sessions_ports;
 pub mod startup;
 #[cfg(unix)]
 pub mod state;

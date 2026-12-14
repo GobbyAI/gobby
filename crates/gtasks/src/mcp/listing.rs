@@ -14,7 +14,7 @@ use tokio_postgres::{Client, Error};
 use uuid::Uuid;
 
 use super::tools::{ListTasks, priority, refused};
-use super::{Arguments, CompactRow, isoformat, raised, scope};
+use super::{Arguments, CompactRow, isoformat, pool_failure, raised, scope};
 use crate::detail::{candidate_sent_at, close_receipts, state_payload};
 use crate::diff::python_repr;
 use crate::query::{ListFilters, TaskSort, active_blockers, hydrate, list_tasks_snapshot};
@@ -303,7 +303,7 @@ pub(super) async fn list_tasks(
     context: ToolContext,
     arguments: Arguments<ListTasks>,
 ) -> Result<Value, ToolError> {
-    let mut client = pool.get().await.map_err(raised)?;
+    let mut client = pool.get().await.map_err(pool_failure)?;
     let project = match scope::project_filter(&client, &context, &arguments).await? {
         Ok(project) => project,
         Err(error) => return Ok(refused(error)),
@@ -452,7 +452,7 @@ pub(crate) fn sort(name: Option<&str>) -> Result<TaskSort, String> {
 }
 
 /// `TASK_TYPE_CHOICES` (`tasks/task_types.py:6-17`).
-const TASK_TYPES: [&str; 10] = [
+pub(crate) const TASK_TYPES: [&str; 10] = [
     "task",
     "bug",
     "feature",
@@ -466,7 +466,7 @@ const TASK_TYPES: [&str; 10] = [
 ];
 
 /// `TASK_TYPE_ALIASES` (`tasks/task_types.py:19-27`).
-const TASK_TYPE_ALIASES: [(&str, &str); 7] = [
+pub(crate) const TASK_TYPE_ALIASES: [(&str, &str); 7] = [
     ("documentation", "chore"),
     ("docs", "chore"),
     ("fix", "simple_fix"),

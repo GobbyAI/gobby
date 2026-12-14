@@ -177,9 +177,10 @@ Before provider dispatch, Gobby atomically stages:
 - the replacement `handoff_markdown`;
 - a pending compact handoff marker containing attempt and handoff record identity.
 
-Synchronous and queued dispatch failures restore the previous handoff, delete the
-matching staged content row only when it has no delivery receipt, and compare-and-clear
-its markers. A newer or delivered attempt is never overwritten by stale compensation.
+Synchronous and queued dispatch failures restore the previous handoff and the markers
+that staging replaced. The authored `session_handoffs` row is kept, and the failed-attempt
+marker records it as `failed_not_deliverable`, so `failed_attempt_id` can still read it. A
+newer or delivered attempt is never overwritten by stale compensation.
 For terminal sessions, `set_handoff` returns a staged-success result before any provider
 input is sent. The normalized successful `after_tool` event persists the old-epoch tool
 gate, atomically claims the attempt, and schedules one background delivery. Duplicate,

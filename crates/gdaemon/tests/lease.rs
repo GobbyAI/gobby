@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::FutureExt;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::lease::{ActiveDaemonLease, LeaseMode, LeaseState};
+use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -325,7 +326,7 @@ async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<
     ensure!(
         config.get_dbname() == Some("gobby_test")
             && config.get_hosts() == [tokio_postgres::config::Host::Tcp("127.0.0.1".into())]
-            && config.get_ports() == [60892]
+            && matches!(config.get_ports(), [port] if TEST_HUB_PORTS.contains(port))
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "lease tests require the protected isolated test hub"
     );
@@ -807,7 +808,16 @@ struct ReplyHold {
     gate: Arc<tokio::sync::RwLock<()>>,
 }
 
-async fn reply_hold() -> Result<ReplyHold> {
+/// The `127.0.0.1:port` of the test hub `url` names; `database_case` admits only that host.
+fn hub_addr(url: &str) -> Result<String> {
+    let config: tokio_postgres::Config = url.parse()?;
+    match config.get_ports() {
+        [port] => Ok(format!("127.0.0.1:{port}")),
+        ports => anyhow::bail!("the URL names one test hub port, not {ports:?}"),
+    }
+}
+
+async fn reply_hold(hub: String) -> Result<ReplyHold> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -816,8 +826,9 @@ async fn reply_hold() -> Result<ReplyHold> {
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             let gate = Arc::clone(&accept_gate);
+            let hub = hub.clone();
             tokio::spawn(async move {
-                let Ok(server) = tokio::net::TcpStream::connect("127.0.0.1:60892").await else {
+                let Ok(server) = tokio::net::TcpStream::connect(&hub).await else {
                     return;
                 };
                 let (mut client_read, mut client_write) = client.into_split();
@@ -884,10 +895,9 @@ async fn a_heartbeat_answered_after_more_than_a_second_logs_one_warning() -> Res
             .finish();
         // This test's runtime has one thread, so the default covers every poll of the lease.
         let _subscriber = tracing::subscriber::set_default(subscriber);
-        let hold = reply_hold().await?;
-        let proxied = db
-            .pool_url
-            .replacen("127.0.0.1:60892", &hold.addr.to_string(), 1);
+        let hub = hub_addr(&db.pool_url)?;
+        let hold = reply_hold(hub.clone()).await?;
+        let proxied = db.pool_url.replacen(&hub, &hold.addr.to_string(), 1);
         ensure!(proxied != db.pool_url, "the pool URL names the test hub");
         let mut lease = ActiveDaemonLease::new(
             pool(&proxied)?,

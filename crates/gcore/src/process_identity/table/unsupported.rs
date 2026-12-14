@@ -2,6 +2,14 @@
 
 use std::path::PathBuf;
 
+pub(super) fn process_facts(_pid: u32) -> Option<super::ProcessFacts> {
+    None
+}
+
+pub(super) fn process_ids() -> Option<Vec<u32>> {
+    None
+}
+
 pub(super) fn start_time(_pid: u32) -> Option<f64> {
     None
 }

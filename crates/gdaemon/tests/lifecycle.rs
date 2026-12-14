@@ -16,6 +16,7 @@ use gobby_daemon::{
     },
 };
 use gobby_terminals::write_api::WriteRefused;
+use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 
 use serde_json::json;
 use std::fs;
@@ -159,7 +160,7 @@ async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<
     ensure!(
         config.get_dbname() == Some("gobby_test")
             && config.get_hosts() == [tokio_postgres::config::Host::Tcp("127.0.0.1".into())]
-            && config.get_ports() == [60892]
+            && matches!(config.get_ports(), [port] if TEST_HUB_PORTS.contains(port))
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "lifecycle tests require protected isolated test hub"
     );
@@ -207,11 +208,12 @@ async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<
     }
 }
 
+/// A status can follow a backend launch, so the bound is the hang guard of [`wait_for_file`].
 async fn wait_for_status(
     state: &mut watch::Receiver<BackendStatus>,
     predicate: impl Fn(&BackendStatus) -> bool,
 ) -> Result<BackendStatus> {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let current = state.borrow_and_update().clone();
             if predicate(&current) {
@@ -2374,7 +2376,7 @@ async fn the_supervised_lifetime_spawns_only_after_a_heartbeat_on_the_lease_sess
 async fn failed_periodic_admission_releases_the_lease_and_spawns_no_worker() -> Result<()> {
     use gobby_core::{bootstrap::RunMode, family::FamilyContext, recovery_step::RecoveryProgress};
     use gobby_daemon::lifecycle::{recovery::driver::RecoveryDriver, worker_handshake::RunnerMode};
-    use gobby_daemon::periodic::{AdmissionDeps, Cadence, GroupSpec, Registry};
+    use gobby_daemon::periodic::{AdmissionDeps, Cadence, GroupOrigin, GroupSpec, Registry};
 
     database_case(async |db| {
         let home = TempDir::new()?;
@@ -2397,6 +2399,7 @@ async fn failed_periodic_admission_releases_the_lease_and_spawns_no_worker() -> 
             // The monitor group requires a native binding that this registry omits.
             Arc::new(Registry::new(vec![GroupSpec {
                 group: "agent-monitor".into(),
+                origin: GroupOrigin::WorkerRow,
                 segments: Vec::new(),
                 slots: Vec::new(),
                 node_slots: None,

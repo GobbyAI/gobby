@@ -398,6 +398,7 @@ impl Workspace<LiveDaemon> {
             DaemonEvent::Output(_)
             | DaemonEvent::Frame(_)
             | DaemonEvent::AttachHistory(_)
+            | DaemonEvent::AttachmentProtocolError { .. }
             | DaemonEvent::ScrollOffsetApplied(_) => {}
             // The live loop opens what this event leaves unresolved as jobs
             // (`handle_live_event`); `drain_receiver` reconciles inline.
