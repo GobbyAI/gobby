@@ -479,6 +479,7 @@ impl HookExecution {
                 tool_classes: &binding.pass.tool_classes,
                 deadline: binding.deadline,
                 admission,
+                ownership: None,
             })
             .await;
         Ok(match evaluated {

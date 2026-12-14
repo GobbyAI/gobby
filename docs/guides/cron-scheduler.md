@@ -133,7 +133,9 @@ manual starts while diagnosing an active run.
 Manual run bypasses the schedule and enabled flag, but still enforces capacity,
 active-job admission and retired-job rejection. It can test a disabled user job.
 A rejection reports `cron_max_concurrent_jobs`, `cron_job_already_running`,
-`cron_job_retired`, or scheduler unavailability; repair the cause before retrying.
+`cron_job_retired`, `cron_job_native_owned`, or scheduler unavailability.
+Native ownership excludes the handler from Python registration, schedule repair and
+dispatch. If Python still serves a manual request for that handler, it returns HTTP 409.
 Scheduled admission claims each due occurrence atomically. Capacity and stale
 reconciliation are machine-scoped; scheduler-owner checks protect in-flight work.
 Only failures increment backoff; skipped/dispatched outcomes reset it.

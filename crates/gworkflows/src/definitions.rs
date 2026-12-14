@@ -18,4 +18,6 @@ mod cache;
 mod repo;
 
 pub use cache::{LoadedRule, RuleDefinitionsCache, RuleSnapshot};
-pub use repo::{DefinitionsUnavailable, RuleDefinitionSource, RuleRepository, StoredRule};
+pub use repo::{
+    DefinitionsUnavailable, RuleDefinitionSource, RuleRepository, StoredRule, decode_tags,
+};

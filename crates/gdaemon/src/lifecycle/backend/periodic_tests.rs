@@ -3295,3 +3295,246 @@ fn active_step_cut_in_a_native_family_binds() {
     assert_eq!(registry.bound_natives(), [STAGED_SINGLE]);
     assert!(registry.statuses().refused_bindings.is_empty());
 }
+
+const CHAT_SWEEP_GROUP: &str = "chat-attachment-cleanup";
+const CHAT_SWEEP_STEP: &str = "chat-attachment-sweep";
+
+fn chat_sweep_inventory() -> (GroupSpec, &'static NativeEntry) {
+    let row = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|row| row.group == CHAT_SWEEP_GROUP)
+        .expect("the existing worker row");
+    let entry = NATIVE_STEPS
+        .iter()
+        .find(|entry| entry.step == CHAT_SWEEP_STEP)
+        .expect("the CHAT native registration");
+    (row, entry)
+}
+
+#[test]
+fn chat_sweep_cut_selects_native_only_on_the_admitted_hub() -> anyhow::Result<()> {
+    let (row, entry) = chat_sweep_inventory();
+    let cut = entry.cut.as_ref().expect("the CHAT cut");
+    let unknown_cut = NativeEntry::existing(
+        entry.group,
+        entry.step,
+        entry.family,
+        entry.hub_only,
+        entry.construct,
+    )
+    .cut("unadmitted-cut-fixture", cut.active);
+    let home = tempfile::tempdir()?;
+    let family = chat_sweep_family(home.path());
+    let context = chat_sweep_context(home.path(), &family);
+    let native_chat = BTreeSet::from(["chat"]);
+    for (label, candidate, families, hub, native) in [
+        ("admitted hub", entry, &native_chat, true, true),
+        ("proxy hub", entry, &BTreeSet::new(), true, false),
+        ("native node", entry, &native_chat, false, false),
+        ("other cut", &unknown_cut, &native_chat, true, false),
+    ] {
+        let registry = Registry::new(vec![row.clone()]);
+        super::bind_natives(
+            &registry,
+            std::slice::from_ref(candidate),
+            &context,
+            families,
+            hub,
+        );
+        let groups = registry.groups();
+        if native {
+            assert_eq!(registry.advertised_natives(1), [CHAT_SWEEP_STEP], "{label}");
+            assert!(
+                matches!(
+                    groups[0].segments.as_slice(),
+                    [SegmentSpec::Native { step, .. }] if step == CHAT_SWEEP_STEP
+                ),
+                "{label}"
+            );
+        } else {
+            assert!(registry.advertised_natives(1).is_empty(), "{label}");
+            assert_eq!(
+                groups[0].segments,
+                [SegmentSpec::Python {
+                    steps: vec![CHAT_SWEEP_STEP.to_owned()]
+                }],
+                "{label}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn chat_sweep_family(home: &Path) -> FamilyContext {
+    use gobby_core::family::{ConfigEpoch, ContextParts, config_channel};
+
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: home.to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Default::default(),
+    })
+}
+
+fn chat_sweep_context<'a>(home: &'a Path, family: &'a FamilyContext) -> NativeContext<'a> {
+    NativeContext {
+        // This lazy pool is never opened: the temporary family home has no files home.
+        database_url: "postgresql://gobby_daemon_runtime@127.0.0.1:9/gobby",
+        home,
+        fence: None,
+        family: Some(family),
+        clock: None,
+    }
+}
+
+#[derive(Default)]
+struct ChatSweepWorker {
+    python_requests: AtomicUsize,
+}
+
+impl crate::periodic::WorkerPort for ChatSweepWorker {
+    fn request(&self, request: crate::periodic::PeriodicRequest) -> crate::periodic::PortFuture {
+        use crate::periodic::{Delivered, PeriodicRequest, PortError};
+
+        let answer = match request {
+            PeriodicRequest::Schedule { bound_natives, .. } => {
+                assert_eq!(bound_natives, [CHAT_SWEEP_STEP]);
+                Ok(Delivered {
+                    reply: json!({"groups": [{
+                        "group": CHAT_SWEEP_GROUP,
+                        "first_run_ms": 0,
+                        "segments": [{"segment": 0, "kind": "native", "step": CHAT_SWEEP_STEP}]
+                    }]}),
+                    dispatched_at: Instant::now(),
+                    received_at: Instant::now(),
+                })
+            }
+            PeriodicRequest::Start { .. } | PeriodicRequest::Poll { .. } => {
+                self.python_requests.fetch_add(1, Ordering::SeqCst);
+                Err(PortError::Closed)
+            }
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn chat_sweep_driver_runs_at_the_captured_delay_and_drains() -> anyhow::Result<()> {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    use gobby_core::family::ConfigEpoch;
+    use gobby_core::periodic::AttemptContext;
+
+    let (row, entry) = chat_sweep_inventory();
+    assert_eq!(row.cadence.first_run, Duration::ZERO);
+    let home = tempfile::tempdir()?;
+    let family = chat_sweep_family(home.path());
+    let epoch = |revision, minutes| ConfigEpoch {
+        revision,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "chat.attachment_gc_interval_minutes".to_owned(),
+            json!(minutes),
+        )])),
+    };
+    let publisher = family.config_publisher();
+    publisher
+        .reload(|| async { Ok::<_, anyhow::Error>(epoch(1, 7)) })
+        .await?;
+    let first_delay = Duration::from_secs(7 * 60);
+    let second_delay = Duration::from_secs(19 * 60);
+    let began = Arc::new(Mutex::new(Vec::new()));
+    let capture = {
+        let family = family.clone();
+        let began = Arc::clone(&began);
+        move || {
+            lock(&began).push(Instant::now());
+            AttemptContext {
+                epoch: family.config_epoch(),
+                utc_anchor: std::time::UNIX_EPOCH,
+            }
+        }
+    };
+    let registry = Arc::new(Registry::new(vec![row]).with_attempt_capture(capture));
+    let context = chat_sweep_context(home.path(), &family);
+    super::bind_natives(
+        &registry,
+        std::slice::from_ref(entry),
+        &context,
+        &BTreeSet::from(["chat"]),
+        true,
+    );
+    let native = registry
+        .native(CHAT_SWEEP_STEP)
+        .expect("the admitted CHAT sweep");
+    let (_stop, stop) = watch::channel(false);
+    let outcome = native
+        .run(
+            NativeStop(stop),
+            Some(&AttemptContext {
+                epoch: family.config_epoch(),
+                utc_anchor: std::time::UNIX_EPOCH,
+            }),
+            None,
+        )
+        .await;
+    assert!(outcome.ok);
+    assert_eq!(outcome.next_delay, Some(first_delay));
+
+    let handle = crate::periodic::start(RunnerMode::Rust, Arc::clone(&registry), HUB)
+        .expect("start the driver");
+    let worker = Arc::new(ChatSweepWorker::default());
+    let origin = Instant::now();
+    assert!(lock(&began).is_empty());
+    handle.attach(crate::periodic::Attachment {
+        generation: 1,
+        port: worker.clone(),
+        succeeded: BTreeSet::new(),
+        held: BTreeMap::new(),
+    });
+    let tick = Duration::from_secs(1);
+    tokio::time::sleep(tick).await;
+    assert_eq!(*lock(&began), [origin]);
+    let statuses = registry.statuses();
+    let row = statuses
+        .group(CHAT_SWEEP_GROUP)
+        .expect("the CHAT worker row");
+    assert!(row.last_result.as_ref().is_some_and(|result| result.ok));
+    assert_eq!(row.interval, Some(first_delay));
+
+    publisher
+        .reload(|| async { Ok::<_, anyhow::Error>(epoch(2, 19)) })
+        .await?;
+    tokio::time::sleep(first_delay - 2 * tick).await;
+    assert_eq!(
+        *lock(&began),
+        [origin],
+        "the new epoch cannot move a scheduled pass"
+    );
+    tokio::time::sleep(2 * tick).await;
+    let starts = [origin, origin + first_delay];
+    assert_eq!(*lock(&began), starts);
+    assert_eq!(
+        registry
+            .statuses()
+            .group(CHAT_SWEEP_GROUP)
+            .unwrap()
+            .interval,
+        Some(second_delay)
+    );
+    handle.drain().await;
+    tokio::time::sleep(second_delay).await;
+    assert_eq!(
+        *lock(&began),
+        starts,
+        "a drained driver cannot start a new pass"
+    );
+    assert_eq!(worker.python_requests.load(Ordering::SeqCst), 0);
+    Ok(())
+}
