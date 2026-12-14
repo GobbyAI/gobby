@@ -4,7 +4,39 @@ mod stage;
 
 pub use stage::{resolve_target, stage, stage_and_record};
 
-use gobby_core::embedding_generation::SwitchJournal;
+use std::sync::Arc;
+
+use gobby_core::{
+    config::QdrantConfig,
+    embedding_generation::{CollectionRebuildSeam, SwitchJournal},
+    postgres_pool::Pool,
+};
+use gobby_runtime::secrets::SecretStore;
+
+use crate::host::AiHost;
+use coordinator::{SwitchRun, SwitchRunInput, SwitchRunner};
+
+/// Dormant orchestration boundary. Both projection owners are required.
+pub struct NativeSwitchRunner;
+
+impl NativeSwitchRunner {
+    pub fn new(
+        _pool: Arc<Pool>,
+        _secrets: Arc<SecretStore>,
+        _host: Arc<dyn AiHost>,
+        _qdrant: QdrantConfig,
+        _memory: Arc<dyn CollectionRebuildSeam>,
+        _tools: Arc<dyn CollectionRebuildSeam>,
+    ) -> Self {
+        Self
+    }
+}
+
+impl SwitchRunner for NativeSwitchRunner {
+    fn run(&self, _input: SwitchRunInput) -> SwitchRun<'_> {
+        Box::pin(async { Err("Embedding switch runner unavailable".into()) })
+    }
+}
 
 /// Inputs for selecting a target provider and its concrete model.
 pub struct StageRequest<'a> {
