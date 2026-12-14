@@ -5,3 +5,4 @@ mod gateway;
 pub mod helper_queries;
 pub mod path_host;
 pub mod policy;
+pub mod proxy_hooks;

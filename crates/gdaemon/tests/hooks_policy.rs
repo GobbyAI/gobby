@@ -2,7 +2,8 @@
 //! store and lifecycle over the run database, and the session status sink. The seams with no
 //! production owner yet are test fixtures here and nowhere else.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host}
 use gobby_daemon::front_door::hook_runtime::policy::{
     PendingToolContexts, PolicySeams, adapter_execution, rule_pass, status_sink,
 };
+use gobby_daemon::front_door::hook_runtime::proxy_hooks::native_proxy_hooks;
 use gobby_daemon::hook_rule_queries::HookRuleSessionQueries;
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome};
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
@@ -53,6 +55,7 @@ use gobby_workflows::event::SessionSource;
 use gobby_workflows::normalize::PROVIDER_USER_DIRECTORIES;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
+use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -749,6 +752,116 @@ fn rule_pass_reads_session_helpers_from_the_hub() -> Result<()> {
         variables.get("fixture_no_stop_seen"),
         None,
         "its negation is false"
+    );
+    Ok(())
+}
+
+/// A fixture RTK: version 0.45.0 with the rewrite contract, and scripted rewrites.
+const FIXTURE_RTK: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo "rtk 0.45.0"; exit 0; fi
+if [ "$1" = rewrite ] && [ "$2" = --help ]; then echo "Raw command to rewrite"; exit 0; fi
+[ "$1" = rewrite ] && [ "$2" = -- ] || exit 1
+case "$3" in
+  "git status") echo "rtk git status" ;;
+  "fixture stderr") echo "rtk fixture stderr"; echo "fixture warning" >&2 ;;
+  "DATABASE_URL=fixture uv run pytest") echo "uv run rtk pytest" ;;
+  "npx vitest run") echo "rtk vitest run" ;;
+  "jq .") echo "rtk jq ." ;;
+  "pytest --collect-only") echo "rtk pytest --collect-only" ;;
+  "fixture deny") echo "fixture pipeline denied"; exit 2 ;;
+  *) exit 1 ;;
+esac
+"#;
+
+#[test]
+fn native_proxy_hooks_rewrite_through_rtk() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_rule(
+        &hub,
+        "fixture-policy-proxy-rewrite",
+        10,
+        json!({"event": "before_tool", "effects": [{"type": "proxy_hook", "handler": "rtk"}]}),
+    )?;
+    let user_home = TempDir::new()?;
+    let bin = user_home.path().join(".gobby").join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let rtk = bin.join("rtk");
+    std::fs::write(&rtk, FIXTURE_RTK)?;
+    std::fs::set_permissions(&rtk, std::fs::Permissions::from_mode(0o755))?;
+    let seams = PolicySeams {
+        proxies: native_proxy_hooks(user_home.path().to_path_buf(), HashMap::new()),
+        ..seams()
+    };
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams);
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let bash = |command: &str| -> Result<Value> {
+        let delivery = Delivery::claude(
+            "pre-tool-use",
+            EpochScope::Local,
+            json!({
+                "session_id": EXTERNAL,
+                "cwd": hub.project_dir,
+                "machine_id": HUB,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+            }),
+        );
+        let outcome = run(&port, &delivery.header(SESSION))?
+            .map_err(|error| anyhow!("the {command:?} delivery failed: {error:?}"))?;
+        ensure!(outcome.evaluated, "the composed pass evaluated {command:?}");
+        Ok(outcome
+            .response
+            .get("hookSpecificOutput")
+            .cloned()
+            .unwrap_or(Value::Null))
+    };
+    let rewritten = |output: &Value| {
+        output
+            .get("updatedInput")
+            .and_then(|input| input.get("command"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+
+    // Each keeps the original command: stderr output, a detached shell context, a dropped
+    // package-manager launcher, an unsupported jq rewrite and a pytest collection run.
+    for command in [
+        "fixture stderr",
+        "DATABASE_URL=fixture uv run pytest",
+        "npx vitest run",
+        "jq .",
+        "pytest --collect-only",
+    ] {
+        let output = bash(command)?;
+        assert_eq!(rewritten(&output), None, "{command:?} is kept: {output}");
+        assert_ne!(
+            output.get("permissionDecision").and_then(Value::as_str),
+            Some("deny"),
+            "{command:?} is allowed: {output}"
+        );
+    }
+    let output = bash("git status")?;
+    assert_eq!(
+        rewritten(&output).as_deref(),
+        Some("rtk git status"),
+        "RTK's rewrite replaces the command: {output}"
+    );
+    let output = bash("fixture deny")?;
+    assert_eq!(
+        output.get("permissionDecision").and_then(Value::as_str),
+        Some("deny"),
+        "an RTK pipeline denial denies the call: {output}"
+    );
+    assert_eq!(
+        output
+            .get("permissionDecisionReason")
+            .and_then(Value::as_str),
+        Some("fixture pipeline denied"),
+        "with RTK's message: {output}"
     );
     Ok(())
 }
