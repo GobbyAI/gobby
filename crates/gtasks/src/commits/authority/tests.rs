@@ -250,6 +250,36 @@ fn checkout_root_normalization_matches_filesystem_order() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn checkout_root_normalization_follows_dangling_symlink() -> Result<()> {
+    let root = temp_dir("path-dangling")?;
+    let target = root.join("gone").join("leaf");
+    std::os::unix::fs::symlink(&target, root.join("dangling"))?;
+
+    let reference = root.join("dangling").join("child");
+    let normalized = normalize_checkout_root(reference.to_str().expect("fixture path is UTF-8"));
+    std::fs::remove_dir_all(root)?;
+
+    assert_eq!(normalized.as_deref(), target.join("child").to_str());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_root_normalization_keeps_symlink_loop_spelling() -> Result<()> {
+    let root = temp_dir("path-loop")?;
+    let (first, second) = (root.join("a"), root.join("b"));
+    std::os::unix::fs::symlink(&second, &first)?;
+    std::os::unix::fs::symlink(&first, &second)?;
+
+    let normalized = normalize_checkout_root(first.to_str().expect("fixture path is UTF-8"));
+    std::fs::remove_dir_all(root)?;
+
+    assert_eq!(normalized.as_deref(), first.to_str());
+    Ok(())
+}
+
 fn temp_dir(label: &str) -> Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("gobby-commit-{label}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&path)?;
