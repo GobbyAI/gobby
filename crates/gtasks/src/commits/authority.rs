@@ -902,7 +902,6 @@ async fn auto_link(
     super::service::auto_link_authorized(pool, &admitted, request.since, git).await
 }
 
-#[cfg(test)]
 pub(super) mod task_commit;
 
 #[cfg(test)]
