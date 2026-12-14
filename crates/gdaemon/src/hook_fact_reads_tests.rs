@@ -1359,3 +1359,61 @@ mod ownership {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn ownership_in_flight_filters_persisted_calls() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let ended = Uuid::from_u128(302);
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             VALUES ('{ended}', 'fact-ended', '{MACHINE}', 'codex', '{PROJECT}', 2, 'completed');"
+        ))
+        .await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let foreground = serde_json::json!({
+        "worktree_shell_calls": {
+            "request": {"root": "/fixture/own", "started_at": now},
+            "edit:request:/fixture/own": {"root": "/fixture/own", "started_at": now},
+            "other-request": {"root": "/fixture/foreground", "started_at": now},
+            "stale": {"root": "/fixture/stale", "started_at": 1},
+            "ignored": false
+        }
+    });
+    let background = serde_json::json!({
+        "worktree_shell_calls": {
+            "pending": {"root": "/fixture/pending", "started_at": 1, "pending_receipt": true},
+            "notice": {"root": "/fixture/notice", "started_at": 1, "output_path": "/fixture/output"}
+        }
+    });
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2), ($3, $4)",
+            &[&SESSION, &foreground, &ended, &background],
+        )
+        .await?;
+    drop(client);
+
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+    let actual = [
+        reads
+            .has_calls_in_flight("/fixture/own", Some("request"))
+            .await,
+        reads.has_calls_in_flight("/fixture/own", None).await,
+        reads
+            .has_calls_in_flight("/fixture/foreground", Some("request"))
+            .await,
+        reads.has_calls_in_flight("/fixture/stale", None).await,
+        reads.has_calls_in_flight("/fixture/pending", None).await,
+        reads.has_calls_in_flight("/fixture/notice", None).await,
+        reads.has_calls_in_flight("/fixture/missing", None).await,
+    ];
+    assert_eq!(
+        actual,
+        [false, true, true, false, true, true, false].map(Read::Available)
+    );
+    Ok(())
+}
