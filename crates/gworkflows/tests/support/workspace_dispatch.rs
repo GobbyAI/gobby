@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use gobby_workflows::condition::helpers::paths::{LocalIdentities, PathHost};
 use gobby_workflows::condition::helpers::sessions::{HelperQueries, Reads};
-use gobby_workflows::condition::helpers::{INVENTORY, call_workspace_helper};
+use gobby_workflows::condition::helpers::{INVENTORY, call_workspace_helper, is_workspace_helper};
 
 use super::session_dispatch::Queries;
 use super::{
@@ -146,6 +146,12 @@ async fn workspace_helpers_with_both_readers_match_direct_dispatch_in_the_rule_p
     let mut direct_queries = Queries::default();
     let empty_args = Args::default();
     for &name in INVENTORY {
+        let expected = matches!(name, READ | WRITE);
+        assert_eq!(
+            is_workspace_helper(name),
+            expected,
+            "{name} rule registration"
+        );
         let registered = call_workspace_helper(
             &mut Reads::new(&mut direct_queries),
             &mut checkout,
@@ -155,7 +161,11 @@ async fn workspace_helpers_with_both_readers_match_direct_dispatch_in_the_rule_p
             &empty_args,
         )
         .await;
-        assert_eq!(registered.is_some(), matches!(name, READ | WRITE));
+        assert_eq!(
+            registered.is_some(),
+            expected,
+            "{name} dispatcher registration"
+        );
     }
     assert!(direct_queries.reads.is_empty());
 
