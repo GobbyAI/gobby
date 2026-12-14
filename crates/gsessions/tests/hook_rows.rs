@@ -14,8 +14,8 @@ use gobby_core::session_lineage::current_run_session_id;
 use gobby_sessions::clear_lineage::{ClearSuccessorClaims, bind_native_clear_successor};
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::hook_rows::{
-    ContestedExpiryCause, HookContextUsage, HookExternalSession, HookList, HookRegistration,
-    HookRows, HookSessionPatch, HookUsage, RegistrationParent,
+    ContestedExpiryCause, HookContextUsage, HookExternalSession, HookList, HookMutationScope,
+    HookRegistration, HookRows, HookSessionPatch, HookUsage, RegistrationParent,
 };
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::ports::TerminalBinding;
@@ -491,6 +491,92 @@ try:
 finally:
     db.close()
 "#;
+
+async fn move_hook_fixture_to_new_project(pool: &Pool) -> Result<HookMutationScope> {
+    let project_id = Uuid::new_v4();
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'reassigned-project')",
+            &[&project_id],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE sessions SET project_id = $2, terminal_context = $3 WHERE id = $1",
+            &[&SESSION, &project_id, &json!({"cwd": "/fixture/old"})],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(HookMutationScope {
+        machine_id: MACHINE,
+        project_id,
+    })
+}
+
+#[test]
+fn scoped_backfill_requires_the_current_session_project() -> Result<()> {
+    with_session("expired", async |pool| {
+        let (sink, effects) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let admitted = HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        };
+        let current = move_hook_fixture_to_new_project(&pool).await?;
+        let incoming = json!({"cwd": "/fixture/new"});
+        let context = incoming.as_object();
+
+        assert!(
+            rows.backfill_terminal_context_in_scope(SESSION, admitted, context)
+                .await?
+                .is_none()
+        );
+        let row = rows.get(SESSION).await?.expect("reassigned session");
+        assert_eq!(row.terminal_context, Some(json!({"cwd": "/fixture/old"})));
+        assert!(effects.lock().expect("hook effects").is_empty());
+
+        let updated = rows
+            .backfill_terminal_context_in_scope(SESSION, current, context)
+            .await?
+            .and_then(|row| row.terminal_context);
+        assert_eq!(updated, Some(incoming));
+        assert_session_updated(&effects, SESSION);
+        Ok(())
+    })
+}
+
+#[test]
+fn scoped_revival_requires_the_current_session_project() -> Result<()> {
+    with_session("expired", async |pool| {
+        let (sink, effects) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let admitted = HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        };
+        let current = move_hook_fixture_to_new_project(&pool).await?;
+        let before = variables(&pool, SESSION).await?;
+
+        assert!(
+            rows.revive_expired_terminal_session_in_scope(SESSION, admitted)
+                .await?
+                .is_none()
+        );
+        let row = rows.get(SESSION).await?.expect("reassigned session");
+        assert_eq!(row.status.as_deref(), Some("expired"));
+        assert_eq!(variables(&pool, SESSION).await?, before);
+        assert!(effects.lock().expect("hook effects").is_empty());
+
+        let status = rows
+            .revive_expired_terminal_session_in_scope(SESSION, current)
+            .await?
+            .and_then(|row| row.status);
+        assert_eq!(status.as_deref(), Some("active"));
+        assert_eq!(variables(&pool, SESSION).await?, json!({"keep": true}));
+        Ok(())
+    })
+}
 
 #[test]
 fn contested_expiry_and_revival_match_storage() -> Result<()> {

@@ -69,6 +69,13 @@ pub struct HookExternalSession<'a> {
     pub session_type: Option<&'a str>,
 }
 
+/// Durable session ownership required by an admitted hook mutation.
+#[derive(Clone, Copy)]
+pub struct HookMutationScope {
+    pub machine_id: Uuid,
+    pub project_id: Uuid,
+}
+
 #[derive(Clone, Copy)]
 pub enum RegistrationParent {
     Infer,
@@ -564,6 +571,23 @@ impl<'a> HookRows<'a> {
             Ok(row)
         }.await;
         Ok(status_succeeded(session_id, "expired", result))
+    }
+
+    pub async fn revive_expired_terminal_session_in_scope(
+        &self,
+        _session_id: Uuid,
+        _scope: HookMutationScope,
+    ) -> Row {
+        Ok(None)
+    }
+
+    pub async fn backfill_terminal_context_in_scope(
+        &self,
+        _session_id: Uuid,
+        _scope: HookMutationScope,
+        _context: Option<&Map<String, Value>>,
+    ) -> Row {
+        Ok(None)
     }
 
     pub async fn revive_expired_terminal_session(
