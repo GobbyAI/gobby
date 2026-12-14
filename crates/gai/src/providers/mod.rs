@@ -3,6 +3,7 @@
 pub mod capabilities;
 pub mod health;
 pub mod list;
+pub mod model_metadata;
 mod models;
 pub mod usage;
 mod usage_route;

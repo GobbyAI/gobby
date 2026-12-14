@@ -9,6 +9,7 @@ use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
 use gobby_ai::providers::capabilities::coverage::{AuditFailure, CoverageAudit};
+use gobby_ai::providers::model_metadata::refresh_model_metadata;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_test_support::database::RunDatabase;
@@ -72,15 +73,6 @@ impl CoverageAudit for CommittedRowsAudit<'_> {
             Err(AuditFailure)
         })
     }
-}
-
-// RED binds the contract here until the native metadata maintenance entry exists.
-async fn refresh_metadata_for_pair(
-    _: &Pool,
-    _: &dyn AiHost,
-    _: Option<&dyn CoverageAudit>,
-) -> bool {
-    false
 }
 
 async fn metadata_database() -> Option<RunDatabase> {
@@ -147,13 +139,13 @@ async fn metadata_refresh_keeps_snapshot_on_empty_failed_or_timed_out() {
     let previous = rows(&pool).await;
     assert_eq!(previous[0][0], "custom/old");
     let empty = MetadataHost::new(recorded_case("metadata_empty")["kwargs"]["payload"].clone());
-    assert!(!refresh_metadata_for_pair(&pool, &empty, None).await);
+    assert!(!refresh_model_metadata(&pool, &empty, None).await);
     assert_eq!(rows(&pool).await, previous);
     let case = recorded_case("model_metadata_refresh");
     let payload = &case["kwargs"]["payload"];
     let mut failed = MetadataHost::new(payload.clone());
     failed.status = StatusCode::SERVICE_UNAVAILABLE;
-    assert!(!refresh_metadata_for_pair(&pool, &failed, None).await);
+    assert!(!refresh_model_metadata(&pool, &failed, None).await);
     assert_eq!(rows(&pool).await, previous);
 
     let blocked = MetadataHost::new(payload.clone());
@@ -164,7 +156,7 @@ async fn metadata_refresh_keeps_snapshot_on_empty_failed_or_timed_out() {
             Ok::<_, TransactionError>(
                 tokio::time::timeout(
                     Duration::from_secs(7),
-                    refresh_metadata_for_pair(&pool, &blocked, None),
+                    refresh_model_metadata(&pool, &blocked, None),
                 )
                 .await,
             )
@@ -176,7 +168,7 @@ async fn metadata_refresh_keeps_snapshot_on_empty_failed_or_timed_out() {
 
     let host = MetadataHost::new(payload.clone());
     assert!(
-        refresh_metadata_for_pair(&pool, &host, None).await,
+        refresh_model_metadata(&pool, &host, None).await,
         "nonempty metadata replaces the snapshot"
     );
     assert_eq!(
@@ -206,7 +198,7 @@ async fn metadata_parser_keeps_context_and_nullable_reasoning() {
         ]);
     let host = MetadataHost::new(payload);
     assert!(
-        refresh_metadata_for_pair(&pool, &host, None).await,
+        refresh_model_metadata(&pool, &host, None).await,
         "valid metadata rows are published"
     );
     let mut expected = duplicate["expect"]["result"]["rows"].clone();
@@ -248,7 +240,7 @@ async fn metadata_fetch_does_not_inherit_endpoint_credentials() {
     let pool = pool(database.url());
     let case = recorded_case("model_metadata_refresh");
     let host = MetadataHost::new(case["kwargs"]["payload"].clone());
-    let refreshed = refresh_metadata_for_pair(&pool, &host, None).await;
+    let refreshed = refresh_model_metadata(&pool, &host, None).await;
     assert!(refreshed, "public metadata refresh succeeds");
     let requests = host.requests.lock().unwrap();
     let [request] = requests.as_slice() else {
@@ -276,12 +268,12 @@ async fn metadata_audits_only_after_successful_commit() {
         snapshots: Mutex::default(),
     };
     let empty = MetadataHost::new(recorded_case("metadata_empty")["kwargs"]["payload"].clone());
-    assert!(!refresh_metadata_for_pair(&pool, &empty, Some(&audit)).await);
+    assert!(!refresh_model_metadata(&pool, &empty, Some(&audit)).await);
     assert!(audit.snapshots.lock().unwrap().is_empty());
     let case = recorded_case("model_metadata_refresh");
     let host = MetadataHost::new(case["kwargs"]["payload"].clone());
     assert!(
-        refresh_metadata_for_pair(&pool, &host, Some(&audit)).await,
+        refresh_model_metadata(&pool, &host, Some(&audit)).await,
         "audit failure cannot undo committed refresh"
     );
     let expected = sorted_rows(case["expect"]["result"]["rows"].clone());

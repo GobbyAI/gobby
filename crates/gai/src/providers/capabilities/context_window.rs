@@ -4,6 +4,7 @@ use gobby_core::casefold::casefold;
 use gobby_core::postgres_pool::Pool;
 
 use super::coverage::ModelIdentity;
+use crate::providers::model_metadata::metadata_identity;
 
 // Select the first matching provider row in snapshot order before checking its
 // window. A later matching alias must not override that row's metadata fallback.
@@ -60,31 +61,4 @@ pub(in crate::providers) async fn resolve_context(
     row.try_get::<_, Option<i32>>(1)
         .ok()?
         .map(ContextWindow::Registry)
-}
-
-fn metadata_identity(model: &str) -> &str {
-    const VENDORS: &[&str] = &[
-        "anthropic",
-        "openai",
-        "moonshotai",
-        "z-ai",
-        "minimax",
-        "qwen",
-        "google",
-    ];
-    let model = model.trim();
-    let model = model
-        .strip_prefix("endpoint:")
-        .and_then(|body| body.split_once('/'))
-        .map(|(_, model)| model.trim())
-        .filter(|model| !model.is_empty())
-        .unwrap_or(model);
-    if let Some((prefix, rest)) = model.split_once('/')
-        && VENDORS
-            .iter()
-            .any(|vendor| vendor.eq_ignore_ascii_case(prefix))
-    {
-        return rest;
-    }
-    model
 }
