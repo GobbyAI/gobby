@@ -1,4 +1,7 @@
 //! Dormant model-capability maintenance, exercised only with synthetic catalog data.
+#[path = "maintenance/metadata.rs"]
+mod metadata;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
