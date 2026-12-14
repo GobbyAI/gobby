@@ -6,8 +6,11 @@ pub const AUTHORIZATION_HEADER: &str = "Authorization";
 pub const AGENT_API_TOKEN_ENV: &str = "GOBBY_AGENT_API_TOKEN";
 
 pub fn read_api_key_at(gobby_home: &Path) -> anyhow::Result<String> {
-    let path = gobby_home.join("bootstrap.yaml");
-    crate::bootstrap::read_hub_database_bootstrap_file(&path)
+    read_bootstrap_api_key(&gobby_home.join("bootstrap.yaml"))
+}
+
+fn read_bootstrap_api_key(path: &Path) -> anyhow::Result<String> {
+    crate::bootstrap::read_hub_database_bootstrap_file(path)
         .with_context(|| format!("cannot read API key bootstrap at {}", path.display()))?
         .and_then(|bootstrap| bootstrap.api_key)
         .with_context(|| {
@@ -135,22 +138,71 @@ pub fn authorization_bearer(token: &str) -> String {
     format!("Bearer {token}")
 }
 
-#[cfg(test)]
+/// The managed credential source refused the request.
 #[derive(Debug, PartialEq, Eq)]
-enum DaemonAuthUnavailable {
+pub enum DaemonAuthUnavailable {
+    /// The managed bootstrap credential could not be read.
     Unavailable,
+    /// A managed execution or identified session has no usable credential.
     MissingCredential,
 }
 
-#[cfg(test)]
-fn daemon_auth_headers_from(
-    _managed_token: Option<String>,
-    _agent_token: Option<String>,
-    _managed_bootstrap_declared: bool,
-    _identity_headers: impl IntoIterator<Item = (&'static str, String)>,
-    _read_startup_key: impl FnOnce() -> Option<String>,
+/// Read headers for an owner request using the daemon's startup-bound bootstrap.
+pub fn read_daemon_auth_headers(
+    bootstrap_path: &Path,
 ) -> Result<Vec<(&'static str, String)>, DaemonAuthUnavailable> {
-    Err(DaemonAuthUnavailable::Unavailable)
+    let managed_token = managed_api_token().map_err(|_| DaemonAuthUnavailable::Unavailable)?;
+    let identity_headers = [
+        ("GOBBY_SESSION_ID", "X-Gobby-Session-Id"),
+        ("GOBBY_PROJECT_ID", "X-Gobby-Caller-Project-Id"),
+        ("GOBBY_AGENT_RUN_ID", "X-Gobby-Agent-Run-Id"),
+        ("GOBBY_MANAGED_EXECUTION_ID", "X-Gobby-Managed-Execution-Id"),
+    ]
+    .into_iter()
+    .filter_map(|(variable, header)| {
+        let value = std::env::var(variable).ok()?;
+        let value = value.trim();
+        (!value.is_empty()).then(|| (header, value.to_owned()))
+    });
+    daemon_auth_headers_from(
+        managed_token,
+        agent_api_token_from_env(),
+        std::env::var_os("GOBBY_MANAGED_EXECUTION_BOOTSTRAP").is_some(),
+        identity_headers,
+        || {
+            read_bootstrap_api_key(bootstrap_path)
+                .ok()
+                .map(|key| key.trim().to_owned())
+                .filter(|key| !key.is_empty())
+        },
+    )
+}
+
+fn daemon_auth_headers_from(
+    managed_token: Option<String>,
+    agent_token: Option<String>,
+    managed_bootstrap_declared: bool,
+    identity_headers: impl IntoIterator<Item = (&'static str, String)>,
+    read_startup_key: impl FnOnce() -> Option<String>,
+) -> Result<Vec<(&'static str, String)>, DaemonAuthUnavailable> {
+    if let Some(token) = managed_token.or(agent_token) {
+        let mut headers = vec![(AUTHORIZATION_HEADER, authorization_bearer(&token))];
+        headers.extend(identity_headers);
+        return Ok(headers);
+    }
+    if managed_bootstrap_declared
+        || identity_headers.into_iter().any(|(name, _)| {
+            matches!(
+                name,
+                "X-Gobby-Session-Id" | "X-Gobby-Agent-Run-Id" | "X-Gobby-Managed-Execution-Id"
+            )
+        })
+    {
+        return Err(DaemonAuthUnavailable::MissingCredential);
+    }
+    Ok(read_startup_key()
+        .map(|token| vec![(AUTHORIZATION_HEADER, authorization_bearer(&token))])
+        .unwrap_or_default())
 }
 
 pub fn apply_bearer_header(request: ureq::Request) -> ureq::Request {

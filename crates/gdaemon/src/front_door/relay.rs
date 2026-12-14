@@ -1,6 +1,6 @@
 //! Node transport to its enrolled hub, without local authentication or routing.
 
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -23,6 +23,8 @@ use super::{
     proxy, tls, ws,
 };
 
+mod history_delete;
+
 /// Parsed hub origin shared by the HTTP relay, WebSocket splice and node channel.
 pub struct HubRelay {
     pub origin: String,
@@ -31,6 +33,7 @@ pub struct HubRelay {
     pub dial: String,
     pub tls: Option<Arc<ClientConfig>>,
     client: Client<HttpsConnector<HttpConnector>, Body>,
+    history_bootstrap: Option<PathBuf>,
 }
 
 impl HubRelay {
@@ -89,6 +92,7 @@ impl HubRelay {
             dial,
             tls,
             client,
+            history_bootstrap: None,
         })
     }
 
@@ -188,9 +192,7 @@ mod history_response_tests {
     use futures_util::stream;
     use gobby_projects::files_owner::HistoryDeleteError;
 
-    async fn collect_history_response_body(_body: Body) -> Result<Bytes, HistoryDeleteError> {
-        std::future::ready(Err(HistoryDeleteError::Unavailable)).await
-    }
+    use super::history_delete::collect_history_response_body;
 
     #[tokio::test]
     async fn history_owner_transport_refuses_a_response_over_the_byte_limit() {

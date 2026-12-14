@@ -1,27 +1,58 @@
 //! The node's hub as the files owner the Projects family relays attachments to.
 
 use axum::body::Body;
-use axum::http::{Request, Response};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response};
+use gobby_core::local_token::read_daemon_auth_headers;
 use gobby_core::route_family::BoxFut;
-use gobby_projects::files_owner::FilesOwner;
+use gobby_projects::files_owner::{FilesOwner, HistoryDeleteError, PreparedHistoryDelete};
 
 use super::relay::HubRelay;
 
-#[cfg(all(test, unix))]
 async fn forward_history_delete(
-    _owner: Option<&HubRelay>,
-    _request: Request<Body>,
-    _read_credentials: impl FnOnce() -> Result<
-        axum::http::HeaderMap,
-        gobby_projects::files_owner::HistoryDeleteError,
-    >,
-) -> Result<Response<Body>, gobby_projects::files_owner::HistoryDeleteError> {
-    Err(gobby_projects::files_owner::HistoryDeleteError::Unavailable)
+    owner: Option<&HubRelay>,
+    mut request: Request<Body>,
+    read_credentials: impl AsyncFnOnce() -> Result<HeaderMap, HistoryDeleteError>,
+) -> Result<Response<Body>, HistoryDeleteError> {
+    let owner = owner
+        .filter(|owner| owner.has_history_origin())
+        .ok_or(HistoryDeleteError::Unavailable)?;
+    request.headers_mut().extend(read_credentials().await?);
+    owner.send_history_delete(request).await
 }
 
 impl FilesOwner for HubRelay {
     fn forward(&self, request: Request<Body>) -> BoxFut<'_, Response<Body>> {
         Box::pin(HubRelay::forward(self, request))
+    }
+
+    fn forward_history_delete(
+        &self,
+        request: PreparedHistoryDelete,
+    ) -> BoxFut<'_, Result<Response<Body>, HistoryDeleteError>> {
+        Box::pin(forward_history_delete(
+            Some(self),
+            request.into_request(),
+            async || {
+                let path = self
+                    .history_bootstrap()
+                    .ok_or(HistoryDeleteError::Unavailable)?
+                    .to_path_buf();
+                let values = tokio::task::spawn_blocking(move || read_daemon_auth_headers(&path))
+                    .await
+                    .map_err(|_| HistoryDeleteError::Unavailable)?
+                    .map_err(|_| HistoryDeleteError::Unavailable)?;
+                let mut headers = HeaderMap::new();
+                for (name, value) in values {
+                    let name = HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|_| HistoryDeleteError::Unavailable)?;
+                    let mut value = HeaderValue::from_str(&value)
+                        .map_err(|_| HistoryDeleteError::Unavailable)?;
+                    value.set_sensitive(true);
+                    headers.insert(name, value);
+                }
+                Ok(headers)
+            },
+        ))
     }
 }
 
@@ -94,7 +125,7 @@ mod tests {
             .unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            forward_history_delete(Some(&relay), request, || {
+            forward_history_delete(Some(&relay), request, async || {
                 let mut headers = HeaderMap::new();
                 headers.insert(
                     AUTHORIZATION,
@@ -128,7 +159,7 @@ mod tests {
             .uri("/api/chat/conversation/messages")
             .body(Body::empty())
             .unwrap();
-        let response = forward_history_delete(None, request, || {
+        let response = forward_history_delete(None, request, async || {
             read.set(true);
             Ok(HeaderMap::new())
         })
