@@ -461,7 +461,7 @@ os.read(fd,1)
         config.drain_timeout = Duration::from_millis(100);
         let slot = config.write_token.clone();
         assert_eq!(slot.authorize(None), Err(WriteRefused::NoBackend));
-        let mut supervisor = BackendSupervisor::with_runner(Some(Arc::new(NamedLock::new(lease))), claim, config, RunnerMode::Python);
+        let mut supervisor = BackendSupervisor::with_runner(Some(Arc::new(NamedLock::new(lease))), claim, config, RunnerMode::Rust);
         let (stop, stop_rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(stop_rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
