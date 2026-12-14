@@ -7,6 +7,8 @@ pub mod checkout_files;
 mod checkout_git;
 #[cfg(unix)]
 mod checkout_paths;
+#[cfg(all(test, unix))]
+mod checkout_write;
 mod errors;
 pub mod files_owner;
 pub mod inventory;
