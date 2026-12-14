@@ -157,9 +157,8 @@ async fn preserve_lineage_claim(
     if !sessions_share_lineage(reads, owner, owner_id, session_id).await? {
         return Ok(false);
     }
-    let force = owner != session_id.to_string();
     reads
-        .claim_task(&task.id, session_id, force)
+        .claim_task(&task.id, session_id, owner_id)
         .await
         .check_deadline()?;
     reads
