@@ -19,7 +19,7 @@ use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
     RuleAuditRecord, RuleDriver, RuleResult,
 };
-use super::eval_context::{ProjectRecord, RuleConfig};
+use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
 pub use super::pass::PassMode;
 use super::pass::{
@@ -45,6 +45,7 @@ mod hub_store;
 mod ownership;
 mod project;
 mod project_path;
+mod release_bounds;
 
 pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
 
@@ -85,7 +86,7 @@ pub struct OwnershipHost<'a> {
 pub enum ReleaseError {
     /// The release transaction failed in the database.
     Database,
-    /// The pool or the delivery deadline ran out before the release committed.
+    /// The pool, a release bound or the delivery deadline ran out before the release committed.
     TimedOut,
 }
 
@@ -212,11 +213,14 @@ pub trait DriverStore: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// Apply clean-ledger releases (commit_guard.py:731-754): every owner is tried, and the
-    /// first store error is answered after the last.
+    /// Apply clean-ledger releases (commit_guard.py:731-754): every owner is tried under
+    /// `bounds` cut to the time left before `deadline`, and the first store error is answered
+    /// after the last.
     fn release_clean_ledger<'a>(
         &'a self,
         _releases: &'a [CleanLedgerRelease],
+        _bounds: ReleaseBounds,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
         Box::pin(async { Ok(()) })
     }
@@ -454,6 +458,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             audit_step: None,
             refused_rule: None,
             ownership,
+            release_bounds: config.release_bounds,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -596,6 +601,8 @@ struct Runner<'d, S, T> {
     refused_rule: Option<&'static str>,
     /// The delivery's ownership reads, when its caller supplied them.
     ownership: Option<ownership::LentOwnership<'d>>,
+    /// The configured release bounds, cut to the deadline before each owner's release.
+    release_bounds: ReleaseBounds,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
@@ -633,7 +640,9 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         &'a mut self,
         releases: &'a [CleanLedgerRelease],
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
-        self.driver.store.release_clean_ledger(releases)
+        self.driver
+            .store
+            .release_clean_ledger(releases, self.release_bounds, self.deadline)
     }
 
     fn refused(
