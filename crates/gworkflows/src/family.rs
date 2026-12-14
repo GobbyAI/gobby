@@ -32,6 +32,7 @@ impl BrowserScope for RulesScope {
             Route::Groups | Route::Tags | Route::List | Route::Get => {
                 Some(ObjectScope::Object { kind: "rule" })
             }
+            Route::VariablesList => Some(ObjectScope::Object { kind: "variable" }),
         }
     }
 }
@@ -60,7 +61,8 @@ where
             .route("/api/rules/groups", handler.clone())
             .route("/api/rules/tags", handler.clone())
             .route("/api/rules/{name}/toggle", handler.clone())
-            .route("/api/rules/{name}", handler)
+            .route("/api/rules/{name}", handler.clone())
+            .route("/api/variables", handler)
     }
 
     fn claims(&self, parts: &Parts) -> bool {
