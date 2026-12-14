@@ -1010,7 +1010,7 @@ async fn all_six_observers_match_expected_changes() {
             "context_compact_mid_turn_pressure_band": "warn",
             "context_compact_block_message": "",
             "context_compact_guidance_kind": "warn",
-            "context_compact_guidance_message": warn("210k", "200k", "256k"),
+            "context_compact_guidance_message": warn("210k", "200k", "225k"),
         }))
     );
     let (result, _) = observe(
@@ -2150,7 +2150,7 @@ async fn turn_start_context_bands_match_python() {
     let none = Map::new();
 
     // Block writes the block message twice (:155-161, :432-437).
-    let block = red9c_block("260k", "200k", "256k");
+    let block = red9c_block("260k", "200k", "225k");
     let (result, _) = observe(usage(260_000, None), Kind::Context, &start, &none).await;
     assert_eq!(result, banded("block", &block, block.clone()));
 
@@ -2164,14 +2164,14 @@ async fn turn_start_context_bands_match_python() {
     .await;
     assert_eq!(
         result,
-        banded("warn", "", red9c_warn("300k", "200k", "256k"))
+        banded("warn", "", red9c_warn("300k", "200k", "225k"))
     );
 
     // Python round() is half to even: 202.5 rounds to 202 (:520-521).
     let (result, _) = observe(usage(202_500, None), Kind::Context, &start, &none).await;
     assert_eq!(
         result,
-        banded("warn", "", red9c_warn("202k", "200k", "256k"))
+        banded("warn", "", red9c_warn("202k", "200k", "225k"))
     );
 
     // A small window scales by the 0.50/0.75 ratios (:407-414).
@@ -2247,7 +2247,7 @@ async fn mid_turn_context_matches_python() {
         }),
         ..Default::default()
     };
-    let warn = red9c_warn("210k", "200k", "256k");
+    let warn = red9c_warn("210k", "200k", "225k");
     let blank = json!({
         "context_compact_guidance_kind": "",
         "context_compact_guidance_message": "",
@@ -2325,7 +2325,7 @@ async fn mid_turn_context_matches_python() {
     );
 
     // Block always announces (:234).
-    let block = red9c_block("300k", "200k", "256k");
+    let block = red9c_block("300k", "200k", "225k");
     let (result, _) = observe(
         usage(300_000),
         Kind::Context,
@@ -2800,7 +2800,7 @@ async fn observer_reads_ask_the_verified_session_id() {
             "context_compact_mid_turn_pressure_band": "warn",
             "context_compact_block_message": "",
             "context_compact_guidance_kind": "warn",
-            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "225k"),
         }))
     );
     assert_eq!(asked, vec![verified]);
@@ -4481,7 +4481,7 @@ async fn context_nudge_cadence_matches_python() {
         result,
         changed(json!({
             "context_compact_guidance_kind": "warn",
-            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "225k"),
             "context_compact_mid_turn_pressure_band": "warn",
             "context_compact_block_message": "",
             "context_compact_tool_calls_since_nudge": 0,
