@@ -984,6 +984,16 @@ case_tests!(
 /// Each leg's tests are exactly the corpus cases that leg replays, so a case added to the corpus
 /// without its test, or a test whose case is gone, fails here.
 #[test]
+fn recovery_replays_do_not_launch_the_retired_python_runner() {
+    // Check the fixture wiring without starting the retired runner.
+    let source = include_str!("recovery_crash_points.rs");
+    assert!(
+        !source.contains(concat!("python_serve", "(")),
+        "recovery replay still calls the retired Python serve fixture"
+    );
+}
+
+#[test]
 fn every_case_leg_has_its_own_test() {
     let cases = cases();
     let assert_listed = |leg: &str, listed: &[&str], covers: &dyn Fn(&Value) -> bool| {
