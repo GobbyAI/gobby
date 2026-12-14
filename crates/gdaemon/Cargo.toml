@@ -102,6 +102,7 @@ tokio = { version = "1", features = ["test-util"] }
 # Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
 ring = "0.17"
 gobby-test-support = { path = "../gtest-support" }
+gobby-workflows = { path = "../gworkflows", features = ["test-support"] }
 [[test]]
 name = "suite"
 path = "tests/suite.rs"

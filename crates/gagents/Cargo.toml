@@ -16,6 +16,7 @@ axum = { version = "0.8", default-features = false }
 gobby-core = { path = "../gcore", features = ["route-family", "postgres-pool"] }
 gobby-sessions = { path = "../gsessions" }
 gobby-templates = { path = "../gtpl" }
+gobby-terminals = { path = "../gterminals" }
 gobby-workflows = { path = "../gworkflows" }
 chrono = "0.4"
 serde_json = "1"

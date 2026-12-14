@@ -6,7 +6,7 @@
 //! the held one, as Python's diff persistence would (workflows/hooks.py:838-842).
 
 use serde_json::{Map, Value};
-use time::{Date, Month, OffsetDateTime, UtcOffset};
+use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
 use uuid::Uuid;
 
 use super::extra_skills::refresh;
@@ -33,7 +33,7 @@ pub(super) async fn observe(
             .filter(|link| matches!(link.action.as_str(), "claimed" | "closed"))
             .filter_map(|link| link.link_created_at)
             .min()
-        && !variables.get(ARMED_AT).is_some_and(is_arm_time)
+        && variables.get(ARMED_AT).and_then(arm_time).is_none()
     {
         assigned.insert(ARMED_AT.into(), Value::String(isoformat_utc(earliest)));
     }
@@ -269,14 +269,13 @@ pub(super) fn isoformat_utc(at: OffsetDateTime) -> String {
     )
 }
 
-/// Whether a held arm is a valid time (found_work_gate.py:55-68): a string that, with `Z` read
-/// as `+00:00`, is `YYYY-MM-DD`, then `T` or a space and `HH:MM:SS`, an optional fraction and an
-/// optional `±HH:MM` offset. `datetime.fromisoformat` reads more shapes than this. Unpinned.
-pub(super) fn is_arm_time(value: &Value) -> bool {
-    let Some(text) = value.as_str() else {
-        return false;
-    };
-    let text = text.replace('Z', "+00:00");
+/// The time a held arm names (found_work_gate.py:55-68), with its own offset or UTC if no
+/// offset was supplied. Returns `None` for an invalid time. Reads `YYYY-MM-DD` followed by
+/// `T` or a space and `HH:MM:SS`, an optional fraction, and an optional `±HH:MM` offset,
+/// with `Z` equivalent to `+00:00`. Drops fractional digits past the sixth.
+/// Other shapes accepted by `datetime.fromisoformat` are unpinned.
+pub(in crate::engine) fn arm_time(value: &Value) -> Option<OffsetDateTime> {
+    let text = value.as_str()?.replace('Z', "+00:00");
     let bytes = text.as_bytes();
     if bytes.len() < 19
         || bytes[4] != b'-'
@@ -285,46 +284,60 @@ pub(super) fn is_arm_time(value: &Value) -> bool {
         || bytes[13] != b':'
         || bytes[16] != b':'
     {
-        return false;
+        return None;
     }
-    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
-        digits(&bytes[0..4]),
-        digits(&bytes[5..7]),
-        digits(&bytes[8..10]),
-        digits(&bytes[11..13]),
-        digits(&bytes[14..16]),
-        digits(&bytes[17..19]),
-    ) else {
-        return false;
-    };
-    let (Ok(month), Ok(day)) = (u8::try_from(month), u8::try_from(day)) else {
-        return false;
-    };
-    let valid_date = year >= 1
-        && Month::try_from(month)
-            .is_ok_and(|month| Date::from_calendar_date(i32::from(year), month, day).is_ok());
-    if !valid_date || hour > 23 || minute > 59 || second > 59 {
-        return false;
+    let year = digits(&bytes[0..4])?;
+    let month = digits(&bytes[5..7])?;
+    let day = digits(&bytes[8..10])?;
+    let hour = digits(&bytes[11..13])?;
+    let minute = digits(&bytes[14..16])?;
+    let second = digits(&bytes[17..19])?;
+    if year == 0 || hour > 23 || minute > 59 || second > 59 {
+        return None;
     }
+    let month = Month::try_from(u8::try_from(month).ok()?).ok()?;
+    let date = Date::from_calendar_date(i32::from(year), month, u8::try_from(day).ok()?).ok()?;
+
     let mut rest = &bytes[19..];
+    let mut microsecond = 0;
     if let Some(fraction) = rest.strip_prefix(b".") {
         let width = fraction
             .iter()
             .take_while(|byte| byte.is_ascii_digit())
             .count();
         if width == 0 {
-            return false;
+            return None;
+        }
+        let kept = width.min(6);
+        for byte in &fraction[..kept] {
+            microsecond = microsecond * 10 + u32::from(byte - b'0');
+        }
+        for _ in kept..6 {
+            microsecond *= 10;
         }
         rest = &fraction[width..];
     }
-    match rest {
-        [] => true,
-        [b'+' | b'-', h0, h1, b':', m0, m1] => matches!(
-            (digits(&[*h0, *h1]), digits(&[*m0, *m1])),
-            (Some(hours), Some(minutes)) if hours <= 23 && minutes <= 59
-        ),
-        _ => false,
-    }
+    let offset = match rest {
+        [] => UtcOffset::UTC,
+        [sign @ (b'+' | b'-'), h0, h1, b':', m0, m1] => {
+            let hours = i8::try_from(digits(&[*h0, *h1])?).ok()?;
+            let minutes = i8::try_from(digits(&[*m0, *m1])?).ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let sign = if *sign == b'-' { -1 } else { 1 };
+            UtcOffset::from_hms(sign * hours, sign * minutes, 0).ok()?
+        }
+        _ => return None,
+    };
+    let time = Time::from_hms_micro(
+        u8::try_from(hour).ok()?,
+        u8::try_from(minute).ok()?,
+        u8::try_from(second).ok()?,
+        microsecond,
+    )
+    .ok()?;
+    Some(date.with_time(time).assume_offset(offset))
 }
 
 /// ASCII digits as a number; `None` on any other byte. Callers pass at most four digits.

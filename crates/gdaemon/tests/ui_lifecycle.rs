@@ -45,15 +45,16 @@ const CUT_OFF: &str = "deactivate exceeded the stop deadline";
 
 /// Records how it was called beside itself, under the name of its first argument. Then it runs
 /// `<first argument>.body` if there is one. `npm run` goes on until `running` is gone. `pids`
-/// holds every process that says it started, and `leaders` those that lead a group.
+/// holds every process that says it started, and `leaders` those that lead a group. `leaders`
+/// comes last, so whoever finds a pid there finds the call recorded.
 const NPM: &str = r#"#!/bin/sh
 state=${0%/*}
-echo $$ >>"$state/leaders"
 echo $$ >>"$state/pids"
 env -0 >"$state/$1.env"
 pwd -P >"$state/$1.cwd"
 printf '%s\n' "$@" >"$state/$1.args"
 echo "$1" >>"$state/calls"
+echo $$ >>"$state/leaders"
 if [ -e "$state/$1.body" ]; then
     . "$state/$1.body"
 fi
@@ -1089,23 +1090,21 @@ struct Previous(Child);
 impl Previous {
     /// Start it in `folder` and name it in `ui.pid`.
     async fn start(fixture: &Fixture, folder: &str) -> Self {
-        let cwd = fixture.path(folder).canonicalize().expect("fixture folder");
+        let output = fixture.path("previous.out");
         let process = Command::new("sh")
-            .args(["-c", "read -r _; exit 0", "vite"])
-            .current_dir(&cwd)
+            .args(["-c", "echo ready; read -r _; exit 0", "vite"])
+            .current_dir(fixture.path(folder))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(File::create(&output).expect("create the shell's output"))
             .stderr(Stdio::null())
             .spawn()
             .expect("sh starts");
         let pid = process.id();
         let previous = Self(process);
-        reached("the previous Vite identity is visible", || {
-            let observed_cwd = table::cwd(pid).and_then(|path| path.canonicalize().ok());
-            table::is_alive(pid)
-                && table::start_time(pid).is_some()
-                && table::cmdline(pid).is_some_and(|args| args.iter().any(|arg| arg == "vite"))
-                && observed_cwd.as_ref() == Some(&cwd)
+        // macOS `sh` replaces itself with the real shell, and reading its arguments fails
+        // meanwhile. Only the real shell prints this line.
+        reached("the previous server's shell runs", || {
+            std::fs::read(&output).is_ok_and(|text| text == b"ready\n")
         })
         .await;
         let started_at = table::start_time(pid).expect("the prior fixture still has a start time");
@@ -1168,13 +1167,13 @@ async fn previous_server_is_looked_for_without_the_configured_folder() {
         daemon.activate().await;
         fixture.started().await;
         let elsewhere = fixture.path("elsewhere").canonicalize().expect("elsewhere");
-        let started_there = fixture.npm.lines("run.cwd") == [elsewhere.display().to_string()];
-        seen.push((folder, previous.has_ended(), started_there));
+        assert_eq!(
+            fixture.npm.lines("run.cwd"),
+            [elsewhere.display().to_string()]
+        );
+        seen.push((folder, previous.has_ended()));
         daemon.deactivate().await;
     }
 
-    assert_eq!(
-        seen,
-        [("checkout/web", true, true), ("elsewhere", false, true)]
-    );
+    assert_eq!(seen, [("checkout/web", true), ("elsewhere", false)]);
 }

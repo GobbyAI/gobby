@@ -3,9 +3,11 @@
 //! Every transcript byte arrives through [`TranscriptEvidenceReads`], which opens the
 //! authorized transcript of one session by identity. No caller hands this module a path.
 
+use std::fmt::Write as _;
 use std::io::{Read, Seek};
 
 pub mod command_equivalence;
+pub mod latest_turn;
 pub mod launchers;
 pub mod notice;
 pub mod outcomes;
@@ -15,6 +17,14 @@ pub mod receipt;
 pub mod snapshot_cache;
 pub mod snapshots;
 pub mod tool_errors;
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut encoded, "{byte:02x}").expect("writing to String is infallible");
+    }
+    encoded
+}
 
 /// The transcript one rule evaluation may read: its session and that session's transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]

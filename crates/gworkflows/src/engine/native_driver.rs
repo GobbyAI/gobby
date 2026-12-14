@@ -26,8 +26,8 @@ use super::eval_context::{ProjectRecord, RuleConfig};
 use super::lifecycle::tool_identity;
 pub use super::pass::PassMode;
 use super::pass::{
-    AllowEvaluation, BlockGate, GATE_HEADER, HelperContext, HelperHost, LoopScope, Outcome,
-    PassDriver, PassInput, PassOutcome,
+    AllowEvaluation, BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope,
+    Outcome, PassDriver, PassInput, PassOutcome,
 };
 use super::tool_class::ToolClassPolicy;
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
@@ -60,6 +60,9 @@ pub struct LifecycleContext<'a> {
     pub deadline: Instant,
     /// Driver-set from the original input; the post-rewrite recheck never carries it.
     pub base_merge_write: bool,
+    /// Driver-set from the original input; the post-rewrite replay keeps it only when the
+    /// rewrite put the command launcher before that command and changed nothing else.
+    pub base_merge_git_step: bool,
     pub config: RuleConfig,
 }
 
@@ -67,6 +70,11 @@ pub struct LifecycleContext<'a> {
 pub trait PassRunner: Send {
     /// Read a merge HEAD from the admitted checkout for passive commit observation.
     fn authored_merge_head(&mut self, _cwd: &Path) -> Option<String> {
+        None
+    }
+
+    /// Lend the delivery's checkout helpers to the step check.
+    fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
         None
     }
 
@@ -270,11 +278,11 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             &mut node_checkout,
         );
         let prepared = prepare_event(&mut checkout, event, session_id, can_rewrite_input)?;
-        let base_merge_write = if let (Some(session_id), PassProject::Project(project_id)) =
-            (session_id, project)
+        let (mut base_merge_write, mut base_merge_git_step) = (false, false);
+        if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
             && loaded
         {
-            base_merge::conflicted_write(
+            base_merge_write = base_merge::conflicted_write(
                 &self.store,
                 &mut checkout,
                 &prepared,
@@ -283,10 +291,19 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 deadline,
             )
             .await
-            .is_some()
-        } else {
-            false
-        };
+            .is_some();
+            base_merge_git_step = base_merge::git_step(
+                &self.store,
+                &mut checkout,
+                &prepared,
+                &event.data,
+                session_id,
+                project_id,
+                deadline,
+            )
+            .await
+            .is_some();
+        }
         let config = (self.rule_config)();
         let context = LifecycleContext {
             event: &prepared,
@@ -298,6 +315,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             is_spawned_agent,
             deadline,
             base_merge_write,
+            base_merge_git_step,
             config,
         };
         let mut runner = Runner {
@@ -466,6 +484,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         // Prove the second parent of the commit actually read, even if HEAD moves.
         checkout_revision(&mut self.checkout, cwd, &format!("{head}^2"), self.deadline)?;
         Some(head)
+    }
+
+    fn checkout(&mut self) -> Option<&mut dyn CheckoutHelpers> {
+        Some(&mut self.checkout)
     }
 
     fn project(&mut self) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {

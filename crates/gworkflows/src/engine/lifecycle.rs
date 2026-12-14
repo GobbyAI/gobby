@@ -32,11 +32,12 @@ use super::driver::{DriverError, DriverOutcome, PassProject};
 use super::eval_context;
 use super::native_driver::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use super::observers::{ObservationKind, ObserverResult, Observers};
-use super::pass::{DeferredProxyHook, Outcome};
+use super::pass::{CheckoutHelpers, DeferredProxyHook, Outcome};
 use super::tool_class::ToolClassPolicy;
 pub use current_step::HubActiveStepRead;
 pub(super) use current_step::read_error;
-pub(super) use recovery::{gobby_proxy_suffix, is_gobby_call_tool, tool_identity};
+pub use recovery::tool_identity;
+pub(super) use recovery::{gobby_proxy_suffix, is_gobby_call_tool};
 use response::Assembly;
 use rewrite::{Recheck, Rewrite};
 use state::State;
@@ -122,9 +123,11 @@ pub trait ToolEnforcement: Send + Sync {
         input: EnforcementInput<'a>,
         base_merge_write: bool,
     ) -> BoxFut<'a, Result<Option<EnforcementDenial>, DriverError>>;
+    /// `checkout` answers the checkout helpers that a before-call handler's `when` names.
     fn step<'a>(
         &'a self,
         input: EnforcementInput<'a>,
+        checkout: Option<&'a mut dyn CheckoutHelpers>,
     ) -> BoxFut<'a, Result<StepVerdict, DriverError>>;
 }
 
@@ -292,7 +295,7 @@ impl NativeLifecycle {
             let denied = match agent {
                 Some(denial) => Some(denial),
                 None => {
-                    let verdict = self.enforcement.step(input).await?;
+                    let verdict = self.enforcement.step(input, pass.checkout()).await?;
                     state.absorb(verdict.changes);
                     verdict.denial
                 }
@@ -312,7 +315,7 @@ impl NativeLifecycle {
         }
 
         // core.py:697-702.
-        let facts = eval_context::facts(event.event_type, context.base_merge_write);
+        let facts = eval_context::facts(&context);
         let first = pass
             .evaluate(&rule_events, &data, &state.vars, &facts, PassMode::Full)
             .await?;

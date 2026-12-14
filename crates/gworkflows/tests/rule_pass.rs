@@ -10,6 +10,97 @@ mod rule_cases;
 use rule_cases::*;
 
 #[tokio::test]
+async fn deferred_proxy_hooks_preserve_selected_rule_and_effect_order() {
+    let first = row(
+        1,
+        "fixture-first",
+        10,
+        None,
+        json!({"event": "before_tool", "effects": [
+            {"type": "proxy_hook", "handler": "fixture-alpha", "tools": ["fixture-tool"]},
+            {"type": "proxy_hook", "handler": "fixture-other-tool", "tools": ["fixture-other"]},
+            {"type": "proxy_hook", "handler": "fixture-false", "when": "False"},
+            {"type": "proxy_hook", "handler": "fixture-beta", "when": "True"}
+        ]}),
+    );
+    let second = row(
+        2,
+        "fixture-second",
+        20,
+        None,
+        json!({"event": "before_tool", "effects": [
+            {"type": "proxy_hook", "handler": "fixture-gamma"}
+        ]}),
+    );
+    let first_body = RuleDefinitionBody::parse(first.definition.as_ref().unwrap()).unwrap();
+    let second_body = RuleDefinitionBody::parse(second.definition.as_ref().unwrap()).unwrap();
+    let expected = vec![
+        DeferredProxyHook {
+            rule_id: first.id,
+            rule_name: first.name.clone(),
+            effect: first_body.effects[0].clone(),
+        },
+        DeferredProxyHook {
+            rule_id: first.id,
+            rule_name: first.name.clone(),
+            effect: first_body.effects[3].clone(),
+        },
+        DeferredProxyHook {
+            rule_id: second.id,
+            rule_name: second.name.clone(),
+            effect: second_body.effects[0].clone(),
+        },
+    ];
+    let mut repo = Repository::new(vec![second, first]);
+    let input = PassInput {
+        data: Map::from_iter([("tool_name".into(), json!("fixture-tool"))]),
+        ..PassInput::default()
+    };
+    let result = subject().evaluate(&mut repo, &input).await.unwrap();
+    assert_eq!(result.proxy_hooks, expected);
+    assert!(result.response.modified_input.is_none());
+    assert!(result.eager_changes.is_empty());
+}
+
+#[tokio::test]
+async fn deferred_proxy_hooks_keep_block_siblings_and_skip_later_rules() {
+    let blocking = row(
+        1,
+        "fixture-blocking",
+        10,
+        None,
+        json!({"event": "before_tool", "effects": [
+            {"type": "block", "reason": "Fixture denial"},
+            {"type": "proxy_hook", "handler": "fixture-sibling"}
+        ]}),
+    );
+    let body = RuleDefinitionBody::parse(blocking.definition.as_ref().unwrap()).unwrap();
+    let expected = DeferredProxyHook {
+        rule_id: blocking.id,
+        rule_name: blocking.name.clone(),
+        effect: body.effects[1].clone(),
+    };
+    let mut repo = Repository::new(vec![
+        blocking,
+        row(
+            2,
+            "fixture-later",
+            20,
+            None,
+            json!({"event": "before_tool", "effects": [
+                {"type": "proxy_hook", "handler": "fixture-suppressed"}
+            ]}),
+        ),
+    ]);
+    let result = subject()
+        .evaluate(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, Outcome::Block);
+    assert_eq!(result.proxy_hooks, vec![expected]);
+}
+
+#[tokio::test]
 async fn cache_reloads_before_reuse_and_counts_bad_rows() {
     let mut driver = subject();
     let mut valid = block("Sample {{ label }}");

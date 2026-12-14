@@ -228,7 +228,7 @@ fn envelope(machine_id: &str, hook_type: Value) -> Value {
     })
 }
 
-fn hook_post(envelope_id: &str, body: &Value, bearer: Option<&str>) -> Request<Body> {
+pub(crate) fn hook_post(envelope_id: &str, body: &Value, bearer: Option<&str>) -> Request<Body> {
     let mut request = Request::post(HOOK_PATH)
         .body(Body::from(
             serde_json::to_vec(body).expect("envelope bytes"),
@@ -841,6 +841,8 @@ struct ScriptedAdapter {
     seen: Mutex<Vec<(Option<String>, Option<String>)>>,
     /// The `source_event_id` each delivery's adapter view carries, in run order.
     events: Mutex<Vec<Option<String>>>,
+    /// The session and machine of each delivery's verified agent, in run order.
+    agents: Mutex<Vec<Option<(String, String)>>>,
 }
 
 impl ScriptedAdapter {
@@ -850,6 +852,7 @@ impl ScriptedAdapter {
             script: Mutex::new(steps.into_iter().collect()),
             seen: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
+            agents: Mutex::new(Vec::new()),
         })
     }
 
@@ -889,6 +892,10 @@ impl AdapterExecution for ScriptedAdapter {
             .and_then(Value::as_str)
             .map(str::to_owned);
         self.events.lock().expect("the source events").push(event);
+        let agent = delivery
+            .verified_agent
+            .map(|claims| (claims.session_id, claims.machine_id));
+        self.agents.lock().expect("the agents").push(agent);
         self.seen
             .lock()
             .expect("the deliveries")
@@ -1002,6 +1009,39 @@ async fn adapter_retry_classes_answer_retry() {
     rows.finish();
 }
 
+/// A rule pass that runs out of time answers the adapter timeout's retry and releases the
+/// claim, so the same envelope runs again (hooks.py:757-826).
+#[tokio::test]
+async fn a_rule_evaluation_timeout_answers_retry_and_releases_the_claim() {
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let timed_out = || {
+        Step::Fail(AdapterExecutionError::EvaluationTimedOut {
+            message: "synthetic rule timeout".into(),
+        })
+    };
+    let adapter = ScriptedAdapter::new([timed_out(), timed_out()]);
+    let door = scripted_door(&home.path, Arc::clone(&adapter), json!({}));
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = envelope(HUB_MACHINE_ID, json!("Stop"));
+    let mut rows = Rows::default();
+    for (name, calls) in [("first", 1), ("redelivered", 2)] {
+        let response = door
+            .handle(
+                hook_post("n-1767225600000-fixture-rule-timeout", &body, None),
+                peer,
+                false,
+            )
+            .await;
+        rows.check(
+            name,
+            with_calls(&retry["adapter_timeout"], calls),
+            observe_with_calls(response, &adapter).await,
+        );
+    }
+    rows.finish();
+}
+
 /// Writes a processed STOP marker whose hold was recorded `age` ago.
 fn stop_marker(home: &Home, envelope_id: &str, age: time::Duration) {
     let processed_at = (time::OffsetDateTime::now_utc() - age)
@@ -1071,20 +1111,18 @@ const SESSION_HEADER: &str = "x-gobby-session-id";
 /// A hook post that names its platform session, so the door admits it per session. It carries
 /// what ghook sends for a bound caller: the session's own token as the bearer, the session it
 /// names and its project.
-fn session_post(envelope_id: &str, body: &Value, session: &str) -> Request<Body> {
+pub(crate) fn session_post(envelope_id: &str, body: &Value, session: &str) -> Request<Body> {
+    minted_post(envelope_id, body, session, HUB_MACHINE_ID)
+}
+
+/// A [`session_post`] whose token was minted on `machine`.
+fn minted_post(envelope_id: &str, body: &Value, session: &str, machine: &str) -> Request<Body> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("a clock after the epoch")
         .as_secs();
     let now = i64::try_from(now).expect("seconds that fit an i64");
-    let token = mint_session_token(
-        &*SIGNING_KEY,
-        session,
-        PROJECT_ID,
-        HUB_MACHINE_ID,
-        now,
-        3600,
-    );
+    let token = mint_session_token(&*SIGNING_KEY, session, PROJECT_ID, machine, now, 3600);
     let mut request = hook_post(envelope_id, body, Some(&token));
     let headers = request.headers_mut();
     headers.insert(
@@ -1156,6 +1194,87 @@ async fn forced_native_admission_runs_adapter() {
         vec![(Some(envelope_id.to_owned()), Some(session.to_owned()))],
         "the adapter receives the admitted envelope id and platform session"
     );
+}
+
+/// Only a verified agent token names the delivery's agent. The payload names another session
+/// in every case, and neither it, break-glass nor an API key supplies one.
+#[tokio::test]
+async fn a_delivery_carries_only_the_agent_its_token_proves() {
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let adapter = ScriptedAdapter::new([]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 5.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let session = "synthetic-agent-session";
+    let body = |machine: &str| {
+        let mut body = envelope(machine, json!("Notification"));
+        body["input_data"]["session_id"] = json!("synthetic-payload-session");
+        body
+    };
+    for request in [
+        session_post(
+            "n-1767225600000-agent-token",
+            &body(HUB_MACHINE_ID),
+            session,
+        ),
+        hook_post("n-1767225600000-agent-none", &body(HUB_MACHINE_ID), None),
+        hook_post(
+            "n-1767225600000-agent-key",
+            &body(REMOTE_MACHINE_ID),
+            Some(&known_key()),
+        ),
+    ] {
+        let response = door.handle(request, peer, false).await;
+        assert_eq!(response.status(), 200);
+    }
+    assert_eq!(
+        *adapter.agents.lock().expect("the agents"),
+        [
+            Some((session.to_owned(), HUB_MACHINE_ID.to_owned())),
+            None,
+            None
+        ]
+    );
+}
+
+/// A token minted on another machine is refused before the claim and the adapter, whichever
+/// machine the envelope names.
+#[tokio::test]
+async fn a_token_minted_on_another_machine_is_refused() {
+    let refused = with_calls(&corpus_rows("execute_markers")["machine_mismatch"], 0);
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let adapter = ScriptedAdapter::new([]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 5.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let mut rows = Rows::default();
+    // The node's own name goes first: an adapter call is counted from the first one on.
+    for (name, machine) in [
+        ("names_its_node", REMOTE_MACHINE_ID),
+        ("names_the_hub", HUB_MACHINE_ID),
+    ] {
+        let envelope_id = format!("n-1767225600000-minted-{name}");
+        let body = envelope(machine, json!("Notification"));
+        let request = minted_post(
+            &envelope_id,
+            &body,
+            "synthetic-node-session",
+            REMOTE_MACHINE_ID,
+        );
+        let response = door.handle(request, peer, false).await;
+        let mut got = observe_with_calls(response, &adapter).await;
+        got["claimed"] = json!(home.marker_path(&envelope_id).exists());
+        let mut want = refused.clone();
+        want["claimed"] = json!(false);
+        rows.check(name, want, got);
+    }
+    rows.finish();
 }
 
 /// A worker that outlives its request keeps the envelope lease past the lease TTL, then one
