@@ -6,10 +6,21 @@ use gobby_core::route_family::BoxFut;
 use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
 use serde_json::Value;
 
+use crate::adapters::degradation::ContextError;
+use crate::handlers::agent::grok_pending::{paging::PreparedFlush, state::PendingState};
 use crate::seams::{GrokPendingContext, HandlerError, PendingContextError};
 
 #[cfg(test)]
 mod tests;
+
+/// Prepare queued context for an allowed Grok tool response after session materialization.
+pub fn prepare_deferred_grok_pretool_flush(
+    _event: &HookEvent,
+    _response: &HookResponse,
+    _state: &mut PendingState,
+) -> Result<Option<PreparedFlush>, ContextError> {
+    Ok(None)
+}
 
 /// Owner operations for deferred activation; the admitted manager retains authority.
 pub trait DeferredMaterialization: Send + Sync {
