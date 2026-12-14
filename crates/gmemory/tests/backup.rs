@@ -16,16 +16,16 @@ use serde_json::{Value, json};
 
 use super::{MEMORY, PROJECT, context, database, execute, get, pool};
 
-struct BackupFile(PathBuf);
+pub(super) struct BackupFile(PathBuf);
 
 impl BackupFile {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let directory = std::env::temp_dir().join(format!("memory-backup-{}", new_run_suffix()));
         fs::create_dir(&directory).unwrap();
         Self(directory)
     }
 
-    fn path(&self) -> PathBuf {
+    pub(super) fn path(&self) -> PathBuf {
         self.0.join("memories.jsonl")
     }
 }

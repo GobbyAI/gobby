@@ -582,12 +582,18 @@ async fn restore_fixture_cannot_use_the_production_family() {
     );
 }
 
-#[tokio::test]
-async fn python_create_and_native_restore_share_lock_order() {
-    let db = Arc::new(database(true).await);
+fn python_create_fixture() -> (String, String) {
     let fixture: Value = serde_json::from_str(CREATE).unwrap();
-    let python_id = fixture["response"]["body"]["id"].as_str().unwrap();
-    let python_content = fixture["request"]["body"]["content"].as_str().unwrap();
+    let id = fixture["response"]["body"]["id"].as_str().unwrap();
+    let content = fixture["request"]["body"]["content"].as_str().unwrap();
+    (id.to_owned(), content.to_owned())
+}
+
+async fn overlap_python_create_and_restore<T: Send + 'static>(
+    db: &Arc<RunDatabase>,
+    python_content: &str,
+    restore: impl Future<Output = T> + Send + 'static,
+) -> (String, T) {
     let (client, connection) = tokio_postgres::connect(db.url(), tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -597,7 +603,7 @@ async fn python_create_and_native_restore_share_lock_order() {
         .await
         .unwrap();
 
-    let python_db = Arc::clone(&db);
+    let python_db = Arc::clone(db);
     let content = python_content.to_owned();
     let python = tokio::task::spawn_blocking(move || {
         python_create(python_db.url().to_owned(), content, MEMORY.into())
@@ -610,17 +616,7 @@ async fn python_create_and_native_restore_share_lock_order() {
     })
     .await;
 
-    let family = MemoryFamily::record_fixture();
-    RouteFamily::<()>::start(&family, &context(pool(db.url())))
-        .await
-        .unwrap();
-    // Python processes a normal create plus its superseded ID. Restore receives
-    // both IDs in reverse UUID order while Python is first in the lock queue.
-    let records = [
-        newer_backup_record(MEMORY, "restored superseded memory"),
-        newer_backup_record(python_id, "restored newly created memory"),
-    ];
-    let native = tokio::spawn(async move { family.restore_upsert_fixture(&records).await });
+    let native = tokio::spawn(restore);
     let writers_waiting = tokio::time::timeout(WRITE_BUDGET, async {
         while projection_waiters(&client).await != 2 && !native.is_finished() {
             tokio::task::yield_now().await;
@@ -643,36 +639,90 @@ async fn python_create_and_native_restore_share_lock_order() {
             .await
             .expect("overlapping Python and Rust writers must both finish");
     assert_eq!(
-        python.unwrap(),
-        python_id,
-        "Python create reached the real store"
-    );
-    assert_eq!(
         python_waiting.unwrap(),
         1,
         "Python waited on the shared fence"
-    );
-    assert_eq!(
-        native.unwrap(),
-        Ok(2),
-        "restore must commit both newer rows"
     );
     assert_eq!(
         writers_waiting.unwrap(),
         2,
         "both writers waited on the same fence"
     );
+    (python.unwrap(), native.unwrap())
+}
+
+#[tokio::test]
+async fn python_create_and_native_restore_share_lock_order() {
+    let db = Arc::new(database(true).await);
+    let (python_id, python_content) = python_create_fixture();
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    // Python processes a normal create plus its superseded ID. Restore receives
+    // both IDs in reverse UUID order while Python is first in the lock queue.
+    let records = [
+        newer_backup_record(MEMORY, "restored superseded memory"),
+        newer_backup_record(&python_id, "restored newly created memory"),
+    ];
+    let (created, native) = overlap_python_create_and_restore(&db, &python_content, async move {
+        family.restore_upsert_fixture(&records).await
+    })
+    .await;
+    assert_eq!(created, python_id, "Python create reached the real store");
+    assert_eq!(native, Ok(2), "restore must commit both newer rows");
 
     let rows = memory_rows(&db).await;
     for (id, content) in [
         (MEMORY, "restored superseded memory"),
-        (python_id, "restored newly created memory"),
+        (python_id.as_str(), "restored newly created memory"),
     ] {
         let row = rows.iter().find(|row| row["id"] == id).unwrap();
         assert_eq!(row["content"], content);
         assert_eq!(row["rationale"], "native restore won");
         assert!(row["deleted_at"].is_null());
     }
+}
+
+#[tokio::test]
+async fn restore_after_newer_python_writer_preserves_latest() {
+    let db = Arc::new(database(true).await);
+    let (python_id, python_content) = python_create_fixture();
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+
+    // This ID is absent at the native pre-read and created by Python ahead of
+    // the native writer on the fence. The other ID has a winning backup record.
+    let mut stale = newer_backup_record(&python_id, "stale backup content");
+    stale["created_at"] = json!("2000-01-01T00:00:00Z");
+    stale["updated_at"] = json!("2000-01-01T00:00:00Z");
+    let winning = newer_backup_record(MEMORY, "restored superseded memory");
+    let backup = super::backup::BackupFile::new();
+    let path = backup.path();
+    std::fs::write(&path, format!("{winning}\n{stale}\n")).unwrap();
+
+    let (created, native) = overlap_python_create_and_restore(&db, &python_content, async move {
+        family.restore_file_fixture(&path).await
+    })
+    .await;
+    assert_eq!(created, python_id);
+    assert_eq!(
+        native,
+        Ok(2),
+        "restore counts the row that lost after pre-read"
+    );
+
+    let rows = memory_rows(&db).await;
+    let kept = rows.iter().find(|row| row["id"] == python_id).unwrap();
+    assert_eq!(kept["content"], python_content);
+    assert!(kept["rationale"].is_null());
+    assert!(kept["deleted_at"].is_null());
+    let restored = rows.iter().find(|row| row["id"] == MEMORY).unwrap();
+    assert_eq!(restored["content"], "restored superseded memory");
+    assert_eq!(restored["rationale"], "native restore won");
+    assert!(restored["deleted_at"].is_null());
 }
 
 pub(super) struct ProjectionTransport {
