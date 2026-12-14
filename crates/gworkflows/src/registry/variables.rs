@@ -149,6 +149,16 @@ pub mod test_support {
         reply(update(pool, selector, body).await, selector)
     }
 
+    /// Exercise toggle before binding the HTTP route.
+    pub async fn toggle_variable(_pool: &Pool, _selector: &str) -> (u16, Value) {
+        (501, json!({"detail": "Variable toggle is unavailable"}))
+    }
+
+    /// Exercise soft delete before binding the HTTP route.
+    pub async fn delete_variable(_pool: &Pool, _selector: &str) -> (u16, Value) {
+        (501, json!({"detail": "Variable deletion is unavailable"}))
+    }
+
     /// Exercise template restore before binding the HTTP route.
     pub async fn restore_variable(
         pool: &Pool,
