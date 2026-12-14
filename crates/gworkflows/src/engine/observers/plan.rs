@@ -180,7 +180,7 @@ async fn resolve_plan_mode(
     }
 
     if event.source == SessionSource::Codex {
-        match latest_codex_collaboration_mode(reads, session.as_ref()).await {
+        match latest_codex_collaboration_mode(reads, session_id, session.as_ref()).await {
             Ok(Some(mode)) => {
                 apply_resolved_mode(&mut scratch, mode, false);
                 return scratch.finish();
@@ -212,6 +212,7 @@ async fn resolve_plan_mode(
 /// non-empty stored path (:277), whole and as stored. A missing or unreadable file is no mode.
 async fn latest_codex_collaboration_mode(
     reads: &dyn ObserverReads,
+    session_id: Uuid,
     session: Option<&SessionRow>,
 ) -> Result<Option<Mode>, ReadDeadline> {
     let Some(path) = session
@@ -220,7 +221,7 @@ async fn latest_codex_collaboration_mode(
     else {
         return Ok(None);
     };
-    let text = match reads.transcript(path, None).await {
+    let text = match reads.transcript(session_id, path, None).await {
         ObserverRead::Available(text) => text,
         ObserverRead::Missing | ObserverRead::Unavailable => return Ok(None),
         ObserverRead::Deadline => return Err(ReadDeadline),
