@@ -1068,7 +1068,10 @@ async fn python_and_native_variable_writers_share_lock_and_rows() -> Result<()> 
     );
     tokio::pin!(python, native);
     let both_waiting = async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            poll.tick().await;
             let waiters: i64 = observer
                 .query_one(
                     "SELECT count(*) FROM pg_locks waiting JOIN pg_locks held
@@ -1082,7 +1085,6 @@ async fn python_and_native_variable_writers_share_lock_and_rows() -> Result<()> 
             if waiters == 2 {
                 return Ok::<(), tokio_postgres::Error>(());
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     tokio::select! {
