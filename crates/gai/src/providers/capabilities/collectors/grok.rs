@@ -1,5 +1,6 @@
 //! Grok catalog facts from an injected ACP session and optional model cache.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -112,18 +113,15 @@ fn discovery_failure() -> CollectorFailure {
 fn session_models(session: &Value) -> Vec<CapabilityModel> {
     let entries = session
         .pointer("/models/availableModels")
-        .and_then(Value::as_array)
-        .filter(|entries| !entries.is_empty())
-        .or_else(|| {
-            session
-                .pointer("/_meta/modelState/availableModels")
-                .and_then(Value::as_array)
-        });
+        .filter(|value| is_truthy(value))
+        .or_else(|| session.pointer("/_meta/modelState/availableModels"))
+        .and_then(Value::as_array);
     entries
         .into_iter()
         .flatten()
         .filter_map(|raw| {
-            let id = present_string(raw, &["modelId", "id", "model"])?.trim();
+            let id = model_id(raw)?;
+            let id = id.trim();
             if id.is_empty() {
                 return None;
             }
@@ -135,6 +133,30 @@ fn session_models(session: &Value) -> Vec<CapabilityModel> {
             Some(model)
         })
         .collect()
+}
+
+fn model_id(raw: &Value) -> Option<Cow<'_, str>> {
+    let value = ["modelId", "id", "model"]
+        .into_iter()
+        .filter_map(|key| raw.get(key))
+        .find(|value| is_truthy(value))?;
+    match value {
+        Value::String(id) => Some(Cow::Borrowed(id)),
+        Value::Number(id) => Some(Cow::Owned(id.to_string())),
+        Value::Bool(true) => Some(Cow::Borrowed("True")),
+        _ => None,
+    }
+}
+
+fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64() != Some(0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
 }
 
 fn merge_cache<'a>(
