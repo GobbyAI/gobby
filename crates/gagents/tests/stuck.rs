@@ -93,3 +93,35 @@ fn in_flight_starts_without_completion_count_once_each() {
 
     assert_eq!(found.map(|found| found.call_count), Some(5));
 }
+
+/// The pattern five identical `Read` calls with the one argument `key` report, and the
+/// fingerprint the classifier gave that argument.
+fn reported_pattern(key: &str) -> (String, String) {
+    let oldest_first: Vec<_> = (0..5).map(|_| call("Read", json!({ key: "v" }))).collect();
+    let fingerprint = oldest_first[0].details["tool_args_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let found = tool_loop(&newest_first(oldest_first), 5).unwrap();
+    (found.tool_pattern, fingerprint)
+}
+
+#[test]
+fn arg_keys_print_as_python_repr_escapes_them() {
+    for (key, repr) in [
+        ("it's", r#""it's""#),
+        (r#"a"b"#, r#"'a"b'"#),
+        (r#"a'b"c"#, r#"'a\'b"c'"#),
+        (r"a\b", r"'a\\b'"),
+        ("a\nb", r"'a\nb'"),
+        ("a\u{1}b", r"'a\x01b'"),
+    ] {
+        let (pattern, fingerprint) = reported_pattern(key);
+
+        assert_eq!(
+            pattern,
+            format!("Read:[{repr}]:{fingerprint}"),
+            "key {key:?}"
+        );
+    }
+}

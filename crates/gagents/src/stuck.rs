@@ -25,7 +25,7 @@ pub struct ToolLoop {
 /// counts once: a completion pairs with a pending start of the same pattern, and an unpaired
 /// start or completion counts alone. Of the patterns whose count reaches `threshold`, the
 /// first inserted, oldest first, is the loop. The string arg keys print as Python's list
-/// repr, except for the non-ASCII escapes [`python_repr`] leaves out.
+/// repr, except for the non-ASCII escapes `python_repr` leaves out.
 pub fn tool_loop(events: &[ProgressEvent], threshold: u32) -> Option<ToolLoop> {
     if events.is_empty() {
         return None;
