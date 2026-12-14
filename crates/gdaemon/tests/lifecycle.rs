@@ -2745,14 +2745,25 @@ async fn failed_periodic_admission_releases_the_lease_and_spawns_no_worker() -> 
     .await
 }
 
-/// Appends `a` to `starts`, writes its PID to `ready`, then polls every 10 ms for `leave` and
-/// exits 1. It writes no intent, so its exit is a crash.
-const EXITS_WHEN_TOLD: &str = r#"import os,pathlib,time
-home=pathlib.Path(os.environ['GOBBY_HOME']); p=home/'starts'
-p.write_text((p.read_text() if p.exists() else '')+'a')
-(home/'ready').write_text(str(os.getpid()))
-while not (home/'leave').exists(): time.sleep(.01)
-raise SystemExit(1)
+/// Counts starts before importing the marked fixture, then crashes when the test releases it.
+const EXITS_WHEN_TOLD: &str = r#"import asyncio
+import os
+from pathlib import Path
+
+home = Path(os.environ['GOBBY_HOME'])
+with (home / 'starts').open('a') as starts:
+    starts.write('a')
+(home / 'fixture.json').write_text('{"exit_on_spawn_marker":true}')
+
+import recovery_worker as worker
+
+async def exit_when_released(_spawn):
+    while not (home / 'leave').exists():
+        await asyncio.sleep(worker.POLL_SECONDS)
+    os._exit(1)
+
+worker._exit_on_spawn_marker = exit_when_released
+worker.main()
 "#;
 
 /// A supervisor on an acquired lease, with the handles the lease lock wait tests read.
@@ -2762,12 +2773,12 @@ struct Supervised {
     observer: watch::Receiver<LeaseState>,
     application: String,
     supervisor: BackendSupervisor,
+    worker: WorkerOps,
     /// Every line the supervisor reports, a lease lock wait's included.
     lines: UnboundedReceiver<String>,
 }
 
-/// Builds a [`Supervised`] with a 100 ms heartbeat and a `TERM_GRACE` drain, applying `tune`
-/// last.
+/// Builds a [`Supervised`] with a 100 ms heartbeat and the native drain, applying `tune` last.
 async fn supervised(
     db: &TestDb,
     machine: &str,
@@ -2787,7 +2798,7 @@ async fn supervised(
     config
         .environment
         .insert("HOME".into(), home.path().as_os_str().to_owned());
-    config.drain_timeout = TERM_GRACE;
+    marked_worker_environment()?(&mut config);
     config.heartbeat_interval = Duration::from_millis(100);
     let (line_tx, lines) = tokio::sync::mpsc::unbounded_channel::<String>();
     config.reporter = Arc::new(move |line: &str| {
@@ -2795,13 +2806,15 @@ async fn supervised(
     });
     tune(&mut config);
     let supervisor =
-        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, RunnerMode::Python);
+        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, RunnerMode::Rust);
+    let worker = supervisor.worker_ops();
     Ok(Supervised {
         home,
         lease,
         observer,
         application,
         supervisor,
+        worker,
         lines,
     })
 }
@@ -2874,39 +2887,48 @@ async fn status_within(
         .is_ok_and(|seen| seen.is_ok())
 }
 
-/// Whether `path` is written within `bound`.
-async fn file_within(path: &Path, bound: Duration) -> bool {
-    timeout(bound, wait_for_file(path))
-        .await
-        .is_ok_and(|read| read.is_ok())
+async fn supervised_worker_pid(worker: &WorkerOps, home: &Path) -> Result<i32> {
+    timeout(Duration::from_secs(60), async {
+        while worker.current().is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("waiting for the marked worker attachment before the lock probe")?;
+    Ok(fs::read_to_string(home.join("fixture-booted"))?.parse()?)
+}
+
+async fn supervised_worker_sigterm(home: &Path, pid: i32) -> Result<()> {
+    let signals = wait_for_file(&home.join("sigterm.jsonl")).await?;
+    let received: serde_json::Value =
+        serde_json::from_str(signals.lines().next().context("missing SIGTERM record")?)?;
+    assert_eq!(received["pid"], pid);
+    Ok(())
 }
 
 #[tokio::test]
 async fn a_lease_lock_wait_in_the_pre_release_heartbeat_does_not_hold_the_worker_drain()
 -> Result<()> {
     database_case(async |db| {
-        let run = supervised(db, "drain-lock-wait-owner", IGNORE_TERM, |config| {
-            config.lease_lock_limit = Duration::from_secs(10);
-        })
+        let run = supervised(
+            db,
+            "drain-lock-wait-owner",
+            LINGERS_DURING_FIRST_DRAIN,
+            |config| config.lease_lock_limit = Duration::from_secs(10),
+        )
         .await?;
         let mut supervisor = run.supervisor;
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
-        let pid: i32 = wait_for_file(&run.home.path().join("ready"))
-            .await?
-            .parse()?;
+        let pid = supervised_worker_pid(&run.worker, run.home.path()).await?;
         let stopped_at = Instant::now();
         stop.send(true)?;
-        // The TERM marker shows the drain is running before the lock is taken.
-        wait_for_file(&run.home.path().join("term")).await?;
+        // The TERM record shows the drain is running before the lock is taken.
+        supervised_worker_sigterm(run.home.path(), pid).await?;
         let held = run.lease.lock_as("test lease holder").await;
 
-        let gone = gone_within(
-            pid,
-            Duration::from_secs(6).saturating_sub(stopped_at.elapsed()),
-        )
-        .await;
+        let gone = gone_within(pid, budget::ESCALATION.saturating_sub(stopped_at.elapsed())).await;
         assert!(
             gone,
             "the backend outlived its drain bound while a heartbeat waited on the lease lock"
@@ -2927,7 +2949,7 @@ async fn a_shutdown_while_a_heartbeat_waits_on_the_lease_lock_sends_term_at_once
         let mut run = supervised(
             db,
             "shutdown-lock-wait-owner",
-            IGNORE_TERM,
+            LINGERS_DURING_FIRST_DRAIN,
             long_lock_budget,
         )
         .await?;
@@ -2935,29 +2957,21 @@ async fn a_shutdown_while_a_heartbeat_waits_on_the_lease_lock_sends_term_at_once
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
-        let pid: i32 = wait_for_file(&run.home.path().join("ready"))
-            .await?
-            .parse()?;
+        let pid = supervised_worker_pid(&run.worker, run.home.path()).await?;
         let held = run.lease.lock_as("test lease holder").await;
         let held_at = Instant::now();
         wait_for_lock_wait(&mut run.lines).await?;
         let stopped_at = Instant::now();
         stop.send(true)?;
 
-        let term = file_within(&run.home.path().join("term"), Duration::from_secs(3)).await;
-        assert!(
-            term,
-            "no TERM reached the backend within 3 s of a stop sent during a lease lock wait"
-        );
-        let gone = gone_within(
-            pid,
-            (TERM_GRACE + Duration::from_secs(3)).saturating_sub(stopped_at.elapsed()),
+        timeout(
+            Duration::from_secs(3),
+            supervised_worker_sigterm(run.home.path(), pid),
         )
-        .await;
-        assert!(
-            gone,
-            "the backend outlived its drain bound while a heartbeat waited on the lease lock"
-        );
+        .await
+        .context(
+            "no TERM reached the backend within 3 s of a stop sent during a lease lock wait",
+        )??;
         let lost = lease_within(
             &mut run.observer,
             (HEARTBEAT_LOCK_LIMIT + Duration::from_secs(3)).saturating_sub(held_at.elapsed()),
@@ -2967,6 +2981,11 @@ async fn a_shutdown_while_a_heartbeat_waits_on_the_lease_lock_sends_term_at_once
         assert!(
             lost,
             "the lease watch did not read Lost at the heartbeat's own lock bound"
+        );
+        let gone = gone_within(pid, budget::ESCALATION.saturating_sub(stopped_at.elapsed())).await;
+        assert!(
+            gone,
+            "the backend outlived its drain bound while a heartbeat waited on the lease lock"
         );
         drop(held);
         assert_eq!(
@@ -2993,7 +3012,7 @@ async fn a_worker_exit_is_seen_while_a_heartbeat_waits_on_the_lease_lock() -> Re
         let (_stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
-        wait_for_file(&run.home.path().join("ready")).await?;
+        supervised_worker_pid(&run.worker, run.home.path()).await?;
         let held = run.lease.lock_as("test lease holder").await;
         let held_at = Instant::now();
         wait_for_lock_wait(&mut run.lines).await?;
@@ -3036,7 +3055,7 @@ async fn a_worker_exit_is_seen_while_a_heartbeat_waits_on_the_lease_lock() -> Re
 #[tokio::test]
 async fn a_lease_is_published_lost_before_its_release_waits_on_the_lease_lock() -> Result<()> {
     database_case(async |db| {
-        let mut run = supervised(db, "release-wait-owner", READY_UNTIL_EOF, |config| {
+        let mut run = supervised(db, "release-wait-owner", IDLE_MARKED_WORKER, |config| {
             config.lease_lock_limit = Duration::from_secs(30);
             // No heartbeat is due again once the first has run, so none can be the publisher.
             config.heartbeat_interval = Duration::from_secs(3600);
@@ -3047,7 +3066,7 @@ async fn a_lease_is_published_lost_before_its_release_waits_on_the_lease_lock() 
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
-        wait_for_file(&run.home.path().join("ready")).await?;
+        supervised_worker_pid(&run.worker, run.home.path()).await?;
         let held = run.lease.lock_as("test lease holder").await;
         ensure!(
             *run.observer.borrow() == LeaseState::Active,
@@ -3106,7 +3125,7 @@ async fn a_heartbeat_queued_on_the_lease_lock_is_polled_through_a_pending_marker
         let (_stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
-        wait_for_file(&run.home.path().join("ready")).await?;
+        supervised_worker_pid(&run.worker, run.home.path()).await?;
         let held = run.lease.lock_as("test lease holder").await;
         wait_for_lock_wait(&mut run.lines).await?;
         hold.send(true)?;
@@ -3166,14 +3185,20 @@ async fn a_heartbeat_queued_on_the_lease_lock_is_polled_through_a_pending_marker
 async fn a_heartbeat_queued_on_the_lease_lock_is_polled_through_a_pending_marker_read_after_a_shutdown_drain()
 -> Result<()> {
     database_case(async |db| {
-        let mut run = supervised(db, "drain-read-owner", IGNORE_TERM, long_lock_budget).await?;
+        let mut run = supervised(
+            db,
+            "drain-read-owner",
+            "import stop_worker\nstop_worker.main()",
+            long_lock_budget,
+        )
+        .await?;
         let (hold, parked, exit_hold) = exit_read_hold();
         run.supervisor.hold_exit_reads(exit_hold);
         let mut supervisor = run.supervisor;
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
-        wait_for_file(&run.home.path().join("ready")).await?;
+        supervised_worker_pid(&run.worker, run.home.path()).await?;
         let held = run.lease.lock_as("test lease holder").await;
         wait_for_lock_wait(&mut run.lines).await?;
         hold.send(true)?;
@@ -3212,9 +3237,7 @@ async fn a_lease_lock_held_for_four_seconds_costs_no_lifetime() -> Result<()> {
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
-        let pid: i32 = wait_for_file(&run.home.path().join("ready"))
-            .await?
-            .parse()?;
+        let pid = supervised_worker_pid(&run.worker, run.home.path()).await?;
         run.observer.borrow_and_update();
         let held = run.lease.lock_as("test lease holder").await;
         let held_at = Instant::now();
