@@ -23,6 +23,7 @@ use crate::processor_transcripts::{
     Completion, PassOutcome, Progress, Registration, TurnLock, blocking, run_pass,
 };
 use crate::processor_usage::store_counts;
+use crate::transcript_mirror::TranscriptMirror;
 use crate::transcript_processing::ModelWindows;
 use crate::transcript_service::MISSING_TRANSCRIPT_PATH;
 use crate::transcripts::message_stats::MessageStats;
@@ -99,6 +100,20 @@ pub enum ProcessorEvent {
     },
     /// A `token_event` or `session_usage_updated` frame whose rows are committed.
     Usage(Value),
+    /// One rendered message for the attached session's speech feed, after its mirror.
+    /// `complete` is false for the open group. A failed feed never stops the
+    /// `SessionMessage` that follows it.
+    Speech {
+        session_id: Uuid,
+        message: Value,
+        complete: bool,
+    },
+    /// The `session_message` broadcast of one rendered message, after its `Speech`.
+    SessionMessage {
+        session_id: Uuid,
+        message: Value,
+        complete: bool,
+    },
 }
 
 /// Where a pass stores the stats and usage it reads.
@@ -138,6 +153,11 @@ pub trait ProcessorHost: Send + Sync {
     fn transcript_roots(&self) -> Vec<PathBuf>;
     fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>>;
     fn observe(&self, event: ProcessorEvent) -> BoxFut<'_, Result<(), DomainError>>;
+    /// The transcript mirror's owner. None is Python's processor without a communications
+    /// manager: no mirror, retry, floor or delivery lookup, while speech and broadcast run.
+    fn transcript_mirror(&self) -> Option<&dyn TranscriptMirror> {
+        None
+    }
     fn now(&self) -> Duration;
     fn sleep(&self, delay: Duration) -> BoxFut<'_, ()>;
 }
