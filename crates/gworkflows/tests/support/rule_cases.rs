@@ -331,7 +331,7 @@ impl RulePass for EngineRulePass {
         };
         let result = self
             .driver
-            .evaluate(&source, &pass_input, &mut reads)
+            .evaluate(&source, &pass_input, &mut reads, None, None)
             .await
             .map_err(pass_error)?;
         Ok(PassResult {

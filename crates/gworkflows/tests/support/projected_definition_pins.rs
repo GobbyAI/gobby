@@ -120,7 +120,7 @@ async fn evaluate(
         can_rewrite_input: false,
     };
     let outcome = driver
-        .evaluate(&Rows(vec![rule]), &input, &mut reads)
+        .evaluate(&Rows(vec![rule]), &input, &mut reads, None, None)
         .await
         .expect("projection rule pass completes");
     assert!(host.0.into_inner().unwrap().is_empty());

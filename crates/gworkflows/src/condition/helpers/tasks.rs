@@ -6,6 +6,19 @@ use crate::condition::value::{Value, str_value, truthy};
 use crate::condition::{Args, HelperError};
 use crate::normalize::pyre::py_strip;
 
+/// Whether the rule pass dispatches this helper through its task reader.
+pub fn is_task_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "all_tasks_have_label"
+            | "task_has_no_commits"
+            | "task_label_update_allowed"
+            | "task_needs_human_review"
+            | "task_state_in"
+            | "task_type_in"
+    )
+}
+
 /// Dispatch a task rule helper, or return `None` for names outside this family.
 pub async fn call_task_helper(
     queries: &mut (impl TaskQueries + ?Sized),
