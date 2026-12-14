@@ -91,6 +91,10 @@ use routed::{RoutedActivation, routed_backend_command};
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
 
+// The native owner can be enabled once every bundled kind, including skills, is ready.
+#[cfg(unix)]
+const NATIVE_BUNDLED_CONTENT: bool = false;
+
 /// How often the configuration poller reads the active configuration.
 #[cfg(unix)]
 const CONFIG_POLL: Duration = Duration::from_secs(5);
@@ -414,9 +418,15 @@ where
             form,
         );
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
+            .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
+        if let Some(port) = composer_release.clone() {
+            extensions.insert(port);
+        }
         let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
+            composer_release,
             worker_ops: supervisor.worker_ops(),
         })?;
         let policy = mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch()));
@@ -440,6 +450,21 @@ where
             ),
         ));
         extensions.insert(tools);
+        extensions.insert(crate::front_door::sessions::status_worker(
+            supervisor.exchange_watch(),
+        ));
+        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
+            Arc::clone(&pool),
+            home.to_owned(),
+        ));
+        extensions.insert(
+            crate::front_door::hook_execution::session_codex_observations(
+                std::env::home_dir().as_deref(),
+            ),
+        );
+        extensions.insert(crate::front_door::hook_execution::claude_projects_root(
+            std::env::home_dir().as_deref(),
+        ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
@@ -461,6 +486,10 @@ where
             &pool,
         );
         supervisor = wired;
+        if NATIVE_BUNDLED_CONTENT && form == StartForm::Worker && runner == RunnerMode::Rust {
+            supervisor =
+                supervisor.with_native_templates(native_templates::worker_template_publisher(&pool));
+        }
         if let Some(ports) = ports {
             extensions.insert(ports);
         }
@@ -607,7 +636,7 @@ where
             async move { native_ws.retire_on_backend_change(backend).await }
         });
         if let Ok(started) = started.as_ref() {
-            supervisor = supervisor.with_native_families(&started.activation);
+            supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
         }
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
@@ -948,6 +977,8 @@ mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
 mod entry;
+#[cfg(unix)]
+mod native_templates;
 #[cfg(unix)]
 mod owned;
 #[cfg(unix)]

@@ -1,0 +1,86 @@
+//! The transcript mirror effects the message processor calls. Dormant: an owner binds
+//! the seam later; until then [`Unbound`] answers every call with
+//! [`MirrorError::SeamUnavailable`].
+//!
+//! Each op keeps Python's call shape: `CommunicationsManager.mirror_session_message`,
+//! `retry_transcript_deliveries` and `transcript_mirror_start_offset`
+//! (communications/manager.py:256-261,339-363), and `hold_transcript_message`
+//! (communications/transcript_order.py:18).
+
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value};
+
+/// Why a mirror effect or observation did not happen.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MirrorError {
+    /// No owner is bound to the seam.
+    #[error("transcript mirror seam unavailable")]
+    SeamUnavailable,
+    /// The bound owner refused or failed the effect; the text carries no transcript content.
+    #[error("transcript mirror failed: {0}")]
+    Failed(String),
+}
+
+/// A mirror effect or observation.
+pub type Effect<'a, T> = BoxFut<'a, Result<T, MirrorError>>;
+
+/// The mirror owner's effects, in Python's call shape. A replayed delivery is a no-op.
+pub trait TranscriptMirror: Send + Sync {
+    fn mirror_session_message<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+        content: &'a str,
+        metadata: Option<&'a Map<String, Value>>,
+    ) -> Effect<'a, ()>;
+
+    fn retry_transcript_deliveries<'a>(&'a self, session_id: &'a str) -> Effect<'a, ()>;
+
+    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64>;
+
+    fn hold_transcript_message<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+        content: &'a str,
+        metadata: &'a Map<String, Value>,
+    ) -> Effect<'a, ()>;
+}
+
+/// The seam before an owner binds it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Unbound;
+
+pub(crate) fn unavailable<'a, T: Send + 'a>() -> Effect<'a, T> {
+    Box::pin(async { Err(MirrorError::SeamUnavailable) })
+}
+
+impl TranscriptMirror for Unbound {
+    fn mirror_session_message<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _message_id: &'a str,
+        _content: &'a str,
+        _metadata: Option<&'a Map<String, Value>>,
+    ) -> Effect<'a, ()> {
+        unavailable()
+    }
+
+    fn retry_transcript_deliveries<'a>(&'a self, _session_id: &'a str) -> Effect<'a, ()> {
+        unavailable()
+    }
+
+    fn transcript_mirror_start_offset<'a>(&'a self, _session_id: &'a str) -> Effect<'a, u64> {
+        unavailable()
+    }
+
+    fn hold_transcript_message<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _message_id: &'a str,
+        _content: &'a str,
+        _metadata: &'a Map<String, Value>,
+    ) -> Effect<'a, ()> {
+        unavailable()
+    }
+}

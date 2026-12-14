@@ -58,12 +58,15 @@ impl ToolFamily for Family {
     }
 }
 
-/// The task read fragments `production_families` composes first, in listing order.
+/// The task fragments `production_families` composes first, in listing order.
 fn task_fragments() -> Vec<(String, Vec<String>)> {
-    let expected: [(&str, &[&str]); 9] = [
+    let expected: [(&str, &[&str]); 12] = [
+        ("gobby-tasks", &["create_task"]),
         ("gobby-tasks", &["get_task", "list_tasks"]),
+        ("gobby-tasks", &["delete_task"]),
         ("gobby-tasks", &["get_session_tasks", "get_task_sessions"]),
         ("gobby-tasks", &["search_tasks"]),
+        ("gobby-tasks", &["add_dependency", "remove_dependency"]),
         (
             "gobby-tasks",
             &["get_dependency_tree", "check_dependency_cycles"],
@@ -109,7 +112,24 @@ const SESSION_READS: [&str; 7] = [
     "query_readonly",
 ];
 
-/// The session read fragments `production_families` composes after the task reads.
+/// The session write, handoff, control, message and transcript tools gobby-sessions lists after its reads.
+const SESSION_WRITES: [&str; 13] = [
+    "register_session",
+    "set_status_line",
+    "hold_session_claims",
+    "release_session_claims_hold",
+    "feedback",
+    "get_handoff",
+    "set_handoff",
+    "release_composer",
+    "mark_loop_complete",
+    "get_session_messages",
+    "search_session_messages",
+    "get_transcript_status",
+    "restore_session_transcript",
+];
+
+/// The session fragments `production_families` composes after the task reads.
 fn session_fragments() -> Vec<(String, Vec<String>)> {
     vec![
         (
@@ -118,7 +138,11 @@ fn session_fragments() -> Vec<(String, Vec<String>)> {
         ),
         (
             "gobby-sessions".to_owned(),
-            SESSION_READS.map(str::to_owned).to_vec(),
+            SESSION_READS
+                .into_iter()
+                .chain(SESSION_WRITES)
+                .map(str::to_owned)
+                .collect(),
         ),
     ]
 }
@@ -131,8 +155,19 @@ fn session_tool_count() -> usize {
         .sum()
 }
 
+const RULE_WORKFLOW_TOOLS: [&str; 7] = [
+    "evaluate_agent",
+    "list_rules",
+    "get_rule",
+    "toggle_rule",
+    "list_variables",
+    "get_variable_definition",
+    "export_variable",
+];
+const SESSION_VARIABLE_TOOLS: [&str; 2] = ["get_variable", "set_variable"];
+
 #[test]
-fn the_production_hook_contributes_the_task_and_session_reads_on_proxy() {
+fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     let mut services = Extensions::new();
     let mut deps = serve_deps(&mut services);
     let fragments: Vec<(String, Vec<String>)> = production_families(&mut deps)
@@ -157,6 +192,14 @@ fn the_production_hook_contributes_the_task_and_session_reads_on_proxy() {
         ]
         .map(str::to_owned)
         .to_vec(),
+    ));
+    expected.push((
+        "gobby-workflows".to_owned(),
+        RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec(),
+    ));
+    expected.push((
+        "gobby".to_owned(),
+        SESSION_VARIABLE_TOOLS.map(str::to_owned).to_vec(),
     ));
     assert_eq!(fragments, expected);
 
@@ -207,7 +250,7 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len() + 1
+        task_fragments().len() + session_fragments().len() + 3
     );
     let registry = production_registry(&mut deps).expect("registry");
     let terminal_tools = [
@@ -216,11 +259,15 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
         "send_wake",
         "terminate_terminal",
     ];
+    // The session tools list first, as Python registers them before the terminal tools.
     assert!(
         registry
             .tools("gobby-sessions")
             .map(|tool| tool.name())
-            .eq(SESSION_READS.into_iter().chain(terminal_tools))
+            .eq(SESSION_READS
+                .into_iter()
+                .chain(SESSION_WRITES)
+                .chain(terminal_tools))
     );
 
     let recorded_schemas = [
@@ -251,15 +298,22 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     let table = BackendTable::compiled_default(&registry);
     assert_eq!(
         table.entries().count(),
-        task_tool_count() + session_tool_count() + terminal_tools.len()
+        task_tool_count()
+            + session_tool_count()
+            + terminal_tools.len()
+            + RULE_WORKFLOW_TOOLS.len()
+            + SESSION_VARIABLE_TOOLS.len()
     );
-    for tool in terminal_tools {
-        assert_eq!(table.backend("gobby-sessions", tool), Backend::Proxy);
-    }
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
     ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services,
         #[cfg(unix)]
@@ -276,21 +330,22 @@ fn the_production_hook_contributes_no_terminal_tools_on_non_unix() {
     let mut deps = serve_deps(&mut services);
     assert_eq!(
         production_families(&mut deps).len(),
-        task_fragments().len() + session_fragments().len()
+        task_fragments().len() + session_fragments().len() + 2
     );
     let registry = production_registry(&mut deps).expect("registry");
-    // The read fragments list four servers: gobby-tasks, gobby-tasks-ops, gobby-hub and
-    // gobby-sessions.
-    assert_eq!(registry.servers().count(), 4);
+    assert_eq!(registry.servers().count(), 6);
     assert!(
         registry
             .tools("gobby-sessions")
             .map(|tool| tool.name())
-            .eq(SESSION_READS)
+            .eq(SESSION_READS.into_iter().chain(SESSION_WRITES))
     );
     assert_eq!(
         BackendTable::compiled_default(&registry).entries().count(),
-        task_tool_count() + session_tool_count()
+        task_tool_count()
+            + session_tool_count()
+            + RULE_WORKFLOW_TOOLS.len()
+            + SESSION_VARIABLE_TOOLS.len()
     );
 }
 

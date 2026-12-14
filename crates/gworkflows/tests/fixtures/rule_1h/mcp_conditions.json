@@ -1,0 +1,1331 @@
+[
+  {
+    "label": "called_list_member",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "called_list_miss",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool-other"
+        ]
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "called_list_python_equality",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          true
+        ]
+      }
+    },
+    "args": [
+      "fixture-server",
+      1
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "called_list_tool_absent_from_list",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      "fixture-server",
+      [
+        "fixture-tool"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "called_list_tool_present_in_list",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          [
+            "fixture-tool"
+          ]
+        ]
+      }
+    },
+    "args": [
+      "fixture-server",
+      [
+        "fixture-tool"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "called_text_substring",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": "pre-fixture-tool-post"
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "called_text_needs_text",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": "fixture-tool"
+      }
+    },
+    "args": [
+      "fixture-server",
+      1
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "called_dict_key",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": {
+          "fixture-tool": false
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "called_dict_unhashable_tool",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": {}
+      }
+    },
+    "args": [
+      "fixture-server",
+      [
+        "fixture-tool"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "called_null_member_raises",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": null
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "called_number_member_raises",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": 7
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "called_empty_tool_whole_server",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      "fixture-server",
+      ""
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "called_null_tool_whole_server",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      "fixture-server",
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "called_falsy_tool_whole_server",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      "fixture-server",
+      []
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "called_empty_whole_server",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": []
+      }
+    },
+    "args": [
+      "fixture-server"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "called_missing_whole_server",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      "fixture-missing"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "called_missing_server",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      "fixture-missing",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "called_numeric_server_misses_text_key",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "7": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      7,
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "called_list_server_unhashable",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {}
+    },
+    "args": [
+      [
+        "fixture-server"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "called_bad_top_container",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": []
+    },
+    "args": [
+      [
+        "fixture-server"
+      ],
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "called_absent_registry",
+    "helper": "mcp_called",
+    "variables": {},
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "called_null_registry",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": null
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "called_keywords",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [],
+    "kwargs": {
+      "tool": "fixture-tool",
+      "server": "fixture-server"
+    },
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "called_missing_argument",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "called_extra_argument",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      true
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "called_duplicate_argument",
+    "helper": "mcp_called",
+    "variables": {
+      "mcp_calls": {
+        "fixture-server": [
+          "fixture-tool"
+        ]
+      }
+    },
+    "args": [
+      "fixture-server"
+    ],
+    "kwargs": {
+      "server": "fixture-server"
+    },
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "null_wrong_result_registry",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": []
+    },
+    "args": [
+      [
+        "fixture-server"
+      ],
+      [
+        "fixture-tool"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "null_absent_registry",
+    "helper": "mcp_result_is_null",
+    "variables": {},
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "null_null_registry",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": null
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "null_wrong_server_container",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": "bad"
+      }
+    },
+    "args": [
+      "fixture-server",
+      [
+        "fixture-tool"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "null_explicit",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": null
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "null_scalar_result_is_present",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": false
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "null_missing_tool",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {}
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-missing"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "null_unhashable_tool_on_missing_server",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": {}
+    },
+    "args": [
+      "fixture-server",
+      [
+        "fixture-tool"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "null_numeric_tool_misses_text_key",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "7": {}
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      7
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "null_keywords",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": null
+        }
+      }
+    },
+    "args": [
+      "fixture-server"
+    ],
+    "kwargs": {
+      "tool": "fixture-tool"
+    },
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "null_missing_tool_argument",
+    "helper": "mcp_result_is_null",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": null
+        }
+      }
+    },
+    "args": [
+      "fixture-server"
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "failed_wrong_result_registry",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": []
+    },
+    "args": [
+      [
+        "fixture-server"
+      ],
+      [
+        "fixture-tool"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "failed_absent_registry",
+    "helper": "mcp_failed",
+    "variables": {},
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "failed_null_registry",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": null
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "failed_wrong_server_container",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": 1
+      }
+    },
+    "args": [
+      "fixture-server",
+      [
+        "fixture-tool"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "failed_unhashable_server",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {}
+    },
+    "args": [
+      {},
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "failed_unhashable_tool",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {}
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      [
+        "fixture-tool"
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "failed_non_dict_result",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": [
+            "error"
+          ]
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "failed_exact_false",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "success": false
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "failed_zero_is_not_false",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "success": 0
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "failed_empty_text_is_not_false",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "success": ""
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "failed_truthy_error",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "success": true,
+            "error": [
+              "bad"
+            ]
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "failed_falsy_error",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "error": []
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "failed_exact_status",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "status": "failed"
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "failed_status_case",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "status": "FAILED"
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "failed_keywords",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "success": false
+          }
+        }
+      }
+    },
+    "args": [],
+    "kwargs": {
+      "server": "fixture-server",
+      "tool": "fixture-tool"
+    },
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "failed_unknown_keyword",
+    "helper": "mcp_failed",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {}
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {
+      "field": "success"
+    },
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "has_wrong_result_registry",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": []
+    },
+    "args": [
+      [
+        "fixture-server"
+      ],
+      [
+        "fixture-tool"
+      ],
+      [],
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "has_absent_registry",
+    "helper": "mcp_result_has",
+    "variables": {},
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field",
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "has_null_registry",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": null
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field",
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "has_wrong_server_container",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": []
+      }
+    },
+    "args": [
+      "fixture-server",
+      [
+        "fixture-tool"
+      ],
+      [],
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "has_scalar_result",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": "bad"
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      [],
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "has_missing_field_is_none",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {}
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field",
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "has_present_null_is_none",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "fixture-field": null
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field",
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "has_numeric_field_misses_text_key",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "7": "present"
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      7,
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "has_unhashable_field",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {}
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      [],
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "has_int_matches_true",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "fixture-field": 1
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field",
+      true
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "has_int_matches_float",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "fixture-field": 1
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field",
+      1.0
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "has_bool_matches_float_in_array",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "fixture-field": [
+              true
+            ]
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field",
+      [
+        1.0
+      ]
+    ],
+    "kwargs": {},
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "has_mismatch",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "fixture-field": 1
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field",
+      "1"
+    ],
+    "kwargs": {},
+    "python": {
+      "value": false
+    }
+  },
+  {
+    "label": "has_keywords",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {
+            "fixture-field": 1
+          }
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool"
+    ],
+    "kwargs": {
+      "field": "fixture-field",
+      "value": true
+    },
+    "python": {
+      "value": true
+    }
+  },
+  {
+    "label": "has_missing_value_argument",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {}
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field"
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  },
+  {
+    "label": "has_extra_argument",
+    "helper": "mcp_result_has",
+    "variables": {
+      "mcp_results": {
+        "fixture-server": {
+          "fixture-tool": {}
+        }
+      }
+    },
+    "args": [
+      "fixture-server",
+      "fixture-tool",
+      "fixture-field",
+      null,
+      null
+    ],
+    "kwargs": {},
+    "python": {
+      "error": "TypeError"
+    }
+  }
+]

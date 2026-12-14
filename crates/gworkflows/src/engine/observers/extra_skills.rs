@@ -1,0 +1,105 @@
+//! The claimed-task extra-skill refresh (workflows/claimed_task_extra_skills.py:36-106,
+//! :127-142): the four variables the skill gates read, rebuilt from the stored rows of every
+//! claimed task after each claim change. The skill a task needing TDD adds is the one the host
+//! declares (`ObserverReads::tdd_skill`), where Python hardcodes it (:33); with none declared,
+//! nothing is added and no name is matched.
+
+use serde_json::{Map, Value};
+
+use super::mcp_skills::instruction_identity;
+use super::{ObserverReads, Read, TaskRow};
+use crate::normalize::pyre::{py_strip, py_word_char};
+
+const UNRESOLVABLE: &str = "unresolvable_claimed_task_extra_skills";
+/// The categories whose deliverable is source (:32).
+const SOURCE_WORK: [&str; 3] = ["code", "refactor", "test"];
+
+/// `refresh_claimed_task_extra_skills` (:99-106) over `claimed`, the `claimed_tasks` value after
+/// the change. Anything but a mapping claims nothing. The result holds all four variables.
+pub(super) async fn refresh(
+    reads: &dyn ObserverReads,
+    variables: &Map<String, Value>,
+    claimed: Option<&Value>,
+) -> Map<String, Value> {
+    let declared = reads.tdd_skill();
+    let mut extras: Vec<String> = Vec::new();
+    let mut requires_tdd = false;
+    let mut is_source_work = false;
+    let claimed = claimed.and_then(Value::as_object);
+    for task_id in claimed.into_iter().flat_map(Map::keys) {
+        // `_load_task` (:127-142) logs a task that is gone or a store raise, and skips it.
+        let Read::Available(task) = reads.task(task_id).await else {
+            continue;
+        };
+        let skills = string_list(task.additional_skills.as_ref());
+        let needs_tdd = task_requires_tdd(&task, &skills, declared.as_deref());
+        is_source_work |= task.category.as_deref().is_some_and(|category| {
+            SOURCE_WORK.contains(&py_strip(category).to_lowercase().as_str())
+        });
+        extend_unique(&mut extras, skills);
+        if needs_tdd {
+            requires_tdd = true;
+            extend_unique(&mut extras, declared.clone());
+        }
+    }
+    // A malformed identity can never load, so it must not hold the gate (:88-90).
+    let mut unresolvable = string_list(variables.get(UNRESOLVABLE));
+    extend_unique(
+        &mut unresolvable,
+        extras
+            .iter()
+            .filter(|skill| instruction_identity(skill).is_none())
+            .cloned(),
+    );
+    unresolvable.retain(|skill| extras.contains(skill));
+    let mut merge = Map::new();
+    merge.insert("claimed_task_extra_skills".into(), extras.into());
+    merge.insert(UNRESOLVABLE.into(), unresolvable.into());
+    merge.insert("claimed_task_requires_tdd".into(), requires_tdd.into());
+    merge.insert("claimed_task_is_source_work".into(), is_source_work.into());
+    merge
+}
+
+/// `task_requires_tdd` (:36-51).
+fn task_requires_tdd(task: &TaskRow, skills: &[String], declared: Option<&str>) -> bool {
+    if string_list(task.labels.as_ref())
+        .iter()
+        .any(|label| label == "tdd:required")
+        || declared.is_some_and(|name| skills.iter().any(|skill| skill == name))
+    {
+        return true;
+    }
+    let text = task
+        .validation_criteria
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    // `\bword\b`: the word stands as a whole run of word characters.
+    let has_word = |word: &str| text.split(|ch| !py_word_char(ch)).any(|run| run == word);
+    declared.is_some_and(|name| text.contains(name))
+        || text.contains("tdd evidence")
+        || ["red", "green", "refactor"].into_iter().all(has_word)
+        || (text.contains("failing test") && text.contains("before implementation"))
+}
+
+/// `_string_list` (:145-148): a list's non-blank text items, stripped.
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(py_strip)
+        .filter(|item| !item.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// `_extend_unique` (:169-171).
+fn extend_unique(items: &mut Vec<String>, values: impl IntoIterator<Item = String>) {
+    for value in values {
+        if !items.contains(&value) {
+            items.push(value);
+        }
+    }
+}

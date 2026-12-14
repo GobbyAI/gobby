@@ -71,6 +71,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"request": JsonObject()},
     ),
     DomainOp(
+        name="release_composer",
+        func="gobby.worker.terminal_ops:release_composer",
+        params={"session_id": Str(), "caller_session_id": Optional(Str())},
+    ),
+    DomainOp(
         name="recovery.hook_inbox_drain",
         func="gobby.worker.recovery:hook_inbox_drain",
         params={"restart_horizon_ms": Int()},
@@ -184,6 +189,20 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="services.communications_inbound_open",
         func="gobby.worker.services:communications_inbound_open",
         params={},
+    ),
+    DomainOp(
+        name="communications.session_status_transition",
+        func="gobby.worker.session_status:session_status_transition",
+        params={
+            "session_id": Str(),
+            "project_id": Str(),
+            "agent_run_id": Optional(Str()),
+            "status": Str(),
+            "transitioned_at": Str(),
+            "seq_num": Optional(Int()),
+            "source": Str(),
+            "session_ref": Optional(Str()),
+        },
     ),
     DomainOp(
         name="recovery.restart_session_reconciliation",

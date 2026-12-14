@@ -146,7 +146,7 @@ macro_rules! active_edge {
     };
 }
 
-const BLOCKER: &str = concat!(
+pub(crate) const BLOCKER: &str = concat!(
     "EXISTS (
     SELECT 1 FROM task_dependencies d JOIN tasks blocker ON d.depends_on = blocker.id
     WHERE d.task_id = t.id AND ",

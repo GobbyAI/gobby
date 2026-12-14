@@ -21,10 +21,12 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 gobby-core = { path = "../gcore", features = ["daemon-git", "postgres-pool", "route-family", "search"] }
+regex = "1"
 schemars = "1.2"
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.11"
+tokio = { version = "1", features = ["rt"] }
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 tracing = "0.1"
 uuid = "1"
@@ -36,7 +38,7 @@ rustix = { version = "1", features = ["fs"] }
 [dev-dependencies]
 anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
-tokio = { version = "1", features = ["rt"] }
+tower-service = "0.3"
 
 [[test]]
 name = "refs"
@@ -53,3 +55,19 @@ path = "tests/detail.rs"
 [[test]]
 name = "mcp"
 path = "tests/mcp.rs"
+
+[[test]]
+name = "session_refs"
+path = "tests/session_refs.rs"
+
+[[test]]
+name = "write_core"
+path = "tests/write_core.rs"
+
+[[test]]
+name = "write_relations"
+path = "tests/write_relations.rs"
+
+[[test]]
+name = "write_claims"
+path = "tests/write_claims.rs"

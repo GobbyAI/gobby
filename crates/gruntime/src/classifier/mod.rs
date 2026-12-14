@@ -399,6 +399,17 @@ fn normalize_segments(
         .collect()
 }
 
+/// The head word of every validation launcher, in the launcher table's order.
+pub const VALIDATION_LAUNCHER_HEADS: [&str; LAUNCHERS.len()] = {
+    let mut heads = [""; LAUNCHERS.len()];
+    let mut index = 0;
+    while index < LAUNCHERS.len() {
+        heads[index] = LAUNCHERS[index].head;
+        index += 1;
+    }
+    heads
+};
+
 type Unwrapped = (Vec<Vec<String>>, Vec<String>);
 
 fn apply_wrapper_rule(
@@ -503,7 +514,7 @@ fn unwrap_matched_rule(
 }
 
 /// The command `nice` runs, with or without its `--` separator.
-fn unwrap_nice_tokens(tokens: &[String]) -> Option<Vec<String>> {
+pub fn unwrap_nice_tokens(tokens: &[String]) -> Option<Vec<String>> {
     if !matches_command_token(tokens.first()?, "nice") {
         return None;
     }
