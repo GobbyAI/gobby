@@ -127,16 +127,12 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 // safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
 const UNWIRED: &[&str] = &["remote_fetch_execution"];
 
-// Workspace dispatch needs HelperQueries, PathHost, FileIdentities and CheckoutReads.
-const WORKSPACE_DISPATCH_PENDING: &[&str] = &[
-    "agent_workspace_read_violation",
-    "agent_workspace_write_violation",
-];
-
 // Names that are answered: the language's builtins, the helper dispatchers, and
 // `is_operator_tool`, which the RULE-1B rule pass answers itself.
 const ANSWERED: &[&str] = &[
+    "agent_workspace_read_violation",
     "agent_workspace_write_dirs",
+    "agent_workspace_write_violation",
     "all",
     "all_tasks_have_label",
     "any",
@@ -298,11 +294,7 @@ fn answered_helpers_are_not_unbound() {
 fn every_inventory_name_has_one_disposition() {
     let inventory = gobby_workflows::condition::helpers::INVENTORY;
     assert_eq!(
-        DEFERRED.len()
-            + DORMANT.len()
-            + UNWIRED.len()
-            + WORKSPACE_DISPATCH_PENDING.len()
-            + ANSWERED.len(),
+        DEFERRED.len() + DORMANT.len() + UNWIRED.len() + ANSWERED.len(),
         inventory.len(),
     );
     for &name in inventory {
@@ -311,7 +303,6 @@ fn every_inventory_name_has_one_disposition() {
             .map(|&(entry, _, _)| entry)
             .chain(DORMANT.iter().copied())
             .chain(UNWIRED.iter().copied())
-            .chain(WORKSPACE_DISPATCH_PENDING.iter().copied())
             .chain(ANSWERED.iter().copied())
             .filter(|&entry| entry == name)
             .count();

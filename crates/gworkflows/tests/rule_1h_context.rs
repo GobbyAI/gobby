@@ -34,6 +34,8 @@ mod projected_definition_pins;
 mod session_dispatch;
 #[path = "support/task_dispatch.rs"]
 mod task_dispatch;
+#[path = "support/workspace_dispatch.rs"]
+mod workspace_dispatch;
 #[path = "support/wrapped_validation_command.rs"]
 mod wrapped_validation_command;
 

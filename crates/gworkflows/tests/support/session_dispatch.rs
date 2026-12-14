@@ -21,8 +21,8 @@ const AGENT: &str = "fixture-quartz";
 const ANSWER: &str = "session_answer";
 
 #[derive(Default)]
-struct Queries {
-    reads: Vec<&'static str>,
+pub(super) struct Queries {
+    pub(super) reads: Vec<&'static str>,
 }
 
 impl Queries {
