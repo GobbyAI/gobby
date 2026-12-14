@@ -1000,3 +1000,6 @@ fn path_host_is_filled_from_hub_facts() -> Result<()> {
     );
     Ok(())
 }
+
+#[path = "hooks_policy_store.rs"]
+mod store;
