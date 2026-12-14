@@ -18,7 +18,6 @@ use gobby_runtime::classifier::ValidationDetectionConfig;
 use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
-use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_sessions::{fingerprint, git_blob_sha1};
 use gobby_tasks::detail::read_task_durable_stop_wait;
@@ -37,8 +36,10 @@ use uuid::Uuid;
 
 mod edit_targets;
 mod scratchpad_scope;
+mod stop_evidence;
 
 use edit_targets::{local_edit_target, local_git_targets, node_edit_target, node_git_targets};
+use stop_evidence::StopEvidence;
 
 #[cfg(test)]
 #[path = "hook_fact_reads_tests.rs"]
@@ -56,6 +57,7 @@ pub struct HookFactReads<B> {
     local_machine: Option<Uuid>,
     deadline: Instant,
     open_node: Arc<dyn Fn() -> B + Send + Sync>,
+    stop_evidence: Option<Arc<StopEvidence>>,
 }
 
 impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
@@ -77,16 +79,8 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             local_machine,
             deadline,
             open_node: Arc::new(open_node),
+            stop_evidence: None,
         }
-    }
-
-    /// Supply the daemon's validation settings and trusted transcript roots for this delivery.
-    pub fn with_stop_evidence(
-        self,
-        _settings: ValidationDetectionConfig,
-        _roots: TranscriptRoots<'_>,
-    ) -> Self {
-        self
     }
 
     fn admitted_machine(&self, project: &str) -> Option<Uuid> {
@@ -697,27 +691,27 @@ impl<B: NodeCheckoutBackend + Send + 'static> FactReads for HookFactReads<B> {
 
     fn found_work_stop_session<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<StopSessionRow>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(self.read_stop_session(session_id))
     }
 
     fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(async { self.read_validation_settings() })
     }
 
     fn found_work_project_metadata<'a>(
         &'a self,
-        _project_path: &'a str,
+        project_path: &'a str,
     ) -> BoxFut<'a, Read<Map<String, Value>>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(self.read_project_metadata(project_path))
     }
 
     fn found_work_transcript<'a>(
         &'a self,
-        _session_id: &'a str,
+        session_id: &'a str,
     ) -> BoxFut<'a, Read<(TranscriptScope, Box<dyn TranscriptEvidenceReads + Send>)>> {
-        Box::pin(async { Read::Unavailable })
+        Box::pin(self.read_stop_transcript(session_id))
     }
 
     fn confirm_found_work_shirk<'a>(
