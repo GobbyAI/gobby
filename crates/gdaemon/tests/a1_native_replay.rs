@@ -1941,6 +1941,46 @@ fn native_leg_config_reads() {
     );
 }
 
+#[test]
+fn config_read_replay_seeds_the_recorder_inputs() {
+    let (values, approvals) = in_fresh_run(None, async |run| {
+        let token = gobby_core::grant::deployment_token(run.home);
+        let mut states = Vec::new();
+        for name in ["a1_config_values_ok", "a1_config_tool_approvals_ok"] {
+            let raw = recording(name);
+            let steps = raw["seed"].as_array().ok_or("missing recorder seed list")?;
+            seed::seed_case(run.db, run.home, run.run_url, name, steps).await?;
+            let row = run
+                .db
+                .query_one(
+                    "SELECT state::text FROM config_active_state WHERE deployment_token = $1",
+                    &[&token],
+                )
+                .await
+                .map_err(|error| format!("read the seeded config state: {error}"))?;
+            let state: Value = serde_json::from_str(row.get::<_, &str>(0))
+                .map_err(|error| format!("parse the seeded config state: {error}"))?;
+            states.push(state);
+        }
+        let [values, approvals] = states.try_into().expect("one state per recorder case");
+        Ok((values, approvals))
+    });
+
+    let sockets = ["desired_values", "active_values"].map(|side| {
+        values[side]["terminal_host.socket_dir"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+    });
+    assert_eq!(
+        (
+            sockets[0].is_some() && sockets[0] == sockets[1],
+            approvals["active_values"].get("tool_approvals.global_rules"),
+        ),
+        (true, Some(&json!([]))),
+        "recorder inputs require matching socket directories ({sockets:?}) and an empty approval list"
+    );
+}
+
 /// The runtime-grant routes, through the test claimant binding every grant row (R38.6). The
 /// listed successes compare without their bodies while the claimant serves them. The class B
 /// case (callers_browser_embeddings_status) is proven under the test-only native class B owner;
