@@ -15,8 +15,7 @@ use self::paths::{
 use super::canonical::{Shell, ShellError};
 use super::git::apply::ApplyRewriteScope;
 use super::git::rewrite::{
-    APPLY_REWRITE_KEY, VALIDATED_APPLY_TEXT, build_apply_rewrite, new_delimiter,
-    simple_apply_words,
+    APPLY_REWRITE_KEY, VALIDATED_APPLY_TEXT, build_apply_rewrite, new_delimiter, simple_apply_words,
 };
 use super::interpreters::Interpreters;
 use super::mcp::normalize_mcp_fields;
@@ -25,8 +24,8 @@ use super::navigation::{ReadScope, SourceRead};
 use super::path_scope::{apply_path_scope_metadata, current_tool_cwd};
 use super::segments::truthy;
 use super::tool_input::{
-    TOOL_INPUT_ERROR_FIELD, ToolInputErrorCode, decode_string_tool_input,
-    is_non_object_tool_input, mark_tool_input_unavailable, tool_input_error, tool_input_source,
+    TOOL_INPUT_ERROR_FIELD, ToolInputErrorCode, decode_string_tool_input, is_non_object_tool_input,
+    mark_tool_input_unavailable, tool_input_error, tool_input_source,
 };
 use crate::matching::navigation::CodeNavigation;
 use crate::matching::navigation::metadata::{positive_int, search, source_read};
@@ -102,7 +101,11 @@ fn positive_value(value: Option<&Value>) -> Option<u64> {
 
 /// Python's `a or b` over two optional fields.
 fn either<'v>(first: Option<&'v Value>, second: Option<&'v Value>) -> Option<&'v Value> {
-    if first.is_some_and(truthy) { first } else { second }
+    if first.is_some_and(truthy) {
+        first
+    } else {
+        second
+    }
 }
 
 /// `code_navigation.line_count_from_tool_input`.
@@ -114,8 +117,14 @@ fn line_count_from_tool_input(tool_input: Option<&Value>) -> Option<u64> {
     {
         return Some(count);
     }
-    let start = positive_value(either(tool_input.get("start_line"), tool_input.get("startLine")))?;
-    let end = positive_value(either(tool_input.get("end_line"), tool_input.get("endLine")))?;
+    let start = positive_value(either(
+        tool_input.get("start_line"),
+        tool_input.get("startLine"),
+    ))?;
+    let end = positive_value(either(
+        tool_input.get("end_line"),
+        tool_input.get("endLine"),
+    ))?;
     (end >= start).then(|| end - start + 1)
 }
 
@@ -163,7 +172,11 @@ fn bash_shell_metadata<B: NodeCheckoutBackend>(
     // A cwd whose link loops or cannot be read refuses the command, so no Git write in it
     // goes without the checkout root Python named.
     let base_cwd = current_tool_cwd(reads, data)?;
-    let words = if can_rewrite_input { simple_apply_words(command) } else { None };
+    let words = if can_rewrite_input {
+        simple_apply_words(command)
+    } else {
+        None
+    };
     let scope = if words.is_some() {
         ApplyRewriteScope::Granted
     } else {
@@ -173,15 +186,21 @@ fn bash_shell_metadata<B: NodeCheckoutBackend>(
     let Some(validated) = metadata.remove(VALIDATED_APPLY_TEXT) else {
         return Ok(metadata);
     };
-    let rewrite = words.as_deref().zip(validated.as_str()).and_then(|(words, text)| {
-        build_apply_rewrite(words, text, new_delimiter)
-    });
+    let rewrite = words
+        .as_deref()
+        .zip(validated.as_str())
+        .and_then(|(words, text)| build_apply_rewrite(words, text, new_delimiter));
     match rewrite {
         Some(rewrite) => {
             data.insert(APPLY_REWRITE_KEY.to_owned(), Value::String(rewrite));
             Ok(metadata)
         }
-        None => shell_metadata(reads, command, base_cwd.as_deref(), ApplyRewriteScope::Denied),
+        None => shell_metadata(
+            reads,
+            command,
+            base_cwd.as_deref(),
+            ApplyRewriteScope::Denied,
+        ),
     }
 }
 
@@ -297,15 +316,18 @@ fn set_canonical_tool_metadata<B: NodeCheckoutBackend>(
         && !segments.is_empty()
     {
         // As in the segment merge, a search with no explicit bound is broad.
-        let broad = segments.iter().any(|segment| {
-            match segment.get("canonical_code_navigation_broad") {
-                Some(broad) => truthy(broad),
-                None => {
-                    segment.get("canonical_code_navigation_action").and_then(Value::as_str)
-                        == Some("search")
-                }
-            }
-        });
+        let broad =
+            segments.iter().any(
+                |segment| match segment.get("canonical_code_navigation_broad") {
+                    Some(broad) => truthy(broad),
+                    None => {
+                        segment
+                            .get("canonical_code_navigation_action")
+                            .and_then(Value::as_str)
+                            == Some("search")
+                    }
+                },
+            );
         metadata.insert("canonical_code_navigation_broad".into(), Value::Bool(broad));
     }
     apply_path_scope_metadata(reads, data, &mut metadata, &paths);
@@ -375,7 +397,11 @@ fn normalize<B: NodeCheckoutBackend>(
     let decoded_string = compact != "applypatch" && decode_string_tool_input(data, source);
     // A list, number, or bool, sent directly or as JSON text, is marked before any
     // Write or apply_patch coercion could turn it into an object (#23179).
-    if decoded_string && data.get("tool_input").is_some_and(|input| !input.is_object()) {
+    if decoded_string
+        && data
+            .get("tool_input")
+            .is_some_and(|input| !input.is_object())
+    {
         mark_tool_input_unavailable(data, source, ToolInputErrorCode::NonObjectJson);
     } else if data.contains_key("tool_name")
         && is_non_object_tool_input(data.get("tool_input").unwrap_or(&Value::Null))
@@ -387,7 +413,8 @@ fn normalize<B: NodeCheckoutBackend>(
     // Keep the payload the CLI actually sent (first pass wins), so an input rewrite can
     // be returned as a complete replacement instead of echoing normalized keys.
     if let Some(Value::Object(raw)) = data.get("tool_input").cloned() {
-        data.entry("_raw_tool_input").or_insert_with(|| Value::Object(raw.clone()));
+        data.entry("_raw_tool_input")
+            .or_insert_with(|| Value::Object(raw.clone()));
         if let Some(Value::Object(tool_input)) = data.get_mut("tool_input") {
             for (provider, canonical) in TOOL_INPUT_FIELD_ALIASES {
                 if !tool_input.contains_key(canonical)
@@ -416,7 +443,8 @@ fn normalize<B: NodeCheckoutBackend>(
     if let Some(prior_error) = prior_error
         && !data.contains_key("tool_input")
     {
-        data.entry(TOOL_INPUT_ERROR_FIELD).or_insert_with(|| prior_error.to_value());
+        data.entry(TOOL_INPUT_ERROR_FIELD)
+            .or_insert_with(|| prior_error.to_value());
     }
 
     if let Some(Value::Object(tool_input)) = data.get_mut("tool_input")
@@ -460,7 +488,7 @@ fn normalize<B: NodeCheckoutBackend>(
         if normalized.outcome.succeeded() == Some(false) {
             data.entry("is_error").or_insert(Value::Bool(true));
         }
-        annotate_navigation_outcome(data);
+        annotate_navigation_outcome(reads, data);
     }
     Ok(())
 }

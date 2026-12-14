@@ -1,0 +1,562 @@
+[
+  {
+    "label": "list exact hit",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": true,
+    "native": true
+  },
+  {
+    "label": "list miss",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:write",
+        "different:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "empty list ledger",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": []
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "list member is not a substring match",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "prefix fixture:read suffix"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "mixed list hit",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        false,
+        7,
+        null,
+        {
+          "fixture:read": true
+        },
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": true,
+    "native": true
+  },
+  {
+    "label": "mixed list miss",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        false,
+        7,
+        null,
+        {
+          "fixture:read": true
+        },
+        [
+          "fixture:read"
+        ]
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "ledger absent",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      }
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "null ledger",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": null
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": "TypeError",
+    "native": false
+  },
+  {
+    "label": "numeric ledger",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": 17
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": "TypeError",
+    "native": false
+  },
+  {
+    "label": "zero ledger",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": 0
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": "TypeError",
+    "native": false
+  },
+  {
+    "label": "true ledger",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": true
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": "TypeError",
+    "native": false
+  },
+  {
+    "label": "false ledger",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": false
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": "TypeError",
+    "native": false
+  },
+  {
+    "label": "text ledger containing the key",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": "prefix fixture:read suffix"
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": true,
+    "native": false
+  },
+  {
+    "label": "empty text ledger",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": ""
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "object ledger containing the key",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": {
+        "fixture:read": false
+      }
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": true,
+    "native": false
+  },
+  {
+    "label": "empty object ledger",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": {}
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "server spelling is exact",
+    "variables": {
+      "requested_tool": {
+        "server_name": "Fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "target spelling is exact",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "READ"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "whitespace is not trimmed",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": " read "
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "whitespace matches exactly",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": " read "
+      },
+      "unlocked_tools": [
+        "fixture: read "
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": true,
+    "native": true
+  },
+  {
+    "label": "unrelated fields are ignored",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read",
+        "arguments": {
+          "sample": 1
+        }
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": true,
+    "native": true
+  },
+  {
+    "label": "nested fields are not routing fields",
+    "variables": {
+      "requested_tool": {
+        "arguments": {
+          "server_name": "fixture",
+          "tool_name": "read"
+        }
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "server missing",
+    "variables": {
+      "requested_tool": {
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "tool missing",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "server empty",
+    "variables": {
+      "requested_tool": {
+        "server_name": "",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        ":read",
+        ""
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "tool empty",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": ""
+      },
+      "unlocked_tools": [
+        "fixture:",
+        ""
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "server must be text",
+    "variables": {
+      "requested_tool": {
+        "server_name": 7,
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "tool must be text",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": true
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "null input",
+    "variables": {
+      "requested_tool": null,
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "text input",
+    "variables": {
+      "requested_tool": "fixture:read",
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "list input",
+    "variables": {
+      "requested_tool": [
+        {
+          "server_name": "fixture",
+          "tool_name": "read"
+        }
+      ],
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "empty key skips the malformed ledger",
+    "variables": {
+      "requested_tool": {},
+      "unlocked_tools": 7
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool)",
+    "python": false,
+    "native": false
+  },
+  {
+    "label": "keyword ti",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(ti=variables.requested_tool)",
+    "python": true,
+    "native": true
+  },
+  {
+    "label": "missing argument",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked()",
+    "python": "TypeError",
+    "native": "TypeError"
+  },
+  {
+    "label": "extra argument",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool, [])",
+    "python": "TypeError",
+    "native": "TypeError"
+  },
+  {
+    "label": "unknown keyword",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(tool_input=variables.requested_tool)",
+    "python": "TypeError",
+    "native": "TypeError"
+  },
+  {
+    "label": "duplicate argument",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool, ti=None)",
+    "python": "TypeError",
+    "native": "TypeError"
+  },
+  {
+    "label": "no public variables argument",
+    "variables": {
+      "requested_tool": {
+        "server_name": "fixture",
+        "tool_name": "read"
+      },
+      "unlocked_tools": [
+        "fixture:read"
+      ]
+    },
+    "expression": "is_tool_unlocked(variables.requested_tool, variables={})",
+    "python": "TypeError",
+    "native": "TypeError"
+  }
+]

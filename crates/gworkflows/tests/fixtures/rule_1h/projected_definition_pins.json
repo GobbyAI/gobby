@@ -1,0 +1,444 @@
+{
+  "before": {
+    "tests/test_projection_oracle.py": "value = 'ordinary'\n",
+    "tests/test_existing_oracle.py": "agent = 'oracle-amber-notation'\n"
+  },
+  "catalog": [
+    "oracle-amber-notation",
+    "oracle-copper-notation"
+  ],
+  "cases": [
+    {
+      "label": "omitted arguments use context",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "explicit null tool uses context",
+      "expression": "projected_definition_pins(None)",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "empty context tool uses arguments",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {},
+      "event_data": {
+        "arguments": {
+          "file_path": "tests/test_projection_oracle.py",
+          "content": "agent = 'oracle-amber-notation'\n"
+        }
+      },
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "null tool uses arguments after empty context tool",
+      "expression": "projected_definition_pins(None)",
+      "project": true,
+      "tool_input": {},
+      "event_data": {
+        "arguments": {
+          "file_path": "tests/test_projection_oracle.py",
+          "content": "agent = 'oracle-amber-notation'\n"
+        }
+      },
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "empty context tool ignores non-object arguments",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {},
+      "event_data": {
+        "arguments": "invalid"
+      },
+      "python": []
+    },
+    {
+      "label": "empty context tool without arguments admits",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {},
+      "event_data": null,
+      "python": []
+    },
+    {
+      "label": "keyword null tool uses context",
+      "expression": "projected_definition_pins(tool_input=None)",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "explicit tool overrides context",
+      "expression": "projected_definition_pins({'file_path': 'tests/test_projection_oracle.py', 'content': \"value = 'ordinary'\\n\"})",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": []
+    },
+    {
+      "label": "both keyword arguments",
+      "expression": "projected_definition_pins(event_data=None, tool_input=None)",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "clean write admits",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "value = 'ordinary'\n"
+      },
+      "event_data": null,
+      "python": []
+    },
+    {
+      "label": "unrecognized definition admits",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-unknown'\n"
+      },
+      "event_data": null,
+      "python": []
+    },
+    {
+      "label": "rule catalog key is included",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "rule = 'oracle-copper-notation'\n"
+      },
+      "event_data": null,
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-copper-notation"
+      ]
+    },
+    {
+      "label": "existing pin carried forward",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_existing_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n# note\n"
+      },
+      "event_data": null,
+      "python": []
+    },
+    {
+      "label": "existing pin gains a second occurrence",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_existing_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\nagent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": [
+        "tests/test_existing_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "missing source uses empty before text",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_missing_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": [
+        "tests/test_missing_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "structured edit adds a pin",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "edits": [
+          {
+            "old_string": "value = 'ordinary'\n",
+            "new_string": "agent = 'oracle-amber-notation'\n"
+          }
+        ]
+      },
+      "event_data": null,
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "structured edit cannot find its old text",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "old_string": "absent",
+        "new_string": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": [
+        "tests/test_projection_oracle.py: could not project the targeted edit; use a projectable write"
+      ]
+    },
+    {
+      "label": "canonical path not handled by structured write",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "file_path": "README.md",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": {
+        "canonical_file_paths": [
+          "tests/test_projection_oracle.py"
+        ]
+      },
+      "python": [
+        "tests/test_projection_oracle.py: use a projectable write"
+      ]
+    },
+    {
+      "label": "shell command with canonical path",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {
+        "command": "true"
+      },
+      "event_data": {
+        "canonical_file_paths": [
+          "tests/test_projection_oracle.py"
+        ]
+      },
+      "python": []
+    },
+    {
+      "label": "shell tool with canonical path",
+      "expression": "projected_definition_pins()",
+      "project": true,
+      "tool_input": {},
+      "event_data": {
+        "canonical_file_paths": [
+          "tests/test_projection_oracle.py"
+        ],
+        "tool_name": "Bash"
+      },
+      "python": []
+    },
+    {
+      "label": "no project returns empty",
+      "expression": "projected_definition_pins()",
+      "project": false,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": []
+    },
+    {
+      "label": "empty explicit tool uses nested event tool",
+      "expression": "projected_definition_pins({})",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": {
+        "tool_input": {
+          "file_path": "tests/test_projection_oracle.py",
+          "content": "agent = 'oracle-amber-notation'\n"
+        }
+      },
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "empty explicit tool without nested input",
+      "expression": "projected_definition_pins({})",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": []
+    },
+    {
+      "label": "false explicit tool without nested input",
+      "expression": "projected_definition_pins(False)",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": []
+    },
+    {
+      "label": "empty explicit event uses context event",
+      "expression": "projected_definition_pins({}, {})",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": {
+        "tool_input": {
+          "file_path": "tests/test_projection_oracle.py",
+          "content": "agent = 'oracle-amber-notation'\n"
+        }
+      },
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "false explicit event uses context event",
+      "expression": "projected_definition_pins({}, False)",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": {
+        "tool_input": {
+          "file_path": "tests/test_projection_oracle.py",
+          "content": "agent = 'oracle-amber-notation'\n"
+        }
+      },
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "truthy nonmapping event overrides context",
+      "expression": "projected_definition_pins({}, 'invalid')",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": {
+        "tool_input": {
+          "file_path": "tests/test_projection_oracle.py",
+          "content": "agent = 'oracle-amber-notation'\n"
+        }
+      },
+      "python": []
+    },
+    {
+      "label": "nonempty explicit event overrides context",
+      "expression": "projected_definition_pins({}, {'tool_input': {'file_path': 'tests/test_projection_oracle.py', 'content': \"value = 'ordinary'\\n\"}})",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": {
+        "tool_input": {
+          "file_path": "tests/test_projection_oracle.py",
+          "content": "agent = 'oracle-amber-notation'\n"
+        }
+      },
+      "python": []
+    },
+    {
+      "label": "event-only keyword uses nested input",
+      "expression": "projected_definition_pins(event_data={'tool_input': {'file_path': 'tests/test_projection_oracle.py', 'content': \"agent = 'oracle-amber-notation'\\n\"}})",
+      "project": true,
+      "tool_input": null,
+      "event_data": null,
+      "python": [
+        "tests/test_projection_oracle.py: definition:oracle-amber-notation"
+      ]
+    },
+    {
+      "label": "too many arguments",
+      "expression": "projected_definition_pins(None, None, '/ignored')",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": "TypeError"
+    },
+    {
+      "label": "unknown argument",
+      "expression": "projected_definition_pins(root='/ignored')",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": "TypeError"
+    },
+    {
+      "label": "duplicate tool argument",
+      "expression": "projected_definition_pins(None, tool_input=None)",
+      "project": true,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": "TypeError"
+    },
+    {
+      "label": "arity is checked without a project",
+      "expression": "projected_definition_pins(None, None, None)",
+      "project": false,
+      "tool_input": {
+        "file_path": "tests/test_projection_oracle.py",
+        "content": "agent = 'oracle-amber-notation'\n"
+      },
+      "event_data": null,
+      "python": "TypeError"
+    }
+  ]
+}

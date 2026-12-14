@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_get_browser_scope",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
+  ],
+  "ledger_key": "HTTP GET /api/skills/{skill_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/08a91562-feae-5361-a904-e80928881df9",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "aaa3acd1-0c82-5267-afd3-42bca88101a4"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_get_browser_scope.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "08a91562-feae-5361-a904-e80928881df9",
+      "name": "synscope-get-peer",
+      "description": "Synthetic scope skill",
+      "content": "# Synthetic scope skill",
+      "version": "1.0.0",
+      "license": null,
+      "compatibility": null,
+      "allowed_tools": null,
+      "metadata": {
+        "category": "synthetic-scope-get-peer"
+      },
+      "source_path": null,
+      "source_type": "local",
+      "source_ref": null,
+      "hub_name": null,
+      "hub_slug": null,
+      "hub_version": null,
+      "enabled": true,
+      "always_apply": false,
+      "injection_format": "summary",
+      "project_id": "3c398cf4-adf8-551e-a3e7-b096e94345ec",
+      "source": "project",
+      "deleted_at": null,
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "2026-01-01T00:00:00+00:00"
+    }
+  },
+  "mask": []
+}
