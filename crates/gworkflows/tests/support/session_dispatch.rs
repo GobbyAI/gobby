@@ -1,7 +1,7 @@
 use std::future::ready;
 
 use gobby_workflows::condition::helpers::sessions::{HelperQueries, NamedDefinition, Reads};
-use gobby_workflows::condition::helpers::{INVENTORY, call_session_helper};
+use gobby_workflows::condition::helpers::{INVENTORY, call_session_helper, is_session_helper};
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, MessageRecord, QueryFuture, SessionQueries,
     SessionRecord, SessionRole,
@@ -262,6 +262,11 @@ async fn session_helpers_with_a_reader_match_direct_dispatch_in_the_rule_pass() 
     let empty_args = Args::default();
     for &name in INVENTORY {
         let expected = cases.iter().any(|(case, _)| *case == name);
+        assert_eq!(
+            is_session_helper(name),
+            expected,
+            "{name} rule registration"
+        );
         let registered =
             call_session_helper(&mut Reads::new(&mut direct_queries), name, &empty_args).await;
         assert_eq!(

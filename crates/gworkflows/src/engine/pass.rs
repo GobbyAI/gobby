@@ -9,8 +9,9 @@ use serde_json::{Map, Value as Json, json};
 use uuid::Uuid;
 
 use crate::condition::helpers::{
-    self, CHECKOUT_WRITE_PATHS_MATCH, assistant_response::assistant_response_text,
-    sessions::HelperQueries,
+    self, CHECKOUT_WRITE_PATHS_MATCH,
+    assistant_response::assistant_response_text,
+    sessions::{HelperQueries, Reads},
 };
 use crate::condition::regex_specs::NativeCompiler;
 use crate::condition::rule_queries::QueryFuture;
@@ -239,7 +240,7 @@ pub(super) struct LoopScope<'q> {
     pub(super) mode: PassMode,
     /// When false, the first blocking rule ends the loop.
     pub(super) aggregate_blocks: bool,
-    pub(super) _session_queries: Option<&'q mut (dyn HelperQueries + Send + 'q)>,
+    pub(super) session_queries: Option<&'q mut (dyn HelperQueries + Send + 'q)>,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -281,7 +282,7 @@ impl PassDriver {
         let scope = LoopScope {
             mode: PassMode::Full,
             aggregate_blocks: true,
-            _session_queries: session_queries,
+            session_queries,
         };
         self.evaluate_normalized(source, input, &Map::new(), reads, scope, None)
             .await
@@ -306,6 +307,7 @@ impl PassDriver {
             input,
             facts,
             reads,
+            session_queries: scope.session_queries,
             mode: scope.mode,
             variables: input.variables.clone(),
             eager_changes: Map::new(),
@@ -331,11 +333,12 @@ impl PassDriver {
     }
 }
 
-pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
+pub(super) struct Run<'p, 'q, 'i, 'c, B: NodeCheckoutBackend> {
     rules: &'p CompiledRules,
     input: &'p PassInput<'i>,
     facts: &'p Map<String, Json>,
     reads: &'p mut CheckoutReads<'c, B>,
+    session_queries: Option<&'p mut (dyn HelperQueries + Send + 'q)>,
     mode: PassMode,
     pub(super) variables: Map<String, Json>,
     pub(super) eager_changes: Map<String, Json>,
@@ -344,7 +347,7 @@ pub(super) struct Run<'p, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) proxy_hooks: Vec<DeferredProxyHook>,
 }
 
-impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
+impl<'p, 'q, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 'i, 'c, B> {
     /// One rule through the loop; true when it applied an effect or blocked.
     async fn rule_applies(
         &mut self,
@@ -525,12 +528,13 @@ impl<'i, 'c, B: NodeCheckoutBackend + Send> Run<'_, 'i, 'c, B> {
         condition.evaluate(&mut self.scope()).await
     }
 
-    fn scope(&mut self) -> PassScope<'_, 'i, 'c, B> {
+    fn scope(&mut self) -> PassScope<'_, 'q, 'i, 'c, B> {
         PassScope {
             input: self.input,
             facts: self.facts,
             variables: &self.variables,
             reads: self.reads,
+            session_queries: self.session_queries.as_deref_mut(),
         }
     }
 
@@ -649,11 +653,12 @@ fn named(
     })
 }
 
-struct PassScope<'s, 'i, 'c, B: NodeCheckoutBackend> {
+struct PassScope<'s, 'q, 'i, 'c, B: NodeCheckoutBackend> {
     input: &'s PassInput<'i>,
     facts: &'s Map<String, Json>,
     variables: &'s Map<String, Json>,
     reads: &'s mut CheckoutReads<'c, B>,
+    session_queries: Option<&'s mut (dyn HelperQueries + Send + 'q)>,
 }
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
@@ -677,7 +682,7 @@ const TOOL_CALL_SUCCEEDED: &str = "tool_call_succeeded";
 const TOOL_CALL_FAILED: &str = "tool_call_failed";
 const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
-impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
+impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
         let json = named(self.input, self.facts, self.variables, name)?;
         Value::from_json(&json).ok()
@@ -686,6 +691,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     fn has_function(&self, name: &str) -> bool {
         is_checkout_helper(name)
             || helpers::is_path_helper(name)
+            || helpers::is_session_helper(name)
             || has_helper(self.input.host, name)
     }
 
@@ -707,6 +713,17 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
                 helpers::call_path_helper(self.reads, host, &mut NativeCompiler, name, &args)
                     .unwrap_or(Err(HelperError::Exception));
             return Box::pin(async move { result });
+        }
+        if helpers::is_session_helper(name) {
+            let Some(queries) = self.session_queries.as_deref_mut() else {
+                return Box::pin(async { Err(HelperError::UnavailableReader) });
+            };
+            return Box::pin(async move {
+                let mut reads = Reads::new(queries);
+                helpers::call_session_helper(&mut reads, name, &args)
+                    .await
+                    .unwrap_or(Err(HelperError::Exception))
+            });
         }
         if name == NAVIGATION_REQUIRES_INDEX {
             let result =
