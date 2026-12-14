@@ -113,17 +113,31 @@ fn active_values() -> Value {
     })
 }
 
-/// Publishes the public defaults and the recorder's startup patch for the cases that read
-/// the complete config projection or the configured approval list.
-async fn seed_config_reads(db: &Client, home: &Path) -> Result<(), String> {
+fn config_read_defaults() -> Result<BTreeMap<String, Value>, String> {
     let schema = public_config_schema();
     let properties = schema["properties"]
         .as_object()
         .ok_or("missing public config schema properties")?;
-    let mut values: BTreeMap<_, _> = properties
+    Ok(properties
         .keys()
         .filter_map(|key| exact_key_default(key).map(|value| (key.clone(), value.clone())))
-        .collect();
+        .collect())
+}
+
+#[test]
+fn config_read_seed_uses_the_recorder_float_default() {
+    let defaults = config_read_defaults().expect("public config defaults");
+    assert_eq!(
+        defaults.get("ai.decisions.failure_cooldown_seconds"),
+        Some(&json!(60.0)),
+        "the published seed preserves the recorder's float default"
+    );
+}
+
+/// Publishes the public defaults and the recorder's startup patch for the cases that read
+/// the complete config projection or the configured approval list.
+async fn seed_config_reads(db: &Client, home: &Path) -> Result<(), String> {
+    let mut values = config_read_defaults()?;
     // The e2e startup patch and QUIET_RUN_CONFIG are written in one revision by
     // recorder_daemon_v3.seed_runtime_config. Use a run-local socket directory.
     let overrides = BTreeMap::from([
