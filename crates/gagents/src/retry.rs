@@ -94,7 +94,7 @@ pub async fn termination_candidates(
 }
 
 /// The table admits only these four.
-fn pending_action(text: &str) -> Option<TerminalAction> {
+pub(crate) fn pending_action(text: &str) -> Option<TerminalAction> {
     match text {
         "complete" => Some(TerminalAction::Complete),
         "fail" => Some(TerminalAction::Fail),

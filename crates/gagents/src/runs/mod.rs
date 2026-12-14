@@ -1,8 +1,8 @@
 //! The agent run domain: the run row, the read that joins a caller's transaction, and the
 //! completion hand-off.
 //!
-//! Dormant. Nothing implements [`RunRowRead`] or [`completion::CompletionDelivery`] yet and
-//! nothing calls them; the agents rows supply the hub implementations and their callers.
+//! Dormant. [`hub_read::HubRunRows`] is the hub's [`RunRowRead`] and gdaemon's deliverer
+//! implements [`completion::CompletionDelivery`]; no production path calls either yet.
 
 pub mod completion;
 pub mod hub_read;
