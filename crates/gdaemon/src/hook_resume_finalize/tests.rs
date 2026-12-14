@@ -76,10 +76,6 @@ fn run(metadata: Option<Value>) -> RunReader {
         pending_terminal_action: None,
         pending_terminal_reason: None,
         termination_requested_at: None,
-        child_status: None,
-        wait_kind: None,
-        blocked_on_parent: None,
-        last_progress_at: None,
     })
 }
 
