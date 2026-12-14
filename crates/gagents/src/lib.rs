@@ -4,6 +4,7 @@
 //! agent run domain are declared dormant.
 
 pub mod admission;
+pub mod blocked_run;
 pub mod capture;
 pub mod checkout_reads;
 pub mod effects;
