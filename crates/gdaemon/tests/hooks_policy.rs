@@ -4,7 +4,9 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::Utc;
@@ -15,13 +17,17 @@ use gobby_core::family::{
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::hook_execution::{CwdMarkerCheckouts, UnboundCheckoutBackend};
+use gobby_daemon::front_door::hook_execution::{
+    CwdMarkerCheckouts, RulePass, UnboundCheckoutBackend, session_codex_observations,
+};
 use gobby_daemon::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
-    PolicySeams, adapter_execution, rule_pass, status_sink,
+    PendingToolContexts, PolicySeams, adapter_execution, rule_pass, status_sink,
 };
 use gobby_daemon::hook_rule_queries::HookRuleSessionQueries;
+use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome};
+use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
 use gobby_ingress::adapter_execution::{AdapterExecutionPort, AdapterOutcome};
 use gobby_sessions::StatusWorker;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
@@ -42,9 +48,11 @@ use gobby_workflows::engine::observers::{
 };
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::SessionSource;
 use gobby_workflows::normalize::PROVIDER_USER_DIRECTORIES;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::hook_execution::{
@@ -54,6 +62,32 @@ use crate::hook_execution::{
 const BLOCK_RULE: &str = "fixture-policy-block-read";
 const BLOCK_REASON: &str = "reading is closed by a synthetic rule";
 const WORKER_OP: &str = "communications.session_status_transition";
+const MCP_SERVER: &str = "fixture-server";
+const GATEWAY_TOOL: &str = "fixture-tool";
+const HOOK_TOOL: &str = "fixture-hook-tool";
+const GATE: &str = "fixture_gate";
+const AGY_ENVELOPE: &str = "n-1767225600000-fifo";
+const WAIT: Duration = Duration::from_secs(10);
+/// Each CLI's before-tool hook type and its hub session.
+const FIFO_CLIS: [(&str, &str, &str); 5] = [
+    ("claude", "pre-tool-use", SESSION),
+    (
+        "codex",
+        "PreToolUse",
+        "22222222-3333-4444-8555-666666666661",
+    ),
+    (
+        "droid",
+        "PreToolUse",
+        "22222222-3333-4444-8555-666666666662",
+    ),
+    (
+        "grok",
+        "pre_tool_use",
+        "22222222-3333-4444-8555-666666666663",
+    ),
+    ("agy", "PreToolUse", "22222222-3333-4444-8555-666666666664"),
+];
 
 #[test]
 fn rule_pass_is_composed_from_real_services() -> Result<()> {
@@ -62,7 +96,8 @@ fn rule_pass_is_composed_from_real_services() -> Result<()> {
     seed_rules(&hub)?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let context = context(&hub, &frames, &worker)?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let context = context(&hub, &frames, &worker, passes.hook)?;
     let port = adapter_execution(context.clone());
 
     let glob = run(
@@ -224,10 +259,253 @@ fn helper_queries_fail_closed() -> Result<()> {
     Ok(())
 }
 
+/// The hook door and the MCP gateway decide through one compiled rule owner: a rule blocks a
+/// gateway call and a hook call alike, and one driver counts both blocks.
+#[test]
+fn one_compiled_owner_for_ingress_and_rule_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    seed_rule(
+        &hub,
+        BLOCK_RULE,
+        20,
+        json!({"event": "before_tool", "effects": [{
+            "type": "block",
+            "mcp_tools": [
+                format!("{MCP_SERVER}:{GATEWAY_TOOL}"),
+                format!("{MCP_SERVER}:{HOOK_TOOL}"),
+            ],
+            "reason": BLOCK_REASON,
+        }]}),
+    )?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
+    let gateway = Arc::clone(&passes.gateway);
+    let driver = Arc::clone(&passes.hook.driver);
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let context = context(&hub, &Arc::default(), &worker, passes.hook)?;
+    let port = adapter_execution(context);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    let call = CanonicalCall {
+        server: MCP_SERVER.to_owned(),
+        tool: GATEWAY_TOOL.to_owned(),
+        arguments: Map::new(),
+    };
+    let caller = CallContext::new(SESSION, Some(PROJECT.to_owned()));
+    let decided = runtime.block_on(gateway.before(&caller, &call));
+    let payload = match &decided {
+        Ok(PolicyOutcome::Deny(payload)) => payload.clone(),
+        _ => Value::Null,
+    };
+    assert!(
+        payload.is_object(),
+        "the gateway pass denies the blocked call: {decided:?}"
+    );
+    assert_eq!(
+        json!({
+            "success": payload["success"],
+            "error_code": payload["error_code"],
+            "server_name": payload["server_name"],
+            "tool_name": payload["tool_name"],
+        }),
+        json!({
+            "success": false,
+            "error_code": "TOOL_BLOCKED",
+            "server_name": MCP_SERVER,
+            "tool_name": GATEWAY_TOOL,
+        }),
+        "Python's gateway deny payload: {payload}"
+    );
+    assert!(
+        payload["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(BLOCK_REASON)),
+        "the deny names the rule's reason: {payload}"
+    );
+    assert_eq!(
+        payload.as_object().map(Map::len),
+        Some(5),
+        "no key beyond Python's five: {payload}"
+    );
+
+    let mut input = tool("mcp__gobby__call_tool", &hub);
+    input["tool_input"] = json!({
+        "server_name": MCP_SERVER,
+        "tool_name": HOOK_TOOL,
+        "arguments": {},
+    });
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, input).header(SESSION);
+    let hooked = runtime
+        .block_on(port.0.execute(delivery.admitted()))
+        .map_err(|error| anyhow!("the hook delivery failed: {error:?}"))?;
+    assert_eq!(
+        hooked
+            .response
+            .get("hookSpecificOutput")
+            .and_then(|output| output.get("permissionDecision")),
+        Some(&json!("deny")),
+        "the hook pass denies the blocked call: {:?}",
+        hooked.response
+    );
+
+    assert_eq!(
+        driver
+            .outcome_snapshot()
+            .get("before_tool")
+            .map(|counts| counts.block),
+        Some(2),
+        "one driver counted the gateway block and the hook block"
+    );
+    assert_eq!(
+        gateway.deadline(),
+        PREFLIGHT_TIMEOUT,
+        "the gateway waits for the policy pass as long as for preflight"
+    );
+    Ok(())
+}
+
+/// For every CLI, a gateway call of a session whose hook pass holds the driver's FIFO waits
+/// behind that pass and runs once it ends.
+#[test]
+fn mixed_hook_gateway_fifo_all_cli() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    for (source, _, session) in FIFO_CLIS {
+        hub.session(session, EXTERNAL, HUB, source, PROJECT)?;
+    }
+    seed_rule(
+        &hub,
+        "fixture-policy-gate",
+        10,
+        json!({"event": "before_tool", "effects": [{"type": "proxy_hook", "handler": GATE}]}),
+    )?;
+    let gate = Arc::new(Gate::default());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            proxies: Arc::clone(&gate) as Arc<dyn ProxyHooks>,
+            ..seams()
+        },
+    );
+    let gateway = Arc::clone(&passes.gateway);
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let context = context(&hub, &Arc::default(), &worker, passes.hook)?;
+    let port = adapter_execution(context);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let local = tokio::task::LocalSet::new();
+
+    let (waited, ran) = local.block_on(&runtime, async {
+        let (mut waited, mut ran) = (Vec::new(), Vec::new());
+        for (source, hook_type, session) in FIFO_CLIS {
+            let entered = gate.entries.load(Ordering::SeqCst);
+            gate.hold.store(true, Ordering::SeqCst);
+            let execution = Arc::clone(&port.0);
+            let admitted = fifo_delivery(&hub, source, hook_type, session).admitted();
+            let hook = tokio::task::spawn_local(async move { execution.execute(admitted).await });
+            tokio::time::timeout(WAIT, async {
+                while gate.entries.load(Ordering::SeqCst) <= entered {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow!("the {source} hook pass never reached the gate"))?;
+
+            let policy = Arc::clone(&gateway);
+            let caller = CallContext::new(session, Some(PROJECT.to_owned()));
+            let call = CanonicalCall {
+                server: MCP_SERVER.to_owned(),
+                tool: GATEWAY_TOOL.to_owned(),
+                arguments: Map::new(),
+            };
+            let mut gated =
+                tokio::task::spawn_local(async move { policy.before(&caller, &call).await });
+            let early = tokio::time::timeout(Duration::from_millis(500), &mut gated).await;
+            waited.push((
+                source,
+                match &early {
+                    Err(_) => "pending".to_owned(),
+                    Ok(answered) => format!("{answered:?}"),
+                },
+            ));
+
+            gate.release.notify_one();
+            let hooked = tokio::time::timeout(WAIT, hook)
+                .await
+                .map_err(|_| anyhow!("the {source} hook pass never ended"))??;
+            let decided = match early {
+                Ok(joined) => joined?,
+                Err(_) => tokio::time::timeout(WAIT, gated)
+                    .await
+                    .map_err(|_| anyhow!("the {source} gateway pass never ended"))??,
+            };
+            ran.push((
+                source,
+                hooked
+                    .map(|outcome| outcome.evaluated)
+                    .map_err(|error| format!("{error:?}")),
+                decided,
+                gate.entries.load(Ordering::SeqCst) - entered,
+            ));
+        }
+        Ok::<_, anyhow::Error>((waited, ran))
+    })?;
+
+    assert_eq!(
+        waited,
+        FIFO_CLIS
+            .iter()
+            .map(|(source, _, _)| (*source, "pending".to_owned()))
+            .collect::<Vec<_>>(),
+        "each gateway pass waits behind its session's held hook pass"
+    );
+    assert_eq!(
+        ran,
+        FIFO_CLIS
+            .iter()
+            .map(|(source, _, _)| (*source, Ok(true), Ok(PolicyOutcome::Allow), 2))
+            .collect::<Vec<_>>(),
+        "(source, hook pass evaluated, gateway outcome, gate entries): each pass ran once, \
+         the gateway after the hook"
+    );
+    Ok(())
+}
+
+/// A before-tool delivery of `session` in `source`'s own payload keys.
+fn fifo_delivery(
+    hub: &Hub,
+    source: &'static str,
+    hook_type: &'static str,
+    session: &str,
+) -> Delivery {
+    let input = if source == "agy" {
+        json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [hub.project_dir],
+            "machine_id": HUB,
+            "toolCall": {"name": "view_file", "args": {"file_path": "README.md"}},
+        })
+    } else {
+        let mut input = tool("Glob", hub);
+        input["hook_event_name"] = json!(hook_type);
+        input
+    };
+    let delivery = Delivery::claude(hook_type, EpochScope::Local, input)
+        .source(source)
+        .header(session);
+    if source == "agy" {
+        delivery.envelope(AGY_ENVELOPE)
+    } else {
+        delivery
+    }
+}
+
 /// Two project rules on every before-tool call: one writes the project name the pass read into
 /// a session variable, one blocks Read.
 fn seed_rules(hub: &Hub) -> Result<()> {
-    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     for (name, priority, body) in [
         (
             "fixture-policy-variables",
@@ -245,14 +523,21 @@ fn seed_rules(hub: &Hub) -> Result<()> {
             ]}),
         ),
     ] {
-        admin.execute(
-            "INSERT INTO rule_definitions
-                 (id, name, priority, definition_json, enabled, tags, project_id)
-             VALUES (gen_random_uuid(), $1, $2, $3::text::jsonb, true, '[\"default\"]'::jsonb,
-                 $4::text::uuid)",
-            &[&name, &priority, &body.to_string(), &PROJECT],
-        )?;
+        seed_rule(hub, name, priority, body)?;
     }
+    Ok(())
+}
+
+/// One enabled project rule.
+fn seed_rule(hub: &Hub, name: &str, priority: i32, body: Value) -> Result<()> {
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO rule_definitions
+             (id, name, priority, definition_json, enabled, tags, project_id)
+         VALUES (gen_random_uuid(), $1, $2, $3::text::jsonb, true, '[\"default\"]'::jsonb,
+             $4::text::uuid)",
+        &[&name, &priority, &body.to_string(), &PROJECT],
+    )?;
     Ok(())
 }
 
@@ -271,15 +556,16 @@ fn context(
     hub: &Hub,
     frames: &Arc<Frames>,
     worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
 ) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
-    let pass = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams());
     assert_eq!(
         pass.tool_classes,
         ToolClassPolicy::default(),
         "no tool class source is bound yet"
     );
     extensions.insert(pass);
+    extensions.insert(session_codex_observations(None));
     extensions.insert(hub.transcripts.clone());
     extensions.insert(CwdMarkerCheckouts(Checkouts::new(admitted)));
     let calls = Arc::clone(worker);
@@ -349,6 +635,47 @@ fn seams() -> PolicySeams {
         helpers: Arc::new(NoHelpers),
         definitions: Arc::new(|| Box::new(NoDefinitions)),
         runs: Arc::new(NoRuns),
+        pending_tool_contexts: Arc::new(NotPending),
+    }
+}
+
+/// No hook holds a pending tool context.
+struct NotPending;
+
+impl PendingToolContexts for NotPending {
+    fn has_pending<'a>(
+        &'a self,
+        _: SessionSource,
+        _: Uuid,
+        _: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<bool, DriverError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+/// The proxy hooks the pass runs inside its session's FIFO slot: each run is an entry and
+/// leaves the input unchanged. With `hold` set, the next run takes `hold` and waits for
+/// `release`.
+#[derive(Default)]
+struct Gate {
+    entries: AtomicUsize,
+    hold: AtomicBool,
+    release: Notify,
+}
+
+impl ProxyHooks for Gate {
+    fn run<'a>(
+        &'a self,
+        _hooks: &'a [DeferredProxyHook],
+        _data: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
+        Box::pin(async move {
+            self.entries.fetch_add(1, Ordering::SeqCst);
+            if self.hold.swap(false, Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            Ok(ProxyResult::Unchanged)
+        })
     }
 }
 

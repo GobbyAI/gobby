@@ -562,8 +562,14 @@ impl Delivery {
         self
     }
 
+    /// This delivery from the CLI `source`.
+    pub(crate) fn source(mut self, source: &'static str) -> Self {
+        self.source = source;
+        self
+    }
+
     /// The envelope id header admission accepted.
-    fn envelope(mut self, envelope: &str) -> Self {
+    pub(crate) fn envelope(mut self, envelope: &str) -> Self {
         self.envelope = Some(envelope.to_owned());
         self
     }

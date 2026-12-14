@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::Pool;
@@ -26,10 +27,12 @@ use gobby_workflows::engine::native_driver::{
 use gobby_workflows::engine::observers::{NativeObservers, ObserverReads};
 use gobby_workflows::engine::pass::HelperHost;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::super::hook_execution::{HookExecution, RulePass};
+use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
 
 /// The rule pass's collaborators that no production owner provides yet.
 pub struct PolicySeams {
@@ -39,11 +42,30 @@ pub struct PolicySeams {
     pub helpers: Arc<dyn HelperHost>,
     pub definitions: DefinitionReads,
     pub runs: Arc<dyn RunTermination>,
+    pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
 }
 
-/// The rule pass over the hub at `pool`, reading projects as the hub machine `hub` sees them.
-/// Build it once: the driver orders each session's passes.
-pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePass {
+/// Whether a hook already holds a pending tool context for a gateway call
+/// (`has_pending_tool_context`, workflows/tool_context.py:225-241).
+pub trait PendingToolContexts: Send + Sync {
+    /// Whether session `session_id` of `source` holds a pending context for the call `data`.
+    fn has_pending<'a>(
+        &'a self,
+        source: SessionSource,
+        session_id: Uuid,
+        data: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<bool, DriverError>>;
+}
+
+/// The hook door's rule pass and the MCP gateway's pre-dispatch policy, over one driver.
+pub struct RulePasses {
+    pub hook: RulePass,
+    pub gateway: Arc<dyn PreDispatch>,
+}
+
+/// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
+/// them. Build them once: the driver orders each session's passes.
+pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     let PolicySeams {
         proxies,
         observer_reads,
@@ -51,6 +73,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePass {
         helpers,
         definitions,
         runs,
+        pending_tool_contexts: _,
     } = seams;
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
@@ -72,9 +95,29 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePass {
         definitions,
         Arc::new(lifecycle),
     );
-    RulePass {
-        driver: Arc::new(driver),
-        tool_classes: ToolClassPolicy::default(),
+    RulePasses {
+        hook: RulePass {
+            driver: Arc::new(driver),
+            tool_classes: ToolClassPolicy::default(),
+        },
+        gateway: Arc::new(GatewayPolicy),
+    }
+}
+
+/// The gateway's pre-dispatch policy.
+struct GatewayPolicy;
+
+impl PreDispatch for GatewayPolicy {
+    fn deadline(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn before<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async { Err(PolicyError::Unavailable) })
     }
 }
 
