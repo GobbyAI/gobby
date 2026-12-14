@@ -25,11 +25,18 @@ pub const READ_PATH: &str = "/api/files/read";
 /// The image route.
 pub const IMAGE_PATH: &str = "/api/files/image";
 
-/// The three rows, answered after the refusal gate and the credential check.
+/// Reports the checkout's Git status.
+pub const STATUS_PATH: &str = "/api/files/git-status";
+/// Reports a literal path's diff against HEAD.
+pub const DIFF_PATH: &str = "/api/files/git-diff";
+
+/// The checkout GET rows, answered after the refusal gate and the credential check.
 pub const CLAIMS: &[RouteClaim] = &[
     claim(Method::GET, PathMatch::Exact(TREE_PATH)),
     claim(Method::GET, PathMatch::Exact(READ_PATH)),
     claim(Method::GET, PathMatch::Exact(IMAGE_PATH)),
+    claim(Method::GET, PathMatch::Exact(STATUS_PATH)),
+    claim(Method::GET, PathMatch::Exact(DIFF_PATH)),
 ];
 
 const DEFAULT_MAX_SIZE: u64 = 1_048_576;
@@ -51,6 +58,8 @@ enum Wanted {
     Tree,
     Text { max_size: u64 },
     Image,
+    GitStatus,
+    GitDiff,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,11 +130,14 @@ impl Query {
         let project = required("project_id", value("project_id"));
         let path = match route {
             TREE_PATH => value("path").unwrap_or_default(),
+            STATUS_PATH => String::new(),
             _ => required("path", value("path")),
         };
         let wanted = match route {
             TREE_PATH => Wanted::Tree,
             IMAGE_PATH => Wanted::Image,
+            STATUS_PATH => Wanted::GitStatus,
+            DIFF_PATH => Wanted::GitDiff,
             _ => {
                 let max_size = value("max_size").map_or(Ok(DEFAULT_MAX_SIZE), |text| {
                     max_size(&text).map_err(|error| errors.push(error))
@@ -228,7 +240,7 @@ fn integer(text: &str) -> Option<String> {
 
 /// The root this machine's checkout of `project` is registered at. A deleted project keeps its
 /// checkout, as in Python. Each message repeats the caller's spelling of the id.
-async fn checkout_root(
+pub(crate) async fn checkout_root(
     services: &ProjectServices,
     project: &str,
 ) -> Result<String, Box<Response<Body>>> {
