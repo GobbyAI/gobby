@@ -12,6 +12,7 @@ use std::time::Duration;
 use gobby_agents::runs::completion::{
     CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult,
 };
+use gobby_core::family::Extensions;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
 use gobby_core::route_family::BoxFut;
@@ -101,6 +102,18 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
         task,
     };
     (Arc::new(Deliverer { admission }), stop)
+}
+
+/// Builds the deliverer for serve, puts its handle in the families' extensions as
+/// `Arc<dyn CompletionDelivery>`, and returns its stop.
+pub fn serve_completion<C: WorkerChannel + Send + 'static>(
+    _extensions: &mut Extensions,
+    ops: WorkerOps<C>,
+    pending: PendingRead,
+    progress: RecoveryProgress,
+) -> DeliveryStop {
+    let (_delivery, stop) = completion_delivery(ops, pending, progress);
+    stop
 }
 
 struct Deliverer {

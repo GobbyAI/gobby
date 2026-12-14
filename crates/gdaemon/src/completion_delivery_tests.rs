@@ -4,11 +4,15 @@ use std::time::Duration;
 
 use super::{
     COMPOSED_OP, EXISTING_OP, PendingRead, RereadFailed, completion_delivery, hub_pending,
+    serve_completion,
 };
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
 use anyhow::Result;
-use gobby_agents::runs::completion::{CompletionHandoff, CompletionRefusal, ComposedResult};
+use gobby_agents::runs::completion::{
+    CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult,
+};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
@@ -370,4 +374,72 @@ async fn the_hub_reread_counts_only_the_runs_own_rows() -> Result<()> {
     assert_eq!(pending(OTHER_RUN).await, Ok(1));
     assert_eq!(pending(Uuid::from_u128(0x5199)).await, Ok(0));
     Ok(())
+}
+
+/// The handle serve put in `extensions`, read as a family reads it.
+fn served_handle(extensions: Extensions) -> Option<Arc<Arc<dyn CompletionDelivery>>> {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: std::path::PathBuf::new(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    })
+    .extension::<Arc<dyn CompletionDelivery>>()
+}
+
+/// Worker ops with no generation attached, so every call answers that nothing is serving.
+fn detached() -> WorkerOps<FakeWorker> {
+    WorkerOps::new(watch::channel(None).1)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_served_handle_admits_a_handoff() {
+    let mut extensions = Extensions::new();
+    let _stop = serve_completion(
+        &mut extensions,
+        detached(),
+        Rereads::default().read(),
+        recovered(),
+    );
+
+    let admitted = match served_handle(extensions) {
+        Some(delivery) => Some(delivery.deliver_completion(existing(RUN)).await),
+        None => None,
+    };
+
+    assert!(
+        matches!(admitted, Some(Ok(()))),
+        "served hand-off: {admitted:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_served_handle_refuses_after_the_stop() {
+    let mut extensions = Extensions::new();
+    let stop = serve_completion(
+        &mut extensions,
+        detached(),
+        Rereads::default().read(),
+        recovered(),
+    );
+    let served = served_handle(extensions);
+    stop.stop().await;
+
+    let refused = match served {
+        Some(delivery) => Some(delivery.deliver_completion(existing(RUN)).await),
+        None => None,
+    };
+
+    assert!(
+        matches!(refused, Some(Err(CompletionRefusal::AdmissionClosed))),
+        "hand-off after the stop: {refused:?}"
+    );
 }
