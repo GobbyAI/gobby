@@ -170,7 +170,9 @@ fn tool_fields_and_outcomes_replay_equal() {
         "required-gobby.hooks.tool_outcomes.hook_event_tool_outcome",
         "hand-tool_outcomes.hook_event_tool_outcome",
         "contrast-tool_outcomes.tool_outcome_from_data",
+        "required-gobby.hooks.code_navigation_recovery.annotate_navigation_outcome",
         "required-gobby.hooks.code_navigation_recovery.annotate_navigation_outcome-verified",
+        "contrast-code_navigation_recovery.annotate_navigation_outcome",
     ] {
         let row = rows.iter().find(|row| row["id"] == id).expect(id);
         let observed = run(&json!({
