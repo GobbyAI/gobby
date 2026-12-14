@@ -28,6 +28,7 @@ use super::pass::{
 };
 use super::tool_class::ToolClassPolicy;
 use super::{CleanLedgerRelease, FactReads};
+use crate::condition::helpers::sessions::HelperQueries;
 use crate::condition::helpers::{call_argument_helper, has_argument_helper};
 use crate::condition::rule_queries::AgentDefinitions;
 use crate::condition::{Args, HelperError, HelperFuture};
@@ -331,6 +332,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             deadline,
             admission,
             ownership,
+            session_queries,
         } = input;
         // Dropped with this future: on completion, error, the caller's deadline or cancel.
         let _release = Release(admission);
@@ -454,6 +456,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             audit_step: None,
             refused_rule: None,
             ownership,
+            session_queries: session_queries
+                .map(|queries| queries as &mut (dyn HelperQueries + Send)),
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -596,6 +600,8 @@ struct Runner<'d, S, T> {
     refused_rule: Option<&'static str>,
     /// The delivery's ownership reads, when its caller supplied them.
     ownership: Option<ownership::LentOwnership<'d>>,
+    /// The delivery's session reads, when its caller supplied them.
+    session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
@@ -723,7 +729,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                     LoopScope {
                         mode,
                         aggregate_blocks: self.aggregate_blocks,
-                        session_queries: None,
+                        session_queries: self
+                            .session_queries
+                            .as_deref_mut()
+                            .map(|queries| queries as &mut (dyn HelperQueries + Send)),
                         task_queries: None,
                     },
                     Some(&mut self.allow_evaluations),

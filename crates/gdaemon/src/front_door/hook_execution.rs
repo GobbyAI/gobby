@@ -43,6 +43,7 @@ use gobby_ingress::project::{
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_workflows::engine::driver::{
@@ -58,7 +59,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
+use super::hook_runtime::helper_queries::HookRuleHelperQueries;
 use super::hook_runtime::policy::status_sink;
+use crate::hook_definition_reads::hook_definition_reads;
+use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
 use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
 
@@ -468,6 +472,12 @@ impl HookExecution {
             .await
             .map(|row| row.id)
         };
+        // The pass's session helpers read the hub's rows within the resolved project.
+        let definitions = hook_definition_reads(Arc::clone(binding.pool));
+        let mut helpers = HookRuleHelperQueries::new(
+            HookRuleSessionQueries::new(binding.pool, ProjectScope::Confined(project)),
+            definitions(),
+        );
         let evaluated = binding
             .pass
             .driver
@@ -480,6 +490,7 @@ impl HookExecution {
                 deadline: binding.deadline,
                 admission,
                 ownership: None,
+                session_queries: Some(&mut helpers),
             })
             .await;
         Ok(match evaluated {
@@ -647,7 +658,7 @@ impl HookExecution {
 /// What every rule pass of one delivery runs with.
 struct PassBinding<'a> {
     rows: &'a HookRows<'a>,
-    pool: &'a Pool,
+    pool: &'a Arc<Pool>,
     pass: &'a RulePass,
     adapter: &'a Translator,
     hub: Uuid,

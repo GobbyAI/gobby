@@ -10,7 +10,9 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
 };
@@ -21,7 +23,10 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::helper_queries::HookRuleHelperQueries;
 use super::policy::PendingToolContexts;
+use crate::hook_definition_reads::hook_definition_reads;
+use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 
@@ -97,6 +102,14 @@ impl GatewayPolicy {
             Some(id) => PassProject::Project(id),
             None => PassProject::GlobalOnly,
         };
+        // The session helpers read within the call's project; without one they answer
+        // unavailable.
+        let mut helpers = project.map(|id| {
+            HookRuleHelperQueries::new(
+                HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(id)),
+                hook_definition_reads(Arc::clone(&self.pool))(),
+            )
+        });
         let deadline = ctx
             .policy_not_after
             .get()
@@ -113,6 +126,9 @@ impl GatewayPolicy {
                 deadline,
                 admission: &mut NoAdmission,
                 ownership: None,
+                session_queries: helpers
+                    .as_mut()
+                    .map(|helpers| helpers as &mut (dyn HelperQueries + Send)),
             })
             .await;
         let response = match evaluated {
