@@ -433,3 +433,74 @@ async fn search_refresh_ranks_after_commit_and_falls_back() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn auto_uses_bm25_when_available() -> Result<()> {
+    let Some(fix) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let caller = fix.project("bm25-owner").await?;
+    let other = fix.project("bm25-other").await?;
+    let visible = fix
+        .skill(Some(caller), "field-guide", "Observations")
+        .await?;
+    let foreign = fix
+        .skill(Some(other), "other-guide", "Observations")
+        .await?;
+    let shadowed = fix.skill(None, "work-log", "Observations").await?;
+    fix.skill(Some(caller), "work-log", "Observations").await?;
+    fix.client
+        .execute(
+            "UPDATE skills SET content = 'Marmot observations' WHERE id = ANY($1)",
+            &[&vec![visible, foreign, shadowed]],
+        )
+        .await?;
+    fix.client
+        .execute(
+            "UPDATE skills SET metadata = '{\"category\":\"specimenlabel\"}' WHERE id = $1",
+            &[&visible],
+        )
+        .await?;
+
+    let query = |query, mode| SearchQuery {
+        query,
+        mode,
+        top_k: 5,
+        include_internal: false,
+        category: None,
+        tags_any: None,
+        tags_all: None,
+        allowed_names: None,
+    };
+    let hits = fix
+        .registry
+        .search(
+            Some(caller),
+            query("marmot", SearchMode::EmbeddingPreferred),
+        )
+        .await?;
+    assert_eq!(
+        hits.iter().map(|hit| hit.skill_id).collect::<Vec<_>>(),
+        [visible]
+    );
+    assert!(hits[0].score.is_finite() && hits[0].score > 0.0);
+
+    let keyword = fix
+        .registry
+        .search(Some(caller), query("marmot", SearchMode::Keyword))
+        .await?;
+    assert!(keyword.is_empty());
+    let fallback = fix
+        .registry
+        .search(
+            Some(caller),
+            query("specimenlabel", SearchMode::EmbeddingPreferred),
+        )
+        .await?;
+    assert_eq!(
+        fallback.iter().map(|hit| hit.skill_id).collect::<Vec<_>>(),
+        [visible]
+    );
+    assert!((fallback[0].score - 0.85).abs() < 1e-9);
+    Ok(())
+}
