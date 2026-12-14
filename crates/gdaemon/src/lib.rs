@@ -25,6 +25,7 @@ mod retention;
 pub mod serve;
 pub mod sessions_jobs;
 pub mod sessions_ports;
+pub mod sessions_windows;
 pub mod startup;
 #[cfg(unix)]
 pub mod state;
