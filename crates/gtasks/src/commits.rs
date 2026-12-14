@@ -13,7 +13,7 @@ mod service;
 
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
-mod test_support;
+pub(crate) mod test_support;
 
 pub use authority::{auto_link_commits, auto_link_session_commits};
 pub use service::{link_task_commit, unlink_task_commit};

@@ -530,7 +530,7 @@ pub(crate) async fn close_receipts(client: &Client, task_id: &str) -> Result<Val
 /// `list_attestations` as `model_dump(mode="json")` records in sequence order
 /// (`tasks/attestations.py:73-202`). Bodies are stored `model_dump_json()` output, so each
 /// record is its stored body with absent defaults filled, in the model's field order.
-async fn attestations(client: &Client, task_id: &str) -> Result<Vec<Value>, ReadError> {
+pub(crate) async fn attestations(client: &Client, task_id: &str) -> Result<Vec<Value>, ReadError> {
     let rows = client
         .query(
             "SELECT id::text, task_id::text, author, body FROM task_comments
