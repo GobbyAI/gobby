@@ -3920,7 +3920,7 @@ fn an_unadmitted_checkout_still_runs_the_pass() -> Result<()> {
 
 /// A captured log stream for one test thread.
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -3936,7 +3936,7 @@ impl std::io::Write for Logs {
 }
 
 impl Logs {
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.0
             .lock()
             .map(|buffer| {

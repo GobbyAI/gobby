@@ -10,6 +10,7 @@
 //! of its transports. The gateway shapes it for `/mcp`.
 
 mod descriptors;
+mod evidence;
 mod isoformat;
 mod listing;
 mod ops;
@@ -173,6 +174,19 @@ pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
         fragment(Slot::TasksLifecycle, write::lifecycle),
         fragment(Slot::TasksDependency, write::dependency),
     ]
+}
+
+/// Dormant task evidence reads for explicit composition.
+pub fn attestation_fragment(pool: Arc<Pool>) -> Fragment {
+    Fragment {
+        slot: Slot::TasksAttestations,
+        family: Box::new(Reads {
+            server: TASKS_SERVER,
+            description: TASKS_DESCRIPTION,
+            pool,
+            build: tools::attestations,
+        }),
+    }
 }
 
 /// One server contribution whose tools run over `pool`.
