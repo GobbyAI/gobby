@@ -348,6 +348,161 @@ async fn outstanding_monolith_counts_a_missing_file_as_zero_lines() {
     fixture.expect(&ledger(["missing.py"]), &[]).await;
 }
 
+async fn assert_projected_paths(fixture: &Fixture, paths: &[&str], expected: &[&str]) {
+    assert_projected(
+        fixture,
+        json!({"tool_input": {"file_paths": paths}}),
+        "projected_monolith_paths()",
+        expected,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+fn hard_link_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.source("source.py", 10);
+    fs::hard_link(
+        fixture.root.join("source.py"),
+        fixture.root.join("linked.py"),
+    )
+    .expect("fixture hard link");
+    fixture
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn outstanding_monolith_lists_a_hard_link_as_unavailable() {
+    let fixture = hard_link_fixture();
+    fixture
+        .expect(
+            &ledger(["linked.py"]),
+            &["linked.py (checkout_read_unavailable: hard_link (local))"],
+        )
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn projected_monolith_lists_a_hard_link_as_unavailable() {
+    let fixture = hard_link_fixture();
+    assert_projected_paths(
+        &fixture,
+        &["linked.py"],
+        &["linked.py (checkout_read_unavailable: hard_link (local))"],
+    )
+    .await;
+}
+
+#[cfg(unix)]
+fn unreadable_fixture() -> Option<Fixture> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if nix::unistd::geteuid().is_root() {
+        return None;
+    }
+    let fixture = Fixture::new();
+    fixture.source("unreadable.py", 10);
+    fs::set_permissions(
+        fixture.root.join("unreadable.py"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .expect("fixture denies source reads");
+    Some(fixture)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn outstanding_monolith_lists_an_unreadable_file_as_unavailable() {
+    let Some(fixture) = unreadable_fixture() else {
+        return;
+    };
+    fixture
+        .expect(
+            &ledger(["unreadable.py"]),
+            &["unreadable.py (checkout_read_unavailable: unreadable (local))"],
+        )
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn projected_monolith_lists_an_unreadable_file_as_unavailable() {
+    let Some(fixture) = unreadable_fixture() else {
+        return;
+    };
+    assert_projected_paths(
+        &fixture,
+        &["unreadable.py"],
+        &["unreadable.py (checkout_read_unavailable: unreadable (local))"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn monolith_helpers_do_not_list_a_directory_with_a_source_extension() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.root.join("directory.py")).expect("fixture source-named directory");
+    fixture.expect(&ledger(["directory.py"]), &[]).await;
+    assert_projected_paths(&fixture, &["directory.py"], &[]).await;
+}
+
+#[cfg(unix)]
+fn dangling_link_fixture() -> Fixture {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    symlink("missing.md", fixture.root.join("link.py")).expect("fixture guard-path link");
+    symlink("missing.py", fixture.root.join("link.md")).expect("fixture guard-path target");
+    symlink(
+        fixture.outside.join("missing.py"),
+        fixture.root.join("outside.py"),
+    )
+    .expect("fixture outside link");
+    fixture
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn projected_monolith_lists_only_confined_dangling_links() {
+    let fixture = dangling_link_fixture();
+    assert_projected_paths(
+        &fixture,
+        &["link.py", "link.md", "outside.py"],
+        &[
+            "link.py (checkout_read_unavailable: dangling_link (local))",
+            "link.md (checkout_read_unavailable: dangling_link (local))",
+        ],
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn outstanding_monolith_does_not_list_dangling_links() {
+    let fixture = dangling_link_fixture();
+    fixture
+        .expect(&ledger(["link.py", "link.md", "outside.py"]), &[])
+        .await;
+}
+
+#[tokio::test]
+async fn projected_monolith_lists_only_confined_missing_parent_traversal() {
+    let fixture = Fixture::new();
+    assert_projected_paths(
+        &fixture,
+        &["missing/../source.py", "missing/../../outside/escaped.py"],
+        &["source.py (checkout_read_unavailable: parent_traversal (local))"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn outstanding_monolith_does_not_list_missing_parent_traversal() {
+    let fixture = Fixture::new();
+    fixture.expect(&ledger(["missing/../source.py"]), &[]).await;
+}
+
 #[tokio::test]
 async fn outstanding_monolith_lists_1000_but_not_999_lines() {
     let fixture = Fixture::new();
