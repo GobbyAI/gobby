@@ -23,7 +23,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
-use gobby_core::postgres_pool::{Pool, PoolError};
+use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
@@ -215,12 +215,15 @@ pub(crate) fn raised(error: impl std::fmt::Display) -> ToolError {
     }
 }
 
-fn pool_failure(error: PoolError) -> ToolError {
-    raised(error)
+fn pool_failure(_error: PoolError) -> ToolError {
+    raised("Task storage is temporarily unavailable.")
 }
 
 fn write_failure(error: WriteError) -> ToolError {
-    raised(error)
+    match error {
+        WriteError::Transaction(TransactionError::Pool(error)) => pool_failure(error),
+        other => raised(other),
+    }
 }
 
 /// A tool's Python input schema, as recorded from Python's discovery answer.
