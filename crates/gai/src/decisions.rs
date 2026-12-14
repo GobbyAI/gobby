@@ -80,8 +80,12 @@ pub async fn evaluate(
             .as_deref()
             .and_then(|config| config.systemone_decision_endpoint(kind))
         else {
-            outcomes[index] = Failure::new("unconfigured", "no supported decision endpoint")
-                .outcome(&input["type"]);
+            let question_type = input["type"].as_str().unwrap_or_default();
+            outcomes[index] = Failure::new(
+                "unconfigured",
+                format!("no decisions endpoint serves {question_type}"),
+            )
+            .outcome(&input["type"]);
             continue;
         };
         let question = Question {
@@ -122,11 +126,28 @@ pub async fn evaluate(
 
 /// Assemble the tool result from the per-question outcomes.
 pub async fn evaluate_tool(ai: &AiState, state: &Value, questions: &[(String, Value)]) -> Value {
-    let answers: Map<String, Value> = evaluate(ai, state, questions).await.into_iter().collect();
-    let success = answers
-        .values()
-        .any(|outcome| outcome["success"].as_bool() == Some(true));
-    json!({"success": success, "answers": answers})
+    let outcomes = evaluate(ai, state, questions).await;
+    let success = outcomes
+        .iter()
+        .any(|(_, outcome)| outcome["success"].as_bool() == Some(true));
+    let mut result = if success {
+        json!({"success": true})
+    } else {
+        let (reason, detail) = outcomes
+            .first()
+            .and_then(|(_, outcome)| {
+                Some((outcome["reason"].as_str()?, outcome["detail"].as_str()?))
+            })
+            .unwrap_or(("invalid_request", "questions must hold 1 to 64 entries"));
+        json!({
+            "success": false,
+            "reason": reason,
+            "detail": detail,
+            "error": format!("{reason}: {detail}"),
+        })
+    };
+    result["answers"] = Value::Object(outcomes.into_iter().collect());
+    result
 }
 
 fn prepare_question(name: &str, input: &Value) -> Option<(DecisionKind, Value)> {
