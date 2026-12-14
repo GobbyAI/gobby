@@ -279,6 +279,7 @@ impl Fixture {
             startup: None,
             extensions: services,
         }));
+        gobby_workflows::registry::bind_export_home(&context);
         family
             .start(&context)
             .await
