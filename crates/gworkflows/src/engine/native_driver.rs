@@ -782,6 +782,35 @@ impl HelperHost for ArgumentHelpers {
     }
 }
 
+/// The production helper host for the rule pass and the step check. Scaffold: binds nothing.
+#[derive(Debug, Default)]
+pub struct RuleHelpers;
+
+impl RuleHelpers {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl HelperHost for RuleHelpers {
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        Err(HelperError::UnavailableReader)
+    }
+
+    fn has_function(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn call<'a>(
+        &'a self,
+        _context: HelperContext<'a>,
+        _name: &'a str,
+        _args: Args,
+    ) -> HelperFuture<'a> {
+        Box::pin(async { Err(HelperError::Exception) })
+    }
+}
+
 fn pass_error(error: PassError) -> DriverError {
     match error {
         PassError::DefinitionsUnavailable => DriverError::DefinitionsUnavailable,
