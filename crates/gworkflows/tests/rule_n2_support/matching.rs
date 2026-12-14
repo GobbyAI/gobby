@@ -136,6 +136,7 @@ fn command_vectors_equal() {
     let rows = frozen_rows();
     let named = [
         "entry-executable_command_subjects",
+        "contrast-command_matching.executable_command_subjects",
         "contrast-command_matching._selector_subjects",
         "contrast-command_matching.mask_quoted_spans",
         "contrast-command_matching._mask_quoted_command_boundaries",
