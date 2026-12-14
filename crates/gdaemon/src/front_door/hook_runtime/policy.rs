@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
@@ -23,6 +23,7 @@ use gobby_workflows::engine::pass::HelperHost;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::super::hook_execution::{HookExecution, RulePass};
@@ -58,8 +59,14 @@ pub struct RulePasses {
 }
 
 /// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
-/// them. Build them once: the driver orders each session's passes.
-pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
+/// them and the rule config from the epoch `_config` publishes. Build them once: the driver
+/// orders each session's passes.
+pub fn rule_pass(
+    pool: Arc<Pool>,
+    hub: Uuid,
+    _config: watch::Receiver<ConfigEpoch>,
+    seams: PolicySeams,
+) -> RulePasses {
     let PolicySeams {
         proxies,
         observer_reads,
