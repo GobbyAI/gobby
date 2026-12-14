@@ -110,6 +110,18 @@ pub(super) fn budget(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds).ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GenerationFormat {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy)]
+struct GenerationInput<'a> {
+    request: &'a TextGenerationRequest,
+    format: GenerationFormat,
+}
+
 pub struct TextGenerationService {
     state: Arc<AiState>,
     breaker: Mutex<Breaker>,
@@ -142,6 +154,16 @@ impl TextGenerationService {
         &self,
         request: TextGenerationRequest,
     ) -> Result<TextGenerationResult, GenerationError> {
+        self.generate_with(&request, GenerationFormat::Text, Ok)
+            .await
+    }
+
+    async fn generate_with<T>(
+        &self,
+        request: &TextGenerationRequest,
+        format: GenerationFormat,
+        finish: impl Fn(TextGenerationResult) -> Result<T, GenerationError>,
+    ) -> Result<T, GenerationError> {
         let Some(config) = self.state.config() else {
             return Err(GenerationError::Unavailable(CapabilityUnavailable {
                 provider: None,
@@ -150,7 +172,8 @@ impl TextGenerationService {
             }));
         };
         let (cancel, signal) = watch::channel(false);
-        let call = self.run(&request, &config, signal);
+        let input = GenerationInput { request, format };
+        let call = self.run(input, &config, signal, finish);
         let Some((total, limit)) = request
             .total_timeout_seconds
             .and_then(|total| budget(total).map(|limit| (total, limit)))
@@ -170,27 +193,31 @@ impl TextGenerationService {
         }
     }
 
-    /// The JSON entry (plan: green 8 binds JSON execution). Until then it reports the
-    /// capability unavailable through this service and mounts no route.
+    /// Generate a JSON object through a configured OpenAI-compatible endpoint.
     pub async fn generate_json(
         &self,
-        _request: TextGenerationRequest,
+        request: TextGenerationRequest,
     ) -> Result<Map<String, Value>, GenerationError> {
-        Err(GenerationError::Unavailable(CapabilityUnavailable {
-            provider: None,
-            model: None,
-            reason: Some("No native text_generate JSON adapter is available.".into()),
-        }))
+        self.generate_with(&request, GenerationFormat::Json, |result| {
+            serde_json::from_str(&result.text).map_err(|_| {
+                GenerationError::Failed(
+                    "structured generation returned an invalid JSON object".into(),
+                )
+            })
+        })
+        .await
     }
 
     /// `_generate_result` (_text_generation_service.py:375-407) with the candidate loop of
     /// `_try_generate_result_candidates` (:457-572).
-    async fn run(
+    async fn run<T>(
         &self,
-        request: &TextGenerationRequest,
+        input: GenerationInput<'_>,
         config: &AiConfigSnapshot,
         signal: watch::Receiver<bool>,
-    ) -> Result<TextGenerationResult, GenerationError> {
+        finish: impl Fn(TextGenerationResult) -> Result<T, GenerationError>,
+    ) -> Result<T, GenerationError> {
+        let request = input.request;
         let registry = CapabilityRegistry::build(&self.state);
         let status = registry.status(Capability::TextGenerate);
         let mut attempts = candidates::candidate_requests(request, config)?;
@@ -208,8 +235,9 @@ impl TextGenerationService {
                 return Err(cancellation_error());
             }
             match self
-                .attempt(request, attempt, &status, config, &budgets, signal.clone())
+                .attempt(input, attempt, &status, config, &budgets, signal.clone())
                 .await
+                .and_then(&finish)
             {
                 Ok(result) => return Ok(result),
                 Err(error) => errors.push((attempt.label(), error)),
@@ -220,7 +248,7 @@ impl TextGenerationService {
 
     async fn attempt(
         &self,
-        request: &TextGenerationRequest,
+        input: GenerationInput<'_>,
         attempt: &Attempt,
         status: &CapabilityStatus,
         config: &AiConfigSnapshot,
@@ -233,6 +261,16 @@ impl TextGenerationService {
             attempt.provider.as_deref(),
             attempt.model.as_deref(),
         )?;
+        if input.format == GenerationFormat::Json
+            && !(binding.adapter_style == AdapterStyle::OpenaiCompatible
+                && binding.metadata["protocol"] == "openai-compatible")
+        {
+            return Err(GenerationError::Unavailable(CapabilityUnavailable {
+                provider: Some(binding.provider.clone()),
+                model: attempt.model.clone(),
+                reason: Some("Provider does not support structured generation".into()),
+            }));
+        }
         // `candidate.model or next(iter(binding.models), ...)`: an empty model is falsy.
         let model = attempt
             .model
@@ -258,7 +296,7 @@ impl TextGenerationService {
             _ = cancellation_requested(signal.clone()) => return Err(cancellation_error()),
         };
         let outcome = self
-            .admitted(request, &attempt, binding, adapter, budgets, signal)
+            .admitted(input, &attempt, binding, adapter, budgets, signal)
             .await;
         let result = match outcome {
             Ok(result) => result,
@@ -270,7 +308,7 @@ impl TextGenerationService {
             }
         };
         self.breaker().record_success(&key, Instant::now());
-        validate_output(request, &result.text)?;
+        validate_output(input.request, &result.text)?;
         Ok(TextGenerationResult {
             text: result.text,
             provider: binding.provider.clone(),
@@ -284,13 +322,14 @@ impl TextGenerationService {
     /// spawn-cold lanes take a gate permit and the cold budget; others take the fast budget.
     async fn admitted(
         &self,
-        request: &TextGenerationRequest,
+        input: GenerationInput<'_>,
         attempt: &Attempt,
         binding: &CapabilityBinding,
         adapter: Adapter<'_>,
         budgets: &GenerationBudgets,
         signal: watch::Receiver<bool>,
     ) -> Result<TextResult, GenerationError> {
+        let request = input.request;
         let cold = spawn_cold(binding);
         let seconds = if cold {
             request
@@ -344,7 +383,7 @@ impl TextGenerationService {
                     .await
                 }
                 Adapter::ChatEndpoint(config) => tokio::select! {
-                    result = endpoint::generate(&self.state, config, binding, request, attempt) => result,
+                    result = endpoint::generate(&self.state, config, binding, request, attempt, input.format) => result,
                     _ = cancellation_requested(candidate_signal) => Err(cancellation_error()),
                 },
             }
