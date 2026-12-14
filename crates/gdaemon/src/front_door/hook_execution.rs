@@ -125,6 +125,26 @@ pub fn grok_sessions_root(home: Option<&Path>) -> GrokSessionsRoot {
     GrokSessionsRoot(home.map(|home| home.join(".grok/sessions")))
 }
 
+/// The one directory a Droid session's transcript may be read under, as a context extension.
+/// While none is bound, no Droid transcript is read.
+pub struct DroidSessionsRoot(pub Option<PathBuf>);
+
+/// The production root: Droid's sessions directory under the OS `home`. A delivery never
+/// names it; without a home no transcript is read.
+pub fn droid_sessions_root(home: Option<&Path>) -> DroidSessionsRoot {
+    DroidSessionsRoot(home.map(|home| home.join(".factory/sessions")))
+}
+
+/// The one directory an AGY conversation's transcript may be read under, as a context
+/// extension. While none is bound, no AGY transcript is read.
+pub struct AgyBrainRoot(pub Option<PathBuf>);
+
+/// The production root: AGY's brain directory under the OS `home`. A delivery never names
+/// it; without a home no transcript is read.
+pub fn agy_brain_root(home: Option<&Path>) -> AgyBrainRoot {
+    AgyBrainRoot(home.map(|home| home.join(".gemini/antigravity-cli/brain")))
+}
+
 /// The projects domain's cwd-marker checkout writer, as a context extension.
 pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
 
