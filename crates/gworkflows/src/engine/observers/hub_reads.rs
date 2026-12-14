@@ -11,11 +11,13 @@ use gobby_tasks::detail::load_task;
 use gobby_tasks::query::{ListFilters, list_tasks_snapshot};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
 use gobby_tasks::session_refs::found_work_task_links;
+use gobby_tasks::write::WriteError;
+use gobby_tasks::write::claims::{ObserverLinkAction, claim_lineage_task, link_session_task};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::reads::{ObserverRead, SessionRow, TaskLink, TaskRow, VariableMutator};
+use super::reads::{ClaimRepair, ObserverRead, SessionRow, TaskLink, TaskRow, VariableMutator};
 
 /// Hub operations for the native lifecycle observers.
 pub struct HubObserverReads {
@@ -25,6 +27,42 @@ pub struct HubObserverReads {
 impl HubObserverReads {
     pub fn new(pool: Arc<Pool>) -> Self {
         Self { pool }
+    }
+
+    pub async fn claim_task(
+        &self,
+        task_id: &str,
+        session_id: Uuid,
+        expected_owner: Uuid,
+    ) -> ObserverRead<ClaimRepair> {
+        let Ok(task_id) = Uuid::parse_str(task_id) else {
+            return ObserverRead::Unavailable;
+        };
+        match claim_lineage_task(&self.pool, task_id, session_id, expected_owner).await {
+            Ok(true) => ObserverRead::Available(ClaimRepair::Applied),
+            Ok(false) => ObserverRead::Available(ClaimRepair::Stale),
+            Err(error) => write_failure(error),
+        }
+    }
+
+    pub async fn link_task(
+        &self,
+        session_id: Uuid,
+        task_id: &str,
+        action: &str,
+    ) -> ObserverRead<()> {
+        let Ok(task_id) = Uuid::parse_str(task_id) else {
+            return ObserverRead::Unavailable;
+        };
+        let action = match action {
+            "claimed" => ObserverLinkAction::Claimed,
+            "worked_on" => ObserverLinkAction::WorkedOn,
+            _ => return ObserverRead::Unavailable,
+        };
+        match link_session_task(&self.pool, session_id, task_id, action).await {
+            Ok(()) => ObserverRead::Available(()),
+            Err(error) => write_failure(error),
+        }
     }
 
     pub async fn variable_subset(
@@ -216,6 +254,13 @@ fn read_failure<T>(error: TransactionError) -> ObserverRead<T> {
         {
             ObserverRead::Deadline
         }
+        _ => ObserverRead::Unavailable,
+    }
+}
+
+fn write_failure<T>(error: WriteError) -> ObserverRead<T> {
+    match error {
+        WriteError::Transaction(error) => read_failure(error),
         _ => ObserverRead::Unavailable,
     }
 }

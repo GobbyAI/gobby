@@ -312,6 +312,18 @@ def test_op_table_at_this_head() -> None:
     }
 
 
+def test_provisional_resume_finalization_op_accepts_only_handoff_ids() -> None:
+    registration = ops.OPS.get("finalize_resume_handoff")
+
+    assert registration is not None
+    assert set(registration.params) == {
+        "original_run_id",
+        "successor_run_id",
+        "child_session_id",
+    }
+    assert inspect.iscoroutinefunction(resolve(registration))
+
+
 def test_a_var_keyword_op_is_refused_at_registration() -> None:
     probe = DomainOp(name="probe", func=f"{__name__}:var_keyword_op", params={"a": decode.Int()})
 
