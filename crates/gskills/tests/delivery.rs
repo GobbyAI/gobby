@@ -1,5 +1,5 @@
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_skills::delivery::{DeliveryDocument, DeliveryTool, deliver};
+use gobby_skills::delivery::{DeliveryDocument, DeliveryTool, deliver as deliver_completions};
 use gobby_skills::scanner::Scanner;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -136,6 +136,30 @@ fn document(name: &str, path: Option<&str>, content: &str) -> DeliveryDocument {
 
 fn no_tracking(_: &[String]) -> Result<(), DomainError> {
     Ok(())
+}
+
+// Retain the identity-only assertions in the existing delivery tests.
+fn deliver(
+    documents: &[DeliveryDocument],
+    tool: DeliveryTool,
+    request: &Value,
+    scanner: &mut Scanner,
+    mut track: impl FnMut(&[String]) -> Result<(), DomainError>,
+) -> Value {
+    deliver_completions(
+        documents,
+        tool,
+        request,
+        scanner,
+        |completed| {
+            let identities: Vec<_> = completed
+                .iter()
+                .map(|item| item.identity.to_owned())
+                .collect();
+            track(&identities)
+        },
+        |_| {},
+    )
 }
 
 /// One synthetic rule, so no bundled scan rule is named.
@@ -359,6 +383,95 @@ fn completion_tracking_failure_keeps_the_successful_page() {
     assert_tracking_failure_preserves_page(&good, &failed);
     assert_eq!(successful_calls, vec![vec!["alpha".to_owned()]]);
     assert_eq!(failed_calls, successful_calls);
+}
+
+#[test]
+fn completion_tracking_carries_resolved_identity_and_effective_level() {
+    let mut alpha = document("alpha", None, "Alpha instructions.");
+    alpha.metadata = json!({"gobby":{"default_level":"quick","levels":["quick","deep"]}});
+    let mut guide = document("alpha", Some("references/guide.md"), "Guide instructions.");
+    guide.id = alpha.id;
+    let docs = [alpha, guide];
+    let mut calls = Vec::new();
+    for request in [
+        json!({"skill_id": docs[0].id.to_string()}),
+        json!({"names":["alpha:references/guide.md","alpha"], "levels":{"alpha":"deep"}}),
+    ] {
+        let page = deliver_completions(
+            &docs,
+            DeliveryTool::Entry,
+            &request,
+            &mut scanner(),
+            |completed| {
+                calls.push(
+                    completed
+                        .iter()
+                        .map(|item| (item.identity.to_owned(), item.level.map(str::to_owned)))
+                        .collect::<Vec<_>>(),
+                );
+                Ok(())
+            },
+            |error| panic!("successful tracking produced a diagnostic: {error}"),
+        );
+        assert_eq!(result(&page)["page"]["complete"], true);
+    }
+    assert_eq!(
+        calls,
+        [
+            vec![("alpha".to_owned(), Some("quick".to_owned()))],
+            vec![
+                ("alpha:references/guide.md".to_owned(), None),
+                ("alpha".to_owned(), Some("deep".to_owned())),
+            ],
+        ],
+        "each page tracks one ordered set of resolved completions",
+    );
+}
+
+#[test]
+fn completion_tracking_failure_reports_privately_and_preserves_continuation() {
+    let docs = [
+        document("alpha", None, "First instructions."),
+        document("beta", None, &unicode_body()),
+    ];
+    let request = json!({"names":["alpha","beta"]});
+    let expected = stream(&docs, DeliveryTool::Entry, request.clone());
+    let mut attempts = Vec::new();
+    let mut diagnostics = Vec::new();
+    let first = deliver_completions(
+        &docs,
+        DeliveryTool::Entry,
+        &request,
+        &mut scanner(),
+        |completed| {
+            attempts.push(
+                completed
+                    .iter()
+                    .map(|item| item.identity.to_owned())
+                    .collect::<Vec<_>>(),
+            );
+            Err(DomainError::new(
+                DomainErrorClass::Unavailable,
+                "tracking unavailable",
+            ))
+        },
+        |error| diagnostics.push((error.class(), error.message().to_owned())),
+    );
+    assert_eq!(first, expected[0]);
+    assert_eq!(attempts, [vec!["alpha".to_owned()]]);
+    let cursor = next_cursor(&first).expect("the second instruction needs more pages");
+    assert_eq!(
+        stream(&docs, DeliveryTool::Entry, json!({"cursor":cursor})),
+        expected[1..],
+    );
+    assert_eq!(
+        diagnostics,
+        [(
+            DomainErrorClass::Unavailable,
+            "tracking unavailable".to_owned()
+        )],
+        "one private diagnostic for the failed tracking attempt",
+    );
 }
 
 #[test]

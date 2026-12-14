@@ -44,19 +44,36 @@ pub struct DeliveryDocument {
 
 type Tracker<'a> = &'a mut dyn FnMut(&[String]) -> Result<(), DomainError>;
 
+/// An instruction completed by a delivery page.
+pub struct Completion<'a> {
+    pub identity: &'a str,
+    pub level: Option<&'a str>,
+}
+
 /// Answer one `get_skill` (`Entry`) or `get_skill_file` (`Reference`) request.
-/// `track` receives the identities a page completes; its failure never
+/// `track` receives the instructions a page completes; its failure never
 /// changes the page.
 pub fn deliver(
     documents: &[DeliveryDocument],
     tool: DeliveryTool,
     request: &Value,
     _scanner: &mut Scanner,
-    mut track: impl FnMut(&[String]) -> Result<(), DomainError>,
+    mut track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
+    _diagnose_tracking_failure: impl FnMut(&DomainError),
 ) -> Value {
+    let mut track_identities = |identities: &[String]| {
+        let completed: Vec<_> = identities
+            .iter()
+            .map(|identity| Completion {
+                identity,
+                level: None,
+            })
+            .collect();
+        track(&completed)
+    };
     let outcome = match tool {
-        DeliveryTool::Entry => entry(documents, request, &mut track),
-        DeliveryTool::Reference => reference(documents, request, &mut track),
+        DeliveryTool::Entry => entry(documents, request, &mut track_identities),
+        DeliveryTool::Reference => reference(documents, request, &mut track_identities),
     };
     match outcome {
         Ok(page) | Err(page) => page,
