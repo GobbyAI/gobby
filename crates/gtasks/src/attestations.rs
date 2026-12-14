@@ -136,6 +136,25 @@ mod tests {
     }
 
     #[test]
+    fn attestation_body_truncates_submicrosecond_instants() -> Result<()> {
+        let mut record = attestation()?;
+        for (instant, expected) in [
+            ("2026-02-01T12:00:00.000000999Z", "2026-02-01T12:00:00Z"),
+            (
+                "2026-02-01T12:00:00.123456999Z",
+                "2026-02-01T12:00:00.123456Z",
+            ),
+        ] {
+            record.recorded_at = instant.parse()?;
+            record.prepare_body(Map::new(), 1, "fixture-author", "fixture-digest", &[]);
+            assert_eq!(record.body["created_at"], expected);
+            // The task timestamp written by persistence must use the same instant.
+            assert_eq!(record.recorded_at, expected.parse::<DateTime<Utc>>()?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn attestation_persistence_commits_evidence_and_task_timestamp() -> Result<()> {
         with_database(async |mut client| {
             let evidence = attestation()?;
