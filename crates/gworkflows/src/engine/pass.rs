@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::condition::helpers::{
     self, CHECKOUT_WRITE_PATHS_MATCH, assistant_response::assistant_response_text,
 };
+use crate::condition::regex_specs::NativeCompiler;
 use crate::condition::rule_queries::QueryFuture;
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
@@ -680,7 +681,9 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
     }
 
     fn has_function(&self, name: &str) -> bool {
-        is_checkout_helper(name) || has_helper(self.input.host, name)
+        is_checkout_helper(name)
+            || helpers::is_path_helper(name)
+            || has_helper(self.input.host, name)
     }
 
     fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
@@ -691,6 +694,15 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, B> {
                 self.input.project_path,
                 &args,
             );
+            return Box::pin(async move { result });
+        }
+        if helpers::is_path_helper(name) {
+            let Some(host) = self.input.path_host else {
+                return Box::pin(async { Err(HelperError::UnavailableReader) });
+            };
+            let result =
+                helpers::call_path_helper(self.reads, host, &mut NativeCompiler, name, &args)
+                    .unwrap_or(Err(HelperError::Exception));
             return Box::pin(async move { result });
         }
         if name == NAVIGATION_REQUIRES_INDEX {

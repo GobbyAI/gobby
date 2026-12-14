@@ -431,6 +431,23 @@ async fn call_authority_helper(
     })
 }
 
+/// Whether the rule pass dispatches this helper through its PathHost.
+pub fn is_path_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "agent_workspace_write_dirs"
+            | "credential_file_access"
+            | "is_current_plan_artifact"
+            | "plan_write_paths_allowed"
+            | "requires_task_for_any_touched_file"
+            | "session_transcript_write"
+            | "temp_scratchpad_write"
+            | "temp_write_admitted_dirs"
+            | "touches_docker_policy_path"
+            | "write_paths_within"
+    )
+}
+
 /// The path helpers (`PATH_CONDITION_HELPERS`) bound so far, reading through the delivery's
 /// checkout. `None` for any other name.
 pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(

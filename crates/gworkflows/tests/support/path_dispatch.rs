@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use gobby_workflows::condition::helpers::{
-    call_path_helper, paths::PathHost, read_path_patterns::HostEnvironment,
+    INVENTORY, call_path_helper, is_path_helper, paths::PathHost,
+    read_path_patterns::HostEnvironment,
 };
 use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::value::truthy;
@@ -185,13 +186,37 @@ fn direct_answer(root: &Path, host: &PathHost, case: &Case) -> ConditionValue {
         .expect("direct fixture dispatch succeeds")
 }
 
+fn assert_path_registration(root: &Path, host: &PathHost, cases: &[Case]) {
+    let local = LocalCheckout::default();
+    let mut node = ScriptedCheckout::new(std::iter::empty());
+    let mut reads =
+        CheckoutReads::new(EpochScope::Local, root.to_str().unwrap(), &local, &mut node);
+    let empty_args = Args::default();
+    for &name in INVENTORY {
+        let expected = cases.iter().any(|case| case.name == name);
+        assert_eq!(
+            is_path_helper(name),
+            expected,
+            "{name} rule-pass registration"
+        );
+        let registered = call_path_helper(&mut reads, host, &mut NativeCompiler, name, &empty_args);
+        assert_eq!(
+            registered.is_some(),
+            expected || name == "write_paths_match",
+            "{name} direct dispatcher registration"
+        );
+    }
+}
+
 #[tokio::test]
 async fn path_helpers_with_a_host_match_direct_dispatch_in_the_rule_pass() {
     let checkout = tempfile::tempdir().expect("fixture checkout");
     let root = checkout.path().canonicalize().expect("absolute checkout");
     let host = path_host(&root);
+    let cases = cases(&root);
+    assert_path_registration(&root, &host, &cases);
     let mut mismatches = Vec::new();
-    for case in cases(&root) {
+    for case in cases {
         let direct = direct_answer(&root, &host, &case);
         let outcome = run_pass(&root, Some(&host), &case).await;
         let actual = (
