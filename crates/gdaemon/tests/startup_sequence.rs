@@ -856,7 +856,7 @@ async fn refusal_is_published_before_any_listener_serves() {
     let config =
         BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sh","-c","exit 0"]"#))
             .expect("a backend config");
-    let supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+    let supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust);
     let door = door_over(supervisor.subscribe());
 
     // The hold task is never spawned, so only the publish can set the status.

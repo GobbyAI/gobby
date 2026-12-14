@@ -674,7 +674,7 @@ async fn standby_does_not_spawn_a_backend() -> Result<()> {
             Some(Arc::new(NamedLock::new(lease))),
             claim,
             config,
-            RunnerMode::Python,
+            RunnerMode::Rust,
         );
         let (_tx, rx) = watch::channel(false);
         assert_eq!(supervisor.run(rx).await?, SupervisorExit::Standby);
@@ -1334,7 +1334,7 @@ async fn lease_lock_held_by_another_task_fails_the_supervisor_at_its_bound() -> 
         config.lease_lock_limit = Duration::from_millis(300);
         config.report_interval = Duration::from_millis(100);
         let mut supervisor =
-            BackendSupervisor::with_runner(Some(lease.clone()), claim, config, RunnerMode::Python);
+            BackendSupervisor::with_runner(Some(lease.clone()), claim, config, RunnerMode::Rust);
         let (_stop, rx) = watch::channel(false);
         // The wait reason the front door reports, observed while the supervisor waits.
         let mut wait = supervisor.subscribe_wait();
@@ -1487,7 +1487,7 @@ async fn lease_lock_wait_writes_progress_to_startup_timings() -> Result<()> {
         config.lease_lock_limit = Duration::from_secs(1);
         config.report_interval = Duration::from_millis(100);
         let mut supervisor =
-            BackendSupervisor::with_runner(Some(lease.clone()), claim, config, RunnerMode::Python);
+            BackendSupervisor::with_runner(Some(lease.clone()), claim, config, RunnerMode::Rust);
         let (_stop, rx) = watch::channel(false);
         let outcome = timeout(Duration::from_secs(10), supervisor.run(rx)).await?;
         outcome.expect_err("a lock held past the bound must fail the supervisor");
