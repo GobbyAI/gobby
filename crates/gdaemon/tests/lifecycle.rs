@@ -1891,11 +1891,11 @@ struct Runtime {
 async fn start_runtime(
     db: &TestDb,
     machine: &str,
-    script: &str,
+    worker: (&str, RunnerMode),
     tune: impl FnOnce(&mut BackendConfig),
     family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
 ) -> Result<Runtime> {
-    start_runtime_serving(db, machine, script, (None, None), tune, family).await
+    start_runtime_serving(db, machine, worker, (None, None), tune, family).await
 }
 
 fn hub_bootstrap() -> HubDatabaseBootstrap {
@@ -1918,7 +1918,7 @@ fn hub_bootstrap() -> HubDatabaseBootstrap {
 async fn start_runtime_serving(
     db: &TestDb,
     machine: &str,
-    script: &str,
+    (script, runner): (&str, RunnerMode),
     (serve_pool, native_ws): (Option<Arc<Pool>>, Option<NativeWs>),
     tune: impl FnOnce(&mut BackendConfig),
     family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
@@ -1940,7 +1940,7 @@ async fn start_runtime_serving(
     tune(&mut config);
     let write_token = config.write_token.clone();
     let supervisor =
-        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, RunnerMode::Python);
+        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, runner);
     let state = Arc::new(RuntimeState {
         mode: RunMode::Hub,
         lease: Some(Arc::clone(&lease)),
@@ -2016,7 +2016,7 @@ async fn a_promote_while_a_lost_lease_drains_is_refused_and_installs_no_epoch() 
         let runtime = start_runtime(
             db,
             "drain-promote-owner",
-            IGNORE_TERM,
+            (IGNORE_TERM, RunnerMode::Python),
             |config| config.drain_timeout = Duration::from_secs(5),
             |lease| Box::leak(Box::new(PausesHooks::new(lease))),
         )
@@ -2093,7 +2093,7 @@ async fn a_promote_after_the_lease_is_released_and_before_the_services_stop_is_r
         let runtime = start_runtime(
             db,
             "stopping-owner",
-            READY_UNTIL_EOF,
+            (READY_UNTIL_EOF, RunnerMode::Python),
             |_| {},
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
@@ -2206,7 +2206,7 @@ async fn the_serve_pool_writes_only_inside_an_admitted_lifetime() -> Result<()> 
         let runtime = start_runtime_serving(
             db,
             "serve-pool-owner",
-            READY_UNTIL_EOF,
+            (READY_UNTIL_EOF, RunnerMode::Python),
             (Some(Arc::clone(&pool)), None),
             |_| {},
             move |lease| {
@@ -2336,7 +2336,7 @@ async fn a_restart_of_the_terminals_hands_the_lease_to_the_next_lifetime_at_the_
         let runtime = start_runtime(
             db,
             "restart-owner",
-            RESTARTS_TERMINALS_ONCE,
+            (RESTARTS_TERMINALS_ONCE, RunnerMode::Python),
             |_| {},
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
@@ -2413,7 +2413,7 @@ async fn a_restart_of_the_terminals_keeps_the_sockets_open_until_the_stop() -> R
         let runtime = start_runtime_serving(
             db,
             "restart-sockets-owner",
-            RESTARTS_TERMINALS_ONCE,
+            (RESTARTS_TERMINALS_ONCE, RunnerMode::Python),
             (None, Some(socket.native())),
             |_| {},
             |lease| Box::leak(Box::new(PausesHooks::new(lease))),
@@ -2480,7 +2480,7 @@ async fn a_lease_session_that_ends_during_activation_leaves_no_active_watch_at_t
         let runtime = start_runtime(
             db,
             "activation-owner",
-            READY_UNTIL_EOF,
+            (READY_UNTIL_EOF, RunnerMode::Rust),
             |_| {},
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
@@ -2527,7 +2527,7 @@ async fn a_lease_lock_error_at_the_lifetime_start_leaves_no_active_watch_at_the_
         let runtime = start_runtime(
             db,
             "entry-lock-owner",
-            READY_UNTIL_EOF,
+            (READY_UNTIL_EOF, RunnerMode::Rust),
             |config| config.lease_lock_limit = Duration::from_millis(500),
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
