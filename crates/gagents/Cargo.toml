@@ -25,4 +25,4 @@ uuid = { version = "1", features = ["v4", "v5"] }
 [dev-dependencies]
 anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
