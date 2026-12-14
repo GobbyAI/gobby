@@ -11,6 +11,7 @@ use gobby_sessions::SessionServices;
 use gobby_sessions::mutate::StatusSink;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{DriverError, RuleDriver};
+use gobby_workflows::engine::eval_context::RuleConfig;
 use gobby_workflows::engine::hub_enforcement::{
     HubToolEnforcement, RunTermination, ToolRegistrations,
 };
@@ -59,12 +60,12 @@ pub struct RulePasses {
 }
 
 /// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
-/// them and the rule config from the epoch `_config` publishes. Build them once: the driver
+/// them and the rule config from the epoch `config` publishes. Build them once: the driver
 /// orders each session's passes.
 pub fn rule_pass(
     pool: Arc<Pool>,
     hub: Uuid,
-    _config: watch::Receiver<ConfigEpoch>,
+    config: watch::Receiver<ConfigEpoch>,
     seams: PolicySeams,
 ) -> RulePasses {
     let PolicySeams {
@@ -95,7 +96,10 @@ pub fn rule_pass(
         OwnedHubDriverStore::new(Arc::clone(&pool), hub),
         definitions,
         Arc::new(lifecycle),
-    );
+    )
+    // Each event reads the epoch published now (core.py:321-330); unpublished, the engine's
+    // defaults apply.
+    .with_rule_config(move || RuleConfig::from_values(&config.borrow().active_values));
     let driver: Arc<dyn RuleDriver> = Arc::new(driver);
     let tool_classes = ToolClassPolicy::default();
     RulePasses {
