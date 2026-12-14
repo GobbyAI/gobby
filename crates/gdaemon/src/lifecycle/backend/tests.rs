@@ -1700,6 +1700,33 @@ async fn rust_mode_spawn_sets_the_marker_and_python_default_does_not() -> anyhow
     Ok(())
 }
 
+/// A supervisor built without a named runner launches its backend as the marked worker: the
+/// spawn carries the marker with its channel and credential descriptors, and the child holds the
+/// worker attachment.
+#[tokio::test]
+async fn the_default_supervisor_launches_a_marked_worker() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+        .expect("fresh pid file is claimable");
+    let supervisor = BackendSupervisor::with_lease(None, claim, probe_config(home.path())?);
+    let (child, recorded) = run_probe(&supervisor.config, supervisor.spawn_generations()).await?;
+    assert_eq!(
+        recorded_env(&recorded, WORKER_MARKER_ENV),
+        Some("1"),
+        "a default start is marked"
+    );
+    assert!(
+        recorded_fd(&recorded, WORKER_CHANNEL_FD_ENV).is_some()
+            && recorded_fd(&recorded, WORKER_CREDENTIAL_FD_ENV).is_some(),
+        "a default start is named its channel and credential descriptors"
+    );
+    assert!(
+        child.worker.is_some(),
+        "a default start holds the worker attachment"
+    );
+    Ok(())
+}
+
 /// The shell's own exports, which every command it runs carries. They are not the spawn's.
 const SHELL_EXPORTS: [&str; 4] = ["_", "OLDPWD", "PWD", "SHLVL"];
 
