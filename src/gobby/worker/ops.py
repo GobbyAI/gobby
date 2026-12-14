@@ -205,6 +205,41 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         },
     ),
     DomainOp(
+        name="communications.mirror_session_message",
+        func="gobby.worker.session_transcript_mirror:mirror_session_message",
+        params={
+            "session_id": Str(),
+            "message_id": Str(),
+            "content": Str(),
+            "metadata": Optional(JsonObject()),
+        },
+    ),
+    DomainOp(
+        name="communications.retry_transcript_deliveries",
+        func="gobby.worker.session_transcript_mirror:retry_transcript_deliveries",
+        params={"session_id": Str()},
+    ),
+    DomainOp(
+        name="communications.transcript_mirror_start_offset",
+        func="gobby.worker.session_transcript_mirror:transcript_mirror_start_offset",
+        params={"session_id": Str()},
+    ),
+    DomainOp(
+        name="communications.hold_transcript_message",
+        func="gobby.worker.session_transcript_mirror:hold_transcript_message",
+        params={
+            "session_id": Str(),
+            "message_id": Str(),
+            "content": Str(),
+            "metadata": JsonObject(),
+        },
+    ),
+    DomainOp(
+        name="communications.get_transcript_delivery",
+        func="gobby.worker.session_transcript_mirror:get_transcript_delivery",
+        params={"session_id": Str(), "message_id": Str()},
+    ),
+    DomainOp(
         name="recovery.restart_session_reconciliation",
         func="gobby.worker.recovery:restart_session_reconciliation",
         params={
