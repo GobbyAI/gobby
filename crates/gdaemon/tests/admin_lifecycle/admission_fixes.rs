@@ -19,7 +19,7 @@ async fn assert_refusal(
     assert!(admission.is_err(), "expected refusal, got {admission:?}");
     let response = admission.unwrap_err();
     assert_eq!(response.status(), status);
-    assert_eq!(response_json(response).await, body);
+    assert_eq!(response_json(*response).await, body);
     case.assert_no_port_call();
     assert!(!case.ports.stop.in_progress());
     case.assert_no_marker();

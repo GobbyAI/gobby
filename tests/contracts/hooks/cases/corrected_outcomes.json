@@ -1,0 +1,18 @@
+{
+  "kind": "corrected_outcomes",
+  "record": "docs/port/record.md, HOOK-ENV fail-closed differences (D18)",
+  "rows": {
+    "hub_machine_missing": {
+      "python": {"status": 200, "body": {"continue": true}, "adapter_calls": 1},
+      "native": {"status": 403, "body": {"code": "hook_machine_mismatch"}}
+    },
+    "remote_machine_not_uuid": {
+      "python": {"status": 200, "body": {"continue": true}, "adapter_calls": 2},
+      "native": {"status": 403, "body": {"code": "hook_machine_mismatch"}}
+    },
+    "non_string_hook_type": {
+      "python": {"status": 200, "body": {"continue": true}, "adapter_calls": 3},
+      "native": {"status": 400, "body": {"detail": "hook_type required"}}
+    }
+  }
+}

@@ -25,6 +25,15 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// The adopted claim when one was handed over, else a direct claim of `home`'s `gobby.pid`.
+/// A refused adoption never reaches here, so no refusal falls back to a direct claim.
+fn held_or_direct(home: &Path, claim: Option<PidFileClaim>) -> Result<Option<PidFileClaim>> {
+    match claim {
+        Some(claim) => Ok(Some(claim)),
+        None => Ok(claim_from_environment(&home.join("gobby.pid"))?),
+    }
+}
+
 /// Only a Rust-managed worker has a local admission generation.
 pub(crate) fn worker_admission(
     form: crate::startup::StartForm,
@@ -54,6 +63,17 @@ impl NodeServices {
         path: &Path,
         home: &Path,
     ) -> Result<Option<(Arc<Self>, PidFileClaim)>> {
+        Self::prepare_claimed(bootstrap, path, home, None)
+    }
+
+    /// [`Self::prepare`] holding `claim`, an adopted inherited claim, or claiming directly
+    /// when it is `None`.
+    pub fn prepare_claimed(
+        bootstrap: &HubDatabaseBootstrap,
+        path: &Path,
+        home: &Path,
+        claim: Option<PidFileClaim>,
+    ) -> Result<Option<(Arc<Self>, PidFileClaim)>> {
         bootstrap.api_key.as_ref().with_context(|| {
             format!(
                 "node bootstrap {} has no api_key; run `gobby auth login` to enroll",
@@ -80,7 +100,7 @@ impl NodeServices {
             None
         };
         let relay = HubRelay::new(hub_daemon_url, pem.as_deref())?;
-        let Some(claim) = claim_from_environment(&home.join("gobby.pid"))? else {
+        let Some(claim) = held_or_direct(home, claim)? else {
             return Ok(None);
         };
         let installation =
@@ -170,12 +190,25 @@ impl RuntimeState {
         pool: Option<Arc<Pool>>,
         runner: RunnerMode,
     ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
+        Self::prepare_claimed(bootstrap, home, secret, pool, runner, None)
+    }
+
+    /// [`Self::prepare_with_runner`] holding `claim`, an adopted inherited claim, or claiming
+    /// directly when it is `None`.
+    pub fn prepare_claimed(
+        bootstrap: &HubDatabaseBootstrap,
+        home: &Path,
+        secret: &str,
+        pool: Option<Arc<Pool>>,
+        runner: RunnerMode,
+        claim: Option<PidFileClaim>,
+    ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
         if bootstrap.mode == RunMode::Node {
             anyhow::bail!(
                 "a node takes no native runtime; NodeServices::prepare claims its PID file"
             );
         }
-        let Some(claim) = claim_from_environment(&home.join("gobby.pid"))? else {
+        let Some(claim) = held_or_direct(home, claim)? else {
             return Ok(None);
         };
         let pool = pool.context("native runtime ownership requires bootstrap database_url")?;
@@ -231,7 +264,10 @@ impl RuntimeState {
         bootstrap: HubDatabaseBootstrap,
         terminals: gobby_terminals::family::RouteLatch,
         home: std::path::PathBuf,
-        families: crate::family_start::ProcessFamilies,
+        (families, native_routes): (
+            crate::family_start::ProcessFamilies,
+            crate::nodes::NativeRoutes,
+        ),
         native_ws: Option<NativeWs>,
     ) -> Result<()> {
         // The lifetime the next acquisition ends. A guard dropped any other way is abandoned
@@ -286,6 +322,7 @@ impl RuntimeState {
                         &home,
                         self.write_token.clone(),
                         &families,
+                        &native_routes,
                         fence,
                     )
                     .await?;

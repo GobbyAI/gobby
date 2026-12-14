@@ -12,6 +12,15 @@ filter = '''package(gobby-client) & binary(suite) & (
 )'''
 setup = 'gclient-test-gterm'
 
+# The child-process tests launch gobby-core's harness-free test binaries by the paths these
+# variables name. A variable already set overrides its build.
+[scripts.setup.gcore-child-fixtures]
+command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "acp-client,fake-child", "GOBBY_TEST_CHILD_FIXTURE=child_tree_fixture", "GOBBY_TEST_ACP_SUPERVISOR=acp_supervisor_fixture", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
+
+[[profile.default.scripts]]
+filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire))'
+setup = 'gcore-child-fixtures'
+
 [store]
 dir = ".nextest"
 
@@ -235,7 +244,7 @@ filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
-filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/))'
+filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/) | test(/^terminal_tools::tests::/))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -281,3 +290,19 @@ setup = 'gdaemon-test-gmcp'
 [[profile.default.scripts]]
 filter = 'package(gobby-client) & binary(suite) & test(/^mcp_server::/)'
 setup = 'gdaemon-test-gmcp'
+
+# The ACP wire tests spawn the harness-free supervisor fixture through
+# GOBBY_TEST_ACP_SUPERVISOR. Build it and export its exact executable path, which
+# Cargo reports for test targets only in its JSON messages.
+[scripts.setup.gcore-acp-supervisor-fixture]
+command = ["sh", "-c", '''
+set -eu
+exe=$(cargo test --locked --no-run -p gobby-core --features acp-client --test acp_supervisor_fixture --message-format=json \
+  | sed -n 's/.*"name":"acp_supervisor_fixture".*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+test -x "$exe"
+printf 'GOBBY_TEST_ACP_SUPERVISOR=%s\n' "$exe" >> "$NEXTEST_ENV"
+''']
+
+[[profile.default.scripts]]
+filter = 'package(gobby-core) & binary(acp_clients_wire)'
+setup = 'gcore-acp-supervisor-fixture'

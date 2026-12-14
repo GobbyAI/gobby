@@ -73,8 +73,11 @@ def test_codex_template_keeps_session_end_enqueue_only() -> None:
 
 @pytest.mark.parametrize("event", ["PreModelRequest", "PostModelRequest"])
 def test_codex_model_reporting_uses_transcript_without_hook(event: str) -> None:
+    from gobby.cli.installers.codex import CODEX_HOOK_EVENT_KEY_LABELS
+
     template = json.loads(Path("src/gobby/install/codex/hooks-template.json").read_text())
     assert event not in template["hooks"]
+    assert event not in CODEX_HOOK_EVENT_KEY_LABELS
 
 
 def test_claude_model_switch_timeout_outlasts_ghook_window() -> None:

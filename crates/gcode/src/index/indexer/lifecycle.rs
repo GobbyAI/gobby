@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Context as _;
-use postgres::Client;
+use postgres::{Client, Transaction};
 
 use crate::communities;
 use crate::config::Context;
@@ -28,14 +28,9 @@ pub(super) fn attach_projection_sync(outcome: &mut IndexOutcome, request: &Index
     }));
 }
 
-/// Invalidate all index data for a project.
-pub fn invalidate(
-    conn: &mut Client,
-    project_id: &str,
-    _daemon_url: Option<&str>,
-) -> anyhow::Result<()> {
-    let machine_id = gobby_core::machine::read_local_machine_id()?;
-    let machine_uuid = id_param(&machine_id)?;
+/// Invalidate a checkout's local index state and its overlay pins and gaps.
+pub fn invalidate(conn: &mut Client, machine_id: &str, project_id: &str) -> anyhow::Result<u64> {
+    let machine_uuid = id_param(machine_id)?;
     let project_uuid = id_param(project_id)?;
     let mut tx = conn.transaction()?;
     tx.execute(
@@ -48,25 +43,31 @@ pub fn invalidate(
          WHERE machine_id = $1 AND overlay_project_id = $2",
         &[&machine_uuid, &project_uuid],
     )?;
-    tx.execute(
-        "DELETE FROM code_communities
-         WHERE machine_id = $1 AND project_id = $2",
-        &[&machine_uuid, &project_uuid],
-    )?;
-    tx.execute(
-        "DELETE FROM code_indexed_file_states
-         WHERE machine_id = $1 AND project_id = $2",
-        &[&machine_uuid, &project_uuid],
-    )?;
-    tx.execute(
-        "DELETE FROM code_indexed_project_states
-         WHERE machine_id = $1 AND project_id = $2",
-        &[&machine_uuid, &project_uuid],
-    )?;
+    let deleted = delete_machine_selectors(&mut tx, machine_uuid, project_uuid)?;
     tx.commit()?;
     eprintln!("Invalidated local code index state for project {project_id}");
 
-    Ok(())
+    Ok(deleted)
+}
+
+/// The deletes that clear a machine's project selector, in order, each bound to
+/// `(machine_id, project_id)`. File selectors cascade with the last, whose row
+/// count is the number of selectors deleted.
+pub const MACHINE_SELECTOR_DELETES: [&str; 2] = [
+    "DELETE FROM code_communities WHERE machine_id = $1 AND project_id = $2",
+    "DELETE FROM code_indexed_project_states WHERE machine_id = $1 AND project_id = $2",
+];
+
+fn delete_machine_selectors(
+    tx: &mut Transaction<'_>,
+    machine_id: uuid::Uuid,
+    project_id: uuid::Uuid,
+) -> anyhow::Result<u64> {
+    let mut deleted = 0;
+    for statement in MACHINE_SELECTOR_DELETES {
+        deleted = tx.execute(statement, &[&machine_id, &project_id])?;
+    }
+    Ok(deleted)
 }
 
 pub(crate) fn refresh_communities(conn: &mut Client, ctx: &Context, outcome: &mut IndexOutcome) {
