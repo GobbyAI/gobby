@@ -3,6 +3,7 @@
 pub mod capabilities;
 pub mod health;
 pub mod list;
+mod models;
 pub mod usage;
 pub mod version_gate;
 
@@ -20,6 +21,7 @@ use crate::AiState;
 use health::WebChatHealth;
 
 const LIST: &str = "/api/providers";
+const MODELS: &str = "/api/providers/models";
 
 /// The services the providers routes read.
 #[derive(Clone)]
@@ -30,7 +32,7 @@ struct ProvidersServices {
 
 /// The `providers` family. It owns `/api/providers`. Without services it mounts no route
 /// and claims no request, so the front door proxies every request under it to Python.
-/// With services it serves the provider list; every other row still proxies.
+/// With services it serves the provider list and model catalog.
 pub struct ProvidersFamily {
     services: Option<ProvidersServices>,
 }
@@ -61,20 +63,34 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProvidersFamily {
         let Some(services) = self.services.clone() else {
             return Router::new();
         };
-        Router::new().route(
-            LIST,
-            get(move || {
-                let services = services.clone();
-                async move {
-                    let body = list::provider_list_data(&services.ai, &*services.health).await;
-                    json_response(&body)
-                }
-            }),
-        )
+        let list_services = services.clone();
+        Router::new()
+            .route(
+                LIST,
+                get(move || {
+                    let services = list_services.clone();
+                    async move {
+                        let body = list::provider_list_data(&services.ai, &*services.health).await;
+                        json_response(&body)
+                    }
+                }),
+            )
+            .route(
+                MODELS,
+                get(move || {
+                    let services = services.clone();
+                    async move {
+                        let body = models::data(&services.ai, &*services.health).await;
+                        json_response(&body)
+                    }
+                }),
+            )
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        self.services.is_some() && parts.method == Method::GET && parts.uri.path() == LIST
+        self.services.is_some()
+            && parts.method == Method::GET
+            && matches!(parts.uri.path(), LIST | MODELS)
     }
 }
 

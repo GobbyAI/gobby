@@ -263,8 +263,9 @@ async fn provider_models_context_precedence_matches_python() {
     let client = store.pool.get().await.expect("context fixture writer");
     client
         .execute(
-            "INSERT INTO provider_model_capabilities (provider, canonical_model, display_name, generation)
-             VALUES ('droid', 'Synthetic-CTX-Alias', 'Synthetic alias', 1)",
+            "INSERT INTO provider_model_capabilities
+                 (provider, canonical_model, display_name, generation, provenance)
+             VALUES ('droid', 'Synthetic-CTX-Alias', 'Synthetic alias', 1, '{}'::jsonb)",
             &[],
         )
         .await

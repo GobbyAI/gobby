@@ -275,6 +275,25 @@ impl AiConfigSnapshot {
         self.revision
     }
 
+    pub(crate) fn model_metadata_aliases(&self) -> BTreeMap<(String, String), String> {
+        let Json::Array(aliases) = field(field(&self.tree, "ai"), "model_metadata_aliases") else {
+            return BTreeMap::new();
+        };
+        aliases
+            .iter()
+            .filter_map(|entry| {
+                let provider = text(field(entry, "provider"))?.trim();
+                let model = text(field(entry, "provider_model_id"))?.trim();
+                let target = text(field(entry, "openrouter_model_id"))?.trim();
+                if provider.is_empty() || model.is_empty() || target.is_empty() {
+                    return None;
+                }
+                let fold = gobby_core::casefold::casefold;
+                Some(((fold(provider), fold(model)), target.to_owned()))
+            })
+            .collect()
+    }
+
     pub fn decision_route(&self, kind: DecisionKind) -> DecisionRoute {
         snapshot::decision_route(field(field(&self.tree, "ai"), "decisions"), kind)
     }
