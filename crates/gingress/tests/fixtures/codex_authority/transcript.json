@@ -1,0 +1,797 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "post-local-command-result",
+      "scope": "local",
+      "hook_type": "PostToolUse",
+      "transcript": [
+        {
+          "type": "event_msg",
+          "payload": {
+            "type": "item_completed",
+            "item": {
+              "type": "CommandExecution",
+              "id": "call_post",
+              "command": [
+                "/bin/zsh",
+                "-lc",
+                "git status --short"
+              ],
+              "exit_code": 0,
+              "aggregated_output": " M file.py\n",
+              "cwd": "file:///srv/app/task"
+            }
+          }
+        }
+      ],
+      "payload": {
+        "hook_event_name": "PostToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "call_post",
+        "tool_input": {
+          "command": "git status --short"
+        },
+        "tool_response": ""
+      },
+      "transcript_text": "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"id\":\"call_post\",\"command\":[\"/bin/zsh\",\"-lc\",\"git status --short\"],\"exit_code\":0,\"aggregated_output\":\" M file.py\\n\",\"cwd\":\"file:///srv/app/task\"}}}\n",
+      "observations": {
+        "pending_shell_call": null,
+        "command_execution_result": {
+          "command": "git status --short",
+          "cwd": "/srv/app/task",
+          "exit_code": 0,
+          "success": true,
+          "output": " M file.py\n"
+        }
+      },
+      "expect": {
+        "event": {
+          "event_type": "after_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PostToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "call_post",
+            "tool_input": {
+              "command": "git status --short",
+              "workdir": "/srv/app/task"
+            },
+            "tool_response": "",
+            "tool_result": {
+              "command": "git status --short",
+              "cwd": "/srv/app/task",
+              "exit_code": 0,
+              "success": true,
+              "output": " M file.py\n",
+              "outcome_provenance": "codex.event_msg.command_execution"
+            },
+            "_tool_outcome_trust": "provider_contract",
+            "tool_outcome": {
+              "status": "succeeded",
+              "exit_code": 0,
+              "provenance": "codex.event_msg.command_execution"
+            },
+            "_tool_outcome_locked": true,
+            "_raw_tool_input": {
+              "command": "git status --short",
+              "workdir": "/srv/app/task"
+            },
+            "tool_output": {
+              "command": "git status --short",
+              "cwd": "/srv/app/task",
+              "exit_code": 0,
+              "success": true,
+              "output": " M file.py\n",
+              "outcome_provenance": "codex.event_msg.command_execution"
+            },
+            "command": "git status --short",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_read_only": true,
+            "canonical_code_navigation_segments": []
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PostToolUse",
+            "raw_tool_input": {
+              "command": "git status --short"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "call_post",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "call_post",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "post-node-command-result",
+      "scope": "node",
+      "hook_type": "PostToolUse",
+      "transcript": [
+        {
+          "type": "event_msg",
+          "payload": {
+            "type": "item_completed",
+            "item": {
+              "type": "CommandExecution",
+              "id": "call_post",
+              "command": [
+                "/bin/zsh",
+                "-lc",
+                "git status --short"
+              ],
+              "exit_code": 0,
+              "aggregated_output": " M file.py\n",
+              "cwd": "file:///srv/app/task"
+            }
+          }
+        }
+      ],
+      "payload": {
+        "hook_event_name": "PostToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "call_post",
+        "tool_input": {
+          "command": "git status --short"
+        },
+        "tool_response": ""
+      },
+      "transcript_text": "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"id\":\"call_post\",\"command\":[\"/bin/zsh\",\"-lc\",\"git status --short\"],\"exit_code\":0,\"aggregated_output\":\" M file.py\\n\",\"cwd\":\"file:///srv/app/task\"}}}\n",
+      "observations": {
+        "pending_shell_call": null,
+        "command_execution_result": {
+          "command": "git status --short",
+          "cwd": "/srv/app/task",
+          "exit_code": 0,
+          "success": true,
+          "output": " M file.py\n"
+        }
+      },
+      "expect": {
+        "event": {
+          "event_type": "after_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PostToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "call_post",
+            "tool_input": {
+              "command": "git status --short"
+            },
+            "tool_response": "",
+            "_raw_tool_input": {
+              "command": "git status --short"
+            },
+            "tool_output": "",
+            "command": "git status --short",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_read_only": true,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PostToolUse",
+            "raw_tool_input": {
+              "command": "git status --short"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "call_post",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "call_post",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "post-local-other-call",
+      "scope": "local",
+      "hook_type": "PostToolUse",
+      "transcript": [
+        {
+          "type": "event_msg",
+          "payload": {
+            "type": "item_completed",
+            "item": {
+              "type": "CommandExecution",
+              "id": "call_other",
+              "command": [
+                "/bin/zsh",
+                "-lc",
+                "git status --short"
+              ],
+              "exit_code": 0,
+              "aggregated_output": " M file.py\n",
+              "cwd": "file:///srv/app/task"
+            }
+          }
+        }
+      ],
+      "payload": {
+        "hook_event_name": "PostToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "call_post",
+        "tool_input": {
+          "command": "git status --short"
+        },
+        "tool_response": ""
+      },
+      "transcript_text": "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"id\":\"call_other\",\"command\":[\"/bin/zsh\",\"-lc\",\"git status --short\"],\"exit_code\":0,\"aggregated_output\":\" M file.py\\n\",\"cwd\":\"file:///srv/app/task\"}}}\n",
+      "observations": {
+        "pending_shell_call": null,
+        "command_execution_result": null
+      },
+      "expect": {
+        "event": {
+          "event_type": "after_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PostToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "call_post",
+            "tool_input": {
+              "command": "git status --short"
+            },
+            "tool_response": "",
+            "_raw_tool_input": {
+              "command": "git status --short"
+            },
+            "tool_output": "",
+            "command": "git status --short",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_read_only": true,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PostToolUse",
+            "raw_tool_input": {
+              "command": "git status --short"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "call_post",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "call_post",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-local-pending-borrow",
+      "scope": "local",
+      "hook_type": "PreToolUse",
+      "transcript": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "custom_tool_call",
+            "name": "exec",
+            "call_id": "outer",
+            "input": "text(await tools.exec_command({\"cmd\": \"uv run ruff format file.py\", \"workdir\": \"/srv/app/task\"}));"
+          }
+        }
+      ],
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "uv run ruff format file.py"
+        }
+      },
+      "transcript_text": "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"outer\",\"input\":\"text(await tools.exec_command({\\\"cmd\\\": \\\"uv run ruff format file.py\\\", \\\"workdir\\\": \\\"/srv/app/task\\\"}));\"}}\n",
+      "observations": {
+        "pending_shell_call": {
+          "proven": {
+            "workdir": "/srv/app/task",
+            "outer_call_id": "outer"
+          }
+        },
+        "command_execution_result": null
+      },
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "uv run ruff format file.py",
+              "workdir": "/srv/app/task"
+            },
+            "_raw_tool_input": {
+              "command": "uv run ruff format file.py",
+              "workdir": "/srv/app/task"
+            },
+            "command": "uv run ruff format file.py",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_formatter_mutation": true,
+            "canonical_read_only": false,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "_native_shell_outer_call_id": "outer",
+            "raw_tool_input": {
+              "command": "uv run ruff format file.py"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-node-pending-not-borrowed",
+      "scope": "node",
+      "hook_type": "PreToolUse",
+      "transcript": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "custom_tool_call",
+            "name": "exec",
+            "call_id": "outer",
+            "input": "text(await tools.exec_command({\"cmd\": \"uv run ruff format file.py\", \"workdir\": \"/srv/app/task\"}));"
+          }
+        }
+      ],
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "uv run ruff format file.py"
+        }
+      },
+      "transcript_text": "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"outer\",\"input\":\"text(await tools.exec_command({\\\"cmd\\\": \\\"uv run ruff format file.py\\\", \\\"workdir\\\": \\\"/srv/app/task\\\"}));\"}}\n",
+      "observations": {
+        "pending_shell_call": {
+          "proven": {
+            "workdir": "/srv/app/task",
+            "outer_call_id": "outer"
+          }
+        },
+        "command_execution_result": null
+      },
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "uv run ruff format file.py"
+            },
+            "_raw_tool_input": {
+              "command": "uv run ruff format file.py"
+            },
+            "command": "uv run ruff format file.py",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_formatter_mutation": true,
+            "canonical_read_only": false,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "_native_shell_cwd_unproven": true,
+            "_native_shell_read_only": false,
+            "raw_tool_input": {
+              "command": "uv run ruff format file.py"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-local-explicit-workdir-outer-call",
+      "scope": "local",
+      "hook_type": "PreToolUse",
+      "transcript": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "custom_tool_call",
+            "name": "exec",
+            "call_id": "outer",
+            "input": "text(await tools.exec_command({\"cmd\": \"uv run ruff format file.py\", \"workdir\": \"/srv/app/task\"}));"
+          }
+        }
+      ],
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "uv run ruff format file.py",
+          "workdir": "/srv/app/task"
+        }
+      },
+      "transcript_text": "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"outer\",\"input\":\"text(await tools.exec_command({\\\"cmd\\\": \\\"uv run ruff format file.py\\\", \\\"workdir\\\": \\\"/srv/app/task\\\"}));\"}}\n",
+      "observations": {
+        "pending_shell_call": {
+          "proven": {
+            "workdir": "/srv/app/task",
+            "outer_call_id": "outer"
+          }
+        },
+        "command_execution_result": null
+      },
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "uv run ruff format file.py",
+              "workdir": "/srv/app/task"
+            },
+            "_raw_tool_input": {
+              "command": "uv run ruff format file.py",
+              "workdir": "/srv/app/task"
+            },
+            "command": "uv run ruff format file.py",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_formatter_mutation": true,
+            "canonical_read_only": false,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "_native_shell_outer_call_id": "outer",
+            "raw_tool_input": {
+              "command": "uv run ruff format file.py",
+              "workdir": "/srv/app/task"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-local-ambiguous-pending-refused",
+      "scope": "local",
+      "hook_type": "PreToolUse",
+      "transcript": [
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "custom_tool_call",
+            "name": "exec",
+            "call_id": "outer-a",
+            "input": "text(await tools.exec_command({\"cmd\": \"uv run ruff format file.py\", \"workdir\": \"/srv/app/task\"}));"
+          }
+        },
+        {
+          "type": "response_item",
+          "payload": {
+            "type": "custom_tool_call",
+            "name": "exec",
+            "call_id": "outer-b",
+            "input": "text(await tools.exec_command({\"cmd\": \"uv run ruff format file.py\", \"workdir\": \"/srv/app/other\"}));"
+          }
+        }
+      ],
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "uv run ruff format file.py"
+        }
+      },
+      "transcript_text": "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"outer-a\",\"input\":\"text(await tools.exec_command({\\\"cmd\\\": \\\"uv run ruff format file.py\\\", \\\"workdir\\\": \\\"/srv/app/task\\\"}));\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"outer-b\",\"input\":\"text(await tools.exec_command({\\\"cmd\\\": \\\"uv run ruff format file.py\\\", \\\"workdir\\\": \\\"/srv/app/other\\\"}));\"}}\n",
+      "observations": {
+        "pending_shell_call": {
+          "refused": {
+            "reason": "2 pending calls match the command"
+          }
+        },
+        "command_execution_result": null
+      },
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "uv run ruff format file.py"
+            },
+            "_raw_tool_input": {
+              "command": "uv run ruff format file.py"
+            },
+            "command": "uv run ruff format file.py",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_formatter_mutation": true,
+            "canonical_read_only": false,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "_native_shell_cwd_refusal": "2 pending calls match the command",
+            "_native_shell_cwd_unproven": true,
+            "_native_shell_read_only": false,
+            "raw_tool_input": {
+              "command": "uv run ruff format file.py"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-local-no-rollout-unproven",
+      "scope": "local",
+      "hook_type": "PreToolUse",
+      "transcript": null,
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "uv run ruff format file.py"
+        }
+      },
+      "transcript_text": null,
+      "observations": {
+        "pending_shell_call": {
+          "refused": {
+            "reason": "rollout unreadable or malformed: [Errno 2] No such file or directory: '<path>"
+          }
+        },
+        "command_execution_result": null
+      },
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "uv run ruff format file.py"
+            },
+            "_raw_tool_input": {
+              "command": "uv run ruff format file.py"
+            },
+            "command": "uv run ruff format file.py",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_formatter_mutation": true,
+            "canonical_read_only": false,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "_native_shell_cwd_refusal": "rollout unreadable or malformed: [Errno 2] No such file or directory: '<path>",
+            "_native_shell_cwd_unproven": true,
+            "_native_shell_read_only": false,
+            "raw_tool_input": {
+              "command": "uv run ruff format file.py"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    }
+  ]
+}

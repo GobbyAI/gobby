@@ -64,6 +64,7 @@ fn with_reads<T>(
         navigation,
         interpreters,
         bindings: &bindings,
+        apply_scope: crate::normalize::git::apply::ApplyRewriteScope::Denied,
     };
     body(&mut inputs).expect("hub-local checkout read")
 }

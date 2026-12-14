@@ -1,6 +1,27 @@
 use super::syntax::providers::is_identifier;
 use std::collections::VecDeque;
 
+/// Python's `shlex.quote`.
+pub(crate) fn shlex_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_owned();
+    }
+    let safe = |ch: char| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch);
+    if value.chars().all(safe) {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+/// Python's `shlex.join`.
+pub(crate) fn shlex_join<S: AsRef<str>>(words: &[S]) -> String {
+    words
+        .iter()
+        .map(|word| shlex_quote(word.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(crate) fn option_word_count(
     option: &str,
     values: &[&str],
@@ -220,7 +241,7 @@ fn wrapper_values(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-fn assignment(word: &str) -> Option<(&str, &str)> {
+pub(crate) fn assignment(word: &str) -> Option<(&str, &str)> {
     let (key, value) = word.split_once('=')?;
     let key = key.strip_suffix('+').unwrap_or(key);
     let mut bytes = key.bytes();

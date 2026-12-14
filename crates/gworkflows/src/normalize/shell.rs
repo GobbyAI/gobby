@@ -7,7 +7,7 @@ use super::syntax::{ShellText, fd_duplication_word, fd_output_word};
 use regex::Regex;
 use std::sync::LazyLock;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShellDialect {
     #[default]
     Bash,
@@ -208,7 +208,7 @@ pub(super) fn looks_file_like(candidate: &str) -> bool {
         && (candidate.contains('/') || candidate.contains('.') && !matches!(candidate, "." | ".."))
 }
 
-pub(super) fn contains_unexpanded_shell_reference(path: &str) -> bool {
+pub(crate) fn contains_unexpanded_shell_reference(path: &str) -> bool {
     REFERENCE.is_match(path)
 }
 

@@ -134,7 +134,7 @@ fn decided(mut request: Request<Body>, confinement: Option<Confinement>) -> Requ
 
 /// The first `Host` header, as Starlette reads it. A value that is not visible ASCII
 /// cannot match Starlette's host pattern, so it reads as unusable, like an absent one.
-fn first_host(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn first_host(headers: &HeaderMap) -> Option<&str> {
     headers.get("host").and_then(|value| value.to_str().ok())
 }
 

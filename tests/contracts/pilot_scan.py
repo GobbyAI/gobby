@@ -27,7 +27,7 @@ from typing import Any
 
 from gobby.servers.browser_sessions import PREFIX as BROWSER_COOKIE_PREFIX
 from tests.contracts.comms.credential_scan import find_credential_shapes
-from tests.fixtures.hub_guard import TEST_HUB_DBNAME, TEST_HUB_PORT, TEST_HUB_USER
+from tests.fixtures.hub_guard import TEST_HUB_DBNAME, TEST_HUB_PORTS, TEST_HUB_USER
 
 CONTRACTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CONTRACTS_DIR.parents[1]
@@ -153,13 +153,16 @@ def _base64_forms(text: str) -> list[str]:
 
 @cache
 def hub_password_forms() -> tuple[str, ...]:
-    """The known encoded forms of the test hub's fixed password, built from its constants."""
+    """The known encoded forms of the test hubs' fixed password, built from their constants."""
     password = user = TEST_HUB_USER
-    base = f"postgresql://{user}:{password}@127.0.0.1:{TEST_HUB_PORT}/{TEST_HUB_DBNAME}"
+    bases = [
+        f"postgresql://{user}:{password}@127.0.0.1:{port}/{TEST_HUB_DBNAME}"
+        for port in TEST_HUB_PORTS
+    ]
     forms = [
         *_base64_forms(password),
         *_base64_forms(f"{user}:{password}"),
-        *_base64_forms(base),
+        *(form for base in bases for form in _base64_forms(base)),
         f"%3A{password}%40",
         f"%3a{password}%40",
         f"%253A{password}%2540",

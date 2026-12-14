@@ -1,0 +1,12 @@
+{
+  "ruling": "docs/port/rulings.md ruling 44",
+  "reason": "Ruling 44 retired the Codex PreModelRequest and PostModelRequest hooks. These rows stay as historical Python recordings, and no native replay asserts them.",
+  "rows": [
+    {"file": "tests/contracts/adapters/cases/codex.json", "id": "codex-in-PreModelRequest"},
+    {"file": "tests/contracts/adapters/cases/codex.json", "id": "codex-in-PostModelRequest"},
+    {"file": "tests/contracts/adapters/cases/codex.json", "id": "codex-out-PreModelRequest"},
+    {"file": "tests/contracts/adapters/cases/codex.json", "id": "codex-out-PostModelRequest"},
+    {"file": "tests/contracts/pipeline/cases/handlers.json", "id": "codex-pre-model-request"},
+    {"file": "tests/contracts/pipeline/cases/handlers.json", "id": "codex-post-model-request"}
+  ]
+}

@@ -43,6 +43,8 @@ pub struct AiState {
     version_gate: VersionGate,
     local_store: Option<LocalStore>,
     local_context: Option<Arc<LocalContextService>>,
+    pub(crate) embedding_cache: llm::embed_cache::EmbeddingCache,
+    pub(crate) recovery: llm::readiness::Cooldowns,
 }
 
 impl AiState {
@@ -71,6 +73,8 @@ impl AiState {
             version_gate: VersionGate::default(),
             local_store,
             local_context,
+            embedding_cache: llm::embed_cache::EmbeddingCache::default(),
+            recovery: llm::readiness::Cooldowns::default(),
         })
     }
 

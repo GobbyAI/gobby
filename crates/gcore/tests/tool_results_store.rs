@@ -168,6 +168,12 @@ where
         let mut setup = postgres::Client::connect(run.url(), postgres::NoTls)
             .unwrap_or_else(|error| panic!("cannot connect to the harness database: {error}"));
         SchemaRunner::new(&mut setup, "public")
+            .map(|runner| {
+                runner.with_catalog_lock_wait(
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                    SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
+                )
+            })
             .and_then(|mut runner| runner.apply())
             .unwrap_or_else(|error| panic!("the embedded schema does not apply: {error}"));
         setup

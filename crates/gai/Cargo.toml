@@ -21,6 +21,7 @@ workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+base64 = "0.22"
 bytes = "1"
 chrono = "0.4"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }

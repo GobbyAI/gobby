@@ -9,6 +9,7 @@ use gobby_core::database_concurrency::PostgresCapacity;
 use gobby_core::database_concurrency::pool_budget::StoredKeys;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::native_pools::{build_serve, build_set, read_budget_inputs};
+use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
 
@@ -39,7 +40,7 @@ async fn reads_capacity_and_keys_from_the_hub() -> Result<()> {
     let config: tokio_postgres::Config = url.parse()?;
     ensure!(
         config.get_dbname() == Some("gobby_test")
-            && config.get_ports() == [60892]
+            && matches!(config.get_ports(), [port] if TEST_HUB_PORTS.contains(port))
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "the pool budget test requires the protected isolated test hub"
     );
@@ -140,7 +141,7 @@ async fn concurrent_checkouts_fit_the_share() -> Result<()> {
     let config: tokio_postgres::Config = url.parse()?;
     ensure!(
         config.get_dbname() == Some("gobby_test")
-            && config.get_ports() == [60892]
+            && matches!(config.get_ports(), [port] if TEST_HUB_PORTS.contains(port))
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "the pool share test requires the protected isolated test hub"
     );

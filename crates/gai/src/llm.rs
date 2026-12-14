@@ -2,12 +2,16 @@
 //! generation (`POST /api/llm/generate`).
 
 mod candidates;
+pub(crate) mod embed;
+pub(crate) mod embed_cache;
+pub(crate) mod embed_transport;
 mod endpoint;
 pub mod generate;
 pub mod generation;
 mod images;
 pub mod readiness;
 pub mod startup;
+pub(crate) mod status;
 
 pub use generate::generation_router;
 pub use generation::{

@@ -160,7 +160,7 @@ pub(super) struct UvOptions {
 }
 
 /// `-[qv]+`.
-fn verbosity(word: &str) -> bool {
+pub(super) fn verbosity(word: &str) -> bool {
     word.len() > 1 && word[1..].chars().all(|char| matches!(char, 'q' | 'v'))
 }
 

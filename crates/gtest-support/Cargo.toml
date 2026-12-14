@@ -36,10 +36,11 @@ ureq = "2"
 # Self-cleaning per-run home directories, as the existing gdaemon tests use.
 tempfile = "3"
 
-# Unix-only: getifaddrs (net), kill and killpg (signal), passwd and uid lookups (user), and
-# O_NOFOLLOW. Windows builds take the cfg(windows) branches in the source instead.
+# Unix-only: flock for the shared SRT seed (fs), getifaddrs (net), kill and killpg (signal),
+# passwd and uid lookups (user), and O_NOFOLLOW. Windows builds take the cfg(windows) branches
+# in the source instead.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", default-features = false, features = ["net", "signal", "user"] }
+nix = { version = "0.29", default-features = false, features = ["fs", "net", "signal", "user"] }
 
 [lints]
 workspace = true

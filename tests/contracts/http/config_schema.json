@@ -1919,6 +1919,26 @@
           "default": 300.0,
           "description": "Timeout for each per-file graph/vector projection sync command"
         },
+        "codex_hook_observations.pending_bytes": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Maximum complete rollout size for pending shell workdir evidence"
+        },
+        "codex_hook_observations.tail_bytes": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum rollout tail size for completed commands and reasoning effort"
+        },
         "communications.auto_create_sessions": {
           "type": "boolean",
           "namespace": "communications",
@@ -3026,6 +3046,16 @@
           "default": [],
           "description": "Per-provider additionalContext character limits keyed by session source (claude, grok, codex, droid, agy). Unset providers use additional_context_limit.",
           "pattern": "hooks.additional_context_limits.{provider}"
+        },
+        "hooks.claude_saved_result_bytes": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
         },
         "hooks.provider_timeout": {
           "type": "integer",
@@ -4971,6 +5001,16 @@
           "machineExport": false,
           "default": true,
           "description": "Enable gterm host supervision for native terminals."
+        },
+        "terminal_host.frame_attach_ack_timeout_seconds": {
+          "type": "number",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Maximum wait for the host to acknowledge a frame attachment."
         },
         "terminal_host.health_interval_seconds": {
           "type": "number",
