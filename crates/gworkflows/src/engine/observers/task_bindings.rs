@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::{ObserverReads, ObserverResult, Read};
+use super::{ObserverRead, ObserverReads, ObserverResult};
 use crate::event::{HookEvent, HookEventType};
 use crate::normalize::segments::truthy;
 
@@ -72,13 +72,17 @@ pub(super) async fn observe(
         .await;
     // Neither store call is guarded (:205-206): a store or a mutation that raises fails the
     // observer.
-    if mutated != Read::Available(()) || raised {
+    if mutated == ObserverRead::Deadline {
+        return ObserverResult::Deadline;
+    }
+    if mutated != ObserverRead::Available(()) || raised {
         return ObserverResult::Failed;
     }
     let persisted = match reads.variable_subset(session_id, &[BINDINGS]).await {
-        Read::Available(persisted) => persisted,
-        Read::Missing => Map::new(),
-        Read::Unavailable => return ObserverResult::Failed,
+        ObserverRead::Available(persisted) => persisted,
+        ObserverRead::Missing => Map::new(),
+        ObserverRead::Unavailable => return ObserverResult::Failed,
+        ObserverRead::Deadline => return ObserverResult::Deadline,
     };
     match persisted.get(BINDINGS) {
         Some(value) if variables.get(BINDINGS) != Some(value) => {
