@@ -66,6 +66,11 @@ mod admission_wiring;
 #[cfg(unix)]
 mod ag4_checkouts_admission;
 
+mod ag4_checkouts_delete;
+
+#[path = "suite/ag4_tree_adoption.rs"]
+mod ag4_tree_adoption;
+
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 

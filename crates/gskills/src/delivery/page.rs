@@ -65,8 +65,8 @@ pub(super) fn build_batch_page(
         return Err(cursor_error("Cursor position exceeds the batch"));
     }
     let mut index = state.index;
+    let mut items: Vec<(&str, &str)> = Vec::new();
     if state.offset == 0 {
-        let mut items: Vec<(&str, &str)> = Vec::new();
         while let Some((identity, content)) = bodies.get(index) {
             let mut trial = items.clone();
             trial.push((identity.as_str(), content.as_str()));
@@ -78,13 +78,20 @@ pub(super) fn build_batch_page(
             items = trial;
             index += 1;
         }
-        if !items.is_empty() || index == total {
-            let completed: Vec<&str> = items.iter().map(|(identity, _)| *identity).collect();
-            let next = continue_at(state, total, index, 0)?;
-            return Ok(batch_response(&items, &completed, next, unavailable));
-        }
     }
-    oversized_body_page(bodies, state, index, unavailable)
+    let response = if !items.is_empty() || index == total {
+        let completed: Vec<&str> = items.iter().map(|(identity, _)| *identity).collect();
+        let next = continue_at(state, total, index, 0)?;
+        batch_response(&items, &completed, next, unavailable)
+    } else {
+        oversized_body_page(bodies, state, index, unavailable)?
+    };
+    if !fits(&response) {
+        return Err(Fail::Internal(
+            "Batch response exceeds the internal delivery budget".to_owned(),
+        ));
+    }
+    Ok(response)
 }
 
 /// Python `_oversized_body_page`: one body no page holds whole.

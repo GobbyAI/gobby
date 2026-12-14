@@ -1,5 +1,6 @@
 //! Workspace-private chat conversation storage and route family.
 
+mod admission;
 mod attachment_view;
 mod cleanup;
 pub mod family;
@@ -9,4 +10,5 @@ pub mod store;
 pub mod sweep;
 pub mod wire;
 
+pub use admission::NodeHistoryDelete;
 pub use family::{CHAT, ChatFamily, ConfinedHistory};
