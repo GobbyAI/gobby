@@ -1,3 +1,5 @@
+#[path = "driver_hub/checkout_roots.rs"]
+mod checkout_roots;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
 #[path = "driver_hub/observer_projections.rs"]

@@ -178,6 +178,18 @@ pub trait DriverStore: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// Read `project`'s checkout rows on the machine `origin` admits: this hub's own for a
+    /// local delivery, the node's for a remote one. `overlay` names the worktree root whose
+    /// registered spelling is wanted. A missing row answers `None`.
+    fn checkout_roots<'a>(
+        &'a self,
+        _origin: EpochScope,
+        _project_id: Uuid,
+        _overlay: Option<&'a str>,
+    ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
+        Box::pin(async { Ok(CheckoutRoots::default()) })
+    }
+
     /// Read a project's name and this machine's checkout root.
     fn project(&self, _project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
         Box::pin(async { Ok(None) })
@@ -226,6 +238,16 @@ pub type DefinitionReads = Arc<dyn Fn() -> Box<dyn AgentDefinitions + Send> + Se
 pub struct BaseMergeBranches {
     pub integration: String,
     pub landing: String,
+}
+
+/// One project's registered checkout rows on the admitted machine (project_checkouts.py:363-423).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckoutRoots {
+    /// The primary checkout row's root (`require_root`).
+    pub primary: Option<String>,
+    /// The registered worktree or clone spelling matching the named overlay
+    /// (`_registered_operation_overlay`).
+    pub overlay: Option<String>,
 }
 
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
