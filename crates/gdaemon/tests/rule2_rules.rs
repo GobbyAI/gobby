@@ -7,11 +7,12 @@ use axum::http::Method;
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
-use super::rule2_support::{Fixture, Reply};
+use super::rule2_support::{Fixture, Reply, delay_first_file_effect, delayed_file_runtime};
 use crate::common::rest_fixture::AGENT_SESSION;
 use crate::mcp_intercept::CALLER_PROJECT;
 
@@ -44,10 +45,14 @@ fn reserved_definition() -> Value {
 }
 
 fn session_caller() -> ToolContext {
+    project_caller(CALLER_PROJECT)
+}
+
+fn project_caller(project: &str) -> ToolContext {
     ToolContext {
         caller: Some(ToolCaller::Session {
             session_id: AGENT_SESSION.into(),
-            project_id: CALLER_PROJECT.into(),
+            project_id: project.into(),
             user_id: None,
         }),
         ..ToolContext::default()
@@ -654,6 +659,134 @@ async fn native_mcp_rule_mutations_publish_and_remove_global_export() -> Result<
         (1..=3)
             .map(|offset| format!("rules:{}", revision + offset))
             .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn competing_project_rules_keep_newest_global_export() -> Result<()> {
+    let delayed = delayed_file_runtime()?;
+    Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let fixture = Fixture::open().await?;
+            seed(
+                &fixture,
+                PROBE,
+                Some(CLAIM),
+                true,
+                "user",
+                &definition("older-project"),
+            )
+            .await?;
+            seed(
+                &fixture,
+                PROBE,
+                Some(FOREIGN),
+                true,
+                "user",
+                &definition("newer-project"),
+            )
+            .await?;
+            let yaml = fixture
+                .home()
+                .join("workflows/rules")
+                .join(format!("{PROBE}.yaml"));
+            let update = |project, description| {
+                fixture.registry.call(
+                    SERVER,
+                    "update_rule",
+                    project_caller(project),
+                    json!({"name": PROBE, "description": description, "make_template": true}),
+                )
+            };
+            let older_project = CLAIM.to_string();
+            let newer_project = FOREIGN.to_string();
+            let initial = update(&older_project, "initial project write").await?;
+            assert_eq!(initial["success"], true);
+            let initial = std::fs::read_to_string(&yaml).context("read initial project export")?;
+            assert!(initial.contains("initial project write"), "{initial}");
+
+            let mut revisions = fixture.watch_revisions().await?;
+            let older = update(&older_project, "older project write");
+            let newer = async {
+                let revision = revisions.next_revision().await?;
+                assert!(revision.starts_with("rules:"), "{revision}");
+                let newer = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    update(&newer_project, "newer project write"),
+                )
+                .await
+                .context("newer project update and export did not finish")??;
+                assert_eq!(newer["success"], true);
+                let newer = std::fs::read_to_string(&yaml).context("read newer project export")?;
+                assert!(newer.contains("newer project write"), "{newer}");
+                Ok(())
+            };
+            let older = delay_first_file_effect(&delayed, older, newer).await??;
+            assert_eq!(older["success"], true);
+            let final_export =
+                std::fs::read_to_string(&yaml).context("read final project export")?;
+            assert!(
+                final_export.contains("newer project write"),
+                "stale project rule export: {final_export}"
+            );
+            Ok(())
+        })
+}
+
+#[tokio::test]
+async fn project_rule_removes_its_export_with_a_live_global_fallback() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(
+        &fixture,
+        PROBE,
+        None,
+        true,
+        "user",
+        &definition("global-fallback"),
+    )
+    .await?;
+    seed(
+        &fixture,
+        PROBE,
+        Some(CLAIM),
+        true,
+        "user",
+        &definition("project-owner"),
+    )
+    .await?;
+    let yaml = fixture
+        .home()
+        .join("workflows/rules")
+        .join(format!("{PROBE}.yaml"));
+    let call = |tool, args| {
+        fixture
+            .registry
+            .call(SERVER, tool, project_caller(&CLAIM.to_string()), args)
+    };
+    let published = call(
+        "update_rule",
+        json!({"name": PROBE, "description": "project export to remove", "make_template": true}),
+    )
+    .await?;
+    assert_eq!(published["success"], true);
+    let exported = std::fs::read_to_string(&yaml).context("read project export before deletion")?;
+    assert!(exported.contains("project export to remove"), "{exported}");
+
+    let deleted = call("delete_rule", json!({"name": PROBE})).await?;
+    assert_eq!(deleted["success"], true);
+    assert_eq!(deleted["deleted"]["id"], published["rule"]["id"]);
+    let client = fixture.pool.get().await?;
+    let fallback: bool = client.query_one(
+        "SELECT EXISTS (SELECT 1 FROM rule_definitions WHERE name = $1 AND project_id IS NULL AND deleted_at IS NULL)",
+        &[&PROBE],
+    ).await?.try_get(0)?;
+    assert!(fallback, "global fallback must remain live");
+    assert!(
+        !yaml.try_exists()?,
+        "deleted project rule left its global export"
     );
     Ok(())
 }

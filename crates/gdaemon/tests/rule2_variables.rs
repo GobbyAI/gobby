@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::http::Method;
@@ -12,9 +13,10 @@ use gobby_workflows::registry::variable_test_support::{
     delete_variable, list_variable_definitions, restore_variable, toggle_variable,
 };
 use serde_json::{Value, json};
+use tokio::runtime::Builder;
 use uuid::Uuid;
 
-use super::rule2_support::{Fixture, Reply};
+use super::rule2_support::{Fixture, Reply, delay_first_file_effect, delayed_file_runtime};
 
 const VARIABLES: &str = "/api/variables";
 const TOOLS: &str = "/api/mcp/gobby-workflows/tools";
@@ -926,6 +928,65 @@ async fn native_mcp_variable_mutations_publish_and_remove_global_export() -> Res
             .collect::<Vec<_>>()
     );
     Ok(())
+}
+
+#[test]
+fn delayed_mcp_variable_export_preserves_newer_committed_yaml() -> Result<()> {
+    let delayed = delayed_file_runtime()?;
+    Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let fixture = Fixture::open().await?;
+            let call = |tool, args| fixture.registry.call(SERVER, tool, operator(), args);
+            let yaml = fixture
+                .home()
+                .join("workflows/variables")
+                .join(format!("{NAME}.yaml"));
+            let created = call(
+                "create_variable",
+                json!({"name": NAME, "value": 0, "make_template": true}),
+            )
+            .await?;
+            assert_eq!(created["success"], true);
+            let initial = fs::read_to_string(&yaml)
+                .with_context(|| format!("read initial export at {}", yaml.display()))?;
+            assert!(initial.contains("value: 0"), "{initial}");
+            let mut revisions = fixture.watch_revisions().await?;
+
+            let older = call(
+                "update_variable",
+                json!({"name": NAME, "value": 1, "make_template": true}),
+            );
+            let newer = async {
+                let revision = revisions.next_revision().await?;
+                assert!(revision.starts_with("variables:"), "{revision}");
+                let newer = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    call(
+                        "update_variable",
+                        json!({"name": NAME, "value": 2, "make_template": true}),
+                    ),
+                )
+                .await
+                .context("newer update and export did not finish")??;
+                assert_eq!(newer["success"], true);
+                let exported = fs::read_to_string(&yaml)
+                    .with_context(|| format!("read newer export at {}", yaml.display()))?;
+                assert!(exported.contains("value: 2"), "newer export: {exported}");
+                Ok(())
+            };
+            let older = delay_first_file_effect(&delayed, older, newer).await??;
+            assert_eq!(older["success"], true);
+            assert_eq!(stored(&fixture).await?["rows"][0]["default_value"], 2);
+            let exported = fs::read_to_string(&yaml)
+                .with_context(|| format!("read final export at {}", yaml.display()))?;
+            assert!(
+                exported.contains("value: 2"),
+                "stale variable export: {exported}"
+            );
+            Ok(())
+        })
 }
 
 #[tokio::test]
