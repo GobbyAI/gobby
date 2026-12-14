@@ -205,7 +205,7 @@ fn reported_window(row: &SessionRow) -> Option<i32> {
 }
 
 /// Python's `_coerce_positive_int`, held to the width the store and the reply use.
-fn positive_int(value: &Value) -> Option<i32> {
+pub(crate) fn positive_int(value: &Value) -> Option<i32> {
     let number = match value {
         Value::Number(number) => number
             .as_i64()
@@ -276,7 +276,7 @@ fn marked_override(model: &str, overrides: Overrides<'_>) -> Option<i32> {
 }
 
 /// Where a trailing `[1m]`, `[context-1m]`, `-1m` or `-context-1m` begins.
-fn long_context_marker(model: &str) -> Option<usize> {
+pub(crate) fn long_context_marker(model: &str) -> Option<usize> {
     let model = model.to_ascii_lowercase();
     if let Some(head) = model.strip_suffix("1m]") {
         let head = ["context-", "context_", "context"]
@@ -293,8 +293,8 @@ fn long_context_marker(model: &str) -> Option<usize> {
         .map(str::len)
 }
 
-/// Python's `_normalize_agy_model_lookup_id`: `Gemini 3 Pro (High)` is `gemini-3-pro`.
-fn agy_family(label: &str) -> String {
+/// Python's `normalize_model_lookup_id`: no provider prefix and no long-context marker.
+pub(crate) fn lookup_id(model: &str) -> String {
     const PROVIDERS: [&str; 12] = [
         "agy",
         "anthropic",
@@ -309,6 +309,20 @@ fn agy_family(label: &str) -> String {
         "moonshotai",
         "minimax",
     ];
+    let mut model = py_strip(model);
+    if let Some((provider, rest)) = model.split_once('/')
+        && PROVIDERS.contains(&provider.to_lowercase().as_str())
+    {
+        model = py_strip(rest);
+    }
+    let bare = long_context_marker(model).map(|at| py_strip(&model[..at]));
+    bare.filter(|bare| !bare.is_empty())
+        .unwrap_or(model)
+        .to_lowercase()
+}
+
+/// Python's `_normalize_agy_model_lookup_id`: `Gemini 3 Pro (High)` is `gemini-3-pro`.
+pub(crate) fn agy_family(label: &str) -> String {
     let mut model = py_strip(label);
     if let Some(inner) = model.strip_suffix(')') {
         let start = inner.rfind(')').map_or(0, |at| at + 1);
@@ -316,15 +330,7 @@ fn agy_family(label: &str) -> String {
             model = py_strip(&inner[..start + open]);
         }
     }
-    if let Some((provider, rest)) = model.split_once('/')
-        && PROVIDERS.contains(&provider.to_lowercase().as_str())
-    {
-        model = py_strip(rest);
-    }
-    let bare = long_context_marker(model).map(|at| py_strip(&model[..at]));
-    let model = bare.filter(|bare| !bare.is_empty()).unwrap_or(model);
-    model
-        .to_lowercase()
+    lookup_id(model)
         .split(|c: char| !matches!(c, 'a'..='z' | '0'..='9' | '.'))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()

@@ -29,6 +29,52 @@ use lifecycle_fixtures::{
 };
 use serde_json::{Map, json};
 
+mod observer_read_deadline {
+    use super::*;
+    use crate::observer_reads::{
+        Read, ReadCall, ScriptedReads, SessionRow, deadline_read, observers,
+    };
+
+    async fn before_agent(
+        session: Read<SessionRow>,
+    ) -> (Result<HookDecision, DriverError>, usize, Vec<ReadCall>) {
+        let reads = Arc::new(ScriptedReads {
+            session,
+            ..Default::default()
+        });
+        let lifecycle = subject(observers(reads.clone()));
+        let mut pass = ScriptedPass::default();
+        let result = run_case(
+            &lifecycle,
+            &hook(HookEventType::BeforeAgent),
+            &Map::new(),
+            &mut pass,
+        )
+        .await;
+        (
+            result.map(|outcome| outcome.response.decision),
+            pass.reads.len(),
+            reads.calls(),
+        )
+    }
+
+    #[tokio::test]
+    async fn native_session_read_deadline_aborts_before_rule_pass() {
+        let (decision, passes, calls) = before_agent(deadline_read()).await;
+        assert_eq!(decision, Err(DriverError::DeadlineExceeded));
+        assert_eq!(passes, 0);
+        assert_eq!(calls, [ReadCall::Session]);
+    }
+
+    #[tokio::test]
+    async fn native_unavailable_session_read_keeps_rule_pass() {
+        let (decision, passes, calls) = before_agent(Read::Unavailable).await;
+        assert_eq!(decision, Ok(HookDecision::Allow));
+        assert_eq!(passes, 1);
+        assert!(calls.contains(&ReadCall::Session));
+    }
+}
+
 #[tokio::test]
 async fn aggregate_benign_denials_are_ordered() {
     let lifecycle = subject(Arc::new(ScriptedObservers::default()));

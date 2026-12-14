@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use super::index::{TranscriptIndex, file_identity, mtime_ns};
 use super::parser::CliFormat;
 use super::paths::absolute_path;
-use super::raw_read::open_regular_io;
+use super::raw_read::TranscriptFile;
 
 const SCHEMA_VERSION: u32 = 6;
 const SOURCE_WINDOW_BYTES: u64 = 4096;
@@ -75,8 +75,12 @@ pub(super) fn invalid_data(
 }
 
 impl Identity {
-    pub(super) fn capture(path: &Path, size: u64, generation: String) -> io::Result<Self> {
-        let mut file = open_regular_io(path)?;
+    pub(super) fn capture(
+        source: TranscriptFile<'_>,
+        size: u64,
+        generation: String,
+    ) -> io::Result<Self> {
+        let mut file = source.open()?;
         let metadata = file.metadata()?;
         if size > metadata.len() {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -91,7 +95,7 @@ impl Identity {
         let (source_device, source_inode) = file_identity(&metadata);
         Ok(Self {
             schema_version: SCHEMA_VERSION,
-            source_path: absolute_path(path)?,
+            source_path: absolute_path(source.path)?,
             source_device,
             source_inode,
             source_head_sha256,
@@ -119,14 +123,14 @@ impl Payload {
 
     pub(super) fn matches_snapshot(
         &self,
-        path: &Path,
+        file: TranscriptFile<'_>,
         metadata: &Metadata,
         format: CliFormat,
         session_id: &str,
         allow_append: bool,
     ) -> io::Result<bool> {
         let index = &self.index;
-        let expected_seek = if super::reader::is_archive(path) {
+        let expected_seek = if super::reader::is_archive(file.path) {
             "gzip-block"
         } else {
             "byte"
@@ -146,7 +150,7 @@ impl Payload {
             return Ok(false);
         }
         let same_source =
-            Identity::capture(path, index.size, self.identity.generation.clone())? == self.identity;
+            Identity::capture(file, index.size, self.identity.generation.clone())? == self.identity;
         let file_id = file_identity(metadata);
         Ok(same_source && file_id == (self.identity.source_device, self.identity.source_inode))
     }
@@ -201,8 +205,8 @@ fn valid_layout(index: &TranscriptIndex) -> bool {
             .all(|adjustment| adjustment.group_index < index.total_groups)
 }
 
-pub(super) fn source_prefix(path: &Path, size: u64) -> io::Result<String> {
-    let mut reader = open_regular_io(path)?.take(size);
+pub(super) fn source_prefix(file: TranscriptFile<'_>, size: u64) -> io::Result<String> {
+    let mut reader = file.open()?.take(size);
     let mut hash = Sha256::new();
     let mut buffer = [0; 65_536];
     loop {

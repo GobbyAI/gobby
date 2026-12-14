@@ -464,7 +464,7 @@ fn normalize_output(output: Value) -> (String, Map<String, Value>) {
     }
 }
 
-fn extract_text(blocks: Option<&Value>) -> String {
+pub(super) fn extract_text(blocks: Option<&Value>) -> String {
     match blocks {
         Some(Value::Array(blocks)) => blocks
             .iter()

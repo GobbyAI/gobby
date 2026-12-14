@@ -487,7 +487,7 @@ fn commit_outcome_for(
     })
 }
 
-fn commit_producing(name: &str, input: &Map<String, Value>) -> bool {
+pub(crate) fn commit_producing(name: &str, input: &Map<String, Value>) -> bool {
     match name {
         "Bash" => text(input, "command").is_some_and(git_commit),
         "mcp gobby-tasks:close_task" | "mcp gobby-tasks:link_commit" => {
@@ -560,7 +560,7 @@ fn git_commit_segment(command: &str, depth: usize) -> bool {
     }
 }
 
-fn escape_ledger_text(value: &str) -> String {
+pub(crate) fn escape_ledger_text(value: &str) -> String {
     let mut escaped = String::new();
     for character in value.chars() {
         match character {
@@ -887,7 +887,7 @@ pub(crate) fn activity_by_user_index(
         .collect()
 }
 
-fn pending_exec(name: Option<&str>, input: &Value) -> Option<String> {
+pub(crate) fn pending_exec(name: Option<&str>, input: &Value) -> Option<String> {
     match name {
         Some("exec" | "functions.exec") => functions_command(input.get("raw")?),
         Some("exec_command" | "functions.exec_command") => functions_command(input),

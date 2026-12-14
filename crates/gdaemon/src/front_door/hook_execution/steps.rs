@@ -45,12 +45,13 @@ pub(super) struct GrokOverflow {
     pub(super) session: String,
 }
 
-/// The bound session's own Droid or AGY transcript: a path below its held root, and the
-/// tail its adapter's reader may see.
+/// The bound session's own Droid or AGY transcript: a path below its held root, the tail
+/// its adapter's reader may see, and whether the root is held readable (AGY) or private.
 pub(super) struct TranscriptRead {
     pub(super) root: PathBuf,
     pub(super) relative: RelPath,
     pub(super) tail: u64,
+    pub(super) readable: bool,
 }
 
 /// A transcript reader that reads its tail on the first read or seek, so a delivery its
@@ -74,7 +75,8 @@ impl<'a> Transcript<'a> {
             .tail
             .get_or_insert_with(|| {
                 let window = ReadWindow::Tail(read.tail);
-                let (bytes, base) = read_held(&read.root, read.relative.clone(), window)?;
+                let relative = read.relative.clone();
+                let (bytes, base) = read_held(&read.root, relative, window, read.readable)?;
                 Some((base, Cursor::new(bytes)))
             })
             .as_mut()

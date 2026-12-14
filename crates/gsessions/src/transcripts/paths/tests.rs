@@ -1,8 +1,14 @@
+use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+
+use gobby_core::config::public_config_schema;
+use gobby_core::family::ConfigEpoch;
+use serde_json::{Value, json};
 
 use super::{
-    CLAUDE_PROJECT_ESCAPE, DROID_PARENT_ID, DiscoveryContext, DiscoveryOptions,
-    find_transcript_on_disk,
+    CLAUDE_PROJECT_ESCAPE, DROID_PARENT_ID, DiscoveryContext, DiscoveryOptions, TRANSCRIPT_FOLDERS,
+    TranscriptFolders, find_transcript_on_disk,
 };
 
 #[test]
@@ -30,7 +36,7 @@ fn discovery_rejects_external_ids_that_are_dot_components() -> std::io::Result<(
             for context in [DiscoveryContext::Hook, DiscoveryContext::Recovery] {
                 assert_eq!(
                     find_transcript_on_disk(
-                        Path::new("unused"),
+                        &TranscriptFolders::new(Path::new("unused"), None),
                         source,
                         id,
                         DiscoveryOptions {
@@ -46,5 +52,64 @@ fn discovery_rejects_external_ids_that_are_dot_components() -> std::io::Result<(
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn each_folder_key_is_a_nullable_string_setting() {
+    let schema = public_config_schema();
+    let actual = TRANSCRIPT_FOLDERS.map(|(_, key, _)| {
+        let setting = &schema["properties"][key];
+        (
+            key,
+            setting["type"].clone(),
+            setting.get("default").cloned(),
+        )
+    });
+    let expected =
+        TRANSCRIPT_FOLDERS.map(|(_, key, _)| (key, json!(["string", "null"]), Some(Value::Null)));
+    assert_eq!(actual, expected);
+}
+
+/// Each source has the same transcript in its default folder and in a moved one.
+#[test]
+fn discovery_and_roots_use_the_configured_folder() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("home");
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (index, (source, key, default)) in TRANSCRIPT_FOLDERS.into_iter().enumerate() {
+        let file = match source {
+            "codex" => "2026/08/27/rollout-session.jsonl",
+            "grok" => "project/session/updates.jsonl",
+            "agy" => "session/.system_generated/logs/transcript_full.jsonl",
+            _ => "project/session.jsonl",
+        };
+        let default = home.join(default);
+        let moved = temp.path().join("moved").join(source);
+        for folder in [&default, &moved] {
+            let path = folder.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, "{}\n")?;
+        }
+        for (value, folder) in [
+            (Value::Null, &default),
+            (json!(""), &default),
+            (json!(moved), &moved),
+        ] {
+            let mut config = ConfigEpoch::unpublished();
+            Arc::make_mut(&mut config.active_values).insert(key.into(), value);
+            let folders = TranscriptFolders::new(&home, Some(&config));
+            let options = DiscoveryOptions {
+                context: DiscoveryContext::Recovery,
+                cwd: None,
+                max_age_days: 90,
+            };
+            let found = find_transcript_on_disk(&folders, source, "session", options)?;
+            actual.push((source, found, folders.roots()[index].clone()));
+            expected.push((source, Some(folder.join(file)), folder.clone()));
+        }
+    }
+    assert_eq!(actual, expected);
     Ok(())
 }
