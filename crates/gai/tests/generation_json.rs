@@ -104,6 +104,7 @@ fn request() -> TextGenerationRequest {
     TextGenerationRequest {
         prompt: "Return the synthetic record.".into(),
         provider: Some("endpoint:synthetic-json".into()),
+        model: Some("synthetic-json-model".into()),
         max_tokens: Some(80),
         total_timeout_seconds: Some(1.0),
         ..TextGenerationRequest::default()
