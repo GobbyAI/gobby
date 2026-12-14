@@ -22,8 +22,9 @@ use super::descriptors::*;
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
 use crate::write::backup::{self, BackupFile};
 use crate::write::dependencies::{self, DependencyType};
-use crate::write::{WriteError, ops};
+use crate::write::{WriteError, claims, ops};
 
+recorded!(ClaimTask, CLAIM_TASK_SCHEMA);
 recorded!(CreateTask, CREATE_TASK_SCHEMA);
 recorded!(DeleteTask, DELETE_TASK_SCHEMA);
 recorded!(AddDependency, ADD_DEPENDENCY_SCHEMA);
@@ -226,6 +227,72 @@ pub(super) fn lifecycle(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
         DELETE_TASK_BRIEF,
         |_, _, _| async { Err::<Value, _>(raised(format!("delete_task {CALLER_WAIT}"))) },
     )]
+}
+
+pub(super) fn claim_candidate(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<ClaimTask, _, _>(
+        pool,
+        "claim_task",
+        CLAIM_TASK_DESCRIPTION,
+        CLAIM_TASK_BRIEF,
+        claim_task,
+    )]
+}
+
+async fn claim_task(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<ClaimTask>,
+) -> Result<Value, ToolError> {
+    let Some(ToolCaller::Session {
+        session_id,
+        project_id,
+        ..
+    }) = &context.caller
+    else {
+        return Err(raised("claim_task requires a verified session"));
+    };
+    if context.session_id.as_deref() != Some(session_id.as_str())
+        || context.project_id.as_deref() != Some(project_id.as_str())
+    {
+        return Err(raised(
+            "claim_task requires the verified session and project",
+        ));
+    }
+    let session_id = Uuid::parse_str(session_id).map_err(|_| raised("Invalid claim session"))?;
+    let project_id = Uuid::parse_str(project_id).map_err(|_| raised("Invalid claim project"))?;
+    if !matches!(arguments.value("force"), None | Some(Value::Bool(false))) {
+        return Err(raised(
+            "The native claim candidate accepts ordinary claims only",
+        ));
+    }
+    let reference = arguments
+        .str("task_id")
+        .ok_or_else(|| raised("task_id is required"))?;
+    let task_id = match Uuid::parse_str(reference) {
+        Ok(id) => id.to_string(),
+        Err(_) => {
+            let project = project_id.to_string();
+            let client = pool.get().await.map_err(pool_failure)?;
+            match scope::task_id(&client, &context, reference, Some(&project)).await? {
+                Ok(id) => id,
+                Err(error) => return Ok(failure(error)),
+            }
+        }
+    };
+    let task = claims::claim_guarded_in_project(&pool, &task_id, session_id, project_id)
+        .await
+        .map_err(write_failure)?;
+    let reference = match task["seq_num"].as_i64() {
+        Some(seq) if seq != 0 => format!("#{seq}"),
+        _ => task_id.clone(),
+    };
+    Ok(json!({
+        "task_id": task_id,
+        "ref": reference,
+        "title": task["title"],
+        "review_fail_count": task["review_fail_count"],
+    }))
 }
 
 pub(super) fn dependency(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
