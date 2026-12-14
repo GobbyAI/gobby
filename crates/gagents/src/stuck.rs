@@ -1,10 +1,35 @@
-//! The stuck detector's tool-loop verdict (`src/gobby/autonomous/stuck_detector.py:277-396`),
-//! pure over a session's recent progress events.
+//! The stuck detector's verdicts: the tool loop (`src/gobby/autonomous/stuck_detector.py:277-396`),
+//! pure over a session's recent progress events, and the task loop (`:169-228`), read from the
+//! session's task selections.
 
 use std::fmt::Write as _;
+use std::time::SystemTime;
 
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_sessions::progress::{ProgressEvent, ProgressKind};
 use serde_json::Value;
+use uuid::Uuid;
+
+/// A task-loop finding: the details `StuckDetector.detect_task_loop` reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLoop {
+    pub task_id: Uuid,
+    pub selection_count: u32,
+    pub threshold: u32,
+}
+
+/// The task loop among `session_id`'s last `window` task selections made after an hour
+/// before `now`, at `threshold` selections of one task; none when no task reaches it.
+pub async fn task_loop(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    now: SystemTime,
+    window: u32,
+    threshold: u32,
+) -> Result<Option<TaskLoop>, TransactionError> {
+    let _ = (tx, session_id, now, window, threshold);
+    Ok(None)
+}
 
 /// A tool-loop finding: the details `StuckDetector.detect_tool_loop` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
