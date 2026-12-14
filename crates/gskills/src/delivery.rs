@@ -8,6 +8,7 @@ mod cursor;
 mod page;
 
 use gobby_core::domain_error::DomainError;
+use gobby_core::mcp::ToolContext;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -57,6 +58,23 @@ type Tracker<'a> = &'a mut dyn FnMut(&[Completion<'_>]);
 pub struct Completion<'a> {
     pub identity: &'a str,
     pub level: Option<&'a str>,
+}
+
+/// The owner row and companion files selected together for delivery.
+pub struct DeliverySnapshot {
+    _private: (),
+}
+
+impl DeliverySnapshot {
+    pub fn deliver(
+        &self,
+        _tool: DeliveryTool,
+        _request: &Value,
+        _track: impl FnMut(&[Completion<'_>]) -> Result<(), DomainError>,
+        _diagnose_tracking_failure: impl FnMut(&DomainError),
+    ) -> Value {
+        Value::Null
+    }
 }
 
 /// Answer one `get_skill` (`Entry`) or `get_skill_file` (`Reference`) request.
@@ -113,6 +131,14 @@ fn serve_scan_error(
 }
 
 impl crate::registry::Registry {
+    pub async fn delivery_snapshot(
+        &self,
+        _context: &ToolContext,
+        _name: &str,
+    ) -> Result<Option<DeliverySnapshot>, DomainError> {
+        Ok(None)
+    }
+
     /// Python `get_by_name` for the caller's scope
     /// (`src/gobby/storage/skills/_metadata.py:293-362`): the live project row
     /// precedes the live global row of the same name.

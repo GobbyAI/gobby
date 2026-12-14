@@ -3,9 +3,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::mcp::ToolContext;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
+use gobby_skills::delivery::DeliveryTool;
 use gobby_skills::model::{RegistryEvent, SkillUpdate};
 use gobby_skills::registry::Registry;
 use gobby_test_support::database::{RunDatabase, start_run_database};
@@ -423,5 +425,64 @@ async fn delivery_lookup_misses_answer_none_born_passing() -> Result<()> {
         .map(|(scope, name)| (*scope, (*name).to_owned(), None))
         .collect();
     assert_eq!(lookups(&registry, &cases).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_delivery_uses_owner_provenance_for_reference() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let project = fixture.project("snapshot-project").await?;
+    let name = "snapshot-guide";
+    let global = fixture.skill(name, None).await?;
+    let external = fixture.skill(name, Some(project)).await?;
+    fixture.file(global).await?;
+    fixture.file(external).await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE skills SET source_type = 'zip' WHERE id = $1",
+            &[&external],
+        )
+        .await?;
+    let registry = fixture.registry(|_| {})?;
+    let context = ToolContext {
+        project_id: Some(project.to_string()),
+        ..ToolContext::default()
+    };
+    let request = json!({"name": name, "path": "guide.md", "brief": false});
+    let snapshot = registry
+        .delivery_snapshot(&context, name)
+        .await?
+        .expect("the caller's project skill has a delivery snapshot");
+    let deliver = |snapshot: &gobby_skills::delivery::DeliverySnapshot| {
+        snapshot.deliver(DeliveryTool::Reference, &request, |_| Ok(()), |_| {})
+    };
+    assert_eq!(
+        deliver(&snapshot)["result"]["file"]["skill_id"],
+        external.to_string()
+    );
+
+    // The scanner receives the whole stored companion, even for the first page.
+    let large_reference = "a".repeat(10 * 1024 * 1024 + 1);
+    registry
+        .write_file(Some(project), external, "guide.md", &large_reference)
+        .await?;
+    let updated = registry
+        .delivery_snapshot(&context, name)
+        .await?
+        .expect("the updated skill has a delivery snapshot");
+    assert_eq!(deliver(&updated)["error_code"], "security_scan_failed");
+    assert_eq!(deliver(&snapshot)["result"]["file"]["content"], "a");
+
+    let global_snapshot = registry
+        .delivery_snapshot(&ToolContext::default(), name)
+        .await?
+        .expect("the unscoped lookup selects the global skill");
+    assert_eq!(
+        deliver(&global_snapshot)["result"]["file"]["skill_id"],
+        global.to_string()
+    );
     Ok(())
 }
