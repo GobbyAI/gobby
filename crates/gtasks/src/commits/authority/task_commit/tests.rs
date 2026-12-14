@@ -319,6 +319,15 @@ fn link_and_unlink_take_the_canonical_short_sha() -> Result<()> {
     })
 }
 
+/// The refusal of a link whose `path` is live-attributed to `CHILD`.
+fn refused_for(path: &str) -> String {
+    format!(
+        "Cannot link or close this commit; split changes by task. Paths {path} are \
+         live-attributed to #2; select #2 with claim_task or finish that task before \
+         editing them."
+    )
+}
+
 #[test]
 fn link_refuses_paths_another_held_task_is_editing() -> Result<()> {
     with_fixture(async |fx| {
@@ -327,13 +336,6 @@ fn link_refuses_paths_another_held_task_is_editing() -> Result<()> {
         // Unclaimed: no claim holder's edits to contend with.
         link(&fx, &repo, &feature, false).await?;
         claim(&fx.client, ROOT, OWNER).await?;
-        let refused_for = |path: &str| {
-            format!(
-                "Cannot link or close this commit; split changes by task. Paths {path} are \
-                 live-attributed to #2; select #2 with claim_task or finish that task before \
-                 editing them."
-            )
-        };
         let (code, message) = refusal(link(&fx, &repo, &feature, false).await);
         assert_eq!(code, COMMIT_PATHS);
         assert_eq!(message, refused_for("src/shared.rs"));
@@ -360,6 +362,27 @@ fn link_refuses_a_merge_commit_until_its_net_diff_is_ported() -> Result<()> {
         let merge = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
         let (code, message) = refusal(link(&fx, &repo, &merge, false).await);
         assert_eq!((code, message.as_str()), (COMMIT_PATHS, NET_DIFF));
+        Ok(())
+    })
+}
+
+#[test]
+fn link_refuses_a_merge_whose_delivered_paths_another_held_task_is_editing() -> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, .. } = commits(&fx)?;
+        repo.git(
+            &["merge", "-q", "--no-ff", "-m", "merge feature", "feature"],
+            Some(FEATURE_DATE),
+        )?;
+        let merge = repo.git(&["rev-parse", "--short", "HEAD"], None)?;
+        claim(&fx.client, ROOT, OWNER).await?;
+        owner_holds_child(&fx, json!({"src/shared.rs": 100.0})).await?;
+        // The merge delivers the feature's edit, so its net paths meet the child's live edit.
+        let (code, message) = refusal(link(&fx, &repo, &merge, false).await);
+        assert_eq!(
+            (code, message.as_str()),
+            (COMMIT_PATHS, refused_for("src/shared.rs").as_str())
+        );
         Ok(())
     })
 }
