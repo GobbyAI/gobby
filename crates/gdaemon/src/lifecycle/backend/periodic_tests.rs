@@ -2141,6 +2141,117 @@ async fn post_bind_failure_withholds_unreached_owner() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_complete_waits_for_current_start_omission_across_respawn() -> anyhow::Result<()> {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::family::lifecycle::ActivationEntry;
+
+    use crate::front_door::FrontDoorState;
+    use crate::lifecycle::ownership::{OwnerKey, OwnerRow};
+    use crate::lifecycle::service_inventory::StartEntry;
+
+    #[derive(Default)]
+    struct CompletionProbe(AtomicUsize);
+    impl gobby_core::route_family::RouteFamily<FrontDoorState> for CompletionProbe {
+        fn name(&self) -> &'static str {
+            "probe-recovery-completion"
+        }
+
+        fn prefixes(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn router(&self) -> axum::Router<FrontDoorState> {
+            axum::Router::new()
+        }
+
+        fn recovery_complete<'a>(
+            &'a self,
+            _ctx: &'a FamilyContext,
+        ) -> BoxFut<'a, Result<(), HookError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    const EMBEDDING: &str = "services.start.embedding_check";
+    let home = tempfile::tempdir()?;
+    let path = home.path();
+    let script = json!({"by_spawn": {
+        "1": {EMBEDDING: {"op_failed": "fixture failure"}},
+        "2": {EMBEDDING: {"park": true}},
+    }});
+    let probe = Box::leak(Box::new(CompletionProbe::default()));
+    let activation = [ActivationEntry {
+        family: probe,
+        backend: RouteBackend::Native,
+    }];
+    let ctx = FamilyContext::unconfigured();
+    let cut = OwnerRow {
+        keys: &[OwnerKey::Start(StartEntry::ExpansionCleanup)],
+        family: "probe-recovery-completion",
+        cut: |_| true,
+    };
+    let recovery = Arc::new(RecoveryDriver::new(
+        RECOVERY_ORDER,
+        Vec::new(),
+        activation.to_vec(),
+        FamilyContext::unconfigured(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        BIND_MS,
+    ));
+    let mut supervisor = BackendSupervisor::with_runner(
+        None,
+        claim(path),
+        fixture_config(path, &script),
+        RunnerMode::Rust,
+    )
+    .with_recovery(Arc::clone(&recovery))
+    .with_owner_table(&[cut], &activation, &ctx)?;
+    let client = supervisor.exchange_watch();
+    let observed = supervise(&mut supervisor, async {
+        assert!(ready_ran(path, 1).await);
+        assert!(wait_until(ADMIT_WAIT, || client.borrow().is_some()).await);
+        let first = probe.0.load(Ordering::SeqCst);
+        let current = client.borrow().clone().expect("first worker attached");
+        let reply = current
+            .try_request(ambiguous_lend())
+            .expect("submit retirement request to the first worker");
+        assert_eq!(reply.await.err(), Some(ExchangeError::Unknown));
+
+        assert!(wait_until(ADMIT_WAIT, || path.join("op-parked").exists()).await);
+        let parked = probe.0.load(Ordering::SeqCst);
+        std::fs::write(path.join("op-release"), "")?;
+        assert!(ready_ran(path, 2).await);
+        assert!(
+            wait_until(ADMIT_WAIT, || client
+                .borrow()
+                .as_ref()
+                .is_some_and(|attached| attached.generation() == 2))
+            .await
+        );
+        Ok::<_, anyhow::Error>([first, parked, probe.0.load(Ordering::SeqCst)])
+    })
+    .await?;
+
+    let trace = records(path);
+    let start_calls = |spawn: u64, op: &str| {
+        trace
+            .iter()
+            .filter(|record| {
+                record["kind"] == "start" && record["spawn"] == spawn && record["name"] == op
+            })
+            .count()
+    };
+    assert_eq!(start_calls(1, "services.start.http_serve"), 1);
+    assert_eq!(start_calls(2, EMBEDDING), 1);
+    assert_eq!(start_calls(1, "services.start.expansion_cleanup"), 0);
+    assert_eq!(start_calls(2, "services.start.expansion_cleanup"), 0);
+    assert_eq!(observed, [0, 0, 1]);
+    Ok(())
+}
+
 /// The native group, gated on `GATED_FAMILY`, beside an ungated native group.
 fn gated_lease() -> (Registry, [NativeEntry; 2]) {
     fn ungated_group() -> GroupSpec {
