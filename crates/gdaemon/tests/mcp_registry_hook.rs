@@ -16,6 +16,8 @@ use gobby_daemon::mcp::registry_hook::{
     NativeToolsSlot, ServeDeps, fill_native_tools, production_families, production_registry,
 };
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+#[cfg(unix)]
+use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -309,6 +311,46 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
             .entries()
             .all(|(_, backend)| backend == Backend::Proxy)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_registration_policy_reads_production_operator_tags() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    let tools = Arc::new(native_tools(registry));
+    let slot = NativeToolsSlot::default();
+    slot.fill(&tools);
+
+    let policy = slot.tool_class_policy();
+    let classifications = [
+        Some("capture_output"),
+        Some("send_keys"),
+        Some("send_wake"),
+        Some("terminate_terminal"),
+        Some("unknown_tool"),
+        None,
+    ]
+    .map(|name| policy.is_operator_tool(name));
+    assert_eq!(classifications, [true, true, false, false, false, false]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hook_registration_policy_reads_production_read_only_flags() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    let tools = Arc::new(native_tools(registry));
+    let slot = NativeToolsSlot::default();
+    slot.fill(&tools);
+
+    let read_only = [
+        slot.is_read_only("gobby-sessions", "capture_output").await,
+        slot.is_read_only("gobby-sessions", "send_keys").await,
+        slot.is_read_only("gobby-sessions", "unknown_tool").await,
+        slot.is_read_only("unknown_server", "capture_output").await,
+    ];
+    assert_eq!(read_only, [Ok(true), Ok(false), Ok(false), Ok(false)]);
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {

@@ -637,6 +637,7 @@ where
         });
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
+            supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
         }
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
@@ -726,6 +727,7 @@ pub(crate) async fn install_mcp_runtime(
         extensions: parts.extensions.clone(),
     });
     // Before admission, so no family dispatches through an empty slot.
+    gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native

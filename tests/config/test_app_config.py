@@ -402,7 +402,7 @@ class TestContextHandoffConfig:
     def test_defaults(self) -> None:
         config = ContextHandoffConfig()
         assert config.warn_tokens == 200_000
-        assert config.block_tokens == 256_000
+        assert config.block_tokens == 225_000
         assert config.small_window_tokens == 256_000
         assert config.small_window_warn_ratio == 0.50
         assert config.small_window_block_ratio == 0.75

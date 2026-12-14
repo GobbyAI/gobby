@@ -3,7 +3,7 @@
 
 use super::latch::{CheckoutReadCode, CheckoutReadError, CheckoutReadUnavailable, LatchedReads};
 use super::local_checkout::{LocalCheckout, PrefixRead};
-use crate::condition::helpers::definition_pins::MAX_SOURCE_BYTES;
+use super::source::{MAX_SOURCE_BYTES, read_checkout_source};
 use crate::normalize::pyre::py_strip;
 use gobby_core::deployment::LinkUnresolved;
 use gobby_core::git_child::{GitChildError, GitOutput};
@@ -166,6 +166,47 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         }
     }
 
+    pub(crate) fn admitted_local_project_marker(
+        &mut self,
+        project: Uuid,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, CheckoutReadError> {
+        let Checkout::Local(local) = &self.checkout else {
+            return Ok(None);
+        };
+        let Some(cwd) = self.delivery_cwd() else {
+            return Ok(None);
+        };
+        let cwd = local.resolve(Path::new(cwd)).map_err(unresolved_link)?;
+        let Some(root) = local.project_root(&cwd).map_err(unresolved_link)? else {
+            return Ok(None);
+        };
+        if local
+            .checkout_root(&cwd)
+            .is_some_and(|checkout| checkout != root)
+        {
+            return Ok(None);
+        }
+        let marker_path = root.join(".gobby/project.json");
+        let Some(bytes) = read_checkout_source(&root, &marker_path, MAX_SOURCE_BYTES + 1)
+            .ok()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        if bytes.len() > MAX_SOURCE_BYTES {
+            return Ok(None);
+        }
+        let marker =
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok();
+        Ok(marker.filter(|marker| {
+            marker
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                == Some(project)
+        }))
+    }
+
     pub(crate) fn hub_home(&self) -> Result<Option<PathBuf>, CheckoutReadError> {
         LocalCheckout::default()
             .resolve_tool_path("~", None)
@@ -322,6 +363,14 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
     pub fn uv_standalone_proof(&self, directory: &Path) -> LocalProof<()> {
         match &self.checkout {
             Checkout::Local(local) => local.uv_standalone_proof(directory),
+            Checkout::Remote(_) => LocalProof::Unproven,
+        }
+    }
+
+    /// Proof that UV cannot find a project marker in this directory or its ancestors.
+    pub(crate) fn uv_project_ancestry_absent(&self, directory: &Path) -> LocalProof<()> {
+        match &self.checkout {
+            Checkout::Local(local) => local.uv_project_ancestry_absent(directory),
             Checkout::Remote(_) => LocalProof::Unproven,
         }
     }

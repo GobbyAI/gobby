@@ -28,6 +28,18 @@ use crate::transcript_service::TranscriptHost;
 /// context extension.
 pub struct StatusWorker(pub Arc<dyn Fn(&'static str, Value) + Send + Sync>);
 
+/// Where the daemon's status changes go: each effect is published as a session event and,
+/// when the daemon bound a [`StatusWorker`], a transition is handed to the worker as well.
+pub fn status_sink(ctx: &FamilyContext) -> StatusSink {
+    let publisher = ctx.publisher();
+    let publish: StatusSink =
+        Arc::new(move |effects| publish_session_event(publisher.as_ref(), &effects));
+    match ctx.extension::<StatusWorker>() {
+        Some(worker) => status_effect_sink(publish, move |op, params| (worker.0)(op, params)),
+        None => publish,
+    }
+}
+
 /// What every Sessions operation needs from the daemon that serves it.
 #[derive(Clone)]
 pub struct SessionServices {
@@ -44,23 +56,15 @@ pub struct SessionServices {
 impl SessionServices {
     pub fn from_context(ctx: &FamilyContext) -> Option<Self> {
         let pool = ctx.serve_pool()?;
-        let publisher = ctx.publisher();
-        let status_publisher = Arc::clone(&publisher);
-        let publish: StatusSink =
-            Arc::new(move |effects| publish_session_event(status_publisher.as_ref(), &effects));
-        let sink = match ctx.extension::<StatusWorker>() {
-            Some(worker) => status_effect_sink(publish, move |op, params| (worker.0)(op, params)),
-            None => publish,
-        };
         Some(Self {
             pool,
             home: ctx.home().to_path_buf(),
-            sink,
+            sink: status_sink(ctx),
             repair: ctx.extension::<NativeTerminalRepairPort>(),
             transcripts: ctx.extension::<TranscriptHost>(),
             config: ctx.subscribe_config(),
             composer_release: ctx.extension::<ComposerReleasePort>(),
-            publisher,
+            publisher: ctx.publisher(),
         })
     }
 
@@ -72,7 +76,7 @@ impl SessionServices {
         &self.home
     }
 
-    pub(crate) fn sink(&self) -> StatusSink {
+    pub fn sink(&self) -> StatusSink {
         Arc::clone(&self.sink)
     }
 

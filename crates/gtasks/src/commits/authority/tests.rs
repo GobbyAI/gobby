@@ -591,7 +591,7 @@ fn external_calls_need_a_verified_caller_and_take_no_project_scan() -> Result<()
         // so it is refused before any lane.
         let [key, browser] = operator_kinds();
         let launched = ToolCaller::DaemonOwned {
-            launcher: gobby_core::mcp::LauncherScope::Unbound,
+            launcher: gobby_core::mcp::LauncherScope::unbound(),
         };
         for kind in [key, browser, launched.clone()] {
             let ctx = fx.tool(Some(kind), CALLER);

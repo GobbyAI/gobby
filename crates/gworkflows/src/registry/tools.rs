@@ -138,23 +138,25 @@ impl ToolFamily for RuleTools {
             },
         )
         .read_only(true);
+        let mut definitions = vec![
+            evaluate,
+            list,
+            get,
+            toggle,
+            list_variables,
+            get_variable,
+            export_variable,
+        ];
+        definitions.extend(super::write_tools::definitions(&self.0));
         ToolServer::new(
             "gobby-workflows",
             "Workflow management - list, activate, status, transition, end",
-            vec![
-                evaluate,
-                list,
-                get,
-                toggle,
-                list_variables,
-                get_variable,
-                export_variable,
-            ],
+            definitions,
         )
     }
 }
 
-fn caller_project(ctx: &ToolContext) -> Result<Option<&str>, Value> {
+pub(super) fn caller_project(ctx: &ToolContext) -> Result<Option<&str>, Value> {
     match &ctx.caller {
         Some(ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. }) => {
             Ok(Some(project_id))
@@ -164,7 +166,7 @@ fn caller_project(ctx: &ToolContext) -> Result<Option<&str>, Value> {
     }
 }
 
-fn refused(message: impl Into<String>) -> Value {
+pub(super) fn refused(message: impl Into<String>) -> Value {
     json!({"success": false, "error": message.into()})
 }
 

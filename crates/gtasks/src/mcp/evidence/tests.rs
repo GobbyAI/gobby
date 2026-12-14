@@ -80,7 +80,7 @@ fn a_call_without_a_verified_project_session_is_refused_before_lookup() -> Resul
                 user_id: "u".into(),
             },
             ToolCaller::DaemonOwned {
-                launcher: LauncherScope::Unbound,
+                launcher: LauncherScope::unbound(),
             },
         ];
         let mut refused: Vec<ToolContext> = operator

@@ -616,7 +616,7 @@ async fn system_sender_requires_daemon_execution() -> Result<()> {
         "a mismatch writes no row"
     );
     let daemon = ToolCaller::DaemonOwned {
-        launcher: LauncherScope::Unbound,
+        launcher: LauncherScope::unbound(),
     };
     let sent = service
         .send(request(daemon, system, Target::Session(to.to_string())))

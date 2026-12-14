@@ -33,6 +33,10 @@ enum PythonError {
 struct ScriptedTaskQueries(Vec<Vec<String>>);
 
 impl TaskQueries for ScriptedTaskQueries {
+    fn task_id<'a>(&'a mut self, _reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async { Err(HelperError::Seam) })
+    }
+
     fn task<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
         self.0.push(vec!["task".into(), reference.into()]);
         Box::pin(async move {

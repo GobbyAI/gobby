@@ -68,11 +68,21 @@ mod ag4_checkouts_admission;
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 
+#[cfg(unix)]
+mod attachment_config;
+
+#[cfg(unix)]
+#[path = "attachment_owner_relay.rs"]
+mod attachment_owner_relay;
+
 #[path = "auth_family.rs"]
 mod auth_family;
 
 #[path = "callers_replay.rs"]
 mod callers_replay;
+
+#[path = "chat_history.rs"]
+mod chat_history;
 
 #[cfg(unix)]
 #[path = "child_watchdog.rs"]
@@ -134,6 +144,9 @@ mod hook_execution;
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
+#[path = "hooks_policy.rs"]
+mod hooks_policy;
+
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
 
@@ -159,6 +172,7 @@ mod sessions_ports;
 
 #[path = "sessions_transcripts.rs"]
 mod sessions_transcripts;
+mod sessions_windows;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;
