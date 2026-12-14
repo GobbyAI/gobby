@@ -25,7 +25,7 @@ pub(super) async fn data(ai: &Arc<AiState>, health: &dyn WebChatHealth) -> Value
         .unwrap_or_default();
     let (cli, groups) = tokio::join!(
         cli_provider_rows(ai, health),
-        local::discover(ai, &endpoints)
+        local::discover(ai, config.as_ref(), &endpoints)
     );
     let mut providers = Vec::with_capacity(cli.len() + groups.len());
     let mut codex = Value::Null;

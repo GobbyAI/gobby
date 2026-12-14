@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 
 use super::modalities_for_model;
 use crate::AiState;
-use crate::config::GenerationEndpoint;
+use crate::config::{AiConfigSnapshot, GenerationEndpoint};
 use crate::host::{AiHost, HostRequest, HostResponse, HostTimeouts};
 use crate::local_context::LocalContextRoute;
 use crate::providers::list::{GENERIC_LOCAL_UNAVAILABLE_REASON, local_provider_label};
@@ -29,6 +29,14 @@ enum DiscoveryError {
     Json,
 }
 
+/// One configured endpoint's discovery destination: its origin and, when that endpoint has a
+/// key, its own Authorization value, marked sensitive. Every discovery request for the
+/// endpoint goes through this pairing, so a key reaches only its own endpoint.
+struct Origin<'a> {
+    base: &'a str,
+    auth: Option<HeaderValue>,
+}
+
 pub(super) struct Group {
     name: String,
     protocol: String,
@@ -38,15 +46,22 @@ pub(super) struct Group {
     probed_tools: Option<bool>,
 }
 
+/// Discovers each Chat Completions endpoint of `config`'s `endpoints`, reading each
+/// endpoint's key from the same snapshot that supplied its destination.
 pub(super) async fn discover(
     ai: &Arc<AiState>,
+    config: Option<&Arc<AiConfigSnapshot>>,
     endpoints: &[(String, GenerationEndpoint)],
 ) -> Vec<Group> {
     let mut jobs = JoinSet::new();
     for (index, (name, endpoint)) in endpoints.iter().enumerate() {
         if endpoint.wire_api == "chat-completions" {
-            let (ai, name, endpoint) = (Arc::clone(ai), name.clone(), endpoint.clone());
-            jobs.spawn(async move { (index, discover_group(&ai, name, endpoint).await) });
+            let (ai, config) = (Arc::clone(ai), config.cloned());
+            let (name, endpoint) = (name.clone(), endpoint.clone());
+            jobs.spawn(async move {
+                let group = discover_group(&ai, config.as_deref(), name, endpoint).await;
+                (index, group)
+            });
         }
     }
     let mut groups = Vec::with_capacity(jobs.len());
@@ -61,19 +76,28 @@ pub(super) async fn discover(
     groups.into_iter().map(|(_, group)| group).collect()
 }
 
-async fn discover_group(ai: &AiState, name: String, endpoint: GenerationEndpoint) -> Group {
+async fn discover_group(
+    ai: &AiState,
+    config: Option<&AiConfigSnapshot>,
+    name: String,
+    endpoint: GenerationEndpoint,
+) -> Group {
     let machine = ai
         .local_store()
         .map_or("catalog", |store| store.machine_id.as_str());
     let route =
         LocalContextRoute::from_endpoint(machine, &name, &endpoint, &endpoint.model, None, None);
-    let answer = match route.as_ref() {
-        Some(route) => {
+    let answer = match (route.as_ref(), endpoint_auth(ai, config, &name).await) {
+        (Some(route), Ok(auth)) => {
             let base = route.api_base.as_str();
-            let origin = base.strip_suffix("/v1").unwrap_or(base);
-            discover_models(ai.host(), origin.trim_end_matches('/'), &endpoint).await
+            let base = base.strip_suffix("/v1").unwrap_or(base);
+            let origin = Origin {
+                base: base.trim_end_matches('/'),
+                auth,
+            };
+            discover_models(ai.host(), &origin, &endpoint).await
         }
-        None => Err(DiscoveryError::Request),
+        _ => Err(DiscoveryError::Request),
     };
     let checked = matches!(endpoint.protocol.as_str(), "lmstudio" | "ollama" | "vllm");
     let (mut models, source, mut error) = match answer {
@@ -250,9 +274,32 @@ impl Model {
     }
 }
 
+/// The named endpoint's own sensitive Authorization value from `config`, or none when it has
+/// no key. An unresolvable key refuses discovery instead of probing without it.
+async fn endpoint_auth(
+    ai: &AiState,
+    config: Option<&AiConfigSnapshot>,
+    name: &str,
+) -> Result<Option<HeaderValue>, DiscoveryError> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let key = config
+        .generation_endpoint_key(name, ai.secrets())
+        .await
+        .map_err(|_| DiscoveryError::Request)?;
+    let Some(key) = key.filter(|key| !key.is_empty()) else {
+        return Ok(None);
+    };
+    let mut auth =
+        HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| DiscoveryError::Request)?;
+    auth.set_sensitive(true);
+    Ok(Some(auth))
+}
+
 async fn discover_models(
     host: &dyn AiHost,
-    origin: &str,
+    origin: &Origin<'_>,
     endpoint: &GenerationEndpoint,
 ) -> Result<Vec<Model>, DiscoveryError> {
     match endpoint.protocol.as_str() {
@@ -295,7 +342,7 @@ fn lmstudio_model(endpoint: &GenerationEndpoint, row: &Value) -> Option<Model> {
 
 async fn compatible_models(
     host: &dyn AiHost,
-    origin: &str,
+    origin: &Origin<'_>,
     endpoint: &GenerationEndpoint,
     vllm: bool,
 ) -> Result<Vec<Model>, DiscoveryError> {
@@ -320,7 +367,7 @@ async fn compatible_models(
 
 async fn ollama_models(
     host: &dyn AiHost,
-    origin: &str,
+    origin: &Origin<'_>,
     endpoint: &GenerationEndpoint,
 ) -> Result<Vec<Model>, DiscoveryError> {
     let mut native = Vec::new();
@@ -398,7 +445,7 @@ async fn ollama_models(
 
 async fn ollama_details_batch<'a>(
     host: &dyn AiHost,
-    origin: &str,
+    origin: &Origin<'_>,
     mut ids: impl Iterator<Item = &'a str>,
 ) -> Vec<Result<Value, DiscoveryError>> {
     let fetch = |id| async move { Some(ollama_details(host, origin, id?).await) };
@@ -418,7 +465,7 @@ async fn ollama_details_batch<'a>(
 
 async fn ollama_details(
     host: &dyn AiHost,
-    origin: &str,
+    origin: &Origin<'_>,
     id: &str,
 ) -> Result<Value, DiscoveryError> {
     read_json(
@@ -514,7 +561,7 @@ fn first_text<'a>(row: &'a Value, keys: &[&str]) -> Option<&'a str> {
 
 async fn read_json(
     host: &dyn AiHost,
-    origin: &str,
+    origin: &Origin<'_>,
     method: Method,
     path: &str,
     body: Option<Value>,
@@ -525,12 +572,15 @@ async fn read_json(
 
 async fn send(
     host: &dyn AiHost,
-    origin: &str,
+    origin: &Origin<'_>,
     method: Method,
     path: &str,
     body: Option<Value>,
 ) -> Result<HostResponse, DiscoveryError> {
     let mut headers = HeaderMap::new();
+    if let Some(auth) = &origin.auth {
+        headers.insert(header::AUTHORIZATION, auth.clone());
+    }
     let body = match body {
         Some(body) => {
             headers.insert(
@@ -544,7 +594,7 @@ async fn send(
     let response = host
         .send(HostRequest {
             method,
-            url: format!("{origin}{path}"),
+            url: format!("{}{path}", origin.base),
             headers,
             body: body.into(),
             timeouts: HostTimeouts {

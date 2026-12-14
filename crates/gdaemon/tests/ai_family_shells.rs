@@ -945,10 +945,6 @@ async fn provider_models_serves_confined_browser() {
         .await;
     assert_eq!(response.status(), StatusCode::OK, "confined browser status");
     assert!(
-        response.headers().contains_key(SERVED_BY_HEADER),
-        "served natively"
-    );
-    assert!(
         response
             .headers()
             .get("content-type")

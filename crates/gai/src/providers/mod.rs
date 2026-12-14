@@ -19,6 +19,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Response};
 use axum::routing::get;
+use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::route_family::RouteFamily;
 
 use crate::AiState;
@@ -127,6 +128,19 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProvidersFamily {
         self.services.is_some()
             && parts.method == Method::GET
             && (matches!(parts.uri.path(), LIST | MODELS) || usage_route::matches(parts.uri.path()))
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(self)
+    }
+}
+
+/// A confined browser reads the model catalog on GET: it is global and serving-machine
+/// data that names no project and takes no selector, so the shared selector checks are its
+/// scope. Every other providers route stays refused to a confined caller.
+impl BrowserScope for ProvidersFamily {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        (path == MODELS && method == Method::GET).then_some(ObjectScope::ProjectSelector)
     }
 }
 
