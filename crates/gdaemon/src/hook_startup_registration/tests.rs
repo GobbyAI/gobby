@@ -1,0 +1,148 @@
+use std::{sync::Arc, time::Duration};
+
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_ingress::sessions::coordinator::register_startup;
+use gobby_sessions::mutate::StatusSink;
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use gobby_workflows::event::{HookEventType, SessionSource};
+use serde_json::json;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::*;
+
+const MACHINE: &str = "7c300000-0000-4000-8000-000000000002";
+const PROJECT: &str = "7c300000-0000-4000-8000-000000000003";
+const FOREIGN: &str = "7c300000-0000-4000-8000-000000000004";
+const THREAD: &str = "startup-registration-fixture";
+
+fn database() -> anyhow::Result<RunDatabase> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
+    anyhow::ensure!(
+        guard.mode == GuardMode::TestHub,
+        "use the isolated test hub"
+    );
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.batch_execute(
+        "INSERT INTO users (id, email, name, password_hash) VALUES
+            ('7c300000-0000-4000-8000-000000000001', 'startup-owner@example.invalid', 'Fixture', 'unused');
+         INSERT INTO machines (id, owner_user_id) VALUES
+            ('7c300000-0000-4000-8000-000000000002', '7c300000-0000-4000-8000-000000000001'),
+            ('7c300000-0000-4000-8000-000000000004', '7c300000-0000-4000-8000-000000000001');
+         INSERT INTO projects (id, name) VALUES
+            ('7c300000-0000-4000-8000-000000000003', 'startup-registration-fixture');",
+    )?;
+    for (machine, pid, birth) in [(MACHINE, 701, 1234.5), (FOREIGN, 702, 2345.5)] {
+        client.execute(
+            "INSERT INTO session_startup_marks
+                (machine_id, source, external_id, cli_pid, cli_create_time)
+             VALUES ($1, 'codex', $2, $3, $4)",
+            &[&machine, &THREAD, &pid, &birth],
+        )?;
+    }
+    Ok(database)
+}
+
+fn event() -> HookEvent {
+    HookEvent {
+        event_type: HookEventType::BeforeAgent,
+        session_id: THREAD.into(),
+        source: SessionSource::Codex,
+        timestamp: OffsetDateTime::UNIX_EPOCH,
+        data: [(
+            "terminal_context".into(),
+            json!({"parent_pid": 2_000_000_000, "parent_create_time": 99.0}),
+        )]
+        .into_iter()
+        .collect(),
+        machine_id: Some(MACHINE.into()),
+        cwd: Some("/fixture/workspace".into()),
+        user_id: None,
+        project_id: Some(PROJECT.into()),
+        task_id: None,
+        workflow_id: None,
+        metadata: Default::default(),
+        lifecycle: Default::default(),
+    }
+}
+
+#[test]
+fn startup_registration_commits_durable_pin_before_consuming_own_mark() -> anyhow::Result<()> {
+    let database = database()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-startup-registration-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, Uuid::parse_str(MACHINE)?);
+            let owner = HookStartupRegistration::new(&pool, &rows);
+            let key = StartupKey {
+                machine_id: MACHINE,
+                source: SessionSource::Codex,
+                external_id: THREAD,
+            };
+            assert_eq!(
+                owner.read_mark(key).await?,
+                Some(StartupMark { cli_pid: Some(701) })
+            );
+            let mut invalid = event();
+            invalid.project_id = Some("invalid-project".into());
+            assert!(
+                register_startup(&owner, &invalid, EpochScope::Local, MACHINE)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                owner.read_mark(key).await?,
+                Some(StartupMark { cli_pid: Some(701) })
+            );
+
+            let binding = register_startup(&owner, &event(), EpochScope::Local, MACHINE)
+                .await?
+                .expect("durable owned registration");
+            let row = rows
+                .get(Uuid::parse_str(&binding.id)?)
+                .await?
+                .expect("committed session is visible to another transaction");
+            let context = row.terminal_context.expect("persisted terminal context");
+            assert_eq!(binding.machine_id.as_deref(), Some(MACHINE));
+            assert_eq!(context["parent_pid"], 701);
+            assert_eq!(context["parent_create_time"], 1234.5);
+            assert_eq!(owner.read_mark(key).await?, None);
+
+            let mut client = connect_readwrite_without_grant(database.url())?;
+            let foreign_pid: i32 = client
+                .query_one(
+                    "SELECT cli_pid FROM session_startup_marks
+                       WHERE machine_id = $1 AND source = 'codex' AND external_id = $2",
+                    &[&FOREIGN, &THREAD],
+                )?
+                .get(0);
+            assert_eq!(foreign_pid, 702);
+            Ok(())
+        })
+}
