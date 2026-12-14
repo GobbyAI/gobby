@@ -3056,6 +3056,7 @@ dependencies = [
  "fernet",
  "futures-util",
  "gobby-core",
+ "gobby-cron",
  "http-body-util",
  "icu_casemap",
  "icu_locale_core",
