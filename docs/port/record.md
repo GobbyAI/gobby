@@ -7717,6 +7717,8 @@ The exception covers the deletions and the rewrites they required, with no other
 ### B0-CLOSE
 
 <!-- gport:kept found:B0-CLOSE -->
+- #25972, dormant `list_attestations`. The native descriptor resolves a task in the verified caller session's project and returns ordered immutable evidence history. The fragment stays out of the active registry. Order 1935 passed all four parity and dormancy tests.
+- #25972, checkout root normalization. Native normalization follows filesystem component order, preserves missing target paths and handles symlink loops and repeated lookups. Order 2043 passed four focused cases and all 70 Tasks library tests.
 <!-- gport:end found:B0-CLOSE -->
 
 ### CP-TEMPLATE-REVIEW
