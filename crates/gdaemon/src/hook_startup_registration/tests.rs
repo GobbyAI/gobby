@@ -134,15 +134,32 @@ fn startup_registration_commits_durable_pin_before_consuming_own_mark() -> anyho
             assert_eq!(context["parent_create_time"], 1234.5);
             assert_eq!(owner.read_mark(key).await?, None);
 
-            let mut client = connect_readwrite_without_grant(database.url())?;
-            let foreign_pid: i32 = client
-                .query_one(
-                    "SELECT cli_pid FROM session_startup_marks
-                       WHERE machine_id = $1 AND source = 'codex' AND external_id = $2",
-                    &[&FOREIGN, &THREAD],
-                )?
-                .get(0);
-            assert_eq!(foreign_pid, 702);
-            Ok(())
-        })
+            // A later startup with the same PID has a different process birth.
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO session_startup_marks
+                        (machine_id, source, external_id, cli_pid, cli_create_time)
+                     VALUES ($1, 'codex', $2, 701, 3456.5)",
+                    &[&MACHINE, &THREAD],
+                )
+                .await?;
+            owner.delete_mark(key).await?;
+            assert_eq!(
+                owner.read_mark(key).await?,
+                Some(StartupMark { cli_pid: Some(701) })
+            );
+            Ok::<(), anyhow::Error>(())
+        })?;
+
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    let foreign_pid: i32 = client
+        .query_one(
+            "SELECT cli_pid FROM session_startup_marks
+             WHERE machine_id = $1 AND source = 'codex' AND external_id = $2",
+            &[&FOREIGN, &THREAD],
+        )?
+        .get(0);
+    assert_eq!(foreign_pid, 702);
+    Ok(())
 }
