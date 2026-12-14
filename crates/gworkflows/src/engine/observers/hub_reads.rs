@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::reads::{ObserverRead, SessionRow, TaskLink, TaskRow, VariableMutator};
+use super::reads::{ClaimRepair, ObserverRead, SessionRow, TaskLink, TaskRow, VariableMutator};
 
 /// Hub operations for the native lifecycle observers.
 pub struct HubObserverReads {
@@ -25,6 +25,24 @@ pub struct HubObserverReads {
 impl HubObserverReads {
     pub fn new(pool: Arc<Pool>) -> Self {
         Self { pool }
+    }
+
+    pub async fn claim_task(
+        &self,
+        _task_id: &str,
+        _session_id: Uuid,
+        _expected_owner: Uuid,
+    ) -> ObserverRead<ClaimRepair> {
+        ObserverRead::Unavailable
+    }
+
+    pub async fn link_task(
+        &self,
+        _session_id: Uuid,
+        _task_id: &str,
+        _action: &str,
+    ) -> ObserverRead<()> {
+        ObserverRead::Unavailable
     }
 
     pub async fn variable_subset(
