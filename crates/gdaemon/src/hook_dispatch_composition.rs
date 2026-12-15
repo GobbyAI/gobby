@@ -1,5 +1,7 @@
 //! Dormant assembly of the owners used by the hook manager.
 
+use std::path::Path;
+
 use gobby_agents::runs::store::HubRuns;
 use gobby_core::{hook_ledger::EpochScope, postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
@@ -44,6 +46,8 @@ pub struct HookDispatchComposition<'a> {
     pub project: PassProject,
     pub worker: &'a WorkerOps,
     pub remaining_preparation: &'a dyn PreparationOwner,
+    /// Trusted directory containing the hook client's durable receipt acknowledgments.
+    pub receipt_inbox: Option<&'a Path>,
     pub terminal: &'a dyn TerminalChecks,
     pub refs: Option<&'a dyn SessionRefResolver>,
     pub project_reads: &'a dyn ProjectReads,
