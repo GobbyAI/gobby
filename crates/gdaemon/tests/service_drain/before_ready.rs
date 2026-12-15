@@ -6,7 +6,7 @@
 
 use serde_json::json;
 
-use super::{Drain, Leg, assert_clean, case, start, test_hub};
+use super::{Drain, assert_clean, case, start, test_hub};
 
 /// Whether `gdaemon.admission` reports the unbound state. A missing state is not unbound.
 fn unbound(state: Option<&str>) -> bool {
@@ -24,7 +24,7 @@ fn stop_parked_then_relaunch(name: &str, point: &str, mode: &str, events: &[&str
         &[],
         json!({"park": {"step": point, "mode": mode, "release": false}}),
     );
-    let mut drain = start(&drain, Leg::Rust).expect("start");
+    let mut drain = start(&drain).expect("start");
     let mut failures = Vec::new();
     run(&mut drain, point, events, &mut failures);
     failures.extend(drain.teardown());
@@ -106,7 +106,7 @@ fn run(drain: &mut Drain, point: &str, events: &[&str], failures: &mut Vec<Strin
         failures.push(format!("relaunch: {error}"));
         return;
     }
-    if let Err(failure) = drain.wait_served(Leg::Rust) {
+    if let Err(failure) = drain.wait_served() {
         failures.push(failure);
     }
 }

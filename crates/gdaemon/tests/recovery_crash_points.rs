@@ -5,10 +5,9 @@
 //! stop-kill case lets the order end first, then kills before a stop or where the stop parked in
 //! Python's shutdown sequence, and relaunches.
 //!
-//! The Python leg serves the `python_runner_serve_fixture` example in Python mode, whose backend
-//! is the full runner; its end state is recorded by the ignored `record_recovery_crash_points`.
-//! The Rust leg serves the `rust_runner_serve_fixture` example in Rust mode, whose worker runs the
-//! recovery order, and replays the recording. A Rust-only case asserts its authored `expect`. The
+//! The Rust leg serves the `rust_runner_serve_fixture` example, whose worker runs the recovery
+//! order and replays the recorded Python end state. A Rust-only case asserts its authored `expect`.
+//! The retained Python leg metadata describes the recording rather than a live replay. The
 //! corpus checks need no database. Daemon tests print the skip line and return when
 //! `DATABASE_URL` is unset.
 
@@ -23,7 +22,7 @@ use gobby_test_support::full_daemon::{
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
-use super::common::{python_serve, rust_serve};
+use super::common::rust_serve;
 use super::full_daemon::python_seed;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
@@ -496,10 +495,7 @@ struct Run {
 /// the Rust-only `expect.replaced`.
 fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, String> {
     let seeded = Arc::new(Mutex::new(Seeded::default()));
-    let serve = match leg {
-        Leg::Python => python_serve(),
-        Leg::Rust => rust_serve(),
-    };
+    let serve = rust_serve();
     let mut daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
         .ready_on_file(BOOTED)
@@ -694,8 +690,8 @@ fn replay_recorded(case: &Value, leg: Leg) -> Vec<String> {
             if run.snapshot != expected {
                 failures.push(format!(
                     "{label}: the end state equals the recording\n  recorded: {expected}\n  \
-                     observed: {}",
-                    run.snapshot
+                     observed: {}\n  snapshots agreed across {STABILITY_GAP:?}: {}",
+                    run.snapshot, run.stable
                 ));
             }
             failures
@@ -856,58 +852,6 @@ macro_rules! case_tests {
 }
 
 case_tests!(
-    /// Every case with a Python leg ends as recorded on the full runner.
-    python_leg_matches_the_recorded_end_state,
-    |case| replay_recorded(case, Leg::Python),
-    [
-        barrier_empty_kill_before_drain,
-        barrier_empty_kill_before_ready,
-        barrier_timed_out_active_run_fenced,
-        barrier_timed_out_kill_before_classification,
-        barrier_timed_out_kill_before_ready,
-        barrier_timed_out_terminal_run_settled,
-        barrier_residue_replayed,
-        barrier_live_envelope_left_to_periodic_drain,
-        communications_empty_kill_before_start,
-        sessions_stale_no_terminal_kill_before_reconciliation,
-        sessions_stale_no_terminal_kill_before_ready,
-        sessions_excluded_by_barrier,
-        sessions_stale_with_terminal_idled,
-        handoff_nothing_staged_kill_before_resume,
-        handoff_nothing_staged_kill_before_ready,
-        handoff_dead_dispatch_redelivered,
-        wake_no_undelivered_kill_before_open,
-        wake_no_undelivered_kill_before_ready,
-        wake_undelivered_replayed,
-        wake_turn_end_idles_excluded_session,
-        feedback_orphan_kill_before_mark,
-        feedback_orphan_kill_before_ready,
-        dream_orphan_kill_before_reconcile,
-        dream_orphan_kill_before_ready,
-        worktree_deleting_kill_before_recovery,
-        worktree_deleting_kill_before_ready,
-        agent_run_no_terminal_kill_before_reconciliation,
-        agent_run_no_terminal_kill_before_ready,
-        agent_run_fenced_kept,
-        agent_run_with_terminal_refreshed,
-        sandbox_nothing_orphaned_kill_before_reaping,
-        sandbox_nothing_orphaned_kill_before_ready,
-        completion_no_subscribers_kill_before_recovery,
-        completion_no_subscribers_kill_before_ready_case,
-        completion_subscriber_notified,
-        monitor_stale_pending_kill_before_startup,
-        monitor_stale_pending_kill_before_ready,
-        monitor_cleanup_raises_recovery_completes,
-        pipeline_running_kill_before_recovery,
-        pipeline_running_kill_before_ready,
-        completion_no_live_transport_notification_persisted,
-        drain_kill_before_sigterm,
-        drain_kill_after_admission_close,
-        drain_kill_during_delivery_finalizers,
-    ]
-);
-
-case_tests!(
     /// Every two-leg case whose needs the Rust leg provides ends on the Rust leg as the Python leg
     /// recorded it.
     rust_leg_matches_the_recorded_end_state,
@@ -981,8 +925,18 @@ case_tests!(
     ]
 );
 
-/// Each leg's tests are exactly the corpus cases that leg replays, so a case added to the corpus
-/// without its test, or a test whose case is gone, fails here.
+#[test]
+fn recovery_replays_do_not_launch_the_retired_python_runner() {
+    // Check the fixture wiring without starting the retired runner.
+    let source = include_str!("recovery_crash_points.rs");
+    assert!(
+        !source.contains(concat!("python_serve", "(")),
+        "recovery replay still calls the retired Python serve fixture"
+    );
+}
+
+/// Each runnable corpus case has exactly one test in its replay list. The two hook cases without
+/// a native replay retain their recorded end states.
 #[test]
 fn every_case_leg_has_its_own_test() {
     let cases = cases();
@@ -995,13 +949,29 @@ fn every_case_leg_has_its_own_test() {
             .collect();
         listed.sort();
         recorded.sort();
-        assert_eq!(listed, recorded, "{leg} lists each case it replays once");
+        assert_eq!(
+            listed, recorded,
+            "{leg} lists each matching corpus case once"
+        );
+    };
+    let recorded_only = |case: &Value| {
+        has_leg(case, Leg::Python) && !(has_leg(case, Leg::Rust) && rust_leg_serves(case))
     };
     assert_listed(
-        "python_leg_matches_the_recorded_end_state",
-        python_leg_matches_the_recorded_end_state::CASES,
-        &|case| has_leg(case, Leg::Python),
+        "recorded-only hook cases",
+        &[
+            "barrier_residue_replayed",
+            "barrier_live_envelope_left_to_periodic_drain",
+        ],
+        &recorded_only,
     );
+    for case in cases.iter().filter(|case| recorded_only(case)) {
+        assert!(
+            case["expected"].is_object(),
+            "{} retains a recorded end state",
+            name(case)
+        );
+    }
     assert_listed(
         "rust_leg_matches_the_recorded_end_state",
         rust_leg_matches_the_recorded_end_state::CASES,
@@ -1012,65 +982,6 @@ fn every_case_leg_has_its_own_test() {
         rust_leg_isolates_a_raising_step::CASES,
         &rust_only,
     );
-}
-
-/// Records `expected` from the Python leg for every case with one. Each case runs twice; a
-/// recording is refused when the two differ, when a snapshot is unstable, when the flow failed,
-/// or when a replayable envelope ended quarantined rather than replayed.
-#[test]
-#[ignore = "records the corpus from the Python leg; run with --run-ignored only"]
-fn record_recovery_crash_points() {
-    // test-quality: allow UNCONDITIONAL_SKIP -- the recorder rewrites the corpus file, so it runs only when asked for
-    let Some(_url) = test_hub() else { return };
-    let selected: Vec<String> = selected_cases()
-        .iter()
-        .map(|case| name(case).to_owned())
-        .collect();
-    let mut corpus = read_json(CORPUS);
-    let cases = corpus["cases"]
-        .as_array_mut()
-        .expect("the corpus lists its cases");
-    for case in cases.iter_mut() {
-        if !has_leg(case, Leg::Python) || !selected.iter().any(|picked| picked == name(case)) {
-            continue;
-        }
-        let label = name(case).to_owned();
-        let mut recordings = Vec::new();
-        for attempt in 1..=2 {
-            let run = run_case(case, Leg::Python, None)
-                .unwrap_or_else(|failure| panic!("{label} recording {attempt}: {failure}"));
-            assert!(
-                run.failures.is_empty(),
-                "{label} recording {attempt}: {:?}",
-                run.failures
-            );
-            assert!(
-                run.stable,
-                "{label} recording {attempt}: the snapshot changed within {STABILITY_GAP:?}"
-            );
-            recordings.push(run.snapshot);
-        }
-        assert_eq!(
-            recordings[0], recordings[1],
-            "{label}: the two recordings differ"
-        );
-        let snapshot = recordings.swap_remove(0);
-        for envelope in case["seed"]["envelopes"].as_array().into_iter().flatten() {
-            let envelope_label = envelope["label"].as_str().unwrap_or_default();
-            assert!(
-                !envelope["marker"].is_null()
-                    || snapshot["inbox"]["quarantined"]
-                        .get(envelope_label)
-                        .is_none(),
-                "{label}: the replayable envelope {envelope_label} ended quarantined: {}",
-                snapshot["inbox"]["quarantined"]
-            );
-        }
-        case["expected"] = snapshot;
-    }
-    let text = serde_json::to_string_pretty(&corpus).expect("serialize the corpus");
-    std::fs::write(Path::new(REPO_ROOT).join(CORPUS), format!("{text}\n"))
-        .expect("write the corpus");
 }
 
 /// Every filled slot with a worker op has a two-leg, empty-needs case killed before it, and one
