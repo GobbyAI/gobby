@@ -70,6 +70,8 @@ pub mod token_budget;
 pub mod tool_error_text;
 pub mod tool_outcomes;
 pub mod tool_results;
+#[cfg(windows)]
+mod windows_security;
 pub mod workflow_export;
 pub mod write_fence;
 
