@@ -25,6 +25,7 @@ pub async fn terminate_session_end(
     terminate_ended_session_run(pool, delivery, sessions, request).await
 }
 
+/// Termination details prepared by the caller for an admitted SessionEnd.
 pub struct SessionEndTermination<'a> {
     pub action: EndedRunAction<'a>,
     pub result: Option<&'a str>,
@@ -34,12 +35,23 @@ pub struct SessionEndTermination<'a> {
     pub held_terminals: &'a [Uuid],
 }
 
+/// Terminate the run admitted for this delivery, with the owner's locked binding recheck.
 pub async fn terminate_admitted_session_end(
-    _pool: &Pool,
-    _delivery: &dyn CompletionDelivery,
-    _sessions: StatusSink,
-    _admission: AdmittedSessionEndRun,
-    _termination: SessionEndTermination<'_>,
+    pool: &Pool,
+    delivery: &dyn CompletionDelivery,
+    sessions: StatusSink,
+    admission: AdmittedSessionEndRun,
+    termination: SessionEndTermination<'_>,
 ) -> Result<EndedRunOutcome, RunReadError> {
-    Ok(EndedRunOutcome::NotFound)
+    let request = EndedSessionRun {
+        run_id: admission.run_id(),
+        session_id: admission.session_id(),
+        action: termination.action,
+        result: termination.result,
+        tool_calls_count: termination.tool_calls_count,
+        turns_used: termination.turns_used,
+        sandbox_violations: termination.sandbox_violations,
+        held_terminals: termination.held_terminals,
+    };
+    terminate_session_end(pool, delivery, sessions, &request).await
 }
