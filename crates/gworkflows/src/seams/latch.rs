@@ -74,6 +74,10 @@ impl<'a, B: NodeCheckoutBackend> LatchedReads<'a, B> {
         }
     }
 
+    pub(super) fn machine_id(&self) -> Uuid {
+        self.machine_id
+    }
+
     /// The code this delivery's reads latched on, if any.
     pub(super) fn latched(&self) -> Option<&CheckoutReadCode> {
         self.latched.as_ref()

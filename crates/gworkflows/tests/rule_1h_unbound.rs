@@ -101,10 +101,7 @@ const PYTHON_HELPERS: &[&str] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
-    Evidence,
-    Gates,
     Ag5,
-    Unwired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,20 +109,9 @@ enum Failure {
     Unbound(Owner),
 }
 
-// Each row records the helper's Python source and its port commit.
-const DEFERRED: &[(&str, u8, Owner)] = &[
-    // Gates: safe_evaluator.py:700-713,728-732.
-    ("projected_monolith_paths", 13, Owner::Gates),
-    ("outstanding_monolith_paths", 13, Owner::Gates),
-];
-
 // AG-5 owns the dormant pod binding; it is not part of the commit 13 ratchet.
 // condition_helpers_pods.py:19-73; condition_helpers_sessions.py:543-621.
 const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
-
-// No module dispatches these yet. Remove a name only when its dispatcher lands.
-// safe_evaluator.py:428-447,535-726,790-828; engine/templating.py:62-101.
-const UNWIRED: &[&str] = &["remote_fetch_execution"];
 
 // Names that are answered: the language's builtins, the helper dispatchers, and
 // `is_operator_tool`, which the RULE-1B rule pass answers itself.
@@ -176,11 +162,14 @@ const ANSWERED: &[&str] = &[
     "network_override_allowed",
     "normalize_path",
     "operator_session",
+    "outstanding_monolith_paths",
     "paths_written_this_turn",
     "pending_message_count",
     "pending_selection_fence_calls",
     "plan_write_paths_allowed",
     "projected_definition_pins",
+    "projected_monolith_paths",
+    "remote_fetch_execution",
     "requires_task_for_any_touched_file",
     "schema_lease_key",
     "seat_readiness_completed",
@@ -231,27 +220,9 @@ fn unbound(name: &str) -> Option<Failure> {
         "{name}: owner without a fail-closed error",
     );
     let owner = match owner {
-        UnboundOwner::Evidence => Owner::Evidence,
-        UnboundOwner::Gates => Owner::Gates,
         UnboundOwner::Dormant => Owner::Ag5,
-        UnboundOwner::Unwired => Owner::Unwired,
     };
     Some(Failure::Unbound(owner))
-}
-
-#[test]
-fn deferred_helpers_fail_closed_with_owner() {
-    for &(name, commit, owner) in DEFERRED {
-        assert!(
-            PYTHON_HELPERS.contains(&name),
-            "unknown inventory name: {name}"
-        );
-        assert_eq!(
-            unbound(name),
-            Some(Failure::Unbound(owner)),
-            "{name}: owned by commit {commit}",
-        );
-    }
 }
 
 #[test]
@@ -270,20 +241,6 @@ fn dormant_helpers_fail_closed_separately() {
 }
 
 #[test]
-fn unwired_helpers_fail_closed() {
-    let open: Vec<&str> = UNWIRED
-        .iter()
-        .copied()
-        .filter(|name| unbound(name) != Some(Failure::Unbound(Owner::Unwired)))
-        .collect();
-    assert!(
-        open.is_empty(),
-        "{} helpers have no dispatcher and no refusal: {open:#?}",
-        open.len(),
-    );
-}
-
-#[test]
 fn answered_helpers_are_not_unbound() {
     for &name in ANSWERED {
         assert_eq!(unbound(name), None, "{name}: unexpected unbound owner");
@@ -293,16 +250,11 @@ fn answered_helpers_are_not_unbound() {
 #[test]
 fn every_inventory_name_has_one_disposition() {
     let inventory = gobby_workflows::condition::helpers::INVENTORY;
-    assert_eq!(
-        DEFERRED.len() + DORMANT.len() + UNWIRED.len() + ANSWERED.len(),
-        inventory.len(),
-    );
+    assert_eq!(DORMANT.len() + ANSWERED.len(), inventory.len(),);
     for &name in inventory {
-        let listed = DEFERRED
+        let listed = DORMANT
             .iter()
-            .map(|&(entry, _, _)| entry)
-            .chain(DORMANT.iter().copied())
-            .chain(UNWIRED.iter().copied())
+            .copied()
             .chain(ANSWERED.iter().copied())
             .filter(|&entry| entry == name)
             .count();

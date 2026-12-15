@@ -162,6 +162,7 @@ impl CheckoutHelpers for LentCheckout {
     fn call(
         &mut self,
         _project_id: Option<Uuid>,
+        _project_path: Option<&str>,
         _variables: &Map<String, Value>,
         _name: &str,
         _args: Args,
