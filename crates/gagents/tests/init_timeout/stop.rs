@@ -1,0 +1,415 @@
+//! Exit (1): a never-initialized run whose terminal is pending or live is stopped through
+//! its terminal and failed with the selection's error.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gobby_agents::capture::{CapturedOutput, EndedRun, RunTerminal, StopEffect, StopFailure};
+use gobby_agents::effects::EffectFailure;
+use gobby_agents::init_timeout::{UninitializedRun, stop_uninitialized_run};
+use gobby_agents::runs::RunStatus;
+use gobby_core::route_family::BoxFut;
+
+use super::*;
+
+const OUTPUT: &str = "synthetic pane line";
+
+/// A host terminal that records each capture and stop.
+struct Pane {
+    present: AtomicBool,
+    stop_fails: bool,
+    effects: Mutex<Vec<&'static str>>,
+}
+
+impl Pane {
+    fn live() -> Self {
+        Self {
+            present: AtomicBool::new(true),
+            stop_fails: false,
+            effects: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn failing_to_stop() -> Self {
+        Self {
+            stop_fails: true,
+            ..Self::live()
+        }
+    }
+
+    fn effects(&self) -> Vec<&'static str> {
+        self.effects.lock().expect("effect recorder").clone()
+    }
+}
+
+impl RunTerminal for Pane {
+    fn present(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+        Box::pin(async move { Ok(self.present.load(Ordering::SeqCst)) })
+    }
+
+    fn capture(&self) -> BoxFut<'_, Result<Option<CapturedOutput>, EffectFailure>> {
+        Box::pin(async move {
+            self.effects
+                .lock()
+                .expect("effect recorder")
+                .push("capture");
+            Ok(Some(CapturedOutput {
+                text: OUTPUT.to_owned(),
+                truncated: false,
+                dropped_bytes: None,
+                total_bytes: None,
+            }))
+        })
+    }
+
+    fn stop(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+        Box::pin(async move {
+            self.effects.lock().expect("effect recorder").push("stop");
+            if self.stop_fails {
+                return Err(EffectFailure {
+                    code: "synthetic_host_failure".to_owned(),
+                    stage: None,
+                });
+            }
+            self.present.store(false, Ordering::SeqCst);
+            Ok(true)
+        })
+    }
+}
+
+async fn stop(
+    pool: &Pool,
+    pane: &Pane,
+    run: &UninitializedRun,
+) -> Result<Option<EndedRun>, StopFailure> {
+    stop_uninitialized_run(
+        pool,
+        pane,
+        ignore_transitions(),
+        MACHINE,
+        INIT_TIMEOUT,
+        run,
+        &[],
+    )
+    .await
+}
+
+/// The stored terminal intent: its action, and whether a request time is stored.
+async fn intent(pool: &Pool, run: Uuid) -> (Option<String>, bool) {
+    let client = pool.get().await.expect("read connection");
+    let row = client
+        .query_one(
+            "SELECT pending_terminal_action, termination_requested_at IS NOT NULL
+             FROM agent_runs WHERE id = $1",
+            &[&run],
+        )
+        .await
+        .expect("stored intent");
+    (row.get(0), row.get(1))
+}
+
+async fn seed_with_terminal(pool: &Pool, run: Uuid, state: &str) -> Uuid {
+    seed_uninitialized(pool, run).await;
+    seed_terminal(pool, run, state).await
+}
+
+fn killed() -> EndedRun {
+    EndedRun {
+        status: RunStatus::Error,
+        ended_here: true,
+        effect: StopEffect::Killed,
+    }
+}
+
+#[test]
+fn a_run_with_a_live_terminal_is_stopped_and_fails_with_the_timeout_error() {
+    fixture(async |pool| {
+        let terminal = seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::live();
+
+        let ended = stop(pool, &pane, &run).await;
+
+        assert!(
+            matches!(ended, Ok(Some(ended)) if ended == killed()),
+            "{ended:?}"
+        );
+        assert_eq!(pane.effects(), ["capture", "stop"]);
+        let expected = format!(
+            "{ERROR}\n\n--- Last 20 lines of terminal output ---\n{OUTPUT}\n\
+             [full capture in agent_runs.result]"
+        );
+        assert_eq!(
+            stored(pool, run_id(1)).await,
+            ("error".to_owned(), Some(expected), None, true, [0, 0])
+        );
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(child_status(pool, run_id(1)).await, "expired");
+        assert_eq!(terminal_state(pool, terminal).await, "exited");
+    });
+}
+
+#[test]
+fn a_run_with_a_pending_terminal_is_stopped_too() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "pending").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::live();
+
+        let ended = stop(pool, &pane, &run).await;
+
+        assert!(
+            matches!(ended, Ok(Some(ended)) if ended == killed()),
+            "{ended:?}"
+        );
+        assert_eq!(pane.effects(), ["capture", "stop"]);
+        assert_eq!(status(pool, run_id(1)).await, "error");
+    });
+}
+
+#[test]
+fn a_process_or_neither_exit_is_not_stopped() {
+    fixture(async |pool| {
+        seed(
+            pool,
+            run_id(1),
+            Seed {
+                pid: Some(4_001),
+                ..running(AGE)
+            },
+        )
+        .await;
+        seed_child(pool, run_id(1), AGE, "").await;
+        seed_uninitialized(pool, run_id(2)).await;
+        for n in [1, 2] {
+            let run = selection_of(pool, run_id(n)).await;
+            let pane = Pane::live();
+
+            let outcome = stop(pool, &pane, &run).await;
+
+            assert!(matches!(outcome, Ok(None)), "run {n}: {outcome:?}");
+            assert!(pane.effects().is_empty(), "run {n}");
+            assert_eq!(intent(pool, run_id(n)).await, (None, false), "run {n}");
+            assert_eq!(status(pool, run_id(n)).await, "running", "run {n}");
+        }
+    });
+}
+
+#[test]
+fn a_selection_gone_stale_before_the_stop_records_nothing_and_stops_nothing() {
+    fixture(async |pool| {
+        let mut terminals = Vec::new();
+        for n in 1..=4 {
+            terminals.push(seed_with_terminal(pool, run_id(n), "live").await);
+        }
+        let runs = [
+            selection_of(pool, run_id(1)).await,
+            selection_of(pool, run_id(2)).await,
+            selection_of(pool, run_id(3)).await,
+            selection_of(pool, run_id(4)).await,
+        ];
+        let replacement = Uuid::from_u128(run_id(4).as_u128() + 3_000);
+        let client = pool.get().await.expect("change connection");
+        client
+            .batch_execute(&format!(
+                "UPDATE sessions SET context_injected = TRUE
+                   WHERE id = '{child}';
+                 UPDATE agent_runs SET started_at = started_at + interval '1 second'
+                   WHERE id = '{restarted}';
+                 UPDATE terminals SET state = 'exited' WHERE id = '{exited}';
+                 INSERT INTO sessions
+                   (id, external_id, machine_id, source, project_id, seq_num, status,
+                    agent_run_id, created_at, updated_at, last_activity)
+                 VALUES ('{replacement}', '{replacement}', '{MACHINE}', 'codex', '{PROJECT}',
+                    600, 'active', '{replaced}', now() - interval '150 seconds',
+                    now() - interval '150 seconds', now() - interval '150 seconds');
+                 UPDATE agent_runs SET child_session_id = '{replacement}'
+                   WHERE id = '{replaced}'",
+                child = Uuid::from_u128(run_id(1).as_u128() + 2_000),
+                restarted = run_id(2),
+                exited = terminals[2],
+                replaced = run_id(4),
+            ))
+            .await
+            .expect("change the runs");
+
+        for (n, run) in (1..).zip(&runs) {
+            let pane = Pane::live();
+
+            let outcome = stop(pool, &pane, run).await;
+
+            assert!(matches!(outcome, Ok(None)), "run {n}: {outcome:?}");
+            assert!(pane.effects().is_empty(), "run {n}");
+            assert_eq!(intent(pool, run_id(n)).await, (None, false), "run {n}");
+            assert_eq!(status(pool, run_id(n)).await, "running", "run {n}");
+        }
+    });
+}
+
+#[test]
+fn a_queued_run_with_a_live_terminal_is_refused_as_not_active() {
+    fixture(async |pool| {
+        seed(
+            pool,
+            run_id(1),
+            Seed {
+                status: "queued",
+                ..running(AGE)
+            },
+        )
+        .await;
+        seed_child(pool, run_id(1), AGE, "").await;
+        seed_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::live();
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(
+            matches!(
+                outcome,
+                Err(StopFailure::NotActive {
+                    status: RunStatus::Queued
+                })
+            ),
+            "{outcome:?}"
+        );
+        assert!(pane.effects().is_empty());
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "queued");
+    });
+}
+
+#[test]
+fn a_stop_the_host_refuses_keeps_the_recorded_intent() {
+    fixture(async |pool| {
+        seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::failing_to_stop();
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(
+            matches!(outcome, Err(StopFailure::Stop(Some(_)))),
+            "{outcome:?}"
+        );
+        assert_eq!(pane.effects(), ["capture", "stop"]);
+        assert_eq!(
+            intent(pool, run_id(1)).await,
+            (Some("fail".to_owned()), true)
+        );
+        assert_eq!(status(pool, run_id(1)).await, "running");
+    });
+}
+
+/// Holds the run's row lock until the stop waits on it, then applies `change` and commits.
+async fn race_the_stop(
+    pool: &Pool,
+    pane: &Pane,
+    run: &UninitializedRun,
+    change: String,
+) -> (Result<Option<EndedRun>, StopFailure>, bool) {
+    let blocker = pool.get().await.expect("blocker connection");
+    blocker.batch_execute("BEGIN").await.expect("begin");
+    blocker
+        .execute(
+            "SELECT 1 FROM agent_runs WHERE id = $1 FOR UPDATE",
+            &[&run.id],
+        )
+        .await
+        .expect("hold the run's lock");
+    let settle = async {
+        let mut waited = false;
+        for _ in 0..500 {
+            waited = blocker
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                       WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .expect("lock waiters")
+                .get(0);
+            if waited {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        blocker
+            .batch_execute(&format!("{change}; COMMIT"))
+            .await
+            .expect("change the run");
+        waited
+    };
+    tokio::join!(stop(pool, pane, run), settle)
+}
+
+async fn seed_stop_race(pool: &Pool) -> (UninitializedRun, UninitializedRun) {
+    seed_with_terminal(pool, run_id(1), "live").await;
+    seed_with_terminal(pool, run_id(2), "live").await;
+    (
+        selection_of(pool, run_id(1)).await,
+        selection_of(pool, run_id(2)).await,
+    )
+}
+
+#[test]
+fn a_child_initialized_while_the_stop_waits_is_not_stopped() {
+    fixture(async |pool| {
+        let (control, raced) = seed_stop_race(pool).await;
+        let child = Uuid::from_u128(run_id(2).as_u128() + 2_000);
+        let control_pane = Pane::live();
+        let raced_pane = Pane::live();
+
+        let control_ended = stop(pool, &control_pane, &control).await;
+        let (raced_outcome, waited) = race_the_stop(
+            pool,
+            &raced_pane,
+            &raced,
+            format!("UPDATE sessions SET context_injected = TRUE WHERE id = '{child}'"),
+        )
+        .await;
+
+        assert!(
+            matches!(control_ended, Ok(Some(ended)) if ended == killed()),
+            "{control_ended:?}"
+        );
+        assert!(matches!(raced_outcome, Ok(None)), "{raced_outcome:?}");
+        assert!(waited, "the stop never waited on the raced run's lock");
+        assert!(raced_pane.effects().is_empty());
+        assert_eq!(intent(pool, run_id(2)).await, (None, false));
+        assert_eq!(status(pool, run_id(2)).await, "running");
+    });
+}
+
+#[test]
+fn a_run_restarted_while_the_stop_waits_is_not_stopped() {
+    fixture(async |pool| {
+        let (control, raced) = seed_stop_race(pool).await;
+        let control_pane = Pane::live();
+        let raced_pane = Pane::live();
+
+        let control_ended = stop(pool, &control_pane, &control).await;
+        let (raced_outcome, waited) = race_the_stop(
+            pool,
+            &raced_pane,
+            &raced,
+            format!(
+                "UPDATE agent_runs SET started_at = started_at + interval '1 second'
+                 WHERE id = '{}'",
+                run_id(2)
+            ),
+        )
+        .await;
+
+        assert!(
+            matches!(control_ended, Ok(Some(ended)) if ended == killed()),
+            "{control_ended:?}"
+        );
+        assert!(matches!(raced_outcome, Ok(None)), "{raced_outcome:?}");
+        assert!(waited, "the stop never waited on the raced run's lock");
+        assert!(raced_pane.effects().is_empty());
+        assert_eq!(intent(pool, run_id(2)).await, (None, false));
+        assert_eq!(status(pool, run_id(2)).await, "running");
+    });
+}

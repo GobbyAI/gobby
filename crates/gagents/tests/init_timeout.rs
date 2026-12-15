@@ -13,6 +13,9 @@ use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use uuid::Uuid;
 
+#[path = "init_timeout/stop.rs"]
+mod stop;
+
 const PROJECT: Uuid = Uuid::from_u128(101);
 const MACHINE: Uuid = Uuid::from_u128(201);
 const OTHER_MACHINE: Uuid = Uuid::from_u128(202);

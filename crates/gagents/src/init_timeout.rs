@@ -16,6 +16,7 @@ use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::repository::get_for_update;
 use uuid::Uuid;
 
+use crate::capture::{EndedRun, RunTerminal, StopFailure};
 use crate::runs::{RunReadError, RunStatus};
 use crate::termination::{RunEnding, store_ending};
 
@@ -209,4 +210,26 @@ pub async fn fail_uninitialized_run(
         Ok(true)
     })
     .await
+}
+
+/// Stops a never-initialized run's pending or live terminal and fails the run. Red stub.
+pub async fn stop_uninitialized_run(
+    pool: &Pool,
+    terminal: &dyn RunTerminal,
+    sessions: StatusSink,
+    machine_id: Uuid,
+    init_timeout: Duration,
+    run: &UninitializedRun,
+    held_terminals: &[Uuid],
+) -> Result<Option<EndedRun>, StopFailure> {
+    let _ = (
+        pool,
+        terminal,
+        sessions,
+        machine_id,
+        init_timeout,
+        run,
+        held_terminals,
+    );
+    Err(StopFailure::NotFound)
 }
