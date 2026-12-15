@@ -9,8 +9,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::Maintenance;
-use crate::store::StoreError;
+use super::{InvalidateError, Maintenance};
+use crate::{graph::prompts::PromptError, store::StoreError};
 
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
@@ -123,7 +123,17 @@ async fn invalidate(
         .invalidate(project)
         .await
         .map(Json)
-        .map_err(|error| failure("Memory index clear failed", error))
+        .map_err(|error| match error {
+            InvalidateError::Store(error) => failure("Memory index clear failed", error),
+            InvalidateError::Prompt(PromptError::Syntax { path }) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": {"message": "Unsupported prompt template syntax", "path": path}})),
+            ),
+            InvalidateError::Prompt(error) => {
+                log::warn!("Knowledge graph prompt preflight failed: {error}");
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": "Knowledge graph prompt preflight failed"})))
+            }
+        })
 }
 
 async fn status(

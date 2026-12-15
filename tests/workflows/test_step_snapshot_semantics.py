@@ -21,6 +21,7 @@ import pytest
 from psycopg import sql
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.utils.session_context import session_context_for_test
 from gobby.workflows.agent_models import AgentDefinitionBody, AgentStepWorkflowBody
 from gobby.workflows.definitions import WorkflowStep
 from gobby.workflows.step_instances import AgentStepInstanceManager, build_step_instance
@@ -432,14 +433,17 @@ async def test_apply_agent_definition_rejects_reserved_caller_variables(
             {"_memory_pending_task_reviews": []},
             {"_memory_review_stop_delivered": True},
             {"git_operation_ownership": {"/checkout": {"started_at": 0}}},
+            {"_pending_step_transition_notice": "fixture text"},
         ):
-            result = await apply_agent_definition_impl(
-                agent="beta",
-                db=snap_db,
-                session_id=S1,
-                variables=payload,
-            )
+            with session_context_for_test(S2):
+                result = await apply_agent_definition_impl(
+                    agent="beta",
+                    db=snap_db,
+                    session_id=S1,
+                    variables=payload,
+                )
             assert result["success"] is False
+            assert result["error_code"] == "variable_collision"
             current = manager.get_for_session(S1)
             assert current is not None
             assert current.agent_name == "alpha"
@@ -449,13 +453,16 @@ async def test_apply_agent_definition_rejects_reserved_caller_variables(
             )
             assert stored is not None
             assert _row_variables(stored)["_agent_type"] == "default"
+            assert "_pending_step_transition_notice" not in _row_variables(stored)
 
-        result = await apply_agent_definition_impl(
-            agent="beta",
-            db=snap_db,
-            session_id=S1,
-            variables={"note": "keep"},
-        )
+        # The snapshot fixture has no terminal tables. Stub only the success-path UI cleanup.
+        with patch("gobby.storage.workspace_pane_labels.clear_session_pane_label", autospec=True):
+            result = await apply_agent_definition_impl(
+                agent="beta",
+                db=snap_db,
+                session_id=S1,
+                variables={"note": "keep"},
+            )
     assert result["success"] is True
     after = manager.get_for_session(S1)
     assert after is not None
