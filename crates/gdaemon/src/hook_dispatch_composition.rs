@@ -25,7 +25,7 @@ use gobby_ingress::{
         refs::SessionRefResolver,
     },
 };
-use gobby_sessions::hook_rows::HookRows;
+use gobby_sessions::{hook_rows::HookRows, processor::Processor};
 use gobby_workflows::{
     engine::driver::{DriverError, PassProject, RuleDriver},
     event::{HookEvent, HookEventType, HookResponse},
@@ -61,6 +61,13 @@ pub struct HookDispatchComposition<'a> {
 }
 
 impl HookDispatchComposition<'_> {
+    /// Restore transcript registrations for the dormant manager's processor.
+    pub async fn initialize(&self, _processor: Option<&Processor>) -> usize {
+        self.coordinator
+            .initialize(None, &self.hub_machine.to_string())
+            .await
+    }
+
     /// Dispatch through the scoped owners and the caller's rule driver.
     pub fn dispatch<'a>(
         &'a self,
