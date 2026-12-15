@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
+use url::Url;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -56,7 +57,7 @@ impl HealthRow {
             protocol: target.protocol.clone(),
             provider_label: target.provider_label.clone(),
             wire_api: target.wire_api.clone(),
-            api_base: target.api_base.clone(),
+            api_base: target.api_base.as_deref().and_then(public_api_base),
             model: target.model.clone(),
             healthy: false,
             served_model: None,
@@ -66,10 +67,24 @@ impl HealthRow {
     }
 }
 
-/// The owned loop and cached snapshot. Dropping the owner cancels its probes.
+/// The configured base as a public row shows it: userinfo, query and fragment removed, or
+/// `None` when it does not parse as a hosted URL.
+fn public_api_base(api_base: &str) -> Option<String> {
+    let mut url = Url::parse(api_base).ok()?;
+    url.host()?;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+/// The owned loop and cached snapshot. [`EndpointHealth::stop`] joins the loop and its
+/// probes; dropping the owner only requests their cancellation.
 pub struct EndpointHealth {
     rows: watch::Receiver<Vec<HealthRow>>,
     task: JoinHandle<()>,
+    stop: Option<oneshot::Sender<()>>,
 }
 
 impl EndpointHealth {
@@ -86,13 +101,30 @@ impl EndpointHealth {
             .map(|target| HealthRow::failed(target, PENDING))
             .collect();
         let (snapshot, rows) = watch::channel(pending);
-        let task = tokio::spawn(run(config, targets, snapshot, probe));
-        Self { rows, task }
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(run(config, targets, snapshot, probe, stopped));
+        Self {
+            rows,
+            task,
+            stop: Some(stop),
+        }
     }
 
     /// Read the current snapshot without configuration or probe I/O.
     pub fn snapshot(&self) -> Vec<HealthRow> {
         self.rows.borrow().clone()
+    }
+
+    /// Stop the loop and, on normal shutdown, return once it and every in-flight probe future
+    /// are gone. A probe factory that panics synchronously after earlier spawns unwinds the
+    /// loop without an awaited join of those probes.
+    pub async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            // A send fails only when the loop has already ended.
+            let _ = stop.send(());
+        }
+        // The loop returns after joining its probes; a panic or abort also ends it.
+        let _ = (&mut self.task).await;
     }
 }
 
@@ -107,6 +139,7 @@ async fn run<F>(
     mut targets: Vec<HealthTarget>,
     snapshot: watch::Sender<Vec<HealthRow>>,
     probe: F,
+    mut stopped: oneshot::Receiver<()>,
 ) where
     F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeSuccess>> + Send + Sync,
 {
@@ -114,6 +147,7 @@ async fn run<F>(
     loop {
         tokio::select! {
             biased;
+            _ = &mut stopped => return,
             changed = config.changed() => {
                 if changed.is_err() {
                     return;
@@ -126,30 +160,39 @@ async fn run<F>(
             () = sleep_until(due) => {}
         }
 
-        let mut batch = std::pin::pin!(probe_batch(targets.clone(), &probe));
+        let mut jobs = JoinSet::new();
         let mut stale = false;
-        loop {
-            tokio::select! {
-                biased;
-                changed = config.changed() => {
-                    if changed.is_err() {
-                        return;
+        let ended = {
+            let mut batch = std::pin::pin!(probe_batch(targets.clone(), &probe, &mut jobs));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break true,
+                    changed = config.changed() => {
+                        if changed.is_err() {
+                            break true;
+                        }
+                        stale |= update_targets(
+                            config.borrow_and_update().as_deref(), &mut targets, &snapshot
+                        );
                     }
-                    stale |= update_targets(
-                        config.borrow_and_update().as_deref(), &mut targets, &snapshot
-                    );
-                }
-                rows = &mut batch => {
-                    // Keep the configuration read guard through publication so
-                    // a concurrent writer cannot slip in after the final check.
-                    let latest = config.borrow_and_update();
-                    stale |= update_targets(latest.as_deref(), &mut targets, &snapshot);
-                    if !stale {
-                        snapshot.send_replace(rows);
+                    rows = &mut batch => {
+                        // Keep the configuration read guard through publication so
+                        // a concurrent writer cannot slip in after the final check.
+                        let latest = config.borrow_and_update();
+                        stale |= update_targets(latest.as_deref(), &mut targets, &snapshot);
+                        if !stale {
+                            snapshot.send_replace(rows);
+                        }
+                        break false;
                     }
-                    break;
                 }
             }
+        };
+        if ended {
+            // Abort the in-flight probes and wait until each probe future is dropped.
+            jobs.shutdown().await;
+            return;
         }
         due = Instant::now();
         if !stale {
@@ -191,12 +234,18 @@ fn update_targets(
     true
 }
 
-async fn probe_batch<F>(targets: Vec<HealthTarget>, probe: &F) -> Vec<HealthRow>
+async fn probe_batch<F>(
+    targets: Vec<HealthTarget>,
+    probe: &F,
+    jobs: &mut JoinSet<(
+        usize,
+        Result<Option<ProbeSuccess>, tokio::time::error::Elapsed>,
+    )>,
+) -> Vec<HealthRow>
 where
     F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeSuccess>>,
 {
     let mut rows = Vec::with_capacity(targets.len());
-    let mut jobs = JoinSet::new();
     for (index, target) in targets.into_iter().enumerate() {
         rows.push(HealthRow::failed(&target, FAILED));
         let future = probe(target);

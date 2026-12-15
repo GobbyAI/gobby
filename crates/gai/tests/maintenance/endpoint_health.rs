@@ -308,12 +308,6 @@ impl Drop for Teardown {
     }
 }
 
-/// The owner's teardown as the awaited stop it must offer. Today it delegates to drop and
-/// never yields.
-async fn stop(health: EndpointHealth) {
-    drop(health);
-}
-
 #[tokio::test(start_paused = true)]
 async fn endpoint_health_stop_joins_in_flight_probe() {
     let torn_down = Arc::new(AtomicBool::new(false));
@@ -344,7 +338,7 @@ async fn endpoint_health_stop_joins_in_flight_probe() {
         .expect("entry recorder still open");
     assert!(!torn_down.load(Ordering::SeqCst));
 
-    stop(health).await;
+    health.stop().await;
     assert!(
         torn_down.load(Ordering::SeqCst),
         "stop returns only after the in-flight probe is torn down"
