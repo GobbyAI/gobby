@@ -686,3 +686,199 @@ fn release_never_adopts_the_holders_pending_edits() -> Result<()> {
         Ok(())
     })
 }
+
+/// One pending record for `path`, still dirty in CHECKOUT.
+fn pending(path: &str, record: Value) -> Value {
+    json!({
+        "session_unclaimed_edits": {CHECKOUT: {path: record}},
+        "session_dirty_file_checkouts": {CHECKOUT: [path]},
+    })
+}
+
+/// The hand-off refuses the recipient's unadopted edits and changes no row.
+async fn refuses_unadopted(
+    client: &Client,
+    pool: &Pool,
+    probe: &Scripted,
+    seeded: Value,
+) -> Result<()> {
+    seed_recipient(client, seeded).await?;
+    let before = snapshot(client).await?;
+    let result = hand_off(pool, probe).await;
+    ensure!(
+        matches!(
+            &result,
+            Err(TransferError::Write(WriteError::UnadoptedEdits { session_id })) if session_id == SECOND
+        ),
+        "expected the unadopted-edits refusal: {result:?}"
+    );
+    assert_eq!(snapshot(client).await?, before);
+    Ok(())
+}
+
+/// A candidate path that does not stay inside its checkout is refused before any fingerprint
+/// read.
+fn refuses_unconfined(path: &'static str) -> Result<()> {
+    with_hand_offs(async move |client, pool| {
+        let probe = scripted(&[(path, Fingerprint::Absent)]);
+        refuses_unadopted(&client, &pool, &probe, pending(path, record(None, 1.0))).await?;
+        assert_eq!(probe.asked(), Vec::<(String, Vec<String>)>::new());
+        Ok(())
+    })
+}
+
+/// Hand off with one adoptable `a.rs` record and return the recipient's variables.
+async fn adopted(client: &Client, pool: &Pool, seeded: Value) -> Result<Value> {
+    seed_recipient(client, seeded).await?;
+    let probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+    let result = hand_off(pool, &probe).await;
+    assert_handed(client, &result).await
+}
+
+/// `float(record.get("edited_at", 0.0))` gives `stamp`, and attribution records it.
+fn adopts_stamp(edited_at: Option<Value>, stamp: f64) -> Result<()> {
+    with_hand_offs(async move |client, pool| {
+        let mut record = json!({"digest": null});
+        if let Some(edited_at) = edited_at {
+            record["edited_at"] = edited_at;
+        }
+        let recipient = adopted(&client, &pool, pending("a.rs", record)).await?;
+        assert_eq!(
+            recipient["task_edited_file_times"],
+            json!({ROOT: {"a.rs": stamp}})
+        );
+        assert_eq!(
+            recipient["task_live_edit_starts"],
+            json!({ROOT: {CHECKOUT: {"a.rs": stamp}}})
+        );
+        Ok(())
+    })
+}
+
+/// An adopted record whose `edited_at` Python cannot convert, or whose stamp it cannot
+/// persist (`json.dumps` writes `NaN` and `Infinity`, which jsonb rejects), settles nothing.
+fn refuses_stamp(edited_at: Value) -> Result<()> {
+    with_hand_offs(async move |client, pool| {
+        let probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        let record = json!({"digest": null, "edited_at": edited_at});
+        refuses_unadopted(&client, &pool, &probe, pending("a.rs", record)).await
+    })
+}
+
+#[test]
+fn a_path_leaving_the_checkout_refuses_without_asking() -> Result<()> {
+    refuses_unconfined("../escape.rs")
+}
+
+#[test]
+fn an_absolute_path_refuses_without_asking() -> Result<()> {
+    refuses_unconfined("/synthetic/escape.rs")
+}
+
+#[test]
+fn a_parent_segment_inside_a_path_refuses_without_asking() -> Result<()> {
+    refuses_unconfined("src/../../escape.rs")
+}
+
+#[test]
+fn a_current_segment_refuses_without_asking() -> Result<()> {
+    refuses_unconfined("./a.rs")
+}
+
+#[test]
+fn an_empty_segment_refuses_without_asking() -> Result<()> {
+    refuses_unconfined("src//a.rs")
+}
+
+#[test]
+fn one_unconfined_path_refuses_the_confined_ones_too() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let probe = scripted(&[
+            ("a.rs", Fingerprint::Absent),
+            ("../escape.rs", Fingerprint::Absent),
+        ]);
+        let seeded = json!({
+            "session_unclaimed_edits": {
+                CHECKOUT: {"a.rs": record(None, 1.0), "../escape.rs": record(None, 2.0)},
+            },
+            "session_dirty_file_checkouts": {CHECKOUT: ["a.rs", "../escape.rs"]},
+        });
+        refuses_unadopted(&client, &pool, &probe, seeded).await?;
+        assert_eq!(probe.asked(), Vec::<(String, Vec<String>)>::new());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_missing_edited_at_adopts_at_zero_as_python_defaults() -> Result<()> {
+    adopts_stamp(None, 0.0)
+}
+
+#[test]
+fn a_numeric_string_edited_at_adopts_its_value() -> Result<()> {
+    adopts_stamp(Some(json!("1700.5")), 1700.5)
+}
+
+#[test]
+fn python_float_text_edited_at_adopts_its_value() -> Result<()> {
+    adopts_stamp(Some(json!(" 1_700.25 ")), 1700.25)
+}
+
+#[test]
+fn a_boolean_edited_at_adopts_as_python_converts_it() -> Result<()> {
+    adopts_stamp(Some(json!(true)), 1.0)
+}
+
+#[test]
+fn a_null_edited_at_refuses_without_settling() -> Result<()> {
+    refuses_stamp(Value::Null)
+}
+
+#[test]
+fn a_non_numeric_edited_at_refuses_without_settling() -> Result<()> {
+    refuses_stamp(json!("soon"))
+}
+
+#[test]
+fn an_infinite_edited_at_refuses_without_settling() -> Result<()> {
+    refuses_stamp(json!("inf"))
+}
+
+#[test]
+fn a_nan_edited_at_refuses_without_settling() -> Result<()> {
+    refuses_stamp(json!("nan"))
+}
+
+#[test]
+fn a_list_edited_at_refuses_without_settling() -> Result<()> {
+    refuses_stamp(json!([]))
+}
+
+#[test]
+fn a_malformed_stamp_on_a_changed_record_still_settles() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {CHECKOUT: {
+                    "a.rs": record(None, 3.0),
+                    "b.rs": {"digest": "old", "edited_at": null},
+                }},
+                "session_dirty_file_checkouts": {CHECKOUT: ["a.rs", "b.rs"]},
+            }),
+        )
+        .await?;
+        let probe = scripted(&[
+            ("a.rs", Fingerprint::Absent),
+            ("b.rs", Fingerprint::Present("new".to_owned())),
+        ]);
+        let result = hand_off(&pool, &probe).await;
+        let recipient = assert_handed(&client, &result).await?;
+        assert_eq!(recipient["task_edited_files"], json!({ROOT: ["a.rs"]}));
+        assert_eq!(
+            recipient["task_edited_file_times"],
+            json!({ROOT: {"a.rs": 3.0}})
+        );
+        Ok(())
+    })
+}
