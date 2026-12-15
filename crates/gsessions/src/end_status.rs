@@ -1,13 +1,16 @@
 //! The status write of an accepted session end, scoped to the admitted machine and project.
 //! Nothing calls it yet.
 
+use chrono::Utc;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Transaction;
 use uuid::Uuid;
 
+use crate::events::StatusEffects;
 use crate::hook_rows::HookMutationScope;
 use crate::model::SessionRow;
-use crate::mutate::StatusSink;
+use crate::mutate::{StatusSink, dispatch_after_commit, status_transition, validate_transition};
+use crate::store::{RowLock, SessionSelector, session_row, session_rows};
 
 /// What the accepted end event says about the session's exit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +43,10 @@ pub enum EndStatusOutcome {
     NotFoundInScope,
 }
 
-/// Red stub: answers `NotFoundInScope` and writes nothing.
+/// Writes the end status of `session_id` in the caller's transaction, under its row lock, and
+/// only while the row has `scope`'s machine and project. The status is chosen from
+/// `disposition` and the locked row. The contested expiry marker is left as it is, as in
+/// Python. The status effects go to `sink` after the transaction commits.
 pub async fn end_session_status_in(
     transaction: &Transaction<'_>,
     session_id: Uuid,
@@ -48,6 +54,69 @@ pub async fn end_session_status_in(
     disposition: EndDisposition,
     sink: StatusSink,
 ) -> Result<EndStatusOutcome, DomainError> {
-    let _ = (transaction, session_id, scope, disposition, sink);
-    Ok(EndStatusOutcome::NotFoundInScope)
+    let current = session_rows(
+        transaction,
+        SessionSelector::SessionIds(&[session_id]),
+        RowLock::ForUpdate,
+    )
+    .await
+    .map_err(DomainError::internal)?
+    .pop();
+    let Some(current) = current.filter(|row| scope.matches(row)) else {
+        return Ok(EndStatusOutcome::NotFoundInScope);
+    };
+    let Some(previous) = current.status.as_deref() else {
+        return Ok(EndStatusOutcome::NotFoundInScope);
+    };
+    if matches!(previous, "expired" | "deleted") {
+        return Ok(EndStatusOutcome::AlreadyTerminal);
+    }
+    if previous == "awaiting_handoff"
+        && matches!(disposition, EndDisposition::Ordinary | EndDisposition::Idle)
+    {
+        return Ok(EndStatusOutcome::AwaitingHandoff);
+    }
+    let status = match disposition {
+        EndDisposition::Compact => "awaiting_handoff",
+        EndDisposition::Idle if current.session_type == "web_chat" => match previous {
+            "paused" | "interrupted" => previous,
+            _ => "idle",
+        },
+        EndDisposition::Idle | EndDisposition::Ordinary | EndDisposition::SpawnedClear => "expired",
+    };
+    validate_transition(Some(previous), status)?;
+    let changed = previous != status;
+    let now = Utc::now();
+    transaction
+        .execute(
+            "UPDATE sessions SET status = $2, updated_at = $3 WHERE id = $1",
+            &[&session_id, &status, &now],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    let Some(row) = session_row(transaction, session_id)
+        .await
+        .map_err(DomainError::internal)?
+    else {
+        return Ok(EndStatusOutcome::NotFoundInScope);
+    };
+    dispatch_after_commit(
+        transaction,
+        sink,
+        StatusEffects {
+            session_id,
+            project_id: row.project_id,
+            event: if status == "expired" {
+                "session_expired"
+            } else {
+                "session_updated"
+            },
+            transition: changed.then(|| status_transition(&row, status, now)),
+        },
+    );
+    Ok(if changed {
+        EndStatusOutcome::Applied(row)
+    } else {
+        EndStatusOutcome::Unchanged(row)
+    })
 }
