@@ -276,6 +276,7 @@ pub fn pass(
         matched: vec![Uuid::from_u128(1)],
         audit_order: vec![Uuid::from_u128(1)],
         eager_changes: Map::new(),
+        receipt_variables: Map::new(),
         proxy_hooks,
         gates,
     }
@@ -290,6 +291,7 @@ pub fn replay(gates: Vec<BlockGate>) -> PassOutcome {
         matched: Vec::new(),
         audit_order: Vec::new(),
         eager_changes: Map::new(),
+        receipt_variables: Map::new(),
         proxy_hooks: Vec::new(),
         gates,
     }

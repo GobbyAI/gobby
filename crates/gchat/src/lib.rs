@@ -11,4 +11,5 @@ pub mod sweep;
 pub mod wire;
 
 pub use admission::NodeHistoryDelete;
+pub use cleanup::HistoryDeleteWaitObserver;
 pub use family::{CHAT, ChatFamily, ConfinedHistory};

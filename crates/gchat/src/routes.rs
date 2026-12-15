@@ -94,22 +94,28 @@ pub(crate) async fn serve(family: &ChatFamily, request: Request) -> Response<Bod
         let Some(pool) = services.pool.as_ref() else {
             return unavailable();
         };
-        // Attachment cleanup runs first and is shielded from a request disconnect, as
-        // Python's `run_shielded` keeps it; the message delete is its own statement after.
+        let guard = services
+            .history_delete_locks
+            .lock(&conversation, parts.extensions.get())
+            .await;
+        // Keep the gate through both phases. If the request disconnects during cleanup,
+        // the spawned task still holds it until cleanup completes.
         let cleanup = tokio::spawn({
             let pool = Arc::clone(pool);
             let files_home = services.files_home.clone();
             let namespace = services.namespace;
             let conversation = conversation.clone();
             async move {
-                cleanup::conversation(&pool, files_home.as_deref(), namespace, &conversation).await
+                cleanup::conversation(&pool, files_home.as_deref(), namespace, &conversation)
+                    .await
+                    .map(|()| guard)
             }
         });
-        match cleanup.await {
-            Ok(Ok(())) => {}
+        let _guard = match cleanup.await {
+            Ok(Ok(guard)) => guard,
             Ok(Err(error)) => return internal(error),
             Err(error) => return internal(error),
-        }
+        };
         match store::delete(pool, &conversation).await {
             Ok(deleted) => json_response(StatusCode::OK, json!({ "deleted": deleted })),
             Err(error) => internal(error),

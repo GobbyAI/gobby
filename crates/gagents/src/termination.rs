@@ -429,12 +429,61 @@ pub async fn store_capture(
 }
 
 /// The run instance a terminator admitted. A write made for it lands only while the run
-/// keeps this start time, child session and terminal.
+/// keeps this terminal and start time, and this child session and request time when they
+/// are bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Admitted {
-    pub started_at: SystemTime,
-    pub child_session: Uuid,
-    pub terminal_id: Uuid,
+    pub terminal_id: Option<Uuid>,
+    pub started_at: Option<SystemTime>,
+    /// `None` leaves the child unbound; `Some(None)` requires the run to have none.
+    pub child_session: Option<Option<Uuid>>,
+    /// `None` leaves the request time unbound; `Some(None)` requires the run to have none.
+    pub requested_at: Option<Option<SystemTime>>,
+}
+
+impl Admitted {
+    /// The bind flags and values the guarded writes compare, in order: child bound, child,
+    /// request time bound, request time.
+    fn bindings(&self) -> (bool, Option<Uuid>, bool, Option<SystemTime>) {
+        (
+            self.child_session.is_some(),
+            self.child_session.flatten(),
+            self.requested_at.is_some(),
+            self.requested_at.flatten(),
+        )
+    }
+}
+
+/// Whether the run is gone or is no longer the instance `admitted` names.
+pub(crate) async fn superseded(
+    pool: &Pool,
+    run_id: Uuid,
+    admitted: &Admitted,
+) -> Result<bool, RunReadError> {
+    let (child_bound, child, requested_bound, requested) = admitted.bindings();
+    pool.fenced_transaction(None, async |tx| {
+        let row = tx
+            .query_opt(
+                "SELECT terminal_id IS DISTINCT FROM $2::uuid
+                        OR started_at IS DISTINCT FROM $3::timestamptz
+                        OR ($4::bool AND child_session_id IS DISTINCT FROM $5::uuid)
+                        OR ($6::bool
+                            AND termination_requested_at IS DISTINCT FROM $7::timestamptz)
+                 FROM agent_runs WHERE id = $1",
+                &[
+                    &run_id,
+                    &admitted.terminal_id,
+                    &admitted.started_at,
+                    &child_bound,
+                    &child,
+                    &requested_bound,
+                    &requested,
+                ],
+            )
+            .await?;
+        Ok::<_, RunReadError>(row.is_none_or(|row| row.get(0)))
+    })
+    .await
 }
 
 /// [`store_capture`], which with `admitted` also stores nothing once the run is another
@@ -446,9 +495,11 @@ pub(crate) async fn store_capture_as(
     capture: &TerminalCapture<'_>,
     admitted: Option<&Admitted>,
 ) -> Result<Option<CaptureState>, RunReadError> {
-    let started_at = admitted.map(|admitted| admitted.started_at);
-    let child_session = admitted.map(|admitted| admitted.child_session);
-    let terminal_id = admitted.map(|admitted| admitted.terminal_id);
+    let bound = admitted.is_some();
+    let started_at = admitted.and_then(|admitted| admitted.started_at);
+    let terminal_id = admitted.and_then(|admitted| admitted.terminal_id);
+    let (child_bound, child_session, requested_bound, requested_at) =
+        admitted.map_or((false, None, false, None), Admitted::bindings);
     let capture_id = expected
         .capture_id
         .clone()
@@ -496,9 +547,14 @@ pub(crate) async fn store_capture_as(
                        OR (capture_id = $4::text AND capture_revision = $5::bigint)
                    )
                    AND (capture_id IS NULL OR STRPOS(COALESCE(result, ''), $3::text) > 0)
-                   AND ($6::timestamptz IS NULL
-                        OR (started_at = $6 AND child_session_id = $7::uuid
-                            AND terminal_id = $8::uuid))
+                   AND (NOT $9::bool
+                        OR (terminal_id IS NOT DISTINCT FROM $8::uuid
+                            AND started_at IS NOT DISTINCT FROM $6::timestamptz
+                            AND (NOT $10::bool
+                                 OR child_session_id IS NOT DISTINCT FROM $7::uuid)
+                            AND (NOT $11::bool
+                                 OR termination_requested_at
+                                    IS NOT DISTINCT FROM $12::timestamptz)))
                  RETURNING result, capture_id, capture_revision",
                 &[
                     &run_id,
@@ -509,6 +565,10 @@ pub(crate) async fn store_capture_as(
                     &started_at,
                     &child_session,
                     &terminal_id,
+                    &bound,
+                    &child_bound,
+                    &requested_bound,
+                    &requested_at,
                 ],
             )
             .await?;

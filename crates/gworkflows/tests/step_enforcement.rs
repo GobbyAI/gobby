@@ -17,8 +17,10 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::variables::StepInstanceMutation;
+use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::{
-    AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture,
+    AgentDefinitions, AgentRunRecord, DefinitionRecord, InvalidDefinition, MessageRecord,
+    QueryFuture, SessionQueries, SessionRecord, SessionRole, TaskQueries, TaskRecord,
 };
 use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
@@ -61,6 +63,8 @@ struct Hub {
     enforcement: HubToolEnforcement,
     /// The session variables every check is given.
     session_variables: Map<String, Value>,
+    /// The verified project every check is given.
+    project: PassProject,
 }
 
 fn with_hub(test: impl AsyncFnOnce(Hub)) {
@@ -93,6 +97,7 @@ fn with_hub(test: impl AsyncFnOnce(Hub)) {
             registry,
             definitions,
             session_variables: Map::new(),
+            project: PassProject::Project(PROJECT),
         })
         .await;
     });
@@ -245,7 +250,162 @@ impl HelperHost for Helpers {
     }
 }
 
+/// Session reads for handler conditions, made in the check's own transaction: a session the hub
+/// stores has a pending stop signal. Every other read is unavailable.
+struct StopReads<'t, 'c> {
+    txn: &'t Transaction<'c>,
+}
+
+impl SessionQueries for StopReads<'_, '_> {
+    fn session<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<SessionRecord>> {
+        unread()
+    }
+
+    fn has_pending_messages<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
+        unread()
+    }
+
+    fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(async move {
+            let stored = "SELECT EXISTS (SELECT 1 FROM sessions WHERE id::text = $1)";
+            let row = self.txn.query_one(stored, &[&session_id]).await;
+            row.map(|row| row.get(0)).map_err(|_| HelperError::Seam)
+        })
+    }
+
+    fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
+        unread()
+    }
+
+    fn role<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, SessionRole> {
+        unread()
+    }
+
+    fn live_terminal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
+        unread()
+    }
+
+    fn composer<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, String> {
+        unread()
+    }
+
+    fn agent_run<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
+        unread()
+    }
+
+    fn message<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
+        unread()
+    }
+
+    fn project_context<'a>(
+        &'a mut self,
+        _: &'a str,
+    ) -> QueryFuture<'a, Option<Map<String, Value>>> {
+        unread()
+    }
+
+    fn assigned_run_checkout<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
+        unread()
+    }
+
+    fn predecessor_folder_readable<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: &'a str,
+    ) -> QueryFuture<'a, bool> {
+        unread()
+    }
+}
+
+impl AgentDefinitions for StopReads<'_, '_> {
+    fn session_definition<'a>(
+        &'a mut self,
+        _: &'a str,
+    ) -> QueryFuture<'a, Option<DefinitionRecord>> {
+        unread()
+    }
+
+    fn named_definition<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
+        unread()
+    }
+}
+
+/// Task reads for handler conditions: `#40` has no linked commit, and any other task has one.
+struct CommitReads;
+
+impl TaskQueries for CommitReads {
+    fn task<'a>(&'a mut self, reference: &'a str) -> QueryFuture<'a, Option<TaskRecord>> {
+        Box::pin(ready(Ok(Some(TaskRecord {
+            has_linked_commits: reference != "#40",
+            projected_state: "open".to_owned(),
+            task_type: None,
+            labels: vec![],
+        }))))
+    }
+
+    fn task_id<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
+        unread()
+    }
+
+    fn label_update_allowed<'a>(&'a mut self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
+        unread()
+    }
+}
+
+fn unread<'a, T: Send + 'a>() -> QueryFuture<'a, T> {
+    Box::pin(ready(Err(HelperError::UnavailableReader)))
+}
+
+/// Gives a closure the signature of a session-read source: it builds the reads for a project in
+/// the check's transaction.
+fn session_reads<F>(source: F) -> F
+where
+    F: for<'t> Fn(&'t Transaction<'_>, Uuid) -> Box<dyn HelperQueries + Send + 't> + Send + Sync,
+{
+    source
+}
+
+/// Gives a closure the signature of a task-read source.
+fn task_reads<F>(source: F) -> F
+where
+    F: for<'t> Fn(&'t Transaction<'_>, Uuid) -> Box<dyn TaskQueries + Send + 't> + Send + Sync,
+{
+    source
+}
+
 impl Hub {
+    /// Rebuild the enforcement with session and task reads for handler conditions. Each read
+    /// records the project it was built for in `scopes`.
+    fn with_helper_reads(&mut self, scopes: &Arc<Mutex<Vec<Uuid>>>) {
+        let reads = self.definitions.clone();
+        let (sessions, tasks) = (scopes.clone(), scopes.clone());
+        self.enforcement = HubToolEnforcement::new(
+            self.pool.clone(),
+            Arc::new(Helpers),
+            self.registry.clone(),
+            Arc::new(move || Box::new(reads.clone())),
+            self.registry.clone(),
+        )
+        .with_helper_reads(
+            Arc::new(session_reads(move |txn, project| {
+                sessions.lock().expect("scopes").push(project);
+                Box::new(StopReads { txn })
+            })),
+            Arc::new(task_reads(move |_, project| {
+                tasks.lock().expect("scopes").push(project);
+                Box::new(CommitReads)
+            })),
+        );
+    }
+
     async fn change(&self, statement: &str) {
         self.pool
             .get()
@@ -332,7 +492,7 @@ impl Hub {
         check(EnforcementInput {
             event: &hook,
             session_id,
-            project: PassProject::Project(PROJECT),
+            project: self.project,
             tool_classes: &classes,
             data: &object(json!({"tool_name": tool, "tool_input": input})),
             variables: &self.session_variables,
@@ -710,6 +870,93 @@ fn handler_condition_reads_the_lent_checkout() {
             })
             .await;
         assert_eq!(answer, admitted(json!({"hue": "red"})));
+    });
+}
+
+/// enforcement_handlers.py `_process_step_before_mcp_tool` evaluates a handler's `when` with
+/// `_evaluate_condition`, whose helpers `_build_allowed_funcs` builds with the task and session
+/// managers (safe_evaluator.py:579, :612). So a session helper and a task helper answer through
+/// the caller's reads for the verified project, made in the check's own transaction (coordinator
+/// ruling e6d8a31f). The pool has no other free connection. A block whose condition does not hold
+/// refuses nothing, and a write whose condition holds is kept.
+#[test]
+fn handler_condition_reads_session_and_task_helpers() {
+    with_hub(async |mut hub| {
+        let scopes = Arc::new(Mutex::new(Vec::new()));
+        hub.with_helper_reads(&scopes);
+        let handlers = json!([{"name": "polish", "on_mcp_before": [
+            {"server": "relay", "tool": "keep", "variable": "stopped", "value": "yes",
+             "when": "has_stop_signal(session_id)"},
+            {"server": "relay", "tool": "keep", "variable": "fresh", "value": "yes",
+             "when": "task_has_no_commits('#40')"},
+            {"server": "relay", "tool": "keep", "action": "block", "reason": "Halted.",
+             "when": "has_stop_signal('ghost') or not task_has_no_commits('#40')"},
+        ]}]);
+        hub.on_step("polish", json!({}), handlers).await;
+        let answer = hub.check(proxied("relay:keep", json!({}))).await;
+        assert_eq!(answer, admitted(json!({"stopped": "yes", "fresh": "yes"})));
+        let seen = scopes.lock().expect("scopes").clone();
+        assert!(!seen.is_empty(), "no read was built");
+        assert!(seen.iter().all(|project| *project == PROJECT), "{seen:?}");
+    });
+}
+
+/// A check with no verified project builds no reads, so a session or task helper is unavailable:
+/// the block holds and the write is skipped (security conditions cfbde71f).
+#[test]
+fn handler_condition_without_a_project_builds_no_reads() {
+    with_hub(async |mut hub| {
+        let scopes = Arc::new(Mutex::new(Vec::new()));
+        hub.with_helper_reads(&scopes);
+        hub.project = PassProject::GlobalOnly;
+        let handlers = json!([{"name": "polish", "on_mcp_before": [
+            {"server": "relay", "tool": "keep", "variable": "stopped", "value": "yes",
+             "when": "has_stop_signal(session_id)"},
+            {"server": "relay", "tool": "keep", "action": "block", "reason": "Unscoped.",
+             "when": "task_has_no_commits('#40')"},
+        ]}]);
+        hub.on_step("polish", json!({}), handlers).await;
+        let verdict = hub
+            .check(proxied("relay:keep", json!({})))
+            .await
+            .expect("the check answers");
+        assert_eq!(verdict.changes, Map::new());
+        assert_eq!(
+            verdict.denial.map(|denial| denial.reason),
+            Some(format!(
+                "Rule enforced by Gobby: [step-enforcement:{AGENT}/polish]\nUnscoped."
+            ))
+        );
+        let seen = scopes.lock().expect("scopes").clone();
+        assert!(seen.is_empty(), "{seen:?}");
+    });
+}
+
+/// `_evaluate_condition` fails closed for a block and open for a write. A name that no reader
+/// binds still cannot be evaluated when the reads are supplied, so the block holds and the write
+/// is skipped.
+#[test]
+fn handler_condition_with_an_unbound_helper_still_refuses() {
+    with_hub(async |mut hub| {
+        hub.with_helper_reads(&Arc::default());
+        let handlers = json!([{"name": "polish", "on_mcp_before": [
+            {"server": "relay", "tool": "keep", "variable": "lost", "value": "yes",
+             "when": "unbound_reader()"},
+            {"server": "relay", "tool": "keep", "action": "block", "reason": "Unread.",
+             "when": "unbound_reader()"},
+        ]}]);
+        hub.on_step("polish", json!({}), handlers).await;
+        let verdict = hub
+            .check(proxied("relay:keep", json!({})))
+            .await
+            .expect("the check answers");
+        assert_eq!(verdict.changes, Map::new());
+        assert_eq!(
+            verdict.denial.map(|denial| denial.reason),
+            Some(format!(
+                "Rule enforced by Gobby: [step-enforcement:{AGENT}/polish]\nUnread."
+            ))
+        );
     });
 }
 

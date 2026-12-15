@@ -1,0 +1,405 @@
+use std::sync::Arc;
+
+use gobby_agents::runs::store::HubRuns;
+use gobby_agents::runs::{RunReadError, RunRowRead, RunStatus};
+use gobby_core::postgres_pool::Pool;
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_templates::{
+    AgentDefinitionIdentity, EffectiveAgentDefinition, read_effective_agent_definition,
+};
+use gobby_workflows::condition::rule_queries::RuleSelection;
+use gobby_workflows::engine::compiled::{CompiledRuleSource, HubRuleSource, RevisionVector};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::PolicyError;
+use crate::hook_definition_reads::{NameSource, installed_rule_selection, validate_installed_body};
+
+/// Session and project facts supplied by admission, with its verified spawned relation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdmittedScopeSession {
+    session_id: Uuid,
+    project_id: Uuid,
+    is_spawned_agent: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InstalledScopeSnapshot {
+    session: AdmittedScopeSession,
+    definition: AgentDefinitionIdentity,
+    revision: RevisionVector,
+    selection: RuleSelection,
+    audience: Option<String>,
+}
+
+/// Projects the effective installed row already resolved for the admitted session.
+fn project_installed_scope(
+    session: AdmittedScopeSession,
+    definition: EffectiveAgentDefinition,
+    before: RevisionVector,
+    after: RevisionVector,
+) -> Result<InstalledScopeSnapshot, PolicyError> {
+    if before != after {
+        return Err(PolicyError::Unavailable);
+    }
+
+    let EffectiveAgentDefinition {
+        identity,
+        enabled,
+        body,
+    } = definition;
+    if !enabled
+        || identity
+            .project_id
+            .as_deref()
+            .is_some_and(|project| project.parse::<Uuid>().ok() != Some(session.project_id))
+    {
+        return Err(PolicyError::Refused);
+    }
+
+    let definition = validate_installed_body(body, &identity.name, NameSource::Row)
+        .map_err(|_| PolicyError::Refused)?;
+    let workflows = &definition.normalized()["workflows"];
+    let audience = match workflows.pointer("/variables/_audience") {
+        Some(Value::String(audience)) => Some(audience.clone()),
+        Some(_) => return Err(PolicyError::Refused),
+        None => None,
+    };
+    Ok(InstalledScopeSnapshot {
+        session,
+        definition: identity,
+        revision: before,
+        selection: installed_rule_selection(&definition),
+        audience,
+    })
+}
+
+/// Brackets the session-bound installed row read with authoritative revisions.
+async fn resolve_installed_scope(
+    session: AdmittedScopeSession,
+    mut read_revision: impl AsyncFnMut() -> Result<RevisionVector, PolicyError>,
+    read_effective_definition: impl AsyncFnOnce(
+        AdmittedScopeSession,
+    ) -> Result<EffectiveAgentDefinition, PolicyError>,
+) -> Result<InstalledScopeSnapshot, PolicyError> {
+    let before = read_revision().await?;
+    let definition = read_effective_definition(session).await?;
+    let after = read_revision().await?;
+    project_installed_scope(session, definition, before, after)
+}
+
+async fn resolve_installed_scope_from_hub(
+    pool: Arc<Pool>,
+    session: AdmittedScopeSession,
+) -> Result<InstalledScopeSnapshot, PolicyError> {
+    if !session.is_spawned_agent {
+        return Err(PolicyError::Unavailable);
+    }
+
+    let revisions = HubRuleSource::new(Arc::clone(&pool));
+    resolve_installed_scope(
+        session,
+        async || {
+            revisions
+                .revisions()
+                .await
+                .map_err(|_| PolicyError::Unavailable)
+        },
+        async |admitted| {
+            let name = current_run_definition_name(&pool, admitted).await?;
+            read_effective_agent_definition(&pool, &name, &admitted.project_id.to_string())
+                .await
+                .map_err(|_| PolicyError::Unavailable)?
+                .ok_or(PolicyError::Unavailable)
+        },
+    )
+    .await
+}
+
+/// Reads both ends of the current run link in the same database snapshot.
+async fn current_run_definition_name(
+    pool: &Pool,
+    admitted: AdmittedScopeSession,
+) -> Result<String, PolicyError> {
+    pool.read_snapshot(async |tx| {
+        let child = session_rows(
+            tx,
+            SessionSelector::SessionIds(&[admitted.session_id]),
+            RowLock::None,
+        )
+        .await?
+        .pop();
+        let Some(child) = child.filter(|row| row.project_id == admitted.project_id) else {
+            return Ok::<_, RunReadError>(None);
+        };
+        let Some(run_id) = child.agent_run_id else {
+            return Ok(None);
+        };
+        let run = HubRuns.run_row(tx, run_id).await?;
+        Ok(run
+            .filter(|run| {
+                run.child_session_id == Some(child.id)
+                    && run.machine_id == child.machine_id
+                    && matches!(run.status, RunStatus::Pending | RunStatus::Running)
+            })
+            .and_then(|run| run.agent_name)
+            .filter(|name| !name.is_empty()))
+    })
+    .await
+    .map_err(|_| PolicyError::Unavailable)?
+    .ok_or(PolicyError::Unavailable)
+}
+
+fn fixture(
+    variables: Value,
+) -> (
+    AdmittedScopeSession,
+    EffectiveAgentDefinition,
+    RevisionVector,
+) {
+    let session = AdmittedScopeSession {
+        session_id: Uuid::from_u128(1),
+        project_id: Uuid::from_u128(2),
+        is_spawned_agent: true,
+    };
+    let identity = AgentDefinitionIdentity {
+        id: Uuid::from_u128(3).to_string(),
+        name: "fixture-definition".into(),
+        project_id: Some(session.project_id.to_string()),
+        step_workflow_id: Some(Uuid::from_u128(4).to_string()),
+    };
+    let revision = RevisionVector {
+        rules: 11,
+        agents: 22,
+        step_workflows: 33,
+    };
+    let definition = EffectiveAgentDefinition {
+        identity,
+        enabled: true,
+        body: json!({
+            "prompts": {"agent": "Fixture prompt"},
+            "workflows": {
+                "rules": ["fixture-rule"],
+                "rule_selectors": {
+                    "include": ["tag:fixture-include"],
+                    "exclude": ["tag:fixture-exclude"]
+                },
+                "variables": variables
+            }
+        })
+        .as_object()
+        .expect("the fixture definition body is an object")
+        .clone(),
+    };
+    (session, definition, revision)
+}
+
+#[test]
+fn admitted_installed_scope_snapshot_preserves_verified_audience() {
+    let (session, definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+    let identity = definition.identity.clone();
+    assert_eq!(
+        project_installed_scope(session, definition, revision, revision),
+        Ok(InstalledScopeSnapshot {
+            session,
+            definition: identity,
+            revision,
+            selection: RuleSelection {
+                name: "fixture-definition".into(),
+                rules: vec!["fixture-rule".into()],
+                include: vec!["tag:fixture-include".into()],
+                exclude: vec!["tag:fixture-exclude".into()],
+            },
+            audience: Some("fixture-audience".into()),
+        })
+    );
+}
+
+#[test]
+fn admitted_installed_scope_snapshot_records_verified_absence() {
+    let (session, definition, revision) = fixture(json!({}));
+    let snapshot = project_installed_scope(session, definition, revision, revision)
+        .expect("an installed definition without an audience still yields a verified snapshot");
+    assert_eq!(snapshot.audience, None);
+}
+
+#[test]
+fn admitted_installed_scope_snapshot_rejects_revision_drift() {
+    let (session, definition, before) = fixture(json!({"_audience": "fixture-audience"}));
+    let after = RevisionVector {
+        step_workflows: before.step_workflows + 1,
+        ..before
+    };
+    assert_eq!(
+        project_installed_scope(session, definition, before, after),
+        Err(PolicyError::Unavailable)
+    );
+}
+
+#[test]
+fn admitted_installed_scope_snapshot_refuses_disabled_winning_row() {
+    let (session, mut definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+    definition.enabled = false;
+    assert_eq!(
+        project_installed_scope(session, definition, revision, revision),
+        Err(PolicyError::Refused)
+    );
+}
+
+#[test]
+fn admitted_installed_scope_snapshot_refuses_foreign_definition_project() {
+    let (session, mut definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+    definition.identity.project_id = Some(Uuid::from_u128(5).to_string());
+    assert_eq!(
+        project_installed_scope(session, definition, revision, revision),
+        Err(PolicyError::Refused)
+    );
+}
+
+#[test]
+fn admitted_installed_scope_snapshot_refuses_non_string_audience() {
+    let (session, definition, revision) = fixture(json!({"_audience": 7}));
+    assert_eq!(
+        project_installed_scope(session, definition, revision, revision),
+        Err(PolicyError::Refused)
+    );
+}
+
+#[tokio::test]
+async fn admitted_installed_scope_resolution_brackets_the_effective_definition_read() {
+    let (session, definition, revision) = fixture(json!({"_audience": "fixture-audience"}));
+    let identity = definition.identity.clone();
+    let reads = std::cell::RefCell::new(Vec::new());
+    let definition_reads = &reads;
+    let snapshot = resolve_installed_scope(
+        session,
+        async || {
+            reads.borrow_mut().push("revision");
+            Ok(revision)
+        },
+        async move |admitted_session| {
+            assert_eq!(admitted_session, session);
+            definition_reads.borrow_mut().push("effective definition");
+            Ok(definition)
+        },
+    )
+    .await
+    .expect("a stable admitted scope with an effective installed definition resolves");
+
+    assert_eq!(snapshot.session, session);
+    assert_eq!(snapshot.definition, identity);
+    assert_eq!(snapshot.revision, revision);
+    assert_eq!(
+        reads.into_inner(),
+        ["revision", "effective definition", "revision"]
+    );
+}
+
+#[tokio::test]
+async fn admitted_spawned_session_resolves_the_project_definition() -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    use gobby_core::postgres::connect_readwrite_without_grant;
+    use gobby_core::postgres_pool::PoolSettings;
+    use gobby_core::schema::{SchemaRunner, schema_identity};
+    use gobby_test_support::database::start_migrated_run_database;
+    use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+
+    const USER: Uuid = Uuid::from_u128(801);
+    const MACHINE: Uuid = Uuid::from_u128(802);
+    const PROJECT: Uuid = Uuid::from_u128(803);
+    const PARENT: Uuid = Uuid::from_u128(804);
+    const CHILD: Uuid = Uuid::from_u128(805);
+    const RUN: Uuid = Uuid::from_u128(806);
+    const GLOBAL_DEFINITION: Uuid = Uuid::from_u128(807);
+    const PROJECT_DEFINITION: Uuid = Uuid::from_u128(808);
+    const DEFINITION_NAME: &str = "fixture-run-definition";
+
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = tokio::task::spawn_blocking(move || {
+        let identity = schema_identity();
+        start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )
+    })
+    .await??;
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-installed-scope-test".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?);
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash)
+                 VALUES ('{USER}', 'installed-scope@example.test', 'Fixture', 'fixture');
+             INSERT INTO machines (id, hostname, owner_user_id)
+                 VALUES ('{MACHINE}', 'installed-scope-fixture', '{USER}');
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture-project');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 VALUES ('{PARENT}', 'fixture-parent', '{MACHINE}', 'codex', '{PROJECT}', 1, 'active'),
+                        ('{CHILD}', 'fixture-child', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     provider, prompt, status, started_at, agent_name)
+                 VALUES ('{RUN}', '{MACHINE}', '{PARENT}', '{CHILD}', 'codex', 'Fixture prompt',
+                         'running', now(), '{DEFINITION_NAME}');
+             UPDATE sessions SET agent_run_id = '{RUN}', parent_session_id = '{PARENT}'
+                 WHERE id = '{CHILD}';"
+        ))
+        .await?;
+
+    for (id, project, audience) in [
+        (GLOBAL_DEFINITION, None, "fixture-global-audience"),
+        (
+            PROJECT_DEFINITION,
+            Some(PROJECT),
+            "fixture-project-audience",
+        ),
+    ] {
+        let body = json!({
+            "name": DEFINITION_NAME,
+            "prompts": {"agent": "Fixture prompt"},
+            "workflows": {
+                "rule_selectors": {},
+                "variables": {"_audience": audience}
+            }
+        });
+        client
+            .execute(
+                "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled, source)
+                 VALUES ($1, $2, $3, $4, true, 'installed')",
+                &[&id, &project, &DEFINITION_NAME, &body],
+            )
+            .await?;
+    }
+    drop(client);
+
+    let session = AdmittedScopeSession {
+        session_id: CHILD,
+        project_id: PROJECT,
+        is_spawned_agent: true,
+    };
+    let snapshot = resolve_installed_scope_from_hub(pool, session)
+        .await
+        .expect("the admitted spawned session resolves its run's installed definition");
+
+    assert_eq!(snapshot.session, session);
+    assert_eq!(snapshot.definition.id, PROJECT_DEFINITION.to_string());
+    assert_eq!(snapshot.selection.name, DEFINITION_NAME);
+    assert_eq!(
+        snapshot.audience.as_deref(),
+        Some("fixture-project-audience")
+    );
+    Ok(())
+}

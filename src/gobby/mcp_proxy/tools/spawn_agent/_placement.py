@@ -21,7 +21,7 @@ from gobby.terminals.workspace_agent_panes import (
     ResolvedPlacement,
 )
 from gobby.utils.git import run_to_completion
-from gobby.workflows.condition_helpers_sessions import own_seat_resume, own_team_tab
+from gobby.workflows.condition_helpers_sessions import own_seat_resume, spawner_tab
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +91,8 @@ async def preflight_placement(
     try:
         # Activate one deadline before any session read or placement resolution.
         async with asyncio.timeout(wait):
-            # Only a team manager's own-team seat may place from an autonomous caller: a
-            # resume, or a fresh seat into its epic team's tab.
+            # An autonomous caller places only a team manager's own-seat resume, or a fresh
+            # seat its installed definition may spawn, beside its own pane.
             own_seat = (
                 resume_session_id is not None
                 and session_manager is not None
@@ -104,17 +104,25 @@ async def preflight_placement(
                     resume_session_id,
                 )
             )
-            own_tab: str | None = None
-            if resume_session_id is None and session_manager is not None and agent_name is not None:
-                own_tab = await asyncio.to_thread(
-                    own_team_tab, session_manager, parent_session_id, agent_name
+            admission = (
+                functools.partial(
+                    spawner_tab,
+                    session_manager,
+                    reserver.workspaces,
+                    parent_session_id,
+                    agent_name,
                 )
+                if resume_session_id is None
+                and session_manager is not None
+                and agent_name is not None
+                else None
+            )
             resolved = await reserver.preflight(
                 f"session:{parent_session_id}",
                 project_id,
                 parsed,
                 own_seat_resume=own_seat,
-                own_team_tab=own_tab,
+                spawner_admission=admission,
             )
     except AgentPlacementError as exc:
         return _refusal(exc.code, str(exc) or type(exc).__name__)

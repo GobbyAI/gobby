@@ -9,9 +9,18 @@ use std::time::Duration;
 use gobby_core::recovery_step::RecoverySlot;
 use serde_json::Value;
 
+use crate::lifecycle::ownership::{OwnerKey, OwnerProof};
 use crate::periodic::AdmissionDeps;
 use crate::periodic::driver::{Backoff, PeriodicRequest, PortError, WorkerPort};
 use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
+
+fn local_steps_bound(spec: &GroupSpec, registry: &Registry) -> bool {
+    !spec.segments.is_empty()
+        && spec.segments.iter().all(|segment| match segment {
+            SegmentSpec::Native { step, .. } => registry.native(step).is_some(),
+            SegmentSpec::Python { .. } => false,
+        })
+}
 
 /// One segment of a group's plan for the generation, as `periodic.schedule` returned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +47,7 @@ pub(crate) struct AdmittedGroup {
 pub(crate) struct Admission {
     pub generation: u64,
     pub groups: Vec<AdmittedGroup>,
+    pub mapped_local: BTreeSet<usize>,
 }
 
 /// The first slot `spec` needs that is missing from `succeeded`. `None` when the group
@@ -70,6 +80,7 @@ pub(crate) async fn admit_generation(
     succeeded: &BTreeSet<RecoverySlot>,
     registry: &Registry,
     deps: AdmissionDeps,
+    proof: Option<&OwnerProof>,
 ) -> Option<Admission> {
     let specs = registry.groups();
     let mut gated = Vec::new();
@@ -89,7 +100,18 @@ pub(crate) async fn admit_generation(
     // The same list goes in the request and into the agreement check below. On a worker row
     // whose ready receipt refuses this generation, the receipt owner's cohort, or the owner
     // alone, is advertised unbound for it.
-    let bound = registry.advertised_natives(generation);
+    let mut bound = registry.advertised_natives(generation);
+    bound.retain(|step| !registry.worker_keeps_step(step));
+    for spec in specs
+        .iter()
+        .filter(|spec| spec.origin != GroupOrigin::WorkerRow && local_steps_bound(spec, registry))
+    {
+        for step in registry.mapped_steps(spec) {
+            if !bound.iter().any(|bound| bound == step) {
+                bound.push(step.to_owned());
+            }
+        }
+    }
     let reply = schedule(generation, port, &bound).await?;
     let Some(built) = parse_schedule(&reply) else {
         tracing::warn!(
@@ -100,6 +122,7 @@ pub(crate) async fn admit_generation(
     };
     if let Some(spec) = specs.iter().find(|spec| {
         spec.origin == GroupOrigin::WorkerRow
+            && registry.mapped_steps(spec).is_empty()
             && built
                 .get(spec.group.as_str())
                 .is_some_and(|(_, kinds)| *kinds != expected_kinds(spec, &bound))
@@ -113,7 +136,58 @@ pub(crate) async fn admit_generation(
         return None;
     }
 
+    let mut proven_periodic = BTreeSet::new();
+    for spec in &specs {
+        if let Some((_, kinds)) = built.get(&spec.group) {
+            if spec.origin != GroupOrigin::WorkerRow && !local_steps_bound(spec, registry) {
+                continue;
+            }
+            let agrees = match (
+                spec.origin,
+                crate::cron_runtime::legacy_periodic_step(&spec.group),
+            ) {
+                (GroupOrigin::LeaseNative, Some(step)) => {
+                    matches!(kinds.as_slice(), [Some(actual)] if actual == step)
+                }
+                _ => *kinds == expected_kinds(spec, &bound),
+            };
+            if agrees {
+                proven_periodic.extend(
+                    registry
+                        .mapped_steps(spec)
+                        .into_iter()
+                        .filter(|step| kinds.iter().any(|kind| kind.as_deref() == Some(*step))),
+                );
+            }
+        }
+    }
+    let mut mapped_local = BTreeSet::new();
     let mut groups = Vec::new();
+    for (index, spec) in specs.iter().enumerate() {
+        let selected = registry.mapped_steps(spec);
+        if selected.is_empty() {
+            continue;
+        }
+        let proven = registry.owners().is_some_and(|owners| {
+            selected.iter().all(|&step| {
+                owners
+                    .native_cohort(OwnerKey::PeriodicStep(step))
+                    .iter()
+                    .all(|&key| match key {
+                        OwnerKey::PeriodicStep(step) => proven_periodic.contains(step),
+                        _ => proof.is_some_and(|proof| proof.proves(generation, key)),
+                    })
+            })
+        });
+        if !proven {
+            gated.retain(|candidate| *candidate != index);
+            registry.update(index, Some(generation), |status| {
+                status.withheld = Some("withheld:owner_skip_unproven".to_owned());
+            });
+        } else if spec.origin != GroupOrigin::WorkerRow {
+            mapped_local.insert(index);
+        }
+    }
     for index in gated {
         let Some(spec) = specs.get(index) else {
             continue;
@@ -143,7 +217,11 @@ pub(crate) async fn admit_generation(
             }),
         }
     }
-    Some(Admission { generation, groups })
+    Some(Admission {
+        generation,
+        groups,
+        mapped_local,
+    })
 }
 
 /// Sends `periodic.schedule`, retrying a full queue at the busy backoff.
@@ -213,10 +291,33 @@ fn parse_schedule(reply: &Value) -> Option<Built> {
                 _ => return None,
             }
         }
-        if kinds.is_empty() {
+        if kinds.is_empty() || built.insert(name.to_owned(), (first_run, kinds)).is_some() {
             return None;
         }
-        built.insert(name.to_owned(), (first_run, kinds));
     }
     Some(built)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::parse_schedule;
+
+    #[test]
+    fn schedule_rejects_conflicting_duplicate_group() {
+        let native = json!({
+            "group": "maintenance",
+            "first_run_ms": 0,
+            "segments": [{"segment": 0, "kind": "native", "step": "sweep"}],
+        });
+        assert!(parse_schedule(&json!({"groups": [native.clone()]})).is_some());
+
+        let python = json!({
+            "group": "maintenance",
+            "first_run_ms": 0,
+            "segments": [{"segment": 0, "kind": "python"}],
+        });
+        assert!(parse_schedule(&json!({"groups": [python, native]})).is_none());
+    }
 }

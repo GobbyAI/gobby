@@ -1094,6 +1094,7 @@ mod serial_db {
             &project_id,
             &local_machine_id(),
             &["src/app.rs".to_string()],
+            None,
         )
         .expect("promote Bar::new");
         assert_eq!(resolved, 1);
@@ -1123,6 +1124,7 @@ mod serial_db {
             &project_id,
             &local_machine_id(),
             &["src/app.rs".to_string()],
+            None,
         )
         .expect("resolve Bar::new miss");
         assert_eq!(resolved, 0);
@@ -1153,6 +1155,7 @@ mod serial_db {
             &project_id,
             &local_machine_id(),
             &["src/app.rs".to_string()],
+            None,
         )
         .expect("resolve mixed pending calls");
         assert_eq!(
@@ -1186,6 +1189,61 @@ mod serial_db {
             pending, 0,
             "every pending local-import row is promoted or retired"
         );
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn pending_local_import_calls_stay_pending_past_deadline() {
+        let (mut conn, project_id, _cleanup) = seeded_project("gcode-deadline-promote");
+        let bar = foo_symbol(&project_id, "Bar", 0, "type", None);
+        let mut bar_new = foo_symbol(&project_id, "new", 20, "method", Some(&bar));
+        bar_new.qualified_name = "Bar::new".to_string();
+        let helper = foo_symbol(&project_id, "helper", 40, "function", None);
+        write_foo_symbols(&mut conn, &project_id, vec![bar, bar_new, helper]);
+        write_mixed_local_import_calls(&mut conn, &project_id);
+        let paths = ["src/app.rs".to_string()];
+
+        // A deadline that already passed stops the pass before its first lookup.
+        let started = std::time::Instant::now();
+        let resolved = resolve_local_import_calls(
+            &mut conn,
+            &project_id,
+            &local_machine_id(),
+            &paths,
+            Some(started),
+        )
+        .expect("resolve past the deadline");
+        assert_eq!(resolved, 0, "no lookup runs past the deadline");
+        assert_eq!(
+            pending_local_import_count(&mut conn, &project_id),
+            3,
+            "every call the pass did not reach stays pending for a later run"
+        );
+
+        // A later run without a deadline finishes the rows the cut left behind.
+        let resolved =
+            resolve_local_import_calls(&mut conn, &project_id, &local_machine_id(), &paths, None)
+                .expect("resolve the remainder");
+        assert_eq!(
+            resolved, 2,
+            "type member and helper resolve; missing does not"
+        );
+        assert_eq!(pending_local_import_count(&mut conn, &project_id), 0);
+    }
+
+    fn pending_local_import_count(conn: &mut postgres::Client, project_id: &str) -> i64 {
+        let project_uuid = db::id_param(project_id).expect("uuid");
+        conn.query_one(
+            "SELECT COUNT(*) FROM code_calls
+             WHERE project_id = $1 AND callee_target_kind = 'local_import'",
+            &[&project_uuid],
+        )
+        .expect("count pending calls")
+        .get(0)
     }
 
     #[test]
@@ -2595,6 +2653,363 @@ mod serial_db {
             selector_row_xmin(&mut conn, &overlay_project_id, rel),
             before,
             "an unchanged overlay selector must not be rewritten"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn overlay_index_resolves_calls_an_interrupted_refresh_left_pending() {
+        let database_url = crate::test_env::postgres_test_database_url("overlay pending sweep");
+        let mut conn = db::connect_readwrite(&database_url).expect("connect");
+        let base = tempfile::tempdir().expect("create temp base");
+        let hooks = base.path().join("hooks");
+        let overlay_root = base.path().join("overlay");
+        std::fs::create_dir_all(&overlay_root).expect("create overlay root");
+        let rel = "src/lib.rs";
+        let bytes = b"pub fn overlay_skip() {}\n";
+        write_file(&overlay_root, rel, bytes);
+        init_repo(&overlay_root, &hooks);
+        commit_all(&overlay_root, &hooks);
+        let content_hash = crate::index::hasher::content_hash(bytes);
+
+        let machine_id = gobby_core::machine::read_local_machine_id().expect("machine");
+        let overlay_project_id = unique_id("gcode-overlay-sweep");
+        let parent_project_id = unique_id("gcode-overlay-sweep-parent");
+        cleanup(&mut conn, &overlay_project_id).expect("pre-clean overlay");
+        cleanup(&mut conn, &parent_project_id).expect("pre-clean parent");
+        let _overlay_cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: overlay_project_id.clone(),
+        };
+        let _parent_cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: parent_project_id.clone(),
+        };
+        seed_overlay_parent(&mut conn, &machine_id, &parent_project_id, rel);
+        seed_project_stats(&mut conn, &machine_id, &overlay_project_id);
+        let overlay_file = indexed_file_row(&overlay_project_id, rel, &content_hash);
+        api::upsert_file(&mut conn, &overlay_file).expect("seed overlay content version");
+        api::file_state::upsert_file_state(
+            &mut conn,
+            &machine_id,
+            &overlay_file,
+            &overlay_root,
+            api::IndexWriteMode::Overlay,
+        )
+        .expect("seed overlay selector");
+        // A refresh that committed this file and stopped before its resolution pass
+        // leaves the file current and its cross-file call still `local_import`.
+        let caller = type_symbol(
+            &overlay_project_id,
+            rel,
+            &content_hash,
+            "overlay_skip",
+            0,
+            "rust",
+            "function",
+        );
+        let call = CallRelation::new(
+            caller.id.clone(),
+            "overlay_skip".to_string(),
+            rel.to_string(),
+            1,
+        )
+        .with_local_import_target("overlay_skip".to_string(), vec![rel.to_string()]);
+        let parse = ParseResult {
+            symbols: vec![caller],
+            imports: Vec::new(),
+            calls: vec![call],
+            inheritance: Vec::new(),
+            source: bytes.to_vec(),
+        };
+        write_facts(
+            &mut conn,
+            &overlay_project_id,
+            rel,
+            "rust",
+            &content_hash,
+            parse,
+        );
+        assert_eq!(
+            pending_local_import_count(&mut conn, &overlay_project_id),
+            1
+        );
+
+        let ctx = selector_context(
+            database_url,
+            &overlay_root,
+            &overlay_project_id,
+            ProjectIndexScope::Overlay {
+                overlay_project_id: overlay_project_id.clone(),
+                overlay_root: overlay_root.clone(),
+                parent_project_id: parent_project_id.clone(),
+                parent_root: std::path::PathBuf::from(format!("/tmp/{parent_project_id}")),
+            },
+        );
+        let outcome = index_files(
+            selector_request(&overlay_root, false),
+            &ctx,
+            IndexOptions::default(),
+        )
+        .expect("overlay index run");
+        assert_eq!(outcome.indexed_files, 0, "the current file is skipped");
+        assert_eq!(
+            pending_local_import_count(&mut conn, &overlay_project_id),
+            0,
+            "a whole-project overlay index resolves calls an earlier run left pending"
+        );
+        assert_eq!(
+            call_row(&mut conn, &overlay_project_id, "overlay_skip").target_kind,
+            "symbol"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn overlay_index_past_deadline_leaves_files_stale_and_holds_watermark() {
+        let database_url = crate::test_env::postgres_test_database_url("overlay deadline cut");
+        let mut conn = db::connect_readwrite(&database_url).expect("connect");
+        let base = tempfile::tempdir().expect("create temp base");
+        let hooks = base.path().join("hooks");
+        let overlay_root = base.path().join("overlay");
+        std::fs::create_dir_all(&overlay_root).expect("create overlay root");
+        let rel = "src/lib.rs";
+        write_file(&overlay_root, rel, b"pub fn overlay_cut() {}\n");
+        init_repo(&overlay_root, &hooks);
+        commit_all(&overlay_root, &hooks);
+
+        let machine_id = gobby_core::machine::read_local_machine_id().expect("machine");
+        let overlay_project_id = unique_id("gcode-overlay-deadline");
+        let parent_project_id = unique_id("gcode-overlay-deadline-parent");
+        cleanup(&mut conn, &overlay_project_id).expect("pre-clean overlay");
+        cleanup(&mut conn, &parent_project_id).expect("pre-clean parent");
+        let _overlay_cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: overlay_project_id.clone(),
+        };
+        let _parent_cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: parent_project_id.clone(),
+        };
+        // The pin carries an older version, so the overlay file diverges and needs indexing.
+        seed_overlay_parent(&mut conn, &machine_id, &parent_project_id, rel);
+        seed_project_stats(&mut conn, &machine_id, &overlay_project_id);
+        let machine_uuid = db::id_param(&machine_id).expect("machine uuid");
+        let overlay_uuid = db::id_param(&overlay_project_id).expect("overlay uuid");
+        conn.execute(
+            "UPDATE code_indexed_project_states
+             SET last_indexed_at = NOW() - INTERVAL '1 hour'
+             WHERE machine_id = $1 AND project_id = $2",
+            &[&machine_uuid, &overlay_uuid],
+        )
+        .expect("backdate the watermark");
+        let mut watermark = || -> String {
+            conn.query_one(
+                "SELECT last_indexed_at::TEXT FROM code_indexed_project_states
+                 WHERE machine_id = $1 AND project_id = $2",
+                &[&machine_uuid, &overlay_uuid],
+            )
+            .expect("read watermark")
+            .get(0)
+        };
+        let before = watermark();
+
+        let ctx = selector_context(
+            database_url,
+            &overlay_root,
+            &overlay_project_id,
+            ProjectIndexScope::Overlay {
+                overlay_project_id: overlay_project_id.clone(),
+                overlay_root: overlay_root.clone(),
+                parent_project_id: parent_project_id.clone(),
+                parent_root: std::path::PathBuf::from(format!("/tmp/{parent_project_id}")),
+            },
+        );
+        let cut = index_files(
+            selector_request(&overlay_root, false),
+            &ctx,
+            IndexOptions {
+                deadline: Some(std::time::Instant::now()),
+                ..IndexOptions::default()
+            },
+        )
+        .expect("overlay run past its deadline");
+        assert_eq!(cut.indexed_files, 0, "no file starts past the deadline");
+        assert_eq!(
+            watermark(),
+            before,
+            "a run the deadline cut leaves files unreconciled, so the watermark holds"
+        );
+
+        let done = index_files(
+            selector_request(&overlay_root, false),
+            &ctx,
+            IndexOptions::default(),
+        )
+        .expect("overlay run without a deadline");
+        assert_eq!(
+            done.indexed_files, 1,
+            "the file the cut skipped is still stale"
+        );
+        assert_ne!(
+            watermark(),
+            before,
+            "a completed run advances the watermark"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    fn primary_index_past_deadline_in_resolve_holds_watermark() {
+        let database_url = crate::test_env::postgres_test_database_url("primary resolve cut");
+        let mut conn = db::connect_readwrite(&database_url).expect("connect");
+        let base = tempfile::tempdir().expect("create temp base");
+        let hooks = base.path().join("hooks");
+        let root = base.path().join("repo");
+        std::fs::create_dir_all(&root).expect("create project root");
+        let rel = "src/lib.rs";
+        let bytes = b"pub fn primary_cut() {}\n";
+        write_file(&root, rel, bytes);
+        init_repo(&root, &hooks);
+        commit_all(&root, &hooks);
+        let content_hash = crate::index::hasher::content_hash(bytes);
+
+        let machine_id = gobby_core::machine::read_local_machine_id().expect("machine");
+        let project_id = unique_id("gcode-primary-resolve-cut");
+        cleanup(&mut conn, &project_id).expect("pre-clean");
+        let _cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: project_id.clone(),
+        };
+        super::super::serial_db::seed_primary_checkout(&mut conn, &project_id, &root)
+            .expect("seed primary checkout");
+        let ctx = selector_context(database_url, &root, &project_id, ProjectIndexScope::Single);
+        index_files(selector_request(&root, true), &ctx, IndexOptions::default())
+            .expect("first full index");
+
+        // A refresh that committed this file and stopped before its resolution pass
+        // leaves the file current and its cross-file calls still `local_import`.
+        let caller = type_symbol(
+            &project_id,
+            rel,
+            &content_hash,
+            "primary_cut",
+            0,
+            "rust",
+            "function",
+        );
+        let calls = (1..=2)
+            .map(|line| {
+                CallRelation::new(
+                    caller.id.clone(),
+                    "primary_cut".to_string(),
+                    rel.to_string(),
+                    line,
+                )
+                .with_local_import_target("primary_cut".to_string(), vec![rel.to_string()])
+            })
+            .collect();
+        let parse = ParseResult {
+            symbols: vec![caller],
+            imports: Vec::new(),
+            calls,
+            inheritance: Vec::new(),
+            source: bytes.to_vec(),
+        };
+        // Write as the primary checkout itself, so its root, mode and selector match
+        // what the next run reads and the file stays current.
+        let mut tx = conn.transaction().expect("tx");
+        let mut sink = PostgresCodeFactSink::new(
+            &mut tx,
+            &project_id,
+            &root,
+            api::IndexWriteMode::Primary,
+            &machine_id,
+        )
+        .expect("sink");
+        write_parsed_file_facts(
+            &mut sink,
+            &project_id,
+            rel,
+            "rust",
+            &content_hash,
+            parse.source.len(),
+            &parse.parsed_facts(rel, &project_id, &content_hash, "rust"),
+        )
+        .expect("write facts");
+        tx.commit().expect("commit");
+        assert_eq!(pending_local_import_count(&mut conn, &project_id), 2);
+
+        let machine_uuid = db::id_param(&machine_id).expect("machine uuid");
+        let project_uuid = db::id_param(&project_id).expect("project uuid");
+        conn.execute(
+            "UPDATE code_indexed_project_states
+             SET last_indexed_at = NOW() - INTERVAL '1 hour'
+             WHERE machine_id = $1 AND project_id = $2",
+            &[&machine_uuid, &project_uuid],
+        )
+        .expect("backdate the watermark");
+        let watermark = |conn: &mut postgres::Client| -> String {
+            conn.query_one(
+                "SELECT last_indexed_at::TEXT FROM code_indexed_project_states
+                 WHERE machine_id = $1 AND project_id = $2",
+                &[&machine_uuid, &project_uuid],
+            )
+            .expect("read watermark")
+            .get(0)
+        };
+        let before = watermark(&mut conn);
+
+        // The primary per-file apply always runs to the end, so the deadline cuts
+        // only the resolution pass here.
+        let cut = index_files(
+            selector_request(&root, false),
+            &ctx,
+            IndexOptions {
+                deadline: Some(std::time::Instant::now()),
+                ..IndexOptions::default()
+            },
+        )
+        .expect("primary run past its deadline");
+        assert_eq!(cut.indexed_files, 0, "the current file is skipped");
+        assert_eq!(
+            pending_local_import_count(&mut conn, &project_id),
+            2,
+            "no lookup runs past the deadline"
+        );
+        assert_eq!(
+            watermark(&mut conn),
+            before,
+            "calls left pending by a cut resolve pass keep the watermark back"
+        );
+
+        index_files(
+            selector_request(&root, false),
+            &ctx,
+            IndexOptions::default(),
+        )
+        .expect("primary run without a deadline");
+        assert_eq!(
+            pending_local_import_count(&mut conn, &project_id),
+            0,
+            "the next whole run resolves what the cut left pending"
+        );
+        assert_ne!(
+            watermark(&mut conn),
+            before,
+            "a completed run advances the watermark"
         );
     }
 

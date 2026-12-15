@@ -596,7 +596,7 @@ fn a_yielding_claim_row_is_reported_only_where_no_route_entry_covers_it() {
 /// The front door answers a refusal only on a claimed request, so the family claims its routes
 /// whatever the admission.
 #[test]
-fn only_code_index_claims_a_grant_route_and_for_every_admission() {
+fn voice_and_code_index_claim_their_grant_routes_for_every_admission() {
     let home = Path::new("/nonexistent/gobby-home");
     let pool = Arc::new(
         Pool::build(
@@ -613,12 +613,20 @@ fn only_code_index_claims_a_grant_route_and_for_every_admission() {
     let names: Vec<&str> = families.iter().map(|family| family.name()).collect();
     assert!(names.contains(&"runtime"), "the pool selects every family");
 
-    let expected: Vec<_> = code_index::GRANT_ROUTES
+    let voice_routes = [
+        ("voice", "GET", "/api/voice/status"),
+        ("voice", "POST", "/api/voice/transcribe"),
+    ];
+    let code_index_routes = code_index::GRANT_ROUTES
         .iter()
-        .flat_map(|route| {
+        .map(|route| ("code_index", "POST", route.path));
+    let expected: Vec<_> = voice_routes
+        .into_iter()
+        .chain(code_index_routes)
+        .flat_map(|(family, method, path)| {
             admissions()
                 .into_iter()
-                .map(move |admission| ("code_index", "POST", route.path, summary(&admission)))
+                .map(move |admission| (family, method, path, summary(&admission)))
         })
         .collect();
     assert_eq!(grant_claims(&families, &surfaces()), expected);

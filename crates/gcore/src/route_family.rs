@@ -19,6 +19,8 @@ use crate::bootstrap::RouteBackend;
 use crate::family::FamilyContext;
 use crate::family::lifecycle::{Activation, HookError, SpawnKind, StopFailure, StopMode};
 
+pub mod multipart;
+
 /// A boxed future that may borrow from the family or the request state for `'a`.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

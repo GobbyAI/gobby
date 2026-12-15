@@ -192,7 +192,14 @@ impl BackendSupervisor {
             self.native_templates.as_ref(),
             &cron_handlers,
         )
-        .await
+        .await?;
+        if session.cron_install_generation() == Some(session.generation()) {
+            for handler in cron_handlers {
+                session
+                    .record_owner_skip(crate::lifecycle::ownership::OwnerKey::CronHandler(handler));
+            }
+        }
+        Ok(())
     }
 
     async fn start_attachment(
@@ -222,7 +229,11 @@ impl BackendSupervisor {
             run_worker_start(
                 &mut channel,
                 session,
-                self.service_list(),
+                if self.recovery_driver().is_some() {
+                    self.service_order
+                } else {
+                    self.service_list()
+                },
                 self.lifespan_list(),
                 self.recovery_driver(),
                 &**progress,
@@ -268,7 +279,11 @@ impl BackendSupervisor {
             .await;
         let (stop, in_flight) = match step {
             HandshakeStep::Ready { attachment, order } => {
-                self.attach_generation(attachment, flag);
+                let startup_entries = self
+                    .recovery_driver()
+                    .map(|driver| driver.startup_entries(&attachment.session))
+                    .unwrap_or_default();
+                self.attach_generation(attachment, flag.clone());
                 // A backend without a recovery driver has no order and sends no BACK. The order
                 // has run to readiness, so this round's admission is settled: BACK goes to a
                 // round that opened, whichever non-opening step failed, as Python's runner sends
@@ -287,7 +302,10 @@ impl BackendSupervisor {
                     // Pin the notice to this generation even if the hooks outlive it.
                     let ops = WorkerOps::new(watch::channel(Some(client)).1);
                     tokio::spawn(async move {
-                        if healthy && let Err(failure) = driver.run_after_healthy().await {
+                        if healthy
+                            && !flag.is_set()
+                            && let Err(failure) = driver.run_after_healthy(&startup_entries).await
+                        {
                             tracing::warn!(target: "gobby.lifecycle", ?failure, "after_healthy hook failed");
                         }
                         if open {

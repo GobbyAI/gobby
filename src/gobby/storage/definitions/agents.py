@@ -67,6 +67,26 @@ def _lock_live_row(txn: Transaction, definition_id: str) -> AgentDefinitionRow:
     return AgentDefinitionRow.from_row(row)
 
 
+def lock_agent_definition_name(txn: Transaction, *names: str, shared: bool = False) -> None:
+    """Hold the guard on which row each name selects until ``txn`` ends.
+
+    Every writer that can make a live row appear under a name takes it exclusively before
+    any row lock; a reader that must decide from the selected row takes it shared. Names
+    lock in sorted order so two writers never wait on each other.
+    """
+    function = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+    for name in sorted(set(names)):
+        txn.execute(f"SELECT {function}(hashtext(%s))", (f"{_TABLE}:name:{name}",))
+
+
+def _lock_names_for_rename(txn: Transaction, definition_id: str, new_name: str) -> set[str]:
+    """Guard a rename's current and new names before its row lock; answers both."""
+    row = txn.execute(f"SELECT name FROM {_TABLE} WHERE id = %s", (definition_id,)).fetchone()
+    names = {new_name, *([str(row["name"])] if row is not None else [])}
+    lock_agent_definition_name(txn, *names)
+    return names
+
+
 def _refuse_network_write(
     incoming_body: Mapping[str, Any] | None, current_body: Mapping[str, Any] | None
 ) -> None:
@@ -347,6 +367,7 @@ class AgentDefinitionManager:
         definition_id = new_definition_id()
         now = utc_now()
         with self.db.transaction() as txn:
+            lock_agent_definition_name(txn, name)
             assert_live_name_free(txn, _TABLE, name, project_id, what=_WHAT)
             insert_definition_row(
                 txn,
@@ -431,7 +452,16 @@ class AgentDefinitionManager:
         if unknown:
             raise ValueError(f"Unknown definition field(s): {', '.join(sorted(unknown))}")
         with self.db.transaction() as txn:
+            guarded = (
+                _lock_names_for_rename(txn, definition_id, str(fields["name"]))
+                if "name" in fields
+                else None
+            )
             current = _lock_live_row(txn, definition_id)
+            if guarded is not None and current.name not in guarded:
+                raise DefinitionNameConflictError(
+                    f"{_WHAT} {definition_id} was renamed while this rename waited"
+                )
             if "definition_json" in fields:
                 validate_registry_regexes(
                     self.db, str(fields.get("name", current.name)), fields["definition_json"]
@@ -534,6 +564,11 @@ class AgentDefinitionManager:
 
     def restore(self, definition_id: str) -> AgentDefinitionRow:
         with self.db.transaction() as txn:
+            named = txn.execute(
+                f"SELECT name FROM {_TABLE} WHERE id = %s", (definition_id,)
+            ).fetchone()
+            if named is not None:
+                lock_agent_definition_name(txn, str(named["name"]))
             _refuse_locked_network(txn, definition_id)
             restore_definition(txn, _TABLE, definition_id, what=_WHAT)
             touch_revision(txn, "agents")
@@ -657,6 +692,7 @@ class AgentDefinitionManager:
         _refuse_network_write(parent_body, None)
         now = utc_now()
         with self.db.transaction() as txn:
+            lock_agent_definition_name(txn, name)
             existing = _find_live(txn, name, project_id)
             if existing is not None:
                 _refuse_locked_network(txn, str(existing["id"]))
@@ -735,6 +771,7 @@ class AgentDefinitionManager:
         parent_body = _with_enabled(_parent_body(body_json), enabled)
         now = utc_now()
         with self.db.transaction() as txn:
+            lock_agent_definition_name(txn, name)
             existing = _find_live(txn, name, project_id)
             if existing is None and restore:
                 if project_id is None:

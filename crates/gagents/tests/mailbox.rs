@@ -1,3 +1,4 @@
+mod mailbox_replay;
 mod mailbox_support;
 
 use std::sync::Arc;

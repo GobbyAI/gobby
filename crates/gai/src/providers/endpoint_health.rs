@@ -35,6 +35,31 @@ pub struct ProbeSuccess {
     pub model_count: usize,
 }
 
+/// A probe's result: the endpoint answered with a usable catalog, or it answered and the
+/// configured model selection refused it.
+pub enum ProbeOutcome {
+    Healthy(ProbeSuccess),
+    Refused(ProbeRefusal),
+}
+
+/// Why a vLLM endpoint's catalog refused the configured model. The published reason is
+/// fixed text with no base, model or catalog content.
+pub enum ProbeRefusal {
+    /// `auto` selection found zero or several served models.
+    VllmAutoSelection,
+    /// The configured model is not in the served catalog.
+    VllmModelNotServed,
+}
+
+impl ProbeRefusal {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::VllmAutoSelection => "vLLM auto selection requires exactly one served model",
+            Self::VllmModelNotServed => "vLLM endpoint does not serve the configured model",
+        }
+    }
+}
+
 /// A defensive copy of one endpoint's current public status.
 #[derive(Clone, Serialize)]
 pub struct HealthRow {
@@ -93,7 +118,7 @@ impl EndpointHealth {
     /// Call from a Tokio runtime.
     pub fn start<F>(mut config: watch::Receiver<Option<Vec<HealthTarget>>>, probe: F) -> Self
     where
-        F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeSuccess>> + Send + Sync + 'static,
+        F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeOutcome>> + Send + Sync + 'static,
     {
         let targets = config.borrow_and_update().clone().unwrap_or_default();
         let pending = targets
@@ -141,7 +166,7 @@ async fn run<F>(
     probe: F,
     mut stopped: oneshot::Receiver<()>,
 ) where
-    F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeSuccess>> + Send + Sync,
+    F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeOutcome>> + Send + Sync,
 {
     let mut due = Instant::now();
     loop {
@@ -239,11 +264,11 @@ async fn probe_batch<F>(
     probe: &F,
     jobs: &mut JoinSet<(
         usize,
-        Result<Option<ProbeSuccess>, tokio::time::error::Elapsed>,
+        Result<Option<ProbeOutcome>, tokio::time::error::Elapsed>,
     )>,
 ) -> Vec<HealthRow>
 where
-    F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeSuccess>>,
+    F: Fn(HealthTarget) -> BoxFut<'static, Option<ProbeOutcome>>,
 {
     let mut rows = Vec::with_capacity(targets.len());
     for (index, target) in targets.into_iter().enumerate() {
@@ -254,13 +279,15 @@ where
     while let Some(result) = jobs.join_next().await {
         if let Ok((index, Ok(outcome))) = result {
             let row = &mut rows[index];
-            if let Some(outcome) = outcome {
-                row.healthy = true;
-                row.served_model = Some(outcome.served_model);
-                row.model_count = Some(outcome.model_count);
-                row.error = None;
-            } else {
-                row.error = Some(MISSING);
+            match outcome {
+                Some(ProbeOutcome::Healthy(success)) => {
+                    row.healthy = true;
+                    row.served_model = Some(success.served_model);
+                    row.model_count = Some(success.model_count);
+                    row.error = None;
+                }
+                Some(ProbeOutcome::Refused(refusal)) => row.error = Some(refusal.reason()),
+                None => row.error = Some(MISSING),
             }
         }
     }

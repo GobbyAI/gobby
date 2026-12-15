@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::events::StatusEffects;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
@@ -185,6 +186,45 @@ impl Mailbox {
             .transaction(None, async |tx| pending_wakes_in(tx, session_id).await)
             .await
             .map_err(DomainError::internal)
+    }
+
+    /// Replay wake intent from the native status writer's post-commit sink.
+    /// The dispatcher must run its usual live eligibility checks. The session
+    /// can change again after this read, and replay does not acknowledge messages.
+    pub async fn replay_committed_status(
+        &self,
+        effects: &StatusEffects,
+        dispatch_live_wake: impl AsyncFnOnce(Uuid) -> Result<(), DomainError>,
+    ) -> Result<(), DomainError> {
+        let Some(transition) = &effects.transition else {
+            return Ok(());
+        };
+        if !matches!(transition.status.as_str(), "idle" | "paused" | "waiting") {
+            return Ok(());
+        }
+        let recipient = transition.session_id;
+        let has_wake = self
+            .pool
+            .transaction(None, async |tx| -> Result<bool, TransactionError> {
+                Ok(tx
+                    .query_opt(
+                        "SELECT 1 FROM sessions
+                         WHERE id = $1 AND status = $2 AND EXISTS (
+                             SELECT 1 FROM inter_session_messages
+                             WHERE to_session = $1 AND delivered_at IS NULL
+                               AND metadata_json ->> 'wake_requested' = 'true'
+                         )",
+                        &[&recipient, &transition.status],
+                    )
+                    .await?
+                    .is_some())
+            })
+            .await
+            .map_err(DomainError::internal)?;
+        if has_wake {
+            dispatch_live_wake(recipient).await?;
+        }
+        Ok(())
     }
 
     pub async fn wake_recipients(&self) -> Result<Vec<Uuid>, DomainError> {

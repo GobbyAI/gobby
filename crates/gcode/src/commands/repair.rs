@@ -183,7 +183,8 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         });
     }
 
-    let calls = resolve_project_local_import_calls(&mut conn, &ctx.project_id, &ctx.machine_id)?;
+    let calls =
+        resolve_project_local_import_calls(&mut conn, &ctx.project_id, &ctx.machine_id, None)?;
     let inheritance =
         resolve_project_local_import_inheritance(&mut conn, &ctx.project_id, &ctx.machine_id)?;
     let promotion_owners = promotion_owners(&calls, &inheritance);

@@ -14,11 +14,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::State;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Response, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, Response, StatusCode, Uri};
 use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::route_family::ProxiedCheck;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 
@@ -32,6 +33,7 @@ use crate::secrets::SecretStore;
 use crate::validation::candidate::{ConfigPatch, SecretUpdate, secret_name, validate_candidate};
 use crate::validation::carrier;
 
+const SECRETS: &str = "/api/config/secrets";
 const NAME_PREFIX: &str = "/api/config/secrets/";
 
 /// The metadata of global secrets, as [`metadata`] reads it. Never the encrypted value.
@@ -129,30 +131,37 @@ fn parse_save(body: &[u8]) -> Result<SaveRequest, BodyError> {
     })
 }
 
+/// The save's request, or the refusal of a body it cannot read.
+fn read_save(headers: &HeaderMap, body: &[u8]) -> Result<SaveRequest, Box<Response<Body>>> {
+    let parsed = if declares_json(headers) {
+        parse_save(body)
+    } else {
+        Err(BodyError::Invalid)
+    };
+    parsed.map_err(|error| {
+        Box::new(match error {
+            BodyError::Unreadable => detail(
+                StatusCode::BAD_REQUEST,
+                "There was an error parsing the body",
+            ),
+            BodyError::Invalid => {
+                detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid secret request")
+            }
+            BodyError::Unencodable => {
+                detail(StatusCode::BAD_REQUEST, "Secret text must be valid Unicode")
+            }
+        })
+    })
+}
+
 pub(crate) async fn save(
     State(state): State<Arc<RuntimeState>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    let parsed = if declares_json(&headers) {
-        parse_save(&body)
-    } else {
-        Err(BodyError::Invalid)
-    };
-    let request = match parsed {
+    let request = match read_save(&headers, &body) {
         Ok(request) => request,
-        Err(BodyError::Unreadable) => {
-            return detail(
-                StatusCode::BAD_REQUEST,
-                "There was an error parsing the body",
-            );
-        }
-        Err(BodyError::Invalid) => {
-            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid secret request");
-        }
-        Err(BodyError::Unencodable) => {
-            return detail(StatusCode::BAD_REQUEST, "Secret text must be valid Unicode");
-        }
+        Err(refusal) => return *refusal,
     };
     let pool = match state.hub() {
         Ok(pool) => pool,
@@ -165,6 +174,11 @@ pub(crate) async fn save(
     let saved = pool
         .transaction(None, async |tx| set_named(tx, &store, &request).await)
         .await;
+    saved_response(saved)
+}
+
+/// The answer to a save that ran.
+fn saved_response(saved: Result<Value, ConfigWriteError>) -> Response<Body> {
     match saved {
         Ok(secret) => json_response(StatusCode::OK, json!({"ok": true, "secret": secret})),
         // Python's `ValueError`s.
@@ -278,6 +292,196 @@ enum Deletion {
     Deleted,
     Referenced,
     Missing,
+}
+
+/// Whether the request is a `DELETE` of one secret.
+pub(crate) fn is_deletion(parts: &Parts) -> bool {
+    parts.method == Method::DELETE && parts.uri.path().starts_with(NAME_PREFIX)
+}
+
+/// Checks Python's `status` to a deletion against the state it left (5.2.4). A 200 needs no
+/// global row with the normalized name, a 409 needs the row and a reference to it, and a 404
+/// needs no row. Any other status, or a state that cannot be read, is not checked.
+pub(crate) async fn check_deleted(
+    state: &RuntimeState,
+    uri: &Uri,
+    status: StatusCode,
+) -> ProxiedCheck {
+    if ![StatusCode::OK, StatusCode::CONFLICT, StatusCode::NOT_FOUND].contains(&status) {
+        return ProxiedCheck::Skipped;
+    }
+    let name = normalize_secret_name(&addressed(uri));
+    let Ok(pool) = state.hub() else {
+        return ProxiedCheck::Skipped;
+    };
+    let observed = pool
+        .transaction(None, async |tx| {
+            let stored = tx
+                .query_opt(&format!("{SELECT_GLOBAL} AND name = $1"), &[&name])
+                .await?
+                .is_some();
+            let referenced = stored
+                && status == StatusCode::CONFLICT
+                && secret_write::find_persisted_secret_references(tx)
+                    .await?
+                    .contains(&name);
+            Ok::<_, ConfigWriteError>((stored, referenced))
+        })
+        .await;
+    let Ok((stored, referenced)) = observed else {
+        return ProxiedCheck::Skipped;
+    };
+    let consistent = match status {
+        StatusCode::OK | StatusCode::NOT_FOUND => !stored,
+        _ => stored && referenced,
+    };
+    match (consistent, status) {
+        (true, _) => ProxiedCheck::Verified,
+        (false, StatusCode::OK) => ProxiedCheck::Mismatch("/ok".into()),
+        (false, _) => ProxiedCheck::Mismatch("/detail".into()),
+    }
+}
+
+pub(crate) fn is_save(parts: &Parts) -> bool {
+    parts.method == Method::POST && parts.uri.path() == SECRETS
+}
+
+fn mismatch(pointer: &str) -> ProxiedCheck {
+    ProxiedCheck::Mismatch(pointer.to_owned())
+}
+
+/// Checks Python's answer to a save: a 200 against the stored secret, a 400 or 422 against
+/// native's answer to the same request. Any other status is not checked.
+pub(crate) async fn check_saved(
+    state: &RuntimeState,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    match status {
+        StatusCode::OK => check_stored(state, parts, request, response).await,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+            check_refused(state, parts, request, status, response).await
+        }
+        _ => ProxiedCheck::Skipped,
+    }
+}
+
+/// The global row of the normalized name must exist under the body's `secret.id` and hold
+/// the request's value. Both are read in one snapshot. A failed read is not checked.
+async fn check_stored(
+    state: &RuntimeState,
+    parts: &Parts,
+    request: &[u8],
+    response: &[u8],
+) -> ProxiedCheck {
+    let Ok(request) = read_save(&parts.headers, request) else {
+        return mismatch("/secret");
+    };
+    let answered = serde_json::from_slice::<Value>(response).ok();
+    let Some(id) = answered
+        .as_ref()
+        .and_then(|body| body.pointer("/secret/id"))
+        .and_then(Value::as_str)
+    else {
+        return mismatch("/secret");
+    };
+    let Ok(pool) = state.hub() else {
+        return ProxiedCheck::Skipped;
+    };
+    let store = SecretStore::new(pool.clone(), state.home.clone());
+    match store.preload().await {
+        Ok(true) => {}
+        // A hub with no key material stores no secret.
+        Ok(false) => return mismatch("/secret"),
+        Err(_) => return ProxiedCheck::Skipped,
+    }
+    let name = normalize_secret_name(&request.name);
+    let observed = pool
+        .read_snapshot(async |tx| {
+            let Some(row) = tx
+                .query_opt(&format!("{SELECT_GLOBAL} AND name = $1"), &[&name])
+                .await?
+            else {
+                return Ok(None);
+            };
+            let stored_id: String = row.try_get(0).map_err(TransactionError::from)?;
+            let value = secret_write::get(tx, &store, &name).await?;
+            Ok::<_, SecretWriteError>(Some((stored_id, value)))
+        })
+        .await;
+    match observed {
+        Ok(Some((stored_id, Some(value)))) if stored_id == id && value == request.value => {
+            ProxiedCheck::Verified
+        }
+        Ok(_) => mismatch("/secret"),
+        Err(_) => ProxiedCheck::Skipped,
+    }
+}
+
+/// A replayed save's answer, carried out of its transaction as the error, so that the
+/// transaction always rolls back.
+enum Replay {
+    Answered(Result<Value, ConfigWriteError>),
+    Failed,
+}
+
+impl From<TransactionError> for Replay {
+    fn from(_: TransactionError) -> Self {
+        Self::Failed
+    }
+}
+
+/// Native must answer the same request with the same status and body. Python's refused
+/// save rolled back, so native's replay sees the state Python saw.
+async fn check_refused(
+    state: &RuntimeState,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    let native = match read_save(&parts.headers, request) {
+        Err(refusal) => *refusal,
+        Ok(request) => match replay(state, &request).await {
+            Some(answer) => answer,
+            None => return ProxiedCheck::Skipped,
+        },
+    };
+    if native.status() != status {
+        return mismatch("/detail");
+    }
+    let Ok(body) = to_bytes(native.into_body(), usize::MAX).await else {
+        return ProxiedCheck::Skipped;
+    };
+    match (
+        serde_json::from_slice::<Value>(&body),
+        serde_json::from_slice::<Value>(response),
+    ) {
+        (Ok(native), Ok(proxied)) if native == proxied => ProxiedCheck::Verified,
+        _ => mismatch("/detail"),
+    }
+}
+
+/// Runs the save in a transaction that always rolls back, so nothing it writes is kept and
+/// its notification is never sent. It runs only on a hub that already holds key material,
+/// so it creates none, neither in the hub nor in the home.
+async fn replay(state: &RuntimeState, request: &SaveRequest) -> Option<Response<Body>> {
+    let pool = state.hub().ok()?;
+    let store = SecretStore::new(pool.clone(), state.home.clone());
+    if !store.preload().await.ok()? {
+        return None;
+    }
+    let replayed = pool
+        .transaction(None, async |tx| {
+            Err::<(), _>(Replay::Answered(set_named(tx, &store, request).await))
+        })
+        .await;
+    match replayed {
+        Err(Replay::Answered(saved)) => Some(saved_response(saved)),
+        Err(Replay::Failed) | Ok(()) => None,
+    }
 }
 
 pub(crate) async fn delete(State(state): State<Arc<RuntimeState>>, uri: Uri) -> Response<Body> {

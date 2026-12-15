@@ -471,7 +471,10 @@ pub fn merge_start(start: HookResponse, original: HookResponse) -> HookResponse 
 /// trimmed and without its leading minus signs, it is all ASCII digits. A value Python would
 /// parse but i64 cannot hold, or would fail to parse at all, is none.
 pub fn execution_num(input: &Value) -> Option<i64> {
-    let input = input.as_object()?;
+    execution_num_from_fields(input.as_object()?)
+}
+
+pub(crate) fn execution_num_from_fields(input: &Map<String, Value>) -> Option<i64> {
     match input
         .get("execution_num")
         .or_else(|| input.get("executionNum"))?
@@ -491,6 +494,9 @@ pub fn execution_num(input: &Value) -> Option<i64> {
 /// Continuation markers one AGY execution may emit (Python `AGY_FORCE_CONTINUE_LIMIT`).
 pub const FORCE_CONTINUE_LIMIT: u32 = 10;
 
+/// Internal typed-dispatch metadata. Null means a budget was required but unconfirmed.
+pub(crate) const FORCE_CONTINUE_BUDGET: &str = "_gobby_force_continue_budget";
+
 /// Remove a force-continue marker unless the caller confirms a durable budget slot.
 pub fn strip_unbudgeted_force_continue(
     mut response: Map<String, Value>,
@@ -507,7 +513,8 @@ pub fn strip_unbudgeted_force_continue(
 
 #[cfg(test)]
 mod force_continue_tests {
-    use super::strip_unbudgeted_force_continue;
+    use super::{FORCE_CONTINUE_BUDGET, render_unqueued, strip_unbudgeted_force_continue};
+    use gobby_workflows::event::{HookDecision, HookResponse};
     use serde_json::{Map, Value, json};
 
     fn response() -> Map<String, Value> {
@@ -549,6 +556,37 @@ mod force_continue_tests {
         assert_eq!(
             strip_unbudgeted_force_continue(original.clone(), None),
             original
+        );
+    }
+
+    #[test]
+    fn typed_dispatch_force_continue_uses_only_a_confirmed_budget() {
+        let mut typed_response = HookResponse {
+            decision: HookDecision::Block,
+            reason: Some("Review incomplete.".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_unqueued("PostInvocation", &typed_response).unwrap(),
+            response()
+        );
+
+        typed_response
+            .metadata
+            .insert(FORCE_CONTINUE_BUDGET.into(), Value::Null);
+        let mut expected = response();
+        expected.remove("terminationBehavior");
+        assert_eq!(
+            render_unqueued("PostInvocation", &typed_response).unwrap(),
+            expected
+        );
+
+        typed_response
+            .metadata
+            .insert(FORCE_CONTINUE_BUDGET.into(), json!(1));
+        assert_eq!(
+            render_unqueued("PostInvocation", &typed_response).unwrap(),
+            response()
         );
     }
 }

@@ -119,7 +119,7 @@ pub trait PassRunner: Send {
         Box::pin(async { Ok(None) })
     }
 
-    /// Hear of an agent or step refusal, with the event data and variables it was made on.
+    /// Hear of an agent, step or proxy refusal, with the event data and variables it was made on.
     fn refused(
         &mut self,
         _rule_name: &'static str,
@@ -338,6 +338,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
     async fn admitted(&self, input: DriverInput<'_>) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
+            supports_model_context: _,
             session_id,
             project,
             checkout_origin,

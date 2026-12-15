@@ -803,7 +803,7 @@ fn database_contract() -> anyhow::Result<()> {
     assert_eq!(
         git(&project, &["status", "--porcelain"])?,
         dirty_status,
-        "evidence freshness must not mutate source bytes"
+        "neither evidence nor the explicit gcode index may mutate source bytes"
     );
 
     let unavailable = gobby_core::grant::DirectConnections::postgres(

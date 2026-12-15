@@ -166,6 +166,7 @@ pub fn input<'a>(
 ) -> DriverInput<'a> {
     DriverInput {
         event,
+        supports_model_context: false,
         session_id,
         project: PassProject::GlobalOnly,
         checkout_origin: EpochScope::Local,

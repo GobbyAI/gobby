@@ -60,7 +60,7 @@ impl ActiveServices {
         native_routes: &NativeRoutes,
         fence: Option<WriteFence>,
     ) -> Result<Self> {
-        let mode = terminals.select(crate::front_door::routes::terminal_route(
+        let mode = terminals.select(crate::front_door::routes::terminal_host_route(
             &bootstrap.front_door.routes,
         ))?;
         let (retention_stop, retention_shutdown) = watch::channel(false);

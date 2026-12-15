@@ -11,20 +11,22 @@ use gobby_sessions::variables::{StepInstanceMutation, effective_agent_role, hold
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::condition::HelperError;
+use crate::condition::helpers::sessions::{HelperQueries, Reads};
+use crate::condition::helpers::{self, call_session_helper, call_task_helper};
 use crate::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, InvalidDefinition, MessageRecord,
-    QueryFuture, SessionQueries, SessionRecord, SessionRole,
+    QueryFuture, SessionQueries, SessionRecord, SessionRole, TaskQueries,
 };
+use crate::condition::{Args, HelperError, HelperFuture};
 
 use super::agent_tools::{self, AuthorityQueries};
 use super::definition_binding::unresolved_definition;
-use super::driver::DriverError;
+use super::driver::{DriverError, PassProject};
 use super::lifecycle::{
     EnforcementDenial, EnforcementInput, StepVerdict, ToolEnforcement, read_error,
 };
 use super::native_driver::DefinitionReads;
-use super::pass::{CheckoutHelpers, HelperHost};
+use super::pass::{CheckoutHelpers, HelperContext, HelperHost};
 use super::step_audit::{audit_rows, write};
 use super::step_reads::{active_step, bound_task, counted_run, task_id};
 use super::step_tools::{BoundTask, StepOutcome, StepQueries, check};
@@ -48,6 +50,23 @@ pub trait RunTermination: Send + Sync {
     fn fail<'a>(&'a self, run_id: &'a str, error: &'a str) -> BoxFut<'a, Result<(), DriverError>>;
 }
 
+/// Builds the session reads that a handler's `when` calls, in the step check's transaction and
+/// for its verified project.
+pub type SessionHelperReads = Arc<
+    dyn for<'t> Fn(&'t Transaction<'_>, Uuid) -> Box<dyn HelperQueries + Send + 't> + Send + Sync,
+>;
+
+/// Builds the task reads that a handler's `when` calls, in the step check's transaction and for
+/// its verified project.
+pub type TaskHelperReads = Arc<
+    dyn for<'t> Fn(&'t Transaction<'_>, Uuid) -> Box<dyn TaskQueries + Send + 't> + Send + Sync,
+>;
+
+struct HelperReads {
+    sessions: SessionHelperReads,
+    tasks: TaskHelperReads,
+}
+
 /// Checks tool calls against the session's stored step, and stores what each check leaves.
 pub struct HubToolEnforcement {
     pool: Arc<Pool>,
@@ -55,6 +74,71 @@ pub struct HubToolEnforcement {
     registrations: Arc<dyn ToolRegistrations>,
     definitions: DefinitionReads,
     runs: Arc<dyn RunTermination>,
+    helper_reads: Option<HelperReads>,
+}
+
+/// The host a handler's `when` sees once the caller supplies helper reads. Session and task
+/// helpers, and task references, answer from reads built in the check's transaction for the
+/// verified project (`_build_allowed_funcs` gives Python's handlers the task and session
+/// managers). Without a project they are unavailable, and no read is built. They never reach the
+/// caller's host, which answers every other name.
+struct ReadingHost<'a, 't> {
+    host: &'a dyn HelperHost,
+    reads: &'a HelperReads,
+    txn: &'a Transaction<'t>,
+    project: PassProject,
+}
+
+impl ReadingHost<'_, '_> {
+    fn project(&self) -> Result<Uuid, HelperError> {
+        match self.project {
+            PassProject::Project(id) => Ok(id),
+            PassProject::GlobalOnly => Err(HelperError::UnavailableReader),
+        }
+    }
+}
+
+fn is_read_helper(name: &str) -> bool {
+    helpers::is_session_helper(name) || helpers::is_task_helper(name)
+}
+
+impl HelperHost for ReadingHost<'_, '_> {
+    fn has_function(&self, name: &str) -> bool {
+        is_read_helper(name) || self.host.has_function(name)
+    }
+
+    fn task_id<'a>(&'a self, reference: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let mut tasks = (self.reads.tasks)(self.txn, self.project()?);
+            tasks.task_id(reference).await
+        })
+    }
+
+    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
+        self.host.rule_now()
+    }
+
+    fn call<'a>(
+        &'a self,
+        context: HelperContext<'a>,
+        name: &'a str,
+        args: Args,
+    ) -> HelperFuture<'a> {
+        if !is_read_helper(name) {
+            return self.host.call(context, name, args);
+        }
+        Box::pin(async move {
+            let project = self.project()?;
+            let answer = if helpers::is_session_helper(name) {
+                let mut queries = (self.reads.sessions)(self.txn, project);
+                call_session_helper(&mut Reads::new(&mut *queries), name, &args).await
+            } else {
+                let mut queries = (self.reads.tasks)(self.txn, project);
+                call_task_helper(&mut *queries, name, &args).await
+            };
+            answer.unwrap_or(Err(HelperError::Exception))
+        })
+    }
 }
 
 /// A run that its third identical refusal ends, and the error it fails with.
@@ -135,7 +219,21 @@ impl HubToolEnforcement {
             registrations,
             definitions,
             runs,
+            helper_reads: None,
         }
+    }
+
+    /// The reads behind the session and task helpers that a handler's `when` calls. Each call
+    /// builds its reader in the check's transaction for the verified project, and a check with no
+    /// project builds none. As in Python, they see what the check has not committed, the rewind
+    /// of a lost binding included, and take no other connection.
+    pub fn with_helper_reads(
+        mut self,
+        sessions: SessionHelperReads,
+        tasks: TaskHelperReads,
+    ) -> Self {
+        self.helper_reads = Some(HelperReads { sessions, tasks });
+        self
     }
 
     /// Called once the refusal's transaction has committed. A run that cannot be ended is logged,
@@ -170,7 +268,20 @@ impl HubToolEnforcement {
             enforcement: self,
             txn: Some(txn),
         };
-        let mut outcome = check(&mut reads, &*self.host, checkout, input, &step).await?;
+        let reading;
+        let host: &dyn HelperHost = match &self.helper_reads {
+            Some(helper_reads) => {
+                reading = ReadingHost {
+                    host: &*self.host,
+                    reads: helper_reads,
+                    txn,
+                    project: input.project,
+                };
+                &reading
+            }
+            None => &*self.host,
+        };
+        let mut outcome = check(&mut reads, host, checkout, input, &step).await?;
 
         let mut variables = step.variables.clone();
         let mut changes = Map::new();

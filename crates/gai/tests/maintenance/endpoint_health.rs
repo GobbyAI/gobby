@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gobby_ai::providers::endpoint_health::{EndpointHealth, HealthTarget, ProbeSuccess};
+use gobby_ai::providers::endpoint_health::{
+    EndpointHealth, HealthTarget, ProbeOutcome, ProbeRefusal, ProbeSuccess,
+};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -13,7 +15,7 @@ use tokio::time::{advance, sleep, timeout};
 
 struct ProbeCall {
     target: HealthTarget,
-    answer: oneshot::Sender<ProbeSuccess>,
+    answer: oneshot::Sender<ProbeOutcome>,
 }
 
 impl ProbeCall {
@@ -22,13 +24,19 @@ impl ProbeCall {
     }
 
     fn succeed_with(self, model_count: usize) {
+        let success = ProbeSuccess {
+            served_model: self.target.model,
+            model_count,
+        };
         assert!(
-            self.answer
-                .send(ProbeSuccess {
-                    served_model: self.target.model,
-                    model_count,
-                })
-                .is_ok(),
+            self.answer.send(ProbeOutcome::Healthy(success)).is_ok(),
+            "active synthetic probe"
+        );
+    }
+
+    fn refuse(self, refusal: ProbeRefusal) {
+        assert!(
+            self.answer.send(ProbeOutcome::Refused(refusal)).is_ok(),
             "active synthetic probe"
         );
     }
@@ -36,7 +44,7 @@ impl ProbeCall {
 
 fn held_probe(
     calls: mpsc::UnboundedSender<ProbeCall>,
-) -> impl Fn(HealthTarget) -> BoxFut<'static, Option<ProbeSuccess>> {
+) -> impl Fn(HealthTarget) -> BoxFut<'static, Option<ProbeOutcome>> {
     move |target| {
         let (answer, response) = oneshot::channel();
         assert!(calls.send(ProbeCall { target, answer }).is_ok());
@@ -299,6 +307,59 @@ async fn endpoint_health_strips_url_and_uses_fixed_probe_reasons() {
     drop(hung);
 }
 
+#[tokio::test(start_paused = true)]
+async fn endpoint_health_publishes_fixed_reasons_for_refused_probes() {
+    let targets = vec![
+        target("auto-refused", "http://127.0.0.1:8007/v1"),
+        target("absent", "http://127.0.0.1:8008/v1"),
+        target("served", "http://127.0.0.1:8009/v1"),
+    ];
+    let (_changes, config_rx) = watch::channel(Some(targets));
+    let (probe, mut calls) = mpsc::unbounded_channel();
+    let health = EndpointHealth::start(config_rx, held_probe(probe));
+    let mut started = BTreeMap::new();
+    for _ in 0..3 {
+        let call = next_call(&mut calls).await;
+        started.insert(call.target.name.clone(), call);
+    }
+    started
+        .remove("auto-refused")
+        .expect("auto-refused probe started")
+        .refuse(ProbeRefusal::VllmAutoSelection);
+    started
+        .remove("absent")
+        .expect("absent probe started")
+        .refuse(ProbeRefusal::VllmModelNotServed);
+    started
+        .remove("served")
+        .expect("served probe started")
+        .succeed();
+    sleep(Duration::from_millis(1)).await;
+    let settled = json!(health.snapshot());
+    assert_eq!(
+        settled,
+        json!([
+            public_row(
+                "auto-refused",
+                Some("http://127.0.0.1:8007/v1"),
+                unhealthy("vLLM auto selection requires exactly one served model"),
+            ),
+            public_row(
+                "absent",
+                Some("http://127.0.0.1:8008/v1"),
+                unhealthy("vLLM endpoint does not serve the configured model"),
+            ),
+            public_row(
+                "served",
+                Some("http://127.0.0.1:8009/v1"),
+                healthy("served", 1)
+            ),
+        ]),
+        "each refusal publishes its own fixed reason beside a healthy control"
+    );
+    health.stop().await;
+}
+
 /// Records, synchronously, that the probe future holding it was destroyed.
 struct Teardown(Arc<AtomicBool>);
 
@@ -315,7 +376,7 @@ async fn endpoint_health_stop_joins_in_flight_probe() {
     let (recorder, mut calls) = mpsc::unbounded_channel();
     let probe = {
         let torn_down = Arc::clone(&torn_down);
-        move |target: HealthTarget| -> BoxFut<'static, Option<ProbeSuccess>> {
+        move |target: HealthTarget| -> BoxFut<'static, Option<ProbeOutcome>> {
             let (answer, response) = oneshot::channel();
             assert!(recorder.send(ProbeCall { target, answer }).is_ok());
             let torn_down = Arc::clone(&torn_down);
@@ -345,10 +406,10 @@ async fn endpoint_health_stop_joins_in_flight_probe() {
     );
     assert!(
         held.answer
-            .send(ProbeSuccess {
+            .send(ProbeOutcome::Healthy(ProbeSuccess {
                 served_model: "held-model".into(),
                 model_count: 1,
-            })
+            }))
             .is_err(),
         "a stopped probe cannot publish"
     );
