@@ -404,17 +404,20 @@ fn assert_recorded_text(name: &str) -> Result<()> {
 
 #[test]
 fn the_task_card_keeps_pythons_key_order() -> Result<()> {
-    assert_recorded_text("tasks_mcp_get_task_ok")
+    assert_recorded_text("tasks_mcp_get_task_ok")?;
+    Ok(())
 }
 
 #[test]
 fn the_ready_list_keeps_pythons_key_order() -> Result<()> {
-    assert_recorded_text("tasks_mcp_list_ready_tasks_ok")
+    assert_recorded_text("tasks_mcp_list_ready_tasks_ok")?;
+    Ok(())
 }
 
 #[test]
 fn the_search_page_keeps_pythons_key_order() -> Result<()> {
-    assert_recorded_text("tasks_mcp_search_tasks_ok")
+    assert_recorded_text("tasks_mcp_search_tasks_ok")?;
+    Ok(())
 }
 
 #[test]
@@ -606,7 +609,8 @@ fn list_attestations_matches_recorded_history() -> Result<()> {
     replay_list_attestations(seeded!(
         "tasks_mcp_list_attestations_ok",
         "c5ea7dd0-e6c4-5a8a-b779-cd2924f6f2f1"
-    ))
+    ))?;
+    Ok(())
 }
 
 #[test]
@@ -614,7 +618,8 @@ fn list_attestations_matches_recorded_not_found() -> Result<()> {
     replay_list_attestations(unseeded!(
         "tasks_mcp_list_attestations_not_found",
         "6875b1d1-b09d-5223-a6ab-a6bec7ea7bcd"
-    ))
+    ))?;
+    Ok(())
 }
 
 #[test]
@@ -953,4 +958,115 @@ fn tasks_compact_14000_byte_boundary() {
         let page = compact_page(rows, offset, ref_errors, total);
         assert_eq!(squeeze(&page), vector["page"], "{name}");
     }
+}
+
+#[test]
+fn discovered_task_links_require_task_bound_delegation_for_other_sessions() -> Result<()> {
+    use gobby_tasks::mcp::claim_candidate_fragments;
+
+    with_database_url(async |url, client| {
+        let project = "d4000000-0000-4000-8000-000000000001";
+        let parent = "d4000000-0000-4000-8000-000000000002";
+        let child = "d4000000-0000-4000-8000-000000000003";
+        let unrelated = "d4000000-0000-4000-8000-000000000004";
+        let task = "d4000000-0000-4000-8000-000000000005";
+        let other_task = "d4000000-0000-4000-8000-000000000006";
+        seed_machine(&client).await?;
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'link-fixture')",
+                &[&project],
+            )
+            .await?;
+        for (id, seq) in [(parent, 1), (child, 2), (unrelated, 3)] {
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num)
+                     VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', $4)",
+                    &[&id, &MACHINE, &project, &seq],
+                )
+                .await?;
+        }
+        for (id, seq) in [(task, 1), (other_task, 2)] {
+            client
+                .execute(
+                    "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+                     VALUES ($1::text::uuid, $2::text::uuid, 'link fixture', $3, $4::text::uuid)",
+                    &[&id, &project, &seq, &unrelated],
+                )
+                .await?;
+        }
+        let run: String = client
+            .query_one(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                         provider, status, prompt, task_id)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3::text::uuid,
+                         'codex', 'running', 'fixture', $4::text::uuid) RETURNING id::text",
+                &[&MACHINE, &parent, &child, &task],
+            )
+            .await?
+            .get(0);
+        let registry = registry(claim_candidate_fragments(pool(&url)?))?;
+        let call = |caller: &str, target: Option<&str>, task_ref: &str| {
+            let context = ToolContext {
+                session_id: Some(caller.to_owned()),
+                project_id: Some(project.to_owned()),
+                caller: Some(ToolCaller::Session {
+                    session_id: caller.to_owned(),
+                    project_id: project.to_owned(),
+                    user_id: None,
+                }),
+                ..Default::default()
+            };
+            let mut args = json!({"task_id": task_ref, "action": "discovered"});
+            if let Some(target) = target {
+                args["session_id"] = json!(target);
+            }
+            registry.call(TASKS, "link_task_to_session", context, args)
+        };
+        assert_eq!(call(parent, None, "#1").await?, json!({}));
+        assert_eq!(call(parent, Some("#2"), "#1").await?, json!({}));
+        assert_eq!(call(child, Some(parent), "#1").await?, json!({}));
+        for (target, task_ref) in [(unrelated, "#1"), (child, "#2")] {
+            let refused = call(parent, Some(target), task_ref).await?;
+            assert_eq!(refused["error_code"], "TASK_CLAIM_CONFLICT", "{refused}");
+            assert_eq!(refused["target_session"], target);
+        }
+        client
+            .execute(
+                "UPDATE agent_runs SET status = 'failed' WHERE id::text = $1",
+                &[&run],
+            )
+            .await?;
+        let inactive = call(parent, Some(child), "#1").await?;
+        assert_eq!(inactive["error_code"], "TASK_CLAIM_CONFLICT", "{inactive}");
+        assert_eq!(inactive["target_session"], child);
+
+        let links: Vec<(String, String)> = client
+            .query(
+                "SELECT task_id::text, session_id::text FROM session_tasks
+                 WHERE action = 'discovered' ORDER BY task_id, session_id",
+                &[],
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (task.to_owned(), parent.to_owned()),
+                (task.to_owned(), child.to_owned()),
+            ]
+        );
+        let owner: String = client
+            .query_one(
+                "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1::text::uuid",
+                &[&task],
+            )
+            .await?
+            .get(0);
+        assert_eq!(owner, unrelated);
+        Ok(())
+    })
 }

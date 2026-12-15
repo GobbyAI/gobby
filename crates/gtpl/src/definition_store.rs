@@ -466,6 +466,10 @@ pub(crate) async fn create_only(
         if widening {
             return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
         }
+        // Share Python's transaction guard before looking up or locking the live row.
+        let key = format!("agent_definitions:name:{name}");
+        txn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+            .await?;
         // `_find_live` (`agents.py:164-175`).
         let existing = txn
             .query_opt(

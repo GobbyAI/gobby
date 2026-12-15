@@ -95,7 +95,7 @@ impl SecretSource for NoSecrets {
 
 #[derive(Default)]
 struct Generator {
-    replies: Mutex<VecDeque<Value>>,
+    replies: Mutex<VecDeque<Result<String, TransportError>>>,
     requests: Mutex<Vec<Value>>,
     gate: Option<Arc<GenerationGate>>,
 }
@@ -120,16 +120,16 @@ impl AiHost for Generator {
                 gate.entered.notify_one();
                 gate.release.notified().await;
             }
-            let body = self
+            let content = self
                 .replies
                 .lock()
                 .expect("generation replies")
                 .pop_front()
-                .expect("unexpected generation call");
+                .expect("unexpected generation call")?;
             Ok(HostResponse {
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
-                body: json!({"choices": [{"message": {"content": body.to_string()}}]})
+                body: json!({"choices": [{"message": {"content": content}}]})
                     .to_string()
                     .into(),
             })
@@ -346,7 +346,12 @@ impl Fixture {
             .query("RETURN 1 AS value", None)
             .expect("initialize private graph");
         let generator = Arc::new(Generator {
-            replies: Mutex::new(replies.into_iter().collect()),
+            replies: Mutex::new(
+                replies
+                    .into_iter()
+                    .map(|reply| Ok(reply.to_string()))
+                    .collect(),
+            ),
             gate,
             ..Generator::default()
         });
@@ -892,6 +897,120 @@ async fn graph_densify_reads_stored_embedding_weights() {
     ).expect("read weighted co-occurrence");
     assert_eq!(weights[0]["support"], 1);
     assert!((weights[0]["weight"].as_f64().expect("co-occurrence weight") - 0.6).abs() < 1e-6);
+}
+
+const NON_ACTIONABLE_REPLY: &str = "I’m ready to extract named entities from content you provide.";
+const MALFORMED_REPLY: &str = "{invalid synthetic model response";
+
+async fn assert_exhaustion_status<const N: usize>(
+    replies: [Result<&str, TransportError>; N],
+    expected_outcome: &str,
+    expected_row: (bool, &str, i32),
+) {
+    let mut fixture = Fixture::new([], None, None).await;
+    fixture.seed(&cases(), false).await;
+    fixture
+        .generator
+        .replies
+        .lock()
+        .expect("generation replies")
+        .extend(replies.map(|reply| reply.map(str::to_owned)));
+    if N == 1 {
+        let mut epoch = fixture.context.config_epoch();
+        Arc::make_mut(&mut epoch.active_values).insert(
+            "memory.kg.candidates".to_owned(),
+            json!(["endpoint:fixture-json/fixture-first"]),
+        );
+        fixture
+            .context
+            .config_publisher()
+            .reload(|| async { Ok::<_, std::convert::Infallible>(epoch) })
+            .await
+            .expect("publish a single generation candidate");
+    }
+
+    let (status, body) = request(
+        &fixture,
+        Method::POST,
+        &format!("{REBUILD}?project_id={PROJECT}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "graph extraction report: {body}");
+    {
+        let calls = fixture.generator.requests.lock().expect("generation calls");
+        assert_eq!(calls.len(), N);
+        assert_eq!(calls[0]["model"], "fixture-first");
+        if N == 2 {
+            assert_eq!(calls[1]["model"], "fixture-next");
+        }
+    }
+
+    assert_eq!(fixture.mentions(), 0);
+    let db = fixture
+        .pool
+        .get()
+        .await
+        .expect("fixture database connection");
+    let row = db
+        .query_one(
+            "SELECT graph_processed, graph_status, graph_attempts FROM memories WHERE id = $1::text::uuid",
+            &[&LIVE],
+        )
+        .await
+        .expect("read durable extraction outcome");
+    assert_eq!(
+        (
+            row.get::<_, bool>(0),
+            row.get::<_, String>(1).as_str(),
+            row.get::<_, i32>(2),
+        ),
+        expected_row,
+        "durable graph status and attempt count: {body}"
+    );
+    assert_eq!(body["status_counts"][expected_outcome], 1, "{body}");
+    assert!(!body.to_string().contains(MALFORMED_REPLY));
+}
+
+#[tokio::test]
+async fn graph_exhaustion_non_actionable_completes_without_attempt() {
+    assert_exhaustion_status(
+        [Ok(NON_ACTIONABLE_REPLY)],
+        "noop_no_entities",
+        (true, "completed", 0),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn graph_exhaustion_malformed_consumes_attempt() {
+    assert_exhaustion_status(
+        [Ok(MALFORMED_REPLY)],
+        "deterministic_failure",
+        (false, "pending", 1),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn graph_exhaustion_aggregate_consumes_attempt_even_when_last_is_non_actionable() {
+    assert_exhaustion_status(
+        [Ok(MALFORMED_REPLY), Ok(NON_ACTIONABLE_REPLY)],
+        "deterministic_failure",
+        (false, "pending", 1),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn graph_exhaustion_transport_keeps_pending_without_attempt() {
+    assert_exhaustion_status(
+        [Err(TransportError::Connect(
+            "synthetic connect failure".into(),
+        ))],
+        "retryable_failure",
+        (false, "pending", 0),
+    )
+    .await;
 }
 
 #[tokio::test]

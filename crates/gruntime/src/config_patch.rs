@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, FromRequest, Request as HttpRequest, State};
@@ -16,6 +17,7 @@ use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_core::route_family::ProxiedCheck;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::time::{sleep, timeout};
 
 use crate::config::{active_state, json_response};
 use crate::config_documents::dynamic_segment_follows;
@@ -437,6 +439,13 @@ async fn compare_receipt(
     })
 }
 
+const CONFIG_WRITE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+enum PublicationReadError {
+    Pending,
+    Unavailable,
+}
+
 pub(crate) async fn committed_response(
     state: &RuntimeState,
     context: Option<&FamilyContext>,
@@ -450,41 +459,49 @@ pub(crate) async fn committed_response(
         let publisher = context.config_publisher();
         let token = deployment_token(&state.home);
         let revision = committed.revision;
-        let pending_keys = &mut pending;
-        let failed_keys = &mut failed;
-        let result: Result<_, Box<dyn std::error::Error + Send + Sync>> = publisher
-            .reload(move || async move {
-                let active = active_state(pool, &token)
-                    .await?
-                    .filter(|active| active.revision >= revision)
-                    .ok_or_else(|| {
-                        std::io::Error::other("committed configuration is not published")
-                    })?;
-                *pending_keys = active
-                    .document
-                    .pending_restart_keys
-                    .into_iter()
-                    .filter(|key| includes_key(key))
-                    .collect();
-                *failed_keys = active
-                    .document
-                    .failed_live_keys
-                    .into_iter()
-                    .filter(|(key, _)| includes_key(key))
-                    .map(|(key, failure)| {
-                        (
-                            key,
-                            json!({"revision": failure.revision, "subscriber": failure.subscriber}),
-                        )
+        let result = timeout(state.config_write_wait, async {
+            loop {
+                let result = publisher
+                    .reload(|| async {
+                        let active = active_state(pool, &token)
+                            .await
+                            .map_err(|_| PublicationReadError::Unavailable)?
+                            .filter(|active| active.revision >= revision)
+                            .ok_or(PublicationReadError::Pending)?;
+                        pending = active
+                            .document
+                            .pending_restart_keys
+                            .into_iter()
+                            .filter(|key| includes_key(key))
+                            .collect();
+                        failed = active
+                            .document
+                            .failed_live_keys
+                            .into_iter()
+                            .filter(|(key, _)| includes_key(key))
+                            .map(|(key, failure)| {
+                                (
+                                    key,
+                                    json!({"revision": failure.revision, "subscriber": failure.subscriber}),
+                                )
+                            })
+                            .collect();
+                        Ok(ConfigEpoch {
+                            revision: active.revision,
+                            active_values: Arc::new(active.document.active_values),
+                        })
                     })
-                    .collect();
-                Ok(ConfigEpoch {
-                    revision: active.revision,
-                    active_values: Arc::new(active.document.active_values),
-                })
-            })
-            .await;
-        if result.is_ok() {
+                    .await;
+                // Each reload takes a fresh read under the publisher's lock.
+                // Release it between attempts so other readers can publish.
+                match result {
+                    Err(PublicationReadError::Pending) => sleep(CONFIG_WRITE_POLL_INTERVAL).await,
+                    result => return result,
+                }
+            }
+        })
+        .await;
+        if matches!(result, Ok(Ok(_))) {
             status = if !failed.is_empty() {
                 "failed_live"
             } else if !pending.is_empty() {
