@@ -1,12 +1,15 @@
 //! Chat history through the daemon front door and the fixture-only native family.
 
+#[path = "chat_history/replay.rs"]
+mod replay;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
@@ -489,7 +492,11 @@ mod local_attachment_delete {
         Ok(row.get(0))
     }
 
-    async fn check_delete(namespace: AttachmentNamespace, directory: &str) -> Result<()> {
+    async fn check_delete(
+        namespace: AttachmentNamespace,
+        directory: &str,
+        overlapping: bool,
+    ) -> Result<()> {
         let Some(db) = Fixture::open().await? else {
             return Ok(());
         };
@@ -552,10 +559,14 @@ mod local_attachment_delete {
             &bootstrap,
         )
         .await?;
-        assert_eq!(
-            harness.operator(Method::DELETE, DELETE_PATH).await?,
-            (StatusCode::OK, json!({"deleted": 2}))
-        );
+        if overlapping {
+            check_overlapping_delete(&db, &harness).await?;
+        } else {
+            assert_eq!(
+                harness.operator(Method::DELETE, DELETE_PATH).await?,
+                (StatusCode::OK, json!({"deleted": 2}))
+            );
+        }
         assert_eq!(db.count(DELETE_KEY).await?, 0);
         assert_eq!(db.count("corpus-chat-kept").await?, 1);
         assert_eq!(attachment_count(&db).await?, 0, "attachment rows remain");
@@ -571,12 +582,107 @@ mod local_attachment_delete {
 
     #[tokio::test]
     async fn history_delete_removes_rows_and_bytes_in_legacy_layout() -> Result<()> {
-        check_delete(AttachmentNamespace::Legacy, "_personal/attachments").await
+        check_delete(AttachmentNamespace::Legacy, "_personal/attachments", false).await
     }
 
     #[tokio::test]
     async fn history_delete_removes_rows_and_bytes_in_canonical_layout() -> Result<()> {
-        check_delete(AttachmentNamespace::Canonical, "attachments").await
+        check_delete(AttachmentNamespace::Canonical, "attachments", false).await
+    }
+
+    async fn check_overlapping_delete(db: &Fixture, harness: &Harness) -> Result<()> {
+        // Pause the first request between owning the fence and reading the attachment table.
+        db.client
+            .batch_execute(
+                "BEGIN; SET LOCAL stats_fetch_consistency = 'none';
+                 LOCK TABLE chat_attachments IN ACCESS EXCLUSIVE MODE",
+            )
+            .await?;
+        let first = harness.operator(Method::DELETE, DELETE_PATH);
+        tokio::pin!(first);
+        let fence_active = async {
+            loop {
+                let row = db
+                    .client
+                    .query_opt(
+                        "SELECT 1 FROM chat_attachment_cleanup_fences
+                         WHERE scope_kind = 'conversation' AND scope_id = $1 AND state = 'active'",
+                        &[&DELETE_KEY],
+                    )
+                    .await?;
+                if row.is_some() {
+                    return Ok::<(), tokio_postgres::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = timeout(TIMEOUT, fence_active) => result??,
+            result = &mut first => anyhow::bail!("first DELETE completed before cleanup: {result:?}"),
+        }
+
+        let second = harness.operator(Method::DELETE, DELETE_PATH);
+        tokio::pin!(second);
+        let waiting_on_fence = async {
+            loop {
+                let waiting: bool = db
+                    .client
+                    .query_one(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_stat_activity
+                             WHERE datname = current_database()
+                               AND application_name = 'gobby-gdaemon-chat-history-test'
+                               AND wait_event_type = 'Lock'
+                               AND query LIKE '%chat_attachment_cleanup_fences%'
+                               AND query LIKE '%FOR UPDATE%'
+                         )",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if waiting {
+                    return Ok::<(), tokio_postgres::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let early = tokio::select! {
+            result = &mut second => Some(result?),
+            result = timeout(TIMEOUT, waiting_on_fence) => {
+                result.context("second DELETE neither returned nor reached a fence wait")??;
+                None
+            }
+        };
+        db.client.batch_execute("COMMIT").await?;
+
+        let (first, second) = tokio::join!(timeout(TIMEOUT, first), async {
+            match early {
+                Some(result) => Ok(result),
+                None => timeout(TIMEOUT, second).await?,
+            }
+        });
+        let (first_status, first_body) = first??;
+        let (second_status, second_body) = second?;
+        assert_eq!(
+            (first_status, second_status),
+            (StatusCode::OK, StatusCode::OK)
+        );
+        let first_deleted = first_body["deleted"].as_u64().expect("first deleted count");
+        let second_deleted = second_body["deleted"]
+            .as_u64()
+            .expect("second deleted count");
+        assert_eq!(
+            first_deleted + second_deleted,
+            2,
+            "each message is deleted once"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapping_history_deletes_remove_message_linked_attachments() -> Result<()> {
+        check_delete(AttachmentNamespace::Legacy, "_personal/attachments", true).await?;
+        check_delete(AttachmentNamespace::Canonical, "attachments", true).await
     }
 }
 
