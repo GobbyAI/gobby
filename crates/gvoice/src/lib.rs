@@ -12,6 +12,7 @@ use gobby_core::route_family::RouteFamily;
 
 pub mod crane;
 pub mod engine;
+pub mod stt;
 pub mod text;
 
 pub use gobby_core::voice::VoiceError;
