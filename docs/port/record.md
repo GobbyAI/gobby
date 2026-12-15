@@ -7994,6 +7994,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### AI-1C
 
 <!-- gport:kept found:AI-1C -->
+- **Dormant Native endpoint health composition** (AI-1C #25985). The health owner subscribes before sampling the authoritative AI config. It joins the owner on stop, retains pending retirement across cancellation, and refuses superseded activation unless a newer stop has left the family idle and unclaimed. The review verifies atomic publication of the owner and claim under the transition lock because the public seam cannot schedule that interleaving. The private valid-catalog redirect and success controls first ran with the fix because the clean base lacked a public health-row seam. Order 2847 passed 16 integration cases and two private cases. Catch-up merge `e2c6a64d24c5b573c05df10fdf98b053e80eb622` landed at `8876cd28e8bbc7d2f9debebb33d240b63ca2fa26`.
+- **Dormant audit and browser proof limits.** The audit fixture uses `codex`, a provider supported by `src/gobby/providers/capabilities/store.py:337–377`. The Claude and Codex file/env-only locality cases retain separate waivers. Until an effective route producer publishes the local tuple, a local model without context metadata can enter the notice. The reserved model-browser fix removed the failing test's health-only marker assertion because the browser route does not promise that marker.
+- **Before activation.** Python health rows distinguish vLLM auto-selection cardinality from a configured model absent from the catalog (`src/gobby/agents/local_model.py:420–432`, `src/gobby/servers/local_provider_models.py:712–719`, and `src/gobby/servers/generation_endpoint_health.py:94–105`). The separate typed-reason pair must preserve that distinction with fixed diagnostics that omit endpoint and model values. The effect-capable transport requires its own review before activation.
 <!-- gport:end found:AI-1C -->
 
 ### SRC
