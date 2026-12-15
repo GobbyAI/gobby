@@ -530,6 +530,77 @@ fn first_boot_on_empty_hub_applies_finds_personal_and_refuses_no_user() -> Resul
 }
 
 #[test]
+fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let root = FixtureRoot::new(run.url());
+    let registries = [
+        "prompts",
+        "pipeline_definitions",
+        "session_variable_defaults",
+        "detection_manifests",
+        "mcp_server_templates",
+    ];
+    let snapshot = |database: &mut postgres::Client, table: &str| -> Result<Vec<String>> {
+        let rows = database.query(
+            &format!("SELECT jsonb_build_array(t.xmin::text, to_jsonb(t))::text FROM {table} t ORDER BY 1"),
+            &[],
+        )?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    };
+    for table in registries {
+        assert!(snapshot(&mut database, table)?.is_empty(), "fresh {table}");
+    }
+
+    let start = |name| -> Result<Boot> {
+        let mut boot = boot_with(&root, name, &fixture_path(), |command| {
+            command.arg("--publish-embedded-templates");
+        });
+        assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
+        let completed = root.path().join("embedded-publication-complete");
+        let started = Instant::now();
+        while !completed.exists() {
+            assert!(
+                started.elapsed() < BOOT_WAIT && boot.exited().is_none(),
+                "the isolated boot did not finish embedded publication:\n{}",
+                boot.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::fs::remove_file(completed)?;
+        Ok(boot)
+    };
+    let mut first = start("templates-first")?;
+    let mut published = Vec::new();
+    for table in registries {
+        let rows = snapshot(&mut database, table)?;
+        assert!(!rows.is_empty(), "off-tree boot publishes embedded {table}");
+        published.push(rows);
+    }
+    let revisions = snapshot(&mut database, "definition_revisions")?;
+    assert!(first.exited().is_none(), "the first boot is still running");
+    drop(first);
+
+    let mut second = start("templates-second")?;
+    for (table, before) in registries.into_iter().zip(published) {
+        assert_eq!(
+            snapshot(&mut database, table)?,
+            before,
+            "repeat boot rewrites {table}"
+        );
+    }
+    assert_eq!(snapshot(&mut database, "definition_revisions")?, revisions);
+    assert!(
+        second.exited().is_none(),
+        "the second boot is still running"
+    );
+    Ok(())
+}
+
+#[test]
 fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() -> Result<()> {
     let Some(run) = ready_database() else {
         return Ok(());

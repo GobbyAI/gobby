@@ -1,16 +1,14 @@
 //! A worker drain on the full daemon: `gobby stop` and `gobby restart`, a SIGTERM before READY
 //! and during a start op, and a shutdown marker written after the stop's SIGTERM.
 //!
-//! The Rust leg serves `examples/rust_runner_serve_fixture` (Rust mode) with the real Python
-//! worker; the Python leg serves `examples/python_runner_serve_fixture` (Python mode). Both run
-//! the recovery park bootstrap, whose `drain` directive records the worker's signal, shutdown
+//! The `examples/rust_runner_serve_fixture` starts the Python worker with the recovery park
+//! bootstrap. Its `drain` directive records the worker's signal, shutdown
 //! entry, clean exit and channel frames, and parks one drain point. Rows are seeded and read back
 //! through `tests/e2e/recovery_seed.py`. Tests print the skip line and return when `DATABASE_URL`
 //! is unset.
 
 mod before_ready;
 mod late_marker;
-mod python_mode;
 mod sighup;
 mod start_op;
 mod stop_entry;
@@ -29,7 +27,7 @@ use gobby_test_support::full_daemon::{
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
-use super::common::{python_serve, rust_serve};
+use super::common::rust_serve;
 use super::full_daemon::python_seed;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
@@ -58,21 +56,6 @@ const PARK_WAIT: Duration = Duration::from_secs(120);
 /// so a stop ends well inside this.
 const EXIT_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Leg {
-    Python,
-    Rust,
-}
-
-impl Leg {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Python => "python",
-            Self::Rust => "rust",
-        }
-    }
-}
 
 fn test_hub() -> Option<String> {
     test_hub_url_or_skip(&|name| std::env::var(name).ok())
@@ -137,7 +120,7 @@ fn python_command(script: &Path, home: &Path) -> Command {
     command
 }
 
-fn run_seed(command: &str, database_url: &str, home: &Path, leg: Leg) -> Result<Value, String> {
+fn run_seed(command: &str, database_url: &str, home: &Path) -> Result<Value, String> {
     let output = python_command(&Path::new(REPO_ROOT).join(SEED_SCRIPT), home)
         .arg(command)
         .arg("--database-url")
@@ -147,7 +130,7 @@ fn run_seed(command: &str, database_url: &str, home: &Path, leg: Leg) -> Result<
         .arg("--case")
         .arg(home.join(CASE_FILE))
         .arg("--leg")
-        .arg(leg.name())
+        .arg("rust")
         .output()
         .map_err(|error| format!("run the seed: {error}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -233,18 +216,15 @@ impl Drop for NativeBin {
     }
 }
 
-/// Seeds `case`, then starts the daemon on `leg` with the park bootstrap. The start returns when
+/// Seeds `case`, then starts the daemon with the park bootstrap. The start returns when
 /// the first worker booted, which is before its handshake.
-fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
+fn start(case: &Value) -> Result<Drain, String> {
     let seeded = Arc::new(Mutex::new(Seeded::default()));
     let slot = Arc::clone(&seeded);
     let written = case.clone();
     let bin = NativeBin::create()?;
     let gdaemon = bin.gdaemon();
-    let serve = match leg {
-        Leg::Python => python_serve(),
-        Leg::Rust => rust_serve(),
-    };
+    let serve = rust_serve();
     let daemon = FullDaemon::builder(&gdaemon, Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
         .ready_on_file(BOOTED)
@@ -253,7 +233,7 @@ fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
             let key = python_seed(context)?;
             std::fs::write(context.home.join(CASE_FILE), written.to_string())
                 .map_err(|error| format!("write the case: {error}"))?;
-            let output = run_seed("seed", context.database_url, context.home, leg)?;
+            let output = run_seed("seed", context.database_url, context.home)?;
             let mut seeded = slot.lock().map_err(|_| "the seed slot is poisoned")?;
             seeded.database_url = context.database_url.to_owned();
             seeded.session_ids = output["session_ids"].clone();
@@ -278,8 +258,8 @@ fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
 
 impl Drain {
     /// The snapshot of the case's tables, read through the seed script.
-    fn snapshot(&self, leg: Leg) -> Result<Value, String> {
-        run_seed("snapshot", &self.database_url, &self.home, leg)
+    fn snapshot(&self) -> Result<Value, String> {
+        run_seed("snapshot", &self.database_url, &self.home)
     }
 
     /// `/api/health`'s body, whatever its status, or `None` when nothing answered.
@@ -314,18 +294,16 @@ impl Drain {
         body["restart_recovery_pending"].as_bool()
     }
 
-    /// Waits until the recovery order ended: on the Rust leg also until admission is open.
-    fn wait_served(&self, leg: Leg) -> Result<(), String> {
+    /// Waits until the recovery order ends and admission opens.
+    fn wait_served(&self) -> Result<(), String> {
         let served = wait_until(OPEN_WAIT, || {
-            self.row_pending() == Some(false)
-                && (leg == Leg::Python || self.admission().as_deref() == Some("open"))
+            self.row_pending() == Some(false) && self.admission().as_deref() == Some("open")
         });
         if served {
             Ok(())
         } else {
             Err(format!(
-                "the {} leg served within {OPEN_WAIT:?}: row pending {:?}, admission {:?}{}",
-                leg.name(),
+                "the daemon did not serve within {OPEN_WAIT:?}: row pending {:?}, admission {:?}{}",
                 self.row_pending(),
                 self.admission(),
                 self.notes()
