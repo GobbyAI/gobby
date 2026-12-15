@@ -173,8 +173,7 @@ impl Writes {
     }
 
     /// Returns once a connection waits for the mutation lock of definition `id`.
-    async fn lock_waiter(&self, id: &str) {
-        let key = format!("workflow_definition:{id}");
+    async fn lock_waiter(&self, key: &str) {
         let mut poll = tokio::time::interval(Duration::from_millis(20));
         loop {
             poll.tick().await;
@@ -742,12 +741,13 @@ async fn agent_definition_edits_wait_for_the_mutation_lock() {
             .await
             .expect("hold the mutation lock");
         let uri = format!("{}{suffix}", edit(&id));
+        let key = format!("workflow_definition:{id}");
         let request = writes.send(&method, &uri, Some(sent));
         tokio::pin!(request);
         let early = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::select! {
                 answer = &mut request => Some(answer),
-                () = writes.lock_waiter(&id) => None,
+                () = writes.lock_waiter(&key) => None,
             }
         })
         .await
@@ -769,4 +769,42 @@ async fn agent_definition_edits_wait_for_the_mutation_lock() {
     }
     assert_eq!(observed, expected, "edits under the mutation lock");
     common::assert_never_dialed(&writes.dialed, QUIET).await;
+}
+
+#[tokio::test]
+async fn agent_definition_create_waits_for_the_python_name_guard() {
+    let Some(writes) = Writes::open().await else {
+        return;
+    };
+    let name = "synthetic-tpl-ag-name-guard";
+    let key = format!("agent_definitions:name:{name}");
+    let body = json!({"name": name, "prompts": {"agent": "Synthetic agent prompt."}}).to_string();
+    let before = writes.revision().await;
+    writes.client.batch_execute("BEGIN").await.unwrap();
+    writes
+        .client
+        .query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+        .await
+        .expect("hold the Python definition-name guard");
+
+    let request = writes.send(&Method::POST, DEFINITIONS, Some(&body));
+    tokio::pin!(request);
+    let early = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            answer = &mut request => Some(answer),
+            () = writes.lock_waiter(&key) => None,
+        }
+    })
+    .await;
+    writes.client.batch_execute("COMMIT").await.unwrap();
+
+    let early = early.expect("create answers or waits for the definition-name guard");
+    assert!(
+        early.is_none(),
+        "create returned before the name guard was released"
+    );
+    let answer = request.await;
+    assert_eq!(answer.status, 200, "create: {:?}", answer.json());
+    assert_eq!(definition(&answer.json().1)["name"], name);
+    assert_eq!(writes.revision().await, before + 1);
 }
