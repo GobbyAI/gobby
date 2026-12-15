@@ -229,8 +229,25 @@ fn timed_out(run: Uuid, exit: InitExit) -> Selected {
 
 fn exits(runs: &[UninitializedRun]) -> Vec<Selected> {
     runs.iter()
-        .map(|run| (run.id, run.exit.clone(), run.error.clone()))
+        .map(|run| (run.id, run.exit.clone(), aged(run.error.clone())))
         .collect()
+}
+
+/// Seconds a loaded host may add to the age a timeout message names.
+const AGE_SLACK: u32 = 30;
+
+/// A timeout message with its age checked and written as 151s; other text unchanged.
+/// Selection reads the age from the database clock, so load can add seconds to the
+/// seeded 151 but never remove them.
+fn aged(text: String) -> String {
+    const LEAD: &str = "Provider connection timed out: agent never initialized after ";
+    let Some(rest) = text.strip_prefix(LEAD) else {
+        return text;
+    };
+    let (age, tail) = rest.split_once('s').expect("an age in seconds");
+    let age: u32 = age.parse().expect("whole seconds");
+    assert!((151..=151 + AGE_SLACK).contains(&age), "{text}");
+    format!("{LEAD}151s{tail}")
 }
 
 fn ids(runs: &[UninitializedRun]) -> Vec<Uuid> {
@@ -496,7 +513,7 @@ async fn stored(pool: &Pool, run: Uuid) -> Stored {
         .expect("stored run");
     (
         row.get(0),
-        row.get(1),
+        row.get::<_, Option<String>>(1).map(aged),
         row.get(2),
         row.get(3),
         [row.get(4), row.get(5)],
