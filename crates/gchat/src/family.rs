@@ -19,6 +19,7 @@ use gobby_projects::attachments::namespace::AttachmentNamespace;
 use gobby_projects::files_owner::FilesOwner;
 
 use crate::admission::NodeHistoryDelete;
+use crate::cleanup::HistoryDeleteLocks;
 use crate::routes::{self, HistoryPath};
 
 /// Who answers a project-confined browser caller on the history routes. Python keeps
@@ -38,6 +39,7 @@ pub(crate) struct Services {
     pub(crate) confined: ConfinedHistory,
     pub(crate) datastore: Option<DatastoreMode>,
     pub(crate) files_owner: Option<Arc<dyn FilesOwner>>,
+    pub(crate) history_delete_locks: HistoryDeleteLocks,
     /// The attachment root bootstrap.yaml names. Without one a DELETE skips attachment
     /// cleanup, as Python's `get_files_home()` returning `None` does.
     pub(crate) files_home: Option<PathBuf>,
@@ -148,6 +150,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ChatFamily {
                 files_owner: ctx
                     .extension::<Arc<dyn FilesOwner>>()
                     .map(|owner| Arc::clone(owner.as_ref())),
+                history_delete_locks: HistoryDeleteLocks::default(),
                 files_home: read_files_home_view_at(&ctx.home().join("bootstrap.yaml"))
                     .ok()
                     .and_then(|view| view.files_home),

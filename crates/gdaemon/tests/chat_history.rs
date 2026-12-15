@@ -593,10 +593,7 @@ mod local_attachment_delete {
     async fn check_overlapping_delete(db: &Fixture, harness: &Harness) -> Result<()> {
         // Pause the first request between owning the fence and reading the attachment table.
         db.client
-            .batch_execute(
-                "BEGIN; SET LOCAL stats_fetch_consistency = 'none';
-                 LOCK TABLE chat_attachments IN ACCESS EXCLUSIVE MODE",
-            )
+            .batch_execute("BEGIN; LOCK TABLE chat_attachments IN ACCESS EXCLUSIVE MODE")
             .await?;
         let first = harness.operator(Method::DELETE, DELETE_PATH);
         tokio::pin!(first);
@@ -621,67 +618,42 @@ mod local_attachment_delete {
             result = &mut first => anyhow::bail!("first DELETE completed before cleanup: {result:?}"),
         }
 
-        let second = harness.operator(Method::DELETE, DELETE_PATH);
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let mut request = request(Method::DELETE, DELETE_PATH)?;
+        request
+            .extensions_mut()
+            .insert(gobby_chat::HistoryDeleteWaitObserver(Arc::clone(&waiting)));
+        let second = async {
+            harness
+                .call(&[&CHAT], Some(RouteBackend::Native), request)
+                .await
+        };
         tokio::pin!(second);
-        let waiting_on_fence = async {
-            loop {
-                let waiting: bool = db
-                    .client
-                    .query_one(
-                        "SELECT EXISTS (
-                             SELECT 1 FROM pg_stat_activity
-                             WHERE datname = current_database()
-                               AND application_name = 'gobby-gdaemon-chat-history-test'
-                               AND wait_event_type = 'Lock'
-                               AND query LIKE '%chat_attachment_cleanup_fences%'
-                               AND query LIKE '%FOR UPDATE%'
-                         )",
-                        &[],
-                    )
-                    .await?
-                    .get(0);
-                if waiting {
-                    return Ok::<(), tokio_postgres::Error>(());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::select! {
+            result = &mut second => anyhow::bail!("second DELETE returned before the first completed: {result:?}"),
+            result = timeout(TIMEOUT, waiting.notified()) => {
+                result.context("second DELETE did not wait for the first")?;
             }
         };
-        let early = tokio::select! {
-            result = &mut second => Some(result?),
-            result = timeout(TIMEOUT, waiting_on_fence) => {
-                result.context("second DELETE neither returned nor reached a fence wait")??;
-                None
-            }
-        };
+        assert_eq!(db.count(DELETE_KEY).await?, 2);
         db.client.batch_execute("COMMIT").await?;
 
-        let (first, second) = tokio::join!(timeout(TIMEOUT, first), async {
-            match early {
-                Some(result) => Ok(result),
-                None => timeout(TIMEOUT, second).await?,
-            }
-        });
-        let (first_status, first_body) = first??;
-        let (second_status, second_body) = second?;
-        assert_eq!(
-            (first_status, second_status),
-            (StatusCode::OK, StatusCode::OK)
-        );
-        let first_deleted = first_body["deleted"].as_u64().expect("first deleted count");
-        let second_deleted = second_body["deleted"]
-            .as_u64()
-            .expect("second deleted count");
-        assert_eq!(
-            first_deleted + second_deleted,
-            2,
-            "each message is deleted once"
-        );
+        let (first, second) = tokio::join!(timeout(TIMEOUT, first), timeout(TIMEOUT, second));
+        assert_eq!(first??, (StatusCode::OK, json!({"deleted": 2})));
+        assert_eq!(second??, (StatusCode::OK, json!({"deleted": 0})));
+        assert_eq!(harness.python.calls(), 0);
         Ok(())
     }
 
     #[tokio::test]
-    async fn overlapping_history_deletes_remove_message_linked_attachments() -> Result<()> {
-        check_delete(AttachmentNamespace::Legacy, "_personal/attachments", true).await?;
+    async fn overlapping_history_deletes_remove_message_linked_attachments_in_legacy_layout()
+    -> Result<()> {
+        check_delete(AttachmentNamespace::Legacy, "_personal/attachments", true).await
+    }
+
+    #[tokio::test]
+    async fn overlapping_history_deletes_remove_message_linked_attachments_in_canonical_layout()
+    -> Result<()> {
         check_delete(AttachmentNamespace::Canonical, "attachments", true).await
     }
 }
