@@ -42,3 +42,7 @@ path = "tests/records.rs"
 [[test]]
 name = "mem2_reads"
 path = "tests/mem2_reads.rs"
+
+[[test]]
+name = "maintenance"
+path = "tests/maintenance.rs"

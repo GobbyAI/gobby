@@ -1,0 +1,697 @@
+//! Memory maintenance parity against the recorded Python API and isolated stores.
+
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::State,
+    http::{Method, Request, StatusCode},
+    routing::{get, post as route_post, put},
+};
+use gobby_core::{
+    admission::{Admission, Caller},
+    config::EmbeddingConfig,
+    embedding_generation::{
+        CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
+        EmbeddingServingSlot, serving_binding,
+    },
+    family::{
+        ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
+        PublishRefused, config_channel,
+    },
+    postgres::connect_readwrite_without_grant,
+    postgres_pool::{Pool, PoolSettings},
+    schema::{SchemaRunner, schema_identity},
+};
+use gobby_test_support::{
+    database::{RunDatabase, start_migrated_run_database},
+    hub_guard::{check_test_hub, database_url_for_tests},
+};
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle, time::timeout};
+use tower::ServiceExt;
+
+const RECONCILE_DRY: &str =
+    include_str!("../../../tests/contracts/v3/memory_reconcile_dry_run_ok.json");
+const RECONCILE_INVALID: &str =
+    include_str!("../../../tests/contracts/v3/memory_reconcile_dry_run_invalid.json");
+const REINDEX: &str = include_str!("../../../tests/contracts/v3/memory_embeddings_reindex_ok.json");
+const REINDEX_ABSENT: &str =
+    include_str!("../../../tests/contracts/v3/memory_embeddings_reindex_absent_project.json");
+const CROSSREFS: &str =
+    include_str!("../../../tests/contracts/v3/memory_crossrefs_rebuild_reports_processed.json");
+const CROSSREFS_EMPTY: &str =
+    include_str!("../../../tests/contracts/v3/memory_crossrefs_rebuild_ok.json");
+const INVALIDATE: &str = include_str!("../../../tests/contracts/v3/memory_invalidate_ok.json");
+const MCP_CROSSREFS: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_rebuild_crossrefs_ok.json");
+const MCP_CROSSREFS_SEED: &str =
+    include_str!("../../../tests/contracts/v3/seeds/memory_mcp_rebuild_crossrefs_ok.sql");
+const MCP_REINDEX: &str =
+    include_str!("../../../tests/contracts/v3/memory_mcp_reindex_embeddings_ok.json");
+const CROSSREFS_SEED: &str = include_str!(
+    "../../../tests/contracts/v3/seeds/memory_crossrefs_rebuild_reports_processed.sql"
+);
+const LIVE: &str = "9d28e546-58b4-4d6c-a6f9-7233cbb297a2";
+const ORPHAN: &str = "614647b0-c37b-4b42-828f-726b8e4167a7";
+const PROJECT: &str = "84422e6b-44c2-443a-a263-93ad18a93bbd";
+const SECOND_PROJECT: &str = "773304b9-2156-4146-83c2-0479d99b5371";
+const SEED: &str = "
+    INSERT INTO projects (id, name)
+    VALUES ('84422e6b-44c2-443a-a263-93ad18a93bbd', 'Maintenance fixture project');
+    INSERT INTO memories (id, project_id, content, rationale)
+    VALUES ('9d28e546-58b4-4d6c-a6f9-7233cbb297a2', '84422e6b-44c2-443a-a263-93ad18a93bbd',
+            'A live memory awaiting its vector', 'Original rationale');";
+const BUDGET: Duration = Duration::from_secs(20);
+const JOB_STATUS: &str = "/api/memories/graph/rebuild/status";
+
+struct NoPublisher;
+
+impl FramePublisher for NoPublisher {
+    fn publish_frames(&self, _: &Value, _: Vec<String>) -> Result<(), PublishRefused> {
+        Err(PublishRefused)
+    }
+}
+
+async fn database() -> RunDatabase {
+    tokio::task::spawn_blocking(|| {
+        let url = database_url_for_tests().expect("set the isolated test hub URL");
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+            .expect("connect to the isolated test hub");
+        let identity = schema_identity();
+        start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut connection = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut connection, "public")?.apply()?;
+                Ok(())
+            },
+        )
+        .expect("clone migrated database for memory maintenance")
+    })
+    .await
+    .expect("join isolated database fixture")
+}
+
+async fn fixture(db: &RunDatabase, vectors: Option<&Vectors>) -> (Router, FamilyContext) {
+    let pool = Arc::new(
+        Pool::build(
+            db.url(),
+            PoolSettings {
+                max_size: 4,
+                application_name: "gobby-gdaemon-memory-maintenance-test".into(),
+                acquire_timeout: Duration::from_secs(2),
+            },
+        )
+        .expect("build isolated memory pool"),
+    );
+    let mut extensions = Extensions::new();
+    let mut epoch = ConfigEpoch::unpublished();
+    if let Some(vectors) = vectors {
+        let snapshot = EmbeddingGenerationSnapshot::read(&pool)
+            .await
+            .expect("read isolated generation");
+        let api_base = format!("{}/v1", vectors.base);
+        let settings = json!({
+            "databases.qdrant.url": vectors.base,
+            "databases.falkordb.graph_search": false,
+            "ai.embeddings.api_base": api_base,
+            "ai.embeddings.model": "fixture-model",
+            "ai.embeddings.dim": 3,
+        });
+        epoch = ConfigEpoch {
+            revision: snapshot.revision,
+            active_values: Arc::new(settings.as_object().expect("fixture values").clone()),
+        };
+        let binding = serving_binding(
+            &snapshot,
+            CapturedEmbeddingConfig {
+                config: EmbeddingConfig {
+                    api_base,
+                    model: "fixture-model".into(),
+                    api_key: None,
+                    query_prefix: None,
+                    timeout_seconds: BUDGET.as_secs(),
+                },
+                dim: 3,
+                revision: snapshot.revision,
+            },
+            0,
+        )
+        .expect("bind isolated embedding generation");
+        let lease = Arc::new(
+            EmbeddingGenerationState::new(Arc::clone(&pool)).prepare_serving_lease(
+                "a9712f04-13a8-4bd5-8c2f-22d0b6e9472d"
+                    .parse()
+                    .expect("fixture instance id"),
+                &binding,
+                BUDGET * 4,
+                0,
+            ),
+        );
+        lease
+            .activate()
+            .await
+            .expect("activate isolated serving lease");
+        let slot = Arc::new(EmbeddingServingSlot::default());
+        let capture = slot
+            .begin_retarget(&binding)
+            .expect("prepare fixture retarget");
+        slot.publish_retarget(capture, binding, lease)
+            .expect("publish fixture generation");
+        extensions.insert(slot);
+    }
+    let (config_publisher, config) = config_channel(epoch);
+    let context = FamilyContext::new(ContextParts {
+        publisher: Arc::new(NoPublisher),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(pool),
+        config,
+        home: PathBuf::new(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    (gobby_memory::graph::maintenance_fixture(&context), context)
+}
+
+async fn execute(db: &RunDatabase, sql: &'static str) {
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .expect("connect to the private fixture database")
+            .batch_execute(sql)
+            .expect("seed the private fixture database");
+    })
+    .await
+    .expect("join private seed task");
+}
+
+async fn post(router: &Router, path: &str) -> (StatusCode, Option<Value>) {
+    request(router, Method::POST, path).await
+}
+
+async fn request(router: &Router, method: Method, path: &str) -> (StatusCode, Option<Value>) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .extension(Admission::Admitted(Caller::BreakGlass))
+        .body(Body::empty())
+        .expect("build maintenance request");
+    let response = timeout(BUDGET, router.clone().oneshot(request))
+        .await
+        .expect("maintenance fixture request deadline")
+        .expect("send fixture request");
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, usize::MAX)
+        .await
+        .expect("read maintenance response");
+    (parts.status, serde_json::from_slice(&bytes).ok())
+}
+
+#[derive(Default)]
+struct VectorState {
+    points: BTreeSet<String>,
+    scrolls: Vec<Value>,
+    mutations: Vec<&'static str>,
+    embedding_calls: usize,
+    reject_upserts: bool,
+    during_embedding: Option<&'static str>,
+    gate: Option<Arc<EmbeddingGate>>,
+}
+
+struct EmbeddingGate {
+    entered: Semaphore,
+    release: Semaphore,
+}
+
+impl EmbeddingGate {
+    async fn wait_for_embedding(&self) {
+        timeout(BUDGET, self.entered.acquire())
+            .await
+            .expect("embedding reached its gate")
+            .expect("fixture gate is open")
+            .forget();
+    }
+}
+
+struct Vectors {
+    base: String,
+    state: Arc<Mutex<VectorState>>,
+    server: JoinHandle<()>,
+}
+
+impl Vectors {
+    async fn start(db: Arc<RunDatabase>, points: &[&str]) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind private vector fixture");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("private vector address")
+        );
+        let state = Arc::new(Mutex::new(VectorState {
+            points: points.iter().map(|id| (*id).to_owned()).collect(),
+            ..VectorState::default()
+        }));
+        let app = Router::new()
+            .route(
+                "/v1/embeddings",
+                route_post(move |State(state): State<Arc<Mutex<VectorState>>>| {
+                    let db = Arc::clone(&db);
+                    async move {
+                        let (during, gate) = {
+                            let mut data = state.lock().expect("mock state");
+                            data.embedding_calls += 1;
+                            (data.during_embedding.take(), data.gate.clone())
+                        };
+                        if let Some(gate) = gate {
+                            gate.entered.add_permits(1);
+                            gate.release
+                                .acquire()
+                                .await
+                                .expect("fixture release gate")
+                                .forget();
+                        }
+                        if let Some(sql) = during {
+                            execute(&db, sql).await;
+                        }
+                        Json(json!({"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}))
+                    }
+                }),
+            )
+            .route(
+                "/collections/{collection}",
+                get(|| async {
+                    Json(json!({"result": {"config": {"params": {
+                        "vectors": {"size": 3, "distance": "Cosine"},
+                    }}}}))
+                }),
+            )
+            .route(
+                "/collections/{collection}/points/scroll",
+                route_post(vector_scroll),
+            )
+            .route("/collections/{collection}/points", put(vector_upsert))
+            .route(
+                "/collections/{collection}/points/delete",
+                route_post(vector_delete),
+            )
+            .route(
+                "/collections/{collection}/points/search",
+                route_post(|| async { Json(json!({"result": [], "status": "ok"})) }),
+            )
+            .with_state(Arc::clone(&state));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve mock vector store")
+        });
+        Self {
+            base,
+            state,
+            server,
+        }
+    }
+}
+
+impl Drop for Vectors {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn vector_scroll(
+    State(state): State<Arc<Mutex<VectorState>>>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let mut state = state.lock().expect("mock state");
+    state.scrolls.push(payload.clone());
+    let mut ids = state.points.iter();
+    let point = match payload["offset"].as_str() {
+        None => ids.next(),
+        Some(offset) => ids.find(|id| id.as_str() >= offset),
+    };
+    let points = point
+        .map(|id| json!({"id": id}))
+        .into_iter()
+        .collect::<Vec<_>>();
+    Json(json!({"result": {"points": points, "next_page_offset": ids.next()}, "status": "ok"}))
+}
+
+async fn vector_upsert(
+    State(state): State<Arc<Mutex<VectorState>>>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut state = state.lock().expect("mock state");
+    if state.reject_upserts {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "fixture fault"})),
+        );
+    }
+    for point in payload["points"].as_array().expect("upsert points") {
+        state
+            .points
+            .insert(point["id"].as_str().expect("point ID").to_owned());
+    }
+    state.mutations.push("upsert");
+    (
+        StatusCode::OK,
+        Json(json!({"result": {"status": "completed"}})),
+    )
+}
+
+async fn vector_delete(
+    State(state): State<Arc<Mutex<VectorState>>>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let mut state = state.lock().expect("mock state");
+    if let Some(points) = payload["points"].as_array() {
+        for point in points {
+            state
+                .points
+                .remove(point.as_str().expect("delete point ID"));
+        }
+        state.mutations.push("delete");
+    } else {
+        state.points.clear();
+        state.mutations.push("clear");
+    }
+    Json(json!({"result": {"status": "completed"}}))
+}
+
+async fn compare(
+    router: &Router,
+    recording: &str,
+    supplemental_fields: &[(&str, Value)],
+    differences: &mut Vec<String>,
+) {
+    let fixture: Value = serde_json::from_str(recording).expect("parse Python capture");
+    let request = &fixture["request"];
+    let route = request["path"].as_str().expect("recorded route");
+    let query = request["query"]
+        .as_object()
+        .expect("recorded query parameters")
+        .iter()
+        .map(|(key, value)| format!("{key}={}", value.as_str().expect("recorded query value")))
+        .collect::<Vec<_>>()
+        .join("&");
+    let path = if query.is_empty() {
+        route.to_owned()
+    } else {
+        format!("{route}?{query}")
+    };
+    let expected = &fixture["response"];
+    let status = expected["status"].as_u64().expect("recorded status");
+    let mut body = expected["body"].clone();
+    if route == "/api/memories/reconcile" && status == 200 {
+        // The dry-run corpus enables both stores. This replay uses the same
+        // empty hub with both secondary stores disabled.
+        for key in ["qdrant", "falkordb"] {
+            body[key]
+                .as_object_mut()
+                .expect("store report")
+                .remove("total");
+        }
+    }
+    for (key, value) in supplemental_fields {
+        body[*key] = value.clone();
+    }
+    let actual = post(router, &path).await;
+    if u64::from(actual.0.as_u16()) != status || actual.1.as_ref() != Some(&body) {
+        differences.push(format!(
+            "{route}: expected {status} {body}, got {} {:?}",
+            actual.0, actual.1
+        ));
+    }
+}
+
+async fn compare_mcp(
+    context: &FamilyContext,
+    recording: &str,
+    supplemental_fields: &[(&str, Value)],
+    differences: &mut Vec<String>,
+) {
+    let fixture: Value = serde_json::from_str(recording).expect("parse Python MCP capture");
+    let invocation = &fixture["invocation"];
+    let tool = invocation["tool"].as_str().expect("recorded tool");
+    let expected = &fixture["response"];
+    let mut expected = expected.clone();
+    for (key, value) in supplemental_fields {
+        expected["result"][*key] = value.clone();
+    }
+    let actual =
+        gobby_memory::graph::maintenance_tool_fixture(context, tool, &invocation["arguments"])
+            .await
+            .map(|mut response| {
+                if invocation["transport"] == "rest"
+                    && response["success"] == true
+                    && let Some(payload) = response.as_object_mut()
+                {
+                    payload.remove("success");
+                    return json!({"success": true, "result": payload});
+                }
+                response
+            });
+    if actual.as_ref() != Some(&expected) {
+        differences.push(format!("{tool}: expected {expected}, got {actual:?}"));
+    }
+}
+
+#[tokio::test]
+async fn reconcile_and_reindex_match_python() {
+    let db = Arc::new(database().await);
+    let (unconfigured, context) = fixture(&db, None).await;
+    let mut differences = Vec::new();
+    for case in [RECONCILE_DRY, RECONCILE_INVALID, REINDEX, REINDEX_ABSENT] {
+        compare(&unconfigured, case, &[], &mut differences).await;
+    }
+    compare_mcp(&context, MCP_REINDEX, &[], &mut differences).await;
+    assert!(
+        differences.is_empty(),
+        "Python reconcile and reindex parity:\n{}",
+        differences.join("\n")
+    );
+    execute(&db, SEED).await;
+    let vectors = Vectors::start(Arc::clone(&db), &[ORPHAN]).await;
+    let (configured, _) = fixture(&db, Some(&vectors)).await;
+    let dry = successful_report(&configured, "/api/memories/reconcile?dry_run=true").await;
+    assert_eq!(dry["storage_count"], 1);
+    assert_eq!(
+        dry["qdrant"],
+        json!({
+            "orphans_found": 1, "orphans_deleted": 0, "missing_found": 1, "missing_embedded": 0,
+            "stale_found": 0, "stale_reindexed": 0, "errors": 0, "total": 1,
+        })
+    );
+    {
+        let mut state = vectors.state.lock().expect("mock state");
+        assert_eq!(state.points, BTreeSet::from([ORPHAN.to_owned()]));
+        assert!(state.mutations.is_empty());
+        assert_eq!(state.embedding_calls, 0);
+        assert!(state.scrolls.iter().all(|request| {
+            request["with_payload"] == false && request["with_vector"] == false
+        }));
+        state.reject_upserts = true;
+    }
+    let interrupted = successful_report(&configured, "/api/memories/reconcile").await;
+    assert_eq!(interrupted["qdrant"]["missing_embedded"], 0);
+    assert_eq!(interrupted["qdrant"]["errors"], 1);
+    assert_eq!(interrupted["qdrant"]["orphans_deleted"], 1);
+    {
+        let mut state = vectors.state.lock().expect("mock state");
+        assert!(state.points.is_empty());
+        state.reject_upserts = false;
+    }
+    let repaired = successful_report(&configured, "/api/memories/reconcile").await;
+    assert_eq!(repaired["qdrant"]["missing_found"], 1);
+    assert_eq!(repaired["qdrant"]["missing_embedded"], 1);
+    assert_eq!(repaired["qdrant"]["errors"], 0);
+    assert_eq!(
+        vectors.state.lock().expect("mock state").points,
+        BTreeSet::from([LIVE.to_owned()])
+    );
+
+    const REINDEX_PATH: &str = "/api/memories/embeddings/reindex";
+    let before = vectors.state.lock().expect("mock state").embedding_calls;
+    let (first, second) = tokio::join!(
+        successful_report(&configured, REINDEX_PATH),
+        successful_report(&configured, REINDEX_PATH),
+    );
+    let expected = json!({
+        "success": true, "total_memories": 1, "embeddings_generated": 1, "skipped": false,
+    });
+    assert_eq!(first, expected);
+    assert_eq!(second, expected);
+    assert_eq!(
+        vectors.state.lock().expect("mock state").embedding_calls,
+        before + 1
+    );
+    let skipped = successful_report(&configured, REINDEX_PATH).await;
+    assert_eq!(skipped["skipped"], true);
+    assert_eq!(skipped["skip_reason"], "source_snapshot_unchanged");
+}
+
+async fn successful_report(router: &Router, path: &str) -> Value {
+    let (status, body) = post(router, path).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
+    body.expect("maintenance report JSON")
+}
+
+#[tokio::test]
+async fn stale_reconciliation_keeps_newer_repair_intent() {
+    let db = Arc::new(database().await);
+    execute(&db, SEED).await;
+    execute(&db, "UPDATE memories SET vector_needs_reindex = true").await;
+    let vectors = Vectors::start(Arc::clone(&db), &[LIVE]).await;
+    let (configured, _) = fixture(&db, Some(&vectors)).await;
+    vectors.state.lock().expect("mock state").during_embedding =
+        Some("UPDATE memories SET rationale = 'New rationale from a concurrent writer'");
+    let raced = successful_report(&configured, "/api/memories/reconcile").await;
+    assert_eq!(raced["projection_intents"]["found"], 1);
+    assert_eq!(raced["projection_intents"]["remaining"], 1);
+    assert!(
+        vectors
+            .state
+            .lock()
+            .expect("mock state")
+            .during_embedding
+            .is_none(),
+        "the rationale changed after the repair began"
+    );
+    assert!(
+        has_repair_intent(&db).await,
+        "a stale repair must retain the successor's intent"
+    );
+    let retried = successful_report(&configured, "/api/memories/reconcile").await;
+    assert_eq!(retried["projection_intents"]["converged"], 1);
+    assert_eq!(retried["projection_intents"]["remaining"], 0);
+    assert!(
+        !has_repair_intent(&db).await,
+        "the successor repair converges"
+    );
+}
+
+async fn has_repair_intent(db: &RunDatabase) -> bool {
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .expect("query the private fixture database")
+            .query_one(
+                "SELECT vector_needs_reindex FROM memories WHERE id = $1::text::uuid",
+                &[&LIVE],
+            )
+            .expect("read repair intent")
+            .get(0)
+    })
+    .await
+    .expect("join repair intent lookup")
+}
+
+#[tokio::test]
+async fn crossrefs_and_invalidate_report_progress() {
+    let db = Arc::new(database().await);
+    let (router, context) = fixture(&db, None).await;
+    let mut differences = Vec::new();
+    let additive_fields = [("crossrefs_failed", json!(0))];
+    compare(&router, CROSSREFS_EMPTY, &additive_fields, &mut differences).await;
+    execute(&db, "INSERT INTO projects (id, name) VALUES ('3c8704a1-bf61-5f03-8578-ba9bfaa15eb3', 'Maintenance cross-reference corpus')").await;
+    execute(&db, CROSSREFS_SEED).await;
+    compare(&router, CROSSREFS, &additive_fields, &mut differences).await;
+    execute(&db, "INSERT INTO projects (id, name) VALUES ('87067d4c-38e2-5760-ba7d-4977516907aa', 'Maintenance MCP corpus')").await;
+    execute(&db, MCP_CROSSREFS_SEED).await;
+    compare_mcp(&context, MCP_CROSSREFS, &additive_fields, &mut differences).await;
+    assert!(
+        differences.is_empty(),
+        "Python cross-reference and invalidate parity:\n{}",
+        differences.join("\n")
+    );
+    execute(&db, SEED).await;
+    execute(
+        &db,
+        "
+        INSERT INTO projects (id, name)
+        VALUES ('773304b9-2156-4146-83c2-0479d99b5371', 'Maintenance second project');
+        INSERT INTO memories (id, project_id, content)
+        VALUES ('e277e834-545d-4f72-b566-c6c8381a723e', '773304b9-2156-4146-83c2-0479d99b5371',
+                'A second project memory');
+    ",
+    )
+    .await;
+    let vectors = Vectors::start(Arc::clone(&db), &[LIVE]).await;
+    let (router, _) = fixture(&db, Some(&vectors)).await;
+    let gate = Arc::new(EmbeddingGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    vectors.state.lock().expect("mock state").gate = Some(Arc::clone(&gate));
+    let first = format!("/api/memories/invalidate?project_id={PROJECT}");
+    assert_eq!(
+        successful_report(&router, &first).await["vectors_cleared"],
+        true
+    );
+    gate.wait_for_embedding().await;
+    let (status, before) = request(&router, Method::GET, JOB_STATUS).await;
+    assert_eq!(status, StatusCode::OK);
+    let before = before.expect("idle invalidate must be tracked");
+    assert_eq!(before["status"], "running");
+    assert!(before["job_id"].is_string());
+
+    let second = format!("/api/memories/invalidate?project_id={SECOND_PROJECT}");
+    let occupied = successful_report(&router, &second).await;
+    let python: Value = serde_json::from_str(INVALIDATE).expect("recorded Python invalidate");
+    let mut expected = python["response"]["body"].clone();
+    // There is no graph backend in this fixture.
+    expected
+        .as_object_mut()
+        .expect("clear report")
+        .remove("graph_cleared");
+    assert_eq!(occupied, expected);
+    gate.wait_for_embedding().await;
+    let (status, during) = request(&router, Method::GET, JOB_STATUS).await;
+    assert_eq!(status, StatusCode::OK);
+    let during = during.expect("occupied job snapshot");
+    assert_eq!(
+        during, before,
+        "occupied invalidate must keep the active snapshot"
+    );
+    {
+        let mut state = vectors.state.lock().expect("mock state");
+        assert_eq!(
+            state
+                .mutations
+                .iter()
+                .filter(|event| **event == "clear")
+                .count(),
+            2
+        );
+        state.gate = None;
+    }
+    gate.release.add_permits(2);
+    timeout(BUDGET, async {
+        loop {
+            let (status, snapshot) = request(&router, Method::GET, JOB_STATUS).await;
+            assert_eq!(status, StatusCode::OK);
+            let snapshot = snapshot.expect("tracked job snapshot");
+            assert_eq!(snapshot["job_id"], before["job_id"]);
+            if snapshot["status"] == "completed" || snapshot["status"] == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("terminal rebuild releases the job slot");
+}

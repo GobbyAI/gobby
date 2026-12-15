@@ -558,6 +558,22 @@ fn edge_decay(row: &Value, half_life: f64) -> f64 {
     timestamp.map_or(1.0, |time| decay_at(time, Utc::now(), half_life))
 }
 
+/// Build an isolated maintenance fixture without claiming production routes.
+#[doc(hidden)]
+pub fn maintenance_fixture(_context: &gobby_core::family::FamilyContext) -> axum::Router {
+    axum::Router::new()
+}
+
+/// Invoke a maintenance tool before gateway registration.
+#[doc(hidden)]
+pub async fn maintenance_tool_fixture(
+    _context: &gobby_core::family::FamilyContext,
+    _tool: &str,
+    _arguments: &Value,
+) -> Option<Value> {
+    None
+}
+
 /// Invoke a graph read tool against an isolated fixture context before gateway registration.
 #[doc(hidden)]
 pub async fn read_tool_fixture(
