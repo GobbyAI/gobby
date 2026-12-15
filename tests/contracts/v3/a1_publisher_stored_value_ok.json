@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:111448f841a839119e3f580813f090b64fb2d637"
+    "head:8d54d10f98428a99f78dc66c97f724f2aa2f28f2"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -1087,6 +1087,8 @@
           "stt_enabled": true,
           "transcription_timeout_seconds": 120.0,
           "tts_clause_max_chars": 180,
+          "tts_crane_reference_max_bytes": 16777216,
+          "tts_crane_reply_queue_capacity": 1,
           "tts_crane_url": "http://127.0.0.1:8080",
           "tts_device": "auto",
           "tts_enabled": true,
@@ -2247,6 +2249,8 @@
           "stt_enabled": true,
           "transcription_timeout_seconds": 120.0,
           "tts_clause_max_chars": 180,
+          "tts_crane_reference_max_bytes": 16777216,
+          "tts_crane_reply_queue_capacity": 1,
           "tts_crane_url": "http://127.0.0.1:8080",
           "tts_device": "auto",
           "tts_enabled": true,

@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:111448f841a839119e3f580813f090b64fb2d637"
+    "head:8d54d10f98428a99f78dc66c97f724f2aa2f28f2"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -6167,6 +6167,26 @@
           "machineExport": false,
           "default": 180,
           "description": "Maximum text characters per TTS synthesis chunk before splitting on clause boundaries or whitespace."
+        },
+        "voice.tts_crane_reference_max_bytes": {
+          "type": "integer",
+          "namespace": "voice",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Maximum size in bytes of the reference WAV read by the Rust Crane engine."
+        },
+        "voice.tts_crane_reply_queue_capacity": {
+          "type": "integer",
+          "namespace": "voice",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1,
+          "description": "Maximum PCM chunks buffered per reply by the Rust Crane engine."
         },
         "voice.tts_crane_url": {
           "type": "string",

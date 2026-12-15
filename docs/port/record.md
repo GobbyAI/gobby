@@ -777,7 +777,7 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Rationale:** Josh on #21588: 'The STT engine should be rust-based' (2026-10-25) and 'I want to replace chatterbox and any other TTS with our own implementation of crane' (2026-10-23); on #23768: 'we need to replace chatterbox with crane'. The default follows PB11 (.gobby/plans/task-25341.md:67-70: whisper-rs, any OpenAI-compatible /v1/audio/transcriptions endpoint, Crane or any /v1/audio/speech endpoint, chatterbox dropped), whose operator origin Josh confirms with this answer. Crate check on crates.io, 2026-11-04: whisper-rs 0.16.0, published 2026-03-12 (0.15.1 on 2025-09-10), Unlicense, repository codeberg.org/tazz4843/whisper-rs, one publisher (tazz4843), about 1.0M recent downloads, a metal feature and no declared rust_version; it wraps whisper-rs-sys 0.15.0, which builds whisper.cpp from source with cmake and bindgen as build dependencies, so building gdaemon on macOS and Linux gains cmake, a C++ compiler and libclang, and 'rust-based' here means Rust bindings over C++. GobbyAI's Crane fork is MIT with its NOTICE.md, its model is Apache-2.0 and downloaded separately, and Python already speaks to it over HTTP, so this port borrows no Crane code and needs no licence step, which answers D9's licence question. ffmpeg rather than a decoder crate: browsers send webm and Telegram ogg, both usually opus; whisper.cpp takes PCM; and the binary is already a Telegram voice-note dependency. Rejected: Python's engines through a worker op, because S3-DELETE removes them and Josh asked for a Rust engine and for Crane; Crane in process now, because crane-core brings candle, tokenizers and its model stack into gdaemon's build for a call the HTTP client already serves. The two traits keep each choice inside the crate.
 
-**Resolved by:** none recorded
+**Resolved by:** ruling 48 (text-to-speech half)
 
 ### D108: #22143 asks for a decision-complete plan for focused-session speech in gclient once #21588's API exists, with no terminal speech implementation, and the map said only that it follows D9's answer. What does VOICE deliver for it, and does terminal speech ship in 1.0?
 
@@ -8303,6 +8303,10 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### VOICE
 
 <!-- gport:kept found:VOICE -->
+- VOICE (registration): `crates/gdaemon/src/front_door/registry.rs` gains the `gobby_voice::VOICE` import and one `FAMILIES` entry. The family defaults to Proxy with prefix `/api/voice`, no claim rows, and `claims` and `claim_enabled` false.
+- VOICE (plan drift): the gdaemon-driven readiness and PCM exchange (plan :181) moves to pairs 7-8. Green 4 is narrowed to the dormant family and a typed-unavailable stub; the real Crane adapter and provider selection move to pair 4b (coordinator bf428096, 25c135a6). Sol writes commit 4 under its task claim and the lead designs and verifies it (operator instruction to Sol; coordinator 25c135a6).
+- VOICE (pair 4c, coordinator 8c644aa5, 2d6c5e54, af017aed): Crane checks the configured reference path before opening it and checks the opened handle before its bounded read. Concurrent replacement between the path check and open is outside this guarantee. The engine accepts `voice.tts_crane_reference_max_bytes` (default 16 MiB) and `voice.tts_crane_reply_queue_capacity` (default one chunk) as validated limits. The pair that introduces the Rust Voice config reader must bind both live config-store values before Voice activation.
+- **Activation refusal — voice family Native binding (VOICE pairs 7-8, coordinator bf428096).** Activation must refuse Native or Compare for `voice` until pairs 7-8 prove, through the registered family, the Crane readiness and PCM exchange against the loopback fixture (GET /ready, POST /v1/audio/speech, mono s16le audio/pcm, fragmented samples), per src/gobby/voice/tts_crane.py:84-136. Owner: Voice, task 26014.
 <!-- gport:end found:VOICE -->
 
 ### MCP-CRATE
