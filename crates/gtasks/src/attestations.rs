@@ -6,6 +6,9 @@ use tokio_postgres::Transaction;
 use uuid::Uuid;
 
 mod admission;
+mod author;
+
+use author::{AdmissionPolicy, admit_fresh, resolve_author};
 
 struct AttestationRow<'a> {
     id: Uuid,
@@ -69,14 +72,6 @@ async fn attestation_history(
     task_id: &str,
 ) -> Result<Vec<Value>, crate::detail::ReadError> {
     crate::detail::attestations_in(tx, task_id).await
-}
-
-/// The session and installed definition an appended record is attributed to.
-struct Author<'a> {
-    session_id: &'a str,
-    definition: &'a str,
-    definition_hash: &'a str,
-    capabilities: &'a [String],
 }
 
 /// Why an append wrote nothing.
@@ -153,21 +148,28 @@ fn submitted_content(record: &Map<String, Value>) -> [Value; 7] {
 }
 
 /// Append `submission` to `task_id`'s evidence in the caller's transaction, holding the task
-/// row lock across the history read, the keyed replay decision, admission, sequence
-/// assignment and the insert. `admit` judges only a fresh write, against the locked history;
-/// its refusal text is returned unchanged. Returns the stored record and whether this call
-/// created it.
+/// row lock across author resolution, the history read, the keyed replay decision, admission,
+/// sequence assignment and the insert. `session_id` must resolve to a registered session in
+/// the task's project with an enabled, valid definition before a key can replay; `policy`
+/// judges only a fresh write, against the locked history. Returns the stored record and
+/// whether this call created it.
 async fn append_attestation(
     tx: &Transaction<'_>,
     task_id: Uuid,
-    author: &Author<'_>,
+    session_id: &str,
     submission: Map<String, Value>,
     recorded_at: DateTime<Utc>,
-    admit: impl FnOnce(&[Value]) -> Result<(), String>,
+    policy: &dyn AdmissionPolicy,
 ) -> Result<(Value, bool), AppendError> {
-    tx.query_opt("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE", &[&task_id])
+    let project_id: Uuid = tx
+        .query_opt(
+            "SELECT project_id FROM tasks WHERE id = $1 FOR UPDATE",
+            &[&task_id],
+        )
         .await?
-        .ok_or(AppendError::MissingTask)?;
+        .ok_or(AppendError::MissingTask)?
+        .try_get(0)?;
+    let author = resolve_author(tx, project_id, session_id, policy).await?;
     let submission = canonical_submission(submission);
     let history = attestation_history(tx, &task_id.to_string()).await?;
     if let Some(key) = submission
@@ -189,7 +191,7 @@ async fn append_attestation(
             };
         }
     }
-    admit(&history).map_err(AppendError::Refused)?;
+    admit_fresh(tx, project_id, &author, &submission, &history, policy).await?;
     let sequence = history
         .last()
         .and_then(|record| record["sequence"].as_i64())
@@ -197,16 +199,16 @@ async fn append_attestation(
     let mut row = AttestationRow {
         id: Uuid::new_v4(),
         task_id,
-        session_id: author.session_id,
+        session_id: &author.session_id,
         body: Value::Null,
         recorded_at,
     };
     row.prepare_body(
         submission,
         sequence,
-        author.definition,
-        author.definition_hash,
-        author.capabilities,
+        &author.definition,
+        &author.definition_hash,
+        &author.capabilities,
     );
     persist_attestation(tx, &row).await?;
     Ok((row.body, true))
@@ -221,25 +223,18 @@ mod tests {
     use tokio_postgres::{Client, NoTls};
     use uuid::Uuid;
 
-    use super::{
-        AttestationRow, Author, append_attestation, attestation_history, persist_attestation,
+    use super::author::tests::{
+        AUTHOR_SESSION, FixturePolicy, OTHER_SESSION, with_authors, with_authors_url,
     };
-    use crate::commits::test_support::{ROOT, with_database, with_database_url};
+    use super::{AttestationRow, append_attestation, attestation_history, persist_attestation};
+    use crate::commits::test_support::{ROOT, with_database};
 
-    const AUTHOR_SESSION: &str = "40000000-0000-4000-8000-000000000011";
-    const OTHER_SESSION: &str = "40000000-0000-4000-8000-000000000012";
     const MISSING_TASK: &str = "20000000-0000-4000-8000-0000000000ff";
 
-    fn author(session_id: &'static str) -> Author<'static> {
-        Author {
-            session_id,
-            definition: "fixture-author",
-            definition_hash: "fixture-digest",
-            capabilities: &[],
-        }
-    }
-
-    fn submission(evidence: Value, idempotency_key: Option<&str>) -> Result<Map<String, Value>> {
+    pub(super) fn submission(
+        evidence: Value,
+        idempotency_key: Option<&str>,
+    ) -> Result<Map<String, Value>> {
         Ok(serde_json::from_value(json!({
             "kind": "evidence-kind",
             "result": "evidence-result",
@@ -251,11 +246,11 @@ mod tests {
         }))?)
     }
 
-    fn at(instant: &str) -> Result<DateTime<Utc>> {
+    pub(super) fn at(instant: &str) -> Result<DateTime<Utc>> {
         Ok(instant.parse()?)
     }
 
-    async fn task_updated_at(client: &Client, task_id: Uuid) -> Result<DateTime<Utc>> {
+    pub(super) async fn task_updated_at(client: &Client, task_id: Uuid) -> Result<DateTime<Utc>> {
         Ok(client
             .query_one("SELECT updated_at FROM tasks WHERE id = $1", &[&task_id])
             .await?
@@ -432,25 +427,25 @@ mod tests {
 
     #[test]
     fn append_numbers_records_after_the_history() -> Result<()> {
-        with_database(async |mut client| {
+        with_authors(async |mut client| {
             let task: Uuid = ROOT.parse()?;
             let tx = client.transaction().await?;
             let (first, first_created) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": true}), None)?,
                 at("2026-02-01T12:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             let (second, second_created) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": false}), None)?,
                 at("2026-02-01T12:00:01Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             tx.commit().await?;
@@ -473,16 +468,16 @@ mod tests {
 
     #[test]
     fn append_replays_identical_keyed_evidence_without_writing() -> Result<()> {
-        with_database(async |mut client| {
+        with_authors(async |mut client| {
             let task: Uuid = ROOT.parse()?;
             let tx = client.transaction().await?;
             let (original, _) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": true, "count": 1}), Some("replay-key"))?,
                 at("2026-02-01T12:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             tx.commit().await?;
@@ -492,10 +487,10 @@ mod tests {
             let (replayed, created) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"count": 1, "checked": true}), Some("replay-key"))?,
                 at("2026-02-01T13:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             tx.commit().await?;
@@ -512,16 +507,16 @@ mod tests {
 
     #[test]
     fn append_refuses_a_key_naming_different_evidence() -> Result<()> {
-        with_database(async |mut client| {
+        with_authors(async |mut client| {
             let task: Uuid = ROOT.parse()?;
             let tx = client.transaction().await?;
             let (original, _) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": true}), Some("refusal-key"))?,
                 at("2026-02-01T12:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             tx.commit().await?;
@@ -532,10 +527,10 @@ mod tests {
             let refused = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": 1}), Some("refusal-key"))?,
                 at("2026-02-01T13:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await;
             tx.commit().await?;
@@ -554,25 +549,25 @@ mod tests {
 
     #[test]
     fn append_scopes_idempotency_keys_to_the_author_session() -> Result<()> {
-        with_database(async |mut client| {
+        with_authors(async |mut client| {
             let task: Uuid = ROOT.parse()?;
             let tx = client.transaction().await?;
             let (first, _) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": true}), Some("shared-key"))?,
                 at("2026-02-01T12:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             let (second, created) = append_attestation(
                 &tx,
                 task,
-                &author(OTHER_SESSION),
+                OTHER_SESSION,
                 submission(json!({"checked": false}), Some("shared-key"))?,
                 at("2026-02-01T12:00:01Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             tx.commit().await?;
@@ -591,16 +586,16 @@ mod tests {
 
     #[test]
     fn append_refuses_a_missing_task() -> Result<()> {
-        with_database(async |mut client| {
+        with_authors(async |mut client| {
             let task: Uuid = MISSING_TASK.parse()?;
             let tx = client.transaction().await?;
             let refused = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": true}), None)?,
                 at("2026-02-01T12:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await;
             tx.commit().await?;
@@ -622,7 +617,7 @@ mod tests {
 
     #[test]
     fn append_serializes_on_the_task_row_lock() -> Result<()> {
-        with_database_url(async |mut client, url| {
+        with_authors_url(async |mut client, url| {
             let task: Uuid = ROOT.parse()?;
             let (waiter, connection) = tokio_postgres::connect(&url, NoTls).await?;
             let connection = tokio::spawn(connection);
@@ -635,10 +630,10 @@ mod tests {
             let (first, _) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": true}), None)?,
                 at("2026-02-01T12:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             let concurrent = tokio::spawn(async move {
@@ -647,10 +642,10 @@ mod tests {
                 let appended = append_attestation(
                     &tx,
                     task,
-                    &author(OTHER_SESSION),
+                    OTHER_SESSION,
                     submission(json!({"checked": false}), None)?,
                     at("2026-02-01T12:00:01Z")?,
-                    |_| Ok(()),
+                    &FixturePolicy::default(),
                 )
                 .await;
                 // One flat result: the append's refusal and the commit's failure alike.
@@ -697,7 +692,7 @@ mod tests {
 
     #[test]
     fn append_materializes_omitted_fields_like_the_history() -> Result<()> {
-        with_database(async |mut client| {
+        with_authors(async |mut client| {
             let task: Uuid = ROOT.parse()?;
             let mut omitted = submission(json!({}), Some("default-key"))?;
             omitted.remove("evidence");
@@ -706,10 +701,10 @@ mod tests {
             let (fresh, created) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 omitted,
                 at("2026-02-01T12:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             tx.commit().await?;
@@ -725,10 +720,10 @@ mod tests {
             let (replayed, created) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({}), Some("default-key"))?,
                 at("2026-02-01T13:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             tx.commit().await?;
@@ -739,52 +734,43 @@ mod tests {
     }
 
     #[test]
-    fn append_admits_only_fresh_writes_against_the_locked_history() -> Result<()> {
-        with_database(async |mut client| {
+    fn append_requests_admission_only_for_fresh_writes() -> Result<()> {
+        with_authors(async |mut client| {
             let task: Uuid = ROOT.parse()?;
-            let mut admitted = Vec::new();
+            let policy = FixturePolicy::default();
             let tx = client.transaction().await?;
             let (original, _) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": true}), Some("admitted-key"))?,
                 at("2026-02-01T12:00:00Z")?,
-                |history| {
-                    admitted.push(history.len());
-                    Ok(())
-                },
+                &policy,
             )
             .await?;
             let (replayed, replay_created) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": true}), Some("admitted-key"))?,
                 at("2026-02-01T12:00:01Z")?,
-                |history| {
-                    admitted.push(history.len());
-                    Ok(())
-                },
+                &policy,
             )
             .await?;
             let (_, fresh_created) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
+                AUTHOR_SESSION,
                 submission(json!({"checked": false}), None)?,
                 at("2026-02-01T12:00:02Z")?,
-                |history| {
-                    admitted.push(history.len());
-                    Ok(())
-                },
+                &policy,
             )
             .await?;
             tx.commit().await?;
             assert_eq!(
-                admitted,
-                vec![0, 1],
-                "admission judges each fresh write against the history it follows"
+                policy.requested().len(),
+                2,
+                "each fresh write requests admission"
             );
             assert_eq!(
                 (replayed, replay_created, fresh_created),
@@ -797,35 +783,49 @@ mod tests {
 
     #[test]
     fn append_refused_by_admission_writes_nothing() -> Result<()> {
-        with_database(async |mut client| {
+        with_authors(async |mut client| {
             let task: Uuid = ROOT.parse()?;
+            let mut implementation = submission(json!({"checked": true}), None)?;
+            implementation.insert("kind".to_owned(), json!("implementation-kind"));
             let tx = client.transaction().await?;
             let (original, _) = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
-                submission(json!({"checked": true}), None)?,
+                AUTHOR_SESSION,
+                implementation,
                 at("2026-02-01T12:00:00Z")?,
-                |_| Ok(()),
+                &FixturePolicy::default(),
             )
             .await?;
             tx.commit().await?;
             let before = task_updated_at(&client, task).await?;
 
+            let mut review = submission(json!({"checked": false}), None)?;
+            review.insert("kind".to_owned(), json!("review-kind"));
+            let declaring = FixturePolicy {
+                declares: true,
+                ..FixturePolicy::default()
+            };
             let tx = client.transaction().await?;
+            // The locked history shows this session implemented, so its review is refused.
             let refused = append_attestation(
                 &tx,
                 task,
-                &author(AUTHOR_SESSION),
-                submission(json!({"checked": false}), None)?,
+                AUTHOR_SESSION,
+                review,
                 at("2026-02-01T13:00:00Z")?,
-                |_| Err("fixture admission refusal".to_owned()),
+                &declaring,
             )
             .await;
             tx.commit().await?;
             assert_eq!(
                 refused.map_err(|error| error.to_string()),
-                Err("fixture admission refusal".to_owned())
+                Err(
+                    "synthetic-closure rule: this session recorded 'implementation-kind' on \
+                     this task, so it cannot record review 'review-kind'. Route the review to \
+                     an independent seat."
+                        .to_owned()
+                )
             );
             assert_eq!(
                 crate::detail::attestations(&client, ROOT).await?,
