@@ -1,3 +1,4 @@
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use gobby_templates::{AgentDefinitionIdentity, EffectiveAgentDefinition};
 use gobby_workflows::condition::rule_queries::RuleSelection;
 use gobby_workflows::engine::compiled::RevisionVector;
@@ -25,12 +26,62 @@ struct InstalledScopeSnapshot {
 
 /// Projects the effective installed row already resolved for the admitted session.
 fn project_installed_scope(
-    _session: AdmittedScopeSession,
-    _definition: EffectiveAgentDefinition,
-    _before: RevisionVector,
-    _after: RevisionVector,
+    session: AdmittedScopeSession,
+    definition: EffectiveAgentDefinition,
+    before: RevisionVector,
+    after: RevisionVector,
 ) -> Result<InstalledScopeSnapshot, PolicyError> {
-    Err(PolicyError::Unavailable)
+    if before != after {
+        return Err(PolicyError::Unavailable);
+    }
+
+    let EffectiveAgentDefinition {
+        identity,
+        enabled,
+        mut body,
+    } = definition;
+    if !enabled
+        || identity
+            .project_id
+            .as_deref()
+            .is_some_and(|project| project.parse::<Uuid>().ok() != Some(session.project_id))
+    {
+        return Err(PolicyError::Refused);
+    }
+
+    body.insert("name".into(), Value::String(identity.name.clone()));
+    let definition = AgentDefinitionBody::validate(Value::Object(body), InputMode::IgnoreExtras)
+        .map_err(|_| PolicyError::Refused)?;
+    let workflows = &definition.normalized()["workflows"];
+    let audience = match workflows.pointer("/variables/_audience") {
+        Some(Value::String(audience)) => Some(audience.clone()),
+        Some(_) => return Err(PolicyError::Refused),
+        None => None,
+    };
+    let selection = RuleSelection {
+        name: identity.name.clone(),
+        rules: strings(&workflows["rules"]),
+        include: strings(&workflows["rule_selectors"]["include"]),
+        exclude: strings(&workflows["rule_selectors"]["exclude"]),
+    };
+
+    Ok(InstalledScopeSnapshot {
+        session,
+        definition: identity,
+        revision: before,
+        selection,
+        audience,
+    })
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn fixture(
@@ -60,6 +111,7 @@ fn fixture(
         identity,
         enabled: true,
         body: json!({
+            "prompts": {"agent": "Fixture prompt"},
             "workflows": {
                 "rules": ["fixture-rule"],
                 "rule_selectors": {
