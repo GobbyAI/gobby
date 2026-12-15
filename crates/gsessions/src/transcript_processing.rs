@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::hook_rows::{HookContextUsage, HookUsage};
 use crate::model::SessionRow;
 use crate::model_context::{WindowRules, reconcile_model, reported_window};
+use crate::processing::{Pending, locked_binds};
 use crate::processor_transcripts::blocking;
 use crate::reported_usage::{api_calls, collect_runs};
 use crate::store::session_row;
@@ -69,6 +70,52 @@ pub async fn persist_session_transcript(
     session_id: Uuid,
     transcript_path: Option<&Path>,
 ) -> Result<PersistedTranscript, DomainError> {
+    persist_transcript(host, session_id, transcript_path, None).await
+}
+
+/// The persist of one processing page entry. It reads the transcript only while the row still
+/// has the binding the page observed, and each of its writes locks the row and goes ahead only
+/// while it still does, so a row that moved keeps what it had and announces no token events.
+/// It stores no transcript index, a file write the row's lock could not cover.
+pub async fn persist_pending_transcript(
+    host: &TranscriptPersist<'_>,
+    pending: &Pending,
+) -> Result<PersistedTranscript, DomainError> {
+    let path = pending.transcript_path.as_deref().map(Path::new);
+    persist_transcript(host, pending.id, path, Some(pending)).await
+}
+
+/// Whether the row still has `binding`, read under a lock the caller's transaction holds to
+/// its end. Without a binding the persist writes unconditionally.
+async fn still_bound(
+    tx: &Transaction<'_>,
+    binding: Option<&Pending>,
+) -> Result<bool, TransactionError> {
+    match binding {
+        Some(pending) => locked_binds(tx, pending).await,
+        None => Ok(true),
+    }
+}
+
+/// Why a bound write did not commit.
+enum Unbound {
+    /// The row moved after the page; the write rolled back.
+    Moved,
+    Failed(TransactionError),
+}
+
+impl From<TransactionError> for Unbound {
+    fn from(error: TransactionError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+async fn persist_transcript(
+    host: &TranscriptPersist<'_>,
+    session_id: Uuid,
+    transcript_path: Option<&Path>,
+    binding: Option<&Pending>,
+) -> Result<PersistedTranscript, DomainError> {
     let mut persisted = PersistedTranscript::default();
     let Some(path) = transcript_path.filter(|path| !path.as_os_str().is_empty()) else {
         return Ok(persisted);
@@ -78,7 +125,7 @@ pub async fn persist_session_transcript(
         .transaction(None, async |tx| session_row(tx, session_id).await)
         .await
         .map_err(DomainError::internal)?;
-    let Some(row) = row else {
+    let Some(row) = row.filter(|row| binding.is_none_or(|pending| pending.binds(row))) else {
         return Ok(persisted);
     };
     let (path, roots, now) = (path.to_path_buf(), host.transcript_roots.to_vec(), host.now);
@@ -100,37 +147,52 @@ pub async fn persist_session_transcript(
     } = read;
 
     if !runs.is_empty() {
-        host.pool
-            .transaction(None, async |tx| upsert_runs(tx, session_id, &runs).await)
-            .await
-            .map_err(DomainError::internal)?;
+        // The runs, then the row, as the live write locks them; a moved row rolls them back.
+        let upserted = host
+            .pool
+            .transaction(None, async |tx| -> Result<(), Unbound> {
+                upsert_runs(tx, session_id, &runs).await?;
+                if still_bound(tx, binding).await? {
+                    Ok(())
+                } else {
+                    Err(Unbound::Moved)
+                }
+            })
+            .await;
+        match upserted {
+            Ok(()) => {}
+            Err(Unbound::Moved) => return Ok(persisted),
+            Err(Unbound::Failed(error)) => return Err(DomainError::internal(error)),
+        }
     }
     let has_messages = messages(&records).next().is_some();
     if !has_messages && (row.source != "agy" || records.is_empty()) {
         return Ok(persisted);
     }
 
-    let stats = async |tx: &Transaction<'_>| {
+    let stats = async |tx: &Transaction<'_>| -> Result<Option<bool>, TransactionError> {
+        if !still_bound(tx, binding).await? {
+            return Ok(None);
+        }
         let text = latest_assistant_text(&records).map(AssistantText::Reread);
-        write_stats(
-            tx,
-            session_id,
-            &compute_message_stats(format, &records),
-            text,
-        )
-        .await
+        let counts = compute_message_stats(format, &records);
+        write_stats(tx, session_id, &counts, text).await.map(Some)
     };
     match host.pool.transaction(None, stats).await {
-        Ok(changed) => persisted.activity_line_changed = changed,
+        Ok(Some(changed)) => persisted.activity_line_changed = changed,
+        Ok(None) => return Ok(persisted),
         Err(error) => tracing::warn!(%session_id, %error, "Transcript stats were not stored"),
     }
-    let (cache, session) = (host.index_cache.to_path_buf(), session_id.to_string());
-    let indexed =
-        blocking(move || persist_index_at(primary.file(), &cache, format, &session, &metadata))
-            .await?;
-    if let Err(error) = indexed {
-        // A reader without an index scans the transcript.
-        tracing::warn!(%session_id, %error, "Transcript index was not stored");
+    // A bound persist stores no index: the file write could not hold the row's lock, and a
+    // reader without an index scans the transcript.
+    if binding.is_none() {
+        let (cache, session) = (host.index_cache.to_path_buf(), session_id.to_string());
+        let indexed =
+            blocking(move || persist_index_at(primary.file(), &cache, format, &session, &metadata))
+                .await?;
+        if let Err(error) = indexed {
+            tracing::warn!(%session_id, %error, "Transcript index was not stored");
+        }
     }
     if !has_messages {
         return Ok(persisted);
@@ -138,9 +200,15 @@ pub async fn persist_session_transcript(
 
     let mut plan = plan_usage(&row, &records, host.windows, now).await;
     plan.events.extend(subagent_events);
+    // Token events are announced only from a usage write that held the row bound.
     persisted.token_events = host
         .pool
-        .transaction(None, async |tx| write_usage(tx, &row, plan, now).await)
+        .transaction(None, async |tx| -> Result<Vec<Value>, TransactionError> {
+            if !still_bound(tx, binding).await? {
+                return Ok(Vec::new());
+            }
+            write_usage(tx, &row, plan, now).await
+        })
         .await
         .map_err(DomainError::internal)?;
     Ok(persisted)

@@ -46,12 +46,7 @@ pub fn write_blocked_gzip(
     destination: &Path,
     block_size: usize,
 ) -> io::Result<GzipBlockIndex> {
-    write_and_publish(
-        source,
-        &absolute_path(destination)?,
-        block_size.max(1),
-        None,
-    )
+    stage_blocked_gzip(source, destination, block_size)?.publish()
 }
 
 pub fn ensure_gzip_block_index(path: &Path, block_size: usize) -> io::Result<GzipBlockIndex> {
@@ -239,6 +234,36 @@ fn write_and_publish(
     block_size: usize,
     replaced: Option<(u64, u64)>,
 ) -> io::Result<GzipBlockIndex> {
+    let staged = stage_gzip(source, path, block_size)?;
+    if let Some(before) = replaced
+        && snapshot(&open_regular_io(path)?.metadata()?)? != before
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "gzip archive changed during reblocking",
+        ));
+    }
+    staged.publish()
+}
+
+/// A blocked gzip archive written to a hidden file beside its destination and not yet
+/// published. Dropped unpublished, it removes that file.
+pub(crate) struct StagedGzip {
+    temporary: TemporaryArchive,
+    path: PathBuf,
+    index: GzipBlockIndex,
+}
+
+/// Writes `source` as a blocked gzip archive for `destination` without publishing it.
+pub(crate) fn stage_blocked_gzip(
+    source: &mut impl BufRead,
+    destination: &Path,
+    block_size: usize,
+) -> io::Result<StagedGzip> {
+    stage_gzip(source, &absolute_path(destination)?, block_size.max(1))
+}
+
+fn stage_gzip(source: &mut impl BufRead, path: &Path, block_size: usize) -> io::Result<StagedGzip> {
     let directory = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "gzip archive has no parent"))?;
@@ -252,21 +277,28 @@ fn write_and_publish(
     let temporary = TemporaryArchive(temporary);
     // Keep the snapshot of the file we wrote, even if another writer replaces it.
     let index = write_members(source, file, path, block_size)?;
-    if let Some(before) = replaced
-        && snapshot(&open_regular_io(path)?.metadata()?)? != before
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "gzip archive changed during reblocking",
-        ));
-    }
-    fs::rename(&temporary.0, path)?;
-    let payload = Sidecar {
-        schema_version: SCHEMA_VERSION,
+    Ok(StagedGzip {
+        temporary,
+        path: path.to_path_buf(),
         index,
-    };
-    durable_replace(&sidecar_path(path), &serde_json::to_vec(&payload)?, 0o600)?;
-    Ok(payload.index)
+    })
+}
+
+impl StagedGzip {
+    /// Renames the staged archive into place and stores its block index beside it.
+    pub(crate) fn publish(self) -> io::Result<GzipBlockIndex> {
+        fs::rename(&self.temporary.0, &self.path)?;
+        let payload = Sidecar {
+            schema_version: SCHEMA_VERSION,
+            index: self.index,
+        };
+        durable_replace(
+            &sidecar_path(&self.path),
+            &serde_json::to_vec(&payload)?,
+            0o600,
+        )?;
+        Ok(payload.index)
+    }
 }
 
 struct TemporaryArchive(PathBuf);
