@@ -9,8 +9,8 @@
 //! gone or is not the run's provider (Python's `inspect_agent_process_identity`), and
 //! revokes the credentials of each run stopped or failed here after commit, as Python's
 //! terminal transition does, until the terminal capture and stop are bound to the admitted
-//! run instance, and until every writer of a terminal intent refuses a run that already
-//! holds one (see [`stop_uninitialized_run`]).
+//! run instance, and until every writer that overwrites a terminal intent stamps a request
+//! time later than the one it replaces (see [`stop_uninitialized_run`]).
 
 use std::time::{Duration, SystemTime};
 
@@ -221,9 +221,11 @@ pub async fn fail_uninitialized_run(
 /// or stop: the run can become another instance between them and the guarded writes, and
 /// a capture that stores nothing new skips the guarded write before the stop, so both host
 /// operations need binding to the admitted instance, or a lifecycle exclusion held across
-/// them. And the request time identifies this intent only while every other intent writer
-/// (Python's `record_termination_intent` and this crate's `record_termination_intent`
-/// overwrite an existing action and reason) refuses a run that already holds one.
+/// them. And the request time identifies this intent only while every writer that
+/// overwrites an intent stamps a later request time. This crate's
+/// [`record_termination_intent`](crate::termination::record_termination_intent) does;
+/// Python's `record_termination_intent` keeps the first time, so it must not write runs
+/// this clears.
 pub async fn stop_uninitialized_run(
     pool: &Pool,
     terminal: &dyn RunTerminal,
