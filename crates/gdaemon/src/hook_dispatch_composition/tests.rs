@@ -606,6 +606,18 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                 }),
             )
             .await?;
+            let mixed = seed_receipt(
+                &pool,
+                inbox.path(),
+                LOCAL_SESSION,
+                2,
+                json!({
+                    "session_variables": {"fixture_mixed_receipt": true},
+                    "pending_message_ids": [Uuid::new_v4()],
+                    "pending_message_session_id": LOCAL_SESSION
+                }),
+            )
+            .await?;
 
             let fixture = Arc::new(Fixture::default());
             let driver = NativeRuleDriver::new(
@@ -654,7 +666,7 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                     .unwrap()
                     .contains(&Seen::ReceiptVariable(Some(json!("committed"))))
             );
-            for receipt in [stale, foreign, cross_session, cross_startup] {
+            for receipt in [stale, foreign, cross_session, cross_startup, mixed] {
                 assert_eq!(receipt_state(&pool, receipt).await?.0, "prepared");
             }
             let client = pool.get().await?;
@@ -665,7 +677,8 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
                          WHERE session_id IN ($1, $2)
                            AND variables ?| ARRAY[
                                'fixture_stale_receipt', 'fixture_foreign_receipt',
-                               'fixture_cross_session_receipt', 'fixture_partial_receipt'
+                               'fixture_cross_session_receipt', 'fixture_partial_receipt',
+                               'fixture_mixed_receipt'
                            ])",
                     &[&LOCAL_SESSION, &FOREIGN_SESSION],
                 )

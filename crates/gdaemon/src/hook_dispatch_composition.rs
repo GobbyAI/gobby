@@ -81,7 +81,8 @@ impl HookDispatchComposition<'_> {
                     self.project,
                 ),
                 self.remaining_preparation,
-            );
+            )
+            .with_receipt_inbox(self.receipt_inbox);
             let managed = ManagedResumeOwner::new(self.pool, &HubRuns, self.worker);
             let sessions = CoordinatedPreparation {
                 coordinator: self.coordinator,
