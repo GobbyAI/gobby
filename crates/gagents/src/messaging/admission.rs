@@ -495,6 +495,33 @@ pub async fn acknowledge_in(
         .collect()
 }
 
+/// Verify that every distinct represented message belongs to the recipient.
+/// Already-delivered messages qualify. Missing and foreign IDs both return `false`.
+/// Matched rows stay locked until the caller ends the transaction, including on
+/// a partial match. The caller can acknowledge a fully matched batch in that transaction.
+pub async fn lock_represented_messages_in(
+    tx: &Transaction<'_>,
+    recipient_session_id: Uuid,
+    represented_ids: &[Uuid],
+) -> Result<bool, TransactionError> {
+    if represented_ids.is_empty() {
+        return Ok(true);
+    }
+    let mut ids = represented_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let locked = tx
+        .query(
+            "SELECT id FROM inter_session_messages
+             WHERE to_session = $1 AND id = ANY($2::uuid[])
+             ORDER BY id
+             FOR NO KEY UPDATE",
+            &[&recipient_session_id, &ids],
+        )
+        .await?;
+    Ok(locked.len() == ids.len())
+}
+
 /// Installed definitions by seat role (Python `resolve_agent_with_row`). `Ok(None)` when the
 /// role does not resolve or its definition is disabled; `Err` is a storage failure only.
 pub trait DefinitionSource: Send + Sync {
