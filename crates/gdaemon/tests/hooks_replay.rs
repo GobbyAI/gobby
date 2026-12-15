@@ -235,6 +235,24 @@ fn envelope(
     envelope
 }
 
+/// The node's spool limit (`nodes/hooks/drain.rs:32`).
+const SPOOL_LIMIT: usize = 16 * 1024 * 1024;
+
+/// A processed envelope whose spool text fills `SPOOL_LIMIT` with `9e15` numbers, and the
+/// request the node sends for it: parsed, re-serialized and wrapped as `drain.rs:354-368` does.
+fn spool_limit_request() -> (usize, Vec<u8>) {
+    let mut empty = envelope("claude", "stop", None, None);
+    empty["input_data"]["synthetic_numbers"] = json!([]);
+    let empty = empty.to_string();
+    let (head, tail) = empty.split_once("[]").expect("the empty number list");
+    // Each number adds `9e15` and, after the first, a comma.
+    let count = (SPOOL_LIMIT - empty.len() + 1) / 5;
+    let spooled = format!("{head}[{}]{tail}", vec!["9e15"; count].join(","));
+    let envelope: Value = serde_json::from_str(&spooled).expect("the spooled envelope");
+    let sent = request("n-spool-limit", envelope, 1.0, true, false);
+    (spooled.len(), sent)
+}
+
 /// Collects every mismatch, so one run reports them all.
 #[derive(Default)]
 struct Rows(Vec<String>);
@@ -461,6 +479,24 @@ fn replay_decides_in_drain_order() {
                 false,
             ),
         ),
+    );
+    // nodes/hooks/drain.rs:31-32,155-172,354-368: the node admits a spool file up to 16 MiB,
+    // re-serializes it and wraps it. Exponent-form numbers grow the most on that round trip.
+    let (spooled, sent) = spool_limit_request();
+    rows.check(
+        "the spooled envelope fills the node's limit",
+        json!(true),
+        json!(spooled <= SPOOL_LIMIT && spooled + 5 > SPOOL_LIMIT),
+    );
+    rows.check(
+        "the request it sends is over three times that limit",
+        json!(true),
+        json!(sent.len() > 3 * SPOOL_LIMIT),
+    );
+    rows.check(
+        "an envelope at the node's spool limit",
+        decision("unlink", ""),
+        send(&runtime, &hub, node, sent),
     );
     rows.check(
         "a live envelope",
