@@ -2,6 +2,8 @@
 //! store and lifecycle over the run database, and the session status sink. The seams with no
 //! production owner yet are test fixtures here and nowhere else.
 
+#[path = "hooks_policy/allow_audit.rs"]
+mod allow_audit;
 #[path = "hooks_policy/observer_host.rs"]
 mod observer_host;
 
