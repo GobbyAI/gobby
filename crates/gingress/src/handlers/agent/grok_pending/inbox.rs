@@ -3,8 +3,8 @@
 use std::{collections::HashSet, fmt};
 
 use gobby_core::{
-    postgres_pool::{Pool, TransactionError},
-    session_variables::{SessionVariableError, mutate_in},
+    postgres_pool::{Pool, Transaction, TransactionError},
+    session_variables::{SessionVariableError, SessionVariableMutation, mutate_in},
 };
 use gobby_sessions::{hook_rows::HookMutationScope, variables::stored_or_default};
 use serde_json::{Map, Value};
@@ -76,41 +76,67 @@ pub async fn decide_pending_inbox_for_session(
     envelope_id: &str,
     age_seconds: f64,
 ) -> Result<Option<PendingInboxDecision>, PendingContextError> {
-    pool.transaction(None, async |txn| {
-        let stored = stored_or_default(txn, session_id, DELIVERY_VARIABLE).await?;
-        let decision = classify_pending_delivery(stored.as_ref(), envelope_id, age_seconds)
-            .map_err(PendingContextError::Codec)?;
-        if decision != Some(PendingInboxDecision::Requeued) {
-            return Ok(decision);
-        }
-        mutate_in(
-            txn,
-            session_id,
-            &[BRIEFING_VARIABLE, DELIVERY_VARIABLE],
-            false,
-            |variables| requeue_current(variables, envelope_id),
-        )
-        .await?
-        .map_err(PendingContextError::Codec)
+    pool.transaction(None, async |tx| {
+        decide_pending_inbox_in(tx, session_id, envelope_id, age_seconds).await
     })
     .await
 }
 
+/// Revalidate replay authority before reading or requeueing the carrier.
 pub async fn decide_pending_inbox_for_session_in_scope(
     pool: &Pool,
     session_id: Uuid,
-    _scope: HookMutationScope,
+    scope: HookMutationScope,
     envelope_id: &str,
     age_seconds: f64,
 ) -> Result<ScopedPendingInboxDecision, PendingContextError> {
-    Ok(
-        decide_pending_inbox_for_session(pool, session_id, envelope_id, age_seconds)
+    let lock = SessionVariableMutation { session_id };
+    pool.transaction(Some(&lock), async |tx| {
+        // Keep the matched scope stable through the carrier decision and any write.
+        if tx
+            .query_opt(
+                "SELECT 1 FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
+                 FOR SHARE",
+                &[&session_id, &scope.machine_id, &scope.project_id],
+            )
             .await?
-            .map_or(
-                ScopedPendingInboxDecision::MissingCarrier,
-                ScopedPendingInboxDecision::Decision,
-            ),
+            .is_none()
+        {
+            return Ok(ScopedPendingInboxDecision::ScopeChanged);
+        }
+        Ok(
+            decide_pending_inbox_in(tx, session_id, envelope_id, age_seconds)
+                .await?
+                .map_or(
+                    ScopedPendingInboxDecision::MissingCarrier,
+                    ScopedPendingInboxDecision::Decision,
+                ),
+        )
+    })
+    .await
+}
+
+async fn decide_pending_inbox_in(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    envelope_id: &str,
+    age_seconds: f64,
+) -> Result<Option<PendingInboxDecision>, PendingContextError> {
+    let stored = stored_or_default(tx, session_id, DELIVERY_VARIABLE).await?;
+    let decision = classify_pending_delivery(stored.as_ref(), envelope_id, age_seconds)
+        .map_err(PendingContextError::Codec)?;
+    if decision != Some(PendingInboxDecision::Requeued) {
+        return Ok(decision);
+    }
+    mutate_in(
+        tx,
+        session_id,
+        &[BRIEFING_VARIABLE, DELIVERY_VARIABLE],
+        false,
+        |variables| requeue_current(variables, envelope_id),
     )
+    .await?
+    .map_err(PendingContextError::Codec)
 }
 
 fn classify_pending_delivery(
