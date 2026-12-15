@@ -480,6 +480,7 @@ fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
                 project: PassProject::Project(PROJECT),
                 worker: &worker,
                 remaining_preparation: fixture.as_ref(),
+                receipt_inbox: None,
                 terminal: fixture.as_ref(),
                 refs: None,
                 project_reads: fixture.as_ref(),

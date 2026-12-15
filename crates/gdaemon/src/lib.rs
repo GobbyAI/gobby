@@ -20,6 +20,7 @@ pub mod hook_fact_reads;
 pub mod hook_preparation;
 pub mod hook_preparation_composition;
 pub mod hook_preparation_reads;
+mod hook_receipt_settlement;
 pub mod hook_resume_finalize;
 pub mod hook_rule_queries;
 pub mod hook_session_end;
