@@ -135,12 +135,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProvidersFamily {
     }
 }
 
-/// A confined browser reads the model catalog on GET: it is global and serving-machine
-/// data that names no project and takes no selector, so the shared selector checks are its
-/// scope. Every other providers route stays refused to a confined caller.
+/// A confined browser reads the provider list, the model catalog and a provider's usage on
+/// GET: each is global or serving-machine data that names no project and takes no selector,
+/// so the shared selector checks are its scope. Every other providers request stays refused
+/// to a confined caller.
 impl BrowserScope for ProvidersFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        (path == MODELS && method == Method::GET).then_some(ObjectScope::ProjectSelector)
+        (method == Method::GET && (matches!(path, LIST | MODELS) || usage_route::matches(path)))
+            .then_some(ObjectScope::ProjectSelector)
     }
 }
 
