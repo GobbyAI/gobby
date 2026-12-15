@@ -3,19 +3,30 @@
 //! mount their rows when they bind admission.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
+use axum::http::Method;
 use axum::http::request::Parts;
-use gobby_core::route_family::RouteFamily;
+use gobby_core::family::lifecycle::{Activation, FamilyMode, HookError, StopFailure, StopMode};
+use gobby_core::route_family::{BoxFut, RouteFamily};
 
 use crate::AiState;
+use crate::llm::generate::generation_router;
 
 /// The native AI family adapter for daemon composition.
-pub struct AiFamily;
+pub struct AiFamily {
+    state: Arc<AiState>,
+    native: AtomicBool,
+}
 
 impl AiFamily {
-    pub fn new(_state: Arc<AiState>) -> Self {
-        Self
+    /// Bind the configured AI state and start with generation ownership disabled.
+    pub fn new(state: Arc<AiState>) -> Self {
+        Self {
+            state,
+            native: AtomicBool::new(false),
+        }
     }
 }
 
@@ -29,11 +40,31 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AiFamily {
     }
 
     fn router(&self) -> Router<S> {
-        Router::new()
+        generation_router(Arc::clone(&self.state)).with_state(())
     }
 
-    fn claims(&self, _parts: &Parts) -> bool {
-        false
+    fn claims(&self, parts: &Parts) -> bool {
+        self.native.load(Ordering::Acquire)
+            && parts.method == Method::POST
+            && parts.uri.path() == "/api/llm/generate"
+    }
+
+    fn activate<'a>(
+        &'a self,
+        activation: &'a mut Activation<'_>,
+    ) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            self.native
+                .store(activation.mode() == FamilyMode::Native, Ordering::Release);
+            Ok(())
+        })
+    }
+
+    fn deactivate(&self, _mode: StopMode) -> BoxFut<'_, Result<(), StopFailure>> {
+        Box::pin(async move {
+            self.native.store(false, Ordering::Release);
+            Ok(())
+        })
     }
 }
 
