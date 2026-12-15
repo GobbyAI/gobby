@@ -106,15 +106,8 @@ pub async fn run() -> io::Result<()> {
                 "control token file is empty",
             ));
         }
-        let host_config = args.host_config;
-        #[cfg(all(unix, feature = "vt-engine"))]
-        let host_config = match &restoring {
-            Some((resume, carried, _, _)) if !resume.fallback => {
-                host_config.for_handover(&args.socket_dir, &carried.attempt.attempt_id)?
-            }
-            _ => host_config,
-        };
-        let host_config = host_config
+        let host_config = args
+            .host_config
             .validate()
             .map_err(|err| io::Error::new(err.kind(), format!("gterm host config: {err}")))?;
         Ok((token, host_config))
@@ -226,7 +219,6 @@ pub async fn run() -> io::Result<()> {
         args.socket_dir.clone(),
         std::os::fd::AsRawFd::as_raw_fd(&control_listener),
         std::os::fd::AsRawFd::as_raw_fd(&frames_listener),
-        host_config,
     ));
 
     info!(

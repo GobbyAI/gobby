@@ -47,57 +47,6 @@ impl Default for HostConfig {
 }
 
 impl HostConfig {
-    #[cfg(all(unix, feature = "vt-engine"))]
-    pub(super) fn for_handover(
-        mut self,
-        socket_dir: &std::path::Path,
-        attempt_id: &str,
-    ) -> io::Result<Self> {
-        use std::io::Read;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-        #[derive(serde::Deserialize)]
-        struct HandoverLimits {
-            attempt_id: String,
-            max_attachments_per_terminal: usize,
-            max_attachments_total: Option<usize>,
-        }
-
-        let path = socket_dir.join("gterm-handover-attachment-limits.json");
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(self),
-            Err(err) => return Err(err),
-        };
-        let metadata = file.metadata()?;
-        // SAFETY: geteuid has no arguments or memory effects.
-        let owner = unsafe { libc::geteuid() };
-        if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "handover attachment settings must be an owner-only file",
-            ));
-        }
-        let mut contents = Vec::new();
-        file.take(1025).read_to_end(&mut contents)?;
-        if contents.len() > 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "handover attachment settings are too large",
-            ));
-        }
-        let limits: HandoverLimits = serde_json::from_slice(&contents)?;
-        if limits.attempt_id == attempt_id {
-            self.max_attachments_per_terminal = limits.max_attachments_per_terminal;
-            self.max_attachments_total = limits.max_attachments_total;
-        }
-        Ok(self)
-    }
-
     pub fn validate(self) -> io::Result<Self> {
         if self.max_attachments_per_terminal == 0 {
             return Err(io::Error::new(

@@ -64,12 +64,10 @@ class HostUpgradeCoordinator:
         installed: Callable[[], str | None],
         health_interval: float,
         monotonic: Callable[[], float],
-        publish_attachment_limits: Callable[[str], None] | None = None,
     ) -> None:
         self._installed = installed
         self._interval = health_interval
         self._monotonic = monotonic
-        self._publish_attachment_limits = publish_attachment_limits
         self.window: UpgradeWindow | None = None
         # In memory on purpose: a daemon restart or a new install tries once more.
         self._refused: set[str] = set()
@@ -161,8 +159,6 @@ class HostUpgradeCoordinator:
             budget=REQUEST_TIMEOUT_SECONDS + HOST_BUDGET_SECONDS,
         )
         try:
-            if self._publish_attachment_limits is not None:
-                await asyncio.to_thread(self._publish_attachment_limits, attempt_id)
             reply = await asyncio.wait_for(
                 client.host_upgrade(self._installed(), attempt_id), REQUEST_TIMEOUT_SECONDS
             )

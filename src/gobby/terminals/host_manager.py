@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import secrets
 import sys
-import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from enum import Enum
@@ -130,7 +128,6 @@ class TerminalHostManager(HostShutdown):
             installed=self._installed_binary,
             health_interval=config.health_interval_seconds,
             monotonic=lambda: self._monotonic(),
-            publish_attachment_limits=self._publish_handover_attachment_limits,
         )
         self.enabled = config.enabled
         self.running = False
@@ -747,25 +744,6 @@ class TerminalHostManager(HostShutdown):
     def _installed_binary(self) -> str | None:
         """The gterm a spawn launches and an upgrade execs into."""
         return self.config.binary_path or resolve_native_bin("gterm")
-
-    def _publish_handover_attachment_limits(self, attempt_id: str) -> None:
-        # A legacy image forwards its original argv during exec. The candidate
-        # applies the active manager's settings only for this attempt.
-        path = self.socket_dir / "gterm-handover-attachment-limits.json"
-        fd, temporary = tempfile.mkstemp(dir=self.socket_dir, prefix=f".{path.name}.")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(
-                    {
-                        "attempt_id": attempt_id,
-                        "max_attachments_per_terminal": self.config.max_attachments_per_terminal,
-                        "max_attachments_total": self.config.max_attachments_total,
-                    },
-                    stream,
-                )
-            os.replace(temporary, path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
 
     def _spawn_host_process(self) -> Any:
         if self._spawner is not None:
