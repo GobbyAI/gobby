@@ -122,6 +122,16 @@ pub enum JsonReplyKind {
 pub enum JsonGenerationOutcome {
     Object(Map<String, Value>),
     NonObject(JsonReplyKind),
+    Exhausted(JsonExhaustionKind),
+}
+
+/// Body-free classification of a structured generation failure after fallback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JsonExhaustionKind {
+    NonActionable,
+    Malformed,
+    Retryable,
+    Aggregate,
 }
 
 /// A positive, representable budget in seconds.
