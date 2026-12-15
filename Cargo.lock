@@ -2649,6 +2649,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "url",
+ "uuid",
  "winapi-util",
 ]
 
@@ -3060,6 +3061,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-cron",
+ "gobby-test-support",
  "http-body-util",
  "icu_casemap",
  "icu_locale_core",

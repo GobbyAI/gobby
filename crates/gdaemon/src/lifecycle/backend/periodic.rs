@@ -34,6 +34,7 @@ use crate::periodic::{
     self, AdmissionDeps, Attachment, DriverHandle, GroupSpec, NativeStep, Registry, SegmentSpec,
     agent_monitor,
 };
+use crate::serve::ServingRegistration;
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
@@ -98,6 +99,7 @@ pub(super) struct LeaseWork {
     native_families: BTreeSet<&'static str>,
     /// The process's family context, which every native constructor receives.
     family: Option<FamilyContext>,
+    embedding_serving: Option<ServingRegistration>,
 }
 
 impl LeaseWork {
@@ -118,6 +120,7 @@ impl LeaseWork {
             cron_lease: Mutex::new(None),
             native_families: BTreeSet::new(),
             family: None,
+            embedding_serving: None,
         }
     }
 }
@@ -134,7 +137,15 @@ fn daemon_lease(
     fence: Option<&WriteFence>,
     family: Option<&FamilyContext>,
     native_cron: bool,
+    embedding: Option<&ServingRegistration>,
 ) -> (Arc<Registry>, AdmissionDeps) {
+    let groups = |native_cron| {
+        let mut groups = CronRuntime::group_specs(native_cron);
+        if embedding.is_some() && fence.is_some() {
+            groups.push(ServingRegistration::group());
+        }
+        groups
+    };
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
         Ok(bootstrap) => bootstrap,
         Err(error) => {
@@ -144,7 +155,7 @@ fn daemon_lease(
                  did not read: {error:#}"
             );
             return (
-                Arc::new(Registry::new(CronRuntime::group_specs(false))),
+                Arc::new(Registry::new(groups(false))),
                 AdmissionDeps { hub: false },
             );
         }
@@ -154,7 +165,7 @@ fn daemon_lease(
             .as_ref()
             .is_none_or(|bootstrap| bootstrap.mode != RunMode::Node),
     };
-    let registry = Registry::new(CronRuntime::group_specs(native_cron && deps.hub));
+    let registry = Registry::new(groups(native_cron && deps.hub));
     let registry = Arc::new(match family {
         Some(family) => {
             let config = family.subscribe_config();
@@ -185,6 +196,13 @@ fn daemon_lease(
         native_families,
         deps.hub,
     );
+    if deps.hub
+        && let Some(embedding) = embedding
+        && let Some(fence) = fence
+        && let Err(error) = embedding.bind(&registry, fence)
+    {
+        tracing::warn!(target: "gobby.lifecycle", ?error, "embedding serving native unbound");
+    }
     (registry, deps)
 }
 
@@ -525,6 +543,11 @@ fn native_families<S>(activation: &[ActivationEntry<S>]) -> BTreeSet<&'static st
 }
 
 impl BackendSupervisor {
+    pub(crate) fn with_embedding_serving(mut self, embedding: ServingRegistration) -> Self {
+        self.lease_work.embedding_serving = Some(embedding);
+        self
+    }
+
     /// Supply the native cron services for an explicit activation. The lease must
     /// still be acquired before they become the owner of the two cron groups.
     pub fn with_native_cron(
@@ -599,6 +622,7 @@ impl BackendSupervisor {
                 self.fence.as_ref(),
                 self.lease_work.family.as_ref(),
                 source.is_some(),
+                self.lease_work.embedding_serving.as_ref(),
             ),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
