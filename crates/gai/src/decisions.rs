@@ -268,46 +268,118 @@ pub async fn evaluate_tool_with_timeout(
 }
 
 fn prepare_question(name: &str, input: &Value) -> Option<(DecisionKind, Value)> {
+    let (kind, fields) = question_fields(name, input).ok()?;
+    validate_question_payload(kind, fields).ok()?;
+    let instructions = question_instructions(fields).ok()?;
+    let mut payload = json!({"type": fields.get("type")?, "instructions": instructions});
+    match kind {
+        DecisionKind::Choice => payload["criteria"] = fields.get("criteria")?.clone(),
+        DecisionKind::Score => payload["criteria"] = fields.get("levels")?.clone(),
+        DecisionKind::Noul | DecisionKind::Box => {}
+    }
+    Some((kind, payload))
+}
+
+/// Validate the MCP question shapes before reading decision endpoint configuration.
+/// Box image contents are checked later by the serving endpoint's image preparation.
+pub fn validate_tool_questions(questions: &Map<String, Value>) -> Result<(), &'static str> {
+    for (name, input) in questions {
+        let (kind, fields) = question_fields(name, input)?;
+        let extra = match kind {
+            DecisionKind::Choice => Some("criteria"),
+            DecisionKind::Noul => None,
+            DecisionKind::Score => Some("levels"),
+            DecisionKind::Box => Some("image_path"),
+        };
+        if fields.keys().any(|key| {
+            !matches!(key.as_str(), "type" | "instructions") && Some(key.as_str()) != extra
+        }) {
+            return Err("question carries a key its type does not allow");
+        }
+        if kind == DecisionKind::Box
+            && !fields
+                .get("image_path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| std::path::Path::new(path).is_absolute())
+        {
+            return Err("image_path must be an absolute path");
+        }
+        validate_question_payload(kind, fields)?;
+        if kind == DecisionKind::Choice
+            && let Some(options) = fields.get("criteria").and_then(Value::as_object)
+            && options.iter().any(|(key, value)| {
+                gobby_runtime::pystr::strip(key).is_empty() || nonempty_text(Some(value)).is_none()
+            })
+        {
+            return Err("choice options need non-empty keys and text");
+        }
+        question_instructions(fields)?;
+    }
+    Ok(())
+}
+
+fn question_fields<'a>(
+    name: &str,
+    input: &'a Value,
+) -> Result<(DecisionKind, &'a Map<String, Value>), &'static str> {
     if !(1..=100).contains(&name.len())
         || !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
     {
-        return None;
+        return Err("question keys must match [A-Za-z0-9_.-]{1,100}");
     }
-    let kind = input["type"].as_str()?;
-    let instructions = input["instructions"].as_str()?;
-    if instructions.trim().is_empty() {
-        return None;
-    }
-    let mut payload = json!({"type": kind, "instructions": instructions});
-    let kind = match kind {
-        "choice" => {
-            let criteria = &input["criteria"];
-            let options = criteria.as_object()?;
-            if !(2..=255).contains(&options.len()) || !options.values().all(Value::is_string) {
-                return None;
-            }
-            payload["criteria"] = criteria.clone();
-            DecisionKind::Choice
-        }
-        "noul" => DecisionKind::Noul,
-        "score" => {
-            let levels = input["levels"].as_array()?;
-            if !(2..=10).contains(&levels.len())
-                || !levels
-                    .iter()
-                    .all(|level| level.as_str().is_some_and(|text| !text.trim().is_empty()))
-            {
-                return None;
-            }
-            payload["criteria"] = Value::Array(levels.clone());
-            DecisionKind::Score
-        }
-        "box" => DecisionKind::Box,
-        _ => return None,
+    let fields = input.as_object().ok_or("each question must be an object")?;
+    let kind = match fields.get("type").and_then(Value::as_str) {
+        Some("choice") => DecisionKind::Choice,
+        Some("noul") => DecisionKind::Noul,
+        Some("score") => DecisionKind::Score,
+        Some("box") => DecisionKind::Box,
+        _ => return Err("question type must be choice, noul, score, or box"),
     };
-    Some((kind, payload))
+    Ok((kind, fields))
+}
+
+fn validate_question_payload(
+    kind: DecisionKind,
+    fields: &Map<String, Value>,
+) -> Result<(), &'static str> {
+    match kind {
+        DecisionKind::Choice => {
+            let options = fields
+                .get("criteria")
+                .and_then(Value::as_object)
+                .filter(|options| (2..=255).contains(&options.len()))
+                .ok_or("choice criteria must be an object of 2 to 255 options")?;
+            if !options.values().all(Value::is_string) {
+                return Err("choice options need non-empty keys and text");
+            }
+        }
+        DecisionKind::Score => {
+            fields
+                .get("levels")
+                .and_then(Value::as_array)
+                .filter(|levels| {
+                    (2..=10).contains(&levels.len())
+                        && levels
+                            .iter()
+                            .all(|level| nonempty_text(Some(level)).is_some())
+                })
+                .ok_or("score levels must be 2 to 10 non-empty strings")?;
+        }
+        DecisionKind::Noul | DecisionKind::Box => {}
+    }
+    Ok(())
+}
+
+fn question_instructions(fields: &Map<String, Value>) -> Result<&str, &'static str> {
+    nonempty_text(fields.get("instructions")).ok_or("instructions must be non-empty text")
+}
+
+fn nonempty_text(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !gobby_runtime::pystr::strip(text).is_empty())
 }
 
 async fn settle(

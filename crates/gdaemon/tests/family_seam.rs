@@ -819,6 +819,9 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "sessions",
             "source_control",
             "ui",
+            // #26014 Voice plan, HTTP admission / machine class (line 151):
+            // confined browsers can read the global status.
+            "voice",
             "webhooks",
             "ws_native"
         ]

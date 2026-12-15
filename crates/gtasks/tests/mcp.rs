@@ -404,17 +404,20 @@ fn assert_recorded_text(name: &str) -> Result<()> {
 
 #[test]
 fn the_task_card_keeps_pythons_key_order() -> Result<()> {
-    assert_recorded_text("tasks_mcp_get_task_ok")
+    assert_recorded_text("tasks_mcp_get_task_ok")?;
+    Ok(())
 }
 
 #[test]
 fn the_ready_list_keeps_pythons_key_order() -> Result<()> {
-    assert_recorded_text("tasks_mcp_list_ready_tasks_ok")
+    assert_recorded_text("tasks_mcp_list_ready_tasks_ok")?;
+    Ok(())
 }
 
 #[test]
 fn the_search_page_keeps_pythons_key_order() -> Result<()> {
-    assert_recorded_text("tasks_mcp_search_tasks_ok")
+    assert_recorded_text("tasks_mcp_search_tasks_ok")?;
+    Ok(())
 }
 
 #[test]
@@ -606,7 +609,8 @@ fn list_attestations_matches_recorded_history() -> Result<()> {
     replay_list_attestations(seeded!(
         "tasks_mcp_list_attestations_ok",
         "c5ea7dd0-e6c4-5a8a-b779-cd2924f6f2f1"
-    ))
+    ))?;
+    Ok(())
 }
 
 #[test]
@@ -614,7 +618,8 @@ fn list_attestations_matches_recorded_not_found() -> Result<()> {
     replay_list_attestations(unseeded!(
         "tasks_mcp_list_attestations_not_found",
         "6875b1d1-b09d-5223-a6ab-a6bec7ea7bcd"
-    ))
+    ))?;
+    Ok(())
 }
 
 #[test]

@@ -760,6 +760,28 @@ async fn decisions_validate_nested_questions_before_configuration() {
 }
 
 #[tokio::test]
+async fn decisions_validate_choice_options_before_instructions() {
+    let (gateway, host, mut recording) = unconfigured_decision_replay().await;
+    recording["invocation"]["arguments"]["questions"] = json!({
+        "fixture": {
+            "type": "choice",
+            "criteria": {"first": " ", "second": "valid text"},
+            "instructions": " ",
+        },
+    });
+
+    let reply = Gateway::native_reply(&gateway.runtime, decision_request(&recording)).await;
+    let result = decision_mcp_result(&reply);
+    assert_eq!(result["isError"], true, "{reply}");
+    assert_eq!(
+        result["content"][0]["text"],
+        "Error: invalid_request: choice options need non-empty keys and text",
+        "{reply}"
+    );
+    assert!(host.requests.lock().expect("observed requests").is_empty());
+}
+
+#[tokio::test]
 async fn an_installed_native_gateway_relays_decisions_without_the_explicit_binding() {
     let recording = decision_capture(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
