@@ -136,13 +136,17 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         activation,
     } = seams;
     let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
+    // A step handler's `when` reads sessions and tasks in the step check's own transaction,
+    // confined to the verified project (safe_evaluator.py:579, :612).
+    let (sessions, tasks) = crate::hook_rule_queries::step_helper_reads();
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
         helpers,
         registrations,
         Arc::clone(&definitions),
         runs,
-    );
+    )
+    .with_helper_reads(sessions, tasks);
     let config = observer_host.config.clone();
     let allow_audit = AllowAudit::configured(AllowAuditSettings::from_values(
         &config.borrow().active_values,
