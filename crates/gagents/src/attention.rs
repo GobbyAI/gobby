@@ -17,6 +17,13 @@ mod roster;
 
 pub use roster::{AttentionRoster, RosterEntry, RosterScope, RosterTask};
 
+pub async fn turn_started_at(
+    _pool: &Pool,
+    _session_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, DomainError> {
+    Ok(None)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttentionState {
     pub entry_id: String,
