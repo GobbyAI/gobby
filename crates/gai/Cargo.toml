@@ -32,9 +32,13 @@ sha2 = "0.11"
 tempfile = "3"
 time = { version = "0.3", features = ["parsing"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tower-service = "0.3"
 tracing = "0.1.44"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
@@ -44,7 +48,6 @@ gobby-core = { path = "../gcore", version = "0.10.0", features = ["fake-child"] 
 gobby-test-support = { path = "../gtest-support" }
 http-body-util = "0.1"
 tokio = { version = "1", features = ["macros", "test-util"] }
-tower-service = "0.3"
 
 [[test]]
 name = "catalog"

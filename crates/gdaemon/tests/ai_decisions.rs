@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, Request, StatusCode, Uri};
 use axum::{Router, routing::post};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use gobby_ai::AiState;
 use gobby_ai::config::{AiConfigSnapshot, SecretSource};
 use gobby_ai::host::{
@@ -27,6 +29,9 @@ const TYPE_ROUTING: &str =
 const PARTIAL_SUCCESS: &str =
     include_str!("../../../tests/contracts/v3/catalog_ai_decisions_partial_success.json");
 const MANIFEST: &str = include_str!("../../../tests/contracts/v3/manifest.json");
+
+#[path = "ai_decisions/openrouter_bounds.rs"]
+mod openrouter_bounds;
 
 struct LoopbackHost {
     client: Client<HttpConnector, Full<Bytes>>,
@@ -99,6 +104,13 @@ impl SecretSource for NoSecrets {
 type RecordedRequest = (String, Value);
 
 async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<RecordedRequest>) {
+    fixture_with_settings(recording, Map::new()).await
+}
+
+async fn fixture_with_settings(
+    recording: &Value,
+    overrides: Map<String, Value>,
+) -> (Arc<AiState>, mpsc::UnboundedReceiver<RecordedRequest>) {
     let manifest: Value = serde_json::from_str(MANIFEST).expect("v3 catalog manifest");
     let group_name = recording["group"].as_str().expect("recorded group");
     let group = &manifest["groups"]["catalog_ai"][group_name];
@@ -109,11 +121,10 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
         .expect("recorded loopbacks");
     for (name, fake) in loopbacks {
         let reply = &fake["replies"][0];
-        if reply["path"] != "/v1/systemone" {
+        let Some(path @ ("/v1/systemone" | "/alpha/decisions")) = reply["path"].as_str() else {
             continue;
-        }
+        };
         let name = name.to_owned();
-        let path = "/v1/systemone";
         let body = reply["body"].to_string();
         let status = reply["status"].as_u64().map_or(StatusCode::OK, |code| {
             StatusCode::from_u16(code.try_into().expect("HTTP status range"))
@@ -153,7 +164,7 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
                 .expect("serve fixture")
         });
     }
-    let active_values: Map<String, Value> = group["config"]
+    let mut active_values: Map<String, Value> = group["config"]
         .as_object()
         .expect("recorded group config")
         .iter()
@@ -169,6 +180,20 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
             (key.clone(), value)
         })
         .collect();
+    active_values.extend(overrides);
+    let host = LoopbackHost {
+        client: Client::builder(TokioExecutor::new()).build_http(),
+        authorities: authorities.into_values().collect(),
+    };
+    (decision_state(active_values, Arc::new(host)), requests)
+}
+
+fn decision_state(active_values: Map<String, Value>, host: Arc<dyn AiHost>) -> Arc<AiState> {
+    let (_, config) = watch::channel(Some(decision_snapshot(41, active_values)));
+    AiState::new(config, Arc::new(NoSecrets), host)
+}
+
+fn decision_snapshot(revision: i64, active_values: Map<String, Value>) -> Arc<AiConfigSnapshot> {
     let document = serde_json::from_value(json!({
         "active_values": active_values,
         "active_bindings": {},
@@ -179,22 +204,9 @@ async fn fixture(recording: &Value) -> (Arc<AiState>, mpsc::UnboundedReceiver<Re
         "failed_live_keys": {},
     }))
     .expect("active state document");
-    let snapshot = AiConfigSnapshot::from_active(
-        ActiveState {
-            revision: 41,
-            document,
-        },
-        "decision-type-routing",
-    )
-    .expect("recorded decision configuration");
-    let (_, config) = watch::channel(Some(Arc::new(snapshot)));
-    let host = LoopbackHost {
-        client: Client::builder(TokioExecutor::new()).build_http(),
-        authorities: authorities.into_values().collect(),
-    };
-    (
-        AiState::new(config, Arc::new(NoSecrets), Arc::new(host)),
-        requests,
+    Arc::new(
+        AiConfigSnapshot::from_active(ActiveState { revision, document }, "decision-type-routing")
+            .expect("test decision configuration"),
     )
 }
 
@@ -310,6 +322,75 @@ async fn replay_tool(recording: &Value, names: &[&str]) -> Value {
     .expect("decision evaluation completed");
     assert_provider_requests(requests, recording);
     result
+}
+
+#[tokio::test]
+async fn decision_openrouter_choice_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_openrouter_choice.json"
+    ))
+    .expect("v3 OpenRouter choice recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result["success"], recording["response"]["success"]);
+    assert_eq!(
+        result["answers"],
+        recording["response"]["result"]["answers"]
+    );
+}
+
+async fn replay_box(mut recording: Value, names: &[&str]) -> Value {
+    let _checkout = materialize_box(&mut recording, names);
+    replay_tool(&recording, names).await
+}
+
+fn materialize_box(recording: &mut Value, names: &[&str]) -> tempfile::TempDir {
+    let checkout = tempfile::tempdir().expect("synthetic image directory");
+    for file in recording["seed"]
+        .as_array()
+        .expect("recorded fixture seeds")
+        .iter()
+        .filter_map(|seed| seed.get("file"))
+    {
+        let path = file["path"].as_str().expect("synthetic image filename");
+        let content = file["content_base64"].as_str().expect("image fixture data");
+        std::fs::write(
+            checkout.path().join(path),
+            STANDARD.decode(content).expect("valid base64 fixture"),
+        )
+        .expect("write synthetic image");
+    }
+    for name in names {
+        let image_path = &mut recording["invocation"]["arguments"]["questions"][name]["image_path"];
+        let path = image_path
+            .as_str()
+            .and_then(|value| value.strip_prefix("@checkout@/"))
+            .expect("recorded checkout-relative image");
+        *image_path = json!(checkout.path().join(path));
+    }
+    checkout
+}
+
+#[tokio::test]
+async fn decision_openrouter_box_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_box.json"
+    ))
+    .expect("v3 Box recording");
+    let expected = json!({
+        "success": recording["response"]["success"],
+        "answers": recording["response"]["result"]["answers"],
+    });
+    assert_eq!(replay_box(recording, &["logo", "button"]).await, expected);
+}
+
+#[tokio::test]
+async fn decision_openrouter_box_dimensions_match_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_box_dimensions.json"
+    ))
+    .expect("v3 Box dimension refusal recording");
+    let expected = recording["response"].clone();
+    assert_eq!(replay_box(recording, &["logo"]).await, expected);
 }
 
 #[tokio::test]
@@ -436,4 +517,143 @@ async fn decision_does_not_retry_http_413() {
     .expect("v3 HTTP 413 non-retry recording");
     let result = replay_tool(&recording, &["selection"]).await;
     assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_cooldown_refuses_the_next_request_as_recorded() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_cooldown.json"
+    ))
+    .expect("v3 cooldown recording");
+    let (ai, mut requests) = fixture(&recording).await;
+    let state = &recording["invocation"]["arguments"]["state"];
+    let questions = questions(&recording, &["selection"]);
+
+    let first = gobby_ai::decisions::evaluate_tool(&ai, state, &questions).await;
+    assert_eq!(first["reason"], "http_status");
+    assert_eq!(first["detail"], "HTTP 413");
+    assert_eq!(
+        requests
+            .try_recv()
+            .expect("the seed reaches the endpoint")
+            .0,
+        "decision"
+    );
+
+    let cooled = gobby_ai::decisions::evaluate_tool(&ai, state, &questions).await;
+    assert_eq!(cooled, recording["response"]);
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(12)).await;
+    tokio::time::resume();
+    let reopened = gobby_ai::decisions::evaluate_tool(&ai, state, &questions).await;
+    assert_eq!(reopened["reason"], "http_status");
+    assert_eq!(
+        requests
+            .try_recv()
+            .expect("the expired window allows another dial")
+            .0,
+        "decision"
+    );
+}
+
+struct DelayedRetryHost {
+    attempts: AtomicUsize,
+}
+
+impl AiHost for DelayedRetryHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            assert_eq!(request.url, "http://decision.test/v1/systemone");
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(HostResponse {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        Box::pin(async { Err(CommandError::NotFound) })
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn decision_deadline_includes_requests_and_retry_backoff() {
+    let host = Arc::new(DelayedRetryHost {
+        attempts: AtomicUsize::new(0),
+    });
+    let values: Map<String, Value> = serde_json::from_value(json!({
+        "ai.decisions.api_base": "http://decision.test",
+        "ai.decisions.model": "synthetic-decision-model",
+        "ai.decisions.timeout_seconds": 0.3,
+    }))
+    .expect("synthetic endpoint values");
+    let ai = decision_state(values, host.clone());
+    let questions = [(
+        "ready".to_owned(),
+        json!({"type": "noul", "instructions": "Check readiness."}),
+    )];
+
+    let result = gobby_ai::decisions::evaluate_tool(&ai, &json!({}), &questions).await;
+
+    // 120 ms + 100 ms backoff + 120 ms would exceed one 300 ms budget.
+    assert_eq!(result["reason"], "timeout");
+    assert_eq!(result["detail"], "no answer within 0.3s");
+    assert_eq!(host.attempts.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn decision_cooldown_survives_consumer_policy_edits() {
+    let host = Arc::new(DelayedRetryHost {
+        attempts: AtomicUsize::new(0),
+    });
+    let mut values: Map<String, Value> = serde_json::from_value(json!({
+        "ai.decisions.api_base": "http://decision.test",
+        "ai.decisions.model": "synthetic-decision-model",
+        "ai.decisions.timeout_seconds": 2,
+        "ai.decisions.failure_cooldown_seconds": 12,
+        "ai.decisions.tool_rerank.min_probability": 0.2,
+    }))
+    .expect("synthetic endpoint and consumer settings");
+    let (publisher, config) = watch::channel(Some(decision_snapshot(1, values.clone())));
+    let ai = AiState::new(config, Arc::new(NoSecrets), host.clone());
+    let questions = [(
+        "ready".to_owned(),
+        json!({"type": "noul", "instructions": "Check readiness."}),
+    )];
+    let state = json!({});
+
+    let first = gobby_ai::decisions::evaluate_tool(&ai, &state, &questions).await;
+    assert_eq!(first["reason"], "http_status");
+    assert_eq!(host.attempts.load(Ordering::Relaxed), 3);
+
+    values.insert(
+        "ai.decisions.tool_rerank.min_probability".into(),
+        json!(0.8),
+    );
+    publisher.send_replace(Some(decision_snapshot(2, values.clone())));
+    let unchanged_endpoint = gobby_ai::decisions::evaluate_tool(&ai, &state, &questions).await;
+    assert_eq!(unchanged_endpoint["reason"], "cooldown");
+    assert_eq!(host.attempts.load(Ordering::Relaxed), 3);
+
+    values.insert("ai.decisions.model".into(), json!("other-decision-model"));
+    publisher.send_replace(Some(decision_snapshot(3, values)));
+    let changed_endpoint = gobby_ai::decisions::evaluate_tool(&ai, &state, &questions).await;
+    assert_eq!(changed_endpoint["reason"], "http_status");
+    assert_eq!(host.attempts.load(Ordering::Relaxed), 6);
 }

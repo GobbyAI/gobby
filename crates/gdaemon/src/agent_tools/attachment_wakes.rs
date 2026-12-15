@@ -12,6 +12,8 @@ pub(super) struct WorkerWake {
     pub(super) pool: Arc<Pool>,
     #[cfg(unix)]
     pub(super) worker_ops: crate::lifecycle::worker_ops::WorkerOps,
+    #[cfg(unix)]
+    pub(super) notice: bool,
 }
 
 impl WakeDispatcher for WorkerWake {
@@ -101,9 +103,14 @@ impl WorkerWake {
                 .current()
                 .ok_or("wake_dispatch_unavailable")?;
             let start = Instant::now();
+            let submit_op = if self.notice {
+                "submit_notice_wakes"
+            } else {
+                "submit_live_wakes"
+            };
             let result = client
                 .invoke(
-                    "submit_live_wakes",
+                    submit_op,
                     json!({"session_ids": recipients}),
                     start + RPC_BUDGET,
                 )

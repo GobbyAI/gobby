@@ -13,6 +13,7 @@
 //! (block_batching.py:69-85). A scoped write reports the whole `_last_blocked_scopes` value.
 
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 /// block_batching.py:30.
 const BLOCK_SCOPES: &str = "_last_blocked_scopes";
@@ -22,6 +23,9 @@ const AGENT_CONTEXT_KEYS: [&str; 2] = ["agent_id", "subagent_id"];
 pub(super) struct State {
     pub(super) vars: Map<String, Value>,
     pub(super) eager: Map<String, Value>,
+    /// Receipt-time values. The driver reads the live write-set for audit before filtering them.
+    pub(super) receipt_variables: Map<String, Value>,
+    pub(super) session_id: Option<Uuid>,
     pub(super) step_baseline: Map<String, Value>,
     /// The task id the claim observer saw (observers.py:256), for the persistence fence.
     pub(super) observed_claim: Option<String>,
@@ -29,10 +33,16 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(vars: Map<String, Value>, data: &Map<String, Value>) -> Self {
+    pub(super) fn new(
+        vars: Map<String, Value>,
+        data: &Map<String, Value>,
+        session_id: Option<Uuid>,
+    ) -> Self {
         Self {
             vars,
             eager: Map::new(),
+            receipt_variables: Map::new(),
+            session_id,
             step_baseline: Map::new(),
             observed_claim: None,
             context: agent_context_key(data),

@@ -175,6 +175,16 @@ pub struct CompiledRule {
     pub refused: Option<String>,
 }
 
+impl CompiledRule {
+    /// Trusted installed rules may write runtime-managed variables (reserved_variables.py).
+    pub(super) fn is_internal(&self) -> bool {
+        self.source == "installed"
+            && self.project_id.is_none()
+            && self.tags.iter().any(|tag| tag == "gobby")
+            && !self.tags.iter().any(|tag| tag == "user")
+    }
+}
+
 /// Successful compiles of one cache fill; zero on a hit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompileCounts {

@@ -212,8 +212,3 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for DormantFamily {
 
 /// The `ai` family: the embeddings rows and the LLM rows.
 pub static AI: DormantFamily = DormantFamily::new("ai", &["/api/llm", "/api/embeddings"]);
-
-/// The `ai-embedding-switch` family. Its prefix is longer than `ai`'s `/api/embeddings`, so
-/// it wins the switch rows.
-pub static AI_EMBEDDING_SWITCH: DormantFamily =
-    DormantFamily::new("ai-embedding-switch", &["/api/embeddings/switch"]);

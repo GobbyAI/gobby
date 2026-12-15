@@ -1,14 +1,14 @@
 //! R4-owned embedding serving lease for a native consumer.
 
 use std::{
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
 use gobby_core::{
     embedding_generation::{
         EmbeddingGenerationError as Error, EmbeddingGenerationState, EmbeddingServingBinding,
-        EmbeddingServingLease, EmbeddingServingSlot, ServingGeneration,
+        EmbeddingServingLease, EmbeddingServingOwner, EmbeddingServingSlot, ServingGeneration,
     },
     postgres_pool::{FenceCapture, Pool},
     route_family::BoxFut,
@@ -45,6 +45,7 @@ pub trait ServingSource: Send + Sync {
 /// Install this in the admitted family context to opt in to the daemon-owned lease.
 pub struct ServingConsumer {
     source: Arc<dyn ServingSource>,
+    slot: Arc<EmbeddingServingSlot>,
     owner: Mutex<Weak<ServingOwner>>,
 }
 
@@ -52,12 +53,17 @@ impl ServingConsumer {
     pub fn new(source: Arc<dyn ServingSource>) -> Self {
         Self {
             source,
+            slot: Arc::new(EmbeddingServingSlot::shared()),
             owner: Mutex::default(),
         }
     }
 
     pub fn current(&self) -> Option<Arc<ServingGeneration>> {
-        self.owner()?.current()
+        self.slot.current()
+    }
+
+    pub(crate) fn slot(&self) -> Arc<EmbeddingServingSlot> {
+        Arc::clone(&self.slot)
     }
 
     pub async fn retarget(&self) -> Result<(), Error> {
@@ -105,13 +111,15 @@ impl ServingRegistration {
             Arc::clone(&self.consumer.source),
             authority,
         ));
-        bind(registry, Some(Arc::clone(&owner)))?;
         let previous = {
             let mut installed = self
                 .consumer
                 .owner
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            // Binding precedes driver start. A refused binding leaves the previous owner intact.
+            bind(registry, Some(Arc::clone(&owner)))?;
+            owner.attach(&self.consumer.slot);
             std::mem::replace(&mut *installed, Arc::downgrade(&owner))
         };
         if let Some(previous) = previous.upgrade() {
@@ -127,7 +135,7 @@ pub(crate) struct ServingOwner {
     daemon_id: Uuid,
     duration: Duration,
     source: Arc<dyn ServingSource>,
-    slot: EmbeddingServingSlot,
+    slot: OnceLock<EmbeddingServingOwner>,
     transition: tokio::sync::Mutex<()>,
     lifecycle: watch::Sender<OwnerState>,
 }
@@ -153,14 +161,22 @@ impl ServingOwner {
             daemon_id,
             duration,
             source,
-            slot: EmbeddingServingSlot::default(),
+            slot: OnceLock::new(),
             transition: tokio::sync::Mutex::new(()),
             lifecycle: watch::channel(OwnerState::Pending).0,
         }
     }
 
+    pub(crate) fn attach(&self, slot: &Arc<EmbeddingServingSlot>) {
+        // A shared slot can only retire an owner, so it remains claimable for its lifetime.
+        self.slot.get_or_init(|| {
+            slot.claim_owner()
+                .expect("serving consumer has a shared slot")
+        });
+    }
+
     pub(crate) fn current(&self) -> Option<Arc<ServingGeneration>> {
-        self.slot.current()
+        self.slot.get()?.current()
     }
 
     pub(crate) async fn retarget(&self) -> Result<(), Error> {
@@ -181,11 +197,12 @@ impl ServingOwner {
     }
 
     async fn retarget_locked(&self) -> Result<(), Error> {
+        let slot = self.slot.get().ok_or(Error::Unavailable)?;
         if let Some(current) = self.current() {
             current.lease.fence();
         }
         let binding = self.source.capture().await?;
-        let capture = self.slot.begin_retarget(&binding)?;
+        let capture = slot.begin_retarget(&binding)?;
         if capture.rebuild_required {
             self.source.rebuild(&binding).await?;
             if self.source.capture().await? != binding {
@@ -203,7 +220,7 @@ impl ServingOwner {
                 .with_write_fence(self.authority.clone())?,
         );
         lease.activate().await?;
-        self.slot.publish_retarget(capture, binding, lease)
+        slot.publish_retarget(capture, binding, lease)
     }
 
     async fn maintain(&self) -> Result<(), Error> {
@@ -221,7 +238,9 @@ impl ServingOwner {
     }
 
     fn dispose(&self) {
-        self.slot.dispose();
+        if let Some(slot) = self.slot.get() {
+            slot.retire();
+        }
         self.lifecycle.send_replace(OwnerState::Disposed);
     }
 }

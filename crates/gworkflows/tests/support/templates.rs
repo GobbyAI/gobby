@@ -160,7 +160,8 @@ pub fn effect_templates(effect: &RuleEffect) -> Vec<&str> {
         EffectType::SetRetry
         | EffectType::LoadSkill
         | EffectType::RunCommand
-        | EffectType::ProxyHook => {}
+        | EffectType::ProxyHook
+        | EffectType::SetToolScope => {}
     }
     templates.retain(|text| is_template(text));
     templates

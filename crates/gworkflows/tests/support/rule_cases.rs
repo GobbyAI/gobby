@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
+pub use gobby_workflows::definitions::ToolScope;
 use gobby_workflows::definitions::{
     DefinitionsUnavailable, RuleDefinitionBody, RuleTriggerEvent, StoredRule,
 };
@@ -134,6 +135,7 @@ pub struct PassResult {
     pub audit_order: Vec<Uuid>,
     pub gates: Vec<BlockGate>,
     pub proxy_hooks: Vec<DeferredProxyHook>,
+    pub tool_scope: Option<ToolScope>,
 }
 
 pub trait RulePass {
@@ -352,6 +354,7 @@ impl RulePass for EngineRulePass {
             audit_order: result.audit_order,
             gates: result.gates,
             proxy_hooks: result.proxy_hooks,
+            tool_scope: result.tool_scope,
         })
     }
 }

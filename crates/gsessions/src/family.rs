@@ -8,6 +8,7 @@ use gobby_core::admission::BrowserScope;
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::family::{ConfigEpoch, FamilyContext, FramePublisher};
+use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use serde_json::{Value, json};
@@ -20,10 +21,12 @@ use crate::events::StatusEffects;
 use crate::http;
 use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
+use crate::owner::{OwnerChannel, OwnerChannelPort};
 use crate::ports::{
     DefinitionCapabilities, NativeTerminalRepairPort, SummaryJoinPort, SummaryModel,
     SummaryModelPort,
 };
+use crate::refs::python_uuid;
 use crate::stop_ws::StopWebSocket;
 use crate::summaries::SummaryFlights;
 use crate::transcript_service::TranscriptHost;
@@ -57,6 +60,7 @@ pub struct SessionServices {
     publisher: Arc<dyn FramePublisher>,
     summary_model: Option<Arc<SummaryModelPort>>,
     summary_join: Option<Arc<SummaryJoinPort>>,
+    owner_channel: Option<Arc<OwnerChannelPort>>,
     summary_flights: Arc<SummaryFlights>,
 }
 
@@ -74,6 +78,7 @@ impl SessionServices {
             publisher: ctx.publisher(),
             summary_model: ctx.extension::<SummaryModelPort>(),
             summary_join: ctx.extension::<SummaryJoinPort>(),
+            owner_channel: ctx.extension::<OwnerChannelPort>(),
             summary_flights: Arc::default(),
         })
     }
@@ -90,6 +95,14 @@ impl SessionServices {
         Arc::clone(&self.pool)
     }
 
+    /// This machine's identity; a nil or unreadable one reads as unknown.
+    pub(crate) fn local_machine(&self) -> Option<Uuid> {
+        read_machine_id_from_home(&self.home)
+            .ok()
+            .and_then(|machine| python_uuid(machine.trim()))
+            .filter(|machine| !machine.is_nil())
+    }
+
     /// The summary text model, `None` until the daemon inserts one.
     pub(crate) fn summary_model(&self) -> Option<Arc<dyn SummaryModel>> {
         self.summary_model.as_ref().map(|port| Arc::clone(&port.0))
@@ -98,6 +111,11 @@ impl SessionServices {
     /// The observer of summary single-flight joins, when one is inserted.
     pub(crate) fn summary_join(&self) -> Option<Arc<SummaryJoinPort>> {
         self.summary_join.clone()
+    }
+
+    /// The channel to a session's owning machine, `None` until the daemon inserts one.
+    pub(crate) fn owner_channel(&self) -> Option<Arc<dyn OwnerChannel>> {
+        self.owner_channel.as_ref().map(|port| Arc::clone(&port.0))
     }
 
     /// The summary generations this process is running, one per session.

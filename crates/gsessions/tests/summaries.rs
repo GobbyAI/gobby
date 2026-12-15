@@ -21,6 +21,12 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_sessions::analyzer::{HandoffContext, extract_handoff_context};
 use gobby_sessions::analyzer_turns::analyzer_turns;
+use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_sessions::hook_summary::HookSummaryOutcome;
+use gobby_sessions::owner::{
+    OwnerChannel, OwnerChannelPort, OwnerCommits, OwnerMessages, OwnerReply, OwnerSummary,
+    OwnerUnavailable, owner_unavailable_message,
+};
 use gobby_sessions::ports::{
     DefinitionCapabilities, SummaryJoinObserver, SummaryJoinPort, SummaryModel,
     SummaryModelFailure, SummaryModelPort, SummaryModelRequest,
@@ -933,6 +939,13 @@ enum Script {
         entered: Arc<Notify>,
         release: watch::Receiver<bool>,
     },
+    /// As `Answer`, with the markdown at the call's position in the call log, so each call's
+    /// answer is told apart.
+    AnswerEach {
+        markdowns: Vec<String>,
+        entered: Arc<Notify>,
+        release: watch::Receiver<bool>,
+    },
     /// Signal `entered`, wait until `release` reads true, then answer `Failed`.
     FailAfter {
         entered: Arc<Notify>,
@@ -964,7 +977,11 @@ impl SummaryModel for ModelDouble {
         &self,
         request: SummaryModelRequest,
     ) -> BoxFut<'_, Result<String, SummaryModelFailure>> {
-        self.calls.lock().expect("model call log").push(request);
+        let turn = {
+            let mut calls = self.calls.lock().expect("model call log");
+            calls.push(request);
+            calls.len() - 1
+        };
         Box::pin(async move {
             match &self.script {
                 Script::Fail => Err(SummaryModelFailure::Failed),
@@ -977,6 +994,19 @@ impl SummaryModel for ModelDouble {
                     let mut release = release.clone();
                     let _ = release.wait_for(|open| *open).await;
                     Ok(markdown.clone())
+                }
+                Script::AnswerEach {
+                    markdowns,
+                    entered,
+                    release,
+                } => {
+                    entered.notify_one();
+                    let mut release = release.clone();
+                    let _ = release.wait_for(|open| *open).await;
+                    markdowns
+                        .get(turn)
+                        .cloned()
+                        .ok_or(SummaryModelFailure::Failed)
                 }
                 Script::FailAfter { entered, release } => {
                     entered.notify_one();
@@ -1641,48 +1671,235 @@ fn generation_guards_match_python() -> Result<()> {
     })
 }
 
-/// Python's route refuses another machine's session before generation (`analytics.py`,
-/// `require_local_session_ownership`), with no model call.
+/// A doubled owner channel: it records every forwarded request and answers each with
+/// `reply`, or `OwnerUnavailable` when `reply` is `None`.
+struct OwnerDouble {
+    summaries: Mutex<Vec<OwnerSummary>>,
+    reply: Option<OwnerReply>,
+}
+
+impl OwnerDouble {
+    fn new(reply: Option<OwnerReply>) -> Arc<Self> {
+        Arc::new(Self {
+            summaries: Mutex::new(Vec::new()),
+            reply,
+        })
+    }
+
+    fn summaries(&self) -> Vec<OwnerSummary> {
+        self.summaries.lock().expect("forwarded summaries").clone()
+    }
+}
+
+impl OwnerChannel for OwnerDouble {
+    fn session_commits(
+        &self,
+        _request: OwnerCommits,
+    ) -> BoxFut<'_, Result<Value, OwnerUnavailable>> {
+        Box::pin(async { Err(OwnerUnavailable) })
+    }
+
+    fn session_messages(
+        &self,
+        _request: OwnerMessages,
+    ) -> BoxFut<'_, Result<OwnerReply, OwnerUnavailable>> {
+        Box::pin(async { Err(OwnerUnavailable) })
+    }
+
+    fn generate_summary(
+        &self,
+        request: OwnerSummary,
+    ) -> BoxFut<'_, Result<OwnerReply, OwnerUnavailable>> {
+        self.summaries
+            .lock()
+            .expect("forwarded summaries")
+            .push(request);
+        let reply = self.reply.clone().ok_or(OwnerUnavailable);
+        Box::pin(async move { reply })
+    }
+}
+
+/// `route_services` with an owner channel bound in the family extensions.
+fn owner_route_services(
+    pool: &Arc<Pool>,
+    home: &RouteHome,
+    model: Arc<ModelDouble>,
+    channel: Option<Arc<OwnerDouble>>,
+) -> RouteHost {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(home.transcripts(pool));
+    extensions.insert(SummaryModelPort(Arc::new(ModelForward(model))));
+    if let Some(channel) = channel {
+        extensions.insert(OwnerChannelPort(channel));
+    }
+    let context = FamilyContext::new(ContextParts {
+        publisher: Arc::new(SilentPublisher),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(pool)),
+        config,
+        home: home.0.clone(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    RouteHost(SessionServices::from_context(&context))
+}
+
+async fn seed_remote_session(pool: &Pool) -> Result<()> {
+    let remote = Uuid::parse_str(REMOTE_MACHINE)?;
+    let id = Uuid::parse_str(REMOTE_SESSION)?;
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+             VALUES ($1, 'remote-summary-owner', $2)",
+            &[&remote, &USER],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                 status)
+             VALUES ($1, $2, $3, 'claude', $4, 33, 'active')",
+            &[&id, &id.to_string(), &remote, &PROJECT],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Plan 4.1.2, Debt B9 (waiver `sessions.http-generate-summary.remote-owner-served`): where
+/// Python refuses another machine's session with 403, the route forwards the request, body
+/// included, to the owning machine and answers with the owner's reply. This machine calls
+/// no model and writes nothing.
 #[test]
-fn generate_summary_refuses_a_remote_owner() -> Result<()> {
+fn generate_summary_serves_a_remote_owner() -> Result<()> {
     let home = RouteHome::new()?;
     with_session("active", async |pool| {
         let pool = Arc::new(pool);
-        let remote = Uuid::parse_str(REMOTE_MACHINE)?;
-        let id = Uuid::parse_str(REMOTE_SESSION)?;
-        let client = pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO machines (id, hostname, owner_user_id)
-                 VALUES ($1, 'remote-summary-owner', $2)",
-                &[&remote, &USER],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
-                     status)
-                 VALUES ($1, $2, $3, 'claude', $4, 33, 'active')",
-                &[&id, &id.to_string(), &remote, &PROJECT],
-            )
-            .await?;
-        drop(client);
+        seed_remote_session(&pool).await?;
+        let owner_body = json!({"status": "success", "summary_markdown": "Owner summary.",
+            "result": {"success": true, "session_id": REMOTE_SESSION}, "response_time_ms": 7});
+        let channel = OwnerDouble::new(Some(OwnerReply {
+            status: 200,
+            body: owner_body.clone(),
+        }));
         let model = ModelDouble::new(Script::Fail);
-        let router = route(route_services(&pool, &home, Some(Arc::clone(&model)), None));
+        let router = route(owner_route_services(
+            &pool,
+            &home,
+            Arc::clone(&model),
+            Some(Arc::clone(&channel)),
+        ));
+        let body = json!({"notes": "Remote note.", "persist": false});
+        assert_eq!(
+            post_body(&router, REMOTE_SESSION, body.clone()).await?,
+            (200, owner_body.clone()),
+            "the owner's answer is relayed"
+        );
+        // Without a body the request is forwarded without one.
+        assert_eq!(
+            post(&router, REMOTE_SESSION).await?,
+            (200, owner_body),
+            "the owner's answer is relayed"
+        );
+        let (machine_id, session_id) = (
+            Uuid::parse_str(REMOTE_MACHINE)?,
+            Uuid::parse_str(REMOTE_SESSION)?,
+        );
+        assert_eq!(
+            channel.summaries(),
+            vec![
+                OwnerSummary {
+                    machine_id,
+                    session_id,
+                    body: body.to_string().into_bytes(),
+                    content_type: Some("application/json".into()),
+                },
+                OwnerSummary {
+                    machine_id,
+                    session_id,
+                    body: Vec::new(),
+                    content_type: None,
+                },
+            ]
+        );
+        // The owner's status is relayed too, not only a success.
+        let refusing = OwnerDouble::new(Some(OwnerReply {
+            status: 422,
+            body: json!({"detail": "Unable to generate a valid session summary"}),
+        }));
+        let router = route(owner_route_services(
+            &pool,
+            &home,
+            Arc::clone(&model),
+            Some(Arc::clone(&refusing)),
+        ));
         assert_eq!(
             post(&router, REMOTE_SESSION).await?,
             (
-                403,
-                json!({"detail": format!(
-                    "Session {REMOTE_SESSION} belongs to remote machine {REMOTE_MACHINE}; \
-                     local machine is {MACHINE}"
-                )})
+                422,
+                json!({"detail": "Unable to generate a valid session summary"})
             )
         );
-        assert!(model.calls().is_empty(), "no model call for a remote owner");
+        assert!(
+            model.calls().is_empty(),
+            "no local model call for a remote owner"
+        );
         assert_eq!(
-            summary_state(&pool, REMOTE_SESSION).await?["summary_markdown"],
-            Value::Null
+            summary_state(&pool, REMOTE_SESSION).await?,
+            untouched_summary(),
+            "no local write for a remote owner"
+        );
+        Ok(())
+    })
+}
+
+/// An owner the hub cannot reach, or no owner channel at all, fails explicitly with 503 and
+/// is never served from this machine.
+#[test]
+fn generate_summary_refuses_an_unreachable_owner() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_remote_session(&pool).await?;
+        let unavailable = (
+            503,
+            json!({"detail": owner_unavailable_message(
+                Uuid::parse_str(REMOTE_SESSION)?,
+                Uuid::parse_str(REMOTE_MACHINE)?,
+            )}),
+        );
+        let model = ModelDouble::new(Script::Fail);
+        let offline = OwnerDouble::new(None);
+        let router = route(owner_route_services(
+            &pool,
+            &home,
+            Arc::clone(&model),
+            Some(Arc::clone(&offline)),
+        ));
+        assert_eq!(
+            post(&router, REMOTE_SESSION).await?,
+            unavailable,
+            "an offline owner fails explicitly"
+        );
+        assert_eq!(offline.summaries().len(), 1, "the owner was asked");
+        let unbound = route(owner_route_services(&pool, &home, Arc::clone(&model), None));
+        assert_eq!(
+            post(&unbound, REMOTE_SESSION).await?,
+            unavailable,
+            "no owner channel fails explicitly"
+        );
+        assert!(
+            model.calls().is_empty(),
+            "no local model call for a remote owner"
+        );
+        assert_eq!(
+            summary_state(&pool, REMOTE_SESSION).await?,
+            untouched_summary()
         );
         Ok(())
     })
@@ -2154,6 +2371,365 @@ fn code_only_write_follows_the_snapshot_it_was_built_from() -> Result<()> {
             second.1["summary_markdown"]
         );
         assert_eq!(failing.calls().len(), 1, "one shared generation");
+        Ok(())
+    })
+}
+
+const HOOK_SCOPE_SESSION: &str = "58100000-0000-4000-9000-0000000000f1";
+const HOOK_AWAY_SESSION: &str = "58100000-0000-4000-9000-0000000000f2";
+const HOOK_UNKNOWN_SESSION: &str = "58100000-0000-4000-9000-0000000000f3";
+const HOOK_UNAVAILABLE_SESSION: &str = "58100000-0000-4000-9000-0000000000f4";
+const HOOK_STORED_SESSION: &str = "58100000-0000-4000-9000-0000000000f5";
+const HOOK_INVALID_SESSION: &str = "58100000-0000-4000-9000-0000000000f6";
+const HOOK_MOVED_SESSION: &str = "58100000-0000-4000-9000-0000000000f7";
+const HOOK_SPLIT_SESSION: &str = "58100000-0000-4000-9000-0000000000f8";
+/// A machine other than the one the test home names, and a project other than the fixture's.
+const HOOK_MACHINE: Uuid = Uuid::from_u128(0x58100000_0000_4000_9000_0000000000c2);
+const HOOK_PROJECT: Uuid = Uuid::from_u128(0x58100000_0000_4000_9000_0000000000c3);
+
+fn local_scope() -> HookMutationScope {
+    HookMutationScope {
+        machine_id: MACHINE,
+        project_id: PROJECT,
+    }
+}
+
+fn hook_services(host: RouteHost) -> Result<SessionServices> {
+    host.0
+        .ok_or_else(|| anyhow::anyhow!("the test context builds session services"))
+}
+
+fn recorded_markdown() -> Result<String> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    Ok(
+        corpus["generate_summary.concurrent_join"]["response"]["body"]["summary_markdown"]
+            .as_str()
+            .expect("recorded markdown")
+            .to_owned(),
+    )
+}
+
+/// An answering model whose gate is already open.
+fn open_model(markdown: &str) -> Arc<ModelDouble> {
+    let (_open, gate) = watch::channel(true);
+    ModelDouble::new(Script::Answer {
+        markdown: markdown.to_owned(),
+        entered: Arc::new(Notify::new()),
+        release: gate,
+    })
+}
+
+/// The other machine and the other project, so rows and scopes can name them.
+async fn seed_elsewhere(pool: &Pool) -> Result<()> {
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+             VALUES ($1, 'hook-summary-elsewhere', $2)",
+            &[&HOOK_MACHINE, &USER],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'hook-summary-elsewhere')",
+            &[&HOOK_PROJECT],
+        )
+        .await?;
+    Ok(())
+}
+
+/// A session with a transcript on `machine` in the fixture project, carrying two recorded
+/// processing failures so a write or a failure clear shows in the row.
+async fn seed_hook_session(
+    pool: &Pool,
+    home: &RouteHome,
+    id: &str,
+    seq: i32,
+    machine: Uuid,
+) -> Result<()> {
+    let transcript = home.transcript(&format!("hook-{seq}.jsonl"));
+    write_transcript(&transcript)?;
+    let transcript = transcript
+        .to_str()
+        .expect("fixture path is UTF-8")
+        .to_owned();
+    let id = Uuid::parse_str(id)?;
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                 status, transcript_path, transcript_processing_failure_count,
+                 transcript_processing_last_error_code)
+             VALUES ($1, $2, $3, 'claude', $4, $5, 'active', $6, 2, 'provider_error')",
+            &[&id, &id.to_string(), &machine, &PROJECT, &seq, &transcript],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn failure_count(pool: &Pool, id: &str) -> Result<i32> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT transcript_processing_failure_count FROM sessions WHERE id = $1",
+            &[&Uuid::parse_str(id)?],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn move_to_project(pool: &Pool, id: &str, project: Uuid) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET project_id = $2 WHERE id = $1",
+            &[&Uuid::parse_str(id)?, &project],
+        )
+        .await?;
+    Ok(())
+}
+
+/// A hook outside the row's scope, or on a machine that is not the row's home, is refused
+/// before any transcript read or model call, and the row is left as it was.
+#[test]
+fn hook_summary_refuses_outside_its_scope() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_elsewhere(&pool).await?;
+        seed_hook_session(&pool, &home, HOOK_SCOPE_SESSION, 71, MACHINE).await?;
+        seed_hook_session(&pool, &home, HOOK_AWAY_SESSION, 72, HOOK_MACHINE).await?;
+        let model = open_model(&markdown);
+        let services = hook_services(route_services(&pool, &home, Some(Arc::clone(&model)), None))?;
+        let cases = [
+            (HOOK_SCOPE_SESSION, MACHINE, HOOK_PROJECT, "another project"),
+            (HOOK_SCOPE_SESSION, HOOK_MACHINE, PROJECT, "another machine"),
+            (
+                HOOK_AWAY_SESSION,
+                HOOK_MACHINE,
+                PROJECT,
+                "a row homed elsewhere",
+            ),
+            (HOOK_UNKNOWN_SESSION, MACHINE, PROJECT, "an unknown row"),
+        ];
+        for (id, machine_id, project_id, case) in cases {
+            let scope = HookMutationScope {
+                machine_id,
+                project_id,
+            };
+            let outcome = services
+                .generate_hook_summary(Uuid::parse_str(id)?, scope)
+                .await;
+            assert_eq!(outcome, HookSummaryOutcome::Refused, "{case}");
+        }
+        assert!(
+            model.calls().is_empty(),
+            "no refused hook reaches the model"
+        );
+        for id in [HOOK_SCOPE_SESSION, HOOK_AWAY_SESSION] {
+            assert_eq!(summary_state(&pool, id).await?, untouched_summary(), "{id}");
+            assert_eq!(failure_count(&pool, id).await?, 2, "{id}");
+        }
+        Ok(())
+    })
+}
+
+/// Without a summary model the hook is answered unavailable and the row is left as it was.
+#[test]
+fn hook_summary_without_a_model_is_unavailable() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_hook_session(&pool, &home, HOOK_UNAVAILABLE_SESSION, 73, MACHINE).await?;
+        let services = hook_services(route_services(&pool, &home, None, None))?;
+        let outcome = services
+            .generate_hook_summary(Uuid::parse_str(HOOK_UNAVAILABLE_SESSION)?, local_scope())
+            .await;
+        assert_eq!(outcome, HookSummaryOutcome::Unavailable);
+        assert_eq!(
+            summary_state(&pool, HOOK_UNAVAILABLE_SESSION).await?,
+            untouched_summary()
+        );
+        assert_eq!(failure_count(&pool, HOOK_UNAVAILABLE_SESSION).await?, 2);
+        Ok(())
+    })
+}
+
+/// A hook in the row's scope on its home machine stores the summary and clears the recorded
+/// failures; a generation without a valid summary stores nothing.
+#[test]
+fn hook_summary_stores_in_scope() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_hook_session(&pool, &home, HOOK_STORED_SESSION, 74, MACHINE).await?;
+        seed_hook_session(&pool, &home, HOOK_INVALID_SESSION, 75, MACHINE).await?;
+
+        let model = open_model(&markdown);
+        let services = hook_services(route_services(&pool, &home, Some(Arc::clone(&model)), None))?;
+        let outcome = services
+            .generate_hook_summary(Uuid::parse_str(HOOK_STORED_SESSION)?, local_scope())
+            .await;
+        assert_eq!(outcome, HookSummaryOutcome::Stored);
+        assert_eq!(model.calls().len(), 1);
+        let stored = summary_state(&pool, HOOK_STORED_SESSION).await?;
+        assert_eq!(stored["summary_markdown"], json!(markdown));
+        assert_eq!(stored["summary_generation_mode"], json!("full"));
+        assert_eq!(stored["has_generated_at"], json!(true));
+        assert_eq!(failure_count(&pool, HOOK_STORED_SESSION).await?, 0);
+
+        // The row already holds the summary of its current source: Stored again, with no
+        // model call and no write.
+        let outcome = services
+            .generate_hook_summary(Uuid::parse_str(HOOK_STORED_SESSION)?, local_scope())
+            .await;
+        assert_eq!(outcome, HookSummaryOutcome::Stored, "already current");
+        assert_eq!(model.calls().len(), 1, "the current summary is reused");
+        assert_eq!(summary_state(&pool, HOOK_STORED_SESSION).await?, stored);
+
+        let failing = ModelDouble::new(Script::Fail);
+        let services = hook_services(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&failing)),
+            None,
+        ))?;
+        let outcome = services
+            .generate_hook_summary(Uuid::parse_str(HOOK_INVALID_SESSION)?, local_scope())
+            .await;
+        assert_eq!(outcome, HookSummaryOutcome::Invalid);
+        assert_eq!(failing.calls().len(), 1);
+        assert_eq!(
+            summary_state(&pool, HOOK_INVALID_SESSION).await?,
+            untouched_summary()
+        );
+        assert_eq!(failure_count(&pool, HOOK_INVALID_SESSION).await?, 2);
+        Ok(())
+    })
+}
+
+/// A row moved to another project while its summary is generated keeps neither the summary
+/// nor a cleared failure record, and the hook is refused.
+#[test]
+fn hook_summary_refuses_a_row_moved_mid_generation() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_elsewhere(&pool).await?;
+        seed_hook_session(&pool, &home, HOOK_MOVED_SESSION, 76, MACHINE).await?;
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = watch::channel(false);
+        let parked = ModelDouble::new(Script::Answer {
+            markdown,
+            entered: Arc::clone(&entered),
+            release: gate,
+        });
+        let services = hook_services(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&parked)),
+            None,
+        ))?;
+        let (outcome, moved) = tokio::join!(
+            services.generate_hook_summary(Uuid::parse_str(HOOK_MOVED_SESSION)?, local_scope()),
+            async {
+                // Bounded, and the model is released either way so the generation finishes.
+                let reached = tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                    .await
+                    .is_ok();
+                let moved = move_to_project(&pool, HOOK_MOVED_SESSION, HOOK_PROJECT).await;
+                let _ = release.send(true);
+                moved.map(|()| reached)
+            }
+        );
+        assert!(moved?, "the generation reaches the model");
+        assert_eq!(outcome, HookSummaryOutcome::Refused);
+        assert_eq!(parked.calls().len(), 1);
+        assert_eq!(
+            summary_state(&pool, HOOK_MOVED_SESSION).await?,
+            untouched_summary()
+        );
+        assert_eq!(
+            failure_count(&pool, HOOK_MOVED_SESSION).await?,
+            2,
+            "the moved row's failure record is not cleared"
+        );
+        Ok(())
+    })
+}
+
+/// A hook in the row's new scope never joins a generation started under its old scope: it
+/// runs its own and stores it, and the old-scope generation stores nothing.
+#[test]
+fn hook_summary_keeps_flights_apart_across_scopes() -> Result<()> {
+    let old_markdown = recorded_markdown()?;
+    // A distinct valid answer for the second call, so the stored summary names its flight.
+    let new_markdown = format!("{old_markdown}\n\nGenerated under the new scope.");
+    ensure!(
+        summary_markdown_validation_error(&new_markdown).is_none(),
+        "the new-scope answer is a valid summary"
+    );
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_elsewhere(&pool).await?;
+        seed_hook_session(&pool, &home, HOOK_SPLIT_SESSION, 77, MACHINE).await?;
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = watch::channel(false);
+        let parked = ModelDouble::new(Script::AnswerEach {
+            markdowns: vec![old_markdown.clone(), new_markdown.clone()],
+            entered: Arc::clone(&entered),
+            release: gate,
+        });
+        let attached = Arc::new(Notify::new());
+        let services = hook_services(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&parked)),
+            Some(Arc::clone(&attached)),
+        ))?;
+        let id = Uuid::parse_str(HOOK_SPLIT_SESSION)?;
+        let moved_scope = HookMutationScope {
+            machine_id: MACHINE,
+            project_id: HOOK_PROJECT,
+        };
+        let (old, (new, signals)) =
+            tokio::join!(services.generate_hook_summary(id, local_scope()), async {
+                let first = tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                    .await
+                    .is_ok();
+                let moved = move_to_project(&pool, HOOK_SPLIT_SESSION, HOOK_PROJECT).await;
+                let (new, second) =
+                    tokio::join!(services.generate_hook_summary(id, moved_scope), async {
+                        // A joined request never reaches the model; the bound releases it.
+                        let second =
+                            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                                .await
+                                .is_ok();
+                        let _ = release.send(true);
+                        second
+                    });
+                (new, moved.map(|()| (first, second)))
+            });
+        assert_eq!(signals?, (true, true), "each scope runs its own generation");
+        assert_eq!(old, HookSummaryOutcome::Refused, "old scope stores nothing");
+        assert_eq!(new, HookSummaryOutcome::Stored, "new scope stores its own");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), attached.notified())
+                .await
+                .is_err(),
+            "no request attached to another scope's generation"
+        );
+        assert_eq!(parked.calls().len(), 2);
+        assert_eq!(
+            summary_state(&pool, HOOK_SPLIT_SESSION).await?["summary_markdown"],
+            json!(new_markdown),
+            "the stored summary is the new-scope flight's answer"
+        );
         Ok(())
     })
 }

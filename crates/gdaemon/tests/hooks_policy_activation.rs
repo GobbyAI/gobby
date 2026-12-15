@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::{
     BLOCK_REASON, Frames, GATEWAY_TOOL, MCP_SERVER, context, run, seams, seed_rule, seed_rules,
-    session_variables, tool, unconfigured,
+    session_variables, tool,
 };
 use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, NODE_PROJECT, PROJECT, SESSION, uuid};
 
@@ -104,7 +104,6 @@ fn passes(
     let passes = rule_pass(
         Arc::clone(&hub.pool),
         uuid(HUB)?,
-        unconfigured(),
         PolicySeams {
             activation: Arc::clone(activation) as Arc<dyn SessionActivation>,
             ..seams(hub)

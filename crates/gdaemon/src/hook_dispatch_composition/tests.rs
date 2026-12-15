@@ -1,6 +1,9 @@
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -27,7 +30,7 @@ use gobby_ingress::{
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
-use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
+use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink, processor::Processor};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
@@ -50,7 +53,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::HookDispatchComposition;
-use crate::{hook_definition_reads::hook_definition_reads, lifecycle::worker_ops::WorkerOps};
+use crate::{
+    hook_definition_reads::hook_definition_reads, hook_preparation_composition::test_processor,
+    hook_session_end::unregister_session_end_processor, lifecycle::worker_ops::WorkerOps,
+};
+
+mod recorded_receipt;
+mod summary;
 
 const HUB: Uuid = Uuid::from_u128(201);
 const FOREIGN: Uuid = Uuid::from_u128(202);
@@ -67,7 +76,11 @@ enum Seen {
 }
 
 #[derive(Default)]
-struct Fixture(Mutex<Vec<Seen>>);
+struct Fixture {
+    seen: Mutex<Vec<Seen>>,
+    end_processor: Option<Processor>,
+    block_end: AtomicBool,
+}
 
 impl DriverLifecycle for Fixture {
     fn run<'a>(
@@ -76,12 +89,12 @@ impl DriverLifecycle for Fixture {
         pass: &'a mut dyn PassRunner,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
-            self.0
+            self.seen
                 .lock()
                 .unwrap()
                 .push(Seen::Rule(context.session_id, context.project));
             let trigger = if context.event.event_type == HookEventType::BeforeTool {
-                self.0.lock().unwrap().push(Seen::ReceiptVariable(
+                self.seen.lock().unwrap().push(Seen::ReceiptVariable(
                     context.variables.get(RECEIPT_VARIABLE).cloned(),
                 ));
                 RuleTriggerEvent::BeforeTool
@@ -114,7 +127,7 @@ impl HookHandlers for Fixture {
         matches!(
             event,
             HookEventType::BeforeAgent | HookEventType::BeforeTool
-        )
+        ) || (event == HookEventType::SessionEnd && self.end_processor.is_some())
     }
 
     fn handle_session_start<'a>(
@@ -126,9 +139,19 @@ impl HookHandlers for Fixture {
 
     fn handle_session_end<'a>(
         &'a self,
-        _: &'a mut HookEvent,
+        event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        panic!("dispatch selected the end handler")
+        Box::pin(async move {
+            let processor = self.end_processor.as_ref().expect("end handler is enabled");
+            let admitted_id = &event.metadata["_platform_session_id"];
+            assert_eq!(admitted_id, &json!(LOCAL_SESSION));
+            self.seen
+                .lock()
+                .unwrap()
+                .push(Seen::Handler(admitted_id.clone()));
+            unregister_session_end_processor(processor, LOCAL_SESSION);
+            Ok(HookResponse::default())
+        })
     }
 
     fn handle_event<'a>(
@@ -136,7 +159,7 @@ impl HookHandlers for Fixture {
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
         Box::pin(async move {
-            self.0.lock().unwrap().push(Seen::Handler(
+            self.seen.lock().unwrap().push(Seen::Handler(
                 event.metadata["_platform_session_id"].clone(),
             ));
             Ok(HookResponse {
@@ -263,7 +286,11 @@ impl PreparationOwner for Fixture {
 
 impl TerminalChecks for Fixture {
     fn recorded_process_is_alive<'a>(&'a self, _: &'a BindingRow) -> BoxFut<'a, bool> {
-        panic!("this is not a terminal delivery")
+        assert!(
+            self.end_processor.is_some(),
+            "this is not a terminal delivery"
+        );
+        Box::pin(async { false })
     }
     fn sender_belongs_to_seat<'a>(
         &'a self,
@@ -295,10 +322,18 @@ impl ResponseObservers for Fixture {
 impl Webhooks for Fixture {
     fn blocking<'a>(
         &'a self,
-        _: &'a HookEvent,
+        event: &'a HookEvent,
         _: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            Ok((event.event_type == HookEventType::SessionEnd
+                && self.block_end.load(Ordering::Relaxed))
+            .then(|| HookResponse {
+                decision: HookDecision::Block,
+                reason: Some("fixture blocked SessionEnd".into()),
+                ..Default::default()
+            }))
+        })
     }
     fn dispatch<'a>(
         &'a self,
@@ -481,11 +516,103 @@ fn dormant_hook_dispatch_runs_the_admitted_session_and_refuses_the_foreign_row()
             let foreign = deliver(&composition, &mut manager, FOREIGN_SESSION).await;
             assert!(matches!(foreign, Err(DispatchError::CallerScopeRefused)));
             assert_eq!(
-                *fixture.0.lock().unwrap(),
+                *fixture.seen.lock().unwrap(),
                 [
                     Seen::Rule(Some(LOCAL_SESSION), PassProject::Project(PROJECT)),
                     Seen::Handler(json!(LOCAL_SESSION))
                 ]
+            );
+            Ok(())
+        })
+}
+
+#[test]
+fn dormant_dispatch_tears_down_processor_only_on_allowed_session_end() -> anyhow::Result<()> {
+    let database = database()?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let transcript = root.join(format!("{LOCAL_SESSION}.jsonl"));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Arc::new(Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-session-end-processor-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            seed(&pool).await?;
+            let processor = test_processor(root, HUB, vec![LOCAL_SESSION]);
+            processor
+                .register(LOCAL_SESSION, &transcript, "claude")
+                .await?;
+            assert!(processor.state(LOCAL_SESSION).is_some());
+            let fixture = Arc::new(Fixture {
+                end_processor: Some(processor),
+                block_end: AtomicBool::new(true),
+                ..Default::default()
+            });
+            let driver = NativeRuleDriver::new(
+                HubRuleSource::new(Arc::clone(&pool)),
+                OwnedHubDriverStore::new(Arc::clone(&pool), HUB),
+                hook_definition_reads(Arc::clone(&pool)),
+                fixture.clone(),
+            );
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, HUB);
+            let coordinator = SessionCoordinator::default();
+            let (_worker_tx, worker_rx) = tokio::sync::watch::channel(None);
+            let worker: WorkerOps = WorkerOps::new(worker_rx);
+            let composition = HookDispatchComposition {
+                pool: &pool,
+                rows: &rows,
+                coordinator: &coordinator,
+                hub_machine: HUB,
+                project: PassProject::Project(PROJECT),
+                worker: &worker,
+                remaining_preparation: fixture.as_ref(),
+                receipt_inbox: None,
+                terminal: fixture.as_ref(),
+                refs: None,
+                project_reads: fixture.as_ref(),
+                health: fixture.as_ref(),
+                transcript: &UnboundCompactionReader,
+                deferred: &UnboundDeferredMaterialization,
+                handlers: fixture.as_ref(),
+                rules: &driver,
+                observers: fixture.as_ref(),
+                webhooks: fixture.as_ref(),
+            };
+            let processor = fixture.end_processor.as_ref().unwrap();
+            let mut end = event(LOCAL_SESSION);
+            end.event_type = HookEventType::SessionEnd;
+            let handler = Seen::Handler(json!(LOCAL_SESSION));
+            let mut blocked_event = end.clone();
+            let blocked = deliver_event(
+                &composition,
+                &mut HookManager::default(),
+                &mut blocked_event,
+            )
+            .await?;
+            assert_eq!(blocked.decision, HookDecision::Block);
+            assert_eq!(
+                blocked.reason.as_deref(),
+                Some("fixture blocked SessionEnd")
+            );
+            assert!(processor.state(LOCAL_SESSION).is_some());
+            assert!(!fixture.seen.lock().unwrap().contains(&handler));
+
+            fixture.block_end.store(false, Ordering::Relaxed);
+            let allowed =
+                deliver_event(&composition, &mut HookManager::default(), &mut end).await?;
+            assert_eq!(allowed.decision, HookDecision::Allow);
+            assert!(fixture.seen.lock().unwrap().contains(&handler));
+            assert!(
+                processor.state(LOCAL_SESSION).is_none(),
+                "allowed SessionEnd should unregister the processor"
             );
             Ok(())
         })
@@ -661,7 +788,7 @@ fn dormant_dispatch_settles_admitted_receipts_before_rules() -> anyhow::Result<(
             assert_eq!(committed.0, "acknowledged");
             assert!(
                 fixture
-                    .0
+                    .seen
                     .lock()
                     .unwrap()
                     .contains(&Seen::ReceiptVariable(Some(json!("committed"))))

@@ -51,7 +51,7 @@ const PROMPT_KEY: &str = "session_summary.prompt";
 const FEATURE_PREFIX: &str = "session_summary.";
 /// Python's answer for a summary that is not valid.
 pub(crate) const INVALID_SUMMARY: &str = "Unable to generate a valid session summary";
-const SESSION_CHANGED: &str = "Session changed during summary generation";
+pub(crate) const SESSION_CHANGED: &str = "Session changed during summary generation";
 /// The reason appended when the model produced nothing (declared divergence: Python's
 /// detail carries no reason).
 const PROVIDER_ERROR: &str = "provider error";
@@ -141,9 +141,13 @@ pub(crate) struct CoreResult {
 
 type Outcome = Option<Result<Arc<CoreResult>, CoreFailure>>;
 
-/// The generations running now, one per session.
+/// The generations running now, one per session and ownership: a request joins only a
+/// generation that read the session under the same machine and project.
 #[derive(Default)]
-pub struct SummaryFlights(Mutex<HashMap<Uuid, watch::Receiver<Outcome>>>);
+pub struct SummaryFlights(Mutex<HashMap<FlightKey, watch::Receiver<Outcome>>>);
+
+/// A session id with the machine and project its row named when the generation read it.
+type FlightKey = (Uuid, Uuid, Uuid);
 
 impl SummaryFlights {
     /// Python's `generate_session_summaries` for the route: join the session's running
@@ -157,13 +161,14 @@ impl SummaryFlights {
         join: Option<&SummaryJoinPort>,
     ) -> Result<CoreResult, CoreFailure> {
         let id = session.id;
+        let key = (id, session.machine_id, session.project_id);
         let (mut outcome, attached) = {
             let mut flights = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            match flights.get(&id) {
+            match flights.get(&key) {
                 Some(running) => (running.clone(), true),
                 None => {
                     let (publish, outcome) = watch::channel(None);
-                    flights.insert(id, outcome.clone());
+                    flights.insert(key, outcome.clone());
                     let flights = Arc::clone(self);
                     tokio::spawn(async move {
                         let run = tokio::spawn(async move { run_core(&deps, &session).await });
@@ -175,7 +180,7 @@ impl SummaryFlights {
                             .0
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .remove(&id);
+                            .remove(&key);
                         let _ = publish.send(Some(result));
                     });
                     (outcome, false)
@@ -771,6 +776,7 @@ pub(crate) async fn write_expected_summary(
                    AND transcript_path IS NOT DISTINCT FROM $8
                    AND last_activity IS NOT DISTINCT FROM $9 AND status = $10
                    AND summary_generated_at IS NOT DISTINCT FROM $11
+                   AND machine_id = $12 AND project_id = $13
                  RETURNING project_id, summary_generated_at",
                 &[
                     &expected.id,
@@ -784,6 +790,8 @@ pub(crate) async fn write_expected_summary(
                     &expected.last_activity,
                     &expected.status,
                     &expected.summary_generated_at,
+                    &expected.machine_id,
+                    &expected.project_id,
                 ],
             )
             .await?;
@@ -816,7 +824,8 @@ async fn reset_processing_failures(
              WHERE id = $1 AND transcript_processing_failure_count > 0
                AND source = $2 AND external_id = $3
                AND transcript_path IS NOT DISTINCT FROM $4
-               AND last_activity IS NOT DISTINCT FROM $5 AND status = $6",
+               AND last_activity IS NOT DISTINCT FROM $5 AND status = $6
+               AND machine_id = $7 AND project_id = $8",
             &[
                 &session.id,
                 &session.source,
@@ -824,6 +833,8 @@ async fn reset_processing_failures(
                 &session.transcript_path,
                 &session.last_activity,
                 &session.status,
+                &session.machine_id,
+                &session.project_id,
             ],
         )
         .await?;

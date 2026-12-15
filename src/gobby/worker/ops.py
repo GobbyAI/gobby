@@ -280,6 +280,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"session_ids": StrArray()},
     ),
     DomainOp(
+        name="submit_notice_wakes",
+        func="gobby.worker.mailbox:submit_notice_wakes",
+        params={"session_ids": StrArray()},
+    ),
+    DomainOp(
         name="poll_live_wakes",
         func="gobby.worker.mailbox:poll_live_wakes",
         params={"job_id": Str()},

@@ -20,8 +20,9 @@ use std::sync::Arc;
 use gobby_core::postgres_pool::Pool;
 use tokio::sync::watch;
 
-pub use families::{AI, AI_EMBEDDING_SWITCH, AiFamily, DormantFamily};
+pub use families::{AI, AiFamily, DormantFamily};
 pub use providers::{PROVIDERS, ProvidersFamily};
+pub use switch::AI_EMBEDDING_SWITCH;
 
 use config::{AiConfigSnapshot, SecretSource};
 use host::AiHost;
@@ -46,6 +47,7 @@ pub struct AiState {
     local_context: Option<Arc<LocalContextService>>,
     pub(crate) embedding_cache: llm::embed_cache::EmbeddingCache,
     pub(crate) recovery: llm::readiness::Cooldowns,
+    decision_cooldowns: decisions::Cooldowns,
 }
 
 impl AiState {
@@ -76,6 +78,7 @@ impl AiState {
             local_context,
             embedding_cache: llm::embed_cache::EmbeddingCache::default(),
             recovery: llm::readiness::Cooldowns::default(),
+            decision_cooldowns: decisions::Cooldowns::default(),
         })
     }
 

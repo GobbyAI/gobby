@@ -190,7 +190,7 @@ excluded file mode fails as `repository_binding_mismatch`, naming the commit and
 no working-tree fallback. Explicit line ranges can read historical paths absent
 from the current index. Indexed symbol, search, and graph offsets require their
 file hashes to match the selected source or fail as `stale_range` or
-`fact_mismatch`.
+`fact_index_mismatch`.
 
 When `binding` is omitted, the CLI records current HEAD and tree as provenance
 and reads the working tree under the project root. Those bytes must match the
@@ -223,14 +223,16 @@ collection schema, changed embedding response identity, and provider failures
 are `semantic_failure`. Hybrid failures never fall back to lexical-only results.
 
 All evidence contract errors exit `2`, write one JSON object to stderr, and
-leave stdout empty. Codes include `snapshot_binding_mismatch`,
-`missing_git_object`, `invalid_object_id`, `invalid_selector`, `unsafe_path`,
-`path_not_tracked`, `fact_snapshot_mismatch`, `index_incomplete`,
-`index_unavailable`, `graph_unavailable`, `semantic_failure`,
-`semantic_identity_mismatch`, `continuation_mismatch`, `narrowing_required`,
-and `unsupported_schema`. Recovery text tells callers whether to correct the
-request, restore a managed store, fetch the exact Git object, or repair index
-facts; the CLI performs none of those mutations automatically.
+leave stdout empty. Codes include `invalid_evidence_request`,
+`unsupported_evidence_format`, `stale_admission_bypass_forbidden`,
+`repository_binding_mismatch`, `git_error`, `invalid_selector`, `unsafe_path`,
+`stale_range`, `fact_index_mismatch`, `index_unavailable`, `graph_unavailable`,
+`semantic_failure`, `semantic_identity_required`, `semantic_identity_mismatch`,
+`continuation_mismatch`, `narrowing_required`, `contract_error`, and
+`unsupported_schema`. Recovery text tells callers whether to correct the
+request, restore a managed store, fetch the exact Git object, or run
+`gcode index` in the owning checkout; the CLI performs none of those mutations
+automatically.
 
 ## Scope
 

@@ -10,7 +10,7 @@ pub(crate) mod embed_transport;
 mod endpoint;
 pub mod generate;
 pub mod generation;
-mod images;
+pub(crate) mod images;
 pub mod readiness;
 pub mod startup;
 pub(crate) mod status;

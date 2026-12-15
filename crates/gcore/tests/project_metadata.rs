@@ -480,6 +480,125 @@ fn missing_metadata_is_absent() {
 }
 
 #[test]
+fn marker_publish_uses_held_directory_and_preserves_existing_marker() {
+    bounded("publish with a held directory", || {
+        let project = Project::new();
+        let guard = lock(&project.root, MAX_LOCK_WAIT).unwrap();
+        let held = project.root.join("held");
+        fs::rename(project.gobby(), &held).unwrap();
+        fs::create_dir(project.gobby()).unwrap();
+        project.write_metadata(br#"{"name":"replacement directory"}"#);
+
+        let first = object(json!({"name": "initial marker"}));
+        let second = object(json!({"name": "retry"}));
+        assert!(guard.publish(&first).expect("publish in held directory"));
+        assert!(!guard.publish(&second).unwrap());
+        assert_eq!(guard.read(), Ok(Some(first)));
+        assert_eq!(mode_of(&held.join("project.json")), 0o600);
+        assert_eq!(
+            fs::read(project.metadata()).unwrap().as_slice(),
+            br#"{"name":"replacement directory"}"#
+        );
+    });
+}
+
+#[test]
+fn marker_replace_uses_held_directory() {
+    bounded("replace with a held directory", || {
+        let project = Project::new();
+        project.write_metadata(br#"{"name":"original"}"#);
+        let guard = lock(&project.root, MAX_LOCK_WAIT).unwrap();
+        fs::rename(project.gobby(), project.root.join("held")).unwrap();
+        fs::create_dir(project.gobby()).unwrap();
+        project.write_metadata(br#"{"name":"replacement directory"}"#);
+
+        let updated = object(json!({"name": "renamed", "policy": {"preserved": true}}));
+        guard.replace(&updated).expect("replace in held directory");
+        assert_eq!(guard.read(), Ok(Some(updated)));
+        assert_eq!(
+            fs::read(project.metadata()).unwrap().as_slice(),
+            br#"{"name":"replacement directory"}"#
+        );
+    });
+}
+
+#[test]
+fn marker_remove_uses_held_directory() {
+    bounded("remove with a held directory", || {
+        let project = Project::new();
+        project.write_metadata(br#"{"name":"original"}"#);
+        let guard = lock(&project.root, MAX_LOCK_WAIT).unwrap();
+        fs::rename(project.gobby(), project.root.join("held")).unwrap();
+        fs::create_dir(project.gobby()).unwrap();
+        project.write_metadata(br#"{"name":"replacement directory"}"#);
+
+        guard.remove().expect("remove in held directory");
+        assert_eq!(guard.read(), Ok(None));
+        assert_eq!(
+            fs::read(project.metadata()).unwrap().as_slice(),
+            br#"{"name":"replacement directory"}"#
+        );
+    });
+}
+
+#[test]
+fn shared_writable_directory_refuses_marker_mutation() {
+    bounded("marker writes require a trusted directory", || {
+        let empty = Project::new();
+        let existing = Project::new();
+        existing.write_metadata(br#"{"name":"original"}"#);
+        set_mode(&empty.gobby(), 0o770);
+        set_mode(&existing.gobby(), 0o770);
+        let empty_guard = lock(&empty.root, MAX_LOCK_WAIT).unwrap();
+        let existing_guard = lock(&existing.root, MAX_LOCK_WAIT).unwrap();
+        let original = object(json!({"name": "original"}));
+        let candidate = object(json!({"name": "candidate"}));
+        assert_eq!(empty_guard.read(), Ok(None));
+        assert_eq!(existing_guard.read(), Ok(Some(original.clone())));
+
+        let outcomes = [
+            empty_guard.publish(&candidate).map(|_| ()),
+            existing_guard.replace(&candidate),
+            existing_guard.remove(),
+        ];
+        assert_eq!(
+            outcomes.map(|outcome| outcome.err().map(|error| error.kind())),
+            [Some(std::io::ErrorKind::PermissionDenied); 3]
+        );
+        assert_eq!(empty_guard.read(), Ok(None));
+        assert_eq!(existing_guard.read(), Ok(Some(original)));
+        assert!(marker_temps(&empty).is_empty());
+        assert!(marker_temps(&existing).is_empty());
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn extended_acl_refuses_marker_mutation_on_macos() {
+    bounded("marker writes refuse extended ACLs", || {
+        let project = Project::new();
+        set_mode(&project.gobby(), 0o700);
+        let mut chmod = Command::new("/bin/chmod");
+        chmod
+            .args(["+a", "everyone allow readattr"])
+            .arg(project.gobby());
+        let (status, _) = ChildProcess::spawn(chmod).finish();
+        assert!(status.success(), "chmod should add the test ACL");
+        assert_eq!(mode_of(&project.gobby()), 0o700);
+        let guard = lock(&project.root, MAX_LOCK_WAIT).unwrap();
+        assert_eq!(guard.read(), Ok(None));
+
+        let candidate = object(json!({"name": "candidate"}));
+        assert_eq!(
+            guard.publish(&candidate).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(guard.read(), Ok(None));
+        assert!(marker_temps(&project).is_empty());
+    });
+}
+
+#[test]
 fn committed_object_is_returned() {
     let project = Project::new();
     let expected = project.committed();

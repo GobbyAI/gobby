@@ -162,6 +162,7 @@ pub fn apply_index(
                 request.full,
                 &request.files,
                 request.final_batch.as_ref(),
+                None,
             )
         },
     )

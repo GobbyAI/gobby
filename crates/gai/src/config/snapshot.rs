@@ -341,18 +341,26 @@ pub(super) fn decision_route(decisions: &Json, kind: DecisionKind) -> DecisionRo
     }
 }
 
-pub(crate) struct SystemOneEndpoint<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecisionWire {
+    SystemOne,
+    OpenRouter,
+}
+
+pub(crate) struct DecisionEndpoint<'a> {
     settings: &'a Json,
+    pub(crate) wire: DecisionWire,
     pub(crate) base: &'a str,
     pub(crate) model: &'a str,
     pub(crate) timeout: std::time::Duration,
+    pub(crate) failure_cooldown_seconds: f64,
     pub(crate) max_input_tokens: u32,
     pub(crate) max_request_bytes: Option<u32>,
     pub(crate) max_question_tokens: Option<u32>,
     pub(crate) max_state_tokens: u32,
 }
 
-impl SystemOneEndpoint<'_> {
+impl DecisionEndpoint<'_> {
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
         fn matches_settings(left: &Json, right: &Json) -> bool {
             let Json::Object(fields) = left else {
@@ -368,35 +376,57 @@ impl SystemOneEndpoint<'_> {
 }
 
 impl AiConfigSnapshot {
-    pub(crate) fn systemone_decision_endpoint(
-        &self,
-        kind: DecisionKind,
-    ) -> Option<SystemOneEndpoint<'_>> {
+    pub(crate) fn decision_endpoint(&self, kind: DecisionKind) -> Option<DecisionEndpoint<'_>> {
         let decisions = field(field(&self.tree, "ai"), "decisions");
         let settings = decision_endpoint(decisions, kind)?;
-        if !decision_wires(kind).contains(&"systemone")
-            || text(field(settings, "wire_api")) != Some("systemone")
+        let wire_api = text(field(settings, "wire_api"))?;
+        if !decision_wires(kind).contains(&wire_api)
             || *field(settings, "api_key") != Json::Null
             || *field(settings, "identity_contract") != Json::Null
             || field(settings, "long_context") == &Json::Bool(true)
         {
             return None;
         }
-        let seconds = match field(settings, "timeout_seconds") {
-            Json::Float(seconds) => *seconds,
-            Json::Int(seconds) => seconds.parse().ok()?,
+        let wire = match (wire_api, kind) {
+            ("systemone", _) => DecisionWire::SystemOne,
+            ("openrouter-decisions", DecisionKind::Choice | DecisionKind::Box) => {
+                DecisionWire::OpenRouter
+            }
             _ => return None,
         };
-        Some(SystemOneEndpoint {
+        Some(DecisionEndpoint {
             settings,
+            wire,
             base: text(field(settings, "api_base"))?,
             model: text(field(settings, "model"))?,
-            timeout: std::time::Duration::try_from_secs_f64(seconds).ok()?,
+            timeout: std::time::Duration::try_from_secs_f64(seconds(field(
+                settings,
+                "timeout_seconds",
+            ))?)
+            .ok()?,
+            failure_cooldown_seconds: seconds(field(settings, "failure_cooldown_seconds"))?,
             max_input_tokens: unsigned(field(settings, "max_input_tokens"))?,
             max_request_bytes: unsigned(field(settings, "max_request_bytes")),
-            max_question_tokens: unsigned(field(settings, "backend_max_question_tokens")),
-            max_state_tokens: unsigned(field(settings, "backend_max_state_tokens"))
-                .unwrap_or(65536),
+            max_question_tokens: unsigned(field(settings, "backend_max_question_tokens")).or(
+                match wire {
+                    DecisionWire::SystemOne => None,
+                    DecisionWire::OpenRouter => Some(32000),
+                },
+            ),
+            max_state_tokens: unsigned(field(settings, "backend_max_state_tokens")).unwrap_or(
+                match wire {
+                    DecisionWire::SystemOne => 65536,
+                    DecisionWire::OpenRouter => 64000,
+                },
+            ),
         })
+    }
+}
+
+fn seconds(value: &Json) -> Option<f64> {
+    match value {
+        Json::Float(seconds) => Some(*seconds),
+        Json::Int(seconds) => seconds.parse().ok(),
+        _ => None,
     }
 }

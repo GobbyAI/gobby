@@ -17,6 +17,7 @@ from gobby.terminals.host_events import (
     HostEvent,
     HostEventStream,
     InputActivityEvent,
+    TerminalExitedEvent,
     collect_gap_cut,
 )
 from gobby.terminals.host_protocol import control_socket_path
@@ -61,7 +62,7 @@ async def apply_host_event(manager: TerminalHostManager, event: HostEvent) -> No
                     await result
             except Exception:
                 logger.exception("input activity sink failed for terminal %s", event.terminal_id)
-    else:
+    elif isinstance(event, TerminalExitedEvent):
         # Nothing else keeps a dead terminal's exit code, so the log is its record.
         logger.info(
             "terminal %s exited with code %s",
@@ -78,12 +79,17 @@ async def apply_host_event(manager: TerminalHostManager, event: HostEvent) -> No
     manager.last_event_seq = event.seq
 
 
+def _observe(manager: TerminalHostManager, event: HostEvent) -> None:
+    writer = getattr(manager._client, "connection_id", None)
+    manager.composer_ledger.observe_host_event(event, writer_connection=writer)
+
+
 async def recover_event_gap(manager: TerminalHostManager, stream: HostEventStream) -> None:
     client = manager._client
     if client is None:
         raise ConnectionError("gterm control client unavailable")
     snapshot, replay = await collect_gap_cut(
-        stream, client.list_inventory, manager.composer_ledger.observe_host_event
+        stream, client.list_inventory, lambda event: _observe(manager, event)
     )
     await manager.reconcile(
         host_rows=list(snapshot.rows),
@@ -100,6 +106,7 @@ async def event_reader_loop(manager: TerminalHostManager) -> None:
     while not manager._stop_requested:
         stream: HostEventStream | None = None
         ledger = manager.composer_ledger
+        ledger.await_subscription()
         try:
             # The composer ledger's cursor, restored across daemon restarts, trails the
             # manager's; replaying from it lets the ledger see input the manager skips.
@@ -115,19 +122,29 @@ async def event_reader_loop(manager: TerminalHostManager) -> None:
             previous_epoch = manager.last_event_epoch
             stream = await connect_event_stream(manager, since)
             manager._event_stream = stream
-            ledger.resume_host(stream.epoch, stream.seq, since=since, gap=stream.gap)
+            ledger.resume_host(
+                stream.epoch,
+                stream.seq,
+                since=since,
+                gap=stream.gap,
+                composer_gap=getattr(stream, "composer_gap", None),
+                composer_floor=getattr(stream, "composer_floor", None),
+            )
             if previous_epoch is None or stream.gap or stream.epoch != previous_epoch:
                 await recover_event_gap(manager, stream)
             async for event in stream:
-                ledger.observe_host_event(event)
+                _observe(manager, event)
                 if event.epoch != manager.last_event_epoch:
                     break
                 await apply_host_event(manager, event)
+            ledger.await_subscription()
         except asyncio.CancelledError:
+            ledger.await_subscription()
             raise
         except HostManagerStopped:
             return
         except Exception as exc:
+            ledger.await_subscription()
             manager.last_error = str(exc)
             if manager._stop_requested or manager.host_drained:
                 return

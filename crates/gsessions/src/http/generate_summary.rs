@@ -8,11 +8,11 @@ use std::time::Instant;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{Method, Response, StatusCode};
 use axum::routing::post;
 use gobby_core::admission::{self, Admission, Caller, Refusal};
-use gobby_core::machine::read_machine_id_from_home;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -20,7 +20,8 @@ use super::mutations::{PREFIX, body_value, unavailable, unprocessable};
 use super::{admit, detail, internal_error, json_response};
 use crate::family::{SessionServices, SessionsHost};
 use crate::model::SessionRow;
-use crate::refs::python_uuid;
+use crate::owner::{OwnerSummary, http_answer, remote_owned};
+use crate::rendered::require_local;
 use crate::summaries::{CoreResult, INVALID_SUMMARY, SummaryDeps, SummaryFlights};
 use crate::summary_options::{
     FinalSource, SummaryOptions, append_notes, code_context, reply_extras, store_final_summary,
@@ -79,20 +80,31 @@ async fn generate<S: SessionsHost>(
     let Some(services) = host.session_services() else {
         return unavailable();
     };
-    let Some(model) = services.summary_model() else {
-        return detail(StatusCode::SERVICE_UNAVAILABLE, "LLM service not available");
+    // Python answers a missing model before anything else; a remote owner's request needs
+    // none here, so the session is read first and every local answer keeps Python's order.
+    let model = services.summary_model();
+    let read = match Uuid::try_parse(&session_id) {
+        Ok(id) => literal_row(services.pool(), id).await,
+        Err(_) => Ok(None),
     };
-    let Ok(id) = Uuid::try_parse(&session_id) else {
-        return not_found();
+    let session = match (read, model.is_some()) {
+        (Ok(Some(session)), _) => session,
+        (_, false) => return no_model(),
+        (Ok(None), true) => return not_found(),
+        (Err(_), true) => return internal_error(),
     };
-    let session = match literal_row(services.pool(), id).await {
-        Ok(Some(session)) => session,
-        Ok(None) => return not_found(),
-        Err(_) => return internal_error(),
+    // A nil identity reads as unknown, so the refusal says `unavailable`.
+    let local = services.local_machine();
+    if remote_owned(&session, local) {
+        return forward(&services, &session, &parts, &bytes).await;
+    }
+    let Some(model) = model else {
+        return no_model();
     };
-    if let Err(remote) = local_owner(&services, &session) {
+    if let Err(remote) = require_local(&session, local) {
         return detail(StatusCode::FORBIDDEN, &remote);
     }
+    let id = session.id;
     let deps = SummaryDeps {
         pool: services.pool_handle(),
         transcripts: services.transcripts(),
@@ -213,18 +225,31 @@ fn not_found() -> Response<Body> {
     detail(StatusCode::NOT_FOUND, "Session not found")
 }
 
-/// Python's `require_local_session_ownership`: the refusal names both machines.
-fn local_owner(services: &SessionServices, session: &SessionRow) -> Result<(), String> {
-    let local = read_machine_id_from_home(services.home())
-        .ok()
-        .and_then(|machine| python_uuid(machine.trim()))
-        .filter(|machine| !machine.is_nil());
-    if local == Some(session.machine_id) {
-        return Ok(());
-    }
-    let local = local.map_or_else(|| "unavailable".to_owned(), |machine| machine.to_string());
-    Err(format!(
-        "Session {} belongs to remote machine {}; local machine is {local}",
-        session.id, session.machine_id
-    ))
+fn no_model() -> Response<Body> {
+    detail(StatusCode::SERVICE_UNAVAILABLE, "LLM service not available")
+}
+
+/// The owning machine answers for its session. Nothing is read, generated or written here.
+async fn forward(
+    services: &SessionServices,
+    session: &SessionRow,
+    parts: &Parts,
+    body: &[u8],
+) -> Response<Body> {
+    let request = OwnerSummary {
+        machine_id: session.machine_id,
+        session_id: session.id,
+        body: body.to_vec(),
+        content_type: parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    };
+    let reply = match services.owner_channel() {
+        Some(channel) => Some(channel.generate_summary(request).await),
+        None => None,
+    };
+    let (status, body) = http_answer(reply, session);
+    json_response(status, &body)
 }
