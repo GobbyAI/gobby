@@ -244,7 +244,8 @@ async fn start_resolves_provider_and_live_model_like_python() {
 }
 
 use gobby_ai::switch::coordinator::{
-    EmbeddingSwitchCoordinator, SwitchControl, SwitchRun, SwitchRunInput, SwitchRunner,
+    CoordinatorError, EmbeddingSwitchCoordinator, SwitchControl, SwitchRun, SwitchRunInput,
+    SwitchRunner,
 };
 use gobby_ai::switch::{StageOutcome, stage};
 use gobby_core::embedding_generation::{EmbeddingGenerationSnapshot, SwitchJournal};
@@ -1063,8 +1064,11 @@ async fn coordinator_start_captures_once_and_records_sanitized_stage_error() {
         Vec::<String>::new(),
         "a persisted switch must be reported before a provider request",
     );
-    assert!(
-        refused.is_err(),
-        "the persisted switch blocks a second start"
+    assert_eq!(
+        refused,
+        Err(CoordinatorError::PersistedConflict {
+            run_id,
+            phase: SwitchPhase::Staging,
+        }),
     );
 }
