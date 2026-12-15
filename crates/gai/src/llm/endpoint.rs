@@ -1,0 +1,559 @@
+//! Named generation endpoint adapters: Python `llm/local.py` (`LocalLLMProvider`),
+//! `llm/local_provider_adapters.py` and the vLLM served-model resolution of
+//! `agents/local_model.py:409-482`. Local-context refresh (local.py:102-134) is not here.
+
+use std::time::Duration;
+
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, Method};
+use bytes::Bytes;
+use gobby_runtime::pystr::{isspace, lower, strip};
+use serde_json::{Map, Value, json};
+
+use super::candidates::{Attempt, py_str};
+use super::generation::{GenerationError, TextGenerationRequest, TextResult};
+use super::images::{PreparedImage, prepare_image_inputs};
+use crate::AiState;
+use crate::config::{AiConfigSnapshot, GenerationEndpoint};
+use crate::host::{HostRequest, HostResponse, HostTimeouts, TransportError};
+use crate::registry::CapabilityBinding;
+
+/// The OpenAI client's connect and read timeouts (local_provider_adapters.py:35-47).
+const OPENAI_TIMEOUTS: HostTimeouts = HostTimeouts {
+    connect: Duration::from_secs(5),
+    read: Duration::from_secs(120),
+};
+/// httpx `timeout=300.0` on the LM Studio and Ollama chat POSTs (:385, :457).
+const NATIVE_CHAT_TIMEOUTS: HostTimeouts = HostTimeouts {
+    connect: Duration::from_secs(300),
+    read: Duration::from_secs(300),
+};
+/// httpx `timeout=10.0` on the vLLM model list (agents/local_model.py:436-441).
+const VLLM_MODELS_TIMEOUTS: HostTimeouts = HostTimeouts {
+    connect: Duration::from_secs(10),
+    read: Duration::from_secs(10),
+};
+/// The default system prompt every endpoint adapter sends.
+const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant.";
+/// `max_tokens or 8000` (local_provider_adapters.py:285, :384).
+const DEFAULT_MAX_TOKENS: u64 = 8000;
+/// `_CLOUD_MODEL_ALIASES` (llm/local.py:29-46).
+const CLOUD_MODEL_ALIASES: [&str; 12] = [
+    "haiku",
+    "sonnet",
+    "opus",
+    "fable",
+    "gpt-4o",
+    "gpt-4o-mini",
+    "gpt-5",
+    "gpt-5-mini",
+    "o1",
+    "o3",
+    "o3-mini",
+    "o4-mini",
+];
+const VLLM_AUTO_MODEL: &str = "auto";
+
+fn failed(message: &str) -> GenerationError {
+    GenerationError::Failed(message.to_owned())
+}
+
+/// `LocalLLMProvider.generate_text_result` (llm/local.py:195-217) for one endpoint binding.
+pub(super) async fn generate(
+    state: &AiState,
+    config: &AiConfigSnapshot,
+    binding: &CapabilityBinding,
+    request: &TextGenerationRequest,
+    attempt: &Attempt,
+) -> Result<TextResult, GenerationError> {
+    let init_failure = || {
+        GenerationError::Failed(format!(
+            "Failed to initialize text_generate adapter for provider {}",
+            gobby_runtime::pystr::repr(&binding.provider)
+        ))
+    };
+    let name = binding
+        .metadata
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .or_else(|| binding.provider.strip_prefix("endpoint:"))
+        .ok_or_else(init_failure)?;
+    let endpoint = config
+        .generation_endpoints()
+        .remove(name)
+        .ok_or_else(init_failure)?;
+    let protocol = Protocol::of(&endpoint.protocol).ok_or_else(init_failure)?;
+    if endpoint.api_base.is_empty() || endpoint.model.is_empty() {
+        return Err(init_failure());
+    }
+    // The key is read here, placed only into sensitive Authorization headers and hashed
+    // for the local-context identity, then dropped.
+    let key = config
+        .generation_endpoint_key(name, state.secrets())
+        .await
+        .map_err(|_| failed("generation endpoint credential is unavailable"))?;
+    let auth = bearer(key.as_deref())?;
+    let credential = key
+        .as_deref()
+        .and_then(crate::local_context::LocalContextCredential::from_key);
+    drop(key);
+
+    let requested = resolve_model(attempt.model.as_deref(), &endpoint.model);
+    let model = if protocol == Protocol::Vllm {
+        served_model(state, &endpoint.api_base, auth.as_ref(), &requested).await?
+    } else {
+        requested
+    };
+    if let (Some(store), Some(service)) = (state.local_store(), state.local_context())
+        && let Some(route) = crate::local_context::LocalContextRoute::from_endpoint(
+            &store.machine_id,
+            name,
+            &endpoint,
+            &model,
+            None,
+            credential.as_ref(),
+        )
+        && route.is_local
+    {
+        service.refresh(route).await;
+    }
+    let images = match request.images.as_deref() {
+        Some(images) if !images.is_empty() => prepare_image_inputs(images).await?,
+        _ => Vec::new(),
+    };
+    let chat = Chat {
+        prompt: &request.prompt,
+        system_prompt: request
+            .system_prompt
+            .as_deref()
+            .filter(|system| !system.is_empty())
+            .unwrap_or(DEFAULT_SYSTEM_PROMPT),
+        model: &model,
+        max_tokens: request.max_tokens,
+        images: &images,
+    };
+    match protocol {
+        Protocol::OpenaiCompatible | Protocol::Vllm => {
+            let base = if protocol == Protocol::Vllm {
+                format!("{}/v1", vllm_origin(&endpoint.api_base))
+            } else {
+                endpoint.api_base.clone()
+            };
+            openai_chat(state, &base, auth.as_ref(), &chat, attempt).await
+        }
+        Protocol::Lmstudio => lmstudio_chat(state, &endpoint, auth.as_ref(), &chat).await,
+        Protocol::Ollama => ollama_chat(state, &endpoint, &chat).await,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    OpenaiCompatible,
+    Vllm,
+    Lmstudio,
+    Ollama,
+}
+
+impl Protocol {
+    /// `create_local_provider_adapter` (local_provider_adapters.py:87-97).
+    fn of(protocol: &str) -> Option<Protocol> {
+        Some(match protocol {
+            "openai-compatible" => Protocol::OpenaiCompatible,
+            "vllm" => Protocol::Vllm,
+            "lmstudio" => Protocol::Lmstudio,
+            "ollama" => Protocol::Ollama,
+            _ => return None,
+        })
+    }
+}
+
+struct Chat<'a> {
+    prompt: &'a str,
+    system_prompt: &'a str,
+    model: &'a str,
+    max_tokens: Option<u64>,
+    images: &'a [PreparedImage],
+}
+
+/// `_resolve_model` (llm/local.py:140-157): a cloud alias falls back to the endpoint model.
+fn resolve_model(model: Option<&str>, default: &str) -> String {
+    match model {
+        Some(model) if !CLOUD_MODEL_ALIASES.contains(&lower(model).as_str()) => model.to_owned(),
+        _ => default.to_owned(),
+    }
+}
+
+/// `Authorization: Bearer <key>` for a non-empty key (local_provider_adapters.py:169-173,
+/// agents/local_model.py:76-80), marked sensitive so no formatter prints it.
+fn bearer(key: Option<&str>) -> Result<Option<HeaderValue>, GenerationError> {
+    let Some(key) = key.filter(|key| !key.is_empty()) else {
+        return Ok(None);
+    };
+    let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+        .map_err(|_| failed("generation endpoint credential is not a valid header value"))?;
+    value.set_sensitive(true);
+    Ok(Some(value))
+}
+
+fn json_headers(auth: Option<&HeaderValue>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(auth) = auth {
+        headers.insert(AUTHORIZATION, auth.clone());
+    }
+    headers
+}
+
+async fn send(
+    state: &AiState,
+    method: Method,
+    url: String,
+    headers: HeaderMap,
+    body: Bytes,
+    timeouts: HostTimeouts,
+) -> Result<HostResponse, GenerationError> {
+    let request = HostRequest {
+        method,
+        url,
+        headers,
+        body,
+        timeouts,
+    };
+    state
+        .host()
+        .send(request)
+        .await
+        .map_err(|error| match error {
+            TransportError::Timeout => failed("Request timed out."),
+            TransportError::Connect(_) => failed("Connection error."),
+            TransportError::Other(_) => failed("Transport error."),
+        })
+}
+
+fn json_body(payload: &Value) -> Result<Bytes, GenerationError> {
+    serde_json::to_vec(payload)
+        .map(Bytes::from)
+        .map_err(|_| failed("generation payload did not serialize"))
+}
+
+/// A non-2xx status fails the attempt; the response body, which may echo request material,
+/// is never read into any message.
+fn success(response: HostResponse) -> Result<HostResponse, GenerationError> {
+    if response.status.is_success() {
+        return Ok(response);
+    }
+    Err(GenerationError::Failed(format!(
+        "endpoint returned HTTP {}",
+        response.status.as_u16()
+    )))
+}
+
+/// `OpenAICompatibleLocalProviderAdapter.generate_text_result` (:248-295).
+async fn openai_chat(
+    state: &AiState,
+    base: &str,
+    auth: Option<&HeaderValue>,
+    chat: &Chat<'_>,
+    attempt: &Attempt,
+) -> Result<TextResult, GenerationError> {
+    let user_content = if chat.images.is_empty() {
+        json!(chat.prompt)
+    } else {
+        let mut parts: Vec<Value> = chat
+            .images
+            .iter()
+            .map(|image| json!({"type": "image_url", "image_url": {"url": image.data_url}}))
+            .collect();
+        parts.push(json!({"type": "text", "text": chat.prompt}));
+        Value::Array(parts)
+    };
+    let mut payload = json!({
+        "model": chat.model,
+        "messages": [
+            {"role": "system", "content": chat.system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        "max_tokens": chat.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+    });
+    if let Some(effort) = attempt
+        .reasoning_effort
+        .as_deref()
+        .filter(|effort| *effort != "auto")
+    {
+        payload["reasoning_effort"] = json!(effort);
+    }
+    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+    let response = send(
+        state,
+        Method::POST,
+        url,
+        json_headers(auth),
+        json_body(&payload)?,
+        OPENAI_TIMEOUTS,
+    )
+    .await
+    .and_then(success)?;
+    let data: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| failed("OpenAI-compatible endpoint returned invalid JSON"))?;
+    let content = data["choices"][0]["message"]["content"]
+        .as_str()
+        .filter(|content| content.chars().any(|c| !isspace(c)))
+        .ok_or_else(|| failed("OpenAI-compatible provider returned blank content"))?;
+    Ok(TextResult {
+        text: content.to_owned(),
+        usage: data.get("usage").and_then(integer_fields),
+    })
+}
+
+/// `_usage_dict` (:100-115): the usage object's integer fields.
+fn integer_fields(usage: &Value) -> Option<Map<String, Value>> {
+    let Value::Object(fields) = usage else {
+        return None;
+    };
+    let usage: Map<String, Value> = fields
+        .iter()
+        .filter(|(_, value)| value.is_i64() || value.is_u64())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    (!usage.is_empty()).then_some(usage)
+}
+
+/// `LMStudioLocalProviderAdapter.generate_text_result` and `_post_chat` (:357-421).
+async fn lmstudio_chat(
+    state: &AiState,
+    endpoint: &GenerationEndpoint,
+    auth: Option<&HeaderValue>,
+    chat: &Chat<'_>,
+) -> Result<TextResult, GenerationError> {
+    let input = if chat.images.is_empty() {
+        json!(chat.prompt)
+    } else {
+        let mut parts: Vec<Value> = chat
+            .images
+            .iter()
+            .map(|image| json!({"type": "image", "data_url": image.data_url}))
+            .collect();
+        parts.push(json!({"type": "message", "content": chat.prompt}));
+        Value::Array(parts)
+    };
+    let payload = json!({
+        "model": chat.model,
+        "input": input,
+        "system_prompt": chat.system_prompt,
+        "stream": false,
+        "store": false,
+        "max_output_tokens": chat.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+    });
+    let url = format!("{}/api/v1/chat", origin(&endpoint.api_base));
+    let data = native_chat(state, url, json_headers(auth), &payload, "LM Studio").await?;
+    let usage = token_usage(
+        data.get("stats").filter(|stats| stats.is_object()),
+        "input_tokens",
+        "total_output_tokens",
+    );
+    Ok(TextResult {
+        text: lmstudio_text(&data),
+        usage,
+    })
+}
+
+/// `OllamaLocalProviderAdapter.generate_text_result` and `_post_chat` (:435-493). The chat
+/// POST carries no configured key.
+async fn ollama_chat(
+    state: &AiState,
+    endpoint: &GenerationEndpoint,
+    chat: &Chat<'_>,
+) -> Result<TextResult, GenerationError> {
+    // `_ollama_chat_payload` (:513-539).
+    let mut user = json!({"role": "user", "content": chat.prompt});
+    if !chat.images.is_empty() {
+        user["images"] = chat
+            .images
+            .iter()
+            .map(|image| Value::String(image.encoded.clone()))
+            .collect();
+    }
+    let mut payload = json!({
+        "model": chat.model,
+        "messages": [{"role": "system", "content": chat.system_prompt}, user],
+        "stream": false,
+        "keep_alive": -1,
+    });
+    if let Some(max_tokens) = chat.max_tokens.filter(|tokens| *tokens > 0) {
+        payload["options"] = json!({"num_predict": max_tokens});
+    }
+    let url = format!("{}/api/chat", origin(&endpoint.api_base));
+    let data = native_chat(state, url, json_headers(None), &payload, "Ollama").await?;
+    let usage = token_usage(Some(&data), "prompt_eval_count", "eval_count");
+    let text = data["message"]["content"]
+        .as_str()
+        .or_else(|| data["response"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    Ok(TextResult { text, usage })
+}
+
+/// The shared `_post_chat` shape: `raise_for_status`, `response.json()` and the object check.
+/// Both refusals after the status are Python `ValueError`s.
+async fn native_chat(
+    state: &AiState,
+    url: String,
+    headers: HeaderMap,
+    payload: &Value,
+    label: &str,
+) -> Result<Value, GenerationError> {
+    let response = send(
+        state,
+        Method::POST,
+        url,
+        headers,
+        json_body(payload)?,
+        NATIVE_CHAT_TIMEOUTS,
+    )
+    .await
+    .and_then(success)?;
+    match serde_json::from_slice::<Value>(&response.body) {
+        Ok(data @ Value::Object(_)) => Ok(data),
+        Ok(_) => Err(GenerationError::Rejected(format!(
+            "{label} returned a non-object response"
+        ))),
+        Err(error) => Err(GenerationError::Rejected(error.to_string())),
+    }
+}
+
+/// `_lmstudio_usage` (:192-208) and `_ollama_usage` (:176-189).
+fn token_usage(
+    source: Option<&Value>,
+    prompt: &str,
+    completion: &str,
+) -> Option<Map<String, Value>> {
+    let source = source?;
+    let prompt = source.get(prompt).and_then(Value::as_i64);
+    let completion = source.get(completion).and_then(Value::as_i64);
+    if prompt.is_none() && completion.is_none() {
+        return None;
+    }
+    let mut usage = Map::new();
+    if let Some(prompt) = prompt {
+        usage.insert("prompt_tokens".into(), json!(prompt));
+    }
+    if let Some(completion) = completion {
+        usage.insert("completion_tokens".into(), json!(completion));
+    }
+    let total = prompt
+        .unwrap_or_default()
+        .saturating_add(completion.unwrap_or_default());
+    usage.insert("total_tokens".into(), json!(total));
+    Some(usage)
+}
+
+/// `_lmstudio_text` (:496-510).
+fn lmstudio_text(data: &Value) -> String {
+    if let Some(output) = data.get("output").and_then(Value::as_array) {
+        return output
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+            .map(|item| match item.get("content") {
+                Some(content) if truthy(content) => py_str(content),
+                _ => String::new(),
+            })
+            .collect();
+    }
+    ["content", "text", "response"]
+        .iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
+/// `_origin` (local_provider_adapters.py:161-166): scheme and netloc of the base.
+fn origin(api_base: &str) -> String {
+    let normalized = api_base.trim_end_matches('/');
+    if let Some((scheme, rest)) = normalized.split_once("://") {
+        let netloc = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if !scheme.is_empty() && !netloc.is_empty() {
+            return format!("{}://{netloc}", scheme.to_ascii_lowercase());
+        }
+    }
+    normalized.to_owned()
+}
+
+/// `_vllm_origin` (providers/capabilities/local_context_vllm.py:52-60).
+fn vllm_origin(api_base: &str) -> String {
+    let base = strip(api_base).trim_end_matches('/');
+    match base.strip_suffix("/v1") {
+        Some(base) => base.trim_end_matches('/').to_owned(),
+        None => base.to_owned(),
+    }
+}
+
+/// `resolve_vllm_served_model` (agents/local_model.py:417-482): one `GET {origin}/v1/models`,
+/// then `auto` takes the single served model and an explicit model must be served.
+async fn served_model(
+    state: &AiState,
+    api_base: &str,
+    auth: Option<&HeaderValue>,
+    requested: &str,
+) -> Result<String, GenerationError> {
+    let url = format!("{}/v1/models", vllm_origin(api_base));
+    let response = send(
+        state,
+        Method::GET,
+        url,
+        json_headers(auth),
+        Bytes::new(),
+        VLLM_MODELS_TIMEOUTS,
+    )
+    .await
+    .and_then(success)?;
+    let catalog: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| failed("vLLM endpoint returned invalid model catalog JSON"))?;
+    let served = served_model_ids(&catalog);
+    let requested = strip(requested);
+    if requested == VLLM_AUTO_MODEL {
+        return match served.as_slice() {
+            [only] => Ok(only.clone()),
+            _ => Err(failed("model: auto requires exactly one served vLLM model")),
+        };
+    }
+    if served.iter().any(|model| model == requested) {
+        return Ok(requested.to_owned());
+    }
+    Err(failed("vLLM endpoint does not serve the requested model"))
+}
+
+/// `parse_vllm_served_records(...).model_ids()` (local_context_vllm.py:41-49, :86-128).
+fn served_model_ids(catalog: &Value) -> Vec<String> {
+    let records = catalog
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| catalog.get("models").and_then(Value::as_array));
+    let mut ids: Vec<String> = Vec::new();
+    for record in records.into_iter().flatten() {
+        let id = ["id", "model", "name"].iter().find_map(|key| {
+            record
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(strip)
+                .filter(|id| !id.is_empty())
+        });
+        if let Some(id) = id
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
+}

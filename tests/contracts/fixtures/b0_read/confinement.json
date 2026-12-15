@@ -1,0 +1,50 @@
+[
+  {
+    "source": "tasks_http_get_browser_cross_project",
+    "waiver": "tasks.http-detail.foreign-object"
+  },
+  {
+    "source": "tasks_http_get_browser_cross_project",
+    "path_suffix": "/comments",
+    "seed": "peer-comment.sql",
+    "waiver": "tasks.http-comments.foreign-object",
+    "python_body": {
+      "comments": [
+        {
+          "id": "7e000000-0000-4000-8000-0000000000c1",
+          "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000003201",
+          "parent_comment_id": null,
+          "author": "synthetic-peer",
+          "author_type": "session",
+          "body": "Synthetic peer comment",
+          "created_at": "2026-01-06T00:00:00Z",
+          "updated_at": "2026-01-06T00:00:00Z"
+        }
+      ],
+      "count": 1,
+      "total": 1
+    }
+  },
+  {
+    "source": "tasks_http_get_browser_cross_project",
+    "path_suffix": "/dependencies",
+    "waiver": "tasks.http-dependencies.foreign-root",
+    "python_body": {
+      "id": "c0c0e512-4a1b-4c2d-8e3f-000000003201",
+      "ref": "#1",
+      "title": "Synthetic peer browser read task",
+      "task_type": "task"
+    }
+  },
+  {
+    "source": "tasks_http_dependencies_list_browser",
+    "seed": "foreign-branch.sql",
+    "waiver": "tasks.http-dependencies.foreign-branch",
+    "python_blocker": {
+      "id": "7e000000-0000-4000-8000-0000000000f3",
+      "ref": "#1",
+      "title": "Synthetic foreign blocker",
+      "task_type": "task"
+    }
+  }
+]

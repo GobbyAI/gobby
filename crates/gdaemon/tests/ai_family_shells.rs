@@ -291,6 +291,37 @@ async fn admitted_class(request: Request<Body>) -> ([(&'static str, &'static str
 
 static CLAIMING_FAMILY: ClaimingFamily = ClaimingFamily;
 
+struct PoolBaselineFamily;
+
+impl RouteFamily<FrontDoorState> for PoolBaselineFamily {
+    fn name(&self) -> &'static str {
+        "pool-baseline-fixture"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[
+            "/api/llm",
+            "/api/embeddings",
+            "/api/embeddings/switch",
+            "/api/providers",
+        ]
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn claims(&self, _parts: &axum::http::request::Parts) -> bool {
+        false
+    }
+}
+
+static POOL_BASELINE_FAMILY: PoolBaselineFamily = PoolBaselineFamily;
+
 fn native_routes() -> BTreeMap<String, RouteBackend> {
     FAMILIES_EXPECTED
         .iter()
@@ -387,6 +418,27 @@ async fn send(door: &FrontDoor, request: Request<Body>) -> Answer {
     }
 }
 
+async fn send_with_pool_accesses(
+    door: &FrontDoor,
+    request: Request<Body>,
+    tripwire: &TcpListener,
+) -> (Answer, usize) {
+    let reply = send(door, request);
+    tokio::pin!(reply);
+    let mut connections = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            accepted = tripwire.accept() => {
+                let (connection, _) = accepted.expect("trip-wire connection");
+                // Keep the synthetic connection open until the request completes.
+                connections.push(connection);
+            }
+            answer = &mut reply => return (answer, connections.len()),
+        }
+    }
+}
+
 fn backend_answer() -> Answer {
     Answer {
         status: StatusCode::OK,
@@ -469,6 +521,14 @@ async fn families_are_scoped_and_fail_closed() {
         .expect("trip-wire bind");
     let tripwire_port = tripwire.local_addr().expect("trip-wire address").port();
     let context = Arc::new(pool_tripwire(tripwire_port));
+    let baseline_tripwire = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("baseline trip-wire bind");
+    let baseline_port = baseline_tripwire
+        .local_addr()
+        .expect("baseline trip-wire address")
+        .port();
+    let baseline_context = Arc::new(pool_tripwire(baseline_port));
     let browsers = Arc::new(BrowserTestingRegistry::new());
     let callers = callers(&browsers);
     let home = tempfile::tempdir().expect("credential fixture home");
@@ -512,6 +572,9 @@ async fn families_are_scoped_and_fail_closed() {
     ] {
         let ai = door(state, FAMILIES, &native_routes());
         let empty = door(state, &[], &BTreeMap::new());
+        let mut baseline_state = state.clone();
+        baseline_state.context = Arc::clone(&baseline_context);
+        let baseline = door(&baseline_state, &[&POOL_BASELINE_FAMILY], &BTreeMap::new());
 
         for (method, path) in &ROWS {
             for caller in &callers {
@@ -520,8 +583,27 @@ async fn families_are_scoped_and_fail_closed() {
                     continue;
                 }
                 let label = format!("{owner:?} owner, {method} {path}, {}", caller.label);
-                let actual = send(&ai, request(method, path, &caller.headers)).await;
                 let class_b_post = class_b && method == Method::POST && *path == "/api/embeddings";
+                let native_refusal = class_b_post && owner == BrowserTestingOwner::Native;
+                // A selected unclaiming Native family runs the same admission
+                // enrichment before falling through to the proxy.
+                let (native_baseline, baseline_accesses) = send_with_pool_accesses(
+                    &baseline,
+                    request(method, path, &caller.headers),
+                    &baseline_tripwire,
+                )
+                .await;
+                if native_refusal {
+                    assert!(
+                        seen.try_recv().is_err(),
+                        "{label}: native baseline forwarded"
+                    );
+                } else {
+                    assert_eq!(only_forwarded(&mut seen, &label).uri, *path);
+                }
+                let (actual, ai_accesses) =
+                    send_with_pool_accesses(&ai, request(method, path, &caller.headers), &tripwire)
+                        .await;
                 // browser_sessions.py:81–87 and auth_service.py:311–320 deny this POST.
                 // The Native owner answers at the door. The Python owner relays to the stub.
                 let expected = if class_b_post {
@@ -530,24 +612,27 @@ async fn families_are_scoped_and_fail_closed() {
                     backend_answer()
                 };
                 assert_eq!(actual, expected, "{label}: AI door");
+                assert_eq!(native_baseline, actual, "{label}: native baseline door");
+                assert!(
+                    ai_accesses <= baseline_accesses,
+                    "{label}: dormant AI route opened {ai_accesses} pool connections vs {baseline_accesses} on the unclaiming Native baseline",
+                );
 
-                if class_b_post && owner == BrowserTestingOwner::Native {
+                let forwarded = if native_refusal {
                     assert!(seen.try_recv().is_err(), "{label}: AI door forwarded");
-                    assert_eq!(
-                        send(&empty, request(method, path, &caller.headers)).await,
-                        expected,
-                        "{label}: empty door"
-                    );
-                    assert!(seen.try_recv().is_err(), "{label}: empty door forwarded");
-                    continue;
-                }
-
-                let forwarded = only_forwarded(&mut seen, &label);
+                    None
+                } else {
+                    Some(only_forwarded(&mut seen, &label))
+                };
                 assert_eq!(
                     send(&empty, request(method, path, &caller.headers)).await,
                     actual,
                     "{label}: empty door"
                 );
+                let Some(forwarded) = forwarded else {
+                    assert!(seen.try_recv().is_err(), "{label}: empty door forwarded");
+                    continue;
+                };
                 let baseline = only_forwarded(&mut seen, &label);
                 assert_eq!(
                     forwarded.method, baseline.method,
@@ -573,9 +658,10 @@ async fn families_are_scoped_and_fail_closed() {
 
     let control = door(&native, &[&CLAIMING_FAMILY], &BTreeMap::new());
     for caller in callers.iter().filter(|caller| caller.admitted.is_some()) {
-        let reply = send(
+        let (reply, _) = send_with_pool_accesses(
             &control,
             request(&Method::GET, "/api/providers/models", &caller.headers),
+            &tripwire,
         )
         .await;
         assert_eq!(
@@ -599,13 +685,15 @@ async fn families_are_scoped_and_fail_closed() {
     }
     assert!(seen.try_recv().is_err(), "native control forwarded");
 
-    // An attempted connection remains in the listener backlog until accepted.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), tripwire.accept())
-            .await
-            .is_err(),
-        "dormant AI routes accessed the serve pool",
-    );
+    // A connection outside the measured requests remains in the listener backlog.
+    for (label, listener) in [("AI", &tripwire), ("native baseline", &baseline_tripwire)] {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err(),
+            "unmeasured {label} serve-pool connection",
+        );
+    }
     let serve_pool = context
         .serve_pool()
         .expect("control has the trip-wire pool");

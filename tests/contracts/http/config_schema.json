@@ -1919,6 +1919,26 @@
           "default": 300.0,
           "description": "Timeout for each per-file graph/vector projection sync command"
         },
+        "codex_hook_observations.pending_bytes": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Maximum complete rollout size for pending shell workdir evidence"
+        },
+        "codex_hook_observations.tail_bytes": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum rollout tail size for completed commands and reasoning effort"
+        },
         "communications.auto_create_sessions": {
           "type": "boolean",
           "namespace": "communications",
@@ -2007,7 +2027,7 @@
           "visibility": "public",
           "activation": "live",
           "machineExport": false,
-          "default": 256000,
+          "default": 225000,
           "description": "Tool-block threshold for standard and unknown context windows"
         },
         "context_handoff.extended_block_tokens": {
@@ -3026,6 +3046,16 @@
           "default": [],
           "description": "Per-provider additionalContext character limits keyed by session source (claude, grok, codex, droid, agy). Unset providers use additional_context_limit.",
           "pattern": "hooks.additional_context_limits.{provider}"
+        },
+        "hooks.claude_saved_result_bytes": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
         },
         "hooks.provider_timeout": {
           "type": "integer",
@@ -4438,6 +4468,58 @@
           "default": 30,
           "description": "Minutes of inactivity before active sessions are marked idle"
         },
+        "session_lifecycle.agy_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of AGY transcripts; unset uses ~/.gemini/antigravity-cli/brain"
+        },
+        "session_lifecycle.claude_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Claude Code transcripts; unset uses ~/.claude/projects"
+        },
+        "session_lifecycle.codex_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Codex transcripts; unset uses ~/.codex/sessions"
+        },
+        "session_lifecycle.droid_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Droid transcripts; unset uses ~/.factory/sessions"
+        },
         "session_lifecycle.expire_check_interval_minutes": {
           "type": "integer",
           "namespace": "session_lifecycle",
@@ -4447,6 +4529,19 @@
           "machineExport": false,
           "default": 60,
           "description": "How often to check for stale sessions (minutes)"
+        },
+        "session_lifecycle.grok_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Grok transcripts; unset uses ~/.grok/sessions"
         },
         "session_lifecycle.stale_session_timeout_hours": {
           "type": "integer",
@@ -4971,6 +5066,16 @@
           "machineExport": false,
           "default": true,
           "description": "Enable gterm host supervision for native terminals."
+        },
+        "terminal_host.frame_attach_ack_timeout_seconds": {
+          "type": "number",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Maximum wait for the host to acknowledge a frame attachment."
         },
         "terminal_host.health_interval_seconds": {
           "type": "number",
@@ -6047,16 +6152,6 @@
           "default": 120.0,
           "description": "Maximum seconds to wait for a single speech-to-text transcription."
         },
-        "voice.tts_chatterbox_max_generation_tokens": {
-          "type": "integer",
-          "namespace": "voice",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": 1000,
-          "description": "Maximum Turbo speech tokens to generate per utterance. Gobby defaults to the upstream 1000-token cap and relies on clause-level chunking to bound individual synthesis calls."
-        },
         "voice.tts_clause_max_chars": {
           "type": "integer",
           "namespace": "voice",
@@ -6097,16 +6192,6 @@
           "default": true,
           "description": "Enable text-to-speech output in voice mode (requires enabled=True)."
         },
-        "voice.tts_mps_memory_limit_gb": {
-          "type": "number",
-          "namespace": "voice",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": 12.0,
-          "description": "Absolute torch-MPS memory cap (GB) for TTS, converted to an allocator fraction of Metal's recommended working set at model load."
-        },
         "voice.tts_provider": {
           "type": "string",
           "namespace": "voice",
@@ -6114,8 +6199,8 @@
           "visibility": "public",
           "activation": "live",
           "machineExport": false,
-          "default": "chatterbox",
-          "description": "TTS provider id: 'chatterbox' or 'crane' (external voice cloning)."
+          "default": "crane",
+          "description": "TTS provider ID. Crane uses an external service."
         },
         "voice.tts_reference_audio": {
           "type": "string",
@@ -6125,7 +6210,7 @@
           "activation": "live",
           "machineExport": false,
           "default": "~/.gobby/voice/reference.wav",
-          "description": "Path to voice clone reference audio (10-20s WAV for supported providers)."
+          "description": "Path to a readable, nonempty WAV for voice cloning."
         },
         "voice.tts_reference_text": {
           "type": [
@@ -6138,17 +6223,7 @@
           "activation": "live",
           "machineExport": false,
           "default": null,
-          "description": "Optional transcript of the reference audio. Providers that support higher-fidelity cloning can use it; others ignore it."
-        },
-        "voice.tts_temperature": {
-          "type": "number",
-          "namespace": "voice",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": 0.55,
-          "description": "TTS sampling randomness (0.1–1.0, Chatterbox)."
+          "description": "Exact transcript of the reference audio, required by Crane for synthesis."
         },
         "voice.whisper_compute_type": {
           "type": "string",
@@ -6422,6 +6497,19 @@
           "machineExport": false,
           "default": true,
           "description": "Enable workflow engine"
+        },
+        "workflow.tdd_skill": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": "test-driven-development",
+          "description": "Skill loaded for claimed tasks that require test-driven development"
         },
         "workflow.timeout": {
           "type": "number",

@@ -1,13 +1,13 @@
 //! Hook authentication across the admission gate: the real front door and the real backend
 //! answer each credential case's marked hook POST while the generation is pending exactly as
-//! they answer the same unmarked POST once it is open, on status, code and dispatch count, and
-//! both answers match the same request through a Python-leg start, which has no gate.
+//! they answer the same unmarked POST once it is open, on status, code and dispatch count.
+//! Both answers are checked against the case's expected result.
 //!
 //! The cases are the backend authentication cases of
 //! `tests/servers/test_hook_auth_replay_marker.py`, with their credentials seeded the same way
 //! against the daemon's own signing key, break-glass file and database. A case refused only for
-//! its route is sent once the generation is open and to the Python leg, since the gate refuses
-//! every write but the marked hook replay while pending.
+//! its route is sent once the generation is open, since the pending gate only admits marked
+//! hook replay writes.
 
 use std::path::Path;
 use std::time::Duration;
@@ -18,9 +18,8 @@ use serde_json::{Value, json};
 
 use super::wakes::{envelope_id, now_ms, pre_tool_use};
 use super::{
-    BOOTED, BOOTSTRAP, Case, GDAEMON, REPO_ROOT, WAIT, admission_state, boots, checkout_python,
-    gated, get, held, home_of, json_lines, python_serve, release, run_wake_seed, rust_serve, seed,
-    test_hub, wait_open, wait_until,
+    BOOTED, Case, GDAEMON, REPO_ROOT, WAIT, admission_state, boots, checkout_python, gated, held,
+    home_of, json_lines, release, run_wake_seed, rust_serve, seed, test_hub, wait_open, wait_until,
 };
 
 /// The Rust leg's backend script: the lifecycle bootstrap plus an in-worker browser-session mint.
@@ -36,7 +35,6 @@ const CLAIM_PATH: &str = "/api/tasks/synthetic-task/claim";
 const MARKER: &str = "X-Gobby-Hook-Replay";
 const ENVELOPE_HEADER: &str = "X-Gobby-Envelope-Id";
 const BREAK_GLASS_HEADER: &str = "X-Gobby-Break-Glass";
-const SIGN_IN_LINK: &str = "/api/auth/sign-in-link";
 /// The wait after a batch of sends before its dispatches are counted. The hook route records an
 /// execution before it answers, so this only covers a late write of the record.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -357,34 +355,6 @@ fn mint_in_worker(daemon: &FullDaemon, credentials: &Credentials) -> String {
     std::fs::read_to_string(home.join(MINTED)).expect("read the minted cookie")
 }
 
-/// Mints a browser session through the daemon's sign-in link, as a managed caller does.
-fn mint_through_sign_in(daemon: &FullDaemon, credentials: &Credentials) -> String {
-    let minted = send_raw(daemon, SIGN_IN_LINK, &live_agent(credentials), &json!({}));
-    let link = minted
-        .as_ref()
-        .filter(|(status, _)| *status == 200)
-        .and_then(|(_, body)| body["url"].as_str())
-        .unwrap_or_else(|| panic!("the sign-in link was minted: {minted:?}"))
-        .to_owned();
-    let query = link
-        .split_once("/api/auth/sign-in?")
-        .map(|(_, query)| query)
-        .unwrap_or_else(|| panic!("the link names the sign-in route: {link}"));
-    let url = format!("{}/api/auth/sign-in?{query}", daemon.front_door());
-    let response = match agent().get(&url).call() {
-        Ok(response) => response,
-        Err(error) => error.into_response().expect("the sign-in answered"),
-    };
-    let status = response.status();
-    response
-        .all("set-cookie")
-        .into_iter()
-        .find_map(|header| header.strip_prefix("gobby_session="))
-        .and_then(|rest| rest.split(';').next())
-        .map(str::to_owned)
-        .unwrap_or_else(|| panic!("the sign-in ({status}) set the session cookie"))
-}
-
 /// What the Rust leg answered: each pending case's marked POST and every case's unmarked POST.
 struct RustLeg {
     pending: Vec<Answer>,
@@ -443,44 +413,6 @@ fn rust_leg(cases: &[AuthCase]) -> RustLeg {
     RustLeg { pending, open }
 }
 
-/// Whether the startup-progress row reports the restart recovery done.
-fn recovery_ended(daemon: &FullDaemon) -> bool {
-    get(daemon, "/api/admin/startup-progress").is_some_and(|(status, body)| {
-        status == 200 && body["restart_recovery_pending"] == json!(false)
-    })
-}
-
-/// What the Python leg answered: every case marked, then every case unmarked.
-struct PythonLeg {
-    marked: Vec<Answer>,
-    unmarked: Vec<Answer>,
-}
-
-fn python_leg(cases: &[AuthCase]) -> PythonLeg {
-    let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
-        .backend_script(BOOTSTRAP)
-        .ready_on_file(BOOTED)
-        .serve_binary(&python_serve())
-        .seed(seed(Case {
-            python_leg: true,
-            ..Case::default()
-        }))
-        .start()
-        .expect("the Python-leg daemon starts with the service lifecycle bootstrap");
-    assert!(
-        wait_until(WAIT, || recovery_ended(&daemon)),
-        "the Python leg's startup recovery ended"
-    );
-    let mut credentials = credentials(&daemon);
-    credentials.browser_cookie = mint_through_sign_in(&daemon, &credentials);
-    let all: Vec<&AuthCase> = cases.iter().collect();
-    let marked = answers(&daemon, &all, &credentials, true);
-    let unmarked = answers(&daemon, &all, &credentials, false);
-    let report = daemon.teardown().expect("teardown");
-    assert!(!report.processes_alive_at_drop);
-    PythonLeg { marked, unmarked }
-}
-
 fn shown(answer: Option<&Answer>) -> String {
     answer.map_or_else(
         || "not sent".to_owned(),
@@ -495,9 +427,8 @@ fn shown(answer: Option<&Answer>) -> String {
     )
 }
 
-/// Each credential case's marked hook POST in a pending generation, its unmarked POST once the
-/// generation is open, and both through the Python leg agree on status, code and dispatch count,
-/// and on the answer the case is pinned to.
+/// Each credential case's available pending and open answers match its expected status, code
+/// and dispatch count.
 #[test]
 fn a_marked_hook_post_while_pending_is_answered_as_the_unmarked_one_once_open() {
     let Some(_url) = test_hub() else { return };
@@ -505,26 +436,19 @@ fn a_marked_hook_post_while_pending_is_answered_as_the_unmarked_one_once_open() 
     let rust = rust_leg(&cases);
     println!("service auth Rust leg, pending: {:?}", rust.pending);
     println!("service auth Rust leg, open: {:?}", rust.open);
-    let python = python_leg(&cases);
     let mut pending = rust.pending.iter();
     let mut table = Vec::new();
     let mut disagreements = Vec::new();
     for (index, case) in cases.iter().enumerate() {
         let pending_answer = if case.pending { pending.next() } else { None };
         let open = &rust.open[index];
-        let oracle = &python.unmarked[index];
-        let oracle_marked = &python.marked[index];
         table.push(format!(
-            "{}: pending {}; open {}; oracle {}; oracle marked {}",
+            "{}: pending {}; open {}",
             case.name,
             shown(pending_answer),
             shown(Some(open)),
-            shown(Some(oracle)),
-            shown(Some(oracle_marked)),
         ));
-        let mut observed = pending_answer
-            .into_iter()
-            .chain([open, oracle, oracle_marked]);
+        let mut observed = pending_answer.into_iter().chain([open]);
         if observed.any(|answer| *answer != case.expected) {
             disagreements.push(case.name);
         }

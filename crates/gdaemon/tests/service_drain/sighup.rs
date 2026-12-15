@@ -1,7 +1,5 @@
 //! Signal the isolated serve process itself and record the resulting stop.
 
-use std::os::unix::process::ExitStatusExt as _;
-
 use super::*;
 
 struct SignalExit {
@@ -11,12 +9,10 @@ struct SignalExit {
     marker_exists: bool,
 }
 
-fn exit_on_sighup(leg: Leg, name: &str) -> SignalExit {
+fn exit_on_sighup(name: &str) -> SignalExit {
     let case = case(name, json!([]), &[], json!({}));
-    let mut drain = start(&case, leg).expect("start the isolated daemon");
-    drain
-        .wait_served(leg)
-        .expect("serve is ready before SIGHUP");
+    let mut drain = start(&case).expect("start the isolated daemon");
+    drain.wait_served().expect("serve is ready before SIGHUP");
     let worker = drain
         .daemon
         .current_worker_pid()
@@ -42,7 +38,7 @@ fn exit_on_sighup(leg: Leg, name: &str) -> SignalExit {
 #[test]
 fn rust_mode_sighup_takes_the_ordered_stop() {
     let Some(_url) = test_hub() else { return };
-    let exit = exit_on_sighup(Leg::Rust, "rust-sighup");
+    let exit = exit_on_sighup("rust-sighup");
     assert!(
         exit.status.success(),
         "Rust serve handled SIGHUP: {}",
@@ -73,11 +69,4 @@ fn rust_mode_sighup_takes_the_ordered_stop() {
     );
     assert!(!exit.marker_exists, "a signal stop wrote no marker");
     assert_eq!(exit.worker_events, ["signal", "shutdown", "exit"]);
-}
-
-#[test]
-fn python_mode_does_not_register_sighup() {
-    let Some(_url) = test_hub() else { return };
-    let exit = exit_on_sighup(Leg::Python, "python-sighup");
-    assert_eq!(exit.status.signal(), Some(libc::SIGHUP));
 }

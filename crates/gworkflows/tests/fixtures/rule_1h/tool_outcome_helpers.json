@@ -1,0 +1,511 @@
+{
+  "open_tool_error": [
+    {
+      "label": "exact_path",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'file_path': 'plans/example.md'}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "plans/example.md#9a284230",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "different_path",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'file_path': 'plans/other.md'}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "plans/example.md#9a284230",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": false
+      }
+    },
+    {
+      "label": "different_full_tool",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'file_path': 'plans/example.md'}",
+      "record": {
+        "tool": "fixture.other/Read",
+        "target_key": "plans/example.md#9a284230",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": false
+      }
+    },
+    {
+      "label": "numeric_key_matches_text",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{17: 'x'}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:4953f96d",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "boolean_key_matches_python_text",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{True: 'x'}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:85e0776c",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "none_key_matches_python_text",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{None: 'x'}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:95022028",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "tuple_key_matches_python_text",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{('a', 3): 'x'}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:efba6bef",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "text_key_wins_later_collision",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{17: 'old', '17': 'new'}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:72ea97aa",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "number_key_wins_later_collision",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'17': 'old', 17: 'new'}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:72ea97aa",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "tuple_path_sequence_matches_array",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'paths': ('z.md', 'a.md')}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "a.md+1#871d1fe4",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "tuple_values_match_array",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': ('leaf', 3)}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:1877116d",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "nested_tuple_and_nontext_key",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': ({4: 'x'},)}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:b45d44c2",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "nontext_tool",
+      "tool": 17,
+      "arguments_repr": "{'file_path': 'plans/example.md'}",
+      "record": {
+        "tool": "17",
+        "target_key": "plans/example.md#9a284230",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": false
+      }
+    },
+    {
+      "label": "null_tool",
+      "tool": null,
+      "arguments_repr": "{'file_path': 'plans/example.md'}",
+      "record": {
+        "tool": "None",
+        "target_key": "plans/example.md#9a284230",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": false
+      }
+    },
+    {
+      "label": "list_arguments",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "[{'file_path': 'plans/example.md'}]",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:44136fa3",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": false
+      }
+    },
+    {
+      "label": "tuple_arguments",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "({'file_path': 'plans/example.md'},)",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:44136fa3",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": false
+      }
+    },
+    {
+      "label": "scalar_arguments",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "'plans/example.md'",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:44136fa3",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": false
+      }
+    },
+    {
+      "label": "null_arguments",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "None",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:44136fa3",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": false
+      }
+    },
+    {
+      "label": "nested_bytes",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': b'leaf'}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:3648fb07",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "nested_complex",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': (2+3j)}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:00ca59a7",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "nested_values_view",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': dict_values(['leaf'])}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:e31cf8aa",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "nested_nan",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': nan}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:e912227b",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "nested_infinity",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': inf}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:c4f806d4",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "nested_wide_integer",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': 1208925819614629174706176}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:5453648d",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "tuple_at_hash_depth_matches_tuple",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': [[[[[[[[[[[[[[[('leaf',)]]]]]]]]]]]]]]]}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:f574ff39",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    },
+    {
+      "label": "tuple_at_hash_depth_differs_from_list",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': [[[[[[[[[[[[[[[('leaf',)]]]]]]]]]]]]]]]}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:04d76433",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": false
+      }
+    },
+    {
+      "label": "list_at_hash_depth_matches_list",
+      "tool": "fixture.tools/Read",
+      "arguments_repr": "{'selector': [[[[[[[[[[[[[[[['leaf']]]]]]]]]]]]]]]]}",
+      "record": {
+        "tool": "fixture.tools/Read",
+        "target_key": "args:04d76433",
+        "error": "synthetic unresolved error",
+        "first_at": "2026-11-04T04:30:00+00:00",
+        "last_at": "2026-11-04T04:30:00+00:00",
+        "count": 1
+      },
+      "python": {
+        "value": true
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "label": "unknown",
+      "data": {
+        "tool_name": "fixture-read"
+      },
+      "metadata": {},
+      "succeeded": {
+        "value": false
+      },
+      "failed": {
+        "value": false
+      }
+    },
+    {
+      "label": "explicit_success",
+      "data": {
+        "tool_name": "fixture-read"
+      },
+      "metadata": {
+        "is_failure": false
+      },
+      "succeeded": {
+        "value": true
+      },
+      "failed": {
+        "value": false
+      }
+    },
+    {
+      "label": "explicit_failure",
+      "data": {
+        "tool_name": "fixture-read"
+      },
+      "metadata": {
+        "is_failure": true
+      },
+      "succeeded": {
+        "value": false
+      },
+      "failed": {
+        "value": true
+      }
+    },
+    {
+      "label": "nonboolean_false_string",
+      "data": {
+        "tool_name": "fixture-read"
+      },
+      "metadata": {
+        "is_failure": "false"
+      },
+      "succeeded": {
+        "value": false
+      },
+      "failed": {
+        "value": false
+      }
+    },
+    {
+      "label": "nonboolean_zero",
+      "data": {
+        "tool_name": "fixture-read"
+      },
+      "metadata": {
+        "is_failure": 0
+      },
+      "succeeded": {
+        "value": false
+      },
+      "failed": {
+        "value": false
+      }
+    }
+  ]
+}

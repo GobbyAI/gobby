@@ -8,7 +8,7 @@ cases equal.
 
 ## Case format
 
-The `hooks` family freezes `POST /api/hooks/execute` as `parity: "proxy"`,
+The `hooks_recorded` family freezes `POST /api/hooks/execute` as `parity: "proxy"`,
 `origin: "python"`; see [Hook ingress](../../../docs/contracts/hook-ingress.md).
 Its operator-authenticated cases cover an envelope v1 Notification without a
 session row, replay using the same fixed envelope ID, a below-floor capability,
@@ -18,6 +18,13 @@ An envelope must name the daemon's own machine, as the hub's ghook stamps it, so
 these cases carry the isolated daemon's fixed `machine_id`
 (`21000000-0000-4000-8000-000000000002`).
 Envelope version 1 is independent of corpus version 2.
+The `hooks` family is gdaemon's dormant native door on the same path. Its one case,
+`hooks_execute_missing_auth`, satisfies the parity check only; `hooks_ingress.rs` covers
+the door itself. The recorded cases move to `hooks` when the door is activated.
+
+The `webhooks` family stays on Proxy by default. Its `webhooks_list_missing_auth`
+case pins the front door's 401 for `GET /api/webhooks` while the backend is down.
+`hooks_webhooks.rs` covers the native list and test routes.
 
 Each case is one JSON file at `schema_version` 2:
 
@@ -56,8 +63,15 @@ A `schema_version` bump re-records every case.
 - `cases`, the case file names in replay order;
 - `families`, one entry per family: `{"parity": "proxy" | "native", "origin": "python" | "gdaemon"}`.
   - `parity` is the route backend the Rust harness replays the family under.
-    `health` is `native`, because gdaemon implements it; every other family here
-    is `proxy`.
+    A family is `native` when gdaemon implements it, and `proxy` otherwise.
+    A family whose default backend is Proxy stays `proxy` until its activation,
+    even when it serves through claims, as `projects` and `ui` do.
+    The parity guard requires a registered family whose router serves routes to declare
+    `native` even while its default backend remains Proxy, as for `cron`, `hooks`,
+    `sessions`, `templates` and `webhooks`. The Templates case checks that its native
+    credential-free GET refusal matches the Python recording when the backend is down.
+    `auth` is `native`; its three cases are grant refusals on `POST /api/embeddings`
+    and satisfy the parity check only, while the v3 corpus covers its own routes.
   - `origin: python` families are recorded from the live e2e daemon. Their `up`
     cases are replayed by both harnesses.
   - `origin: gdaemon` families are authored from a gdaemon contract, such as the
@@ -79,6 +93,9 @@ Python cannot produce a `down` response, so `down` cases are authored by hand
 from the gdaemon contract and never recorded. `front_door_backend_down` is the
 typed 503 for a path the front door proxies. `health_backend_down` is the same 503 from
 gdaemon's native `health` handler, which also sets `x-gobby-served-by: gdaemon`.
+`code_index_backend_down` is the front door's 503 for a request under
+`/api/code-index` that the native family does not claim. It is a POST because the
+Compare soak scores every GET under a registered family's prefix.
 
 ## Credential recipes
 

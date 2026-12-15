@@ -18,14 +18,31 @@ use crate::common::gw2_harness::{
 };
 use crate::mcp_gw2_harness::create_rule;
 
-const CALL_PATH: &str = "/api/mcp/tools/call";
+/// Poll an observed fixture state until it is ready or its deadline expires.
+pub(crate) fn poll_fixture<T>(
+    deadline: Instant,
+    mut observe: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    loop {
+        if let Some(value) = observe() {
+            return Some(value);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
+pub(crate) const CALL_PATH: &str = "/api/mcp/tools/call";
 const CANCEL_PATH: &str = "/api/mcp/tools/cancel";
 /// A second project row, which no caller in these cases belongs to.
-const OTHER_PROJECT: &str = "4c000000-0000-4000-8000-0000000000b9";
+pub(crate) const OTHER_PROJECT: &str = "4c000000-0000-4000-8000-0000000000b9";
 /// The variable the synthetic rules count their passes in.
-const MARKS: &str = "fixture_marks";
+pub(crate) const MARKS: &str = "fixture_marks";
 /// The variable the worker keeps a session's unresolved tool errors in.
-const OPEN_ERRORS: &str = "open_tool_errors";
+pub(crate) const OPEN_ERRORS: &str = "open_tool_errors";
 /// The text the counting rule matches in a payload.
 const MARKED_PAYLOAD: &str = "count this pass";
 
@@ -45,14 +62,14 @@ fn recording_harness(native_mount: bool) -> GatewayHarness {
 }
 
 /// Where the worker's log and the recording server's calls stood before a request.
-struct Mark {
+pub(crate) struct Mark {
     log: usize,
     handled: usize,
 }
 
 /// What one request made the daemon do.
 #[derive(Debug, PartialEq, Eq)]
-struct Counts {
+pub(crate) struct Counts {
     /// Caller-context requests that reached Python, the ones it refuses included.
     asked: usize,
     /// Caller contexts the compatibility endpoint resolved.
@@ -67,7 +84,7 @@ struct Counts {
     handled: usize,
 }
 
-const NOTHING: Counts = Counts {
+pub(crate) const NOTHING: Counts = Counts {
     asked: 0,
     contexts: 0,
     ops: 0,
@@ -91,7 +108,7 @@ impl Counts {
     }
 
     /// One call its policy pass refused.
-    fn blocked(native_mount: bool) -> Self {
+    pub(crate) fn blocked(native_mount: bool) -> Self {
         let gateway = usize::from(native_mount);
         Self {
             asked: gateway,
@@ -102,7 +119,7 @@ impl Counts {
     }
 }
 
-fn mark(harness: &GatewayHarness) -> Mark {
+pub(crate) fn mark(harness: &GatewayHarness) -> Mark {
     Mark {
         log: harness.policy_log().len(),
         handled: harness.recorded_calls().len(),
@@ -110,7 +127,7 @@ fn mark(harness: &GatewayHarness) -> Mark {
 }
 
 /// The records of kind `event` since `mark`, without the after phase's.
-fn events(harness: &GatewayHarness, mark: &Mark, event: &str) -> Vec<Value> {
+pub(crate) fn events(harness: &GatewayHarness, mark: &Mark, event: &str) -> Vec<Value> {
     harness.policy_log()[mark.log..]
         .iter()
         .filter(|record| record["event"] == event && record["phase"] != "after")
@@ -120,7 +137,7 @@ fn events(harness: &GatewayHarness, mark: &Mark, event: &str) -> Vec<Value> {
 
 /// What the one request since `mark` made the daemon do. The endpoint derives a project once
 /// for a context, before the op answers, and once for a call, after it.
-fn counts(harness: &GatewayHarness, mark: &Mark) -> Counts {
+pub(crate) fn counts(harness: &GatewayHarness, mark: &Mark) -> Counts {
     let log = harness.policy_log();
     let records = &log[mark.log..];
     let decided = records
@@ -141,7 +158,7 @@ fn counts(harness: &GatewayHarness, mark: &Mark) -> Counts {
 }
 
 /// Every session variable row and every stored result: the state a refused call leaves alone.
-fn stored_state(harness: &GatewayHarness) -> Vec<String> {
+pub(crate) fn stored_state(harness: &GatewayHarness) -> Vec<String> {
     harness
         .query(
             "SELECT concat_ws(' ', session_id, variables, updated_at) FROM session_variables
@@ -156,7 +173,7 @@ fn stored_state(harness: &GatewayHarness) -> Vec<String> {
 }
 
 /// The sessions that have a variable row.
-fn sessions_with_variables(harness: &GatewayHarness) -> Vec<String> {
+pub(crate) fn sessions_with_variables(harness: &GatewayHarness) -> Vec<String> {
     harness
         .query(
             "SELECT session_id::text FROM session_variables ORDER BY 1",
@@ -177,13 +194,13 @@ fn call_body(payload: &str) -> Value {
 }
 
 /// `headers` with `name` set to `value`.
-fn with(mut headers: Headers, name: &'static str, value: &str) -> Headers {
+pub(crate) fn with(mut headers: Headers, name: &'static str, value: &str) -> Headers {
     headers.retain(|(held, _)| *held != name);
     headers.push((name, value.to_owned()));
     headers
 }
 
-fn post(
+pub(crate) fn post(
     harness: &GatewayHarness,
     path: &str,
     headers: &[(&'static str, String)],
@@ -207,7 +224,11 @@ fn call(
 }
 
 /// `agent`'s cancel of `call_id`.
-fn cancel(harness: &GatewayHarness, agent: &AgentSession, call_id: &str) -> (u16, Value) {
+pub(crate) fn cancel(
+    harness: &GatewayHarness,
+    agent: &AgentSession,
+    call_id: &str,
+) -> (u16, Value) {
     post(
         harness,
         CANCEL_PATH,
@@ -232,7 +253,7 @@ fn assert_completed(answered: &(u16, Value), payload: &str) {
 }
 
 /// Asserts that a call was refused by the rule named `rule`.
-fn assert_blocked(answered: &(u16, Value), rule: &str) {
+pub(crate) fn assert_blocked(answered: &(u16, Value), rule: &str) {
     let (status, answer) = answered;
     assert_eq!(*status, 200, "the call answered {answer}");
     assert_eq!(
@@ -787,18 +808,15 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
     let sent = Instant::now();
     let (blocked, answered) = std::thread::scope(|scope| {
         let called = scope.spawn(|| call(&harness, &agent, "held-write", &traced_payload()));
-        let blocked = loop {
+        let blocked = poll_fixture(sent + INVOKE_DEADLINE, || {
             let blocked = blocked_by_holder();
-            if !blocked.is_empty() {
-                break blocked;
-            }
             assert!(
-                !called.is_finished(),
-                "the call ended before its write waited: {:?}",
-                called.join()
+                !called.is_finished() || !blocked.is_empty(),
+                "the call ended before its write waited"
             );
-            std::thread::sleep(Duration::from_millis(50));
-        };
+            (!blocked.is_empty()).then_some(blocked)
+        })
+        .expect("the held write starts waiting before the deadline");
         (blocked, called.join().expect("the held call answers"))
     });
     let waited = sent.elapsed();
@@ -827,17 +845,11 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
     );
     // The op was invoked after the call was sent, so its own deadline is no earlier than this.
     let deadline = sent + INVOKE_DEADLINE;
-    let recording = loop {
+    let recording = poll_fixture(deadline, || {
         let waiting = blocked_by_holder();
-        if !waiting.is_empty() && waiting != blocked {
-            break waiting;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no write followed the one the evaluation gave up: {waiting:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
+        (!waiting.is_empty() && waiting != blocked).then_some(waiting)
+    })
+    .expect("no write followed the one the evaluation gave up");
     assert_eq!(recording.len(), 1, "one write waits: {recording:?}");
     assert!(
         events(&harness, &before, "op_reply").is_empty(),
@@ -846,13 +858,10 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
     assert_eq!(row(), settled, "neither write is committed");
 
     holder.rollback().expect("release the row");
-    while events(&harness, &before, "op_reply").is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "the worker never finished the released op"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_fixture(deadline, || {
+        (!events(&harness, &before, "op_reply").is_empty()).then_some(())
+    })
+    .expect("the worker never finished the released op");
     let recorded = harness
         .stored_variable(session, OPEN_ERRORS)
         .unwrap_or_default();

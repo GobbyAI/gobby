@@ -128,6 +128,8 @@ async def _run(
             or (handler_name is not None and job.action_config.get("handler") != handler_name)
         ):
             raise ValueError("cron action does not match an active unlinked claim")
+        if scheduler.handler_is_native_owned(job):
+            raise ValueError("cron_job_native_owned")
         project_context = await executor._run_db(scheduler._resolve_project_context, job.project_id)
         session_token = set_session_context(None)
         project_token = set_project_context(project_context)

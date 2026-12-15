@@ -193,6 +193,14 @@ impl EffectAuthority {
         }
     }
 
+    /// The daemon-owned authority this is, if it is one.
+    pub fn daemon_owned_authority(&self) -> Option<&DaemonOwnedAuthority> {
+        match &self.0 {
+            Kind::DaemonOwned(authority) => Some(authority),
+            Kind::ApiKey { .. } | Kind::Browser { .. } | Kind::Agent { .. } => None,
+        }
+    }
+
     /// The verified caller a Native handler running under this authority is given.
     pub fn tool_caller(&self) -> ToolCaller {
         match &self.0 {
@@ -285,8 +293,10 @@ impl DaemonOwnedAuthority {
     /// The authority's wire object.
     pub fn to_wire(&self) -> Json {
         let (bound, user_id) = match &self.launcher {
-            LauncherScope::Unbound => (false, None),
-            LauncherScope::Bound { user_id } => (true, user_id.as_deref()),
+            // The run fact never reaches the wire: a wire that carried it would be a way to
+            // construct one.
+            LauncherScope::Unbound { .. } => (false, None),
+            LauncherScope::Bound { user_id, .. } => (true, user_id.as_deref()),
         };
         json!({
             "class": "daemon_owned",

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::FamilyContext;
@@ -16,6 +16,7 @@ use super::SlotSpec;
 use crate::front_door::FrontDoorState;
 use crate::front_door::worker_admission::{AdmissionHandle, AdmissionWriter};
 use crate::lifecycle::backend::SupervisorExit;
+use crate::lifecycle::ownership::{OwnerKey, OwnerSelection, OwnerSnapshot};
 use crate::startup::progress::StartupProgress;
 
 #[path = "order.rs"]
@@ -34,6 +35,8 @@ pub struct RecoveryDriver {
     order: &'static [SlotSpec],
     /// The frozen native registrations.
     native: Vec<Registration>,
+    owners: OnceLock<Arc<OwnerSnapshot>>,
+
     /// The activation entries whose `before_spawn` runs before each spawn.
     entries: Vec<ActivationEntry<FrontDoorState>>,
     /// The context every native step runs with; its degraded set outlives each worker.
@@ -133,6 +136,8 @@ impl RecoveryDriver {
             cron_lease: Mutex::new(None),
             order,
             native,
+            owners: OnceLock::new(),
+
             entries,
             ctx,
             progress,
@@ -151,6 +156,31 @@ impl RecoveryDriver {
             held: Mutex::new((0, BTreeMap::new())),
             monitor_readiness: Default::default(),
         }
+    }
+
+    pub(crate) fn install_owners(&self, owners: Arc<OwnerSnapshot>) {
+        let installed = self.owners.get_or_init(|| Arc::clone(&owners));
+        assert!(
+            Arc::ptr_eq(installed, &owners),
+            "recovery owners are already installed"
+        );
+    }
+
+    fn owner_for(&self, slot: RecoverySlot) -> OwnerSelection {
+        self.owners.get().map_or(OwnerSelection::Legacy, |owners| {
+            owners.selection(OwnerKey::Recovery(slot))
+        })
+    }
+
+    fn registration_for(&self, slot: RecoverySlot) -> Option<&Registration> {
+        let family = match self.owner_for(slot) {
+            OwnerSelection::Legacy => None,
+            OwnerSelection::Python => return None,
+            OwnerSelection::Native(family) => Some(family),
+        };
+        self.native
+            .iter()
+            .find(|entry| entry.slot == slot && family.is_none_or(|family| entry.family == family))
     }
 
     pub fn with_admission(mut self, writer: AdmissionWriter) -> Self {
@@ -296,9 +326,8 @@ impl RecoveryDriver {
     /// called only where the step's output was its slot's required variant.
     fn remember(&self, slot: RecoverySlot) {
         let once = self
-            .native
-            .iter()
-            .any(|native| native.slot == slot && native.timing == StepTiming::OncePerProcess);
+            .registration_for(slot)
+            .is_some_and(|entry| entry.timing == StepTiming::OncePerProcess);
         if once {
             self.once_done
                 .lock()

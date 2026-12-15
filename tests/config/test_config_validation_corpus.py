@@ -87,6 +87,7 @@ from gobby.config.ui import UIConfig
 from gobby.config.validation_detection import ValidationCommandWrapper
 from gobby.config.validation_matchers import ValidationCommandMatcher
 from gobby.config.voice import OpenAICompatibleAudioBindingConfig, VoiceConfig
+from gobby.llm.sdk_utils import minimum_additional_context_limit
 from gobby.storage.config_mutations import ConfigMutations, ConfigValidationError
 from gobby.telemetry.config import TelemetrySettings
 
@@ -320,9 +321,15 @@ PORT_FUNCTIONS: dict[str, tuple[str, ...]] = {
         "gobby.telemetry.config.TelemetrySettings.validate_sample_rate",
         PATH_VALIDATOR,
     ),
-    # V43, the context-limit floor, lands at pair 43-44; no case here goes below it.
     "hooks": ("gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits",),
-    "code_index": ("gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_timezone",),
+    "code_index": (
+        "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_cron",
+        "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_timezone",
+    ),
+    "hooks_floor": (
+        "gobby.config.hooks.HookTimeoutConfig.require_context_limit_floor",
+        "gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits",
+    ),
 }
 # Validators that never raise: their cases show the effect instead of a refusal.
 # validate_profile_defaults only sees items FeatureCandidateConfig already accepted.
@@ -1617,6 +1624,28 @@ def _hooks_cases() -> list[PortCase]:
     ]
 
 
+def _hooks_floor_cases() -> list[PortCase]:
+    floor = "gobby.config.hooks.HookTimeoutConfig.require_context_limit_floor"
+    normalize = "gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits"
+    default = "additional_context_limit"
+    overrides = "additional_context_limits"
+    minimum = minimum_additional_context_limit()
+    below = minimum - 1
+    providers = ("claude", "grok", "codex", "droid", "agy")
+    rows: list[tuple[str, Expectation, dict[str, object]]] = [
+        (floor, "accept", {default: minimum}),
+        (floor, "reject", {default: below}),
+        (normalize, "accept", {overrides: dict.fromkeys(providers, minimum)}),
+        (normalize, "reject", {overrides: {"": below}}),
+        (normalize, "reject", {overrides: {"claude": minimum, " Claude ": below}}),
+    ]
+    rows.extend((normalize, "reject", {overrides: {p: below}}) for p in providers)
+    return [
+        PortCase("hooks_floor", function, expect, value, HookTimeoutConfig)
+        for function, expect, value in rows
+    ]
+
+
 def _code_index_cases() -> list[PortCase]:
     """Names every host answers alike.
 
@@ -1658,6 +1687,55 @@ def _code_index_cases() -> list[PortCase]:
         )
         for expect, names in rows
         for name in names
+    ] + _cron_cases()
+
+
+def _cron_cases() -> list[PortCase]:
+    """Expressions croniter 6.0.0 answers the same on every call and gcron answers alike.
+
+    croniter picks a random value for an out-of-field ``R(a-b)`` range on each call, so
+    no such row is here. The day-of-week mixtures where gcron and croniter differ
+    (``MON,MON#2`` and ``1-3#2``) belong to the cron chunk's own pair.
+    """
+    cron = "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_cron"
+    accepted = (
+        "0 2 * * *",
+        "*/15 * * * *",
+        "0 0 1 1 *",
+        "0 9-17 * * MON-FRI",
+        "0 0 1,15 * *",
+        "0 0 * JAN-MAR *",
+        "0 0 L * *",
+        "0 0 * * 5#3",
+        "30 2 * * * 15",
+        "@daily",
+    )
+    refused = (
+        "",
+        "* * * *",
+        "60 * * * *",
+        "* 24 * * *",
+        "* * 32 * *",
+        "* * * 13 *",
+        "0 0 * * 1#6",
+        "not a cron",
+        "* * * * * * * *",
+    )
+    rows: tuple[tuple[Expectation, tuple[str, ...]], ...] = (
+        ("accept", accepted),
+        ("reject", refused),
+    )
+    return [
+        PortCase(
+            "code_index",
+            cron,
+            expect,
+            {"nightly_repair_cron": text},
+            CodeIndexConfig,
+            scope=("nightly_repair_cron",),
+        )
+        for expect, texts in rows
+        for text in texts
     ]
 
 
@@ -1671,6 +1749,7 @@ PORT_CASES: tuple[PortCase, ...] = (
     *_daemon_cases(),
     *_misc_model_cases(),
     *_hooks_cases(),
+    *_hooks_floor_cases(),
     *_code_index_cases(),
 )
 

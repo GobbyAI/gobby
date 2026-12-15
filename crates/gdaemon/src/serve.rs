@@ -6,7 +6,7 @@ pub use embedding_generation::{ServingConsumer, ServingSource};
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,11 +16,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{
     DEFAULT_BIND_HOST, DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT, FrontDoorBootstrap,
-    HubDatabaseBootstrap, RouteBackend, read_hub_database_bootstrap_file,
+    HubDatabaseBootstrap, RouteBackend, TlsMode, read_hub_database_bootstrap_file,
 };
 #[cfg(unix)]
 use gobby_core::bootstrap::{RunMode, backend_ports, bootstrap_path};
 use gobby_core::family::FamilyContext;
+#[cfg(unix)]
+use gobby_core::mcp::ToolRegistry;
 #[cfg(unix)]
 use gobby_core::recovery_step::{RecoveryProgress, RecoveryRegistry};
 use gobby_core::route_family::RouteFamily;
@@ -36,10 +38,6 @@ use crate::front_door::auth::AuthState;
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
 use crate::front_door::compare::CompareLog;
 use crate::front_door::health::BackendState;
-#[cfg(unix)]
-use crate::front_door::internal_call::InternalCaller;
-#[cfg(unix)]
-use crate::front_door::registry::selectable;
 use crate::front_door::routes::{FAMILIES, RouteTable};
 #[cfg(unix)]
 use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
@@ -47,14 +45,23 @@ use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
 use crate::front_door::tls;
 use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
+use crate::front_door::{internal_call::InternalCaller, registry::selectable};
+#[cfg(unix)]
+use crate::lifecycle::pid_file::{InheritedClaimInput, adopt_inherited_claim};
+#[cfg(unix)]
 use crate::lifecycle::recovery::{RECOVERY_ORDER, driver::RecoveryDriver};
 use crate::lifecycle::stop::control::StopControl;
 #[cfg(unix)]
-use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
+use crate::lifecycle::worker_handshake::RunnerMode;
 #[cfg(unix)]
 use crate::mcp::{
-    self, caller_sessions::HubCallerSessions, intercept::NativeTools, preflight::WorkerHandle,
-    routing::BackendTable, surface::GatewayMount,
+    self,
+    caller_sessions::HubCallerSessions,
+    dispatch::PreDispatch,
+    intercept::NativeTools,
+    preflight::WorkerHandle,
+    routing::{Backend, BackendTable, ToolKey},
+    surface::GatewayMount,
 };
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
@@ -72,9 +79,17 @@ use gobby_runtime::active_credentials::ActiveCredentials;
 #[cfg(unix)]
 use gobby_runtime::secrets::SecretStore;
 
-pub use doors::serve_doors;
+#[cfg(test)]
+use doors::bind_addr;
+use doors::bind_listeners;
+pub use doors::{companion_addr, plaintext_allowed, serve_doors};
 #[cfg(unix)]
 use doors::{shutdown_signal, signal_stop};
+pub use entry::run;
+#[cfg(unix)]
+pub use entry::{
+    run_form, run_form_with_runner, run_form_with_runner_and_mount, run_template_fixture,
+};
 #[cfg(unix)]
 use owned::{Doors, Owner, serve_owned};
 #[cfg(unix)]
@@ -82,6 +97,10 @@ use routed::{RoutedActivation, routed_backend_command};
 
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
+
+// The native owner can be enabled once every bundled kind, including skills, is ready.
+#[cfg(unix)]
+const NATIVE_BUNDLED_CONTENT: bool = false;
 
 /// How often the configuration poller reads the active configuration.
 #[cfg(unix)]
@@ -143,47 +162,53 @@ impl ServeExit {
     }
 }
 
-/// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
+/// Serve's backend table over `registry`: every tool on Proxy except the `native` ones. A
+/// `native` key `registry` does not compose is refused.
 #[cfg(unix)]
-pub fn run() -> Result<ServeExit> {
-    run_form(
-        crate::startup::START_FORM,
-        crate::startup::readiness::ProductionProbes::new,
-    )
+pub fn backend_table(
+    registry: &ToolRegistry,
+    native: &[ToolKey],
+    policy: Option<Arc<dyn PreDispatch>>,
+) -> Result<BackendTable> {
+    let compiled = BackendTable::compiled_default(registry);
+    let mut entries: BTreeMap<_, _> = compiled.entries().map(|(k, b)| (k.clone(), b)).collect();
+    for key in native {
+        *entries.get_mut(key).with_context(|| {
+            format!("{}:{} is not in the gateway registry", key.server, key.tool)
+        })? = Backend::Native;
+    }
+    Ok(BackendTable::new(entries, policy)?)
 }
 
-/// `gdaemon serve` in `form`, with readiness probes that `probes` builds over the serve pool.
+/// `gdaemon serve` as [`run_form_with_runner_and_mount`], with `native_tools` compiled
+/// Native. Only isolated harnesses name any: no command, setting or variable reaches this list.
 #[cfg(unix)]
-pub fn run_form<P, F>(form: StartForm, probes: F) -> Result<ServeExit>
-where
-    P: ReadinessProbes + Send + Sync + 'static,
-    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
-{
-    run_form_with_runner(form, RUNNER_DEFAULT, probes)
-}
-
-/// `gdaemon serve` in `form` with a backend supervisor that serves `runner`.
-#[cfg(unix)]
-pub fn run_form_with_runner<P, F>(
+pub fn run_form_with_native_tools<P, F>(
     form: StartForm,
     runner: RunnerMode,
+    mount: GatewayMount,
+    native_tools: &[ToolKey],
     probes: F,
 ) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
-    run_form_with_runner_and_mount(form, runner, GatewayMount::default(), probes)
+    run_adopting(form, runner, mount, native_tools, probes, None, None)
 }
 
-/// `gdaemon serve` as [`run_form_with_runner`], with the `/mcp` gateway under `mount`.
-/// Production passes the compiled default; isolated harnesses select the native mount.
+/// The serve body. `inherited` is the handoff tuple `main` captured; it is adopted before any
+/// startup effect, and a refusal ends the start before anything is written. `native_tools`
+/// are compiled Native ([`run_form_with_native_tools`]).
 #[cfg(unix)]
-pub fn run_form_with_runner_and_mount<P, F>(
+fn run_adopting<P, F>(
     form: StartForm,
     runner: RunnerMode,
     mount: GatewayMount,
+    native_tools: &[ToolKey],
     probes: F,
+    inherited: Option<InheritedClaimInput>,
+    template_fixture: Option<fn() -> Result<()>>,
 ) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
@@ -196,6 +221,11 @@ where
     // A relative home becomes absolute once, here, so the signing key, admission and the sandbox
     // policy name one directory. Symlinks and `..` stay: the key's creator refuses a `..`.
     let path = std::path::absolute(path).context("cannot make the Gobby home absolute")?;
+    let pid_file = path
+        .parent()
+        .context("bootstrap has no parent directory")?
+        .join("gobby.pid");
+    let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
     match raise_nofile_limit(NOFILE_TARGET) {
         Ok((before, after)) => {
@@ -260,7 +290,8 @@ where
     let result = runtime.block_on(async {
         let home = path.parent().context("bootstrap has no parent directory")?;
         let Some((secret, auth, (backend_http, _), pool, terminals, families)) = native else {
-            let Some((node, claim)) = crate::state::NodeServices::prepare(&bootstrap, &path, home)?
+            let Some((node, claim)) =
+                crate::state::NodeServices::prepare_claimed(&bootstrap, &path, home, adopted)?
             else {
                 return Ok(ServeExit::Exit);
             };
@@ -295,8 +326,9 @@ where
             let mut heartbeat = crate::heartbeat::HeartbeatHost::new();
             crate::nodes::hooks::drain::register_jobs(&mut heartbeat, node.clone())?;
             crate::nodes::agents::reports::register_jobs(&mut heartbeat, node.clone())?;
-            let http = bind_listeners(&bootstrap.bind_host, bootstrap.daemon_port).await?;
-            let ws = bind_listeners(&bootstrap.bind_host, bootstrap.websocket_port).await?;
+            let (host, tls_mode) = (&bootstrap.bind_host, bootstrap.front_door.tls.mode);
+            let http = bind_listeners(host, bootstrap.daemon_port, tls_mode).await?;
+            let ws = bind_listeners(host, bootstrap.websocket_port, tls_mode).await?;
             let doors = http
                 .into_iter()
                 .map(|listener| (listener, FrontDoor::node(node.clone(), false)))
@@ -332,12 +364,13 @@ where
             drop(claim);
             return result.map(|()| ServeExit::Exit);
         };
-        let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_with_runner(
+        let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_claimed(
             &bootstrap,
             home,
             &secret,
             pool.clone(),
             runner,
+            adopted,
         )?
         else {
             tracing::warn!(
@@ -371,21 +404,42 @@ where
         let reader = StoredConfigReader::new(Arc::clone(&pool), secrets)
             .with_startup_diagnostics(diagnostics.clone());
         let probes = probes(Arc::clone(&pool));
+        let native_routes = if bootstrap.mode == RunMode::Hub {
+            NativeRoutes::Hub(Arc::new(crate::nodes::HubNodes {
+                db: Arc::clone(&pool),
+                registry: Default::default(),
+                timing: Default::default(),
+            }))
+        } else {
+            NativeRoutes::Standalone(Some(Arc::clone(&pool)))
+        };
         let mut extensions = InternalCaller::extensions(
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
             Arc::clone(&auth),
             form,
         );
+        extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
+            home.to_owned(),
+            match &native_routes {
+                NativeRoutes::Hub(nodes) => Some(Arc::clone(nodes)),
+                _ => None,
+            },
+            Arc::clone(&pool),
+        )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
+            .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
+        if let Some(port) = composer_release.clone() {
+            extensions.insert(port);
+        }
         let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
+            composer_release,
+            worker_ops: supervisor.worker_ops(),
         })?;
-        let compiled = BackendTable::compiled_default(&registry);
-        let table = BackendTable::new(
-            compiled.entries().map(|(key, backend)| (key.clone(), backend)),
-            mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch())),
-        )?;
+        let policy = mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch()));
+        let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
             registry,
             table,
@@ -405,6 +459,21 @@ where
             ),
         ));
         extensions.insert(tools);
+        extensions.insert(crate::front_door::sessions::status_worker(
+            supervisor.exchange_watch(),
+        ));
+        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
+            Arc::clone(&pool),
+            home.to_owned(),
+        ));
+        extensions.insert(
+            crate::front_door::hook_execution::session_codex_observations(
+                std::env::home_dir().as_deref(),
+            ),
+        );
+        extensions.insert(crate::front_door::hook_execution::claude_projects_root(
+            std::env::home_dir().as_deref(),
+        ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
@@ -413,6 +482,11 @@ where
             extensions.insert(progress.clone());
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
+        let delivery = recovery.as_ref().map(|(_, progress)| {
+            let pending = crate::completion_delivery::hub_pending(Arc::clone(&pool));
+            let (ops, progress) = (supervisor.worker_ops(), progress.clone());
+            crate::completion_delivery::serve_completion(&mut extensions, ops, pending, progress)
+        });
         // The admin lifecycle claim is live only when the families see Rust mode here.
         extensions.insert(runner);
         let bin =
@@ -426,6 +500,19 @@ where
             &pool,
         );
         supervisor = wired;
+        if (NATIVE_BUNDLED_CONTENT || template_fixture.is_some()) && runner == RunnerMode::Rust {
+            match form {
+                StartForm::Worker => {
+                    supervisor = supervisor
+                        .with_native_templates(native_templates::worker_template_publisher(&pool));
+                }
+                StartForm::NoWorker => {
+                    extensions.insert(native_templates::no_worker_template_publisher(
+                        &pool, home, template_fixture,
+                    ));
+                }
+            }
+        }
         if let Some(ports) = ports {
             extensions.insert(ports);
         }
@@ -451,10 +538,11 @@ where
                 browser_testing.clone(),
             ),
         );
+        extensions.insert(supervisor.worker_ops());
+        extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
-                mode: supervisor.runner_mode(),
                 hub: &hub,
                 config: &reader,
                 probes: &probes,
@@ -501,15 +589,6 @@ where
             }
             Err(_) => (None, None),
         };
-        let native_routes = if bootstrap.mode == RunMode::Hub {
-            NativeRoutes::Hub(Arc::new(crate::nodes::HubNodes {
-                db: Arc::clone(&pool),
-                registry: Default::default(),
-                timing: Default::default(),
-            }))
-        } else {
-            NativeRoutes::Standalone(Some(Arc::clone(&pool)))
-        };
         let compare_log = Arc::new(CompareLog::open(home).with_context(|| {
             format!(
                 "cannot open the front-door compare log under {}",
@@ -519,6 +598,7 @@ where
         let mut listeners = bind(
             &bootstrap.bind_host,
             bootstrap.daemon_port,
+            bootstrap.front_door.tls.mode,
             backend_http,
             false,
         )
@@ -527,6 +607,7 @@ where
             bind(
                 &bootstrap.bind_host,
                 bootstrap.websocket_port,
+                bootstrap.front_door.tls.mode,
                 backend_http,
                 true,
             )
@@ -569,7 +650,8 @@ where
             async move { native_ws.retire_on_backend_change(backend).await }
         });
         if let Ok(started) = started.as_ref() {
-            supervisor = supervisor.with_native_families(&started.activation);
+            supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
+            supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
             if let Some(consumer) = started.ctx.extension::<ServingConsumer>() {
                 let daemon_id = machine_id
                     .as_deref()
@@ -615,6 +697,7 @@ where
             terminals,
             home: home.to_owned(),
             started,
+            delivery,
         };
         let doors = Doors {
             listeners,
@@ -648,7 +731,7 @@ where
     });
     ending::end_runtime(runtime, stop_control.as_ref());
     ending::log_end(&result, stop_control.as_ref());
-    exit_on_readiness_failure(&result);
+    entry::exit_on_readiness_failure(&result);
     result
 }
 
@@ -674,6 +757,7 @@ pub(crate) async fn install_mcp_runtime(
         extensions: parts.extensions.clone(),
     });
     // Before admission, so no family dispatches through an empty slot.
+    gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native
@@ -683,26 +767,6 @@ pub(crate) async fn install_mcp_runtime(
         parts.extensions.insert(runtime);
     }
     parts
-}
-
-/// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on
-/// stderr and exit 1 (runner_lifecycle.py:342-348), when readiness ended it. Every other error
-/// returns to the caller.
-#[cfg(unix)]
-fn exit_on_readiness_failure(result: &Result<ServeExit>) {
-    if let Err(error) = result
-        && let Some(failure) = error.downcast_ref::<crate::startup::readiness::ReadinessFailure>()
-    {
-        crate::logging::raw_stderr(&format!("Fatal error: {failure}"));
-        std::process::exit(1);
-    }
-}
-
-#[cfg(not(unix))]
-pub fn run() -> Result<ServeExit> {
-    anyhow::bail!(
-        "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
-    )
 }
 
 /// Publishes a decided refusal on `supervisor` before any listener serves, and hands an
@@ -751,6 +815,7 @@ pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
             bind_host: DEFAULT_BIND_HOST.to_owned(),
             daemon_port: DEFAULT_DAEMON_PORT,
             websocket_port: DEFAULT_WEBSOCKET_PORT,
+            ui_port: gobby_core::bootstrap::DEFAULT_UI_PORT,
             front_door: FrontDoorBootstrap::default(),
         });
     if !bootstrap.front_door.enabled {
@@ -764,15 +829,16 @@ pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
 
 /// Bind `host:port`, plus a same-port loopback companion when `host` is a
 /// concrete non-loopback address, so a local client dialing loopback always
-/// reaches the front door.
+/// reaches the front door. With TLS off, only a loopback address is bound.
 pub async fn bind(
     host: &str,
     port: u16,
+    tls_mode: TlsMode,
     backend_port: u16,
     ws_listener: bool,
 ) -> Result<Vec<PublicListener>> {
     let backend = SocketAddr::from(([127, 0, 0, 1], backend_port));
-    Ok(bind_listeners(host, port)
+    Ok(bind_listeners(host, port, tls_mode)
         .await?
         .into_iter()
         .map(|listener| PublicListener {
@@ -781,58 +847,6 @@ pub async fn bind(
             ws_listener,
         })
         .collect())
-}
-
-async fn bind_listeners(host: &str, port: u16) -> Result<Vec<TcpListener>> {
-    let listener = TcpListener::bind(bind_addr(host, port).await?)
-        .await
-        .with_context(|| format!("failed to bind {host}:{port}"))?;
-    let bound = listener
-        .local_addr()
-        .context("bound listener has no address")?;
-    let mut listeners = vec![listener];
-    if let Some(companion) = companion_addr(bound) {
-        let listener = TcpListener::bind(companion)
-            .await
-            .with_context(|| format!("failed to bind the loopback companion {companion}"))?;
-        listeners.push(listener);
-    }
-    Ok(listeners)
-}
-
-/// The loopback address of the same family and port a concrete non-loopback
-/// bind adds. A wildcard or loopback bind already accepts loopback and gets none.
-pub fn companion_addr(bound: SocketAddr) -> Option<SocketAddr> {
-    let ip = bound.ip();
-    if ip.is_unspecified() || ip.is_loopback() {
-        return None;
-    }
-    let loopback = match ip {
-        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-    };
-    Some(SocketAddr::new(loopback, bound.port()))
-}
-
-/// Whether a connection that did not open with a TLS handshake may be served
-/// in plaintext: only from loopback, counting IPv4-mapped IPv6 peers.
-pub fn plaintext_allowed(peer: IpAddr) -> bool {
-    peer.to_canonical().is_loopback()
-}
-
-/// The address `host` binds, chosen as the Python daemon's uvicorn chooses it: an
-/// IPv6 literal binds IPv6 and anything else binds IPv4, so `localhost` is
-/// `127.0.0.1` even where the resolver lists `::1` first.
-async fn bind_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    let ipv6 = host.contains(':');
-    tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("failed to resolve bind host {host}"))?
-        .find(|addr| addr.is_ipv6() == ipv6)
-        .with_context(|| {
-            let family = if ipv6 { "IPv6" } else { "IPv4" };
-            format!("bind host {host} has no {family} address")
-        })
 }
 
 /// Serve every listener until `shutdown` resolves. With `tls`, a connection
@@ -933,6 +947,9 @@ mod admin_ports;
 mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
+mod entry;
+#[cfg(unix)]
+mod native_templates;
 #[cfg(unix)]
 mod owned;
 #[cfg(unix)]

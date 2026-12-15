@@ -1,13 +1,16 @@
 //! The periodic group table, native bindings and group statuses.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use gobby_core::family::ConfigEpoch;
 use gobby_core::recovery_step::RecoverySlot;
-use tokio::sync::watch;
+
+pub use gobby_core::periodic::{
+    AttemptContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
+};
 
 /// A group's cadence when the driver times it itself: a native-only group, or the fallback
 /// for an op group whose iteration ended with no Python result.
@@ -32,10 +35,26 @@ pub enum SegmentSpec {
     },
 }
 
+/// Who defines a group, and so how the driver starts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupOrigin {
+    /// A row of the worker's loop inventory. It starts only from an agreeing
+    /// `periodic.schedule` reply, whatever its bound natives.
+    WorkerRow,
+    /// A group a native owner declares. It starts for each attached generation once that
+    /// generation's gate opens, its slots succeed and its owner's ready receipt holds; the
+    /// generation's replacement stops and joins it before the successor starts.
+    GenerationNative,
+    /// A lease-owned native group (the test-schema sweep, native cron). It starts at lease
+    /// entry and never takes part in schedule agreement.
+    LeaseNative,
+}
+
 /// One group of the loop list: one Python loop iteration, as ordered segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSpec {
     pub group: String,
+    pub origin: GroupOrigin,
     pub segments: Vec<SegmentSpec>,
     /// Slots that must be in this spawn's succeeded set on a hub.
     pub slots: Vec<RecoverySlot>,
@@ -48,15 +67,6 @@ pub struct GroupSpec {
 }
 
 impl GroupSpec {
-    /// Whether every segment is native, so the group runs without a worker.
-    pub fn is_native_only(&self) -> bool {
-        !self.segments.is_empty()
-            && self
-                .segments
-                .iter()
-                .all(|segment| matches!(segment, SegmentSpec::Native { .. }))
-    }
-
     /// The `skip_rest_on_error` and `error_scope` of this group's native segment for `step`.
     pub(crate) fn native_error_rule(&self, step: &str) -> Option<(bool, &str)> {
         self.segments.iter().find_map(|segment| match segment {
@@ -74,53 +84,83 @@ impl GroupSpec {
             |segment| matches!(segment, SegmentSpec::Native { step: name, .. } if name == step),
         )
     }
-}
 
-/// What one native step run reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeOutcome {
-    pub ok: bool,
-    pub error: Option<String>,
-}
+    /// Whether a Python segment of this group holds `step`.
+    fn holds_python(&self, step: &str) -> bool {
+        self.segments.iter().any(|segment| {
+            matches!(segment, SegmentSpec::Python { steps } if steps.iter().any(|name| name == step))
+        })
+    }
 
-/// The stop signal a native step run receives. It fires at drain and at lease loss, before
-/// the driver's bounded join, so a step that owns a child process can kill and reap it.
-#[derive(Debug, Clone)]
-pub struct NativeStop(pub watch::Receiver<bool>);
-
-impl NativeStop {
-    /// Resolves once the driver asks the step to stop, or once the driver is gone.
-    pub async fn stopped(&mut self) {
-        let _ = self.0.wait_for(|stop| *stop).await;
+    /// Splits `step` out of its Python segment into a native segment at the same ordinal,
+    /// keeping its Python siblings on either side. Returns false when no Python segment of
+    /// this group names it.
+    fn split_python(&mut self, step: &str) -> bool {
+        let Some((index, at)) = self
+            .segments
+            .iter()
+            .enumerate()
+            .find_map(|(index, segment)| match segment {
+                SegmentSpec::Python { steps } => steps
+                    .iter()
+                    .position(|name| name == step)
+                    .map(|at| (index, at)),
+                SegmentSpec::Native { .. } => None,
+            })
+        else {
+            return false;
+        };
+        let SegmentSpec::Python { steps } = &mut self.segments[index] else {
+            return false;
+        };
+        let mut before = std::mem::take(steps);
+        let after = before.split_off(at + 1);
+        before.pop();
+        let (skip_rest_on_error, error_scope) = super::steps::python_rule(&self.group, step);
+        let mut parts = Vec::with_capacity(3);
+        if !before.is_empty() {
+            parts.push(SegmentSpec::Python { steps: before });
+        }
+        parts.push(SegmentSpec::Native {
+            step: step.to_owned(),
+            skip_rest_on_error,
+            error_scope: error_scope.to_owned(),
+        });
+        if !after.is_empty() {
+            parts.push(SegmentSpec::Python { steps: after });
+        }
+        self.segments.splice(index..=index, parts);
+        true
     }
 }
 
-/// One run of a native step.
-pub type NativeFuture = Pin<Box<dyn Future<Output = NativeOutcome> + Send>>;
+/// A native step that runs within a worker attempt through the exchange that owns that
+/// generation. Only the daemon binds one.
+pub trait WorkerStep: NativeStep {
+    fn run_for_worker(&self, stop: NativeStop, worker: &dyn super::WorkerPort) -> NativeFuture;
+}
 
-pub type NativeIterationFuture =
-    Pin<Box<dyn Future<Output = (NativeOutcome, Option<Duration>)> + Send>>;
+/// A bound native step: a shared step, or a worker-aware daemon step.
+#[derive(Clone)]
+pub(crate) enum BoundStep {
+    Shared(Arc<dyn NativeStep>),
+    Worker(Arc<dyn WorkerStep>),
+}
 
-/// A Rust step the driver runs as its own task, timed by the driver.
-pub trait NativeStep: Send + Sync {
-    fn run(&self, stop: NativeStop) -> NativeFuture;
-
-    /// Run within a worker attempt using the exchange that owns that generation.
-    fn run_for_worker(&self, stop: NativeStop, _worker: &dyn super::WorkerPort) -> NativeFuture {
-        self.run(stop)
-    }
-
-    /// Return this iteration's outcome and its optional override of the group cadence.
-    fn run_iteration(
+impl BoundStep {
+    /// Runs one attempt's step: a worker step within a worker attempt uses that worker, and
+    /// every other run receives the attempt's shared capture.
+    pub(crate) fn run(
         &self,
         stop: NativeStop,
+        context: Option<&AttemptContext>,
         worker: Option<&dyn super::WorkerPort>,
-    ) -> NativeIterationFuture {
-        let run = match worker {
-            Some(worker) => self.run_for_worker(stop, worker),
-            None => self.run(stop),
-        };
-        Box::pin(async move { (run.await, None) })
+    ) -> NativeFuture {
+        match (self, worker) {
+            (Self::Worker(step), Some(worker)) => step.run_for_worker(stop, worker),
+            (Self::Worker(step), None) => step.run_attempt(stop, context),
+            (Self::Shared(step), _) => step.run_attempt(stop, context),
+        }
     }
 }
 
@@ -141,6 +181,8 @@ pub struct LastResult {
     pub error: Option<String>,
     pub timed_out: bool,
     pub skipped_rest: bool,
+    /// Counts reported by native steps in this iteration, keyed by step name.
+    pub counts: BTreeMap<String, u64>,
 }
 
 /// A Python segment's start-skew bound: `started_received_at - dispatched_at - start_wait`.
@@ -150,6 +192,21 @@ pub struct SegmentSkew {
     pub bound: Duration,
 }
 
+/// The latest completed outcome for an attempted native step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepResult {
+    pub elapsed: Duration,
+    pub outcome: StepOutcome,
+}
+
+/// Fixed categories for native results exposed in status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    Succeeded,
+    Failed,
+    TimedOut,
+}
+
 /// One group's status for the current lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupStatus {
@@ -157,6 +214,12 @@ pub struct GroupStatus {
     pub enabled: bool,
     pub interval: Option<Duration>,
     pub last_result: Option<LastResult>,
+    /// Number of completed iterations, including errors and timeouts.
+    pub tick_count: u64,
+    pub last_tick_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    /// The latest result per stable native step key. A scope skip leaves it intact.
+    pub native_results: BTreeMap<String, StepResult>,
     /// `withheld:<slot>` or `withheld:not_built`.
     pub withheld: Option<String>,
     /// `refused:<reason>`.
@@ -172,6 +235,10 @@ impl GroupStatus {
             enabled: false,
             interval: Some(spec.cadence.next),
             last_result: None,
+            tick_count: 0,
+            last_tick_at: None,
+            last_success_at: None,
+            native_results: BTreeMap::new(),
             withheld: None,
             refused: None,
             held: Vec::new(),
@@ -209,54 +276,177 @@ impl Statuses {
     }
 }
 
+/// Why a staged cohort stayed with the worker, recorded as `<group>:<reason>` in
+/// [`Statuses::refused_bindings`]; it never carries a constructor's error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CohortRefusal {
+    /// A wanted member is missing, ineligible or failed to construct.
+    Incomplete,
+    /// The registration itself is wrong.
+    Invalid,
+    /// The driver had started, so bindings were closed.
+    Started,
+}
+
+impl CohortRefusal {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Incomplete => "cohort_incomplete",
+            Self::Invalid => "cohort_invalid",
+            Self::Started => "cohort_started",
+        }
+    }
+}
+
 struct RegistryState {
-    natives: BTreeMap<String, Arc<dyn NativeStep>>,
+    /// The table's groups, in order. A binding may split a worker row's Python segment, but
+    /// groups are never added or removed, so statuses stay index-aligned.
+    groups: Vec<GroupSpec>,
+    natives: BTreeMap<String, BoundStep>,
     started: bool,
     refused_bindings: Vec<String>,
     statuses: Vec<GroupStatus>,
     /// The attached generation whose op-group results may be recorded.
     generation: Option<u64>,
+    /// Groups whose interval and failure retry resolve from each attempt's captured epoch.
+    cadences: BTreeMap<String, CapturedCadence>,
+    /// Groups whose owner must hold a ready receipt for the generation: a generation-native
+    /// group, or a worker row whose bound cohort the receipt gates.
+    readiness: BTreeMap<String, ReadyReceipt>,
+    /// Each worker row's bound cohorts, in binding order.
+    cohorts: BTreeMap<String, Vec<Vec<String>>>,
+    /// The step whose entry declared a worker row's ready receipt. The receipt gates that
+    /// step's cohort, or the step alone; a receipt with no recorded owner gates every cohort.
+    ready_owners: BTreeMap<String, String>,
 }
+
+/// Whether a native owner holds its ready receipt for an admitted generation.
+pub type ReadyReceipt = fn(u64) -> bool;
+
+/// Resolves a group's interval and its declared failure retry from a captured epoch.
+pub type CapturedCadence = fn(&ConfigEpoch) -> (Duration, Option<Duration>);
+
+/// Captures the configuration epoch and UTC anchor that one native attempt shares.
+pub type AttemptCapture = Arc<dyn Fn() -> AttemptContext + Send + Sync>;
 
 /// The lease's group table with its native bindings and statuses.
 pub struct Registry {
-    groups: Vec<GroupSpec>,
     state: Mutex<RegistryState>,
+    capture: Option<AttemptCapture>,
 }
 
 impl Registry {
     pub fn new(groups: Vec<GroupSpec>) -> Self {
         let statuses = groups.iter().map(GroupStatus::new).collect();
         Self {
-            groups,
             state: Mutex::new(RegistryState {
+                groups,
                 natives: BTreeMap::new(),
                 started: false,
                 refused_bindings: Vec::new(),
                 statuses,
                 generation: None,
+                cadences: BTreeMap::new(),
+                readiness: BTreeMap::new(),
+                cohorts: BTreeMap::new(),
+                ready_owners: BTreeMap::new(),
             }),
+            capture: None,
         }
+    }
+
+    /// Captures one epoch and UTC anchor at the start of every native attempt.
+    pub(crate) fn with_attempt_capture(
+        mut self,
+        capture: impl Fn() -> AttemptContext + Send + Sync + 'static,
+    ) -> Self {
+        self.capture = Some(Arc::new(capture));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_captured_cadence(self, group: &str, resolve: CapturedCadence) -> Self {
+        self.set_captured_cadence(group, resolve);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ready(self, group: &str, predicate: ReadyReceipt) -> Self {
+        self.set_ready(group, predicate);
+        self
+    }
+
+    /// Declares `group`'s ready receipt with no owner step.
+    #[cfg(test)]
+    pub(crate) fn set_ready(&self, group: &str, predicate: ReadyReceipt) {
+        self.state().readiness.insert(group.to_owned(), predicate);
+    }
+
+    /// Starts generation-native `group` only for a generation its owner reports ready, and
+    /// records `step`'s entry as the owner of `group`'s ready receipt.
+    pub(crate) fn set_step_ready(&self, group: &str, step: &str, predicate: ReadyReceipt) {
+        let mut state = self.state();
+        state.readiness.insert(group.to_owned(), predicate);
+        state.ready_owners.insert(group.to_owned(), step.to_owned());
+    }
+
+    /// The ready receipt of `group`, if its owner declared one.
+    pub(crate) fn ready(&self, group: &str) -> Option<ReadyReceipt> {
+        self.state().readiness.get(group).copied()
+    }
+
+    /// Times `group` from each attempt's captured epoch instead of its fixed cadence.
+    pub(crate) fn set_captured_cadence(&self, group: &str, resolve: CapturedCadence) {
+        self.state().cadences.insert(group.to_owned(), resolve);
+    }
+
+    /// The epoch and UTC anchor for one attempt, when this lease captures them.
+    pub(crate) fn capture_attempt(&self) -> Option<AttemptContext> {
+        self.capture.as_ref().map(|capture| capture())
+    }
+
+    /// The captured cadence of `group`, if its owner declared one.
+    pub(crate) fn captured_cadence(&self, group: &str) -> Option<CapturedCadence> {
+        self.state().cadences.get(group).copied()
     }
 
     fn state(&self) -> MutexGuard<'_, RegistryState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The table's groups, in order.
-    pub fn groups(&self) -> &[GroupSpec] {
-        &self.groups
+    /// A snapshot of the table's groups, in order.
+    pub fn groups(&self) -> Vec<GroupSpec> {
+        self.state().groups.clone()
     }
 
-    /// Binds `native` to the native segment named `step`. Refused once the driver has
-    /// started, and the refusal is recorded in [`Registry::statuses`].
+    /// Binds `native` to the native segment named `step`, or to the Python step `step` of a
+    /// worker row, which then becomes a native segment at its ordinal. Refused once the
+    /// driver has started, and the refusal is recorded in [`Registry::statuses`].
     pub fn bind_native(&self, step: &str, native: Arc<dyn NativeStep>) -> Result<(), BindRefused> {
+        self.bind_step(step, BoundStep::Shared(native))
+    }
+
+    /// Binds a worker-aware daemon step the way [`Registry::bind_native`] binds a shared one.
+    pub(crate) fn bind_worker_native(
+        &self,
+        step: &str,
+        native: Arc<dyn WorkerStep>,
+    ) -> Result<(), BindRefused> {
+        self.bind_step(step, BoundStep::Worker(native))
+    }
+
+    fn bind_step(&self, step: &str, native: BoundStep) -> Result<(), BindRefused> {
         let mut state = self.state();
         if state.started {
             state.refused_bindings.push(step.to_owned());
             return Err(BindRefused::Started);
         }
-        if !self.groups.iter().any(|group| group.has_native(step)) {
+        if !state.groups.iter().any(|group| group.has_native(step))
+            && !state
+                .groups
+                .iter_mut()
+                .any(|group| group.origin == GroupOrigin::WorkerRow && group.split_python(step))
+        {
             return Err(BindRefused::UnknownStep);
         }
         if state.natives.contains_key(step) {
@@ -264,6 +454,71 @@ impl Registry {
         }
         state.natives.insert(step.to_owned(), native);
         Ok(())
+    }
+
+    /// Binds every member of one staged cohort in row `group` under one lock, or none of
+    /// them: each member must be an unbound step of that row and the driver must not have
+    /// started. A refusal records the cohort's fixed reason in [`Registry::statuses`].
+    pub(crate) fn bind_cohort(
+        &self,
+        group: &str,
+        members: Vec<(&str, Arc<dyn NativeStep>)>,
+    ) -> bool {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let refusal = if state.started {
+            Some(CohortRefusal::Started)
+        } else if let Some(row) = state.groups.iter().find(|spec| spec.group == group)
+            && members.iter().all(|(step, _)| {
+                !state.natives.contains_key(*step)
+                    && (row.has_native(step)
+                        || (row.origin == GroupOrigin::WorkerRow && row.holds_python(step)))
+            })
+        {
+            None
+        } else {
+            Some(CohortRefusal::Invalid)
+        };
+        if let Some(refusal) = refusal {
+            state
+                .refused_bindings
+                .push(format!("{group}:{}", refusal.as_str()));
+            return false;
+        }
+        if let Some(row) = state.groups.iter_mut().find(|spec| spec.group == group) {
+            for (step, _) in &members {
+                if !row.has_native(step) {
+                    // The preflight proved this row's Python segment holds `step`.
+                    let _ = row.split_python(step);
+                }
+            }
+            if row.origin == GroupOrigin::WorkerRow {
+                state
+                    .cohorts
+                    .entry(group.to_owned())
+                    .or_default()
+                    .push(members.iter().map(|(step, _)| (*step).to_owned()).collect());
+            }
+        }
+        for (step, native) in members {
+            state
+                .natives
+                .insert(step.to_owned(), BoundStep::Shared(native));
+        }
+        true
+    }
+
+    /// Records that the cohort of row `group` stays with the worker, for `reason`.
+    pub(crate) fn refuse_cohort(&self, group: &str, reason: CohortRefusal) {
+        self.state()
+            .refused_bindings
+            .push(format!("{group}:{}", reason.as_str()));
+    }
+
+    /// Records that the independent step `step` stays with the worker, in the same bare-key
+    /// form a binding refused after start records.
+    pub(crate) fn refuse_step(&self, step: &str) {
+        self.state().refused_bindings.push(step.to_owned());
     }
 
     pub fn statuses(&self) -> Statuses {
@@ -280,7 +535,7 @@ impl Registry {
     }
 
     /// The native bound to `step`.
-    pub(crate) fn native(&self, step: &str) -> Option<Arc<dyn NativeStep>> {
+    pub(crate) fn native(&self, step: &str) -> Option<BoundStep> {
         self.state().natives.get(step).cloned()
     }
 
@@ -288,7 +543,7 @@ impl Registry {
     pub(crate) fn bound_natives(&self) -> Vec<String> {
         let state = self.state();
         let mut bound: Vec<String> = Vec::new();
-        for group in &self.groups {
+        for group in &state.groups {
             for segment in &group.segments {
                 if let SegmentSpec::Native { step, .. } = segment
                     && state.natives.contains_key(step)
@@ -301,13 +556,50 @@ impl Registry {
         bound
     }
 
-    /// Sets the generation whose op-group results are recorded, and clears every op group's
-    /// admission state.
+    /// The bound natives advertised to `generation`'s worker. On a worker row whose ready
+    /// receipt refuses the generation, the receipt owner's cohort, or the owner alone, stays
+    /// with Python for that generation.
+    pub(crate) fn advertised_natives(&self, generation: u64) -> Vec<String> {
+        let gated: Vec<(ReadyReceipt, Vec<String>)> = {
+            let state = self.state();
+            state
+                .groups
+                .iter()
+                .filter(|row| row.origin == GroupOrigin::WorkerRow)
+                .filter_map(|row| {
+                    let ready = *state.readiness.get(&row.group)?;
+                    let cohorts = state.cohorts.get(&row.group).map(Vec::as_slice);
+                    let cohorts = cohorts.unwrap_or_default();
+                    let steps = match state.ready_owners.get(&row.group) {
+                        Some(owner) => cohorts
+                            .iter()
+                            .find(|members| members.contains(owner))
+                            .cloned()
+                            .unwrap_or_else(|| vec![owner.clone()]),
+                        None => cohorts.concat(),
+                    };
+                    Some((ready, steps))
+                })
+                .collect()
+        };
+        let unready: Vec<String> = gated
+            .into_iter()
+            .filter(|(ready, _)| !ready(generation))
+            .flat_map(|(_, steps)| steps)
+            .collect();
+        let mut bound = self.bound_natives();
+        bound.retain(|step| !unready.contains(step));
+        bound
+    }
+
+    /// Sets the generation whose results are recorded, and clears the admission state of every
+    /// group that belongs to a generation: op groups and generation-native groups.
     pub(crate) fn set_generation(&self, generation: Option<u64>) {
-        let mut state = self.state();
+        let mut guard = self.state();
+        let state = &mut *guard;
         state.generation = generation;
-        for (spec, status) in self.groups.iter().zip(state.statuses.iter_mut()) {
-            if !spec.is_native_only() {
+        for (spec, status) in state.groups.iter().zip(state.statuses.iter_mut()) {
+            if spec.origin != GroupOrigin::LeaseNative {
                 status.enabled = false;
                 status.withheld = None;
                 status.refused = None;
@@ -325,9 +617,10 @@ impl Registry {
     /// Shows the runs each recovery slot held on every op group gated on that slot, until the
     /// generation changes.
     pub(crate) fn show_held(&self, held: &BTreeMap<RecoverySlot, Vec<String>>) {
-        let mut state = self.state();
-        for (spec, status) in self.groups.iter().zip(state.statuses.iter_mut()) {
-            if spec.is_native_only() && status.enabled {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        for (spec, status) in state.groups.iter().zip(state.statuses.iter_mut()) {
+            if spec.origin != GroupOrigin::WorkerRow && status.enabled {
                 continue;
             }
             let gates: BTreeSet<&RecoverySlot> = spec

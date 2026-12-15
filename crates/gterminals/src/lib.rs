@@ -18,13 +18,27 @@ pub mod family;
 pub mod frames;
 pub mod hold;
 pub mod host;
+pub mod inventory;
 pub mod leases;
 pub mod native_write;
 pub mod reconcile;
 pub mod repository;
+pub mod session_links;
+pub mod turn_observer;
+mod workspace;
 pub mod write;
 pub mod write_api;
+pub mod ws;
 pub mod ws_protocol;
+
+pub use workspace::mcp::{WorkspaceMcp, WorkspaceMcpActor, WorkspaceMcpScope};
+pub use workspace::occupancy::{OWNER_PROBE_BOUND, SpawnOwners, Uncertain};
+pub use workspace::pane_io as workspace_pane_io;
+pub use workspace::read_ws::{
+    WorkspaceEventScope, WorkspaceRead, WorkspaceReadPorts, WorkspaceReadSelection,
+    WorkspaceReadSnapshot, WorkspaceSubscription,
+};
+pub use workspace::ws::{WorkspaceOpError, WorkspaceOpService, WorkspaceOperation, WorkspaceOps};
 
 /// The family key in bootstrap `front_door.routes`.
 pub const FAMILY_NAME: &str = "terminal_ws";

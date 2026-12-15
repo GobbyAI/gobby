@@ -1,0 +1,131 @@
+//! The dormant native rule pass, composed from the hub's services and the caller's policy seams.
+
+use std::sync::{Arc, LazyLock};
+
+use gobby_core::family::FamilyContext;
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_ingress::adapter_execution::AdapterExecutionPort;
+use gobby_sessions::SessionServices;
+use gobby_sessions::mutate::StatusSink;
+use gobby_workflows::engine::compiled::HubRuleSource;
+use gobby_workflows::engine::driver::{DriverError, RuleDriver};
+use gobby_workflows::engine::hub_enforcement::{
+    HubToolEnforcement, RunTermination, ToolRegistrations,
+};
+use gobby_workflows::engine::lifecycle::{
+    HubActiveStepRead, NativeLifecycle, ProcessIdentity, ProxyHooks,
+};
+use gobby_workflows::engine::native_driver::{NativeRuleDriver, OwnedHubDriverStore};
+use gobby_workflows::engine::observers::NativeObservers;
+use gobby_workflows::engine::pass::HelperHost;
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::SessionSource;
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use super::super::hook_execution::{HookExecution, RulePass};
+use super::gateway::GatewayPolicy;
+use super::observer_host::{ComposedObserverReads, ObserverHost};
+use crate::mcp::dispatch::PreDispatch;
+
+/// Inputs supplied by the caller when building the dormant rule pass.
+pub struct PolicySeams {
+    pub proxies: Arc<dyn ProxyHooks>,
+    pub observer_host: ObserverHost,
+    pub registrations: Arc<dyn ToolRegistrations>,
+    pub helpers: Arc<dyn HelperHost>,
+    pub runs: Arc<dyn RunTermination>,
+    pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
+}
+
+/// Whether a hook already holds a pending tool context for a gateway call
+/// (`has_pending_tool_context`, workflows/tool_context.py:225-241).
+pub trait PendingToolContexts: Send + Sync {
+    /// Whether session `session_id` of `source` holds a pending context for the call `data`.
+    fn has_pending<'a>(
+        &'a self,
+        source: SessionSource,
+        session_id: Uuid,
+        data: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<bool, DriverError>>;
+}
+
+/// The hook door's rule pass and the MCP gateway's pre-dispatch policy, over one driver.
+pub struct RulePasses {
+    pub hook: RulePass,
+    pub gateway: Arc<dyn PreDispatch>,
+}
+
+/// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
+/// them. Build them once: the driver orders each session's passes.
+pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
+    let PolicySeams {
+        proxies,
+        observer_host,
+        registrations,
+        helpers,
+        runs,
+        pending_tool_contexts,
+    } = seams;
+    let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
+    let enforcement = HubToolEnforcement::new(
+        Arc::clone(&pool),
+        helpers,
+        registrations,
+        Arc::clone(&definitions),
+        runs,
+    );
+    let observer_reads = ComposedObserverReads::new(Arc::clone(&pool), hub, observer_host);
+    let lifecycle = NativeLifecycle::new(
+        Arc::new(NativeObservers::new(Arc::new(observer_reads))),
+        Arc::new(enforcement),
+        proxies,
+        Arc::new(EngineProcess),
+    )
+    .with_active_step_read(Arc::new(HubActiveStepRead::new(Arc::clone(&pool))));
+    let driver = NativeRuleDriver::new(
+        HubRuleSource::new(Arc::clone(&pool)),
+        OwnedHubDriverStore::new(Arc::clone(&pool), hub),
+        definitions,
+        Arc::new(lifecycle),
+    );
+    let driver: Arc<dyn RuleDriver> = Arc::new(driver);
+    let tool_classes = ToolClassPolicy::default();
+    RulePasses {
+        gateway: Arc::new(GatewayPolicy {
+            driver: Arc::clone(&driver),
+            tool_classes: tool_classes.clone(),
+            pending: pending_tool_contexts,
+            pool,
+            hub,
+        }),
+        hook: RulePass {
+            driver,
+            tool_classes,
+        },
+    }
+}
+
+/// The hook door's adapter execution over `context`.
+pub fn adapter_execution(context: FamilyContext) -> AdapterExecutionPort {
+    AdapterExecutionPort(Arc::new(HookExecution::new(context)))
+}
+
+/// The session status sink the hook door writes through: `None` without a hub pool.
+pub fn status_sink(context: &FamilyContext) -> Option<StatusSink> {
+    SessionServices::from_context(context).map(|services| services.sink())
+}
+
+/// This engine process's token for the edit and write marks it records
+/// (`ENGINE_PROCESS_TOKEN`, workflows/engine/event_utils.py:159).
+struct EngineProcess;
+
+static ENGINE_PROCESS_TOKEN: LazyLock<String> =
+    LazyLock::new(|| Uuid::new_v4().simple().to_string());
+
+impl ProcessIdentity for EngineProcess {
+    fn token(&self) -> String {
+        ENGINE_PROCESS_TOKEN.clone()
+    }
+}

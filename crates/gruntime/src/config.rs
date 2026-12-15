@@ -1,4 +1,4 @@
-//! `GET /api/config/effective` over Python's published active configuration.
+//! Public config schema and effective reads over Python's published active configuration.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -156,6 +156,11 @@ fn is_unresolved(value: &str) -> bool {
         })
 }
 
+/// The public registry projection depends only on the compiled contract.
+pub(crate) async fn schema() -> Response<Body> {
+    json_response(StatusCode::OK, gobby_core::config::public_config_schema())
+}
+
 pub(crate) async fn effective(State(state): State<Arc<RuntimeState>>) -> Response<Body> {
     let token = deployment_token(&state.home);
     let active = match &state.pool {
@@ -172,8 +177,21 @@ pub(crate) async fn effective(State(state): State<Arc<RuntimeState>>) -> Respons
             response
         }
         Ok(None) => runtime_starting(),
+        // A parse error's text can quote the rejected stored value, so only its position is
+        // logged.
         Err(error) => {
-            tracing::error!(target: "gobby.runtime", "config active state read failed: {error}");
+            match error.downcast_ref::<serde_json::Error>() {
+                Some(parse) => tracing::error!(
+                    target: "gobby.runtime",
+                    "config active state read failed: stored state does not parse at line {} column {}",
+                    parse.line(),
+                    parse.column(),
+                ),
+                None => tracing::error!(
+                    target: "gobby.runtime",
+                    "config active state read failed: {error}"
+                ),
+            }
             json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"detail": "Internal server error"}),

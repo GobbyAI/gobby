@@ -1,5 +1,6 @@
 use super::live::{CloseStage, LiveInner, LiveState};
-use super::{decode_message, encode_text, message_kind, route_key, DaemonError, DaemonEvent};
+use super::ws::{decode_object, walk_safe_ints};
+use super::{encode_text, message_kind, route_key, DaemonError, DaemonEvent};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -210,15 +211,10 @@ pub(super) async fn run_connection(
                     Ok(None) => continue,
                     Err(error) => break error,
                 };
-                if matches!(
-                    message_kind(&value),
-                    Some("terminal_detach_result" | "terminal_attachment_finalized")
-                ) {
-                    if let Some(attachment) = value.get("attachment_id").and_then(Value::as_str) {
-                        fragments.drop_attachment(attachment);
-                    }
-                }
                 let value = if message_kind(&value) == Some("terminal_ws_fragment") {
+                    if let Err(error) = walk_safe_ints(&value) {
+                        break protocol_error(error);
+                    }
                     if value
                         .get("attachment_id")
                         .and_then(Value::as_str)
@@ -234,6 +230,38 @@ pub(super) async fn run_connection(
                 } else {
                     value
                 };
+                if let Err(error) = walk_safe_ints(&value) {
+                    let cleanup = match reject_attachment_message(
+                        &inner,
+                        generation,
+                        &value,
+                        protocol_error(error),
+                    ) {
+                        Ok(cleanup) => cleanup,
+                        Err(error) => break error,
+                    };
+                    if let Some(cleanup) = cleanup {
+                        let raw = match encode_frame_text(&cleanup) {
+                            Ok(raw) => raw,
+                            Err(error) => break error,
+                        };
+                        if !matches!(
+                            timeout(super::REQUEST_DEADLINE, sink.send(Message::Text(raw.into()))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break DaemonError::Unavailable { retry_after: None };
+                        }
+                    }
+                    continue;
+                }
+                if matches!(
+                    message_kind(&value),
+                    Some("terminal_detach_result" | "terminal_attachment_finalized")
+                ) {
+                    if let Some(attachment) = value.get("attachment_id").and_then(Value::as_str) {
+                        fragments.drop_attachment(attachment);
+                    }
+                }
                 if let Err(error) = handle_inbound(&inner, generation, value) {
                     break error;
                 }
@@ -248,10 +276,10 @@ pub(super) async fn run_connection(
 
 fn decode_frame(message: Message) -> Result<Option<Value>, DaemonError> {
     match message {
-        Message::Text(text) => decode_message(text.as_bytes())
+        Message::Text(text) => decode_object(text.as_bytes())
             .map(Some)
             .map_err(protocol_error),
-        Message::Binary(bytes) => decode_message(&bytes).map(Some).map_err(protocol_error),
+        Message::Binary(bytes) => decode_object(&bytes).map(Some).map_err(protocol_error),
         Message::Close(frame) => match frame.as_ref().map(|frame| u16::from(frame.code)) {
             Some(4401) => Err(DaemonError::Unauthorized),
             // 1001 "going away" is the daemon's own shutdown close; 1012
@@ -262,6 +290,77 @@ fn decode_frame(message: Message) -> Result<Option<Value>, DaemonError> {
         },
         Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(None),
     }
+}
+
+fn reject_attachment_message(
+    inner: &LiveInner,
+    generation: super::Generation,
+    value: &Value,
+    error: DaemonError,
+) -> Result<Option<Value>, DaemonError> {
+    let Some(kind) = message_kind(value).filter(|kind| {
+        matches!(
+            *kind,
+            "terminal_attach_result"
+                | "terminal_detach_result"
+                | "terminal_control_result"
+                | "terminal_resize_result"
+                | "terminal_write_outcome"
+                | "terminal_lease_lost"
+                | "terminal_attachment_finalized"
+                | "terminal_output"
+                | "terminal_frame"
+                | "terminal_attach_history"
+                | "terminal_scroll_offset_applied"
+                | "terminal_error"
+        )
+    }) else {
+        return Err(error);
+    };
+    let Some(attachment_id) = value
+        .get("attachment_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(error);
+    };
+    let mut state = inner.state();
+    if state.closed || state.generation != generation {
+        return Ok(None);
+    }
+    let request = value
+        .get("request_id")
+        .and_then(Value::as_str)
+        .and_then(|id| state.requests.remove(id));
+    let active = state.active_attachments.contains(attachment_id);
+    let cleanup = if !active
+        && kind == "terminal_attach_result"
+        && value.get("success").and_then(Value::as_bool) == Some(true)
+    {
+        // The daemon opened an attachment, but the waiter cannot use the reply.
+        Some(serde_json::json!({
+            "type": "terminal_detach",
+            "terminal_id": value.get("terminal_id"),
+            "attachment_id": attachment_id,
+        }))
+    } else {
+        None
+    };
+    if let Some(request) = request {
+        let _ = request.send(Err(error.clone()));
+    }
+    for (_, waiter) in state.writes.extract_if(|(id, _), _| id == attachment_id) {
+        let _ = waiter.send(Err(error.clone()));
+    }
+    if active {
+        // A malformed message never proves that the daemon retired the attachment.
+        // The frame source still needs to be able to send its normal detach.
+        let _ = inner.events.send(DaemonEvent::AttachmentProtocolError {
+            attachment_id: attachment_id.to_string(),
+            error,
+        });
+    }
+    Ok(cleanup)
 }
 
 fn handle_inbound(
@@ -562,7 +661,12 @@ impl FragmentAssembler {
                     detail: "terminal fragment assembly disappeared".into(),
                 })?;
         self.aggregate_bytes -= assembly.bytes.len();
-        let value = decode_message(&assembly.bytes).map_err(protocol_error)?;
+        let value = decode_object(&assembly.bytes).map_err(protocol_error)?;
+        if let Err(error) = walk_safe_ints(&value) {
+            if value.get("attachment_id").and_then(Value::as_str) != Some(attachment) {
+                return Err(protocol_error(error));
+            }
+        }
         if message_kind(&value) != Some(assembly.event.as_str()) {
             return Err(DaemonError::Protocol {
                 detail: "terminal fragment event mismatch".into(),

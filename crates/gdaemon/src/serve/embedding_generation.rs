@@ -19,7 +19,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::periodic::registry::{BindRefused, NativeFuture, NativeOutcome, NativeStep, NativeStop};
+use crate::periodic::registry::{
+    BindRefused, GroupOrigin, NativeFuture, NativeOutcome, NativeStep, NativeStop,
+};
 use crate::periodic::{Cadence, GroupSpec, Registry, SegmentSpec};
 
 const STEP: &str = "embedding-serving-lease";
@@ -251,6 +253,8 @@ impl NativeStep for ServingStep {
                 return NativeOutcome {
                     ok: false,
                     error: Some(Error::StaleRetarget.to_string()),
+                    next_delay: None,
+                    count: None,
                 };
             }
             let _dispose = DisposeOnStop(&owner);
@@ -275,6 +279,8 @@ impl NativeStep for ServingStep {
             NativeOutcome {
                 ok: true,
                 error: None,
+                next_delay: None,
+                count: None,
             }
         })
     }
@@ -283,6 +289,7 @@ impl NativeStep for ServingStep {
 pub(crate) fn group(cadence: Duration) -> GroupSpec {
     GroupSpec {
         group: STEP.into(),
+        origin: GroupOrigin::LeaseNative,
         segments: vec![SegmentSpec::Native {
             step: STEP.into(),
             skip_rest_on_error: true,

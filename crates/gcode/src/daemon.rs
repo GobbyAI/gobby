@@ -43,7 +43,7 @@ pub struct LookedUpProject {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 pub struct GlobalPruneOutcome {
     #[serde(default)]
     pub completed: Vec<String>,

@@ -11,6 +11,9 @@ mod common;
 #[path = "active_credentials.rs"]
 mod active_credentials;
 
+#[path = "active_reads.rs"]
+mod active_reads;
+
 #[path = "candidate.rs"]
 mod candidate;
 
@@ -35,6 +38,8 @@ mod embedding_switch_journal;
 
 #[path = "endpoint_probe.rs"]
 mod endpoint_probe;
+
+mod export;
 
 #[path = "grant.rs"]
 mod grant;
