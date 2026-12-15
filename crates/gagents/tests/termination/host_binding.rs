@@ -213,3 +213,36 @@ fn a_stop_outside_admission_is_unbound() {
     );
     assert_eq!(terminal.calls(), capture_and_stop(None));
 }
+
+/// A run with no terminal has no attempt to bind, so its retry asks no host anything and
+/// still ends the run.
+#[test]
+fn a_retry_of_a_run_with_no_terminal_makes_no_host_call() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", Some("fail"));
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs
+           SET pending_terminal_reason = '{TERMINATE_REASON}',
+               termination_requested_at = to_timestamp(20)
+         WHERE id = '{RUN}'"
+    ));
+    let candidate = TerminationCandidate {
+        terminal_id: None,
+        requested_at: stamped(20),
+        ..interrupted(RUN, Some(TerminalAction::Fail), Some(TERMINATE_REASON))
+    };
+    let terminal = FakeTerminal::live();
+    let (outcome, _) = retry(&fixture, &terminal, &candidate, [3, 4], false);
+    fixture.teardown();
+    assert_eq!(terminal.calls(), Vec::new());
+    assert!(
+        matches!(
+            outcome,
+            Ok(Some(EndedRun {
+                ended_here: true,
+                ..
+            }))
+        ),
+        "{outcome:?}"
+    );
+}

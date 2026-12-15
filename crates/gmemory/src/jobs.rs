@@ -39,6 +39,17 @@ impl Jobs {
         self.latest().clone().unwrap_or_else(idle_snapshot)
     }
 
+    pub(super) fn coalesced(&self) -> Option<Value> {
+        let latest = self.latest();
+        let mut snapshot = latest
+            .as_ref()
+            .filter(|job| job["status"] == "running")?
+            .clone();
+        snapshot["started"] = json!(false);
+        snapshot["already_running"] = json!(true);
+        Some(snapshot)
+    }
+
     fn latest(&self) -> MutexGuard<'_, Option<Value>> {
         self.latest
             .lock()
@@ -54,6 +65,26 @@ pub(super) struct Reservation {
 }
 
 impl Reservation {
+    pub(super) fn progress(&self, progress: &Value) {
+        let mut latest = self.jobs.latest();
+        if let Some(job) = latest
+            .as_mut()
+            .filter(|job| job["job_id"] == self.id.to_string() && job["status"] == "running")
+        {
+            for field in [
+                "memories_total",
+                "memories_completed",
+                "memories_marked_processed",
+                "status_counts",
+                "errors",
+                "failed_memories",
+            ] {
+                job[field] = progress[field].clone();
+            }
+            job["updated_at"] = json!(Utc::now().to_rfc3339());
+        }
+    }
+
     pub(super) fn start(mut self) -> Self {
         self.started = true;
         self.previous = None;

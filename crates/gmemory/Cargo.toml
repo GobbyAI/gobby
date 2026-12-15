@@ -19,20 +19,25 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["json", "query"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gobby-ai = { path = "../gai" }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["ai", "falkor", "postgres-pool", "qdrant", "route-family", "search"] }
+icu_casemap = "2.1"
 log = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-postgres = { version = "0.7.18", features = ["with-uuid-1"] }
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+gobby-runtime = { path = "../gruntime" }
 gobby-test-support = { path = "../gtest-support" }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
 tower = { version = "0.5", features = ["util"] }
 
 [[test]]
@@ -46,3 +51,7 @@ path = "tests/mem2_reads.rs"
 [[test]]
 name = "maintenance"
 path = "tests/maintenance.rs"
+
+[[test]]
+name = "graph_writes"
+path = "tests/graph_writes.rs"

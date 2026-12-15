@@ -11,6 +11,9 @@ use postgres::error::SqlState;
 use postgres::{Client, Config, NoTls};
 use uuid::Uuid;
 
+#[path = "project_update_schema.rs"]
+mod project_update_schema;
+
 const TEST_HUB: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test";
 const LIVE_HUB: &str = "postgresql://gobby:gobby@localhost:60891/gobby";
 
