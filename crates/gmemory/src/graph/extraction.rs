@@ -225,6 +225,7 @@ impl Extractor {
                 caller,
                 kind: python_kind(kind),
             }),
+            Ok(JsonGenerationOutcome::Exhausted(_)) => Err(ExtractionError::Generation),
             Err(GenerationError::Rejected(_) | GenerationError::ReasoningRejected(_)) => {
                 Err(ExtractionError::Rejected)
             }
