@@ -7,7 +7,7 @@ use std::time::Duration;
 use gobby_core::admission::{Caller, Confinement};
 use gobby_core::family::PublishRefused;
 use gobby_core::family::websocket::{
-    WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+    WsConnection, WsConnectionId, WsFrame, WsSchedule, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::{
@@ -19,7 +19,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 
 use super::{
     ClaimMatch, ConfigEpoch, ContextHandles, Extensions, FamilyContext, READ_TYPES, RouteBackend,
-    TERMINAL_FAMILY, WORKSPACE_OP, routes,
+    RouteTable, TERMINAL_FAMILY, WORKSPACE_OP, routes,
 };
 
 const PROJECT: &str = "signed-project";
@@ -175,13 +175,33 @@ async fn next(frames: &mut mpsc::UnboundedReceiver<Value>) -> Value {
         .expect("fixture socket is open")
 }
 
+fn read_context(handler: WorkspaceRead) -> Arc<FamilyContext> {
+    let mut extensions = Extensions::new();
+    extensions.insert(handler);
+    Arc::new(ContextHandles::new(None, ConfigEpoch::unpublished()).context(extensions))
+}
+
+async fn dispatch_read(
+    table: &RouteTable,
+    socket: &WsConnection,
+    kind: &'static str,
+    frame: Value,
+) {
+    let ClaimMatch::Claimed(claim) = table.websocket().lookup(kind) else {
+        panic!("bound Native terminal family must claim {kind}");
+    };
+    assert_eq!(claim.family, TERMINAL_FAMILY);
+    assert!(matches!(
+        (claim.claim.schedule)(&frame),
+        WsSchedule::OffLoop { chain_key } if chain_key == "workspace"
+    ));
+    claim.port.handle(socket, kind, frame).await.unwrap();
+}
+
 #[tokio::test]
 async fn workspace_read_claims_dispatch_when_bound_and_proxy_when_unbound() {
     let fixture = Arc::new(Fixture::default());
-    let mut extensions = Extensions::new();
-    extensions.insert(WorkspaceRead::new(fixture.clone()));
-    let context =
-        Arc::new(ContextHandles::new(None, ConfigEpoch::unpublished()).context(extensions));
+    let context = read_context(WorkspaceRead::new(fixture.clone()));
     let unbound = routes(
         RouteBackend::Native,
         Arc::new(FamilyContext::unconfigured()),
@@ -204,15 +224,7 @@ async fn workspace_read_claims_dispatch_when_bound_and_proxy_when_unbound() {
     ));
     let (socket, mut frames) = fixture.connect(1, true);
     for kind in READ_TYPES {
-        let ClaimMatch::Claimed(claim) = bound.websocket().lookup(kind) else {
-            panic!("bound Native terminal family must claim {kind}");
-        };
-        assert_eq!(claim.family, TERMINAL_FAMILY);
-        claim
-            .port
-            .handle(&socket, kind, request(kind, kind, Some("local")))
-            .await
-            .unwrap();
+        dispatch_read(&bound, &socket, kind, request(kind, kind, Some("local"))).await;
         let reply = next(&mut frames).await;
         assert_eq!(reply["type"], "workspace_snapshot");
         assert_eq!(reply["request_id"], kind);
@@ -223,15 +235,22 @@ async fn workspace_read_claims_dispatch_when_bound_and_proxy_when_unbound() {
     assert_eq!(fixture.subscriptions()[&socket.id].workspace_id, "local");
 }
 
-async fn assert_confined_read(kind: &str) {
+async fn assert_confined_read(kind: &'static str) {
     let fixture = Arc::new(Fixture::default());
-    let handler = WorkspaceRead::new(fixture.clone());
+    let context = read_context(WorkspaceRead::new(fixture.clone()));
+    let handler = context
+        .extension::<WorkspaceRead>()
+        .expect("workspace read fixture is bound");
+    let table = routes(RouteBackend::Native, context);
     let (socket, mut frames) = fixture.connect(1, true);
     for workspace in ["foreign", "mixed", "orphan"] {
-        handler
-            .handle(&socket, &request(kind, workspace, Some(workspace)))
-            .await
-            .unwrap();
+        dispatch_read(
+            &table,
+            &socket,
+            kind,
+            request(kind, workspace, Some(workspace)),
+        )
+        .await;
         let reply = next(&mut frames).await;
         assert_eq!(reply["type"], "workspace_error");
         assert_eq!(reply["request_id"], workspace);
@@ -243,7 +262,7 @@ async fn assert_confined_read(kind: &str) {
     }
     let mut mismatch = request(kind, "project-mismatch", Some("local"));
     mismatch["project_id"] = json!(OTHER);
-    handler.handle(&socket, &mismatch).await.unwrap();
+    dispatch_read(&table, &socket, kind, mismatch).await;
     assert_eq!(next(&mut frames).await["code"], "not_found");
     assert_eq!(
         fixture.reads.lock().unwrap().len(),
@@ -252,10 +271,13 @@ async fn assert_confined_read(kind: &str) {
     );
     assert_eq!(fixture.broker.lock().unwrap().attempts, 0);
 
-    handler
-        .handle(&socket, &request(kind, "admitted", Some("local")))
-        .await
-        .unwrap();
+    dispatch_read(
+        &table,
+        &socket,
+        kind,
+        request(kind, "admitted", Some("local")),
+    )
+    .await;
     let reply = next(&mut frames).await;
     assert_eq!(reply["type"], "workspace_snapshot");
     assert_eq!(reply["workspace"]["id"], "local");
@@ -309,17 +331,20 @@ async fn workspace_confined_snapshot_refuses_foreign_or_mixed_workspace() {
 #[tokio::test]
 async fn workspace_confined_missing_selector_uses_signed_project_default() {
     let fixture = Arc::new(Fixture::default());
-    let handler = WorkspaceRead::new(fixture.clone());
+    let table = routes(
+        RouteBackend::Native,
+        read_context(WorkspaceRead::new(fixture.clone())),
+    );
     let (scoped, mut scoped_frames) = fixture.connect(1, true);
     let (operator, mut operator_frames) = fixture.connect(2, false);
     for kind in ["workspace_snapshot", "workspace_attach"] {
         let selection = request(kind, kind, None);
-        handler.handle(&scoped, &selection).await.unwrap();
+        dispatch_read(&table, &scoped, kind, selection.clone()).await;
         assert_eq!(
             next(&mut scoped_frames).await["workspace"]["id"],
             "project-default"
         );
-        handler.handle(&operator, &selection).await.unwrap();
+        dispatch_read(&table, &operator, kind, selection).await;
         assert_eq!(
             next(&mut operator_frames).await["workspace"]["id"],
             "node-default"
@@ -344,15 +369,18 @@ async fn workspace_attach_broker_refusal_returns_terminal_failed() {
         refuse_registration: true,
         ..Fixture::default()
     });
-    let handler = WorkspaceRead::new(fixture.clone());
+    let table = routes(
+        RouteBackend::Native,
+        read_context(WorkspaceRead::new(fixture.clone())),
+    );
     let (socket, mut frames) = fixture.connect(1, false);
-    handler
-        .handle(
-            &socket,
-            &request("workspace_attach", "refused", Some("local")),
-        )
-        .await
-        .unwrap();
+    dispatch_read(
+        &table,
+        &socket,
+        "workspace_attach",
+        request("workspace_attach", "refused", Some("local")),
+    )
+    .await;
     assert_eq!(
         next(&mut frames).await,
         json!({"type":"workspace_error","request_id":"refused","code":"terminal_failed","reason":"Workspace subscription unavailable"})
