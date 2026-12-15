@@ -18,6 +18,7 @@
 //! the caller or the callee file was indexed first.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
 
 use postgres::{Client, GenericClient};
 
@@ -43,37 +44,47 @@ pub(super) fn resolve_local_import_calls(
     project_id: &str,
     machine_id: &str,
     file_paths: &[String],
+    deadline: Option<Instant>,
 ) -> anyhow::Result<usize> {
     let pending = db::read_local_import_calls(conn, project_id, file_paths)?;
-    Ok(resolve_pending_local_import_calls(conn, project_id, machine_id, pending)?.resolved)
+    Ok(
+        resolve_pending_local_import_calls(conn, project_id, machine_id, pending, deadline)?
+            .resolved,
+    )
 }
 
-/// Resolve any pending `local_import` rows left from an earlier interrupted
-/// promotion pass. Full, unfiltered indexes call this after the normal
-/// changed-file pass so stale project rows are not stranded forever.
+/// Resolve every pending `local_import` row in the project, including rows an
+/// earlier interrupted pass left behind. Whole-project indexes call this so those
+/// rows are not stranded on files a later run skips as current.
 pub(crate) fn resolve_project_local_import_calls(
     conn: &mut Client,
     project_id: &str,
     machine_id: &str,
+    deadline: Option<Instant>,
 ) -> anyhow::Result<LocalImportRepair> {
     let pending = db::read_project_local_import_calls(conn, project_id)?;
-    resolve_pending_local_import_calls(conn, project_id, machine_id, pending)
+    resolve_pending_local_import_calls(conn, project_id, machine_id, pending, deadline)
 }
 
+/// Resolve and promote `pending` in one transaction. Once `deadline` passes, the
+/// pass stops before its next lookup and promotes only the calls it reached; the
+/// rest stay `local_import` for the next whole-project index.
 fn resolve_pending_local_import_calls(
     conn: &mut Client,
     project_id: &str,
     machine_id: &str,
-    pending: Vec<CallRelation>,
+    mut pending: Vec<CallRelation>,
+    deadline: Option<Instant>,
 ) -> anyhow::Result<LocalImportRepair> {
-    let pending_count = pending.len();
-    let owners = pending_call_owners(&pending);
     let mut lookups = HashMap::new();
     let mut resolved_count = 0usize;
-    let mut replacements = Vec::with_capacity(pending_count);
+    let mut replacements = Vec::with_capacity(pending.len());
     // One transaction covers every lookup and write, so the pass commits once.
     let mut tx = conn.transaction()?;
     for call in &pending {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
         let resolved =
             match resolve_pending_callee(&mut tx, project_id, machine_id, call, &mut lookups)? {
                 Some(id) => {
@@ -84,10 +95,12 @@ fn resolve_pending_local_import_calls(
             };
         replacements.push(resolved);
     }
+    pending.truncate(replacements.len());
     api::promote_local_import_calls(&mut tx, project_id, &pending, &replacements)?;
     tx.commit()?;
+    let owners = pending_call_owners(&pending);
     Ok(LocalImportRepair {
-        pending: pending_count,
+        pending: pending.len(),
         resolved: resolved_count,
         owners: owners.into_iter().collect(),
     })

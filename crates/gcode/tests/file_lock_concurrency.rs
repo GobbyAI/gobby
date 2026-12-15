@@ -717,6 +717,12 @@ mod serial_db {
             let response: Value =
                 serde_json::from_slice(&bound.stdout).expect("bound evidence JSON");
             assert!(response.to_string().contains(line), "{response}");
+            // A bound read never consults the worktree, so it skips the stale scan.
+            let stderr = String::from_utf8_lossy(&bound.stderr);
+            assert!(
+                !stderr.contains("stale for"),
+                "bound read warned stale: {stderr}"
+            );
         }
 
         // No read reindexed the stale path: it still fails the same typed way.
