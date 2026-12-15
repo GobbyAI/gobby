@@ -1,0 +1,687 @@
+use std::collections::HashMap;
+use std::future::{Future, poll_fn};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use chrono::{DateTime, TimeDelta, Utc};
+use gobby_agents::attention::{AttentionState, AttentionStore, AttentionTransition};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio_postgres::{Client, NoTls};
+use uuid::Uuid;
+
+const SESSION: &str = "fixture-session";
+const RUN: &str = "fixture-run";
+const SELECT_ROW: &str =
+    "SELECT to_jsonb(attention_states) FROM attention_states WHERE entry_id = $1";
+const CORPUS_EPOCH_SECONDS: i64 = 1_795_435_200;
+
+struct Published {
+    event: Value,
+    committed: Option<Value>,
+}
+
+const FIRST_ENTRY: &str = "synthetic-first-publication";
+const SECOND_ENTRY: &str = "synthetic-second-publication";
+
+#[derive(Default)]
+struct PublicationGate {
+    entered: Notify,
+    release: Notify,
+    clock_reads: AtomicU64,
+}
+
+struct Fixture {
+    store: AttentionStore,
+    client: Arc<Client>,
+    seconds: Arc<AtomicU64>,
+    events: Arc<Mutex<Vec<Published>>>,
+    _database: RunDatabase,
+}
+
+impl Fixture {
+    async fn open() -> Result<Self> {
+        Self::with_publication_gate(None).await
+    }
+
+    async fn with_publication_gate(gate: Option<Arc<PublicationGate>>) -> Result<Self> {
+        let url = database_url_for_tests()?;
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+        let database = tokio::task::spawn_blocking(move || {
+            let identity = schema_identity();
+            start_migrated_run_database(
+                &guard,
+                identity.runner_protocol_version,
+                &identity.root_hash,
+                |url| {
+                    let mut client = connect_readwrite_without_grant(url)?;
+                    SchemaRunner::new(&mut client, "public")?.apply()?;
+                    Ok(())
+                },
+            )
+        })
+        .await??;
+        let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
+        tokio::spawn(connection);
+        let client = Arc::new(client);
+        let pool = Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-attention-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        let seconds = Arc::new(AtomicU64::new(0));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let origin = Instant::now();
+        let clock_seconds = Arc::clone(&seconds);
+        let clock_gate = gate.clone();
+        let observer = Arc::clone(&client);
+        let recorded = Arc::clone(&events);
+        let store = AttentionStore::new(
+            pool,
+            move || {
+                if let Some(gate) = &clock_gate {
+                    gate.clock_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                let offset = clock_seconds.load(Ordering::Relaxed);
+                (wall_time(offset), origin + Duration::from_secs(offset))
+            },
+            move |event| {
+                let observer = Arc::clone(&observer);
+                let recorded = Arc::clone(&recorded);
+                let gate = gate.clone();
+                Box::pin(async move {
+                    let id = event["entry_id"].as_str().unwrap();
+                    let committed = observer.query_opt(SELECT_ROW, &[&id]).await.unwrap();
+                    if let Some(gate) = gate.filter(|_| id == FIRST_ENTRY) {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
+                    recorded.lock().unwrap().push(Published {
+                        event,
+                        committed: committed.map(|row| row.get(0)),
+                    });
+                })
+            },
+        );
+        Ok(Self {
+            store,
+            client,
+            seconds,
+            events,
+            _database: database,
+        })
+    }
+
+    fn advance(&self, seconds: u64) {
+        self.seconds.fetch_add(seconds, Ordering::Relaxed);
+    }
+
+    fn drain_events(&self) -> Vec<Published> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+
+    async fn seed(&self, step: &Value) -> Result<()> {
+        let entry = entry_id(step["entry"].as_str().unwrap());
+        let state = step["state"].as_str();
+        let reason = step["reason"].as_str();
+        let kind = step["kind"].as_str();
+        let fingerprint = step["fingerprint"].as_str();
+        let payload = step.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let session = step["session"].as_str().map(|_| SESSION).or_else(|| {
+            (step["entry"] == "session" || step["entry"] == "synthetic-entry-provider-error")
+                .then_some(SESSION)
+        });
+        let now = wall_time(self.seconds.load(Ordering::Relaxed));
+        let updated_at = match step["age"].as_str() {
+            Some("old") => now - TimeDelta::hours(2),
+            Some("future") => now + TimeDelta::minutes(1),
+            _ => now,
+        };
+        let since = state.map(|_| now);
+        let attention_id = Uuid::new_v4().to_string();
+        self.client.execute(
+            "INSERT INTO attention_states
+             (entry_id, session_id, attention_id, state, reason, kind, fingerprint, payload, since, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            &[&entry, &session, &attention_id, &state, &reason, &kind, &fingerprint, &payload, &since, &updated_at],
+        ).await?;
+        Ok(())
+    }
+}
+
+fn wall_time(offset: u64) -> DateTime<Utc> {
+    DateTime::from_timestamp(CORPUS_EPOCH_SECONDS + i64::try_from(offset).unwrap(), 0).unwrap()
+}
+
+fn entry_id(alias: &str) -> String {
+    match alias {
+        "session" => format!("session:{SESSION}"),
+        "run:synthetic-run" => format!("run:{RUN}"),
+        other => other.to_owned(),
+    }
+}
+
+fn format_state(state: &AttentionState) -> Value {
+    json!({
+        "entry_id": state.entry_id, "run_id": state.run_id, "session_id": state.session_id,
+        "attention_id": state.attention_id, "state": state.state, "reason": state.reason,
+        "kind": state.kind, "fingerprint": state.fingerprint, "payload": state.payload,
+        "since": state.since.map(|value| value.to_rfc3339()),
+        "seen_at": state.seen_at.map(|value| value.to_rfc3339()),
+        "updated_at": state.updated_at.to_rfc3339(),
+    })
+}
+
+fn expected_state(
+    recorded: &Value,
+    current: &AttentionState,
+    ids: &mut HashMap<String, String>,
+) -> Value {
+    let placeholder = recorded["attention_id"].as_str().unwrap();
+    if !ids.contains_key(placeholder) {
+        assert!(!ids.values().any(|id| id == &current.attention_id));
+        assert!(Uuid::parse_str(&current.attention_id).is_ok());
+        ids.insert(placeholder.into(), current.attention_id.clone());
+    }
+    let mut expected = recorded.clone();
+    expected["attention_id"] = json!(ids[placeholder]);
+    expected["entry_id"] = json!(
+        recorded["entry_id"]
+            .as_str()
+            .unwrap()
+            .replace("@id-00@", SESSION)
+            .replace("@id-01@", RUN)
+    );
+    if expected["session_id"].is_string() {
+        expected["session_id"] = json!(SESSION);
+    }
+    if expected["run_id"].is_string() {
+        expected["run_id"] = json!(RUN);
+    }
+    expected
+}
+
+fn corpus() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../tests/contracts/turn_attention/cases/transition.json"
+    ))
+    .unwrap()
+}
+
+fn blocked(entry: &str) -> AttentionTransition<'_> {
+    AttentionTransition {
+        entry_id: entry,
+        state: Some("blocked"),
+        reason: Some("question"),
+        kind: Some("actionable"),
+        fingerprint: Some("fixture-prompt"),
+        ..AttentionTransition::default()
+    }
+}
+
+#[tokio::test]
+async fn transition_vectors_match_python() -> Result<()> {
+    let corpus = corpus();
+    for case in corpus["cases"].as_array().unwrap().iter().filter(|case| {
+        case["id"] != "snapshot_excludes_cleared_rows"
+            && case["id"] != "transition_sweeps_old_empty_rows"
+    }) {
+        let fixture = Fixture::open().await?;
+        let case_id = case["id"].as_str().unwrap();
+        let mut ids = HashMap::new();
+        let steps = case["steps"].as_array().unwrap();
+        let expected_steps = case["expect"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), expected_steps.len());
+        for (index, (step, expected)) in steps.iter().zip(expected_steps).enumerate() {
+            match step["op"].as_str().unwrap() {
+                "advance_clock" => fixture.advance(step["seconds"].as_u64().unwrap()),
+                "seed_row" => fixture.seed(step).await?,
+                // Run and session IDs are text references in the attention table.
+                "seed_run" => assert_eq!(step["name"], "synthetic-run"),
+                "transition" => {
+                    let entry = entry_id(step["entry"].as_str().unwrap());
+                    let existing = fixture
+                        .client
+                        .query_opt(SELECT_ROW, &[&entry])
+                        .await?
+                        .map(|row| row.get::<_, Value>(0));
+                    let expected_attention_id = step["expected_attention_id"].as_str().map(|id| {
+                        if id == "current" {
+                            existing.as_ref().unwrap()["attention_id"].as_str().unwrap()
+                        } else {
+                            id
+                        }
+                    });
+                    let expected_fingerprint = step["expected_fingerprint"].as_str().map(|id| {
+                        if id == "current" {
+                            existing.as_ref().unwrap()["fingerprint"].as_str().unwrap()
+                        } else {
+                            id
+                        }
+                    });
+                    let result = fixture
+                        .store
+                        .transition(AttentionTransition {
+                            entry_id: &entry,
+                            run_id: step["run"].as_str().map(|_| RUN),
+                            session_id: step["session"].as_str().map(|_| SESSION),
+                            state: step["state"].as_str(),
+                            reason: step["reason"].as_str(),
+                            kind: step["kind"].as_str(),
+                            fingerprint: step["fingerprint"].as_str(),
+                            payload: step.get("payload"),
+                            expected_attention_id,
+                            expected_fingerprint,
+                            mark_seen: step["mark_seen"] == true,
+                            ..AttentionTransition::default()
+                        })
+                        .await;
+                    if let Some(message) = expected["raised"]["message"].as_str() {
+                        assert_eq!(
+                            result.unwrap_err().message(),
+                            message,
+                            "{case_id} step {index}"
+                        );
+                        assert!(fixture.drain_events().is_empty());
+                        continue;
+                    }
+                    let result = result?;
+                    assert_eq!(
+                        result.applied,
+                        expected["result"]["applied"].as_bool().unwrap(),
+                        "{case_id} step {index}"
+                    );
+                    let expected_row = &expected["result"]["current"];
+                    let observed = fixture.client.query_opt(SELECT_ROW, &[&entry]).await?;
+                    if expected_row.is_null() {
+                        assert!(
+                            result.current.is_none() && observed.is_none(),
+                            "{case_id} step {index}"
+                        );
+                    } else {
+                        let current = result.current.as_ref().unwrap();
+                        let expected = expected_state(expected_row, current, &mut ids);
+                        assert_eq!(format_state(current), expected, "{case_id} step {index}");
+                        assert_eq!(
+                            observed.unwrap().get::<_, Value>(0),
+                            expected,
+                            "{case_id} step {index}"
+                        );
+                    }
+                    let events = fixture.drain_events();
+                    assert_eq!(
+                        events.len(),
+                        usize::from(result.applied),
+                        "{case_id} step {index}"
+                    );
+                }
+                op => panic!("unexpected corpus operation {op}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expected_payload_cas_is_exact() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "synthetic-entry-payload";
+    let payload = json!({"detail":"original", "generation":1});
+    let partial = json!({"generation":1});
+    let empty = json!({});
+    let refused = fixture
+        .store
+        .transition(AttentionTransition {
+            expected_payload: Some(&partial),
+            ..blocked(entry)
+        })
+        .await?;
+    assert!(!refused.applied && refused.current.is_none());
+    assert!(fixture.drain_events().is_empty());
+    let opened = fixture
+        .store
+        .transition(AttentionTransition {
+            payload: Some(&payload),
+            expected_payload: Some(&empty),
+            ..blocked(entry)
+        })
+        .await?;
+    assert!(opened.applied, "absent row compares as an empty object");
+    assert_eq!(fixture.drain_events().len(), 1);
+    let refused = fixture
+        .store
+        .transition(AttentionTransition {
+            entry_id: entry,
+            expected_payload: Some(&partial),
+            ..AttentionTransition::default()
+        })
+        .await?;
+    assert!(!refused.applied);
+    assert_eq!(refused.current, opened.current);
+    assert!(fixture.drain_events().is_empty());
+    let cleared = fixture
+        .store
+        .transition(AttentionTransition {
+            entry_id: entry,
+            expected_payload: Some(&payload),
+            ..AttentionTransition::default()
+        })
+        .await?;
+    assert!(cleared.applied);
+    assert_eq!(cleared.current.unwrap().payload, empty);
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event["seq"], 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cursor_assigns_after_commit_and_never_on_failed_transaction() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let old = "synthetic-empty-before-rollback";
+    fixture.seed(&json!({"entry": old, "age":"old"})).await?;
+    fixture
+        .client
+        .batch_execute(
+            "ALTER TABLE attention_states ADD CHECK (entry_id <> 'synthetic-entry-rejected')",
+        )
+        .await?;
+    let failure = fixture
+        .store
+        .transition(blocked("synthetic-entry-rejected"))
+        .await;
+    assert!(
+        failure.is_err(),
+        "database constraint must abort the transition"
+    );
+    assert!(fixture.drain_events().is_empty());
+    assert!(
+        fixture
+            .client
+            .query_opt(SELECT_ROW, &[&old])
+            .await?
+            .is_some(),
+        "the failed transition must roll back its sweep"
+    );
+    assert_eq!(fixture.store.snapshot().await?.seq, 0);
+
+    let applied = fixture
+        .store
+        .transition(blocked("synthetic-entry-event"))
+        .await?;
+    assert!(applied.applied);
+    let current = applied.current.unwrap();
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 1);
+    let published = &events[0];
+    assert_eq!(
+        published.committed.as_ref(),
+        Some(&format_state(&current)),
+        "publication must see the committed row from another connection"
+    );
+    let cursor = fixture.store.snapshot().await?;
+    assert!(!cursor.epoch.is_nil());
+    assert_eq!(cursor.seq, 1);
+    let mut expected = format_state(&current);
+    let expected_fields = expected.as_object_mut().unwrap();
+    expected_fields.remove("updated_at");
+    expected_fields.insert("epoch".into(), json!(cursor.epoch));
+    expected_fields.insert("seq".into(), json!(cursor.seq));
+    assert_eq!(published.event, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_row_sweep_is_bounded_and_preserves_live_facts() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let old = wall_time(0) - TimeDelta::hours(2);
+    fixture.client.execute(
+        "INSERT INTO attention_states (entry_id, attention_id, updated_at)
+         SELECT 'synthetic-old-' || id, 'old-episode-' || id, $1 FROM generate_series(1, 257) AS id",
+        &[&old],
+    ).await?;
+    fixture
+        .seed(&json!({"entry":"synthetic-recent","age":"future"}))
+        .await?;
+    fixture.seed(&json!({"entry":"synthetic-lifecycle","age":"old","payload":{"turn_lifecycle":{"generation":2}}})).await?;
+    let sweep = || AttentionTransition {
+        entry_id: "synthetic-trigger",
+        ..AttentionTransition::default()
+    };
+    assert!(!fixture.store.transition(sweep()).await?.applied);
+    let count = || async {
+        fixture
+            .client
+            .query_one(
+                "SELECT count(*) FROM attention_states WHERE entry_id LIKE 'synthetic-old-%'",
+                &[],
+            )
+            .await
+            .map(|row| row.get::<_, i64>(0))
+    };
+    assert_eq!(
+        count().await?,
+        1,
+        "only 256 old empty rows are swept in one transaction"
+    );
+    fixture.advance(61);
+    assert!(!fixture.store.transition(sweep()).await?.applied);
+    assert_eq!(count().await?, 0);
+    fixture
+        .seed(&json!({"entry":"synthetic-old-during-cooldown","age":"old"}))
+        .await?;
+    fixture.advance(30);
+    assert!(!fixture.store.transition(sweep()).await?.applied);
+    assert_eq!(
+        count().await?,
+        1,
+        "a non-full sweep starts the 60-second cooldown"
+    );
+    fixture.advance(31);
+    assert!(!fixture.store.transition(sweep()).await?.applied);
+    assert_eq!(count().await?, 0);
+    let kept = fixture
+        .client
+        .query_one(
+            "SELECT array_agg(entry_id ORDER BY entry_id) FROM attention_states",
+            &[],
+        )
+        .await?
+        .get::<_, Vec<String>>(0);
+    assert_eq!(kept, ["synthetic-lifecycle", "synthetic-recent"]);
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_excludes_cleared_rows() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let corpus = corpus();
+    let case = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["id"] == "snapshot_excludes_cleared_rows")
+        .unwrap();
+    for step in case["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["op"] == "seed_row")
+    {
+        fixture.seed(step).await?;
+    }
+    let snapshot = fixture.store.snapshot().await?;
+    let expected = case["expect"]["steps"].as_array().unwrap().last().unwrap();
+    let expected_states = expected["result"]["states"].as_array().unwrap();
+    assert_eq!(
+        snapshot.states.len(),
+        expected_states.len(),
+        "snapshot keeps blocked and provider-error rows"
+    );
+    let mut ids = HashMap::new();
+    for (actual, expected) in snapshot.states.iter().zip(expected_states) {
+        assert_eq!(
+            format_state(actual),
+            expected_state(expected, actual, &mut ids)
+        );
+    }
+    assert_eq!(snapshot.seq, expected["result"]["seq"].as_u64().unwrap());
+    assert!(fixture.drain_events().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrated_fixture_round_trips_attention_payload() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let seed = json!({"entry":"synthetic-control","payload":{"turn_lifecycle":{"generation":1}}});
+    fixture.seed(&seed).await?;
+    let row = fixture
+        .client
+        .query_one(SELECT_ROW, &[&"synthetic-control"])
+        .await?
+        .get::<_, Value>(0);
+    assert_eq!(row["payload"], seed["payload"]);
+    assert_eq!(row["updated_at"], wall_time(0).to_rfc3339());
+    assert!(row["state"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_transition_and_snapshot_share_publication_order() -> Result<()> {
+    let gate = Arc::new(PublicationGate::default());
+    let fixture = Fixture::with_publication_gate(Some(Arc::clone(&gate))).await?;
+    let first = fixture.store.transition(blocked(FIRST_ENTRY));
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => panic!("first transition finished before the gate: {result:?}"),
+        () = gate.entered.notified() => {}
+    }
+
+    let snapshot = fixture.store.snapshot();
+    let second = fixture.store.transition(blocked(SECOND_ENTRY));
+    tokio::pin!(snapshot, second);
+    let reads_before_waiters = gate.clock_reads.load(Ordering::Relaxed);
+    poll_fn(|cx| {
+        assert!(snapshot.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(
+        gate.clock_reads.load(Ordering::Relaxed),
+        reads_before_waiters,
+        "both waiters must stop at the cursor before starting their transactions"
+    );
+
+    assert!(
+        fixture
+            .client
+            .query_opt(SELECT_ROW, &[&FIRST_ENTRY])
+            .await?
+            .is_some()
+    );
+    assert!(
+        fixture
+            .client
+            .query_opt(SELECT_ROW, &[&SECOND_ENTRY])
+            .await?
+            .is_none()
+    );
+    assert!(
+        fixture.drain_events().is_empty(),
+        "first publication is held"
+    );
+
+    gate.release.notify_one();
+    let (first, snapshot, second) = tokio::try_join!(first, snapshot, second)?;
+    let first_state = first.current.unwrap();
+    let second_state = second.current.unwrap();
+    assert!(first.applied && second.applied);
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.states.as_slice(),
+        std::slice::from_ref(&first_state)
+    );
+
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 2);
+    for (index, (published, state)) in events.iter().zip([&first_state, &second_state]).enumerate()
+    {
+        assert_eq!(published.event["epoch"], json!(snapshot.epoch));
+        assert_eq!(published.event["seq"], index + 1);
+        assert_eq!(published.event["entry_id"], state.entry_id);
+        assert_eq!(published.committed.as_ref(), Some(&format_state(state)));
+    }
+    let final_snapshot = fixture.store.snapshot().await?;
+    assert_eq!(final_snapshot.epoch, snapshot.epoch);
+    assert_eq!(final_snapshot.seq, 2);
+    assert_eq!(final_snapshot.states, [first_state, second_state]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn caller_cancellation_keeps_committed_publication_order() -> Result<()> {
+    let gate = Arc::new(PublicationGate::default());
+    let fixture = Fixture::with_publication_gate(Some(Arc::clone(&gate))).await?;
+    let mut cancelled_request = Box::pin(fixture.store.transition(blocked(FIRST_ENTRY)));
+    tokio::select! {
+        result = &mut cancelled_request => panic!("first transition finished before the gate: {result:?}"),
+        () = gate.entered.notified() => {}
+    }
+    let committed = fixture
+        .client
+        .query_one(SELECT_ROW, &[&FIRST_ENTRY])
+        .await?;
+    drop(cancelled_request);
+
+    let snapshot = fixture.store.snapshot();
+    let second = fixture.store.transition(blocked(SECOND_ENTRY));
+    tokio::pin!(snapshot, second);
+    let reads_before_waiters = gate.clock_reads.load(Ordering::Relaxed);
+    poll_fn(|cx| {
+        assert!(snapshot.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(
+        gate.clock_reads.load(Ordering::Relaxed),
+        reads_before_waiters,
+        "caller cancellation must leave publication holding the cursor"
+    );
+
+    gate.release.notify_one();
+    let (snapshot, second) = tokio::try_join!(snapshot, second)?;
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(snapshot.states.len(), 1);
+    assert_eq!(
+        format_state(&snapshot.states[0]),
+        committed.get::<_, Value>(0)
+    );
+    assert!(second.applied);
+
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event["entry_id"], FIRST_ENTRY);
+    assert_eq!(events[0].event["seq"], 1);
+    assert_eq!(events[1].event["entry_id"], SECOND_ENTRY);
+    assert_eq!(events[1].event["seq"], 2);
+    assert!(
+        events
+            .iter()
+            .all(|item| item.event["epoch"] == json!(snapshot.epoch))
+    );
+    Ok(())
+}

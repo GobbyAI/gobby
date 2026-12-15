@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_core::recovery_step::RecoverySlot;
@@ -126,6 +126,7 @@ pub struct Attachment {
     pub succeeded: BTreeSet<RecoverySlot>,
     /// The runs this spawn's recovery slots held instead of settling, as status lines.
     pub held: BTreeMap<RecoverySlot, Vec<String>>,
+    pub(crate) owner_proof: Option<crate::lifecycle::ownership::OwnerProof>,
 }
 
 /// The busy retry and poll wait: 100 ms, doubling to 2 s.
@@ -244,6 +245,7 @@ impl DriverHandle {
 struct Generation {
     id: u64,
     port: Arc<dyn WorkerPort>,
+    succeeded: BTreeSet<RecoverySlot>,
     admission: JoinHandle<()>,
     groups: JoinSet<()>,
     /// Each group task's group name, by task id.
@@ -311,6 +313,7 @@ struct Lease {
     native_stop: watch::Sender<bool>,
     natives: NativeTasks,
     native_started: BTreeSet<usize>,
+    mapped_due: BTreeMap<usize, Arc<Mutex<Instant>>>,
     current: Option<Generation>,
     admitted: mpsc::UnboundedSender<Admitted>,
     /// Joins of retiring rows. A row is cancelled at the stop deadline and stays unsettled
@@ -355,6 +358,7 @@ async fn command_loop(
         native_stop,
         natives: NativeTasks::new(),
         native_started: BTreeSet::new(),
+        mapped_due: BTreeMap::new(),
         current: None,
         admitted,
         retiring: JoinSet::new(),
@@ -377,7 +381,7 @@ async fn command_loop(
                     {
                         current.withheld = withheld;
                         lease.start_natives(&succeeded);
-                        lease.start_generation_natives(&succeeded);
+                        lease.start_generation_natives(None);
                     }
                 }
                 Admitted::Worker(admission) => lease.admit(admission),
@@ -396,6 +400,7 @@ impl Lease {
             mode: self.mode.subscribe(),
             native_stop: self.native_stop.subscribe(),
             generation: None,
+            due: None,
         }
     }
 
@@ -403,7 +408,10 @@ impl Lease {
     /// have succeeded. A worker row, whatever its bound natives, starts only from admission.
     fn start_natives(&mut self, succeeded: &BTreeSet<RecoverySlot>) {
         for (index, spec) in self.registry.groups().into_iter().enumerate() {
-            if spec.origin != GroupOrigin::LeaseNative || self.native_started.contains(&index) {
+            if spec.origin != GroupOrigin::LeaseNative
+                || self.native_started.contains(&index)
+                || !self.registry.mapped_steps(&spec).is_empty()
+            {
                 continue;
             }
             let Some(plan) = self.native_plan(index, &spec, succeeded, None) else {
@@ -424,19 +432,27 @@ impl Lease {
     /// Starts the current generation's native groups whose slots succeeded, whose previous
     /// owner settled and whose owner holds its ready receipt for the generation. Their results
     /// are fenced to it.
-    fn start_generation_natives(&mut self, succeeded: &BTreeSet<RecoverySlot>) {
+    fn start_generation_natives(&mut self, mapped: Option<&BTreeSet<usize>>) {
         let Some(generation) = self.current.as_ref().map(|current| current.id) else {
             return;
         };
         for (index, spec) in self.registry.groups().into_iter().enumerate() {
-            if spec.origin != GroupOrigin::GenerationNative
-                || self.current.as_ref().is_some_and(|current| {
-                    current.natives.contains_key(&index) || current.withheld.contains(&index)
-                })
+            let Some(current) = self.current.as_ref() else {
+                return;
+            };
+            let selected = !self.registry.mapped_steps(&spec).is_empty();
+            let admitted = match mapped {
+                Some(mapped) => mapped.contains(&index),
+                None => !selected && spec.origin == GroupOrigin::GenerationNative,
+            };
+            if !admitted
+                || current.natives.contains_key(&index)
+                || current.withheld.contains(&index)
             {
                 continue;
             }
-            let Some(plan) = self.native_plan(index, &spec, succeeded, Some(generation)) else {
+            let Some(plan) = self.native_plan(index, &spec, &current.succeeded, Some(generation))
+            else {
                 continue;
             };
             if let Some(ready) = self.registry.ready(&spec.group)
@@ -447,6 +463,11 @@ impl Lease {
                 });
                 continue;
             }
+            let due = (spec.origin == GroupOrigin::LeaseNative).then(|| {
+                Arc::clone(self.mapped_due.entry(index).or_insert_with(|| {
+                    Arc::new(Mutex::new(Instant::now() + spec.cadence.first_run))
+                }))
+            });
             let task = self.group_task(index, spec);
             let Some(current) = self.current.as_mut() else {
                 return;
@@ -458,6 +479,7 @@ impl Lease {
             let task = GroupTask {
                 native_stop: current.native_stop.subscribe(),
                 generation: Some(generation),
+                due,
                 ..task
             };
             let first_run = task.spec.cadence.first_run;
@@ -554,6 +576,7 @@ impl Lease {
             port,
             succeeded,
             held,
+            owner_proof,
         } = attachment;
         // Fences the outgoing generation's late results before its groups are told to stop.
         self.registry.set_generation(Some(generation));
@@ -563,6 +586,7 @@ impl Lease {
         self.registry.show_held(&held);
         let registry = Arc::clone(&self.registry);
         let deps = self.deps;
+        let admitted_slots = succeeded.clone();
         let admitted = self.admitted.clone();
         let admission_port = Arc::clone(&port);
         let mut mode = self.mode.subscribe();
@@ -580,7 +604,7 @@ impl Lease {
                     if let Some((admission, round)) = gate {
                         admission.wait_open(round).await.ok()?;
                     }
-                    let withheld = unsettled.borrow().clone();
+                    let withheld = registry.with_unsettled_owner_cohorts(unsettled.borrow().clone());
                     let show_withheld = || {
                         for &index in &withheld {
                             registry.update(index, Some(generation), |status| {
@@ -595,7 +619,7 @@ impl Lease {
                         succeeded: succeeded.clone(),
                         withheld: withheld.clone(),
                     }).ok()?;
-                    let admission = admit_generation(generation, &*admission_port, &succeeded, &registry, deps).await;
+                    let admission = admit_generation(generation, &*admission_port, &succeeded, &registry, deps, owner_proof.as_ref()).await;
                     // Schedule validation can set a secondary withholding reason.
                     show_withheld();
                     admission
@@ -608,6 +632,7 @@ impl Lease {
         self.current = Some(Generation {
             id: generation,
             port,
+            succeeded: admitted_slots,
             admission,
             groups: JoinSet::new(),
             names: HashMap::new(),
@@ -639,6 +664,10 @@ impl Lease {
         if current.id != admission.generation {
             return;
         }
+        self.start_generation_natives(Some(&admission.mapped_local));
+        let Some(current) = self.current.as_ref() else {
+            return;
+        };
         let specs = self.registry.groups();
         let mut tasks = Vec::new();
         for AdmittedGroup {

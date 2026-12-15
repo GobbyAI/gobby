@@ -139,7 +139,10 @@ pub(crate) fn run(
     output_debug_files: bool,
 ) -> anyhow::Result<()> {
     let request = prepared.request;
-    warn_if_stale(ctx);
+    // A commit-bound read answers from Git blobs, so the worktree's staleness is moot.
+    if !prepared.commit_bound {
+        warn_if_stale(ctx);
+    }
     let facts = Arc::new(CodewikiFacts::from_context(ctx.clone()));
     let mut library = EvidenceLibrary::new(&ctx.project_root, request.binding.clone(), facts)
         .map_err(cli_error)?;

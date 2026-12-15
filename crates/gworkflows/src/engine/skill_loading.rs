@@ -232,7 +232,7 @@ fn directive(targets: &[String]) -> String {
 }
 
 /// `instruction_fetch_directive` (skills/instruction_requirements.py:68-80).
-fn single_directive(name: &str) -> String {
+pub(super) fn single_directive(name: &str) -> String {
     if !name.contains(':') {
         return format!(
             "Load and fully read the skill in its own outer tool result: \

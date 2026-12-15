@@ -38,6 +38,7 @@ import socket
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from gobby.worker.channel import (
@@ -131,13 +132,17 @@ class _Worker:
         _append("ops.jsonl", {**entry, "pid": os.getpid(), "spawn": self.spawn, "ms": _now_ms()})
 
     async def create(self) -> object:
-        owner = object()
+        owner = SimpleNamespace()
         for phase in PHASE_ORDER:
             async with phase_scope(phase, owner):
-                if phase is InitPhase.RUNTIME_SERVICES and self.script.get("park_create"):
-                    await _park("create-parked", "create-release")
+                if phase is InitPhase.RUNTIME_SERVICES:
+                    await self.initialize_runtime_services(owner)
             self.record({"kind": "phase", "name": phase.value})
         return owner
+
+    async def initialize_runtime_services(self, _owner: SimpleNamespace) -> None:
+        if self.script.get("park_create"):
+            await _park("create-parked", "create-release")
 
     async def answer(
         self, op: str, params: dict[str, Any], default: object, kind: str = "op"
@@ -382,7 +387,9 @@ async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
                 # Keep reading this attachment without finishing the pending frame. A second
                 # request is evidence that the supervisor reused the interrupted exchange.
                 while (later := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
-                    worker.record({"kind": "after_recovery_fault", "name": json.loads(later)["command"]})
+                    worker.record(
+                        {"kind": "after_recovery_fault", "name": json.loads(later)["command"]}
+                    )
                 break
             writer.write(encode_frame(await facade.handle(request)))
             await writer.drain()
@@ -401,7 +408,7 @@ async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
             await writer.wait_closed()
 
 
-def main() -> None:
+def main(worker_type: type[_Worker] = _Worker) -> None:
     global WORKER
     (HOME / "fixture-booted").write_text(str(os.getpid()))
     spawn = _spawn_index()
@@ -410,7 +417,7 @@ def main() -> None:
     if boot is None:
         while True:
             time.sleep(1)
-    WORKER = _Worker(spawn)
+    WORKER = worker_type(spawn)
     asyncio.run(serve(WORKER, boot.channel_fd, boot.credential))
 
 

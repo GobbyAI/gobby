@@ -12,9 +12,9 @@ use std::path::Path;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
-    FILE_SYNCHRONOUS_IO_NONALERT, FileNamesInformation, FileRenameInformation, NtCreateFile,
-    NtQueryDirectoryFile, NtSetInformationFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileNamesInformation,
+    FileRenameInformation, NtCreateFile, NtQueryDirectoryFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
@@ -34,26 +34,26 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use super::super::windows_grammar::FileId;
 
 /// Sharing that lets others read and write but never rename or delete while the handle is open.
-pub(super) const SHARE_NO_DELETE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+pub(crate) const SHARE_NO_DELETE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 /// Sharing that admits everything, for handles that pin nothing.
-pub(super) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+pub(crate) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 /// The access a held or descended directory handle needs.
 pub(super) const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE;
 
 /// What an open handle names.
-pub(super) struct Info {
+pub(crate) struct Info {
     pub(super) identity: FileId,
     attributes: u32,
     pub(super) len: u64,
-    pub(super) links: u32,
+    pub(crate) links: u32,
 }
 
 impl Info {
-    pub(super) fn is_reparse(&self) -> bool {
+    pub(crate) fn is_reparse(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
-    pub(super) fn is_directory(&self) -> bool {
+    pub(crate) fn is_directory(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
     }
 }
@@ -69,7 +69,7 @@ fn nt_result(status: NTSTATUS) -> io::Result<()> {
 }
 
 /// One literal entry name in UTF-16: no separator, NUL, `:` (no stream alias), `.` or `..`.
-pub(super) fn entry_name(name: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn entry_name(name: &OsStr) -> io::Result<Vec<u16>> {
     let wide: Vec<u16> = name.encode_wide().collect();
     let refused =
         |unit: &u16| [u16::from(b'\\'), u16::from(b'/'), u16::from(b':'), 0].contains(unit);
@@ -142,13 +142,42 @@ pub(super) fn open_prefix(prefix: &[u16]) -> io::Result<OwnedHandle> {
 
 /// Opens `name` (one component; empty reopens `directory` itself) relative to `directory`,
 /// with reparse processing disabled.
-pub(super) fn open_at(
+pub(crate) fn open_at(
     directory: &impl AsRawHandle,
     name: &[u16],
     access: u32,
     share: u32,
     disposition: u32,
     options: u32,
+) -> io::Result<OwnedHandle> {
+    open_at_with_security(directory, name, access, share, disposition, options, None)
+}
+
+pub(crate) fn create_private_at(
+    directory: &impl AsRawHandle,
+    name: &[u16],
+    access: u32,
+) -> io::Result<OwnedHandle> {
+    let security = crate::windows_security::OwnerOnlySecurity::new()?;
+    open_at_with_security(
+        directory,
+        name,
+        access,
+        0,
+        FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE,
+        Some(&security),
+    )
+}
+
+fn open_at_with_security(
+    directory: &impl AsRawHandle,
+    name: &[u16],
+    access: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+    security: Option<&crate::windows_security::OwnerOnlySecurity>,
 ) -> io::Result<OwnedHandle> {
     let mut name = name.to_vec();
     let length = u16::try_from(name.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -166,12 +195,18 @@ pub(super) fn open_at(
         RootDirectory: directory.as_raw_handle(),
         ObjectName: &object_name,
         Attributes: OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: std::ptr::null(),
+        SecurityDescriptor: security.map_or(std::ptr::null(), |security| {
+            security
+                .attributes()
+                .lpSecurityDescriptor
+                .cast_const()
+                .cast()
+        }),
         SecurityQualityOfService: std::ptr::null(),
     };
     let mut handle = std::ptr::null_mut();
     let mut status_block = IO_STATUS_BLOCK::default();
-    // SAFETY: the directory handle, name and out-parameters outlive the call.
+    // SAFETY: the directory handle, name, optional descriptor and out-parameters outlive the call.
     let status = unsafe {
         NtCreateFile(
             &mut handle,
@@ -212,7 +247,7 @@ fn information<T: Default>(handle: &impl AsRawHandle, class: i32) -> io::Result<
 
 /// The identity, attributes, length and link count of `handle`. A file system that reports no
 /// file ID is refused as unsupported.
-pub(super) fn info(handle: &impl AsRawHandle) -> io::Result<Info> {
+pub(crate) fn info(handle: &impl AsRawHandle) -> io::Result<Info> {
     let id: FILE_ID_INFO = information(handle, FileIdInfo)?;
     let basic: FILE_BASIC_INFO = information(handle, FileBasicInfo)?;
     let standard: FILE_STANDARD_INFO = information(handle, FileStandardInfo)?;
@@ -232,7 +267,7 @@ pub(super) fn info(handle: &impl AsRawHandle) -> io::Result<Info> {
 
 /// Renames the object `handle` names to `name`, relative to `root` when given and otherwise
 /// within its own directory, replacing an existing target only when `replace`.
-pub(super) fn rename(
+pub(crate) fn rename(
     handle: &impl AsRawHandle,
     root: Option<&OwnedHandle>,
     name: &[u16],
@@ -268,7 +303,7 @@ pub(super) fn rename(
 }
 
 /// Deletes the object `handle` names when the handle closes. The handle needs `DELETE` access.
-pub(super) fn delete(handle: &impl AsRawHandle) -> io::Result<()> {
+pub(crate) fn delete(handle: &impl AsRawHandle) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the structure and handle outlive the call.
     let ok = unsafe {
@@ -286,7 +321,7 @@ pub(super) fn delete(handle: &impl AsRawHandle) -> io::Result<()> {
 }
 
 /// Flushes `handle`'s buffers to the device.
-pub(super) fn flush(handle: &impl AsRawHandle) -> io::Result<()> {
+pub(crate) fn flush(handle: &impl AsRawHandle) -> io::Result<()> {
     // SAFETY: the handle outlives the call.
     if unsafe { FlushFileBuffers(handle.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error());

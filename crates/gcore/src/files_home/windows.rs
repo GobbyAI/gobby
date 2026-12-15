@@ -34,7 +34,7 @@ use super::{
 };
 
 pub(super) mod held;
-mod nt;
+pub(crate) mod nt;
 mod tree;
 
 use nt::{DIRECTORY_ACCESS, SHARE_ALL, SHARE_NO_DELETE};

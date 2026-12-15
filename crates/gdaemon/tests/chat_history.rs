@@ -1,12 +1,15 @@
 //! Chat history through the daemon front door and the fixture-only native family.
 
+#[path = "chat_history/replay.rs"]
+mod replay;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
@@ -489,7 +492,11 @@ mod local_attachment_delete {
         Ok(row.get(0))
     }
 
-    async fn check_delete(namespace: AttachmentNamespace, directory: &str) -> Result<()> {
+    async fn check_delete(
+        namespace: AttachmentNamespace,
+        directory: &str,
+        overlapping: bool,
+    ) -> Result<()> {
         let Some(db) = Fixture::open().await? else {
             return Ok(());
         };
@@ -552,10 +559,14 @@ mod local_attachment_delete {
             &bootstrap,
         )
         .await?;
-        assert_eq!(
-            harness.operator(Method::DELETE, DELETE_PATH).await?,
-            (StatusCode::OK, json!({"deleted": 2}))
-        );
+        if overlapping {
+            check_overlapping_delete(&db, &harness).await?;
+        } else {
+            assert_eq!(
+                harness.operator(Method::DELETE, DELETE_PATH).await?,
+                (StatusCode::OK, json!({"deleted": 2}))
+            );
+        }
         assert_eq!(db.count(DELETE_KEY).await?, 0);
         assert_eq!(db.count("corpus-chat-kept").await?, 1);
         assert_eq!(attachment_count(&db).await?, 0, "attachment rows remain");
@@ -571,12 +582,79 @@ mod local_attachment_delete {
 
     #[tokio::test]
     async fn history_delete_removes_rows_and_bytes_in_legacy_layout() -> Result<()> {
-        check_delete(AttachmentNamespace::Legacy, "_personal/attachments").await
+        check_delete(AttachmentNamespace::Legacy, "_personal/attachments", false).await
     }
 
     #[tokio::test]
     async fn history_delete_removes_rows_and_bytes_in_canonical_layout() -> Result<()> {
-        check_delete(AttachmentNamespace::Canonical, "attachments").await
+        check_delete(AttachmentNamespace::Canonical, "attachments", false).await
+    }
+
+    async fn check_overlapping_delete(db: &Fixture, harness: &Harness) -> Result<()> {
+        // Pause the first request between owning the fence and reading the attachment table.
+        db.client
+            .batch_execute("BEGIN; LOCK TABLE chat_attachments IN ACCESS EXCLUSIVE MODE")
+            .await?;
+        let first = harness.operator(Method::DELETE, DELETE_PATH);
+        tokio::pin!(first);
+        let fence_active = async {
+            loop {
+                let row = db
+                    .client
+                    .query_opt(
+                        "SELECT 1 FROM chat_attachment_cleanup_fences
+                         WHERE scope_kind = 'conversation' AND scope_id = $1 AND state = 'active'",
+                        &[&DELETE_KEY],
+                    )
+                    .await?;
+                if row.is_some() {
+                    return Ok::<(), tokio_postgres::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = timeout(TIMEOUT, fence_active) => result??,
+            result = &mut first => anyhow::bail!("first DELETE completed before cleanup: {result:?}"),
+        }
+
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let mut request = request(Method::DELETE, DELETE_PATH)?;
+        request
+            .extensions_mut()
+            .insert(gobby_chat::HistoryDeleteWaitObserver(Arc::clone(&waiting)));
+        let second = async {
+            harness
+                .call(&[&CHAT], Some(RouteBackend::Native), request)
+                .await
+        };
+        tokio::pin!(second);
+        tokio::select! {
+            result = &mut second => anyhow::bail!("second DELETE returned before the first completed: {result:?}"),
+            result = timeout(TIMEOUT, waiting.notified()) => {
+                result.context("second DELETE did not wait for the first")?;
+            }
+        };
+        assert_eq!(db.count(DELETE_KEY).await?, 2);
+        db.client.batch_execute("COMMIT").await?;
+
+        let (first, second) = tokio::join!(timeout(TIMEOUT, first), timeout(TIMEOUT, second));
+        assert_eq!(first??, (StatusCode::OK, json!({"deleted": 2})));
+        assert_eq!(second??, (StatusCode::OK, json!({"deleted": 0})));
+        assert_eq!(harness.python.calls(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapping_history_deletes_remove_message_linked_attachments_in_legacy_layout()
+    -> Result<()> {
+        check_delete(AttachmentNamespace::Legacy, "_personal/attachments", true).await
+    }
+
+    #[tokio::test]
+    async fn overlapping_history_deletes_remove_message_linked_attachments_in_canonical_layout()
+    -> Result<()> {
+        check_delete(AttachmentNamespace::Canonical, "attachments", true).await
     }
 }
 
@@ -1692,5 +1770,114 @@ mod attachment_hygiene {
         assert_eq!(claim_state(&db, &unchanged).await?, None);
         assert!(!root.join(locator(&unchanged)).try_exists()?);
         Ok(())
+    }
+
+    #[test]
+    fn sweep_loses_expired_claim_at_renewal() -> Result<()> {
+        let holder_runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+        };
+        let former_runtime = holder_runtime()?;
+        let next_runtime = holder_runtime()?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let Some(db) = Fixture::open().await? else {
+                    return Ok(());
+                };
+                seed_sweep_world(&db).await?;
+                let home = tempfile::tempdir()?;
+                let files_root = home.path().join("files");
+                DirBuilder::new().mode(0o700).create(&files_root)?;
+                let id = Uuid::new_v4();
+                let project = Uuid::parse_str(PROJECT)?;
+                let id_text = id.to_string();
+                let relative = format!(
+                    "attachments/{PROJECT}/{}/{id}/fixture.png",
+                    &id_text[..2]
+                );
+                let path = files_root.join(&relative);
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path.parent().context("attachment fixture parent")?)?;
+                fs::write(&path, BYTES)?;
+                let size = i32::try_from(BYTES.len())?;
+                db.client
+                    .execute(
+                        "INSERT INTO chat_attachments (id, machine_id, project_id, filename, mime_type,
+                           size_bytes, local_path, published, created_at)
+                         VALUES ($1, 'cc9c2f66-af89-45e3-ba50-78e66881751a', $2,
+                           'fixture.png', 'image/png', $3, $4, TRUE, $5::text::timestamptz)",
+                        &[&id, &project, &size, &relative, &OLD],
+                    )
+                    .await?;
+                let cutoff = CUTOFF.parse::<DateTime<Utc>>()?;
+
+                // Occupy the holder's only blocking thread so claim can finish, but opening
+                // the files and renewing cannot proceed until this fixture releases it.
+                let start_holder = |runtime: &tokio::runtime::Runtime| {
+                    let (release, parked) = std::sync::mpsc::channel::<()>();
+                    runtime.spawn_blocking(move || {
+                        let _ = parked.recv();
+                    });
+                    let pool = Arc::clone(&db.pool);
+                    let root = files_root.clone();
+                    let cleanup = runtime.spawn(async move {
+                        let owner = AttachmentOwner {
+                            pool: &pool,
+                            files_home: Some(&root),
+                            namespace: AttachmentNamespace::Canonical,
+                        };
+                        remove_owned_attachment(&owner, id, project, CleanupScope::StaleUpload { cutoff })
+                            .await
+                    });
+                    (release, cleanup)
+                };
+                let wait_for_claim = async |previous: Option<String>| {
+                    timeout(TIMEOUT, async {
+                        loop {
+                            if let Some((Some(token), age)) = claim_state(&db, &id_text).await?
+                                && Some(&token) != previous.as_ref()
+                            {
+                                return Ok::<_, anyhow::Error>((Some(token), age));
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .context("cleanup holder did not claim the fixture row")?
+                };
+
+                let (release_former, former) = start_holder(&former_runtime);
+                let (former_token, _) = wait_for_claim(None).await?;
+                assert_eq!(
+                    db.client
+                        .execute(
+                            "UPDATE chat_attachments SET claimed_at = $2::text::timestamptz WHERE id = $1",
+                            &[&id, &OLD],
+                        )
+                        .await?,
+                    1
+                );
+                let (release_next, next) = start_holder(&next_runtime);
+                let next_claim = wait_for_claim(former_token).await?;
+
+                drop(release_former);
+                assert_eq!(timeout(TIMEOUT, former).await???, CleanupOutcome::Refused);
+                assert_eq!(claim_state(&db, &id_text).await?, Some(next_claim));
+                assert_eq!(fs::read(&path)?, BYTES);
+
+                drop(release_next);
+                assert_eq!(timeout(TIMEOUT, next).await???, CleanupOutcome::Removed);
+                assert_eq!(claim_state(&db, &id_text).await?, None);
+                assert!(!path.try_exists()?);
+                Ok(())
+            })
     }
 }

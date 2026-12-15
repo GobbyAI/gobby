@@ -9,11 +9,11 @@ use gobby_runtime::pystr::{isspace, lower, repr};
 use super::generation::GenerationError;
 
 /// `MAX_IMAGE_BYTES` (image_payloads.py:17).
-pub(super) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// `MAX_REQUEST_IMAGES` (image_payloads.py:18).
-pub(super) const MAX_REQUEST_IMAGES: usize = 8;
+pub(crate) const MAX_REQUEST_IMAGES: usize = 8;
 /// `MAX_REQUEST_IMAGE_BYTES` (image_payloads.py:19).
-const MAX_REQUEST_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+pub(crate) const MAX_REQUEST_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const SUPPORTED_MIME_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

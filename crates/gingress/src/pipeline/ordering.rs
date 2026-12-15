@@ -1,11 +1,15 @@
 //! Dormant dispatch boundaries; concrete bindings belong to composition.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{
     engine::{
-        driver::{AdmissionRelease, DriverInput, PassProject, RuleDriver},
+        driver::{AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver},
+        receipt_effects::StagedEffects,
         tool_class::ToolClassPolicy,
     },
     event::{
@@ -13,6 +17,7 @@ use gobby_workflows::{
         correlate_hook_lifecycle,
     },
 };
+use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -21,9 +26,11 @@ use super::{
     compaction::{CompactionOwnership, CompactionReader, claude_subagent},
     health::{HealthMonitor, ensure_daemon_ready},
     project::{ProjectReads, ProjectResolution, ProjectSource, pin_project, resolve_project},
+    receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest, prepare_delivery_receipt},
     response::complete_response,
 };
 use crate::{
+    adapters::agy::{FORCE_CONTINUE_BUDGET, execution_num_from_fields},
     seams::{GrokPendingContext, HandlerError, HookHandlers},
     sessions::activation::{DeferredMaterialization, flush_deferred_session_materialization},
 };
@@ -134,6 +141,8 @@ impl HookCallerScope {
 
 pub struct AdmittedDelivery<'a> {
     pub event: &'a mut HookEvent,
+    /// Delivery identity supplied by the admitted ingress owner.
+    pub receipt_delivery_id: Option<&'a str>,
     pub scope: EpochScope,
     pub caller: Option<HookCallerScope>,
     pub received_at: OffsetDateTime,
@@ -144,9 +153,16 @@ pub struct AdmittedDelivery<'a> {
 #[derive(Default)]
 pub struct HookManager {
     compaction: CompactionOwnership,
+    receipt_preparation: Option<Arc<dyn ReceiptPreparation>>,
 }
 
 impl HookManager {
+    /// Bind a receipt preparation owner for admitted deliveries.
+    pub fn with_receipt_preparation(mut self, owner: Arc<dyn ReceiptPreparation>) -> Self {
+        self.receipt_preparation = Some(owner);
+        self
+    }
+
     pub fn dispatch<'a>(
         &'a mut self,
         ports: &'a DispatchPorts<'a>,
@@ -155,6 +171,7 @@ impl HookManager {
         Box::pin(async move {
             let AdmittedDelivery {
                 event,
+                receipt_delivery_id,
                 scope,
                 caller,
                 received_at,
@@ -179,9 +196,19 @@ impl HookManager {
             }
             let mut replayed_context = Vec::new();
             for mut replay in route.replays {
-                match dispatch_routed(ports, &mut replay, scope, project, deadline, admission).await
+                // The replay cannot spend the current delivery's receipt identity.
+                match dispatch_routed(
+                    ports,
+                    &mut replay,
+                    scope,
+                    project,
+                    deadline,
+                    admission,
+                    None,
+                )
+                .await
                 {
-                    Ok(response) if replay.event_type == HookEventType::SessionStart => {
+                    Ok((response, _)) if replay.event_type == HookEventType::SessionStart => {
                         replayed_context.extend(response.context_contributors());
                     }
                     Ok(_) => {}
@@ -191,18 +218,50 @@ impl HookManager {
                     ),
                 }
             }
-            let mut response =
-                match dispatch_routed(ports, event, scope, project, deadline, admission).await {
-                    Err(DispatchError::Handler(HandlerError::Ingress { reason })) => {
-                        return Ok(HookResponse {
+            let receipt = self
+                .receipt_preparation
+                .as_deref()
+                .zip(receipt_delivery_id.filter(|id| !id.is_empty()));
+            let (mut response, prepared) =
+                match dispatch_routed(ports, event, scope, project, deadline, admission, receipt)
+                    .await
+                {
+                    Err(DispatchError::Handler(HandlerError::Ingress { reason })) => (
+                        HookResponse {
                             decision: HookDecision::Block,
                             reason: Some(reason),
                             ..Default::default()
-                        });
+                        },
+                        None,
+                    ),
+                    Ok((mut response, prepared)) => {
+                        response.add_context(replayed_context, true);
+                        (response, prepared)
                     }
-                    result => result?,
+                    Err(error) => return Err(error),
                 };
-            response.add_context(replayed_context, true);
+            if self.receipt_preparation.is_some() {
+                response.metadata.remove("_gobby_delivery_receipt");
+                response.metadata.remove(FORCE_CONTINUE_BUDGET);
+                if requests_force_continue(event, &response) {
+                    let count = prepared
+                        .as_ref()
+                        .and_then(|receipt| receipt.force_continue_count);
+                    response
+                        .metadata
+                        .insert(FORCE_CONTINUE_BUDGET.into(), json!(count));
+                }
+                if let Some(receipt) = prepared {
+                    response.metadata.insert(
+                        "_gobby_delivery_receipt".into(),
+                        json!({
+                            "receipt_id": receipt.receipt_id,
+                            "original_envelope_id": receipt.original_envelope_id,
+                            "delivery_generation": receipt.delivery_generation,
+                        }),
+                    );
+                }
+            }
             Ok(response)
         })
     }
@@ -222,20 +281,21 @@ async fn dispatch_routed(
     admitted_project: Option<Uuid>,
     deadline: Instant,
     admission: &mut dyn AdmissionRelease,
-) -> Result<HookResponse, DispatchError> {
+    receipt: Option<(&dyn ReceiptPreparation, &str)>,
+) -> Result<(HookResponse, Option<PreparedReceipt>), DispatchError> {
     if let Some(response) = ensure_daemon_ready(ports.health, event.event_type).await? {
-        return Ok(response);
+        return Ok((response, None));
     }
     if matches!(
         event.event_type,
         HookEventType::SessionStart | HookEventType::PreCompact | HookEventType::PostCompact
     ) && claude_subagent(event)
     {
-        return Ok(HookResponse::default());
+        return Ok((HookResponse::default(), None));
     }
     let start = event.event_type == HookEventType::SessionStart;
     if start && let Some(response) = ports.sessions.prepare(event, scope, deadline).await? {
-        return Ok(response);
+        return Ok((response, None));
     }
     let project = match admitted_project {
         Some(project) => ProjectResolution {
@@ -245,25 +305,25 @@ async fn dispatch_routed(
         None => resolve_project(event, scope, ports.hub_machine, ports.project_reads).await?,
     };
     if project.source == ProjectSource::Skipped {
-        return Ok(HookResponse::default());
+        return Ok((HookResponse::default(), None));
     }
     if !start {
         if let Some(response) = ports.sessions.prepare(event, scope, deadline).await? {
-            return Ok(response);
+            return Ok((response, None));
         }
         if let Some(response) =
             flush_deferred_session_materialization(ports.deferred, event, deadline, ports.grok)
                 .await
                 .map_err(DispatchError::Handler)?
         {
-            return Ok(response);
+            return Ok((response, None));
         }
     }
     if let Some(response) = ports.sessions.post_activation(event, scope).await? {
-        return Ok(response);
+        return Ok((response, None));
     }
     if !ports.handlers.has_handler(event.event_type) {
-        return Ok(HookResponse::default());
+        return Ok((HookResponse::default(), None));
     }
     if ports.grok.mark_briefing_turn(event).await.is_err() {
         tracing::warn!("Grok prompt classification failed");
@@ -273,13 +333,14 @@ async fn dispatch_routed(
     let handled = if handler_first {
         let response = match invoke_handler(ports.handlers, event).await {
             Ok(response) => response,
-            Err(error) => return handler_failure(error, start),
+            Err(error) => return Ok((handler_failure(error, start)?, None)),
         };
         if start
             && (matches!(response.decision, HookDecision::Block | HookDecision::Deny)
                 || session_id(event).is_none())
         {
-            return complete_response(ports, event, response, None, true, true).await;
+            let response = complete_response(ports, event, response, None, true, true).await?;
+            return Ok((response, None));
         }
         Some(response)
     } else {
@@ -293,21 +354,75 @@ async fn dispatch_routed(
     {
         ports.sessions.reconcile(event, scope).await?;
     }
-    let rule = evaluate_rules(ports, event, project.project, scope, deadline, admission).await?;
-    if rule.decision != HookDecision::Allow {
-        return complete_response(ports, event, rule, None, true, false).await;
+    let RuleEvaluation {
+        response: rule,
+        session_id,
+        staged_effects,
+        has_eager_changes,
+    } = evaluate_rules(ports, event, project.project, scope, deadline, admission).await?;
+    let receipt = receipt.zip(session_id);
+    let has_staged_effects = staged_effects != StagedEffects::default();
+    if receipt.is_none() && (has_eager_changes || has_staged_effects) {
+        return Err(DispatchError::Rule(DriverError::SeamUnavailable));
     }
-    if let Some(response) = ports.webhooks.blocking(event, deadline).await? {
-        return complete_response(ports, event, response, Some(rule), true, false).await;
-    }
-    let response = match handled {
-        Some(response) => response,
-        None => match invoke_handler(ports.handlers, event).await {
-            Ok(response) => response,
-            Err(error) => return handler_failure(error, start),
-        },
+
+    let (response, rule, preserve_original) = if rule.decision != HookDecision::Allow {
+        (rule, None, true)
+    } else if let Some(response) = ports.webhooks.blocking(event, deadline).await? {
+        (response, Some(rule), true)
+    } else {
+        match handled {
+            Some(response) => (response, Some(rule), false),
+            None => match invoke_handler(ports.handlers, event).await {
+                Ok(response) => (response, Some(rule), false),
+                Err(error) => {
+                    let response = handler_failure(error, start)?;
+                    if has_staged_effects {
+                        return Err(DispatchError::Rule(DriverError::SeamUnavailable));
+                    }
+                    return Ok((response, None));
+                }
+            },
+        }
     };
-    complete_response(ports, event, response, Some(rule), false, false).await
+
+    let prepared = match receipt {
+        Some(((owner, envelope_id), session_id)) => {
+            let session_id = session_id.to_string();
+            let request = ReceiptRequest {
+                scope,
+                session_id: &session_id,
+                envelope_id,
+                execution_num: requests_force_continue(event, &response)
+                    .then(|| execution_num_from_fields(&event.data))
+                    .flatten(),
+                staged_effects: &staged_effects,
+                skip_empty_receipt: matches!(
+                    event.event_type,
+                    HookEventType::BeforeTool | HookEventType::PermissionRequest
+                ),
+            };
+            if has_staged_effects {
+                owner.prepare(request).await?
+            } else {
+                prepare_delivery_receipt(owner, Some(request)).await
+            }
+        }
+        None => None,
+    };
+    if has_staged_effects && prepared.is_none() {
+        return Err(DispatchError::Rule(DriverError::SeamUnavailable));
+    }
+
+    let response =
+        complete_response(ports, event, response, rule, preserve_original, false).await?;
+    Ok((response, prepared))
+}
+
+fn requests_force_continue(event: &HookEvent, response: &HookResponse) -> bool {
+    event.source == SessionSource::Agy
+        && event.event_type == HookEventType::AfterAgent
+        && matches!(response.decision, HookDecision::Block | HookDecision::Deny)
 }
 
 fn session_id(event: &HookEvent) -> Option<&str> {
@@ -318,6 +433,14 @@ fn session_id(event: &HookEvent) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+#[derive(Default)]
+struct RuleEvaluation {
+    response: HookResponse,
+    session_id: Option<Uuid>,
+    staged_effects: StagedEffects,
+    has_eager_changes: bool,
+}
+
 async fn evaluate_rules(
     ports: &DispatchPorts<'_>,
     event: &mut HookEvent,
@@ -325,12 +448,14 @@ async fn evaluate_rules(
     checkout_origin: EpochScope,
     deadline: Instant,
     admission: &mut dyn AdmissionRelease,
-) -> Result<HookResponse, DispatchError> {
+) -> Result<RuleEvaluation, DispatchError> {
     let tool_classes = ports.sessions.tool_classes(event).await?;
-    let session_id = session_id(event).map(str::parse).transpose().map_err(|_| {
-        DispatchError::Rule(gobby_workflows::engine::driver::DriverError::InputUnavailable)
-    })?;
-    let outcome = ports
+    let session_id = session_id(event)
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| DispatchError::Rule(DriverError::InputUnavailable))?;
+    let kind = event.event_type;
+    let result = ports
         .rules
         .evaluate(DriverInput {
             event,
@@ -343,16 +468,23 @@ async fn evaluate_rules(
             ownership: None,
             session_queries: None,
         })
-        .await
-        .map_err(DispatchError::Rule)?;
-    // Native receipt finalization is not bound in this dormant pair. Refuse
-    // any effect-bearing outcome rather than silently discarding its effects.
-    if !outcome.eager_changes.is_empty() || outcome.staged_effects != Default::default() {
-        return Err(DispatchError::Rule(
-            gobby_workflows::engine::driver::DriverError::SeamUnavailable,
-        ));
-    }
-    Ok(outcome.response)
+        .await;
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(DriverError::DeadlineExceeded)
+            if matches!(kind, HookEventType::Stop | HookEventType::StopFailure) =>
+        {
+            return Ok(RuleEvaluation::default());
+        }
+        Err(error) => return Err(DispatchError::Rule(error)),
+    };
+    Ok(RuleEvaluation {
+        response: outcome.response,
+        session_id,
+        staged_effects: outcome.staged_effects,
+        // The bound native driver already persists eager changes.
+        has_eager_changes: !outcome.eager_changes.is_empty(),
+    })
 }
 
 async fn invoke_handler(

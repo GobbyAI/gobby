@@ -101,6 +101,71 @@ pub(crate) async fn reconcile(
     }
 }
 
+/// Repair a live vector using the same admitted writes and snapshot checks as mutations.
+pub(crate) async fn reconcile_vector(store: &MemoryStore, record: &Value) -> Result<bool> {
+    let Some(snapshot) = Snapshot::of(record) else {
+        return Ok(false);
+    };
+    let projector = Projector::new(store);
+    let session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
+    begin(&session, SQL_BUDGET).await?;
+    let current = is_current(&session, &snapshot).await?;
+    commit(&session).await?;
+    if !current {
+        return Ok(false);
+    }
+    let deadline = Instant::now() + IO_BUDGET;
+    let (indexed, _) = projector.index(&snapshot, false, deadline).await;
+    if !indexed || Instant::now() >= deadline {
+        return Ok(false);
+    }
+    begin(&session, SQL_BUDGET).await?;
+    // A retiring generation must not clear a repair intent owned by its successor.
+    let indexed = matches!(&projector.serving, Serving::Current(generation)
+        if generation.lease.assert_serving().is_ok());
+    let converged = projector
+        .record_outcome(&session, &snapshot, true, indexed, None)
+        .await?;
+    commit(&session).await?;
+    Ok(converged)
+}
+
+/// Recompute the source's links against the serving generation and commit only a current snapshot.
+pub(crate) async fn rebuild_links(store: &MemoryStore, record: &Value) -> Result<i64> {
+    let projector = Projector::new(store);
+    let Some(settings) = projector.crossref else {
+        return Ok(0);
+    };
+    let Some(snapshot) = Snapshot::of(record) else {
+        return Ok(0);
+    };
+    let Some(candidates) = projector
+        .links(&snapshot, None, Instant::now() + IO_BUDGET)
+        .await?
+    else {
+        return Ok(0);
+    };
+    let session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
+    begin(&session, SQL_BUDGET).await?;
+    let count = if is_current(&session, &snapshot).await? {
+        crossref::replace(&session, &snapshot, &candidates, settings).await?;
+        let rows = session
+            .query(
+                "SELECT count(*) FROM memory_crossrefs WHERE source_id = $1",
+                &[&snapshot.id],
+            )
+            .await?;
+        let row = rows.first().ok_or(StoreError::Projection(
+            "Memory cross-reference count missing",
+        ))?;
+        row.try_get::<_, i64>(0)?
+    } else {
+        0
+    };
+    commit(&session).await?;
+    Ok(count)
+}
+
 /// Remove a superseded memory's projections while it stays hidden.
 pub(crate) async fn purge_hidden(store: &MemoryStore, id: Uuid) {
     let projector = Projector::new(store);

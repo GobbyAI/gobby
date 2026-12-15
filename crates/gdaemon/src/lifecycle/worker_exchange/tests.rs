@@ -1246,6 +1246,7 @@ fn attach(handle: &periodic::DriverHandle, rig: &Rig, generation: u64) {
         generation,
         port: Arc::new(rig.client.clone()),
         succeeded: BTreeSet::new(),
+        owner_proof: None,
         held: BTreeMap::new(),
     });
 }

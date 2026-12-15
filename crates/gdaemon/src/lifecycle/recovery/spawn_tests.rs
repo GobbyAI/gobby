@@ -1775,6 +1775,71 @@ async fn a_wrong_output_once_per_process_step_runs_again_then_is_remembered() {
     }
 }
 
+#[tokio::test]
+async fn restartable_completion_failure_does_not_replay_earlier_hook() {
+    #[derive(Default)]
+    struct RelaunchOnce(AtomicUsize);
+
+    impl RouteFamily<FrontDoorState> for RelaunchOnce {
+        fn name(&self) -> &'static str {
+            "probe-completion-relaunch"
+        }
+
+        fn prefixes(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn router(&self) -> Router<FrontDoorState> {
+            Router::new()
+        }
+
+        fn start_rank(&self) -> u8 {
+            u8::MAX
+        }
+
+        fn recovery_complete<'a>(
+            &'a self,
+            _ctx: &'a FamilyContext,
+        ) -> BoxFut<'a, std::result::Result<(), HookError>> {
+            let prior = self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { if prior == 0 { Err(fatal(true)) } else { Ok(()) } })
+        }
+    }
+
+    let (completions, mut entries) = Completions::entry();
+    let relaunch = Box::leak(Box::new(RelaunchOnce::default()));
+    entries.insert(
+        0,
+        ActivationEntry {
+            family: relaunch,
+            backend: RouteBackend::Native,
+        },
+    );
+    let mut rig = Rig::with(json!({}), Vec::new(), entries);
+    completions.bind(&rig.progress);
+    let home = rig.home.path();
+    let exchange = rig.supervisor.exchange_watch();
+    let attached = supervise(&mut rig.supervisor, async {
+        wait_until(SPAWN_WAIT, || {
+            exchange
+                .borrow()
+                .as_ref()
+                .is_some_and(|worker| worker.generation() == 2)
+        })
+        .await
+    })
+    .await;
+
+    assert!(
+        attached,
+        "the restartable completion failure must respawn the worker"
+    );
+    assert_eq!(failed_steps(home, 1), Some(json!([])));
+    assert_eq!(failed_steps(home, 2), Some(json!([])));
+    assert_eq!(relaunch.0.load(Ordering::SeqCst), 2);
+    assert_eq!(completions.spawns(), [1]);
+}
+
 /// A first order whose barrier is incomplete sends no recovery completion; its replacement's
 /// complete order sends it once, and a third clean order in the same lease lifetime sends none.
 #[tokio::test]

@@ -158,10 +158,8 @@ async def serve(worker: base._Worker, channel_fd: int, credential: str) -> None:
 
 
 def main() -> None:
-    # The base main builds its worker and serves it through these module names.
-    base._Worker = StopWorker
     base.serve = serve
-    periodic.main()
+    periodic.main(StopWorker)
 
 
 if __name__ == "__main__":

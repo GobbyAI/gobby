@@ -1,15 +1,17 @@
 //! Non-block effect application (`effects.py`). External effects (`mcp_call`, `run_command`,
-//! `load_skill`, `proxy_hook`, `observe`) are pair 3 and are not executed here.
+//! `proxy_hook`, `observe`) are pair 3 and are not executed here.
 
 use serde_json::{Map, Value as Json};
 
-use crate::definitions::{EffectType, RuleEffect, ToolScope};
+use crate::definitions::{Delivery, EffectType, RuleEffect, ToolScope};
 use crate::seams::NodeCheckoutBackend;
 
 use super::PassError;
+use super::agent_tools::is_reserved;
 use super::compiled::{CompiledEffect, CompiledRule};
 use super::pass::{DeferredProxyHook, Run};
 use super::selection::tool_input;
+use super::skill_loading::single_directive;
 
 /// `_TOOL_INPUT_FIELD_ALIASES`: provider field, canonical field.
 const TOOL_INPUT_FIELD_ALIASES: [(&str, &str); 6] = [
@@ -45,7 +47,7 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
     ) -> Result<bool, PassError> {
         let effect = &compiled.effect;
         match effect.effect_type {
-            EffectType::SetVariable => self.set_variable(effect).await,
+            EffectType::SetVariable => self.set_variable(rule, effect).await,
             EffectType::InjectContext => {
                 let Some(template) = &effect.template else {
                     return Ok(false);
@@ -55,6 +57,14 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                     return Ok(false);
                 }
                 self.context.push((format!("rule:{}", rule.name), text));
+                Ok(true)
+            }
+            EffectType::LoadSkill => {
+                let Some(skill) = effect.skill.as_deref().filter(|skill| !skill.is_empty()) else {
+                    return Ok(false);
+                };
+                self.context
+                    .push((format!("skill:{skill}"), single_directive(skill)));
                 Ok(true)
             }
             EffectType::SetDisplayContent => {
@@ -137,15 +147,22 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             EffectType::Block
             | EffectType::McpCall
             | EffectType::Observe
-            | EffectType::LoadSkill
             | EffectType::RunCommand => Ok(false),
         }
     }
 
-    async fn set_variable(&mut self, effect: &RuleEffect) -> Result<bool, PassError> {
+    async fn set_variable(
+        &mut self,
+        rule: &CompiledRule,
+        effect: &RuleEffect,
+    ) -> Result<bool, PassError> {
         let Some(name) = &effect.variable else {
             return Ok(false);
         };
+        let installs_policy = name == "project_policy" && rule.source == "installed";
+        if is_reserved(name) && !installs_policy && !rule.is_internal() {
+            return Ok(false);
+        }
         let value = match &effect.value {
             Json::String(text) if text.contains("{{") => coerce(self.render(text).await?),
             Json::String(text) if EXPRESSION_MARKERS.iter().any(|mark| text.contains(mark)) => {
@@ -157,6 +174,9 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             literal => literal.clone(),
         };
         self.variables.insert(name.clone(), value.clone());
+        if effect.delivery == Delivery::OnReceipt {
+            self.receipt_variables.insert(name.clone(), value.clone());
+        }
         self.eager_changes.insert(name.clone(), value);
         Ok(true)
     }

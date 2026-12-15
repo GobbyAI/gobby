@@ -31,7 +31,7 @@ impl RecoveryDriver {
         {
             Ran::Native(StepOutput::Drain(drain)) => {
                 order.drain = Some(drain);
-                self.progress.succeed(order.n, slot);
+                self.record_slot_success(order.n, slot, session);
             }
             Ran::Python(value) => {
                 let op = entry.python_op.unwrap_or(slot.name());
@@ -87,7 +87,7 @@ impl RecoveryDriver {
         };
         let carry = match carry {
             Some(carry) if carry.complete => {
-                self.progress.succeed(order.n, slot);
+                self.record_slot_success(order.n, slot, session);
                 carry
             }
             Some(carry) => {

@@ -3,6 +3,7 @@
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::event::{HookEvent, HookEventType};
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::{pipeline::DispatchError, sessions::lookup::BoundSession};
 
@@ -49,6 +50,43 @@ pub enum ManagedDisposition {
     ContinueManaged,
     SkipAmbiguous,
     SkipStale,
+}
+
+/// The managed run verified for a particular SessionEnd delivery.
+#[derive(Debug)]
+pub struct AdmittedSessionEndRun {
+    session_id: Uuid,
+    run_id: Uuid,
+}
+
+impl AdmittedSessionEndRun {
+    pub fn session_id(&self) -> Uuid {
+        self.session_id
+    }
+
+    pub fn run_id(&self) -> Uuid {
+        self.run_id
+    }
+}
+
+/// Bind the exact run accepted by the managed ingress gate to the ended session.
+pub async fn admit_session_end_run(
+    event: &HookEvent,
+    identity: Option<ManagedIdentity<'_>>,
+    owner: &dyn ManagedRunOwner,
+) -> Result<Option<AdmittedSessionEndRun>, DispatchError> {
+    let Some(identity) = identity.filter(|_| event.event_type == HookEventType::SessionEnd) else {
+        return Ok(None);
+    };
+    if managed_run_gate(event, Some(identity), owner).await? != ManagedDisposition::ContinueManaged
+    {
+        return Ok(None);
+    }
+    let session_id = Uuid::parse_str(&identity.session.row().id)
+        .map_err(|_| retryable("managed terminal hook has an invalid bound session id"))?;
+    let run_id = Uuid::parse_str(identity.expected_run_id)
+        .map_err(|_| retryable("managed terminal hook has an invalid admitted run id"))?;
+    Ok(Some(AdmittedSessionEndRun { session_id, run_id }))
 }
 
 /// Unknown or stale terminal deliveries acknowledge without lifecycle writes.

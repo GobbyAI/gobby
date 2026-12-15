@@ -1,6 +1,7 @@
 //! The providers route family and the provider probes the capability registry reads.
 
 pub mod capabilities;
+pub(crate) mod endpoint_composition;
 pub mod endpoint_health;
 pub mod health;
 pub mod list;

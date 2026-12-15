@@ -29,6 +29,9 @@ pub mod native_driver;
 pub use native_driver::RuleHelpers;
 pub mod observers;
 pub mod pass;
+pub use pass::config_patch::{
+    ConfigPatchAuthorization, ConfigPatchVerdict, ConfigPolicyUnavailable,
+};
 pub mod receipt_effects;
 mod selection;
 mod skill_loading;

@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
+use axum::http::request::Builder;
 use axum::http::{Method, Request, Response, StatusCode};
 use base64::Engine;
 use bytes::Bytes;
@@ -38,6 +39,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
+
+#[path = "voice_registration/http.rs"]
+mod http;
 
 const VOICE: &str = "voice";
 const STATUS_PATH: &str = "/api/voice/status";
@@ -229,7 +233,18 @@ struct StatusFixture {
 
 impl StatusFixture {
     async fn get(&self, key: Option<&str>, grant: Option<&str>) -> Response<Body> {
-        let mut request = Request::get(STATUS_PATH).header("host", "127.0.0.1");
+        self.send(Request::get(STATUS_PATH), Body::empty(), key, grant)
+            .await
+    }
+
+    async fn send(
+        &self,
+        request: Builder,
+        body: Body,
+        key: Option<&str>,
+        grant: Option<&str>,
+    ) -> Response<Body> {
+        let mut request = request.header("host", "127.0.0.1");
         if let Some(key) = key {
             request = request.header("authorization", format!("Bearer {key}"));
         }
@@ -238,7 +253,7 @@ impl StatusFixture {
         }
         self.door
             .handle(
-                request.body(Body::empty()).expect("status request"),
+                request.body(body).expect("Voice request"),
                 SocketAddr::from(([127, 0, 0, 1], 49152)),
                 false,
             )
@@ -247,6 +262,14 @@ impl StatusFixture {
 }
 
 async fn status_fixture(snapshot: Option<VoiceStatusSnapshot>) -> StatusFixture {
+    voice_http_fixture(snapshot, ConfigEpoch::unpublished(), |state| state).await
+}
+
+async fn voice_http_fixture(
+    snapshot: Option<VoiceStatusSnapshot>,
+    epoch: ConfigEpoch,
+    configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
+) -> StatusFixture {
     let home = tempfile::tempdir().expect("voice fixture home");
     let families = voice_families();
     let routes = native_routes();
@@ -257,7 +280,7 @@ async fn status_fixture(snapshot: Option<VoiceStatusSnapshot>) -> StatusFixture 
     if let Some(snapshot) = snapshot {
         extensions.insert(snapshot);
     }
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let (config_publisher, config) = config_channel(epoch);
     let context = Arc::new(FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
@@ -288,7 +311,11 @@ async fn status_fixture(snapshot: Option<VoiceStatusSnapshot>) -> StatusFixture 
         Default::default(),
     )
     .expect("fixture auth");
-    let mut state = FrontDoorState::new(proxy.address, BackendState::Down, Arc::new(auth));
+    let mut state = configure(FrontDoorState::new(
+        proxy.address,
+        BackendState::Down,
+        Arc::new(auth),
+    ));
     state.context = context;
     let table = RouteTable::new(&families, &routes, &state);
     StatusFixture {

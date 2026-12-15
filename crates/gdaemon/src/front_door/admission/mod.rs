@@ -18,6 +18,7 @@
 
 pub mod agent;
 pub mod browser;
+mod config_patch_policy;
 pub mod confine;
 pub mod cookie;
 pub mod grant;
@@ -167,6 +168,18 @@ pub async fn attach(state: &FrontDoorState, request: &mut Request<Body>) -> Opti
         .then_some(SignedOperation(PROTECTED_RUNS_OPERATION));
         (admission, operation)
     };
+    if let Admission::Admitted(Caller::Agent(claims)) = &admission
+        && request
+            .extensions()
+            .get::<gobby_runtime::NativeConfigPatch>()
+            .is_some()
+    {
+        let decision = match state.context.serve_pool() {
+            Some(pool) => config_patch_policy::decide(&pool, claims).await,
+            None => gobby_runtime::ConfigPatchDecision::Unavailable,
+        };
+        request.extensions_mut().insert(decision);
+    }
     record(state, request, admission, operation, signed_body.is_some()).await
 }
 
@@ -564,7 +577,22 @@ async fn agent_bearer(
         path: request.path,
         headers: request.headers,
     };
-    agent::classify(&token, home, unix_now(), authority, &agent_request).await
+    let native_config_patch = request
+        .extensions
+        .get::<gobby_runtime::NativeConfigPatch>()
+        .is_some()
+        && !request
+            .headers
+            .contains_key(gobby_core::grant::GRANT_HEADER);
+    agent::classify_for_route(
+        &token,
+        home,
+        unix_now(),
+        authority,
+        &agent_request,
+        native_config_patch,
+    )
+    .await
 }
 
 /// The wall clock in Unix seconds, the clock Python checks a token's expiry against.

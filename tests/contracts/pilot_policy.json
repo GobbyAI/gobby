@@ -1876,6 +1876,7 @@
         "tasks_mcp_list_cross_project_tasks_ok",
         "tasks_ops_reindex_tasks_all_projects",
         "tasks_mcp_land_commit_session_required",
+        "tasks_mcp_update_context_absent",
         "tasks_http_list_browser_omitted_project"
       ],
       "handling": "case_project_exempt"
