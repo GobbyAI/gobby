@@ -4,6 +4,8 @@
 //! Dormant. The daemon-side caller owns the loop, the terminal lookup, the counts, task
 //! recovery and resource cleanup.
 
+use std::time::SystemTime;
+
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::mutate::StatusSink;
 use uuid::Uuid;
@@ -20,9 +22,13 @@ pub struct TerminationCandidate {
     pub run_id: Uuid,
     pub terminal_id: Option<Uuid>,
     pub child_session_id: Option<Uuid>,
+    /// The run instance that was selected.
+    pub started_at: Option<SystemTime>,
     /// `None` when only its session ended.
     pub action: Option<TerminalAction>,
     pub reason: Option<String>,
+    /// The selected intent's request time.
+    pub requested_at: Option<SystemTime>,
     /// The stored tool calls, then turns.
     pub counters: [i32; 2],
 }
@@ -51,7 +57,8 @@ pub async fn termination_candidates(
             .query(
                 "SELECT run.id, run.terminal_id, run.child_session_id,
                         run.pending_terminal_action, run.pending_terminal_reason,
-                        COALESCE(run.tool_calls_count, 0), COALESCE(run.turns_used, 0)
+                        COALESCE(run.tool_calls_count, 0), COALESCE(run.turns_used, 0),
+                        run.started_at, run.termination_requested_at
                  FROM agent_runs AS run
                  WHERE run.status IN ('pending', 'running')
                    AND run.machine_id = $1
@@ -84,8 +91,10 @@ pub async fn termination_candidates(
                 run_id: row.get(0),
                 terminal_id: row.get(1),
                 child_session_id: row.get(2),
+                started_at: row.get(7),
                 action: row.get::<_, Option<&str>>(3).and_then(pending_action),
                 reason: row.get(4),
+                requested_at: row.get(8),
                 counters: [row.get(5), row.get(6)],
             })
             .collect())

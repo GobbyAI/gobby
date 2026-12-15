@@ -2975,10 +2975,17 @@ fn interrupted(
         run_id,
         terminal_id: Some(terminal_for(run_id)),
         child_session_id: Some(session_for(run_id)),
+        started_at: None,
         action,
         reason: reason.map(str::to_owned),
+        requested_at: None,
         counters: [1, 2],
     }
+}
+
+/// The time `to_timestamp(seconds)` stores.
+fn stamped(seconds: u64) -> Option<std::time::SystemTime> {
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
 fn candidates(fixture: &Fixture, limit: i64) -> Vec<TerminationCandidate> {
@@ -3047,7 +3054,11 @@ fn interrupted_stop_retries_to_one_terminal_and_delivery() {
     };
     let interruption = terminate(&fixture, &stuck, &termination(RUN, TerminalAction::Timeout));
     let listed = candidates(&fixture, 100);
-    let candidate = interrupted(RUN, Some(TerminalAction::Timeout), Some(TERMINATE_REASON));
+    // The interrupted stop stamped its request time from the database clock.
+    let candidate = TerminationCandidate {
+        requested_at: listed.first().and_then(|listed| listed.requested_at),
+        ..interrupted(RUN, Some(TerminalAction::Timeout), Some(TERMINATE_REASON))
+    };
     let terminal = FakeTerminal::live();
     let (outcome, deliveries) = retry(&fixture, &terminal, &candidate, [3, 4], false);
     let ended = stored_run(&fixture, RUN);
@@ -3376,10 +3387,12 @@ fn candidates_are_this_machines_unfinished_terminations() {
     let expected = [
         TerminationCandidate {
             terminal_id: None,
+            requested_at: stamped(10),
             ..interrupted(early, Some(TerminalAction::Cancel), None)
         },
         TerminationCandidate {
             terminal_id: None,
+            requested_at: stamped(20),
             ..interrupted(late, Some(TerminalAction::Fail), Some(TERMINATE_REASON))
         },
         TerminationCandidate {
