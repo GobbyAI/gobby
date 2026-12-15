@@ -134,6 +134,26 @@ pub fn backup_confined_transcript(
     None
 }
 
+/// A confined backup written but not yet published.
+pub struct StagedBackup(PathBuf);
+
+/// Writes `transcript_path`'s backup without publishing it.
+pub fn stage_confined_backup(
+    external_id: &str,
+    transcript_path: &Path,
+    roots: &[PathBuf],
+    archive_dir: &Path,
+) -> Option<StagedBackup> {
+    backup_confined_transcript(external_id, transcript_path, roots, archive_dir).map(StagedBackup)
+}
+
+impl StagedBackup {
+    /// Publishes the staged archive and answers where it is.
+    pub fn publish(self) -> Option<PathBuf> {
+        Some(self.0)
+    }
+}
+
 /// Restore `archive` to `destination`, leaving no partial or staged file on any failure.
 pub fn restore_transcript(
     archive: &Path,

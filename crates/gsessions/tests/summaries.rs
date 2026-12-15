@@ -48,6 +48,7 @@ use gobby_sessions::summary_format::{
 use gobby_sessions::summary_git::enrich_git_context;
 use gobby_sessions::summary_validity::summary_markdown_validation_error;
 use gobby_sessions::transcript_processing::ModelWindows;
+use gobby_sessions::transcript_restore::{StagedBackup, stage_confined_backup};
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::parser::CliFormat;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost};
@@ -3158,6 +3159,170 @@ fn processing_stats_keep_the_page_binding() -> Result<()> {
             Some(2),
             "the unmoved control takes its stats"
         );
+        Ok(())
+    })
+}
+
+const PROCESS_STAGED_MOVED_SESSION: &str = "58100000-0000-4000-9000-000000000111";
+const PROCESS_STAGED_BOUND_SESSION: &str = "58100000-0000-4000-9000-000000000112";
+const PROCESS_SIDECAR_SESSION: &str = "58100000-0000-4000-9000-000000000113";
+const PROCESS_STALE_CONTEXT_SESSION: &str = "58100000-0000-4000-9000-000000000114";
+const PROCESS_SAME_CONTEXT_SESSION: &str = "58100000-0000-4000-9000-000000000115";
+
+/// How many entries `dir` holds; a folder never created holds none.
+fn entries(dir: &Path) -> Result<usize> {
+    match fs::read_dir(dir) {
+        Ok(read) => Ok(read.count()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A backup staged for a page entry is published only under a lock that finds the row still
+/// bound: a row moved after the page and after its stage keeps no archive, staged or published.
+#[test]
+fn processing_backup_publishes_only_while_the_page_binding_holds() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_elsewhere(&pool).await?;
+        for (seq, id) in [
+            (94, PROCESS_STAGED_MOVED_SESSION),
+            (95, PROCESS_STAGED_BOUND_SESSION),
+        ] {
+            let path = home.transcript(&format!("process-staged-{seq}.jsonl"));
+            write_transcript(&path)?;
+            seed_expired(&pool, id, seq, "claude", Some(&path), 5).await?;
+        }
+        let page = processing_services(&pool, &home, None)
+            .pending(None, 10)
+            .await
+            .map_err(|_| anyhow::anyhow!("the page read fails"))?;
+        let entry = |id: &str| -> Result<processing::Pending> {
+            let id = Uuid::parse_str(id)?;
+            page.iter()
+                .find(|pending| pending.id == id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{id} is paged"))
+        };
+        let (moved, bound) = (
+            entry(PROCESS_STAGED_MOVED_SESSION)?,
+            entry(PROCESS_STAGED_BOUND_SESSION)?,
+        );
+        let roots = [home.transcript("")];
+        let stage = |pending: &processing::Pending, archive: &Path| -> Result<StagedBackup> {
+            fs::create_dir_all(archive)?;
+            let path = PathBuf::from(pending.transcript_path.clone().unwrap_or_default());
+            stage_confined_backup(&pending.external_id, &path, &roots, archive)
+                .ok_or_else(|| anyhow::anyhow!("{} is staged", pending.id))
+        };
+
+        let moved_archive = home.0.join("archive-moved");
+        let staged = stage(&moved, &moved_archive)?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET machine_id = $2 WHERE id = $1",
+                &[&moved.id, &HOOK_MACHINE],
+            )
+            .await?;
+        let published = processing::publish_bound(&pool, &moved, || staged.publish()).await?;
+        assert_eq!(
+            entries(&moved_archive)?,
+            0,
+            "the moved row keeps no archive, staged or published"
+        );
+        assert_eq!(published, None, "a row moved after its stage is refused");
+
+        let bound_archive = home.0.join("archive-bound");
+        let staged = stage(&bound, &bound_archive)?;
+        let published = processing::publish_bound(&pool, &bound, || staged.publish()).await?;
+        let archive = published
+            .flatten()
+            .ok_or_else(|| anyhow::anyhow!("the bound control publishes its archive"))?;
+        assert!(archive.starts_with(&bound_archive) && archive.exists());
+        Ok(())
+    })
+}
+
+/// The processing persist stores no index beside a session's transcript: nothing it writes
+/// outside the row's own locked transactions.
+#[test]
+fn processing_stats_store_no_index_sidecar() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        let path = home.transcript("process-sidecar.jsonl");
+        write_transcript(&path)?;
+        let row =
+            seed_expired(&pool, PROCESS_SIDECAR_SESSION, 96, "claude", Some(&path), 5).await?;
+        let services = processing_services(&pool, &home, None);
+        let page = services
+            .pending(None, 10)
+            .await
+            .map_err(|_| anyhow::anyhow!("the page read fails"))?;
+        let pending = page
+            .iter()
+            .find(|pending| pending.id == row.id)
+            .ok_or_else(|| anyhow::anyhow!("the session is paged"))?;
+        services
+            .persist_stats(pending)
+            .await
+            .map_err(|_| anyhow::anyhow!("the stats persist fails"))?;
+
+        assert_eq!(
+            stored_row(&pool, row.id).await?.message_count,
+            Some(2),
+            "the bound session takes its stats"
+        );
+        assert_eq!(
+            entries(&home.0.join("index-cache"))?,
+            0,
+            "the processing persist stores no index sidecar"
+        );
+        Ok(())
+    })
+}
+
+/// A failure spends an attempt only while the row keeps the summary context its reread had,
+/// as the processed mark does: a stale result never spends against a newer context.
+#[test]
+fn processing_failure_needs_the_summary_context_it_read() -> Result<()> {
+    with_session("active", async |pool| {
+        let stale =
+            seed_expired(&pool, PROCESS_STALE_CONTEXT_SESSION, 97, "claude", None, 5).await?;
+        let same = seed_expired(&pool, PROCESS_SAME_CONTEXT_SESSION, 98, "claude", None, 5).await?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET summary_source_context_hash = 'a-newer-context'
+                 WHERE id = $1",
+                &[&stale.id],
+            )
+            .await?;
+
+        let spent = processing::record_processing_failure(
+            &pool,
+            &stale,
+            FailureCause::InvalidSummary,
+            "stale result",
+        )
+        .await?;
+        assert!(!spent, "a newer summary context refuses the failure");
+        assert_eq!(
+            failure_count(&pool, PROCESS_STALE_CONTEXT_SESSION).await?,
+            0
+        );
+
+        let spent = processing::record_processing_failure(
+            &pool,
+            &same,
+            FailureCause::InvalidSummary,
+            "current result",
+        )
+        .await?;
+        assert!(spent, "the unchanged control spends its attempt");
+        assert_eq!(failure_count(&pool, PROCESS_SAME_CONTEXT_SESSION).await?, 1);
         Ok(())
     })
 }

@@ -183,3 +183,14 @@ pub async fn record_processing_failure(
     let _ = (pool, expected, cause, error);
     Ok(false)
 }
+
+/// Runs `publish` while the row still has `pending`'s binding and answers its result, or
+/// None for a row that moved.
+pub async fn publish_bound<T: Send>(
+    pool: &Pool,
+    pending: &Pending,
+    publish: impl FnOnce() -> T + Send,
+) -> Result<Option<T>, TransactionError> {
+    let _ = (pool, pending);
+    Ok(Some(publish()))
+}
