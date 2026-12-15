@@ -11,6 +11,7 @@ use gobby_ingress::{
         preparation::{PreparationEffect, PreparationOwner, SelectedSession, Selection},
     },
 };
+use gobby_sessions::processor::Processor;
 use gobby_workflows::{
     engine::tool_class::ToolClassPolicy,
     event::{HookEvent, HookEventType, HookResponse},
@@ -36,6 +37,12 @@ impl<'a> ComposedPreparationOwner<'a> {
 
     pub(crate) fn with_receipt_inbox(mut self, inbox: Option<&'a Path>) -> Self {
         self.receipt_inbox = inbox;
+        self
+    }
+
+    /// Bind the shared transcript processor for verified local associations.
+    pub fn with_processor(mut self, processor: &'a Processor) -> Self {
+        self.sessions.attach_processor(processor);
         self
     }
 }
@@ -91,6 +98,9 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
             | PreparationEffect::EnrichTaskContext => {
                 self.sessions.effect(event, scope, session, effect)
             }
+            PreparationEffect::RecheckTranscript if self.sessions.has_processor() => {
+                self.sessions.effect(event, scope, session, effect)
+            }
             _ => self.remaining.effect(event, scope, session, effect),
         }
     }
@@ -138,9 +148,7 @@ mod tests {
         hook_rows::HookRows,
         model::SessionRow,
         mutate::StatusSink,
-        processor::{
-            LiveLedger, Processor, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal,
-        },
+        processor::{LiveLedger, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal},
     };
     use gobby_test_support::{
         database::{RunDatabase, start_migrated_run_database},
@@ -383,14 +391,14 @@ mod tests {
     }
 
     async fn prepare_event(pool: &Pool, id: Uuid, event: HookEvent) -> anyhow::Result<Observation> {
-        observe_preparation(pool, id, event, false).await
+        observe_preparation(pool, id, event, None).await
     }
 
     async fn observe_preparation(
         pool: &Pool,
         id: Uuid,
         mut event: HookEvent,
-        post_activation: bool,
+        processor: Option<&Processor>,
     ) -> anyhow::Result<Observation> {
         let status: StatusSink = Arc::new(|_| {});
         let rows = HookRows::new(pool, &status, None, MACHINE);
@@ -403,10 +411,13 @@ mod tests {
             PassProject::Project(PROJECT),
         );
         let remaining = RemainingEffects {
-            allow: post_activation,
+            allow: processor.is_some(),
             ..Default::default()
         };
-        let owner = ComposedPreparationOwner::new(sessions, &remaining);
+        let mut owner = ComposedPreparationOwner::new(sessions, &remaining);
+        if let Some(processor) = processor {
+            owner = owner.with_processor(processor);
+        }
         let machine = MACHINE.to_string();
         let preparation = CoordinatedPreparation {
             coordinator: &coordinator,
@@ -423,7 +434,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(5),
             )
             .await;
-        if post_activation && matches!(result, Ok(None)) {
+        if processor.is_some() && matches!(result, Ok(None)) {
             result = preparation
                 .post_activation(&mut event, EpochScope::Local)
                 .await;
@@ -551,11 +562,15 @@ mod tests {
 
                 let mut tool = event(STOP, HookEventType::BeforeTool);
                 tool.data.insert("transcript_path".into(), json!(reported));
-                let checked = observe_preparation(&pool, STOP, tool, true).await?;
+                let checked = observe_preparation(&pool, STOP, tool, Some(&processor)).await?;
                 assert!(matches!(checked.result, Ok(None)), "{:?}", checked.result);
-                let blocked =
-                    observe_preparation(&pool, LIVE, event(LIVE, HookEventType::SessionEnd), true)
-                        .await?;
+                let blocked = observe_preparation(
+                    &pool,
+                    LIVE,
+                    event(LIVE, HookEventType::SessionEnd),
+                    Some(&processor),
+                )
+                .await?;
                 assert!(matches!(blocked.result, Ok(Some(_))));
                 assert!(processor.state(LIVE).is_some());
 

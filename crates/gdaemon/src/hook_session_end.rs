@@ -7,8 +7,8 @@ use gobby_sessions::{mutate::StatusSink, processor::Processor};
 use uuid::Uuid;
 
 /// Unregister the admitted session after SessionEnd reaches its handler.
-pub fn unregister_session_end_processor(_processor: &Processor, _admitted_session_id: Uuid) {
-    // Tests-first scaffolding. The dormant handler operation is not bound yet.
+pub fn unregister_session_end_processor(processor: &Processor, admitted_session_id: Uuid) {
+    processor.unregister(admitted_session_id);
 }
 
 /// Forward the session-end request to its owner. The entry has no production caller yet.
