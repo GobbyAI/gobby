@@ -1,7 +1,10 @@
 //! In-process turn lifecycle reducer contract (D73).
 
 use chrono::{DateTime, Utc};
+use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::mutate::StatusSink;
 pub use gobby_workflows::event::ProtocolCursor as Cursor;
 pub use gobby_workflows::event::{TurnDisposition, WaitKind, WaitResolution};
 use uuid::Uuid;
@@ -28,6 +31,8 @@ pub enum TransitionReason {
     StaleGeneration,
     StaleProviderTurn,
     SessionNotFound,
+    SessionTerminal,
+    Duplicate,
     ProviderError,
 }
 
@@ -39,6 +44,22 @@ pub struct TurnTransition {
     pub status: Option<String>,
     pub reason: Option<TransitionReason>,
     pub queued_prompt_adopted: bool,
+}
+
+pub async fn begin_turn(
+    _pool: &Pool,
+    session_id: Uuid,
+    _evidence: TurnEvidence,
+    _status_sink: StatusSink,
+) -> Result<TurnTransition, DomainError> {
+    Ok(TurnTransition {
+        applied: false,
+        session_id,
+        generation: 0,
+        status: None,
+        reason: Some(TransitionReason::SessionNotFound),
+        queued_prompt_adopted: false,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
