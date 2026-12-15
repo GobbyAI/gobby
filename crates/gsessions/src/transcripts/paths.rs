@@ -165,20 +165,20 @@ pub fn find_transcript_on_disk(
     Ok(path)
 }
 
-/// Recheck a local transcript without walking a provider's recovery history.
-/// A usable stored path needs no update. Reported Codex paths must name the row's thread.
+/// A readable stored transcript needs no discovery or association update.
+pub fn usable_hook_transcript(path: &Path) -> bool {
+    path != Path::new(MISSING_TRANSCRIPT_PATH) && readable_file(path)
+}
+
+/// Discover a local transcript without walking a provider's recovery history.
+/// Reported Codex paths must name the row's thread.
 pub fn find_hook_transcript_replacement(
     folders: Option<&TranscriptFolders>,
     source: &str,
     external_id: &str,
     cwd: Option<&Path>,
-    stored: Option<&Path>,
     reported: Option<&Path>,
 ) -> io::Result<Option<PathBuf>> {
-    if stored.is_some_and(|path| path != Path::new(MISSING_TRANSCRIPT_PATH) && readable_file(path))
-    {
-        return Ok(None);
-    }
     if source == "codex" {
         return Ok(reported
             .filter(|path| codex_header_matches(path, external_id))

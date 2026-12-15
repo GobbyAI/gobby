@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::{
     CLAUDE_PROJECT_ESCAPE, DROID_PARENT_ID, DiscoveryContext, DiscoveryOptions, TRANSCRIPT_FOLDERS,
     TranscriptFolders, find_hook_transcript_replacement, find_transcript_on_disk,
+    usable_hook_transcript,
 };
 
 #[test]
@@ -20,18 +21,15 @@ fn hook_recheck_falls_back_to_the_bound_direct_path() -> std::io::Result<()> {
     fs::write(&expected, "{}\n")?;
     let unrelated = home.path().join("other.jsonl");
     fs::write(&unrelated, "{}\n")?;
-    let recheck = |stored| {
-        find_hook_transcript_replacement(
-            Some(&folders),
-            "claude",
-            "thread",
-            Some(Path::new("/fixture")),
-            stored,
-            Some(&unrelated),
-        )
-    };
-    assert_eq!(recheck(None)?.as_deref(), Some(expected.as_path()));
-    assert_eq!(recheck(Some(&expected))?, None);
+    let discovered = find_hook_transcript_replacement(
+        Some(&folders),
+        "claude",
+        "thread",
+        Some(Path::new("/fixture")),
+        Some(&unrelated),
+    )?;
+    assert_eq!(discovered.as_deref(), Some(expected.as_path()));
+    assert!(usable_hook_transcript(&expected));
     Ok(())
 }
 
@@ -45,7 +43,7 @@ fn hook_recheck_rejects_reported_codex_paths_for_another_thread() -> std::io::Re
             .to_string(),
     )?;
     assert_eq!(
-        find_hook_transcript_replacement(None, "codex", "thread", None, None, Some(&reported))?,
+        find_hook_transcript_replacement(None, "codex", "thread", None, Some(&reported))?,
         None
     );
     Ok(())

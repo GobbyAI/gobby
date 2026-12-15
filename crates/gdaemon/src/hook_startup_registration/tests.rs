@@ -4,7 +4,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
-use gobby_ingress::sessions::coordinator::register_startup;
+use gobby_ingress::sessions::coordinator::{SessionCoordinator, register_startup};
 use gobby_ingress::sessions::lookup::{BindingOrigin, bind_lookup_row};
 use gobby_ingress::sessions::preparation::{PreparationEffect, PreparationOwner};
 use gobby_sessions::model::SessionRow;
@@ -205,8 +205,14 @@ fn prepare_expired_session(kind: HookEventType) -> anyhow::Result<SessionRow> {
                 .await?;
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, machine);
-            let owner =
-                HookPreparationOwner::new(&pool, &rows, machine, PassProject::Project(project));
+            let coordinator = SessionCoordinator::default();
+            let owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
             let mut event = event();
             event.event_type = kind;
             event
@@ -308,8 +314,14 @@ fn preparation_rechecks_transcript_only_for_the_admitted_project() -> anyhow::Re
                 .await?;
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, machine);
-            let owner =
-                HookPreparationOwner::new(&pool, &rows, machine, PassProject::Project(project));
+            let coordinator = SessionCoordinator::default();
+            let owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
             let mut event = event();
             event.event_type = HookEventType::BeforeTool;
             event.data.insert("transcript_path".into(), json!(path));
@@ -381,15 +393,18 @@ fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Re
             let project = Uuid::parse_str(PROJECT)?;
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, machine);
-            let owner =
-                HookPreparationOwner::new(&pool, &rows, machine, PassProject::Project(project));
+            let coordinator = SessionCoordinator::default();
+            let owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
             let scope = EpochScope::Local;
             let client = pool.get().await?;
 
-            for (thread, boundary) in [
-                ("budget-end", HookEventType::SessionEnd),
-                ("budget-start", HookEventType::SessionStart),
-            ] {
+            for (thread, misses) in [("exhausted", 8), ("independent", 7)] {
                 let id = Uuid::new_v4();
                 let transcript = directory.path().join(format!("{thread}.jsonl"));
                 std::fs::write(
@@ -400,9 +415,9 @@ fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Re
                 let path = transcript.to_str().expect("UTF-8 fixture path");
                 client
                     .execute(
-                        "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
-                         VALUES ($1, $2, $3, 'codex', $4)",
-                        &[&id, &thread, &machine, &project],
+                        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, transcript_path)
+                         VALUES ($1, $2, $3, 'codex', $4, $5)",
+                        &[&id, &thread, &machine, &project, &path],
                     )
                     .await?;
                 let mut event = event();
@@ -432,30 +447,35 @@ fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Re
                         .await
                 };
 
-                for _ in 0..8 {
+                let remove_transcript = async || {
+                    client
+                        .execute("UPDATE sessions SET transcript_path = NULL WHERE id = $1", &[&id])
+                        .await
+                };
+                recheck(&mut event).await?;
+                assert_eq!(rows.get(id).await?.expect("admitted row").transcript_path.as_deref(), Some(path));
+                remove_transcript().await?;
+                for _ in 0..misses {
                     recheck(&mut event).await?;
                 }
                 event.data.insert("transcript_path".into(), json!(path));
                 recheck(&mut event).await?;
-                assert_eq!(
-                    rows.get(id).await?.expect("admitted row").transcript_path,
-                    None,
-                    "the ninth unresolved delivery must not discover the transcript",
-                );
+                let associated = rows.get(id).await?.expect("admitted row").transcript_path;
+                if misses == 8 {
+                    assert_eq!(
+                        associated, None,
+                        "the ninth unresolved delivery must not discover the transcript",
+                    );
+                    continue;
+                }
+                assert_eq!(associated.as_deref(), Some(path), "the independent session can use its eighth attempt after a usable-path delivery");
 
-                event.event_type = boundary;
-                recheck(&mut event).await?;
-                assert_eq!(
-                    rows.get(id).await?.expect("admitted row").transcript_path,
-                    None
-                );
-
-                event.event_type = HookEventType::BeforeTool;
+                remove_transcript().await?;
                 recheck(&mut event).await?;
                 assert_eq!(
                     rows.get(id).await?.expect("admitted row").transcript_path.as_deref(),
                     Some(path),
-                    "an admitted lifecycle event must reopen the discovery budget",
+                    "a successful association must clear the exhausted budget",
                 );
             }
             Ok(())
