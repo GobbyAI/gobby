@@ -21,6 +21,8 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_sessions::analyzer::{HandoffContext, extract_handoff_context};
 use gobby_sessions::analyzer_turns::analyzer_turns;
+use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_sessions::hook_summary::HookSummaryOutcome;
 use gobby_sessions::owner::{
     OwnerChannel, OwnerChannelPort, OwnerCommits, OwnerMessages, OwnerReply, OwnerSummary,
     OwnerUnavailable, owner_unavailable_message,
@@ -2345,6 +2347,349 @@ fn code_only_write_follows_the_snapshot_it_was_built_from() -> Result<()> {
             second.1["summary_markdown"]
         );
         assert_eq!(failing.calls().len(), 1, "one shared generation");
+        Ok(())
+    })
+}
+
+const HOOK_SCOPE_SESSION: &str = "58100000-0000-4000-9000-0000000000f1";
+const HOOK_AWAY_SESSION: &str = "58100000-0000-4000-9000-0000000000f2";
+const HOOK_UNKNOWN_SESSION: &str = "58100000-0000-4000-9000-0000000000f3";
+const HOOK_UNAVAILABLE_SESSION: &str = "58100000-0000-4000-9000-0000000000f4";
+const HOOK_STORED_SESSION: &str = "58100000-0000-4000-9000-0000000000f5";
+const HOOK_INVALID_SESSION: &str = "58100000-0000-4000-9000-0000000000f6";
+const HOOK_MOVED_SESSION: &str = "58100000-0000-4000-9000-0000000000f7";
+const HOOK_SPLIT_SESSION: &str = "58100000-0000-4000-9000-0000000000f8";
+/// A machine other than the one the test home names, and a project other than the fixture's.
+const HOOK_MACHINE: Uuid = Uuid::from_u128(0x58100000_0000_4000_9000_0000000000c2);
+const HOOK_PROJECT: Uuid = Uuid::from_u128(0x58100000_0000_4000_9000_0000000000c3);
+
+fn local_scope() -> HookMutationScope {
+    HookMutationScope {
+        machine_id: MACHINE,
+        project_id: PROJECT,
+    }
+}
+
+fn hook_services(host: RouteHost) -> Result<SessionServices> {
+    host.0
+        .ok_or_else(|| anyhow::anyhow!("the test context builds session services"))
+}
+
+fn recorded_markdown() -> Result<String> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    Ok(
+        corpus["generate_summary.concurrent_join"]["response"]["body"]["summary_markdown"]
+            .as_str()
+            .expect("recorded markdown")
+            .to_owned(),
+    )
+}
+
+/// An answering model whose gate is already open.
+fn open_model(markdown: &str) -> Arc<ModelDouble> {
+    let (_open, gate) = watch::channel(true);
+    ModelDouble::new(Script::Answer {
+        markdown: markdown.to_owned(),
+        entered: Arc::new(Notify::new()),
+        release: gate,
+    })
+}
+
+/// The other machine and the other project, so rows and scopes can name them.
+async fn seed_elsewhere(pool: &Pool) -> Result<()> {
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+             VALUES ($1, 'hook-summary-elsewhere', $2)",
+            &[&HOOK_MACHINE, &USER],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'hook-summary-elsewhere')",
+            &[&HOOK_PROJECT],
+        )
+        .await?;
+    Ok(())
+}
+
+/// A session with a transcript on `machine` in the fixture project, carrying two recorded
+/// processing failures so a write or a failure clear shows in the row.
+async fn seed_hook_session(
+    pool: &Pool,
+    home: &RouteHome,
+    id: &str,
+    seq: i32,
+    machine: Uuid,
+) -> Result<()> {
+    let transcript = home.transcript(&format!("hook-{seq}.jsonl"));
+    write_transcript(&transcript)?;
+    let transcript = transcript
+        .to_str()
+        .expect("fixture path is UTF-8")
+        .to_owned();
+    let id = Uuid::parse_str(id)?;
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                 status, transcript_path, transcript_processing_failure_count,
+                 transcript_processing_last_error_code)
+             VALUES ($1, $2, $3, 'claude', $4, $5, 'active', $6, 2, 'provider_error')",
+            &[&id, &id.to_string(), &machine, &PROJECT, &seq, &transcript],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn failure_count(pool: &Pool, id: &str) -> Result<i32> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT transcript_processing_failure_count FROM sessions WHERE id = $1",
+            &[&Uuid::parse_str(id)?],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn move_to_project(pool: &Pool, id: &str, project: Uuid) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET project_id = $2 WHERE id = $1",
+            &[&Uuid::parse_str(id)?, &project],
+        )
+        .await?;
+    Ok(())
+}
+
+/// A hook outside the row's scope, or on a machine that is not the row's home, is refused
+/// before any transcript read or model call, and the row is left as it was.
+#[test]
+fn hook_summary_refuses_outside_its_scope() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_elsewhere(&pool).await?;
+        seed_hook_session(&pool, &home, HOOK_SCOPE_SESSION, 71, MACHINE).await?;
+        seed_hook_session(&pool, &home, HOOK_AWAY_SESSION, 72, HOOK_MACHINE).await?;
+        let model = open_model(&markdown);
+        let services = hook_services(route_services(&pool, &home, Some(Arc::clone(&model)), None))?;
+        let cases = [
+            (HOOK_SCOPE_SESSION, MACHINE, HOOK_PROJECT, "another project"),
+            (HOOK_SCOPE_SESSION, HOOK_MACHINE, PROJECT, "another machine"),
+            (
+                HOOK_AWAY_SESSION,
+                HOOK_MACHINE,
+                PROJECT,
+                "a row homed elsewhere",
+            ),
+            (HOOK_UNKNOWN_SESSION, MACHINE, PROJECT, "an unknown row"),
+        ];
+        for (id, machine_id, project_id, case) in cases {
+            let scope = HookMutationScope {
+                machine_id,
+                project_id,
+            };
+            let outcome = services
+                .generate_hook_summary(Uuid::parse_str(id)?, scope)
+                .await;
+            assert_eq!(outcome, HookSummaryOutcome::Refused, "{case}");
+        }
+        assert!(
+            model.calls().is_empty(),
+            "no refused hook reaches the model"
+        );
+        for id in [HOOK_SCOPE_SESSION, HOOK_AWAY_SESSION] {
+            assert_eq!(summary_state(&pool, id).await?, untouched_summary(), "{id}");
+            assert_eq!(failure_count(&pool, id).await?, 2, "{id}");
+        }
+        Ok(())
+    })
+}
+
+/// Without a summary model the hook is answered unavailable and the row is left as it was.
+#[test]
+fn hook_summary_without_a_model_is_unavailable() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_hook_session(&pool, &home, HOOK_UNAVAILABLE_SESSION, 73, MACHINE).await?;
+        let services = hook_services(route_services(&pool, &home, None, None))?;
+        let outcome = services
+            .generate_hook_summary(Uuid::parse_str(HOOK_UNAVAILABLE_SESSION)?, local_scope())
+            .await;
+        assert_eq!(outcome, HookSummaryOutcome::Unavailable);
+        assert_eq!(
+            summary_state(&pool, HOOK_UNAVAILABLE_SESSION).await?,
+            untouched_summary()
+        );
+        assert_eq!(failure_count(&pool, HOOK_UNAVAILABLE_SESSION).await?, 2);
+        Ok(())
+    })
+}
+
+/// A hook in the row's scope on its home machine stores the summary and clears the recorded
+/// failures; a generation without a valid summary stores nothing.
+#[test]
+fn hook_summary_stores_in_scope() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_hook_session(&pool, &home, HOOK_STORED_SESSION, 74, MACHINE).await?;
+        seed_hook_session(&pool, &home, HOOK_INVALID_SESSION, 75, MACHINE).await?;
+
+        let model = open_model(&markdown);
+        let services = hook_services(route_services(&pool, &home, Some(Arc::clone(&model)), None))?;
+        let outcome = services
+            .generate_hook_summary(Uuid::parse_str(HOOK_STORED_SESSION)?, local_scope())
+            .await;
+        assert_eq!(outcome, HookSummaryOutcome::Stored);
+        assert_eq!(model.calls().len(), 1);
+        let stored = summary_state(&pool, HOOK_STORED_SESSION).await?;
+        assert_eq!(stored["summary_markdown"], json!(markdown));
+        assert_eq!(stored["summary_generation_mode"], json!("full"));
+        assert_eq!(stored["has_generated_at"], json!(true));
+        assert_eq!(failure_count(&pool, HOOK_STORED_SESSION).await?, 0);
+
+        let failing = ModelDouble::new(Script::Fail);
+        let services = hook_services(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&failing)),
+            None,
+        ))?;
+        let outcome = services
+            .generate_hook_summary(Uuid::parse_str(HOOK_INVALID_SESSION)?, local_scope())
+            .await;
+        assert_eq!(outcome, HookSummaryOutcome::Invalid);
+        assert_eq!(failing.calls().len(), 1);
+        assert_eq!(
+            summary_state(&pool, HOOK_INVALID_SESSION).await?,
+            untouched_summary()
+        );
+        assert_eq!(failure_count(&pool, HOOK_INVALID_SESSION).await?, 2);
+        Ok(())
+    })
+}
+
+/// A row moved to another project while its summary is generated keeps neither the summary
+/// nor a cleared failure record, and the hook is refused.
+#[test]
+fn hook_summary_refuses_a_row_moved_mid_generation() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_elsewhere(&pool).await?;
+        seed_hook_session(&pool, &home, HOOK_MOVED_SESSION, 76, MACHINE).await?;
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = watch::channel(false);
+        let parked = ModelDouble::new(Script::Answer {
+            markdown,
+            entered: Arc::clone(&entered),
+            release: gate,
+        });
+        let services = hook_services(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&parked)),
+            None,
+        ))?;
+        let (outcome, moved) = tokio::join!(
+            services.generate_hook_summary(Uuid::parse_str(HOOK_MOVED_SESSION)?, local_scope()),
+            async {
+                // Bounded, and the model is released either way so the generation finishes.
+                let reached = tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                    .await
+                    .is_ok();
+                let moved = move_to_project(&pool, HOOK_MOVED_SESSION, HOOK_PROJECT).await;
+                let _ = release.send(true);
+                moved.map(|()| reached)
+            }
+        );
+        assert!(moved?, "the generation reaches the model");
+        assert_eq!(outcome, HookSummaryOutcome::Refused);
+        assert_eq!(parked.calls().len(), 1);
+        assert_eq!(
+            summary_state(&pool, HOOK_MOVED_SESSION).await?,
+            untouched_summary()
+        );
+        assert_eq!(
+            failure_count(&pool, HOOK_MOVED_SESSION).await?,
+            2,
+            "the moved row's failure record is not cleared"
+        );
+        Ok(())
+    })
+}
+
+/// A hook in the row's new scope never joins a generation started under its old scope: it
+/// runs its own and stores it, and the old-scope generation stores nothing.
+#[test]
+fn hook_summary_keeps_flights_apart_across_scopes() -> Result<()> {
+    let markdown = recorded_markdown()?;
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_elsewhere(&pool).await?;
+        seed_hook_session(&pool, &home, HOOK_SPLIT_SESSION, 77, MACHINE).await?;
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = watch::channel(false);
+        let parked = ModelDouble::new(Script::Answer {
+            markdown: markdown.clone(),
+            entered: Arc::clone(&entered),
+            release: gate,
+        });
+        let attached = Arc::new(Notify::new());
+        let services = hook_services(route_services(
+            &pool,
+            &home,
+            Some(Arc::clone(&parked)),
+            Some(Arc::clone(&attached)),
+        ))?;
+        let id = Uuid::parse_str(HOOK_SPLIT_SESSION)?;
+        let moved_scope = HookMutationScope {
+            machine_id: MACHINE,
+            project_id: HOOK_PROJECT,
+        };
+        let (old, (new, signals)) =
+            tokio::join!(services.generate_hook_summary(id, local_scope()), async {
+                let first = tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                    .await
+                    .is_ok();
+                let moved = move_to_project(&pool, HOOK_SPLIT_SESSION, HOOK_PROJECT).await;
+                let (new, second) =
+                    tokio::join!(services.generate_hook_summary(id, moved_scope), async {
+                        // A joined request never reaches the model; the bound releases it.
+                        let second =
+                            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                                .await
+                                .is_ok();
+                        let _ = release.send(true);
+                        second
+                    });
+                (new, moved.map(|()| (first, second)))
+            });
+        assert_eq!(signals?, (true, true), "each scope runs its own generation");
+        assert_eq!(old, HookSummaryOutcome::Refused, "old scope stores nothing");
+        assert_eq!(new, HookSummaryOutcome::Stored, "new scope stores its own");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), attached.notified())
+                .await
+                .is_err(),
+            "no request attached to another scope's generation"
+        );
+        assert_eq!(parked.calls().len(), 2);
+        assert_eq!(
+            summary_state(&pool, HOOK_SPLIT_SESSION).await?["summary_markdown"],
+            json!(markdown)
+        );
         Ok(())
     })
 }
