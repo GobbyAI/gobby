@@ -9,6 +9,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::json;
 use tokio::sync::Notify;
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
@@ -229,5 +230,71 @@ async fn roster_reads_fresh_claims_in_the_published_cursor() -> Result<()> {
     };
     assert_eq!(seat_task(&before), Some(ACTIVE_TASK), "original claim");
     assert_eq!(seat_task(&after), Some(TASK), "fresh claim in next read");
+    Ok(())
+}
+
+#[tokio::test]
+async fn roster_snapshot_excludes_foreign_state_and_metadata() -> Result<()> {
+    let fixture = Fixture::open(None).await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE terminals SET session_id = $1 WHERE id = $2",
+            &[&OTHER_SEAT, &FOREIGN_TERMINAL],
+        )
+        .await?;
+    let child = format!("session:{CHILD}");
+    let foreign_session = format!("session:{OTHER_SEAT}");
+    let foreign_run = format!("run:{OTHER_RUN}");
+    let ended = format!("session:{ENDED}");
+    for id in [&child, &foreign_session, &foreign_run, &ended] {
+        fixture
+            .store
+            .transition(AttentionTransition {
+                entry_id: id,
+                state: Some("blocked"),
+                reason: Some("question"),
+                kind: Some("actionable"),
+                fingerprint: Some("fixture-prompt"),
+                ..AttentionTransition::default()
+            })
+            .await?;
+        fixture
+            .store
+            .set_metadata(id, &json!("fixture chip"), &json!(60_000))
+            .await?;
+    }
+
+    let roster = fixture.store.roster(RosterScope::Project(PROJECT)).await?;
+    let state_ids: Vec<_> = roster
+        .snapshot
+        .states
+        .iter()
+        .map(|row| &row.entry_id)
+        .collect();
+    assert_eq!(state_ids, [&child], "same-project run child fallback only");
+    assert_eq!(
+        roster.snapshot.metadata.keys().collect::<Vec<_>>(),
+        [&child]
+    );
+
+    let other = fixture
+        .store
+        .roster(RosterScope::Project(OTHER_PROJECT))
+        .await?;
+    let state_ids: Vec<_> = other
+        .snapshot
+        .states
+        .iter()
+        .map(|row| &row.entry_id)
+        .collect();
+    assert_eq!(state_ids, [&foreign_run, &foreign_session]);
+    assert_eq!(
+        other.snapshot.metadata.keys().collect::<Vec<_>>(),
+        [&foreign_run, &foreign_session]
+    );
+    assert_eq!(other.entries[1].terminal_id, Some(FOREIGN_TERMINAL));
+    assert_eq!(other.snapshot.epoch, roster.snapshot.epoch);
+    assert_eq!(other.snapshot.seq, roster.snapshot.seq);
     Ok(())
 }

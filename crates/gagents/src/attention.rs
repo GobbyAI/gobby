@@ -373,34 +373,53 @@ impl AttentionStore {
                 if sweep_due {
                     sweep_empty_rows(tx, now).await?;
                 }
-                tx.query_as(
-                    "SELECT * FROM attention_states
-                     WHERE state IS NOT NULL
-                        OR jsonb_typeof(payload->'turn_lifecycle'->'provider_error') = 'object'
-                     ORDER BY entry_id",
-                    &[],
-                )
-                .await
+                load_snapshot_states(tx, None).await
             })
             .await
             .map_err(DomainError::internal)?;
         if sweep_due {
             cursor.next_sweep_at = Some((self.inner.clock)().1 + SWEEP_INTERVAL);
         }
-        let (now, instant) = (self.inner.clock)();
-        cursor.metadata.retain(|_, entry| entry.deadline > instant);
-        let metadata = cursor
+        Ok(cursor.snapshot_view(states, None, (self.inner.clock)()))
+    }
+}
+
+impl Cursor {
+    fn snapshot_view(
+        &mut self,
+        states: Vec<AttentionState>,
+        roster_ids: Option<&[String]>,
+        (now, instant): (DateTime<Utc>, Instant),
+    ) -> AttentionSnapshot {
+        self.metadata.retain(|_, entry| entry.deadline > instant);
+        let metadata = self
             .metadata
             .iter()
+            .filter(|(id, _)| roster_ids.is_none_or(|ids| ids.binary_search(id).is_ok()))
             .map(|(id, entry)| (id.clone(), entry.view(now, instant)))
             .collect();
-        Ok(AttentionSnapshot {
-            epoch: cursor.epoch,
-            seq: cursor.seq,
+        AttentionSnapshot {
+            epoch: self.epoch,
+            seq: self.seq,
             states,
             metadata,
-        })
+        }
     }
+}
+
+async fn load_snapshot_states(
+    tx: &Transaction<'_>,
+    roster_ids: Option<&[String]>,
+) -> Result<Vec<AttentionState>, TransactionError> {
+    tx.query_as(
+        "SELECT * FROM attention_states
+         WHERE ($1::text[] IS NULL OR entry_id = ANY($1))
+           AND (state IS NOT NULL
+             OR jsonb_typeof(payload->'turn_lifecycle'->'provider_error') = 'object')
+         ORDER BY entry_id",
+        &[&roster_ids],
+    )
+    .await
 }
 
 impl StoreInner {
