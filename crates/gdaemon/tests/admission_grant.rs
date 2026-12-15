@@ -1971,8 +1971,7 @@ fn grant_table_build_binds_rows_for_their_family_only() {
     );
 }
 
-/// The code-index family binds its three mutations, each to its own brokered operation, and no
-/// other production family or surface binds a grant route.
+/// Voice binds its status read and code index binds its three brokered mutations.
 #[test]
 fn voice_and_code_index_bind_the_grant_class() {
     let pool = unreachable_pool();
