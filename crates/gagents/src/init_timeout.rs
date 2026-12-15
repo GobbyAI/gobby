@@ -326,7 +326,8 @@ pub async fn stop_uninitialized_run(
 /// `superseded_only` it clears only once the run is another instance; without it, as when
 /// the host holds another attempt of the terminal, the unchanged run's intent clears too.
 /// The action, reason and request time must still be the ones stored, so an intent another
-/// writer stored or rewrote stays.
+/// writer stored or rewrote stays. An identical rewrite (the same action and reason) keeps
+/// the first request time, as Python's COALESCE does, so it is the same intent and clears.
 async fn release_intent(
     pool: &Pool,
     run: &UninitializedRun,

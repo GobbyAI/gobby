@@ -193,6 +193,8 @@ pub async fn retry_termination(
             .action
             .is_none()
             .then_some(candidate.child_session_id),
+        // An identical rewrite of the intent (the same action and reason) keeps the first
+        // request time, as Python's COALESCE does, so it is the same intent and binds.
         requested_at: Some(requested_at),
     };
     // A run with no terminal has no attempt to bind, so no call reaches the host.
