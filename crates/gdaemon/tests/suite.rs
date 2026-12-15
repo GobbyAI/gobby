@@ -432,6 +432,8 @@ mod webui_replay;
 #[path = "waivers.rs"]
 mod waivers;
 
+mod workspace_family;
+
 #[path = "ws_broker.rs"]
 mod ws_broker;
 
