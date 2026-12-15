@@ -7866,6 +7866,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### TERM-2
 
 <!-- gport:kept found:TERM-2 -->
+- **#25979 S3 workspace WebSocket claims.** A Native terminal listener claims `workspace_attach` and `workspace_snapshot` when `WorkspaceRead` is bound. Both use the existing cancellable workspace chain. `workspace_op` has its own service gate. S3 returns `not_found` for foreign or mixed workspaces, selects the signed project's default when a confined caller omits selectors, and limits attachment events to that project and genuinely global events. A subscription refusal returns `terminal_failed` with `Workspace subscription unavailable` and sends no success snapshot. The production read service is unbound. Python is the sole sweeper while WS and MCP are proxied. Both routes move together to one Rust sweeper in one activation change with a coexistence proof, after the read-only owner probe (#25955, S9 A5) and native spawn/settle contract (#26001, S14) land. RED `9ecdb544c42b52527773e88d7bc2ef6df4e8fb9b` (Order 3020). GREEN `a40e9689fd13a06509b5846f92eab6135afb4e73` landed at `ee68511ca3572d0970484fa3a5ba6b8d0712b39d`. Orders 3064 and 3075 passed formatting, both Clippy checks and 58 focused tests on isolated hub 60894 after bootstrap. Independent review `afcfad37` and security review `ebce8f56`.
 <!-- gport:end found:TERM-2 -->
 
 ### TPL
