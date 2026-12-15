@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,6 +10,12 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::routing::get;
 use bytes::Bytes;
+use gobby_ai::config::{AiConfigSnapshot, SecretSource};
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
+};
+use gobby_ai::providers::health::{ProviderHealth, WebChatHealth};
+use gobby_ai::{AiState, LocalStore, ProvidersFamily};
 use gobby_core::admission::{Admission, AgentClaims, BrowserScope, CallerClass, ObjectScope};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
@@ -16,6 +23,7 @@ use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
 };
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
@@ -30,16 +38,23 @@ use gobby_daemon::front_door::health::{BackendState, SERVED_BY_HEADER};
 use gobby_daemon::front_door::registry::FAMILIES;
 use gobby_daemon::front_door::routes::{RouteTable, unimplemented_families};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_runtime::config::ActiveState;
+use gobby_runtime::secrets::SecretError;
 use gobby_test_support::credentials::mint_session_token;
 #[cfg(unix)]
 use gobby_test_support::credentials::write_capability_signing_key;
+use gobby_test_support::database::RunDatabase;
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+use crate::fixture_database::migrated_database;
 
 const FAMILIES_EXPECTED: [(&str, &[&str], RouteBackend); 3] = [
     ("ai", &["/api/llm", "/api/embeddings"], RouteBackend::Proxy),
@@ -784,5 +799,475 @@ async fn assert_node_relays_ai_paths(backend: SocketAddr, seen: &mut UnboundedRe
         assert_eq!(relayed.uri, *path);
         assert_eq!(relayed.method, baseline_relay.method);
         assert_eq!(relayed.body, baseline_relay.body);
+    }
+}
+
+const CATALOG_ENDPOINT_KEY: &str = "synthetic-catalog-endpoint-key";
+const CATALOG_EXECUTABLE: &str = "/fixture/catalog-bin/codex";
+
+struct CatalogHealth;
+
+impl WebChatHealth for CatalogHealth {
+    fn health(&self, _provider: &str) -> ProviderHealth {
+        ProviderHealth {
+            available: true,
+            startup_error: None,
+        }
+    }
+}
+
+/// Answers the one configured endpoint's model listing; launches nothing.
+struct CatalogHost;
+
+impl AiHost for CatalogHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        assert_eq!(
+            (request.method.as_str(), request.url.as_str()),
+            ("GET", "http://127.0.0.1:34/v1/models"),
+            "catalog discovery destination",
+        );
+        Box::pin(async {
+            Ok(HostResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(br#"{"data":[{"id":"synthetic-catalog-chat"}]}"#),
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("model catalog must not launch a provider")
+    }
+
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        (name == "codex").then(|| PathBuf::from(CATALOG_EXECUTABLE))
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+struct NoSecrets;
+
+impl SecretSource for NoSecrets {
+    fn open_sealed<'a>(
+        &'a self,
+        _token: &'a str,
+        _aad: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        panic!("the catalog fixture has no sealed values");
+    }
+
+    fn secret<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        panic!("the catalog fixture has no secret references");
+    }
+}
+
+/// Family state over `active_values`, the catalog host and an optional local store.
+fn catalog_state(active_values: serde_json::Value, store: Option<LocalStore>) -> Arc<AiState> {
+    let snapshot = AiConfigSnapshot::from_active(
+        ActiveState {
+            revision: 41,
+            document: serde_json::from_value(serde_json::json!({
+                "desired_values": {},
+                "active_values": active_values,
+                "desired_overrides": {},
+                "pending_restart_keys": [],
+                "failed_live_keys": {},
+                "desired_bindings": {},
+                "active_bindings": {},
+            }))
+            .expect("active state document"),
+        },
+        "ai-catalog-door-fixture",
+    )
+    .expect("valid synthetic catalog config");
+    let (_, config) = tokio::sync::watch::channel(Some(Arc::new(snapshot)));
+    AiState::with_serve_pool(config, Arc::new(NoSecrets), Arc::new(CatalogHost), store)
+}
+
+fn catalog_family() -> &'static ProvidersFamily {
+    let ai = catalog_state(
+        serde_json::json!({
+            "ai.generation.endpoints.synthetic-catalog.api_base": "http://127.0.0.1:34/v1",
+            "ai.generation.endpoints.synthetic-catalog.model": "synthetic-catalog-chat",
+            "ai.generation.endpoints.synthetic-catalog.protocol": "openai-compatible",
+            "ai.generation.endpoints.synthetic-catalog.api_key": CATALOG_ENDPOINT_KEY,
+        }),
+        None,
+    );
+    Box::leak(Box::new(ProvidersFamily::with_services(
+        Arc::new(CatalogHealth),
+        ai,
+    )))
+}
+
+/// Caller, project and credential facts that no confined providers answer carries.
+const CONFINED_WITHHELD: [(&str, &str); 6] = [
+    ("endpoint credential", CATALOG_ENDPOINT_KEY),
+    ("project identifier", PROJECT),
+    ("session identifier", SESSION),
+    ("project selector", "project_id"),
+    ("raw auth header", "Bearer"),
+    ("browser cookie", "gobby_session"),
+];
+
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"))
+}
+
+/// Reads `path` from `family` directly, which must answer 200 JSON, then from the shared
+/// front door as a verified project-confined browser with the family mounted natively,
+/// which must also answer 200 JSON. Returns the direct JSON, the confined body bytes and
+/// the backend capture, so each test asserts its own no-relay outcome.
+async fn direct_and_confined(
+    family: &'static ProvidersFamily,
+    path: &str,
+) -> (serde_json::Value, Bytes, UnboundedReceiver<Seen>) {
+    let mut direct = <ProvidersFamily as RouteFamily<()>>::router(family);
+    let reply = tower_service::Service::call(
+        &mut direct,
+        Request::get(path)
+            .body(Body::empty())
+            .expect("direct request"),
+    )
+    .await
+    .expect("direct response");
+    assert_eq!(reply.status(), StatusCode::OK, "direct status for {path}");
+    assert!(
+        is_json(reply.headers()),
+        "direct JSON content type for {path}"
+    );
+    let global: serde_json::Value = serde_json::from_slice(
+        &reply
+            .into_body()
+            .collect()
+            .await
+            .expect("direct bytes")
+            .to_bytes(),
+    )
+    .expect("direct JSON");
+
+    let (backend, seen) = capturing_backend().await;
+    let browsers = Arc::new(BrowserTestingRegistry::new());
+    let callers = callers(&browsers);
+    let browser = callers
+        .iter()
+        .find(|caller| caller.admitted == Some(CallerClass::BrowserConfined))
+        .expect("confined browser caller");
+    let state = state(backend)
+        .with_session_cookies(Arc::new(SessionCookieVerifier::new(pool(1))))
+        .with_browser_testing(
+            BrowserTestingOwner::Native,
+            Arc::clone(&browsers),
+            Arc::new(SyntheticAuthority),
+        );
+    let routes = BTreeMap::from([("providers".to_owned(), RouteBackend::Native)]);
+    let door = door(
+        &state,
+        &[family as &'static dyn RouteFamily<FrontDoorState>],
+        &routes,
+    );
+    let response = door
+        .handle(
+            request(&Method::GET, path, &browser.headers),
+            SocketAddr::from(([127, 0, 0, 1], 49152)),
+            false,
+        )
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "confined browser status for {path}"
+    );
+    assert!(
+        is_json(response.headers()),
+        "confined JSON content type for {path}"
+    );
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("confined bytes")
+        .to_bytes();
+    (global, bytes, seen)
+}
+
+/// The shared front door serves a verified project-confined browser the global model
+/// catalog natively: the same ordered provider groups, availability, models and pending
+/// refresh facts the family serves any caller, with no project-keyed row or selector
+/// metadata, no executable path, no endpoint credential and no raw auth header.
+#[tokio::test]
+async fn provider_models_serves_confined_browser() {
+    let (global, bytes, mut seen) =
+        direct_and_confined(catalog_family(), "/api/providers/models").await;
+    assert!(
+        matches!(seen.try_recv(), Err(TryRecvError::Empty)),
+        "nothing relayed to the backend"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("confined catalog JSON");
+    assert_eq!(
+        body, global,
+        "the confined browser reads the global catalog"
+    );
+
+    let recorded: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_providers_models_auth_browser.json"
+    ))
+    .expect("confined browser recording");
+    let cli_rows = |body: &serde_json::Value| -> Vec<serde_json::Value> {
+        body["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .filter(|row| {
+                row["provider"]
+                    .as_str()
+                    .is_some_and(|name| !name.starts_with("endpoint:"))
+            })
+            .map(|row| serde_json::json!([row["provider"], row["refresh"]]))
+            .collect()
+    };
+    assert_eq!(
+        cli_rows(&body),
+        cli_rows(&recorded["response"]["body"]),
+        "recorded provider order and pending refresh",
+    );
+    let endpoint = body["providers"]
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|row| row["provider"] == "endpoint:synthetic-catalog")
+        .expect("configured endpoint group");
+    assert!(
+        endpoint["models"]
+            .as_array()
+            .expect("endpoint models")
+            .iter()
+            .any(|model| model["canonical_id"] == "synthetic-catalog-chat"),
+        "configured endpoint model",
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    for (label, withheld) in CONFINED_WITHHELD
+        .into_iter()
+        .chain([("executable path", CATALOG_EXECUTABLE)])
+    {
+        assert!(!text.contains(withheld), "confined catalog carries {label}");
+    }
+}
+
+/// The shared front door serves a verified project-confined browser the global provider
+/// list natively: the rows the family serves any caller, the CLI providers in the recorded
+/// order and then the configured endpoint, each CLI's public resolved path and projected
+/// unavailability reason, and no project-keyed, credential or browser authority data.
+#[tokio::test]
+async fn provider_list_serves_confined_browser() {
+    let (global, bytes, mut seen) = direct_and_confined(catalog_family(), "/api/providers").await;
+    assert!(
+        matches!(seen.try_recv(), Err(TryRecvError::Empty)),
+        "nothing relayed to the backend"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("confined list JSON");
+    assert_eq!(
+        body, global,
+        "the confined browser reads the global provider list"
+    );
+
+    let recorded: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_providers_auth_browser.json"
+    ))
+    .expect("confined browser list recording");
+    let names = |body: &serde_json::Value| -> Vec<serde_json::Value> {
+        body["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .map(|row| row["name"].clone())
+            .collect()
+    };
+    let recorded_names = names(&recorded["response"]["body"]);
+    let served_names = names(&body);
+    let (cli, extra) = served_names.split_at(recorded_names.len().min(served_names.len()));
+    assert_eq!(cli, recorded_names, "recorded global provider order");
+    assert_eq!(
+        extra,
+        [serde_json::json!("endpoint:synthetic-catalog")],
+        "the configured endpoint row follows the CLI providers",
+    );
+
+    let rows = body["providers"].as_array().expect("providers array");
+    let row = |name: &str| {
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("{name} row"))
+    };
+    let codex = row("codex");
+    assert_eq!(
+        (&codex["path"], &codex["installed"]),
+        (
+            &serde_json::json!(CATALOG_EXECUTABLE),
+            &serde_json::json!(true)
+        ),
+        "the resolved CLI path is public",
+    );
+    let agy = row("agy");
+    assert!(
+        agy["unavailable_reason"].is_string() && agy["unavailable_reason"] == agy["startup_error"],
+        "the version gate's projected reason",
+    );
+    for name in ["claude", "codex", "droid", "grok"] {
+        assert!(
+            row(name)["unavailable_reason"].is_null(),
+            "{name} carries no version gate reason"
+        );
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    for (label, withheld) in CONFINED_WITHHELD {
+        assert!(!text.contains(withheld), "confined list carries {label}");
+    }
+}
+
+const CAPACITY_OWNER: &str = "974f6f74-40c4-4d06-87f9-641b3f610b04";
+const OTHER_MACHINE: &str = "974f6f74-40c4-4d06-87f9-641b3f610b05";
+const OTHER_MACHINE_SOURCE: &str = "synthetic-other-machine-source";
+const OBSERVED_AT: &str = "2026-01-01T00:00:00+00:00";
+
+/// An isolated migrated database where the serving machine and a second machine each hold
+/// a persisted codex capacity row at one fixed observation time, the second marked with its
+/// own source version.
+fn capacity_database() -> RunDatabase {
+    let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let database = migrated_database(&guard).expect("start a migrated run database");
+    let mut client =
+        connect_readwrite_without_grant(database.url()).expect("connect the capacity database");
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash) \
+             VALUES ('{CAPACITY_OWNER}', 'capacity-door@test.local', 'capacity-door', 'x'); \
+             INSERT INTO machines (id, hostname, owner_user_id) \
+             VALUES ('{MACHINE}', 'capacity-door-serving', '{CAPACITY_OWNER}'), \
+                    ('{OTHER_MACHINE}', 'capacity-door-other', '{CAPACITY_OWNER}');"
+        ))
+        .expect("seed the fixture machines");
+    let recorded = include_str!(
+        "../../../tests/contracts/v3/seeds/catalog_ai_providers_usage_no_reporter_persisted.sql"
+    )
+    .replace(
+        "now() - interval '2 hours'",
+        &format!("TIMESTAMPTZ '{OBSERVED_AT}'"),
+    );
+    for (machine, source) in [
+        (MACHINE, "catalog-ai-seed"),
+        (OTHER_MACHINE, OTHER_MACHINE_SOURCE),
+    ] {
+        client
+            .batch_execute(
+                &recorded
+                    .replace("21000000-0000-4000-8000-000000000002", machine)
+                    .replace("catalog-ai-seed", source),
+            )
+            .expect("seed a persisted capacity row");
+    }
+    let rows: i64 = client
+        .query_one(
+            "SELECT count(*) FROM provider_capacity_snapshots WHERE provider = 'codex'",
+            &[],
+        )
+        .expect("count the codex capacity rows")
+        .get(0);
+    assert_eq!(rows, 2, "both machines hold a codex capacity row");
+    database
+}
+
+/// The shared front door serves a verified project-confined browser the serving machine's
+/// capacity snapshots natively, with no usage reporter: the recorded empty snapshot for a
+/// provider with no observation, and the serving machine's persisted snapshot, never a
+/// second machine's row for the same provider.
+#[tokio::test]
+async fn provider_usage_serves_confined_browser() {
+    let database = tokio::task::spawn_blocking(capacity_database)
+        .await
+        .expect("capacity seed task");
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-ai-usage-door-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("build the isolated capacity pool");
+    let store = LocalStore {
+        pool: Arc::new(pool),
+        machine_id: MACHINE.into(),
+    };
+    let family: &'static ProvidersFamily = Box::leak(Box::new(ProvidersFamily::with_services(
+        Arc::new(CatalogHealth),
+        catalog_state(serde_json::json!({}), Some(store)),
+    )));
+
+    let empty: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_providers_usage_auth_browser.json"
+    ))
+    .expect("confined browser usage recording");
+    let path = empty["request"]["path"]
+        .as_str()
+        .expect("recorded empty usage path");
+    let (global, bytes, mut seen) = direct_and_confined(family, path).await;
+    assert!(
+        matches!(seen.try_recv(), Err(TryRecvError::Empty)),
+        "nothing relayed to the backend for the empty snapshot"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("confined empty JSON");
+    assert_eq!(
+        body, global,
+        "the confined browser reads the empty snapshot"
+    );
+    assert_eq!(body, empty["response"]["body"], "recorded empty snapshot");
+    let empty_text = String::from_utf8_lossy(&bytes).into_owned();
+
+    let mut persisted: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_providers_usage_no_reporter_persisted.json"
+    ))
+    .expect("recorded persisted usage response");
+    let path = persisted["request"]["path"]
+        .as_str()
+        .expect("recorded persisted usage path")
+        .to_owned();
+    let expected = &mut persisted["response"]["body"];
+    expected["observed_at"] = serde_json::json!(OBSERVED_AT);
+    expected["details"]["components"]["codex:synthetic-daily"]["source_observed_at"] =
+        serde_json::json!(OBSERVED_AT);
+    let (global, bytes, mut seen) = direct_and_confined(family, &path).await;
+    assert!(
+        matches!(seen.try_recv(), Err(TryRecvError::Empty)),
+        "nothing relayed to the backend for the persisted snapshot"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("confined persisted JSON");
+    assert_eq!(
+        body, global,
+        "the confined browser reads the persisted snapshot"
+    );
+    assert_eq!(body, *expected, "recorded persisted snapshot");
+    assert_eq!(
+        body["source_version"], "catalog-ai-seed",
+        "the serving machine's snapshot"
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !text.contains(OTHER_MACHINE_SOURCE),
+        "confined usage carries another machine's snapshot"
+    );
+    for (label, withheld) in CONFINED_WITHHELD {
+        assert!(
+            !text.contains(withheld) && !empty_text.contains(withheld),
+            "confined usage carries {label}"
+        );
     }
 }

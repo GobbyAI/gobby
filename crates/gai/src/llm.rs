@@ -2,7 +2,7 @@
 //! generation (`POST /api/llm/generate`).
 
 mod adapters;
-mod candidates;
+pub(crate) mod candidates;
 mod cli_runner;
 pub(crate) mod embed;
 pub(crate) mod embed_cache;
