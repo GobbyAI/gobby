@@ -1,28 +1,39 @@
 //! Dormant assembly of the owners used by the hook manager.
 
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_agents::runs::store::HubRuns;
+use gobby_core::{hook_ledger::EpochScope, postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
+    handlers::agent::grok_pending::owner::GrokPendingOwner,
     pipeline::{
         DispatchError,
         compaction::CompactionReader,
         health::HealthMonitor,
-        ordering::{AdmittedDelivery, HookManager, ResponseObservers, Webhooks},
+        ordering::{
+            AdmittedDelivery, DispatchPorts, HookCallerScope, HookManager, ResponseObservers,
+            Webhooks,
+        },
         project::ProjectReads,
     },
     seams::HookHandlers,
     sessions::{
-        activation::DeferredMaterialization, coordinator::SessionCoordinator,
-        lookup::TerminalChecks, preparation::PreparationOwner, refs::SessionRefResolver,
+        activation::DeferredMaterialization,
+        coordinator::SessionCoordinator,
+        lookup::TerminalChecks,
+        preparation::{CoordinatedPreparation, PreparationOwner},
+        refs::SessionRefResolver,
     },
 };
 use gobby_sessions::hook_rows::HookRows;
 use gobby_workflows::{
     engine::driver::{PassProject, RuleDriver},
-    event::HookResponse,
+    event::{HookEvent, HookResponse},
 };
 use uuid::Uuid;
 
-use crate::lifecycle::worker_ops::WorkerOps;
+use crate::{
+    hook_preparation::HookPreparationOwner, hook_preparation_composition::ComposedPreparationOwner,
+    hook_resume_finalize::ManagedResumeOwner, lifecycle::worker_ops::WorkerOps,
+};
 
 /// Owners available to the dormant manager for a scoped delivery.
 pub struct HookDispatchComposition<'a> {
@@ -46,12 +57,99 @@ pub struct HookDispatchComposition<'a> {
 }
 
 impl HookDispatchComposition<'_> {
+    /// Dispatch through the scoped owners and the caller's rule driver.
     pub fn dispatch<'a>(
         &'a self,
-        _manager: &'a mut HookManager,
-        _delivery: AdmittedDelivery<'a>,
+        manager: &'a mut HookManager,
+        delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+        Box::pin(async move {
+            self.check_explicit_session_scope(delivery.event, delivery.scope, delivery.caller)
+                .await?;
+
+            let hub_machine = self.hub_machine.to_string();
+            let owner = ComposedPreparationOwner::new(
+                HookPreparationOwner::new(
+                    self.pool,
+                    self.rows,
+                    self.coordinator,
+                    self.hub_machine,
+                    self.project,
+                ),
+                self.remaining_preparation,
+            );
+            let managed = ManagedResumeOwner::new(self.pool, &HubRuns, self.worker);
+            let sessions = CoordinatedPreparation {
+                coordinator: self.coordinator,
+                hub_machine: &hub_machine,
+                owner: &owner,
+                terminal: self.terminal,
+                managed: &managed,
+                refs: self.refs,
+            };
+            let grok = GrokPendingOwner::new(self.pool);
+            let ports = DispatchPorts {
+                project_reads: self.project_reads,
+                hub_machine: &hub_machine,
+                health: self.health,
+                transcript: self.transcript,
+                sessions: &sessions,
+                deferred: self.deferred,
+                handlers: self.handlers,
+                grok: &grok,
+                rules: self.rules,
+                observers: self.observers,
+                webhooks: self.webhooks,
+            };
+            // Reborrow the delivery for the lifetime of these locally assembled ports.
+            let delivery = AdmittedDelivery {
+                event: &mut *delivery.event,
+                scope: delivery.scope,
+                caller: delivery.caller,
+                received_at: delivery.received_at,
+                deadline: delivery.deadline,
+                admission: &mut *delivery.admission,
+            };
+            manager.dispatch(&ports, delivery).await
+        })
+    }
+
+    async fn check_explicit_session_scope(
+        &self,
+        event: &HookEvent,
+        scope: EpochScope,
+        caller: Option<HookCallerScope>,
+    ) -> Result<(), DispatchError> {
+        let Some(HookCallerScope::Project {
+            caller_project,
+            admitted_project: Some(project),
+        }) = caller
+        else {
+            return Ok(());
+        };
+        if project != caller_project || self.project != PassProject::Project(project) {
+            return Err(DispatchError::CallerScopeRefused);
+        }
+        let Some(id) = event
+            .metadata
+            .get("_platform_session_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| Uuid::try_parse(id).ok())
+        else {
+            return Ok(());
+        };
+        let machine = scope.machine().unwrap_or(self.hub_machine);
+        let row = self
+            .rows
+            .get(id)
+            .await
+            .map_err(|_| DispatchError::SeamUnavailable)?;
+        // Preparation treats a lookup miss as a fallback. An explicit row within
+        // the admitted project but on another machine must stop dispatch instead.
+        if row.is_some_and(|row| row.project_id == project && row.machine_id != machine) {
+            return Err(DispatchError::CallerScopeRefused);
+        }
+        Ok(())
     }
 }
 
