@@ -15,7 +15,9 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::endpoint_health::{EndpointHealth, HealthTarget, ProbeSuccess};
+use super::endpoint_health::{
+    EndpointHealth, HealthTarget, ProbeOutcome, ProbeRefusal, ProbeSuccess,
+};
 use super::list::local_provider_label;
 use crate::AiState;
 use crate::config::{AiConfigSnapshot, GenerationEndpoint};
@@ -72,7 +74,7 @@ impl ComposedHealth {
         });
         let owner = EndpointHealth::start(
             config,
-            move |target| -> BoxFut<'static, Option<ProbeSuccess>> {
+            move |target| -> BoxFut<'static, Option<ProbeOutcome>> {
                 // Only infallible clones run here. Snapshot reads, key resolution and host I/O
                 // run inside the returned future, which the owner's probe set holds and joins.
                 let state = Arc::clone(&state);
@@ -135,9 +137,9 @@ fn projects(snapshot: &AiConfigSnapshot, keys: &RandomState, target: &HealthTarg
         .is_some_and(|(name, endpoint)| self::target(snapshot, keys, name, endpoint) == *target)
 }
 
-/// Python `_probe_generation_endpoint_sync` (servers/local_provider_models.py:686-723). Any
-/// failure, a vLLM selection refusal included, yields no result; nothing is logged.
-async fn probe(state: &AiState, keys: &RandomState, target: HealthTarget) -> Option<ProbeSuccess> {
+/// Python `_probe_generation_endpoint_sync` (servers/local_provider_models.py:686-723). A vLLM
+/// selection refusal is a typed refusal; any other failure yields no result. Nothing is logged.
+async fn probe(state: &AiState, keys: &RandomState, target: HealthTarget) -> Option<ProbeOutcome> {
     // A changed endpoint is a new target, and the owner discards the row of a probe whose
     // target it has replaced. Resolve only the binding this target identifies.
     let snapshot = state.config()?;
@@ -176,14 +178,17 @@ async fn probe(state: &AiState, keys: &RandomState, target: HealthTarget) -> Opt
     let catalog: Value = serde_json::from_slice(&response.body).ok()?;
     let served = served_models(&catalog);
     let served_model = if target.protocol == VLLM {
-        select_vllm(&target.model, &served)?
+        match select_vllm(&target.model, &served) {
+            Ok(model) => model,
+            Err(refusal) => return Some(ProbeOutcome::Refused(refusal)),
+        }
     } else {
         target.model
     };
-    Some(ProbeSuccess {
+    Some(ProbeOutcome::Healthy(ProbeSuccess {
         served_model,
         model_count: served.len(),
-    })
+    }))
 }
 
 /// `_model_list` then `_first_string(model, "id", "model", "name")`
@@ -210,18 +215,19 @@ fn served_models(catalog: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `select_vllm_served_model` (agents/local_model.py:417-433). A refusal yields `None`: the
-/// Python refusal text names the base and the served models.
-fn select_vllm(requested: &str, served: &[String]) -> Option<String> {
+/// `select_vllm_served_model` (agents/local_model.py:417-433). A refusal is typed with no
+/// payload: the Python refusal text names the base and the served models.
+fn select_vllm(requested: &str, served: &[String]) -> Result<String, ProbeRefusal> {
     let requested = strip(requested);
     if requested == VLLM_AUTO_MODEL {
         return match served {
-            [only] => Some(only.clone()),
-            _ => None,
+            [only] => Ok(only.clone()),
+            _ => Err(ProbeRefusal::VllmAutoSelection),
         };
     }
     served
         .iter()
         .any(|model| model == requested)
         .then(|| requested.to_owned())
+        .ok_or(ProbeRefusal::VllmModelNotServed)
 }
