@@ -4,7 +4,7 @@
 //! Dormant. This module selects the runs whose provider never initialized; the caller
 //! owns every stop and every cleanup.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_sessions::mutate::StatusSink;
@@ -30,6 +30,10 @@ pub struct UninitializedRun {
     pub id: Uuid,
     pub exit: InitExit,
     pub error: String,
+    /// When the run started, as the caller's process inspection saw it.
+    pub started_at: SystemTime,
+    /// The child session the caller's process inspection looks for.
+    pub child_session: Uuid,
 }
 
 /// Returns `machine_id`'s active runs started `init_timeout` or more ago whose child
@@ -51,7 +55,8 @@ pub async fn uninitialized_runs(
                 // where the child's counter is NULL.
                 "SELECT ar.id, ar.provider, ar.pid, ar.terminal_id,
                         t.state IN ('pending', 'live') AS terminal_active,
-                        EXTRACT(EPOCH FROM (now() - ar.started_at))::double precision
+                        EXTRACT(EPOCH FROM (now() - ar.started_at))::double precision,
+                        ar.started_at, ar.child_session_id
                  FROM agent_runs ar
                  JOIN sessions s ON s.id = ar.child_session_id
                  LEFT JOIN terminals t ON t.id = ar.terminal_id
@@ -88,6 +93,8 @@ pub async fn uninitialized_runs(
                 UninitializedRun {
                     id: row.get(0),
                     exit,
+                    started_at: row.get(6),
+                    child_session: row.get(7),
                     // Python formats the age with `.0f`, which rounds.
                     error: format!(
                         "Provider connection timed out: agent never initialized after \

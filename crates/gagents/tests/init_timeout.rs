@@ -211,14 +211,23 @@ async fn selected(pool: &Pool) -> Vec<UninitializedRun> {
         .expect("initialization timeout selection")
 }
 
-fn timed_out(run: Uuid, exit: InitExit) -> UninitializedRun {
-    UninitializedRun {
-        id: run,
+/// A selected run's id, exit and error.
+type Selected = (Uuid, InitExit, String);
+
+fn timed_out(run: Uuid, exit: InitExit) -> Selected {
+    (
+        run,
         exit,
-        error: "Provider connection timed out: agent never initialized after 151s \
-                (provider=fixture)"
+        "Provider connection timed out: agent never initialized after 151s \
+         (provider=fixture)"
             .into(),
-    }
+    )
+}
+
+fn exits(runs: &[UninitializedRun]) -> Vec<Selected> {
+    runs.iter()
+        .map(|run| (run.id, run.exit.clone(), run.error.clone()))
+        .collect()
 }
 
 fn ids(runs: &[UninitializedRun]) -> Vec<Uuid> {
@@ -231,7 +240,7 @@ fn a_run_never_initialized_past_the_timeout_is_selected_with_its_age_rounded() {
         seed_uninitialized(pool, run_id(1)).await;
 
         assert_eq!(
-            selected(pool).await,
+            exits(&selected(pool).await),
             vec![timed_out(run_id(1), InitExit::Neither)]
         );
     });
@@ -280,7 +289,7 @@ fn the_exit_names_a_pending_or_live_terminal_before_a_process() {
         seed_terminal(pool, run_id(5), "exited").await;
 
         assert_eq!(
-            selected(pool).await,
+            exits(&selected(pool).await),
             vec![
                 timed_out(run_id(1), InitExit::Terminal(live)),
                 timed_out(run_id(2), InitExit::Terminal(pending)),
@@ -569,7 +578,7 @@ fn a_pid_of_zero_is_no_process() {
         seed_child(pool, run_id(1), AGE, "").await;
 
         assert_eq!(
-            selected(pool).await,
+            exits(&selected(pool).await),
             vec![timed_out(run_id(1), InitExit::Neither)]
         );
     });
@@ -831,5 +840,55 @@ fn a_run_settled_while_the_fail_waits_keeps_its_status() {
         assert_eq!((control_failed, raced_failed), (true, false));
         assert!(waited, "the fail never waited on the raced run's lock");
         assert_eq!(status(pool, run_id(2)).await, "completed");
+    });
+}
+
+#[test]
+fn a_run_restarted_while_the_fail_waits_keeps_the_run() {
+    fixture(async |pool| {
+        let (control, raced) = seed_race(pool).await;
+        let control_failed = fail(pool, &control).await;
+        let (raced_failed, waited) = race_the_fail(
+            pool,
+            &raced,
+            format!(
+                "UPDATE agent_runs SET started_at = started_at + interval '1 second'
+                 WHERE id = '{}'",
+                run_id(2)
+            ),
+        )
+        .await;
+
+        assert_eq!((control_failed, raced_failed), (true, false));
+        assert!(waited, "the fail never waited on the raced run's lock");
+        assert_eq!(status(pool, run_id(2)).await, "running");
+    });
+}
+
+#[test]
+fn a_child_replaced_while_the_fail_waits_keeps_the_run() {
+    fixture(async |pool| {
+        let (control, raced) = seed_race(pool).await;
+        let replacement = Uuid::from_u128(run_id(2).as_u128() + 3_000);
+        let control_failed = fail(pool, &control).await;
+        let (raced_failed, waited) = race_the_fail(
+            pool,
+            &raced,
+            format!(
+                "INSERT INTO sessions
+                   (id, external_id, machine_id, source, project_id, seq_num, status,
+                    agent_run_id, created_at, updated_at, last_activity)
+                 VALUES ('{replacement}', '{replacement}', '{MACHINE}', 'codex', '{PROJECT}',
+                    600, 'active', '{run}', now() - interval '150 seconds',
+                    now() - interval '150 seconds', now() - interval '150 seconds');
+                 UPDATE agent_runs SET child_session_id = '{replacement}' WHERE id = '{run}'",
+                run = run_id(2)
+            ),
+        )
+        .await;
+
+        assert_eq!((control_failed, raced_failed), (true, false));
+        assert!(waited, "the fail never waited on the raced run's lock");
+        assert_eq!(status(pool, run_id(2)).await, "running");
     });
 }
