@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
     future::pending,
     io::{Cursor, Write},
@@ -33,6 +34,7 @@ use gobby_ingress::{
         health::{HealthMonitor, HealthStatus},
         ordering::{AdmittedDelivery, HookCallerScope, HookManager, ResponseObservers, Webhooks},
         project::{ProjectCheckout, ProjectReads, ProjectSession},
+        rules::CapturedResult,
     },
     seams::{HandlerError, HookHandlers},
     sessions::{
@@ -86,6 +88,9 @@ struct ReplayPorts {
     passes: AtomicUsize,
     trace_compaction: AtomicBool,
     stall_receipt_settlement: AtomicBool,
+    captured_discovery: Mutex<Option<CapturedResult>>,
+    known_suggestions: Mutex<HashSet<String>>,
+    staged_suggestions: Mutex<Vec<(String, Vec<String>)>>,
     rule_error: Mutex<Option<DriverError>>,
     webhook_response: Mutex<Option<HookResponse>>,
     steps: Mutex<Vec<ReplayStep>>,
@@ -850,6 +855,93 @@ fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
         ));
         assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
         assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn dormant_dispatch_applies_captured_discovery_before_handler() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/handlers.json"
+    )))?;
+    let row = recorded_case(&corpus, "claude-pre-tool-use")?;
+    with_replay(row, async |composition, fixture, checkout| {
+        // The captured result and names are synthetic collaborator inputs.
+        fixture
+            .known_suggestions
+            .lock()
+            .unwrap()
+            .insert("already-known".into());
+        *fixture.captured_discovery.lock().unwrap() = Some(CapturedResult {
+            server: "fixture-discovery".into(),
+            tool: "search_skills".into(),
+            result: json!({
+                "results": [
+                    {"skill_name": "already-known", "score": 0.9},
+                    {"skill_name": "below-threshold", "score": 0.64},
+                    {"skill_name": "fresh-match", "score": 0.65}
+                ],
+                "count": 3,
+            }),
+            success: true,
+            inject_result: true,
+            block_on_failure: false,
+            block_on_success: true,
+        });
+        let mut manager = HookManager::default();
+
+        let mut foreign_payload = row["payload"].clone();
+        foreign_payload["session_id"] = json!(FOREIGN_EXTERNAL);
+        let mut foreign = normalized_event(row, foreign_payload, FOREIGN_SESSION, checkout)?;
+        assert!(matches!(
+            dispatch(composition, &mut manager, &mut foreign).await,
+            Err(DispatchError::CallerScopeRefused)
+        ));
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 0);
+        assert!(fixture.staged_suggestions.lock().unwrap().is_empty());
+        assert!(fixture.captured_discovery.lock().unwrap().is_some());
+
+        let mut local = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+        let intercepted = dispatch(composition, &mut manager, &mut local).await?;
+        assert_eq!(
+            intercepted.decision,
+            HookDecision::Block,
+            "the admitted capture intercepts BeforeTool before the handler"
+        );
+        assert_eq!(
+            intercepted.reason.as_deref(),
+            Some("Intercepted by fixture-discovery/search_skills — see context below.")
+        );
+        assert_eq!(
+            intercepted.context_contributors(),
+            [(
+                "mcp:fixture-discovery/search_skills".into(),
+                json!({
+                    "results": [{"skill_name": "fresh-match", "score": 0.65}],
+                    "count": 1,
+                })
+                .to_string(),
+            )]
+        );
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            std::mem::take(&mut *fixture.staged_suggestions.lock().unwrap()),
+            [(LOCAL_SESSION.to_string(), vec!["fresh-match".into()])]
+        );
+        assert!(fixture.captured_discovery.lock().unwrap().is_none());
+
+        let mut allowed_payload = row["payload"].clone();
+        allowed_payload["tool_use_id"] = json!("toolu_discovery_allow_control");
+        let mut allowed = normalized_event(row, allowed_payload, LOCAL_SESSION, checkout)?;
+        let allowed = dispatch(composition, &mut manager, &mut allowed).await?;
+        assert_eq!(allowed.decision, HookDecision::Allow);
+        assert_eq!(allowed.context, None);
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        assert!(fixture.staged_suggestions.lock().unwrap().is_empty());
         Ok(())
     })
 }
