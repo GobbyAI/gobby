@@ -2,8 +2,8 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use gobby_agents::host::{
-    AttentionHost, ComposerActivity, ComposerState, ForegroundProcess, NodeComposer, WakeEffect,
-    WakeRoute, WakeState, WakeTerminal, WakeWrite,
+    AttentionHost, ComposerActivity, ComposerState, ForegroundProcess, GuardedWake, NodeComposer,
+    WakeEffect, WakeRoute, WakeState, WakeTerminal, WakeWrite,
 };
 use gobby_agents::messaging::wake::{
     LiveWake, WAKE_PROMPT, WakeMethod, WakeRequest, WebChatWake, dispatch_live_wake,
@@ -33,11 +33,20 @@ enum Call {
     Record,
 }
 
+enum ForegroundChange {
+    Active,
+    HandoffAttempt,
+    OpenTurn,
+}
+
 struct Facts {
     state: Option<WakeState>,
     change_on_lock: Option<&'static str>,
+    route_on_lock: Option<WakeRoute>,
+    foreground_change: Option<ForegroundChange>,
     activity: ComposerActivity,
     focused: bool,
+    focus_hold: bool,
     foreground: ForegroundProcess,
     node: NodeComposer,
     effect: WakeEffect,
@@ -63,12 +72,15 @@ impl Fixture {
                     handoff_attempt: None,
                 }),
                 change_on_lock: None,
+                route_on_lock: None,
+                foreground_change: None,
                 activity: ComposerActivity {
                     state: ComposerState::Empty,
                     blocked_reason: None,
                     open_turn_fingerprint: None,
                 },
                 focused: false,
+                focus_hold: false,
                 foreground: ForegroundProcess::AgentCli,
                 node: NodeComposer::Unknown,
                 effect: WakeEffect::Delivered(SENT_AT),
@@ -87,6 +99,19 @@ impl Fixture {
 
     async fn wake(&self) -> LiveWake {
         self.dispatch(WAKE_PROMPT, false, false).await
+    }
+
+    async fn release_focus(&self) -> Option<LiveWake> {
+        let held = {
+            let mut facts = self.facts.lock().unwrap();
+            facts.focused = false;
+            std::mem::take(&mut facts.focus_hold)
+        };
+        if held {
+            Some(self.dispatch(WAKE_PROMPT, true, false).await)
+        } else {
+            None
+        }
     }
 
     async fn dispatch(
@@ -132,6 +157,9 @@ impl AttentionHost for Fixture {
                 facts.calls.push(Call::Lock);
                 if let Some(status) = facts.change_on_lock.take() {
                     facts.state.as_mut().unwrap().status = status.into();
+                }
+                if let Some(route) = facts.route_on_lock.take() {
+                    facts.state.as_mut().unwrap().route = route;
                 }
             });
             let terminal: Box<dyn WakeTerminal> = Box::new(FixtureTerminal {
@@ -214,6 +242,7 @@ impl WakeTerminal for FixtureTerminal<'_> {
             assert_eq!(session, SESSION);
             let mut facts = self.fixture.facts.lock().unwrap();
             facts.calls.push(Call::Focus);
+            facts.focus_hold = facts.focused;
             facts.focused
         })
     }
@@ -222,15 +251,32 @@ impl WakeTerminal for FixtureTerminal<'_> {
         Box::pin(async {
             let mut facts = self.fixture.facts.lock().unwrap();
             facts.calls.push(Call::Foreground);
+            match facts.foreground_change.take() {
+                Some(ForegroundChange::Active) => {
+                    facts.state.as_mut().unwrap().status = "active".into();
+                }
+                Some(ForegroundChange::HandoffAttempt) => {
+                    facts.state.as_mut().unwrap().handoff_attempt = Some("replacement".into());
+                }
+                Some(ForegroundChange::OpenTurn) => {
+                    facts.activity.open_turn_fingerprint = Some("open-turn".into());
+                }
+                None => {}
+            }
             facts.foreground
         })
     }
 
-    fn write<'a>(&'a mut self, effect: WakeWrite<'a>) -> BoxFut<'a, WakeEffect> {
+    fn write<'a>(&'a mut self, request: GuardedWake<'a>) -> BoxFut<'a, WakeEffect> {
         Box::pin(async move {
+            assert_eq!(request.session(), SESSION);
             assert!(self.fixture.composer_lock.try_lock().is_err());
             let mut facts = self.fixture.facts.lock().unwrap();
             assert_eq!(facts.calls.last(), Some(&Call::Foreground));
+            let effect = match request.revalidate(facts.state.as_ref(), &facts.activity) {
+                Ok(effect) => effect,
+                Err(reason) => return WakeEffect::Refused(reason),
+            };
             match effect {
                 WakeWrite::Prompt(prompt) => facts.calls.push(Call::Prompt(prompt.into())),
                 WakeWrite::EnterOnly => facts.calls.push(Call::Enter),
@@ -472,6 +518,25 @@ async fn a_turn_started_while_waiting_for_the_composer_lock_blocks_the_wake() {
 }
 
 #[tokio::test]
+async fn terminal_rebinding_while_waiting_for_the_lock_withholds_the_wake() {
+    for route in [
+        WakeRoute::LocalTerminal("other-terminal".into()),
+        WakeRoute::WebChat,
+    ] {
+        let fixture = Fixture::new();
+        fixture.update(|facts| facts.route_on_lock = Some(route));
+        assert_eq!(
+            fixture.wake().await,
+            terminal_skip("send_keys_target_unconfirmed")
+        );
+        assert_eq!(
+            fixture.calls(),
+            [Call::ReadState(false), Call::Lock, Call::ReadState(true)]
+        );
+    }
+}
+
+#[tokio::test]
 async fn node_report_never_authorizes_a_write() {
     let corpus: Value = serde_json::from_str(include_str!(
         "../../../tests/contracts/agents_messaging/cases/node.json"
@@ -619,4 +684,100 @@ async fn handoff_wait_allows_only_confirmed_continuation_into_an_empty_composer(
     assert!(
         matches!(&calls[calls.len() - 2], Call::Prompt(prompt) if prompt.starts_with("Call `get_handoff()` on `gobby-sessions`"))
     );
+}
+
+#[tokio::test]
+async fn terminal_write_rechecks_authority_after_foreground_probe() {
+    for (change, reason) in [
+        (ForegroundChange::Active, "session_active"),
+        (
+            ForegroundChange::HandoffAttempt,
+            "handoff_continuation_withheld",
+        ),
+        (ForegroundChange::OpenTurn, "composer_unconfirmed"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.update(|facts| {
+            if matches!(change, ForegroundChange::HandoffAttempt) {
+                let state = facts.state.as_mut().unwrap();
+                state.status = "awaiting_handoff".into();
+                state.handoff_attempt = Some("confirmed-attempt".into());
+            }
+            facts.foreground_change = Some(change);
+        });
+        assert_eq!(fixture.wake().await, terminal_skip(reason));
+        let calls = fixture.calls();
+        assert_eq!(calls.last(), Some(&Call::Foreground));
+        assert_no_delivery(&calls);
+    }
+}
+
+#[tokio::test]
+async fn debounce_bypass_does_not_bypass_terminal_safety() {
+    let fixture = Fixture::new();
+    let prompt = "synthetic wake";
+    fixture.update(|facts| {
+        facts.state.as_mut().unwrap().debounced = true;
+        facts.activity.state = ComposerState::Held {
+            text: prompt.into(),
+            unsubmitted: true,
+        };
+    });
+    assert_eq!(
+        fixture.dispatch(prompt, false, true).await,
+        terminal_skip("composer_unconfirmed")
+    );
+    fixture.update(|facts| {
+        facts.activity.state = ComposerState::Empty;
+        facts.foreground = ForegroundProcess::BareShell;
+    });
+    assert_eq!(
+        fixture.dispatch(WAKE_PROMPT, false, true).await,
+        terminal_skip("send_keys_target_bare_shell")
+    );
+    fixture.update(|facts| {
+        facts.foreground = ForegroundProcess::AgentCli;
+        facts.change_on_lock = Some("active");
+    });
+    assert_eq!(
+        fixture.dispatch(WAKE_PROMPT, false, true).await,
+        LiveWake::Deferred(Some(WakeMethod::NextCallContext), "session_active")
+    );
+    fixture.update(|facts| {
+        let state = facts.state.as_mut().unwrap();
+        state.status = "awaiting_handoff".into();
+        state.handoff_attempt = None;
+    });
+    assert_eq!(
+        fixture.dispatch(WAKE_PROMPT, false, true).await,
+        LiveWake::Deferred(None, "session_awaiting_handoff")
+    );
+    assert_no_delivery(&fixture.calls());
+}
+
+#[tokio::test]
+async fn unknown_composer_does_not_clear_attention() {
+    let fixture = Fixture::new();
+    fixture.update(|facts| facts.activity.state = ComposerState::Unknown);
+    assert_eq!(fixture.wake().await, terminal_skip("composer_unconfirmed"));
+    let calls = fixture.calls();
+    assert!(!calls.iter().any(|call| matches!(call, Call::Attention(_))));
+    assert_no_delivery(&calls);
+}
+
+#[tokio::test]
+async fn releasing_focus_replays_an_unread_wake_once() {
+    let fixture = Fixture::new();
+    fixture.update(|facts| facts.focused = true);
+    assert_eq!(fixture.wake().await, terminal_skip("pane_focused"));
+    assert_no_delivery(&fixture.calls());
+    assert_eq!(
+        fixture.release_focus().await,
+        Some(LiveWake::Delivered(WakeMethod::Terminal))
+    );
+    assert_eq!(
+        delivery_effects(&fixture.calls()),
+        [&Call::Prompt(WAKE_PROMPT.into()), &Call::Record]
+    );
+    assert_eq!(fixture.release_focus().await, None);
 }

@@ -21,11 +21,12 @@ pub struct WakeState {
     pub unread: bool,
     pub debounced: bool,
     pub handoff_pending: bool,
-    /// The current compact attempt, when its boundary is confirmed and continuation authorized.
+    /// Identity of the current compact attempt with a confirmed boundary and authorized continuation.
+    /// Read from daemon-owned handoff state together with the session's current route and status.
     pub handoff_attempt: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ComposerState {
     Empty,
     Draft,
@@ -33,7 +34,7 @@ pub enum ComposerState {
     Unknown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComposerActivity {
     pub state: ComposerState,
     pub blocked_reason: Option<String>,
@@ -57,7 +58,17 @@ pub enum ForegroundProcess {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WakeWrite<'a> {
     Prompt(&'a str),
+    /// Submits the exact canonical wake already stranded in the composer.
     EnterOnly,
+}
+
+/// The authorization acquired under the composer lock for one terminal write.
+pub struct GuardedWake<'a> {
+    pub(crate) session: Uuid,
+    pub(crate) state: &'a WakeState,
+    pub(crate) activity: &'a ComposerActivity,
+    pub(crate) require_unread: bool,
+    pub(crate) effect: WakeWrite<'a>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,16 +84,20 @@ pub enum WakeEffect {
 pub trait WakeTerminal: Send {
     /// Combines the composer ledger with current transcript activity. Probe failures return unknown.
     fn activity(&mut self, session: Uuid) -> BoxFut<'_, ComposerActivity>;
+    /// Updates the composer attention item from an observed ledger state or a reported block.
     fn sync_composer_attention<'a>(
         &'a mut self,
         session: Uuid,
         blocked_reason: Option<&'a str>,
     ) -> BoxFut<'a, ()>;
-    /// Checks focus and remembers the wake for replay on focus release if held.
+    /// Checks focus and remembers the session for a require-unread wake when focus is released.
     fn hold_if_focused(&mut self, session: Uuid) -> BoxFut<'_, bool>;
     fn foreground(&mut self) -> BoxFut<'_, ForegroundProcess>;
-    /// Submits using the supplied positive ledger proof, without clearing composer text.
-    fn write<'a>(&'a mut self, effect: WakeWrite<'a>) -> BoxFut<'a, WakeEffect>;
+    /// Calls `GuardedWake::revalidate` with current host facts at the dispatch boundary and
+    /// verifies the pane remains unfocused with an agent CLI in the foreground.
+    /// Submits without clearing composer text. If a partial write may have reached the terminal,
+    /// the host preserves the composer ledger and reports indeterminate.
+    fn write<'a>(&'a mut self, request: GuardedWake<'a>) -> BoxFut<'a, WakeEffect>;
 }
 
 pub trait AttentionHost: Send + Sync {
