@@ -49,6 +49,8 @@ mod tool_outcomes_tests;
 #[path = "pass/wait_facts_tests.rs"]
 mod wait_facts_tests;
 
+pub mod tool_scope;
+
 const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
 const GATE_SEPARATOR: &str = "\n\n";
 pub(super) const GATE_HEADER: &str = "Rule enforced by Gobby: ";
