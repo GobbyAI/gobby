@@ -59,6 +59,7 @@ use crate::{
 };
 
 mod recorded_receipt;
+mod summary;
 
 const HUB: Uuid = Uuid::from_u128(201);
 const FOREIGN: Uuid = Uuid::from_u128(202);
