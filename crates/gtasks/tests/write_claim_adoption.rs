@@ -702,6 +702,14 @@ fn pending(path: &str, record: Value) -> Value {
     })
 }
 
+/// `base` with the keys of `extra` added.
+fn merged(mut base: Value, extra: Value) -> Value {
+    if let (Some(base), Value::Object(extra)) = (base.as_object_mut(), extra) {
+        base.extend(extra);
+    }
+    base
+}
+
 /// The hand-off refuses the recipient's unadopted edits and changes no row.
 async fn refuses_unadopted(
     client: &Client,
@@ -926,4 +934,169 @@ fn a_malformed_stamp_on_a_changed_record_still_settles() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[test]
+fn a_boolean_live_start_is_kept_as_python_keeps_it() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let seeded = merged(
+            pending("a.rs", record(None, 5.0)),
+            json!({"task_live_edit_starts": {ROOT: {CHECKOUT: {"a.rs": true}}}}),
+        );
+        let recipient = adopted(&client, &pool, seeded).await?;
+        assert_eq!(
+            recipient["task_live_edit_starts"],
+            json!({ROOT: {CHECKOUT: {"a.rs": true}}})
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_boolean_prior_time_counts_as_a_number_only_where_python_admits_it() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let seeded = merged(
+            pending("a.rs", record(None, 0.5)),
+            json!({
+                "task_edited_file_times": {ROOT: {"a.rs": true}},
+                "task_edited_checkout_times": {ROOT: {CHECKOUT: {"a.rs": true}}},
+            }),
+        );
+        let recipient = adopted(&client, &pool, seeded).await?;
+        assert_eq!(
+            recipient["task_edited_file_times"],
+            json!({ROOT: {"a.rs": 1.0}})
+        );
+        assert_eq!(
+            recipient["task_edited_checkout_times"],
+            json!({ROOT: {CHECKOUT: {"a.rs": 0.5}}})
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_string_dirty_entry_counts_its_characters_as_python_does() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {CHECKOUT: {"a": record(None, 1.0)}},
+                "session_dirty_file_checkouts": {CHECKOUT: "a"},
+            }),
+        )
+        .await?;
+        let probe = scripted(&[("a", Fingerprint::Absent)]);
+        let result = hand_off(&pool, &probe).await;
+        let recipient = assert_handed(&client, &result).await?;
+        assert_eq!(recipient["task_edited_files"], json!({ROOT: ["a"]}));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_truthy_scalar_dirty_entry_refuses_without_settling() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        let seeded = merged(
+            pending("a.rs", record(None, 1.0)),
+            json!({"session_dirty_file_checkouts": {CHECKOUT: 1}}),
+        );
+        refuses_unadopted(&client, &pool, &probe, seeded).await
+    })
+}
+
+#[test]
+fn an_unhashable_dirty_member_refuses_without_settling() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        let seeded = merged(
+            pending("a.rs", record(None, 1.0)),
+            json!({"session_dirty_file_checkouts": {CHECKOUT: ["a.rs", {"x.rs": 1}]}}),
+        );
+        refuses_unadopted(&client, &pool, &probe, seeded).await
+    })
+}
+
+#[test]
+fn another_tasks_listed_root_starts_refuse_without_settling() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        let seeded = merged(
+            pending("a.rs", record(None, 1.0)),
+            json!({"task_live_edit_starts": {CHILD: {CHECKOUT: ["x.rs"]}}}),
+        );
+        refuses_unadopted(&client, &pool, &probe, seeded).await
+    })
+}
+
+#[test]
+fn another_tasks_empty_listable_starts_are_dropped() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let seeded = merged(
+            pending("a.rs", record(None, 1.0)),
+            json!({"task_live_edit_starts": {CHILD: []}}),
+        );
+        let recipient = adopted(&client, &pool, seeded).await?;
+        assert_eq!(
+            recipient["task_live_edit_starts"],
+            json!({ROOT: {CHECKOUT: {"a.rs": 1.0}}})
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_null_own_live_start_entry_refuses_without_settling() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        let seeded = merged(
+            pending("a.rs", record(None, 1.0)),
+            json!({"task_live_edit_starts": {ROOT: null}}),
+        );
+        refuses_unadopted(&client, &pool, &probe, seeded).await
+    })
+}
+
+/// An adoptable `a.rs` beside `extra`, a stored ledger shape Python's attribution raises on or
+/// rewrites as `str()` text, is refused and changes no row. Refusing where Python stringifies
+/// is a deliberate difference: it keeps the attribution without imitating Python's repr.
+fn refuses_ledger(extra: Value) -> Result<()> {
+    with_hand_offs(async move |client, pool| {
+        let probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        let seeded = merged(pending("a.rs", record(None, 1.0)), extra);
+        refuses_unadopted(&client, &pool, &probe, seeded).await
+    })
+}
+
+#[test]
+fn another_tasks_live_checkout_array_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_file_checkouts": {CHILD: {CHECKOUT: ["x.rs", ["y.rs"]]}}}))
+}
+
+#[test]
+fn another_tasks_live_checkout_object_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(
+        json!({"task_edited_file_checkouts": {CHILD: {CHECKOUT: ["x.rs", {"y.rs": 1}]}}}),
+    )
+}
+
+#[test]
+fn a_non_string_edited_file_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_files": {ROOT: ["k.rs", 5]}}))
+}
+
+#[test]
+fn a_scalar_edited_files_entry_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_files": {ROOT: 5}}))
+}
+
+#[test]
+fn a_non_string_live_checkout_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_file_checkouts": {ROOT: {CHECKOUT: ["k.rs", 5]}}}))
+}
+
+#[test]
+fn a_non_string_checkout_history_member_refuses_without_settling() -> Result<()> {
+    refuses_ledger(json!({"task_edited_file_checkouts_history": {ROOT: {CHECKOUT: [{"y.rs": 1}]}}}))
 }
