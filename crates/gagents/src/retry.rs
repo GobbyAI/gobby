@@ -191,7 +191,15 @@ pub async fn retry_termination(
             .then_some(candidate.child_session_id),
         requested_at: Some(requested_at),
     };
-    let stopped = match stop_recorded(pool, terminal, &request.intent, state, Some(&admitted)).await
+    let stopped = match stop_recorded(
+        pool,
+        terminal,
+        &request.intent,
+        state,
+        Some(&admitted),
+        None,
+    )
+    .await
     {
         Err(StopFailure::CaptureConflict) => {
             return if superseded(pool, run_id, &admitted)

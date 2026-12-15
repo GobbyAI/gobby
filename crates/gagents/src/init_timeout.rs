@@ -279,7 +279,7 @@ pub async fn stop_uninitialized_run(
         }
     };
     let release = || release_intent(pool, run, &admitted, requested_at);
-    let stopped = match stop_recorded(pool, terminal, &intent, state, Some(&admitted)).await {
+    let stopped = match stop_recorded(pool, terminal, &intent, state, Some(&admitted), None).await {
         Err(StopFailure::CaptureConflict) => {
             return if release().await.map_err(StopFailure::Storage)?
                 || superseded(pool, run.id, &admitted)
