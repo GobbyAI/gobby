@@ -1,6 +1,22 @@
-use super::{PendingInboxDecision, classify_pending_delivery, requeue_current};
+use std::time::Duration;
+
+use super::{
+    PendingInboxDecision, ScopedPendingInboxDecision, classify_pending_delivery,
+    decide_pending_inbox_for_session_in_scope, requeue_current,
+};
 use crate::handlers::agent::grok_pending::state::{BRIEFING_VARIABLE, DELIVERY_VARIABLE};
+use gobby_core::{
+    postgres::connect_readwrite_without_grant,
+    postgres_pool::{Pool, PoolSettings},
+    schema::{SchemaRunner, schema_identity},
+};
+use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_test_support::{
+    database::start_migrated_run_database,
+    hub_guard::{GuardMode, check_test_hub, database_url_for_tests},
+};
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 const ENVELOPE: &str = "selected";
 
@@ -24,6 +40,144 @@ fn variables() -> Map<String, Value> {
         ),
         ("unrelated".to_owned(), json!({"keep": true})),
     ])
+}
+
+#[test]
+fn grok_pending_inbox_scope_change_preserves_the_expired_carrier() -> anyhow::Result<()> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
+    anyhow::ensure!(
+        guard.mode == GuardMode::TestHub,
+        "use the isolated test hub"
+    );
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let session_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let scope = HookMutationScope {
+        machine_id: Uuid::new_v4(),
+        project_id: Uuid::new_v4(),
+    };
+    let other_machine = Uuid::new_v4();
+    let other_project = Uuid::new_v4();
+    let payload = Value::Object(variables()).to_string();
+    let mut seed = connect_readwrite_without_grant(database.url())?;
+    seed.execute(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1, 'grok-inbox@example.invalid', 'Fixture', 'unused')",
+        &[&user_id],
+    )?;
+    seed.execute(
+        "INSERT INTO machines (id, owner_user_id) VALUES ($1, $3), ($2, $3)",
+        &[&scope.machine_id, &other_machine, &user_id],
+    )?;
+    seed.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'inbox-origin'), ($2, 'inbox-destination')",
+        &[&scope.project_id, &other_project],
+    )?;
+    seed.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, project_id, source, status, seq_num)
+         VALUES ($1, 'grok-inbox-fixture', $2, $3, 'grok', 'active', 1)",
+        &[&session_id, &scope.machine_id, &scope.project_id],
+    )?;
+    seed.execute(
+        "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2::text::jsonb)",
+        &[&session_id, &payload],
+    )?;
+    drop(seed);
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-grok-inbox-scope-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let before = stored_payload(&pool, session_id).await?;
+            let missing =
+                decide_pending_inbox_for_session_in_scope(&pool, session_id, scope, "absent", 3600.0)
+                    .await?;
+            assert_eq!(missing, ScopedPendingInboxDecision::MissingCarrier);
+            let young =
+                decide_pending_inbox_for_session_in_scope(&pool, session_id, scope, ENVELOPE, 3599.999)
+                    .await?;
+            assert_eq!(
+                young,
+                ScopedPendingInboxDecision::Decision(PendingInboxDecision::Retain)
+            );
+            assert_eq!(stored_payload(&pool, session_id).await?, before);
+            let expired =
+                decide_pending_inbox_for_session_in_scope(&pool, session_id, scope, ENVELOPE, 3600.0)
+                    .await?;
+            assert_eq!(
+                expired,
+                ScopedPendingInboxDecision::Decision(PendingInboxDecision::Requeued)
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&stored_payload(&pool, session_id).await?)?,
+                json!({
+                    (BRIEFING_VARIABLE): [component("claimed", "first"), component("queued", "later")],
+                    "unrelated": {"keep": true}
+                }),
+            );
+
+            for (field, machine, project) in [
+                ("machine", other_machine, scope.project_id),
+                ("project", scope.machine_id, other_project),
+            ] {
+                pool.transaction(None, async |tx| {
+                    tx.execute(
+                        "UPDATE sessions SET machine_id = $2, project_id = $3 WHERE id = $1",
+                        &[&session_id, &machine, &project],
+                    )
+                    .await?;
+                    tx.execute(
+                        "UPDATE session_variables SET variables = $2::text::jsonb WHERE session_id = $1",
+                        &[&session_id, &before],
+                    )
+                    .await?;
+                    Ok::<_, gobby_core::postgres_pool::TransactionError>(())
+                })
+                .await?;
+                let result = decide_pending_inbox_for_session_in_scope(
+                    &pool, session_id, scope, ENVELOPE, 3600.0,
+                )
+                .await?;
+                let after = stored_payload(&pool, session_id).await?;
+                assert_eq!(
+                    (result, after.as_str()),
+                    (ScopedPendingInboxDecision::ScopeChanged, before.as_str()),
+                    "{field} changed before replay"
+                );
+            }
+            Ok(())
+        })
+}
+
+async fn stored_payload(pool: &Pool, session_id: Uuid) -> anyhow::Result<String> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT variables::text FROM session_variables WHERE session_id = $1",
+            &[&session_id],
+        )
+        .await?
+        .try_get(0)?)
 }
 
 #[test]

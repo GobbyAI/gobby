@@ -250,6 +250,7 @@ pub(crate) struct RuntimeState {
     pool: Option<Arc<Pool>>,
     home: PathBuf,
     context: OnceLock<FamilyContext>,
+    config_write_wait: Duration,
     /// The daemon's project, resolved from the working directory at construction.
     project: Option<String>,
 }
@@ -278,7 +279,11 @@ impl RuntimeFamily {
     }
 
     /// Creates the runtime family with an explicit configuration publication wait.
-    pub fn with_config_write_wait(pool: Arc<Pool>, home: PathBuf, _wait: Duration) -> Self {
+    pub fn with_config_write_wait(
+        pool: Arc<Pool>,
+        home: PathBuf,
+        config_write_wait: Duration,
+    ) -> Self {
         let project = std::env::current_dir()
             .ok()
             .and_then(|cwd| prompts::daemon_project(&cwd));
@@ -287,6 +292,7 @@ impl RuntimeFamily {
                 pool: Some(pool),
                 home,
                 context: OnceLock::new(),
+                config_write_wait,
                 project,
             }),
         }
@@ -304,6 +310,7 @@ impl RuntimeFamily {
                 pool: None,
                 home,
                 context: OnceLock::new(),
+                config_write_wait: Self::DEFAULT_CONFIG_WRITE_WAIT,
                 project,
             }),
         }

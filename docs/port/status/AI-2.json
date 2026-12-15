@@ -1,0 +1,25 @@
+{
+  "chunk": "AI-2",
+  "rows": [
+    {
+      "row": "HTTP GET /api/embeddings/switch/status",
+      "status": "partial",
+      "evidence": "Native router red 66691958e463953b0f93f432b3c093234e1de94f. Daemon red 97e9d3577392f7e1bc9991dfd96e61994a64e051 covers the incumbent serving slot. Its status fixture selected Proxy. Explicit Native front-door and caller replay evidence is tracked separately."
+    },
+    {
+      "row": "HTTP POST /api/embeddings/switch/start",
+      "status": "partial",
+      "evidence": "Native router red 66691958e463953b0f93f432b3c093234e1de94f. Journal-admission red 21d867424307c607a8eec33c96b0257268eed6d0 covers conflicting pending cleanup. Recorded target preflight, startup and crash replay pending."
+    },
+    {
+      "row": "HTTP POST /api/embeddings/switch/resume",
+      "status": "partial",
+      "evidence": "Native router red 66691958e463953b0f93f432b3c093234e1de94f. Recorded resume, crash and collection outcomes pending."
+    },
+    {
+      "row": "HTTP POST /api/embeddings/switch/abort",
+      "status": "partial",
+      "evidence": "Native router red 66691958e463953b0f93f432b3c093234e1de94f. Recorded abort and refusal replay pending."
+    }
+  ]
+}
