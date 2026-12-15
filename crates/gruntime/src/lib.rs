@@ -298,6 +298,13 @@ impl RuntimeFamily {
         }
     }
 
+    /// The family over `pool` and `home` whose generation-endpoint activation probes
+    /// through `host`.
+    // RED stub (#25969 pair A): the host is not used yet; the activate route lands with it.
+    pub fn with_host(pool: Arc<Pool>, home: PathBuf, _host: probe::Host) -> Self {
+        Self::new(pool, home)
+    }
+
     /// The family with no hub pool, Python's handshake without a service
     /// (runtime_handshake.py:188-190, R31): the handshake answers 503
     /// `{"detail":"handshake service unavailable"}`.
