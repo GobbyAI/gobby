@@ -206,9 +206,37 @@ async fn absent_caller_or_refused_preflight_has_no_effect() {
 #[test]
 fn refused_preflight_does_not_change_vocabulary() {
     let daemon = GatewayHarness::start(fixture_options());
+    assert_refused_preflight(
+        &daemon,
+        &[(
+            "/api/mcp/gobby-voice/tools/add_vocab",
+            json!({"terms": "refused-term"}),
+        )],
+    );
+    daemon.teardown();
+}
+
+#[test]
+fn refused_native_preflight_does_not_change_vocabulary_on_either_route() {
+    let daemon = fixture();
+    let arguments = json!({"terms": "refused-term"});
+    assert_refused_preflight(
+        &daemon,
+        &[
+            (
+                "/api/mcp/tools/call",
+                json!({"server_name": SERVER, "tool_name": "add_vocab", "arguments": arguments}),
+            ),
+            ("/api/mcp/gobby-voice/tools/add_vocab", arguments),
+        ],
+    );
+    daemon.teardown();
+}
+
+fn assert_refused_preflight(daemon: &GatewayHarness, calls: &[(&str, Value)]) {
     let rule = "fixture-deny-vocabulary-write";
     create_rule(
-        &daemon,
+        daemon,
         rule,
         json!({
             "event": "before_tool",
@@ -217,27 +245,23 @@ fn refused_preflight_does_not_change_vocabulary() {
         }),
     );
     let agent = daemon.agent_session(SEED_PROJECT_ID);
-    let before = revision(&daemon);
+    let before = revision(daemon);
     let headers: serde_json::Map<_, _> = agent
         .headers()
         .into_iter()
         .map(|(name, value)| (name.to_owned(), Value::String(value)))
         .collect();
-    assert_blocked(
-        &daemon.request(
-            "POST",
-            &format!("/api/mcp/{SERVER}/tools/add_vocab"),
-            Value::Object(headers),
-            json!({"terms": "refused-term"}),
-        ),
-        rule,
-    );
-    assert_eq!(
-        revision(&daemon),
-        before,
-        "blocked vocabulary writes never reach config CAS"
-    );
-    daemon.teardown();
+    for (path, body) in calls {
+        assert_blocked(
+            &daemon.request("POST", path, Value::Object(headers.clone()), body.clone()),
+            rule,
+        );
+        assert_eq!(
+            revision(daemon),
+            before,
+            "blocked vocabulary writes never reach config CAS: {path}"
+        );
+    }
 }
 
 #[test]

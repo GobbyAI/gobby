@@ -17,6 +17,7 @@ use tokio_postgres::types::FromSql;
 
 pub mod annotations;
 pub mod backup;
+pub mod claim_transfer;
 pub mod claims;
 pub mod comments;
 pub mod create;

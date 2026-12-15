@@ -97,6 +97,12 @@ pub struct AttentionMetadata {
     pub expires_at: String,
 }
 
+impl AttentionMetadata {
+    fn event_payload(&self) -> Value {
+        json!({"text": self.text, "expires_at": self.expires_at})
+    }
+}
+
 struct MetadataEntry {
     text: String,
     deadline: Instant,
@@ -126,6 +132,47 @@ struct Cursor {
     metadata: BTreeMap<String, MetadataEntry>,
 }
 
+impl Cursor {
+    fn live_metadata(
+        &mut self,
+        entry_id: &str,
+        now: DateTime<Utc>,
+        instant: Instant,
+    ) -> Option<AttentionMetadata> {
+        let entry = self.metadata.get(entry_id)?;
+        if entry.deadline <= instant {
+            self.metadata.remove(entry_id);
+            return None;
+        }
+        Some(entry.view(now, instant))
+    }
+
+    fn next_agent_event(
+        &mut self,
+        event: &str,
+        entry_id: &str,
+        run_id: Option<&str>,
+        session_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Map<String, Value> {
+        self.seq += 1;
+        Map::from_iter([
+            ("type".into(), json!("agent_event")),
+            ("event".into(), json!(event)),
+            ("entry_id".into(), json!(entry_id)),
+            ("run_id".into(), json!(run_id.unwrap_or(entry_id))),
+            ("session_id".into(), json!(session_id)),
+            ("parent_session_id".into(), json!("")),
+            ("timestamp".into(), json!(timestamp(now))),
+            ("mode".into(), Value::Null),
+            ("provider".into(), Value::Null),
+            ("pid".into(), Value::Null),
+            ("epoch".into(), json!(self.epoch)),
+            ("seq".into(), json!(self.seq)),
+        ])
+    }
+}
+
 pub struct AttentionStore {
     inner: Arc<StoreInner>,
 }
@@ -138,6 +185,7 @@ struct StoreInner {
 }
 
 impl AttentionStore {
+    /// `publish` receives complete agent-event frames in cursor order.
     pub fn new(
         pool: Pool,
         clock: impl Fn() -> (DateTime<Utc>, Instant) + Send + Sync + 'static,
@@ -213,7 +261,7 @@ impl AttentionStore {
             let metadata = entry.view(now, instant);
             cursor.metadata.insert(entry_id.clone(), entry);
             store
-                .publish_metadata(&mut cursor, &entry_id, Some(&metadata))
+                .publish_metadata(&mut cursor, &entry_id, Some(&metadata), now)
                 .await;
             metadata
         })
@@ -224,12 +272,7 @@ impl AttentionStore {
     pub async fn get_metadata(&self, entry_id: &str) -> Option<AttentionMetadata> {
         let mut cursor = self.inner.cursor.lock().await;
         let (now, instant) = (self.inner.clock)();
-        let entry = cursor.metadata.get(entry_id)?;
-        if entry.deadline <= instant {
-            cursor.metadata.remove(entry_id);
-            return None;
-        }
-        Some(entry.view(now, instant))
+        cursor.live_metadata(entry_id, now, instant)
     }
 
     pub async fn clear_metadata(&self, entry_id: &str) -> Result<bool, DomainError> {
@@ -241,7 +284,10 @@ impl AttentionStore {
             if cursor.metadata.remove(&entry_id).is_none() {
                 return false;
             }
-            store.publish_metadata(&mut cursor, &entry_id, None).await;
+            let (now, _) = (store.clock)();
+            store
+                .publish_metadata(&mut cursor, &entry_id, None, now)
+                .await;
             true
         })
         .await
@@ -295,17 +341,13 @@ impl StoreInner {
         cursor: &mut Cursor,
         entry_id: &str,
         metadata: Option<&AttentionMetadata>,
+        now: DateTime<Utc>,
     ) {
-        cursor.seq += 1;
-        let metadata =
-            metadata.map(|chip| json!({"text": chip.text, "expires_at": chip.expires_at}));
-        (self.publish)(json!({
-            "entry_id": entry_id,
-            "epoch": cursor.epoch,
-            "seq": cursor.seq,
-            "metadata": metadata,
-        }))
-        .await;
+        let mut event =
+            cursor.next_agent_event("attention_metadata_changed", entry_id, None, None, now);
+        let metadata = metadata.map_or(Value::Null, AttentionMetadata::event_payload);
+        event.insert("metadata".into(), metadata);
+        (self.publish)(Value::Object(event)).await;
     }
 
     async fn apply(
@@ -326,12 +368,12 @@ impl StoreInner {
             })
             .await
             .map_err(DomainError::internal)?;
+        let (now, instant) = (self.clock)();
         if sweep_due {
-            cursor.next_sweep_at = Some((self.clock)().1 + SWEEP_INTERVAL);
+            cursor.next_sweep_at = Some(instant + SWEEP_INTERVAL);
         }
         if let (true, Some(current)) = (result.applied, &result.current) {
-            cursor.seq += 1;
-            (self.publish)(current.event(cursor.epoch, cursor.seq)).await;
+            (self.publish)(current.event(&mut cursor, now, instant)).await;
         }
         Ok(result)
     }
@@ -357,22 +399,28 @@ impl FromRow for AttentionState {
 }
 
 impl AttentionState {
-    fn event(&self, epoch: Uuid, seq: u64) -> Value {
-        json!({
-            "epoch": epoch,
-            "seq": seq,
-            "entry_id": self.entry_id,
-            "run_id": self.run_id,
-            "session_id": self.session_id,
-            "attention_id": self.attention_id,
-            "state": self.state,
-            "reason": self.reason,
-            "kind": self.kind,
-            "fingerprint": self.fingerprint,
-            "payload": self.payload,
-            "since": self.since.map(timestamp),
-            "seen_at": self.seen_at.map(timestamp),
-        })
+    fn event(&self, cursor: &mut Cursor, now: DateTime<Utc>, instant: Instant) -> Value {
+        let mut event = cursor.next_agent_event(
+            "attention_changed",
+            &self.entry_id,
+            self.run_id.as_deref(),
+            self.session_id.as_deref(),
+            now,
+        );
+        event.extend([
+            ("attention_id".into(), json!(self.attention_id)),
+            ("state".into(), json!(self.state)),
+            ("reason".into(), json!(self.reason)),
+            ("kind".into(), json!(self.kind)),
+            ("fingerprint".into(), json!(self.fingerprint)),
+            ("payload".into(), json!(self.payload)),
+            ("since".into(), json!(self.since.map(timestamp))),
+            ("seen_at".into(), json!(self.seen_at.map(timestamp))),
+        ]);
+        if let Some(metadata) = cursor.live_metadata(&self.entry_id, now, instant) {
+            event.insert("metadata".into(), metadata.event_payload());
+        }
+        Value::Object(event)
     }
 }
 

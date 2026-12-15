@@ -1,0 +1,22 @@
+{
+  "chunk": "CHAT-1",
+  "rows": [
+    {
+      "row": "HTTP GET /api/chat/{conversation_id}/messages",
+      "status": "partial",
+      "evidence": "Native handler landed dormant. Red 9072291492 and green 85a0ad5729 cover GET validation, pagination, and attachment URL projection. Order 2805 compared native full GET, paginated GET, and invalid-limit GET with their recordings. Order 2861 passed five Python history cases on 8b4f535496de5e399fe377f7e64b605a77972da9. The native fixture reads history locally in remote-files mode. Shipped CHAT stays Proxy pending the coordinator's family checkpoint cut, including the disposition of the confined-browser S3 refusal."
+    },
+    {
+      "row": "HTTP DELETE /api/chat/{conversation_id}/messages",
+      "status": "partial",
+      "evidence": "Native handler landed dormant. Order 2784 exposed a surviving attachment row on red 2c355993ea15b91778cb2b4599f1e164308b9663. Green 38d33d5f1f3ed91c5dda3a13111ed35a8425a31d passed Order 2805, including concurrent local DELETE in both storage layouts and independent database and filesystem checks for both DELETE replay cases. Order 2848 passed all 35 chat-history tests on the landed product tree, including the renewal-time claim-loss control. The dormant node path forwards to the owner without local message writes. Shipped CHAT stays Proxy pending the coordinator's checkpoint cut. Live Windows guarded-I/O refusal is reserved for CI."
+    }
+  ],
+  "activation_checklist": [
+    {
+      "item": "CHAT-1 family checkpoint cut",
+      "status": "pending",
+      "evidence": "Product tip 8b4f535496de5e399fe377f7e64b605a77972da9 landed at 24798742e9e9d670c8247579c53709a549e90514. Record 3b8b464ea8a750e25ab194db13caa343dbebcba0 cites replay, overlap, and renewal results. The coordinator owns the cut under ruling 49. Confirm scoped admission and coordinate the sole hub sweep owner with the PROJ-2 relocation selector during rehearsal."
+    }
+  ]
+}

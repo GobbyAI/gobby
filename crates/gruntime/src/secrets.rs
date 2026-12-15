@@ -141,20 +141,22 @@ impl SecretStore {
         self.envelope().await.map(|_| ())
     }
 
-    /// Loads the key material of a hub that has some, and writes nothing.
-    pub(crate) async fn preload(&self) -> Result<(), SecretError> {
+    /// Loads the key material of a hub that has some, and writes nothing. Says whether the
+    /// store now holds key material, so a caller that must create none can tell.
+    pub(crate) async fn preload(&self) -> Result<bool, SecretError> {
         if self.envelope.initialized() {
-            return Ok(());
+            return Ok(true);
         }
         let material = self
             .pool
             .transaction(None, async |tx| key_material(tx).await)
             .await?;
-        if let Some(material) = material {
-            let load = || async { self.unwrap_envelope(&material).await.map(Arc::new) };
-            self.envelope.get_or_try_init(load).await?;
-        }
-        Ok(())
+        let Some(material) = material else {
+            return Ok(false);
+        };
+        let load = || async { self.unwrap_envelope(&material).await.map(Arc::new) };
+        self.envelope.get_or_try_init(load).await?;
+        Ok(true)
     }
 
     pub async fn secret(&self, name: &str) -> Result<Option<String>, SecretError> {
