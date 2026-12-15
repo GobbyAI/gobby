@@ -27,16 +27,53 @@ pub(super) fn authorship_refusal(
     waived: bool,
     declarations: &[AuthorshipDeclaration<'_>],
 ) -> Option<String> {
-    // Test-only stub until the refusal lands.
-    let _ = (kind, session_id, history, candidate, waived);
+    if waived {
+        return None;
+    }
+    let maker = |record: &Value, declaration: &AuthorshipDeclaration<'_>| {
+        declaration
+            .maker_kinds
+            .iter()
+            .any(|made| record["kind"] == made.as_str())
+    };
     for declaration in declarations {
-        let _ = (
-            declaration.rule,
-            declaration.implementation_kind,
-            declaration.maker_kinds,
-        );
+        let implementation = declaration.implementation_kind;
+        if kind == implementation {
+            let reviewed = history.iter().any(|record| {
+                record["session_id"] == session_id
+                    && !maker(record, declaration)
+                    && (candidate.is_none()
+                        || record_candidate(record).is_none_or(|named| Some(named) == candidate))
+            });
+            if reviewed {
+                return Some(format!(
+                    "{} rule: this session already recorded review on this task, so it cannot \
+                     record '{kind}'. Route the implementation to a seat that did not review it.",
+                    declaration.rule
+                ));
+            }
+            continue;
+        }
+        if declaration.maker_kinds.iter().any(|made| made == kind) {
+            continue;
+        }
+        let implemented = history
+            .iter()
+            .any(|record| record["session_id"] == session_id && record["kind"] == implementation);
+        if implemented {
+            return Some(format!(
+                "{} rule: this session recorded '{implementation}' on this task, so it cannot \
+                 record review '{kind}'. Route the review to an independent seat.",
+                declaration.rule
+            ));
+        }
     }
     None
+}
+
+/// A record's candidate is its reference value, whatever the scheme.
+fn record_candidate(record: &Value) -> Option<&str> {
+    record["reference"]["value"].as_str()
 }
 
 /// Refuse a correction that names no earlier record of the same kind, another author's
@@ -47,8 +84,22 @@ pub(super) fn supersession_refusal(
     session_id: &str,
     history: &[Value],
 ) -> Option<&'static str> {
-    // Test-only stub until the refusal lands.
-    let _ = (supersedes_id, kind, session_id, history);
+    let target = supersedes_id?;
+    let Some(previous) = history
+        .iter()
+        .find(|record| record["id"] == target && record["kind"] == kind)
+    else {
+        return Some("correction must name the same task and attestation kind");
+    };
+    if previous["session_id"] != session_id {
+        return Some("only the original author may correct an attestation");
+    }
+    if history
+        .iter()
+        .any(|record| record["supersedes_id"] == target)
+    {
+        return Some("attestation was already superseded");
+    }
     None
 }
 

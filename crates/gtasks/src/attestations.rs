@@ -84,6 +84,7 @@ struct Author<'a> {
 enum AppendError {
     MissingTask,
     DifferentEvidence,
+    Refused(String),
     History(crate::detail::ReadError),
     Database(tokio_postgres::Error),
 }
@@ -95,6 +96,7 @@ impl std::fmt::Display for AppendError {
             Self::DifferentEvidence => {
                 formatter.write_str("idempotency key already names different evidence")
             }
+            Self::Refused(text) => formatter.write_str(text),
             Self::History(error) => error.fmt(formatter),
             Self::Database(error) => error.fmt(formatter),
         }
@@ -104,7 +106,7 @@ impl std::fmt::Display for AppendError {
 impl std::error::Error for AppendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::MissingTask | Self::DifferentEvidence => None,
+            Self::MissingTask | Self::DifferentEvidence | Self::Refused(_) => None,
             Self::History(error) => Some(error),
             Self::Database(error) => Some(error),
         }
@@ -163,8 +165,6 @@ async fn append_attestation(
     recorded_at: DateTime<Utc>,
     admit: impl FnOnce(&[Value]) -> Result<(), String>,
 ) -> Result<(Value, bool), AppendError> {
-    // Test-only seam until admission lands.
-    let _ = admit;
     tx.query_opt("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE", &[&task_id])
         .await?
         .ok_or(AppendError::MissingTask)?;
@@ -189,6 +189,7 @@ async fn append_attestation(
             };
         }
     }
+    admit(&history).map_err(AppendError::Refused)?;
     let sequence = history
         .last()
         .and_then(|record| record["sequence"].as_i64())
