@@ -185,6 +185,45 @@ fn format_state(state: &AttentionState) -> Value {
     })
 }
 
+fn event_payload(event: &Value, run_id: Option<&str>) -> Value {
+    let mut payload = event.clone();
+    let fields = payload.as_object_mut().unwrap();
+    for key in [
+        "type",
+        "event",
+        "parent_session_id",
+        "timestamp",
+        "mode",
+        "provider",
+        "pid",
+    ] {
+        fields.remove(key);
+    }
+    if event["type"] == "agent_event" {
+        if fields.contains_key("state") {
+            fields.insert("run_id".into(), json!(run_id));
+        } else {
+            fields.remove("run_id");
+            fields.remove("session_id");
+        }
+    }
+    payload
+}
+
+fn expected_agent_event(mut payload: Value, event: &str, run_id: &str, seconds: u64) -> Value {
+    payload.as_object_mut().unwrap().extend([
+        ("type".into(), json!("agent_event")),
+        ("event".into(), json!(event)),
+        ("run_id".into(), json!(run_id)),
+        ("parent_session_id".into(), json!("")),
+        ("timestamp".into(), json!(wall_time(seconds).to_rfc3339())),
+        ("mode".into(), Value::Null),
+        ("provider".into(), Value::Null),
+        ("pid".into(), Value::Null),
+    ]);
+    payload
+}
+
 fn expected_state(
     recorded: &Value,
     current: &AttentionState,
@@ -440,7 +479,10 @@ async fn cursor_assigns_after_commit_and_never_on_failed_transaction() -> Result
     expected_fields.remove("updated_at");
     expected_fields.insert("epoch".into(), json!(cursor.epoch));
     expected_fields.insert("seq".into(), json!(cursor.seq));
-    assert_eq!(published.event, expected);
+    assert_eq!(
+        event_payload(&published.event, current.run_id.as_deref()),
+        expected
+    );
     Ok(())
 }
 
@@ -780,7 +822,7 @@ async fn metadata_vectors_match_python() -> Result<()> {
             let mut expected_event = call["args"][0].clone();
             expected_event["entry_id"] = json!(entry);
             expected_event["epoch"] = json!(epoch);
-            assert_eq!(published.event, expected_event);
+            assert_eq!(event_payload(&published.event, None), expected_event);
             assert!(published.committed.is_none(), "metadata stays in memory");
         }
     }
@@ -961,5 +1003,101 @@ async fn metadata_changes_take_cursor_seq() -> Result<()> {
     assert_eq!(final_snapshot.seq, 3);
     assert_eq!(final_snapshot.states, snapshot.states);
     assert!(final_snapshot.metadata.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn attention_event_envelope_uses_run_identity_and_entry_fallback() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let epoch = fixture.store.snapshot().await?.epoch;
+    for (seq, entry, run_id, session_id) in [
+        (1, "run:fixture-run", Some(RUN), Some(SESSION)),
+        (2, "session:fixture-session", None, Some(SESSION)),
+    ] {
+        let result = fixture
+            .store
+            .transition(AttentionTransition {
+                run_id,
+                session_id,
+                ..blocked(entry)
+            })
+            .await?;
+        let mut payload = format_state(&result.current.context("missing attention row")?);
+        payload.as_object_mut().unwrap().remove("updated_at");
+        payload["epoch"] = json!(epoch);
+        payload["seq"] = json!(seq);
+        let expected =
+            expected_agent_event(payload, "attention_changed", run_id.unwrap_or(entry), 0);
+        let frames = fixture.drain_events();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event, expected, "transition envelope for {entry}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn attention_event_enriches_only_with_current_metadata_for_its_entry() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "session:fixture-session";
+    fixture
+        .store
+        .set_metadata(entry, &json!("fixture chip"), &json!(2_000))
+        .await?;
+    fixture.drain_events();
+
+    fixture.advance(1);
+    fixture.store.transition(blocked(entry)).await?;
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].event.get("metadata"),
+        Some(&json!({"text": "fixture chip", "expires_at": wall_time(2).to_rfc3339()})),
+        "an attention frame carries its entry's live metadata"
+    );
+
+    fixture.store.transition(blocked("session:other")).await?;
+    fixture.advance(1);
+    fixture
+        .store
+        .transition(AttentionTransition {
+            fingerprint: Some("fixture-next-prompt"),
+            ..blocked(entry)
+        })
+        .await?;
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 2, "expiry emits no independent event");
+    assert!(events[0].event.get("metadata").is_none(), "different entry");
+    assert!(events[1].event.get("metadata").is_none(), "expired chip");
+    assert_eq!(events[1].event["seq"], 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_events_keep_the_entry_identity_and_explicit_clear() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let entry = "run:fixture-run";
+    let epoch = fixture.store.snapshot().await?.epoch;
+    fixture
+        .store
+        .set_metadata(entry, &json!("fixture chip"), &json!(5_000))
+        .await?;
+    fixture.advance(1);
+    assert!(fixture.store.clear_metadata(entry).await?);
+
+    let events = fixture.drain_events();
+    assert_eq!(events.len(), 2);
+    let chip = json!({"text": "fixture chip", "expires_at": wall_time(5).to_rfc3339()});
+    for (index, metadata) in [chip, Value::Null].into_iter().enumerate() {
+        let payload = json!({
+            "entry_id": entry, "epoch": epoch, "seq": index + 1,
+            "session_id": null, "metadata": metadata,
+        });
+        assert_eq!(
+            events[index].event,
+            expected_agent_event(payload, "attention_metadata_changed", entry, index as u64),
+            "metadata event at sequence {}",
+            index + 1
+        );
+    }
     Ok(())
 }
