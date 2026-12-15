@@ -1,0 +1,1989 @@
+{
+  "cases": [
+    {
+      "admission": "admitted",
+      "case_id": "closure_project_policy_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "1867ce8cf5c51c930d2ff3833ae78be126d2c675256fffb304a12d4d2dbb3d91"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "1867ce8cf5c51c930d2ff3833ae78be126d2c675256fffb304a12d4d2dbb3d91"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "1867ce8cf5c51c930d2ff3833ae78be126d2c675256fffb304a12d4d2dbb3d91"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_project_policy_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-project_policy"
+            ],
+            "inputs_sha256": "8c90d5ebfc11bb62f1bea4053808121a2bc00e662e28e14b502b5fb948d22a5e"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_project_policy_available_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "18d7f681c2a8dbebf56a1c42d74a51ca435e00ff49cc7ecf5f7dbf857a975730"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "18d7f681c2a8dbebf56a1c42d74a51ca435e00ff49cc7ecf5f7dbf857a975730"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "18d7f681c2a8dbebf56a1c42d74a51ca435e00ff49cc7ecf5f7dbf857a975730"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_project_policy_available_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-project_policy_available"
+            ],
+            "inputs_sha256": "268c74eecbfdf422f6404cc6f7a22d5c8d643e8b527c159c299deef579cceb6d"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_default_fallback_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-children"
+            ],
+            "inputs_sha256": "0f8fea4b23da1e0ea3698944db2a69d86a91db27c25973e18d9321443ffc81d4"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_when_exception_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "Invalid closure rule synthetic-raises-when: Invalid expression: Subscript access failed: 'missing_key'"
+            ],
+            "inputs_sha256": "7b119c2c0bbf950953f2260ca88dc1177430373dfdecf917753f9ce0eb30d2b9"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_block_effect_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-block_effect"
+            ],
+            "inputs_sha256": "43a10e294589d13bfc3ff907937d8a603ae75ab194345792fab02f2ebff844f6"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_block_effect_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "75f35b3d3a637cafbe70465d05ebdb7948db32ca8a0471c33226e6842b7fa1c9"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "75f35b3d3a637cafbe70465d05ebdb7948db32ca8a0471c33226e6842b7fa1c9"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "75f35b3d3a637cafbe70465d05ebdb7948db32ca8a0471c33226e6842b7fa1c9"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_children_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-children"
+            ],
+            "inputs_sha256": "94a477e5018d35aa077635df55dab3865ac0aac52677a0d350bac7b1369c20b1"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_children_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "c1ff6e7df6c9bcbdf74113fe082d22aa8e39f2d35c06dc0b83b091cd1f781042"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "c1ff6e7df6c9bcbdf74113fe082d22aa8e39f2d35c06dc0b83b091cd1f781042"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "c1ff6e7df6c9bcbdf74113fe082d22aa8e39f2d35c06dc0b83b091cd1f781042"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_repository_available_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-repository_available"
+            ],
+            "inputs_sha256": "f89e24e1115d331d6fdf5be33ffd263ad19fdffd41a00a80df7820ab398409bd"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_repository_available_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "a3da9f198cc83bc1424e3c6f705c6f2af80755ba077ca46c6717697a2ba4a8d5"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "a3da9f198cc83bc1424e3c6f705c6f2af80755ba077ca46c6717697a2ba4a8d5"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "a3da9f198cc83bc1424e3c6f705c6f2af80755ba077ca46c6717697a2ba4a8d5"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_nodefault_sessionless_close",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "d82c7c22bd2618358f9ea902dde7c8f04f89f74958eea083844734f9c472be8c"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_integration_branch_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-integration_branch"
+            ],
+            "inputs_sha256": "4c33de0f6dad921c1331db415bdc76bd64c702ff283150b2956523ecb46d1de4"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_integration_branch_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "5ea24070aae5fbc23d67011d0deaaf50b5513565573bf45383cb015d6ef4d154"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_integration_base_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-integration_base"
+            ],
+            "inputs_sha256": "199e6c2ce6cb6da0ec96957e9cfb16b9a9aaba59537d473f566f6915b07926ae"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_integration_base_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "c04b111b34975725ab634d8a73e36e567edf8a22bea6f0d4c28169f6b14860fb"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_contains_integration_base_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-candidate_contains_integration_base"
+            ],
+            "inputs_sha256": "23147a97f3f60ef87d706ffd41ff2a2eb648411ca8bac6fb08701ed5de5fe3a8"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_contains_integration_base_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "5e02a2a6d1825446bbb741aa5ffdd0117eaa402281bdbf6ebee255406b929410"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_integration_path_grant_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-integration_path_grant"
+            ],
+            "inputs_sha256": "e9d97ed6a4ca2b70c944501ba494005d17cb4e8a196de9512f70be903267c15d"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_integration_path_grant_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "d47409aa3251a8e9071c3001f6a289ee975c508308f93e1bfef62c06a53079a5"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_land_candidate_paths_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-land_candidate_paths"
+            ],
+            "inputs_sha256": "18186b21f3d2f98c3024e769a5be560e2cb3e83187667d364e51ee56811bb5d0"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_land_candidate_paths_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "6f9ea0ba985f4d4428c1b2a25752290c60522f171714ba186ebc9d3016cf63e7"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_closure_intent_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-closure_intent"
+            ],
+            "inputs_sha256": "d00bf10a8b9c2fe8a510ab3d014cc20562749a31c7ac1e96877930f8153eb0d4"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_closure_intent_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "63e1f09e8ad8d9132833dc6256bce20ba96ff52bc47a2ccc969a5f4caf630a88"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "63e1f09e8ad8d9132833dc6256bce20ba96ff52bc47a2ccc969a5f4caf630a88"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "63e1f09e8ad8d9132833dc6256bce20ba96ff52bc47a2ccc969a5f4caf630a88"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_superseded_by_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-superseded_by"
+            ],
+            "inputs_sha256": "2d1cb1388394da53e891a54c3878e93dfcc23ffcebc1b5a534dad1ecc0cda664"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_superseded_by_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "aebc8706eedaf94c0e5debd96bbf0b7125d7b633b346cdbe6d33114c171efc24"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "aebc8706eedaf94c0e5debd96bbf0b7125d7b633b346cdbe6d33114c171efc24"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "aebc8706eedaf94c0e5debd96bbf0b7125d7b633b346cdbe6d33114c171efc24"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_children_closed_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-children_closed"
+            ],
+            "inputs_sha256": "e24fc2f5d9f85b883f3fe75ff4ebc9d312cf6903d6ca8b33a38cb34d75d828a8"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_children_closed_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "87a3adbb98bb37cbaacf3e461d4c2f4e13f887fb2e8f17ff59d46dec98a0c775"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "87a3adbb98bb37cbaacf3e461d4c2f4e13f887fb2e8f17ff59d46dec98a0c775"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "87a3adbb98bb37cbaacf3e461d4c2f4e13f887fb2e8f17ff59d46dec98a0c775"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_descendants_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-descendants"
+            ],
+            "inputs_sha256": "405ad9cdfe79bd38b5a5f48da354f07faa895ed14d6ea720893476fea9243c90"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_descendants_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "ed22918c0b6593326c9e201d87b613a61bc137089acdbec72a0adf3c76fa1b82"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "ed22918c0b6593326c9e201d87b613a61bc137089acdbec72a0adf3c76fa1b82"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "ed22918c0b6593326c9e201d87b613a61bc137089acdbec72a0adf3c76fa1b82"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_descendants_closed_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-descendants_closed"
+            ],
+            "inputs_sha256": "bfb1ce87742e5cffbb635a04048db978cbf21936ff86ebec6c1ae9f6bf0cf873"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_descendants_closed_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "21981a9b49e42d9977f6c0f91a9a7967e63f7d82c7667354c05a60e1c5d2f154"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "21981a9b49e42d9977f6c0f91a9a7967e63f7d82c7667354c05a60e1c5d2f154"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "21981a9b49e42d9977f6c0f91a9a7967e63f7d82c7667354c05a60e1c5d2f154"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_subtree_revision_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-subtree_revision"
+            ],
+            "inputs_sha256": "702cba10a9902a6832cf4bc159c26d50b480022f6dbfc32f63aa682cbcce9683"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_subtree_revision_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "eb368e75a05c256ecfa0fb945a724216d82dbee578a6f9678acb891c2c7cf1ea"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "eb368e75a05c256ecfa0fb945a724216d82dbee578a6f9678acb891c2c7cf1ea"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "eb368e75a05c256ecfa0fb945a724216d82dbee578a6f9678acb891c2c7cf1ea"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_claimants_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-claimants"
+            ],
+            "inputs_sha256": "d660e583f3a890c2cb43b2f203275987bb62ed74509caff1ef0a245f9b7c0a52"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_claimants_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "22b6e1f6d497c50dd2ea5dee1df2ed9eaff6183dc33257966fd12e8f4c1a37a6"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "22b6e1f6d497c50dd2ea5dee1df2ed9eaff6183dc33257966fd12e8f4c1a37a6"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "22b6e1f6d497c50dd2ea5dee1df2ed9eaff6183dc33257966fd12e8f4c1a37a6"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_landing_receipts_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-landing_receipts"
+            ],
+            "inputs_sha256": "6180f0f1577af0a960df4d78c5958e4abd11ff3be65a115d83196dfd90a2652f"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_landing_receipts_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "4c93577d0aa75f15af8dd4dd74122a7dd73b7d9884458441423035e403d8b9f7"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "4c93577d0aa75f15af8dd4dd74122a7dd73b7d9884458441423035e403d8b9f7"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "4c93577d0aa75f15af8dd4dd74122a7dd73b7d9884458441423035e403d8b9f7"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_commit_shas_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-commit_shas"
+            ],
+            "inputs_sha256": "41507a5188dab5966564ab9b9c1f26ffd174d6a10a8f9013585a391bf6e98b55"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_commit_shas_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "dbeaecf0e3d4a4317be6289cd86dda357f611da4e8cb354e799c09f4f53c742e"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "dbeaecf0e3d4a4317be6289cd86dda357f611da4e8cb354e799c09f4f53c742e"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "dbeaecf0e3d4a4317be6289cd86dda357f611da4e8cb354e799c09f4f53c742e"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_commit_sha_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-candidate_commit_sha"
+            ],
+            "inputs_sha256": "3a38bad55af39c1584f61045ae9b09f0507ba4f1fc42ca0558fa540fa53ddbab"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_commit_sha_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "a40065f685b2f341a81c253d131a2c60815d3ea8213d32fc463741797aa6bf3c"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "a40065f685b2f341a81c253d131a2c60815d3ea8213d32fc463741797aa6bf3c"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "a40065f685b2f341a81c253d131a2c60815d3ea8213d32fc463741797aa6bf3c"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_covers_linked_commits_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-candidate_covers_linked_commits"
+            ],
+            "inputs_sha256": "4c9fe03ed8a589dab1f22ff209e23a8e1e75b1f0d9252a1b58d4c7f9da9254c5"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_covers_linked_commits_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "e901846a4e8fa145fa8408ae0e184cfc1cd55b6bfde00ec2184930c9c5516b8a"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "e901846a4e8fa145fa8408ae0e184cfc1cd55b6bfde00ec2184930c9c5516b8a"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "e901846a4e8fa145fa8408ae0e184cfc1cd55b6bfde00ec2184930c9c5516b8a"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_attribution_complete_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-attribution_complete"
+            ],
+            "inputs_sha256": "d3a1a93a94cb637fb14e71ee473b3b1bd5caa4a7f717841b3c9f4c704d3acc3e"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_attribution_complete_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "46b32d275c24f8fd058d5a3d886b1fd1bb9197c05acad6575f650e6b970568f8"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "46b32d275c24f8fd058d5a3d886b1fd1bb9197c05acad6575f650e6b970568f8"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "46b32d275c24f8fd058d5a3d886b1fd1bb9197c05acad6575f650e6b970568f8"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_task_files_clean_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-task_files_clean"
+            ],
+            "inputs_sha256": "5b1fe42f8856fbab6ae5ed3af6a87149bed8bb0961984dcb7462520a4ab06842"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_task_files_clean_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "5ec6af6cb16fb277d29917871aeb56dfdf290656535181928849ca39f542a98c"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "5ec6af6cb16fb277d29917871aeb56dfdf290656535181928849ca39f542a98c"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "5ec6af6cb16fb277d29917871aeb56dfdf290656535181928849ca39f542a98c"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_dirty_checkouts_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-dirty_checkouts"
+            ],
+            "inputs_sha256": "bdaf5901fd55f8ed658d554b48cb0444b29324562663963b6afc447237f04442"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_dirty_checkouts_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "b78aef7eef8388f971d141da41ae379bbb60b9f02b4bfe7fc8db3bfd998304be"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "b78aef7eef8388f971d141da41ae379bbb60b9f02b4bfe7fc8db3bfd998304be"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "b78aef7eef8388f971d141da41ae379bbb60b9f02b4bfe7fc8db3bfd998304be"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_unavailable_checkouts_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-unavailable_checkouts"
+            ],
+            "inputs_sha256": "8fc32c3e65d53b5cca1ec5ae34f668fd6eb7ddb710300d3ee49ead2ba5040401"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_unavailable_checkouts_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "aae5196c8cd5d02c1c923787e27979c7526d5dfaa1c375b0ae0468cb067edb85"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "aae5196c8cd5d02c1c923787e27979c7526d5dfaa1c375b0ae0468cb067edb85"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "aae5196c8cd5d02c1c923787e27979c7526d5dfaa1c375b0ae0468cb067edb85"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_integration_ancestry_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-integration_ancestry"
+            ],
+            "inputs_sha256": "d1180fbd9fcd148a09ce48e7be99cfbcd3e5ad6a82dd3e210c2f199fc631f611"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_integration_ancestry_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "f7b478f1cf761ebbfff0d432ee9647336276197adecdcf5fd2c4ad0ab5a5de8d"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "f7b478f1cf761ebbfff0d432ee9647336276197adecdcf5fd2c4ad0ab5a5de8d"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "f7b478f1cf761ebbfff0d432ee9647336276197adecdcf5fd2c4ad0ab5a5de8d"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_paths_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-candidate_paths"
+            ],
+            "inputs_sha256": "c4a7bf760c50728d7c5250174404d83da67e48925dd58548bcfb50954d84842d"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_paths_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "cc32cbca887e0f57ee5dc51cd1ec36366b37552bd0849f36a146ff65ce345689"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "cc32cbca887e0f57ee5dc51cd1ec36366b37552bd0849f36a146ff65ce345689"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "cc32cbca887e0f57ee5dc51cd1ec36366b37552bd0849f36a146ff65ce345689"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_paths_available_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-paths_available"
+            ],
+            "inputs_sha256": "e78533378abfcc2c2ed6791dd63726ada2a1b46214be2f6605997c277bf6b769"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_candidate_paths_available_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "f6c1155a80b42b2164ca2ccbb677a47a8d4ecba48c08d757fbb4829f35161db7"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "f6c1155a80b42b2164ca2ccbb677a47a8d4ecba48c08d757fbb4829f35161db7"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "f6c1155a80b42b2164ca2ccbb677a47a8d4ecba48c08d757fbb4829f35161db7"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_event_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-root_event"
+            ],
+            "inputs_sha256": "8834bdc176f6230ed26d4f3de03221b7dbee28b8b65374d85b16092580b70203"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_event_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "fa56b04015301af80975dbe186ee46cb73fb6a184bf5f57284125b17e39413c9"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "fa56b04015301af80975dbe186ee46cb73fb6a184bf5f57284125b17e39413c9"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "fa56b04015301af80975dbe186ee46cb73fb6a184bf5f57284125b17e39413c9"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_task_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-root_task"
+            ],
+            "inputs_sha256": "02e213cdc4a5b911f4649a0bba88f3551e4dc63f61e97bc4a2c94a063c27fae3"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_task_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "eea8d3ede9383ec8ceb6bc35bba7349f06ad755963b8982706444c5b1149516b"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "eea8d3ede9383ec8ceb6bc35bba7349f06ad755963b8982706444c5b1149516b"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "eea8d3ede9383ec8ceb6bc35bba7349f06ad755963b8982706444c5b1149516b"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_reason_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-root_reason"
+            ],
+            "inputs_sha256": "33842b1cda87d6b418b54ca30d5e356109e4c75dec1b6ada4d4be5b2b42a5317"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_reason_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "6b0feabfe84c8631418290f994ceec26dcfee8c4ecc236d3cf64d45305e1231f"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "6b0feabfe84c8631418290f994ceec26dcfee8c4ecc236d3cf64d45305e1231f"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "6b0feabfe84c8631418290f994ceec26dcfee8c4ecc236d3cf64d45305e1231f"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_caller_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-root_caller"
+            ],
+            "inputs_sha256": "a69d51cfb8980a2bd1a26a6c3fd2ce7323ee98f9b91b46711fe9800b17bf5283"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_caller_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "fd719b0472b5810f39e7badd839422711faaadc57511107ec4fbdc07368ef5e8"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "fd719b0472b5810f39e7badd839422711faaadc57511107ec4fbdc07368ef5e8"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "fd719b0472b5810f39e7badd839422711faaadc57511107ec4fbdc07368ef5e8"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_attestations_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-root_attestations"
+            ],
+            "inputs_sha256": "ccd64dd58ea9447a36bb5fa17b9ba9d475dcd16ee7650389fb84f09abc74df4a"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_attestations_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "90b19f4ab2b2601112712f900d23c6a9f50dc6e48510d3572d8bfb4beea773fa"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "90b19f4ab2b2601112712f900d23c6a9f50dc6e48510d3572d8bfb4beea773fa"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "90b19f4ab2b2601112712f900d23c6a9f50dc6e48510d3572d8bfb4beea773fa"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_all_attestations_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-root_all_attestations"
+            ],
+            "inputs_sha256": "80ef6346a9d0f3637d8ca2c1158ef6f0d973e43b70f56c218e93ab88f2236b0a"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_root_all_attestations_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "ae8f4243cef8c50e77682796bf9ab028f45329fec1799ca0d2827886f55bea96"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "ae8f4243cef8c50e77682796bf9ab028f45329fec1799ca0d2827886f55bea96"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "ae8f4243cef8c50e77682796bf9ab028f45329fec1799ca0d2827886f55bea96"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_latest_attestation_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_latest"
+            ],
+            "inputs_sha256": "9f519b270a27c1afad8179dee20fcbb1eb36f2d4286e3add2f374fdde7cb3905"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_latest_attestation_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "df7a32a9082331fe41c3ad896b1907bb8135898859f3d9dcf0e42f4c16bb0d87"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "df7a32a9082331fe41c3ad896b1907bb8135898859f3d9dcf0e42f4c16bb0d87"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "df7a32a9082331fe41c3ad896b1907bb8135898859f3d9dcf0e42f4c16bb0d87"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_timestamp_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_timestamp"
+            ],
+            "inputs_sha256": "09145539ffa36a71d02f5a5688401f577a396bc851dcc8cbcd04ead9590917a2"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_timestamp_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "1c000da1ec8d86610102960c3077b43d783e49a6829b6ab227c72748e6a77d5d"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "1c000da1ec8d86610102960c3077b43d783e49a6829b6ab227c72748e6a77d5d"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "1c000da1ec8d86610102960c3077b43d783e49a6829b6ab227c72748e6a77d5d"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_bool_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_bool"
+            ],
+            "inputs_sha256": "88e17632f1499c7849f47c74f4d1b6c734540c24aa3d88377c05e466b30541a5"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_bool_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "fc2bb42423a910ad15fcc7091da0bb867319d33ef7dcde1eb1cc1636087a67fc"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "fc2bb42423a910ad15fcc7091da0bb867319d33ef7dcde1eb1cc1636087a67fc"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "fc2bb42423a910ad15fcc7091da0bb867319d33ef7dcde1eb1cc1636087a67fc"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_int_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_int"
+            ],
+            "inputs_sha256": "3d8d4b43c919404c17f8f36c1b63c3040af4a8c930760fb85dc61a54cd2db8cd"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_int_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "4113661e9597c8a9966d1e16341f7897f9c20dc58292e2560adf018c987ec7cb"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "4113661e9597c8a9966d1e16341f7897f9c20dc58292e2560adf018c987ec7cb"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "4113661e9597c8a9966d1e16341f7897f9c20dc58292e2560adf018c987ec7cb"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_str_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_str"
+            ],
+            "inputs_sha256": "0702fd11e90ad8b07385a3e36b99dc5c9bea43d910dd16f63914722c8c14f877"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_str_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "dcec00600e48cee868024fd664e409bc8b4435079e0dad19041a15b03b7b8f24"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "dcec00600e48cee868024fd664e409bc8b4435079e0dad19041a15b03b7b8f24"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "dcec00600e48cee868024fd664e409bc8b4435079e0dad19041a15b03b7b8f24"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_any_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_any"
+            ],
+            "inputs_sha256": "a85ac4e83bbf2233de41f60cb9234f078aae9fc17368fc92ec5093e310c64cd5"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_any_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "3cda54e02e61f8971c43871739561444c608122aaa254681db0de20878d9a935"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "3cda54e02e61f8971c43871739561444c608122aaa254681db0de20878d9a935"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "3cda54e02e61f8971c43871739561444c608122aaa254681db0de20878d9a935"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_all_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_all"
+            ],
+            "inputs_sha256": "b03359d139e30077613393410de9dce9ab3016f9611f73e0435d5edb151c20ec"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_all_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "3dddda1d21552094e597b0708b980d751e1caa7595a9f04e471917bf1711acc7"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "3dddda1d21552094e597b0708b980d751e1caa7595a9f04e471917bf1711acc7"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "3dddda1d21552094e597b0708b980d751e1caa7595a9f04e471917bf1711acc7"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_len_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_len"
+            ],
+            "inputs_sha256": "430fe830962ae4c2e7a5973858f9dbaa2003d4b579f7cd3051e46601cd8b5e76"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_len_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "1fef09a8be5bfae325a21a2b327472c933a13c0bc9abc2a6167c695511928983"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "1fef09a8be5bfae325a21a2b327472c933a13c0bc9abc2a6167c695511928983"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "1fef09a8be5bfae325a21a2b327472c933a13c0bc9abc2a6167c695511928983"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_paths_match_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_paths_match"
+            ],
+            "inputs_sha256": "83f9b97217c7d5a15f31e3d68718bebaf8ca60555f9b4ff5b5d0c82e4b8e5387"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_paths_match_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "600c138a740a04d3e853a0fbf8fc726117bc65717e0f1c9e41443b9476ab27d5"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "600c138a740a04d3e853a0fbf8fc726117bc65717e0f1c9e41443b9476ab27d5"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "600c138a740a04d3e853a0fbf8fc726117bc65717e0f1c9e41443b9476ab27d5"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_holds_capability_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": false,
+            "blockers": [
+              "synthetic-closure-helper_holds_capability"
+            ],
+            "inputs_sha256": "162644b26751546c01628b4f4cc90cf3cf5154bcb8772a24e619ca3bc29248f4"
+          }
+        ],
+        "index": 0
+      }
+    },
+    {
+      "admission": "admitted",
+      "case_id": "closure_helper_holds_capability_allowed",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 3,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "076038990bde58677e33815f1ac60a8dcb1a509e20a831a12ee9dd75a3a1e339"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "076038990bde58677e33815f1ac60a8dcb1a509e20a831a12ee9dd75a3a1e339"
+          },
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "076038990bde58677e33815f1ac60a8dcb1a509e20a831a12ee9dd75a3a1e339"
+          }
+        ],
+        "index": 2
+      }
+    },
+    {
+      "admission": "post_policy",
+      "case_id": "closure_close_state_changed_blocked",
+      "selection": {
+        "basis": "last evaluation of the replayed request",
+        "count": 1,
+        "evaluations": [
+          {
+            "allowed": true,
+            "blockers": [],
+            "inputs_sha256": "2298f9e772ed0521e3602e10f56bb256b1b3effda947102eec55882187feb986"
+          }
+        ],
+        "index": 0
+      }
+    }
+  ],
+  "derived": [
+    {
+      "admitted": false,
+      "case_id": "derived_closure_multi_blocker_non_ascii_float",
+      "covers": [
+        "multiple blockers",
+        "non-ASCII text",
+        "non-integer numbers"
+      ],
+      "derived_from": "closure_block_effect_blocked",
+      "inputs_sha256": "cc95aa2f232d3b5db5645a52163ca18dab3e57df5397f6d29adb9a97382add33"
+    }
+  ],
+  "excluded": [
+    "closure_task_not_found_blocked",
+    "closure_no_session_context_blocked",
+    "closure_invalid_session_blocked",
+    "closure_task_close_scope_forbidden_blocked",
+    "closure_task_protected_blocked"
+  ],
+  "families": [
+    "closure",
+    "closure_nodefault"
+  ],
+  "producer": {
+    "commit": "11e423ce757acbf3aaa61e46d2d3456a7d29b5aa",
+    "src_tree": "c2b599eb02667eeb83e6bf19f964479832003ea7"
+  },
+  "unrecorded_exclusions": [
+    "task_protection_policy_unavailable"
+  ]
+}
