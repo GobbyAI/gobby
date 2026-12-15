@@ -211,8 +211,8 @@ fn expected_requests(recording: &Value) -> Vec<RecordedRequest> {
         .as_array()
         .expect("recorded side effects")
         .iter()
-        .map(|effect| {
-            let request = &effect["recorded"][0];
+        .flat_map(|effect| effect["recorded"].as_array().expect("recorded requests"))
+        .map(|request| {
             (
                 request["fake"]
                     .as_str()
@@ -352,5 +352,48 @@ async fn decision_all_failed_matches_recorded_contract() {
     assert_eq!(
         result, recording["response"],
         "an all-failed call reports the first question's failure at the top level"
+    );
+}
+
+#[tokio::test]
+async fn decision_request_limits_match_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_request_limits.json"
+    ))
+    .expect("v3 request-limits recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_utf8_byte_limit_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_utf8_byte_limit.json"
+    ))
+    .expect("v3 UTF-8 byte-limit recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_truncation_matches_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_truncation.json"
+    ))
+    .expect("v3 truncation recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(result, recording["response"]);
+}
+
+#[tokio::test]
+async fn decision_invalid_answers_match_recorded_contract() {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/catalog_ai_decisions_invalid_answers.json"
+    ))
+    .expect("v3 invalid-answers recording");
+    let result = replay_tool(&recording, &["selection"]).await;
+    assert_eq!(
+        result, recording["response"],
+        "report the specific validation failure for the invalid answer"
     );
 }
