@@ -9,6 +9,8 @@ use tokio::sync::{mpsc, Mutex};
 
 use super::activity::InputEffect;
 use super::backpressure;
+#[cfg(all(unix, feature = "vt-engine"))]
+use super::handover::CarriedEvents;
 use crate::protocol::EVENT_QUEUE_ENTRIES;
 
 struct EventSubscriber {
@@ -26,10 +28,82 @@ struct EventState {
 
 /// Last possible composer change per terminal, independent of viewer traffic
 /// evicting the event ring. Only cursors at or above `floor` have full coverage.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ComposerChanges {
     floor: u64,
     last: BTreeMap<String, u64>,
+}
+
+#[cfg(all(unix, feature = "vt-engine"))]
+impl ComposerChanges {
+    // A missing key in an otherwise valid map would certify an evicted write
+    // as unchanged. Bind the complete map to this particular replay snapshot.
+    fn checksum(&self, epoch: &str, generation: u64, events: &CarriedEvents) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        let mut digest = Sha256::new();
+        serde_json::to_writer(
+            &mut digest,
+            &(epoch, generation, events.cursor, &events.ring, self),
+        )
+        .ok()?;
+        Some(format!("{:x}", digest.finalize()))
+    }
+
+    fn restored(epoch: &str, generation: u64, events: &mut CarriedEvents) -> Option<Self> {
+        if epoch.is_empty() || generation == 0 || events.ring.len() > EVENT_QUEUE_ENTRIES {
+            return None;
+        }
+        let start = events.cursor.checked_sub(events.ring.len() as u64)?;
+        for (seq, event) in (start..events.cursor).zip(&events.ring) {
+            if event["epoch"] != epoch || event["seq"].as_u64() != Some(seq + 1) {
+                return None;
+            }
+        }
+        if let Some(mut checkpoint) = events.composer_history.take() {
+            let changes: Self =
+                serde_json::from_value(checkpoint.get_mut("changes")?.take()).ok()?;
+            if changes.floor > events.cursor
+                || changes.last.len() > EVENT_QUEUE_ENTRIES
+                || changes.last.iter().any(|(id, seq)| {
+                    id.is_empty() || id.len() > 256 || *seq == 0 || *seq > events.cursor
+                })
+                || checkpoint.get("checksum")?.as_str()?
+                    != changes.checksum(epoch, generation, events)?
+            {
+                return None;
+            }
+            return Some(changes);
+        }
+
+        // The first journaling host carried only its ring. A host-issued write
+        // from the outgoing image proves journaling from that event onward.
+        // Older images could write without advancing the cursor. An inherited
+        // write from another generation cannot establish this boundary.
+        let prefix = format!("{epoch}:{}:", generation - 1);
+        let anchor = events.ring.iter().position(|event| {
+            event["event"] == "control_write"
+                && event["connection_id"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix(&prefix))
+                    .is_some_and(|id| id.parse::<u64>().is_ok_and(|n| n.to_string() == id))
+                && event["terminal_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty() && id.len() <= 256)
+                && event["host_terminal_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+        })?;
+        let mut changes = Self {
+            floor: start + anchor as u64 + 1,
+            ..Self::default()
+        };
+        for event in &events.ring[anchor + 1..] {
+            changes.observe(event["seq"].as_u64()?, event);
+        }
+        Some(changes)
+    }
 }
 
 impl ComposerChanges {
@@ -143,9 +217,24 @@ impl HostEvents {
     pub fn restore(
         epoch: String,
         event_queue_bytes: usize,
-        cursor: u64,
-        ring: Vec<Value>,
+        generation: u64,
+        mut carried: CarriedEvents,
     ) -> std::io::Result<Self> {
+        let cursor = carried.cursor;
+        if cursor == u64::MAX {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "carried event cursor exhausted",
+            ));
+        }
+        let composers =
+            ComposerChanges::restored(&epoch, generation, &mut carried).unwrap_or_else(|| {
+                ComposerChanges {
+                    floor: cursor.saturating_add(1),
+                    ..ComposerChanges::default()
+                }
+            });
+        let ring = carried.ring;
         let mut entries = VecDeque::with_capacity(ring.len());
         let mut ring_bytes = 0;
         let mut previous = 0;
@@ -170,11 +259,7 @@ impl HostEvents {
                 ring: entries,
                 ring_bytes,
                 subscribers: Vec::new(),
-                // Handover carries the replay ring but no older change history.
-                composers: ComposerChanges {
-                    floor: cursor.saturating_add(1),
-                    ..ComposerChanges::default()
-                },
+                composers,
             })),
         })
     }
@@ -296,19 +381,25 @@ impl HostEvents {
         .await;
     }
 
-    /// The cursor and ring a host upgrade carries. Blocking: the capture
-    /// calls it on its own thread while holding `inner`.
+    /// Capture the cursor, replay ring and change history under one lock.
+    /// Capture calls this on its own thread while holding `inner`.
     #[cfg(all(unix, feature = "vt-engine"))]
-    pub fn carried(&self) -> super::handover::CarriedEvents {
+    pub fn carried(&self, generation: u64) -> CarriedEvents {
         let state = self.state.blocking_lock();
-        super::handover::CarriedEvents {
+        let mut carried = CarriedEvents {
             cursor: state.seq,
+            composer_history: None,
             ring: state
                 .ring
                 .iter()
                 .map(|(_, _, event)| event.clone())
                 .collect(),
-        }
+        };
+        carried.composer_history = state
+            .composers
+            .checksum(&self.epoch, generation, &carried)
+            .map(|checksum| json!({"checksum": checksum, "changes": state.composers}));
+        carried
     }
 
     #[cfg(any(feature = "vt-engine", test))]
