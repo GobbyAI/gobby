@@ -234,7 +234,10 @@ fn pending_gc_blocks_start_until_cleanup_removes_journal() {
 
         assert_eq!(
             coordinator.start(replacement.clone(), binding()).await,
-            Err(CoordinatorError::Active(gc.run_id.clone()))
+            Err(CoordinatorError::PersistedConflict {
+                run_id: gc.run_id.clone(),
+                phase: SwitchPhase::Gc,
+            })
         );
         assert_eq!(db.journal().await, Some(gc.clone()));
         assert_eq!(
@@ -282,7 +285,10 @@ fn leftover_aborted_journal_blocks_start_until_cleanup_removes_it() {
 
         assert_eq!(
             coordinator.start(replacement.clone(), binding()).await,
-            Err(CoordinatorError::Active(aborted.run_id.clone()))
+            Err(CoordinatorError::PersistedConflict {
+                run_id: aborted.run_id.clone(),
+                phase: SwitchPhase::Aborted,
+            })
         );
         assert_eq!(db.journal().await, Some(aborted.clone()));
         assert_eq!(

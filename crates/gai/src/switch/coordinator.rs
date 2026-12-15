@@ -28,6 +28,10 @@ pub struct SwitchOperationStatus {
 pub enum CoordinatorError {
     Unavailable,
     Active(String),
+    PersistedConflict {
+        run_id: String,
+        phase: SwitchPhase,
+    },
     /// Target resolution failed before any journal was written.
     Stage(StageError),
 }
@@ -146,7 +150,7 @@ impl EmbeddingSwitchCoordinator {
         }
         let (revision, previous) = self.read_journal().await?;
         let result = match previous {
-            Some(previous) => return Err(CoordinatorError::Active(previous.run_id)),
+            Some(previous) => return Err(persisted_conflict(previous)),
             None => {
                 self.writer()
                     .compare_and_set_switch_journal(revision, None, Some(&journal))
@@ -157,7 +161,7 @@ impl EmbeddingSwitchCoordinator {
             if matches!(error, EmbeddingSwitchError::SwitchJournalConflict)
                 && let (_, Some(winner)) = self.read_journal().await?
             {
-                return Err(CoordinatorError::Active(winner.run_id));
+                return Err(persisted_conflict(winner));
             }
             return Err(CoordinatorError::Unavailable);
         }
@@ -176,6 +180,9 @@ impl EmbeddingSwitchCoordinator {
         host: &dyn AiHost,
     ) -> Result<SwitchOperationStatus, CoordinatorError> {
         reject_running(self.active.lock().await.as_ref())?;
+        if let (_, Some(previous)) = self.read_journal().await? {
+            return Err(persisted_conflict(previous));
+        }
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let journal = resolve_target(request, &binding, host, Utc::now(), &suffix[..8])
             .await
@@ -348,6 +355,13 @@ fn reject_running(active: Option<&ActiveSwitch>) -> Result<(), CoordinatorError>
         return Err(CoordinatorError::Active(task.run_id.clone()));
     }
     Ok(())
+}
+
+fn persisted_conflict(journal: SwitchJournal) -> CoordinatorError {
+    CoordinatorError::PersistedConflict {
+        run_id: journal.run_id,
+        phase: journal.phase,
+    }
 }
 
 fn reply(run_id: Option<&str>, status: &str, message: impl Into<String>) -> SwitchOperationStatus {
