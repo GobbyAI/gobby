@@ -17,6 +17,11 @@ use gobby_terminals::{
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, mpsc};
 
+use super::{
+    ClaimMatch, ConfigEpoch, ContextHandles, Extensions, FamilyContext, READ_TYPES, RouteBackend,
+    TERMINAL_FAMILY, WORKSPACE_OP, routes,
+};
+
 const PROJECT: &str = "signed-project";
 const OTHER: &str = "foreign-project";
 
@@ -168,6 +173,54 @@ async fn next(frames: &mut mpsc::UnboundedReceiver<Value>) -> Value {
         .await
         .expect("fixture frame deadline")
         .expect("fixture socket is open")
+}
+
+#[tokio::test]
+async fn workspace_read_claims_dispatch_when_bound_and_proxy_when_unbound() {
+    let fixture = Arc::new(Fixture::default());
+    let mut extensions = Extensions::new();
+    extensions.insert(WorkspaceRead::new(fixture.clone()));
+    let context =
+        Arc::new(ContextHandles::new(None, ConfigEpoch::unpublished()).context(extensions));
+    let unbound = routes(
+        RouteBackend::Native,
+        Arc::new(FamilyContext::unconfigured()),
+    );
+    let proxy = routes(RouteBackend::Proxy, context.clone());
+    let compare = routes(RouteBackend::Compare, context.clone());
+    for table in [&unbound, &proxy, &compare] {
+        for kind in READ_TYPES {
+            assert!(matches!(
+                table.websocket().lookup(kind),
+                ClaimMatch::Unclaimed
+            ));
+        }
+    }
+
+    let bound = routes(RouteBackend::Native, context);
+    assert!(matches!(
+        bound.websocket().lookup(WORKSPACE_OP),
+        ClaimMatch::Unclaimed
+    ));
+    let (socket, mut frames) = fixture.connect(1, true);
+    for kind in READ_TYPES {
+        let ClaimMatch::Claimed(claim) = bound.websocket().lookup(kind) else {
+            panic!("bound Native terminal family must claim {kind}");
+        };
+        assert_eq!(claim.family, TERMINAL_FAMILY);
+        claim
+            .port
+            .handle(&socket, kind, request(kind, kind, Some("local")))
+            .await
+            .unwrap();
+        let reply = next(&mut frames).await;
+        assert_eq!(reply["type"], "workspace_snapshot");
+        assert_eq!(reply["request_id"], kind);
+        assert_eq!(reply["workspace"]["id"], "local");
+    }
+    assert_eq!(fixture.reads.lock().unwrap().len(), 2);
+    assert_eq!(fixture.broker.lock().unwrap().attempts, 1);
+    assert_eq!(fixture.subscriptions()[&socket.id].workspace_id, "local");
 }
 
 async fn assert_confined_read(kind: &str) {
