@@ -22,23 +22,28 @@ pub async fn turn_started_at(
     pool: &Pool,
     session_id: Uuid,
 ) -> Result<Option<DateTime<Utc>>, DomainError> {
-    let entry_id = format!("session:{session_id}");
-    let timestamp = pool
-        .read_snapshot::<_, TransactionError, _>(async |tx| {
-            let row = tx
-                .query_opt(
-                    "SELECT payload #> '{turn_lifecycle,started_at}'
-                     FROM attention_states WHERE entry_id = $1",
-                    &[&entry_id],
-                )
-                .await?;
-            match row {
-                Some(row) => Ok(row.try_get::<_, Option<Value>>(0)?),
-                None => Ok(None),
-            }
-        })
+    pool.read_snapshot(async |tx| turn_started_at_in(tx, session_id).await)
         .await
-        .map_err(DomainError::internal)?;
+        .map_err(DomainError::internal)
+}
+
+/// Read the exact session's stored turn start within the caller's snapshot.
+pub async fn turn_started_at_in(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, TransactionError> {
+    let entry_id = format!("session:{session_id}");
+    let Some(row) = tx
+        .query_opt(
+            "SELECT payload #> '{turn_lifecycle,started_at}'
+             FROM attention_states WHERE entry_id = $1",
+            &[&entry_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let timestamp: Option<Value> = row.try_get(0)?;
     Ok(timestamp
         .as_ref()
         .and_then(Value::as_str)
