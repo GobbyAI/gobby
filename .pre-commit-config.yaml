@@ -39,7 +39,8 @@ repos:
           (?x)^(
             \.gobby/plans/research/1\.0-ultracode-chunk-map-2026-11-03\.(md|json)|
             docs/port/map-v2\.(md|json)|
-            docs/port/record\.md
+            docs/port/record\.md|
+            crates/gruntime/tests/fixtures/config_validation_corpus\.json
           )$
       - id: check-merge-conflict
       - id: debug-statements
