@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::platform::OneShot;
 use super::run::{Capture, Captured, ChildError, Cleanup, StopLadder};
+use super::staged::LineTap;
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -35,17 +36,6 @@ pub(super) struct Streams {
     pub(super) stdin: Option<File>,
     pub(super) stdout: Output,
     pub(super) stderr: Output,
-}
-
-impl Streams {
-    /// Write `bytes` to the child's stdin on its own thread, then close it.
-    pub(super) fn feed(mut input: File, bytes: Vec<u8>) {
-        let _ = std::thread::Builder::new()
-            .name("child-stdin".into())
-            .spawn(move || {
-                let _ = input.write_all(&bytes);
-            });
-    }
 }
 
 /// The owned tree of a launched run. Until it is released or stopped, dropping it moves the
@@ -78,29 +68,31 @@ impl Duty {
         receiver
     }
 
-    /// Reap the exited leader without signalling its tree. With `await_eof` the tree is
-    /// confirmed when nothing of it remains; otherwise only the leader is.
-    pub(super) fn release(&mut self, await_eof: bool) -> (Option<ExitStatus>, Cleanup) {
+    /// Settle the exited leader and report its status. A `leader_only` return reaps the leader
+    /// and leaves its tree unsignalled. Otherwise the ladder stops whatever of the tree outlived
+    /// the leader, before the reap, so the leader still holds its group.
+    pub(super) async fn settle(&mut self, leader_only: bool) -> (Option<ExitStatus>, Cleanup) {
+        if !leader_only {
+            return self.halt().await;
+        }
         let Some(mut tree) = self.tree.take() else {
             return (None, Cleanup::Unconfirmed);
         };
-        let status = tree.reap();
-        let cleanup = if await_eof && tree.tree_gone() {
-            Cleanup::Confirmed
-        } else {
-            Cleanup::LeaderOnly
-        };
-        (status, cleanup)
+        (tree.reap(), Cleanup::LeaderOnly)
     }
 
     /// Run the ladder on its own thread. A dropped caller leaves that thread running.
     pub(super) async fn stop(&mut self) -> Cleanup {
+        self.halt().await.1
+    }
+
+    async fn halt(&mut self) -> (Option<ExitStatus>, Cleanup) {
         let Some(tree) = self.tree.take() else {
-            return Cleanup::Unconfirmed;
+            return (None, Cleanup::Unconfirmed);
         };
         let (sender, receiver) = oneshot::channel();
         dispose(tree, self.ladder, Some(sender));
-        receiver.await.unwrap_or(Cleanup::Unconfirmed)
+        receiver.await.unwrap_or((None, Cleanup::Unconfirmed))
     }
 }
 
@@ -112,9 +104,13 @@ impl Drop for Duty {
     }
 }
 
-/// Stop `tree` on a detached thread, report whether the budget confirmed it, and keep reaping
-/// after an overrun. If no thread can start, the caller's thread does the work.
-fn dispose(tree: OneShot, ladder: StopLadder, report: Option<oneshot::Sender<Cleanup>>) {
+/// What a stop reports: the leader's status once reaped, and whether the budget confirmed it.
+type Stopped = (Option<ExitStatus>, Cleanup);
+
+/// Stop `tree` on a detached thread, report the leader's status and whether the budget confirmed
+/// the stop, and keep reaping after an overrun. If no thread can start, the caller's thread does
+/// the work.
+fn dispose(tree: OneShot, ladder: StopLadder, report: Option<oneshot::Sender<Stopped>>) {
     let slot = Arc::new(Mutex::new(Some((tree, report))));
     let worker = Arc::clone(&slot);
     let started = std::thread::Builder::new()
@@ -125,7 +121,7 @@ fn dispose(tree: OneShot, ladder: StopLadder, report: Option<oneshot::Sender<Cle
     }
 }
 
-type Pending = Mutex<Option<(OneShot, Option<oneshot::Sender<Cleanup>>)>>;
+type Pending = Mutex<Option<(OneShot, Option<oneshot::Sender<Stopped>>)>>;
 
 fn dispose_now(slot: &Pending, ladder: StopLadder) {
     let taken = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -139,7 +135,7 @@ fn dispose_now(slot: &Pending, ladder: StopLadder) {
         } else {
             Cleanup::Unconfirmed
         };
-        let _ = report.send(cleanup);
+        let _ = report.send((tree.reap(), cleanup));
     }
     if !confirmed {
         tree.finish();
@@ -180,7 +176,7 @@ pub(super) struct Retained {
 }
 
 impl Retained {
-    pub(super) fn start(output: Output, capture: Capture) -> Self {
+    pub(super) fn start(output: Output, capture: Capture, tap: Option<LineTap>) -> Self {
         let kept = Arc::new(Mutex::new(Kept {
             capture,
             bytes: VecDeque::new(),
@@ -197,7 +193,7 @@ impl Retained {
                 let reader = Arc::clone(&kept);
                 let started = std::thread::Builder::new()
                     .name("child-output".into())
-                    .spawn(move || drain(pipe, &reader, &sender));
+                    .spawn(move || drain(pipe, &reader, &sender, tap));
                 if started.is_err() {
                     lock(&kept).failed = true;
                 }
@@ -235,12 +231,22 @@ fn lock(kept: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
     kept.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn drain(mut pipe: File, kept: &Mutex<Kept>, ended: &watch::Sender<bool>) {
+fn drain(
+    mut pipe: File,
+    kept: &Mutex<Kept>,
+    ended: &watch::Sender<bool>,
+    mut tap: Option<LineTap>,
+) {
     let mut buffer = vec![0_u8; READ_CHUNK];
     loop {
         match pipe.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => lock(kept).push(&buffer[..read]),
+            Ok(read) => {
+                if let Some(tap) = &mut tap {
+                    tap.observe(&buffer[..read]);
+                }
+                lock(kept).push(&buffer[..read]);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => {
                 lock(kept).failed = true;
@@ -248,6 +254,7 @@ fn drain(mut pipe: File, kept: &Mutex<Kept>, ended: &watch::Sender<bool>) {
             }
         }
     }
+    drop(tap);
     let _ = ended.send(true);
 }
 

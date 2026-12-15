@@ -777,7 +777,7 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Rationale:** Josh on #21588: 'The STT engine should be rust-based' (2026-10-25) and 'I want to replace chatterbox and any other TTS with our own implementation of crane' (2026-10-23); on #23768: 'we need to replace chatterbox with crane'. The default follows PB11 (.gobby/plans/task-25341.md:67-70: whisper-rs, any OpenAI-compatible /v1/audio/transcriptions endpoint, Crane or any /v1/audio/speech endpoint, chatterbox dropped), whose operator origin Josh confirms with this answer. Crate check on crates.io, 2026-11-04: whisper-rs 0.16.0, published 2026-03-12 (0.15.1 on 2025-09-10), Unlicense, repository codeberg.org/tazz4843/whisper-rs, one publisher (tazz4843), about 1.0M recent downloads, a metal feature and no declared rust_version; it wraps whisper-rs-sys 0.15.0, which builds whisper.cpp from source with cmake and bindgen as build dependencies, so building gdaemon on macOS and Linux gains cmake, a C++ compiler and libclang, and 'rust-based' here means Rust bindings over C++. GobbyAI's Crane fork is MIT with its NOTICE.md, its model is Apache-2.0 and downloaded separately, and Python already speaks to it over HTTP, so this port borrows no Crane code and needs no licence step, which answers D9's licence question. ffmpeg rather than a decoder crate: browsers send webm and Telegram ogg, both usually opus; whisper.cpp takes PCM; and the binary is already a Telegram voice-note dependency. Rejected: Python's engines through a worker op, because S3-DELETE removes them and Josh asked for a Rust engine and for Crane; Crane in process now, because crane-core brings candle, tokenizers and its model stack into gdaemon's build for a call the HTTP client already serves. The two traits keep each choice inside the crate.
 
-**Resolved by:** none recorded
+**Resolved by:** ruling 48 (text-to-speech half)
 
 ### D108: #22143 asks for a decision-complete plan for focused-session speech in gclient once #21588's API exists, with no terminal speech implementation, and the map said only that it follows D9's answer. What does VOICE deliver for it, and does terminal speech ship in 1.0?
 
@@ -3633,7 +3633,6 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:AI-2 -->
-- The `ai.http-embeddings-switch-resume.provider-api-model-setup` and `ai.http-embeddings-switch-status.provider-api-model-setup` inventory waivers were not needed: the 30-case audit on 1680edb6 found no recorded resume or status case reaching LM Studio or Ollama setup; add the corresponding entry if a later recorded case reaches it.
 <!-- gport:end debt:AI-2 -->
 
 ### OBS: Admin, metrics, traces, feedback and observations
@@ -7987,7 +7986,6 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### AI-2
 
 <!-- gport:kept found:AI-2 -->
-- The gcore Qdrant redirect pair (262c5e25ee, bc5a19af4d, task #26160) remains with AI-2 and lands with task #25988; coordinator ruling 55bcc46e excluded it from the separate redirect car because CIX-1 does not require it and its tests depend on the AI-2 alias API.
 <!-- gport:end found:AI-2 -->
 
 ### OBS
@@ -8040,6 +8038,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - Documented dormant difference (PROJ-2 #25990, coordinator `3686229e`). The native history DELETE owner relay refuses noncanonical conversation path segments before preparing a request and refuses an owner response above 1 MiB without returning its body. Python forwards via `src/gobby/files_home_proxy.py` and buffers the response. CHAT-1 owns route admission, query normalization and fixed response mapping. Pinned by `history_delete_refuses_a_noncanonical_conversation_segment` and `history_owner_transport_refuses_a_response_over_the_byte_limit`.
 - Documented dormant difference (PROJ-2 #25990, coordinator `3686229e`). The history DELETE credential reader refuses before startup-key access if a session, run or managed-execution identity lacks both usable tokens, even without a managed-bootstrap marker. Python's helper in `src/gobby/utils/local_token.py` uses the managed-bootstrap marker to suppress this fallback. Pinned by `history_owner_refuses_identity_without_a_token_before_reading_the_startup_key`.
 - Documented dormant difference and activation prerequisite (PROJ-2 #25990, coordinator `b796e030`). The native history DELETE owner relay requires the enrolled pinned HTTPS origin, with plain HTTP accepted only for numeric loopback dial addresses. This check precedes credential lookup and yields `HistoryDeleteError::Unavailable` for any other HTTP origin. The Python proxy accepts a configured HTTP hub without a loopback restriction (`src/gobby/files_home_proxy.py`, `src/gobby/utils/daemon_url.py::validate_daemon_url`). Before CHAT-1 enables native history DELETE on a remote-files node, configure its owner as pinned HTTPS or numeric loopback HTTP. Pinned by `history_owner_transport_refuses_non_loopback_http_before_reading_credentials` and `history_owner_transport_accepts_pinned_https_and_numeric_loopback_http`.
+- Documented difference (PROJ-2 #25990, landed at `3602d0afecceed4b8ef5eac51f2d3005b4379e57`). Native checkout Git status and diff require Git to resolve the registered checkout as its worktree and keep that identity through the read. A linked worktree must identify its common Git directory and link back to the registered checkout. An enclosing repository, redirected worktree or unverified linked metadata returns the route's fixed 503. Pinned by `enclosing_repository_is_not_the_registered_checkout`, `redirected_worktree_is_not_the_registered_checkout` and `registered_linked_worktree_serves_its_own_git_data` in `crates/gprojects/tests/checkout_git.rs`.
+- Documented difference (PROJ-2 #25990). Native checkout Git status and diff return the route's fixed 503 for Git output they cannot decode as UTF-8. The native commands use a restricted process environment, disable system and global Git configuration and turn off fsmonitor. Diff also disables external diff and text conversion. See `crates/gprojects/src/checkout_git.rs`.
+- Documented difference (PROJ-2 #25990). A checkout file write that has already renamed its replacement but cannot finish syncing or cleaning up answers 503 `File was replaced but its durability is uncertain`. A failure before publication leaves the previous bytes intact. Pinned by `publication_commit_point_is_explicit` in `crates/gprojects/src/checkout_write.rs`.
 <!-- gport:end found:PROJ-2 -->
 
 ### AUTH
@@ -8302,6 +8303,10 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### VOICE
 
 <!-- gport:kept found:VOICE -->
+- VOICE (registration): `crates/gdaemon/src/front_door/registry.rs` gains the `gobby_voice::VOICE` import and one `FAMILIES` entry. The family defaults to Proxy with prefix `/api/voice`, no claim rows, and `claims` and `claim_enabled` false.
+- VOICE (plan drift): the gdaemon-driven readiness and PCM exchange (plan :181) moves to pairs 7-8. Green 4 is narrowed to the dormant family and a typed-unavailable stub; the real Crane adapter and provider selection move to pair 4b (coordinator bf428096, 25c135a6). Sol writes commit 4 under its task claim and the lead designs and verifies it (operator instruction to Sol; coordinator 25c135a6).
+- VOICE (pair 4c, coordinator 8c644aa5, 2d6c5e54, af017aed): Crane checks the configured reference path before opening it and checks the opened handle before its bounded read. Concurrent replacement between the path check and open is outside this guarantee. The engine accepts `voice.tts_crane_reference_max_bytes` (default 16 MiB) and `voice.tts_crane_reply_queue_capacity` (default one chunk) as validated limits. The pair that introduces the Rust Voice config reader must bind both live config-store values before Voice activation.
+- **Activation refusal — voice family Native binding (VOICE pairs 7-8, coordinator bf428096).** Activation must refuse Native or Compare for `voice` until pairs 7-8 prove, through the registered family, the Crane readiness and PCM exchange against the loopback fixture (GET /ready, POST /v1/audio/speech, mono s16le audio/pcm, fragmented samples), per src/gobby/voice/tts_crane.py:84-136. Owner: Voice, task 26014.
 <!-- gport:end found:VOICE -->
 
 ### MCP-CRATE

@@ -84,6 +84,16 @@ class VoiceConfig(BaseModel):
         default="http://127.0.0.1:8080",
         description="Base URL of the manually managed Crane TTS service.",
     )
+    tts_crane_reference_max_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        gt=0,
+        description="Maximum size in bytes of the reference WAV read by the Rust Crane engine.",
+    )
+    tts_crane_reply_queue_capacity: int = Field(
+        default=1,
+        gt=0,
+        description="Maximum PCM chunks buffered per reply by the Rust Crane engine.",
+    )
     tts_reference_audio: str = Field(
         default="~/.gobby/voice/reference.wav",
         description="Path to a readable, nonempty WAV for voice cloning.",

@@ -6162,6 +6162,26 @@
           "default": 180,
           "description": "Maximum text characters per TTS synthesis chunk before splitting on clause boundaries or whitespace."
         },
+        "voice.tts_crane_reference_max_bytes": {
+          "type": "integer",
+          "namespace": "voice",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16777216,
+          "description": "Maximum size in bytes of the reference WAV read by the Rust Crane engine."
+        },
+        "voice.tts_crane_reply_queue_capacity": {
+          "type": "integer",
+          "namespace": "voice",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1,
+          "description": "Maximum PCM chunks buffered per reply by the Rust Crane engine."
+        },
         "voice.tts_crane_url": {
           "type": "string",
           "namespace": "voice",
