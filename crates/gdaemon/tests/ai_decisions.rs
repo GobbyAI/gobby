@@ -30,6 +30,8 @@ const PARTIAL_SUCCESS: &str =
     include_str!("../../../tests/contracts/v3/catalog_ai_decisions_partial_success.json");
 const MANIFEST: &str = include_str!("../../../tests/contracts/v3/manifest.json");
 
+#[path = "ai_decisions/long_context.rs"]
+mod long_context;
 #[path = "ai_decisions/openrouter_bounds.rs"]
 mod openrouter_bounds;
 #[path = "ai_decisions/workers.rs"]
