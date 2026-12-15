@@ -6488,6 +6488,16 @@
           "default": 10,
           "description": "Pong timeout in seconds before considering connection dead"
         },
+        "workflow.checkout_root_cache_max_entries": {
+          "type": "integer",
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1024,
+          "description": "Maximum worktree roots the rule driver caches; least recently used evicted"
+        },
         "workflow.debug_echo_context": {
           "type": "boolean",
           "namespace": "workflow",

@@ -1148,6 +1148,7 @@
           "ping_timeout": 10
         },
         "workflow": {
+          "checkout_root_cache_max_entries": 1024,
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
@@ -2312,6 +2313,7 @@
           "ping_timeout": 10
         },
         "workflow": {
+          "checkout_root_cache_max_entries": 1024,
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,

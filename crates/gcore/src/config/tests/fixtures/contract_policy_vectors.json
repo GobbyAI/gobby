@@ -4624,6 +4624,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "workflow.checkout_root_cache_max_entries",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "workflow.debug_echo_context",
       "public": "plain",
       "removed": false

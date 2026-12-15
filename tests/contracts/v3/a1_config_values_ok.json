@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:6bddcf08804876696c6ca84f616afde1755a99b3"
+    "head:713cc51adee8cbdc5e8453d9c668be3711b7da43"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -1154,6 +1154,7 @@
           "ping_timeout": 10
         },
         "workflow": {
+          "checkout_root_cache_max_entries": 1024,
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
@@ -2318,6 +2319,7 @@
           "ping_timeout": 10
         },
         "workflow": {
+          "checkout_root_cache_max_entries": 1024,
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,

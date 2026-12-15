@@ -7257,6 +7257,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 1024,
+      "description": "Maximum worktree roots the rule driver caches; least recently used evicted",
+      "key": "workflow.checkout_root_cache_max_entries",
+      "machineExport": false,
+      "namespace": "workflow",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": false,
       "description": "Debug: echo additionalContext to system_message for terminal visibility",
       "key": "workflow.debug_echo_context",
