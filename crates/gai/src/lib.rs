@@ -93,6 +93,11 @@ impl AiState {
         self.config.borrow().clone()
     }
 
+    /// A receiver of every configuration snapshot published after its own last read.
+    pub(crate) fn config_updates(&self) -> watch::Receiver<Option<Arc<AiConfigSnapshot>>> {
+        self.config.clone()
+    }
+
     pub fn secrets(&self) -> &dyn SecretSource {
         self.secrets.as_ref()
     }
