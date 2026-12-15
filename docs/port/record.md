@@ -4282,6 +4282,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:MEM-1 -->
+- Divergence (MEM-1, malformed JSON bodies on the memory write routes): the native routes answer a JSON syntax error with FastAPI's status 422, `type` `json_invalid` and `msg` `JSON decode error`, but `ctx.error` is always `Invalid JSON`, where Python gives the decoder's own reason, and `loc` holds the character offset where `serde_json` stopped, which can differ from Python's (an unterminated string is located at its end, not its start). `serde_json` also refuses `NaN`, `Infinity`, lone surrogate escapes, numbers beyond a double's range and nesting deeper than 128, which `json.loads` accepts, so those bodies get this 422 before field validation. Undecodable bytes get Python's 400. Accepted for now by the coordinator (`45088009-d977-4da9-a6b0-c42768f94d93`) so that the crate gains no second JSON parser; a shared FastAPI-compatible parser would close it.
 <!-- gport:end debt:MEM-1 -->
 
 ### MEM-2: Memory 2: knowledge graph, index maintenance and reclustering
@@ -8267,6 +8268,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 <!-- gport:kept found:MEM-1 -->
 - **Memory backup default targets (partial parity).** The dormant MEM-1 helper selects `<daemon-home>/backups/<project-uuid>/memories.jsonl` for a supplied project UUID, or `<daemon-working-directory>/.gobby/memories.jsonl` when no project is supplied. Both roots are explicit. Python sources are `src/gobby/sync/memories.py:184,186–203` and `src/gobby/sync/jsonl_io.py:15–17`. Order 2374 reached both expected path assertion failures on `c299271127a6a36b34d4988bee2c5cc76026bfc6`. Order 2385 passed both export/restore round trips and all 78 records tests on `bc843906534989f679cee0ed20e98a0e780de3c4`. Native binding, missing trusted facts and overrides remain outside this slice.
+- MEM-1 (registration): `crates/gdaemon/src/front_door/registry.rs` gains the `gobby_memory::MEMORY` import and one `FAMILIES` line. The standard registration uses the registry and the existing family lifecycle (crates/AGENTS.md), with Proxy as the default and the PostgreSQL pool supplied by `FamilyContext`.
+- MEM-1 (parity precheck): `tests/contracts/http/manifest.json` declares the registered, dormant memory family as Proxy. Its isolated record fixtures exercise the native handlers directly. Public native admission remains a later pair.
+- MEM-1 (tool-scope rule readiness): Python reads and round-trips the schema-only `set_tool_scope` effect without executing it and keeps the stored shape of legacy effects (5221a5bd5975, order 2592). The Rust rule pass produces a typed scope for matched effects, preserves an explicit restriction, and clears scope on a blocked pass (89f35b47ce7c, order 2618). Gateway operation and caller binding and native Memory consumption remain pending. No bundled or installed definition is supplied by this slice.
 <!-- gport:end found:MEM-1 -->
 
 ### MEM-2
