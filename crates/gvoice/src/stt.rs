@@ -112,8 +112,22 @@ impl SttEngine for WhisperReadiness {
 
     fn transcribe<'a>(
         &'a self,
-        _request: TranscribeRequest<'a>,
+        request: TranscribeRequest<'a>,
     ) -> BoxFut<'a, Result<Transcription, SttError>> {
-        Box::pin(async { Err(SttError::Unavailable) })
+        Box::pin(async move {
+            let mime_type = request
+                .mime_type
+                .split_once(';')
+                .map_or(request.mime_type, |(essence, _)| essence)
+                .trim();
+            let minimum = match mime_type {
+                "audio/wav" | "audio/x-wav" => 500,
+                _ => 200,
+            };
+            if request.audio.len() < minimum {
+                return Err(SttError::InvalidAudio);
+            }
+            Err(SttError::Unavailable)
+        })
     }
 }
