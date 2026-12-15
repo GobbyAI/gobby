@@ -1,5 +1,8 @@
 //! Endpoint health coordination with a recorded snapshot and synthetic probes.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gobby_ai::providers::endpoint_health::{EndpointHealth, HealthTarget, ProbeSuccess};
@@ -15,11 +18,15 @@ struct ProbeCall {
 
 impl ProbeCall {
     fn succeed(self) {
+        self.succeed_with(1);
+    }
+
+    fn succeed_with(self, model_count: usize) {
         assert!(
             self.answer
                 .send(ProbeSuccess {
                     served_model: self.target.model,
-                    model_count: 1,
+                    model_count,
                 })
                 .is_ok(),
             "active synthetic probe"
@@ -153,4 +160,209 @@ async fn endpoint_health_rejects_stale_probe_after_epoch_and_coalesces_wakes() {
     let [first, second] = next_batch(&mut calls, "fixture-b").await;
     second.succeed();
     first.succeed();
+}
+
+const CREDENTIALED_BASE: &str =
+    "http://fixture-user:fixture-password@127.0.0.1:8001/v1?api_key=fixture-query-value";
+const MALFORMED_BASE: &str = "fixture-malformed-value@127.0.0.1:8002/v1";
+
+fn target(name: &str, api_base: &str) -> HealthTarget {
+    HealthTarget {
+        name: name.into(),
+        protocol: "openai-compatible".into(),
+        provider_label: "OpenAI Compatible".into(),
+        wire_api: "chat-completions".into(),
+        api_base: Some(api_base.into()),
+        model: format!("{name}-model"),
+        revision: 0,
+    }
+}
+
+fn public_row(name: &str, api_base: Option<&str>, status: Value) -> Value {
+    let mut row = json!({
+        "name": name,
+        "protocol": "openai-compatible",
+        "provider_label": "OpenAI Compatible",
+        "wire_api": "chat-completions",
+        "api_base": api_base,
+        "model": format!("{name}-model"),
+    });
+    let (Some(row_fields), Value::Object(status)) = (row.as_object_mut(), status) else {
+        panic!("public rows and statuses are objects");
+    };
+    row_fields.extend(status);
+    row
+}
+
+fn unhealthy(error: &str) -> Value {
+    json!({"healthy": false, "served_model": null, "model_count": null, "error": error})
+}
+
+fn healthy(name: &str, model_count: usize) -> Value {
+    json!({
+        "healthy": true,
+        "served_model": format!("{name}-model"),
+        "model_count": model_count,
+        "error": null,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_health_strips_url_and_uses_fixed_probe_reasons() {
+    let targets = vec![
+        target("credentialed", CREDENTIALED_BASE),
+        target("malformed", MALFORMED_BASE),
+        target("ordinary", "http://127.0.0.1:8003/v1"),
+        target("hung", "http://127.0.0.1:8004/v1"),
+    ];
+    let (_changes, config_rx) = watch::channel(Some(targets));
+    let (probe, mut calls) = mpsc::unbounded_channel();
+    let health = EndpointHealth::start(config_rx, held_probe(probe));
+    let public_bases = [
+        ("credentialed", Some("http://127.0.0.1:8001/v1")),
+        ("malformed", None),
+        ("ordinary", Some("http://127.0.0.1:8003/v1")),
+        ("hung", Some("http://127.0.0.1:8004/v1")),
+    ];
+    let rows = |statuses: [Value; 4]| {
+        Value::Array(
+            public_bases
+                .iter()
+                .zip(statuses)
+                .map(|((name, api_base), status)| public_row(name, *api_base, status))
+                .collect(),
+        )
+    };
+    let pending_snapshot = json!(health.snapshot());
+    assert_eq!(
+        pending_snapshot,
+        rows([0; 4].map(|_| unhealthy("probe pending"))),
+        "pending rows publish the public URL in configured order"
+    );
+
+    let mut started = BTreeMap::new();
+    for _ in 0..4 {
+        let call = next_call(&mut calls).await;
+        started.insert(call.target.name.clone(), call);
+    }
+    // Probes keep the configured binding; only the public rows drop it.
+    assert_eq!(
+        started["credentialed"].target.api_base.as_deref(),
+        Some(CREDENTIALED_BASE)
+    );
+    assert_eq!(
+        started["malformed"].target.api_base.as_deref(),
+        Some(MALFORMED_BASE)
+    );
+    let hung = started.remove("hung").expect("hung probe started");
+    started
+        .remove("credentialed")
+        .expect("credentialed probe started")
+        .succeed_with(2);
+    // A dropped answer is a probe that completed without a result.
+    drop(
+        started
+            .remove("malformed")
+            .expect("malformed probe started"),
+    );
+    started
+        .remove("ordinary")
+        .expect("ordinary probe started")
+        .succeed();
+    // Run the paused clock past the hung probe's timeout before reading the batch.
+    sleep(Duration::from_secs(2)).await;
+    let settled_snapshot = json!(health.snapshot());
+    assert_eq!(
+        settled_snapshot,
+        rows([
+            healthy("credentialed", 2),
+            unhealthy("probe returned no result"),
+            healthy("ordinary", 1),
+            unhealthy("Endpoint health probe failed"),
+        ]),
+        "settled rows keep the pending public URL and fixed probe reasons"
+    );
+    for snapshot in [&pending_snapshot, &settled_snapshot] {
+        let serialized = snapshot.to_string();
+        for raw in [
+            "fixture-user",
+            "fixture-password",
+            "fixture-query-value",
+            "fixture-malformed-value",
+        ] {
+            assert!(
+                !serialized.contains(raw),
+                "public rows never carry configured URL parts"
+            );
+        }
+    }
+    drop(hung);
+}
+
+/// Records, synchronously, that the probe future holding it was destroyed.
+struct Teardown(Arc<AtomicBool>);
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The owner's teardown as the awaited stop it must offer. Today it delegates to drop and
+/// never yields.
+async fn stop(health: EndpointHealth) {
+    drop(health);
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_health_stop_joins_in_flight_probe() {
+    let torn_down = Arc::new(AtomicBool::new(false));
+    let (entries, mut entered) = mpsc::unbounded_channel();
+    let (recorder, mut calls) = mpsc::unbounded_channel();
+    let probe = {
+        let torn_down = Arc::clone(&torn_down);
+        move |target: HealthTarget| -> BoxFut<'static, Option<ProbeSuccess>> {
+            let (answer, response) = oneshot::channel();
+            assert!(recorder.send(ProbeCall { target, answer }).is_ok());
+            let torn_down = Arc::clone(&torn_down);
+            let entries = entries.clone();
+            Box::pin(async move {
+                // The guard exists only once the probe future has entered.
+                let _teardown = Teardown(torn_down);
+                assert!(entries.send(()).is_ok());
+                response.await.ok()
+            })
+        }
+    };
+    let (changes, config_rx) =
+        watch::channel(Some(vec![target("held", "http://127.0.0.1:8005/v1")]));
+    let health = EndpointHealth::start(config_rx, probe);
+    let held = next_call(&mut calls).await;
+    timeout(Duration::from_millis(50), entered.recv())
+        .await
+        .expect("held probe entered its future")
+        .expect("entry recorder still open");
+    assert!(!torn_down.load(Ordering::SeqCst));
+
+    stop(health).await;
+    assert!(
+        torn_down.load(Ordering::SeqCst),
+        "stop returns only after the in-flight probe is torn down"
+    );
+    assert!(
+        held.answer
+            .send(ProbeSuccess {
+                served_model: "held-model".into(),
+                model_count: 1,
+            })
+            .is_err(),
+        "a stopped probe cannot publish"
+    );
+
+    changes.send_replace(Some(vec![target("held", "http://127.0.0.1:8006/v1")]));
+    sleep(Duration::from_secs(61)).await;
+    assert!(
+        calls.try_recv().is_err(),
+        "a stopped owner starts no further probes"
+    );
 }
