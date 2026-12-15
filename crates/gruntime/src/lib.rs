@@ -40,6 +40,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::Router;
 use axum::http::header::AUTHORIZATION;
@@ -249,6 +250,7 @@ pub(crate) struct RuntimeState {
     pool: Option<Arc<Pool>>,
     home: PathBuf,
     context: OnceLock<FamilyContext>,
+    config_write_wait: Duration,
     /// The daemon's project, resolved from the working directory at construction.
     project: Option<String>,
 }
@@ -267,9 +269,21 @@ pub struct RuntimeFamily {
 }
 
 impl RuntimeFamily {
+    /// Default maximum wait for a committed config revision to be published.
+    pub const DEFAULT_CONFIG_WRITE_WAIT: Duration = Duration::from_secs(65);
+
     /// The family over `pool` and `home`. The daemon project is resolved once, from
     /// the process working directory, as Python's daemon resolves it at start.
     pub fn new(pool: Arc<Pool>, home: PathBuf) -> Self {
+        Self::with_config_write_wait(pool, home, Self::DEFAULT_CONFIG_WRITE_WAIT)
+    }
+
+    /// Creates the runtime family with an explicit configuration publication wait.
+    pub fn with_config_write_wait(
+        pool: Arc<Pool>,
+        home: PathBuf,
+        config_write_wait: Duration,
+    ) -> Self {
         let project = std::env::current_dir()
             .ok()
             .and_then(|cwd| prompts::daemon_project(&cwd));
@@ -278,6 +292,7 @@ impl RuntimeFamily {
                 pool: Some(pool),
                 home,
                 context: OnceLock::new(),
+                config_write_wait,
                 project,
             }),
         }
@@ -295,6 +310,7 @@ impl RuntimeFamily {
                 pool: None,
                 home,
                 context: OnceLock::new(),
+                config_write_wait: Self::DEFAULT_CONFIG_WRITE_WAIT,
                 project,
             }),
         }
