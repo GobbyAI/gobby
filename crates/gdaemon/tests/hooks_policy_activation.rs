@@ -9,13 +9,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, ensure};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_runtime::policy::{
     PolicySeams, SessionActivation, adapter_execution, rule_pass,
 };
+use gobby_daemon::hook_preparation::SessionStartTranscriptActivation;
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
-use gobby_workflows::engine::driver::DriverError;
+use gobby_ingress::sessions::coordinator::SessionCoordinator;
+use gobby_workflows::engine::driver::{
+    DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
+};
 use gobby_workflows::event::{HookEvent, HookEventType};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -64,6 +69,7 @@ impl SessionActivation for Recording {
         event: &'a HookEvent,
         session_id: Uuid,
         project: Option<Uuid>,
+        _hook_scope: Option<EpochScope>,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             if let Ok(mut calls) = self.calls.lock() {
@@ -430,4 +436,130 @@ fn a_mismatched_binding_gets_no_reconcile() -> Result<()> {
         "no reconcile runs without the stored session and project pair"
     );
     Ok(())
+}
+
+struct TranscriptAtRuleEntry {
+    driver: Arc<dyn RuleDriver>,
+    pool: Arc<Pool>,
+    session: Uuid,
+    seen: Mutex<Option<RuleEntry>>,
+}
+
+struct RuleEntry {
+    event: HookEventType,
+    session: Option<Uuid>,
+    project: PassProject,
+    transcript: Option<String>,
+}
+
+impl RuleDriver for TranscriptAtRuleEntry {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            let row = client
+                .query_one(
+                    "SELECT transcript_path FROM sessions WHERE id = $1",
+                    &[&self.session],
+                )
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            let transcript = row.try_get(0).map_err(|_| DriverError::SeamUnavailable)?;
+            *self.seen.lock().map_err(|_| DriverError::SeamUnavailable)? = Some(RuleEntry {
+                event: input.event.event_type,
+                session: input.session_id,
+                project: input.project,
+                transcript,
+            });
+            drop(client);
+            self.driver.evaluate(input).await
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        self.driver.outcome_snapshot()
+    }
+}
+
+fn session_start_transcript_fixture(delivery_project: &str, expect_repair: bool) -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let thread = Uuid::new_v4().to_string();
+    hub.session(SESSION, &thread, HUB, "codex", PROJECT)?;
+    let transcript = hub.home.join("rollout.jsonl");
+    std::fs::write(
+        &transcript,
+        json!({"type": "session_meta", "payload": {"id": thread, "originator": "codex-tui"}})
+            .to_string(),
+    )?;
+    let mut pass = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            activation: Arc::new(SessionStartTranscriptActivation::new(
+                Arc::clone(&hub.pool),
+                Arc::new(|_| {}),
+                Arc::new(SessionCoordinator::default()),
+                uuid(HUB)?,
+            )),
+            ..seams(&hub)
+        },
+    )
+    .hook;
+    let observer = Arc::new(TranscriptAtRuleEntry {
+        driver: Arc::clone(&pass.driver),
+        pool: Arc::clone(&hub.pool),
+        session: uuid(SESSION)?,
+        seen: Mutex::new(None),
+    });
+    pass.driver = Arc::clone(&observer) as Arc<dyn RuleDriver>;
+    let context = context(&hub, &Arc::new(Frames::default()), &Arc::default(), pass)?;
+    let delivery = Delivery::claude(
+        "SessionStart",
+        EpochScope::Local,
+        json!({"session_id": thread, "source": "startup", "cwd": hub.project_dir,
+            "project_id": delivery_project, "transcript_path": transcript}),
+    )
+    .source("codex")
+    .header(SESSION);
+    run(&adapter_execution(context), &delivery)?
+        .map_err(|error| anyhow!("the SessionStart delivery failed: {error:?}"))?;
+    let entry = observer
+        .seen
+        .lock()
+        .map_err(|_| anyhow!("read at rule entry failed"))?
+        .take()
+        .ok_or_else(|| anyhow!("the SessionStart did not reach the rule pass"))?;
+    assert_eq!(entry.event, HookEventType::SessionStart);
+    assert_eq!(entry.session, Some(uuid(SESSION)?));
+    assert_eq!(entry.project, PassProject::Project(uuid(delivery_project)?));
+    let expected = expect_repair.then(|| transcript.to_string_lossy().into_owned());
+    assert_eq!(
+        entry.transcript, expected,
+        "durable transcript path at rule entry"
+    );
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let stored: Option<String> = admin
+        .query_one(
+            "SELECT transcript_path FROM sessions WHERE id = $1::text::uuid",
+            &[&SESSION],
+        )?
+        .try_get(0)?;
+    assert_eq!(stored, expected, "durable transcript path after the pass");
+    Ok(())
+}
+
+#[test]
+fn dormant_session_start_repairs_transcript_before_rules() -> Result<()> {
+    session_start_transcript_fixture(PROJECT, true)
+}
+
+#[test]
+fn dormant_session_start_leaves_foreign_project_transcript_unwritten() -> Result<()> {
+    session_start_transcript_fixture(NODE_PROJECT, false)
 }
