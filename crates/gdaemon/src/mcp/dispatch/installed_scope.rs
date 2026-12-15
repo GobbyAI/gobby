@@ -1,9 +1,14 @@
 use std::sync::Arc;
 
+use gobby_agents::runs::store::HubRuns;
+use gobby_agents::runs::{RunReadError, RunRowRead, RunStatus};
 use gobby_core::postgres_pool::Pool;
-use gobby_templates::{AgentDefinitionIdentity, EffectiveAgentDefinition};
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_templates::{
+    AgentDefinitionIdentity, EffectiveAgentDefinition, read_effective_agent_definition,
+};
 use gobby_workflows::condition::rule_queries::RuleSelection;
-use gobby_workflows::engine::compiled::RevisionVector;
+use gobby_workflows::engine::compiled::{CompiledRuleSource, HubRuleSource, RevisionVector};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -84,10 +89,65 @@ async fn resolve_installed_scope(
 }
 
 async fn resolve_installed_scope_from_hub(
-    _pool: Arc<Pool>,
-    _session: AdmittedScopeSession,
+    pool: Arc<Pool>,
+    session: AdmittedScopeSession,
 ) -> Result<InstalledScopeSnapshot, PolicyError> {
-    Err(PolicyError::Unavailable)
+    if !session.is_spawned_agent {
+        return Err(PolicyError::Unavailable);
+    }
+
+    let revisions = HubRuleSource::new(Arc::clone(&pool));
+    resolve_installed_scope(
+        session,
+        async || {
+            revisions
+                .revisions()
+                .await
+                .map_err(|_| PolicyError::Unavailable)
+        },
+        async |admitted| {
+            let name = current_run_definition_name(&pool, admitted).await?;
+            read_effective_agent_definition(&pool, &name, &admitted.project_id.to_string())
+                .await
+                .map_err(|_| PolicyError::Unavailable)?
+                .ok_or(PolicyError::Unavailable)
+        },
+    )
+    .await
+}
+
+/// Reads both ends of the current run link in the same database snapshot.
+async fn current_run_definition_name(
+    pool: &Pool,
+    admitted: AdmittedScopeSession,
+) -> Result<String, PolicyError> {
+    pool.read_snapshot(async |tx| {
+        let child = session_rows(
+            tx,
+            SessionSelector::SessionIds(&[admitted.session_id]),
+            RowLock::None,
+        )
+        .await?
+        .pop();
+        let Some(child) = child.filter(|row| row.project_id == admitted.project_id) else {
+            return Ok::<_, RunReadError>(None);
+        };
+        let Some(run_id) = child.agent_run_id else {
+            return Ok(None);
+        };
+        let run = HubRuns.run_row(tx, run_id).await?;
+        Ok(run
+            .filter(|run| {
+                run.child_session_id == Some(child.id)
+                    && run.machine_id == child.machine_id
+                    && matches!(run.status, RunStatus::Pending | RunStatus::Running)
+            })
+            .and_then(|run| run.agent_name)
+            .filter(|name| !name.is_empty()))
+    })
+    .await
+    .map_err(|_| PolicyError::Unavailable)?
+    .ok_or(PolicyError::Unavailable)
 }
 
 fn fixture(
