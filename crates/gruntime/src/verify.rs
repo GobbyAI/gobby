@@ -68,6 +68,8 @@ pub(crate) async fn check(
         check_handshake(state, parts, request, status, response).await
     } else if secret_routes::is_deletion(parts) {
         Ok(secret_routes::check_deleted(state, &parts.uri, status).await)
+    } else if secret_routes::is_save(parts) {
+        Ok(secret_routes::check_saved(state, parts, request, status, response).await)
     } else if prompts::is_write(parts) {
         Ok(prompts::check_proxied(state, parts, request, status, response).await)
     } else {
