@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::*;
+use crate::adapters::grok::GrokAdapter;
 use crate::handlers::agent::grok_pending::state::BRIEFING_VARIABLE;
 use crate::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
 
@@ -136,12 +137,30 @@ fn grok_pending_owner_preserves_briefing_until_receipt() -> anyhow::Result<()> {
             assert_eq!(queued["unrelated"], true);
 
             let mut tool = event(HookEventType::BeforeTool, "live-tool");
+            let adapter = GrokAdapter::new(EpochScope::Local);
+            let unexpected_effect = |effect| Err(format!("unexpected paging effect: {effect:?}"));
             let mut denied = HookResponse {
                 decision: HookDecision::Deny,
                 ..HookResponse::default()
             };
             owner.flush_response(&mut tool, &mut denied).await?;
             assert!(denied.context.is_none());
+            let refused = adapter
+                .render_with_context(
+                    "pre_tool_use",
+                    &denied,
+                    None,
+                    ADDITIONAL_CONTEXT_LIMIT,
+                    unexpected_effect,
+                )
+                .expect("render the denied response without paging");
+            assert_eq!(refused["decision"], "deny");
+            assert!(
+                refused
+                    .get("hookSpecificOutput")
+                    .and_then(|output| output.get("additionalContext"))
+                    .is_none()
+            );
             assert_eq!(variables(&pool).await?, queued);
 
             let mut allowed = HookResponse::default();
@@ -151,6 +170,24 @@ fn grok_pending_owner_preserves_briefing_until_receipt() -> anyhow::Result<()> {
                     .context
                     .as_deref()
                     .is_some_and(|text| text.contains("queued context"))
+            );
+            let rendered = adapter
+                .render_with_context(
+                    "pre_tool_use",
+                    &allowed,
+                    None,
+                    ADDITIONAL_CONTEXT_LIMIT,
+                    unexpected_effect,
+                )
+                .expect("frame the staged page without paging it again");
+            assert_eq!(rendered["continue"], true);
+            assert_eq!(
+                rendered["hookSpecificOutput"]["hookEventName"],
+                "pre_tool_use"
+            );
+            assert_eq!(
+                rendered["hookSpecificOutput"]["additionalContext"].as_str(),
+                allowed.context.as_deref(),
             );
             assert_eq!(
                 allowed.metadata[STAGED_EFFECTS]["grok_context_ids"],

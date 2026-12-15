@@ -10,7 +10,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_daemon::front_door::hook_runtime::policy::{adapter_execution, rule_pass};
 use serde_json::{Value, json};
 
-use super::{Frames, context, run, seams, seed_rule, session_variables, tool};
+use super::{Frames, context, run, seams, seed_rule, session_variables, tool, unconfigured};
 use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
 
 #[test]
@@ -44,7 +44,12 @@ fn rule_pass_reads_the_hub_checkout_row_spelling() -> Result<()> {
     )?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
 
     let glob = run(
