@@ -8322,6 +8322,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### MEM-2
 
 <!-- gport:kept found:MEM-2 -->
+- **MEM-2 A1/A2 dormant checkpoint (#26006).** Graph reads and index maintenance landed from `9aab653fbef44f8e3520e8abdc3084b9206bce68` on `0.9.0` at `8fb40222bc6cfd99179a1025aeaae1959c4e1067`. On tree `35a4b96e94c6f7a198de3e4087a6282d0cf1b826`, order 2793 passed all three Clippy checks and enumerated 102 Memory tests. Order 2865 passed 102 Memory, 27 Qdrant, and 104 daemon HTTP, caller replay, and family seam tests. Static review passed (`a4061749-0a47-4ee7-8d64-c81c2c0fcdeb`) and security review passed (`ab5ec6c3-c7e1-4520-8864-1022e4f05afd`). Production Memory remains Proxy. Native maintenance routes remain unmounted.
 <!-- gport:end found:MEM-2 -->
 
 ### MEM-3
