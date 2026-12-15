@@ -62,7 +62,9 @@ pub async fn resolve_target(
     run_suffix: &str,
 ) -> Result<SwitchJournal, StageError> {
     let spec = catalog_spec(request.catalog_key).ok_or(StageError::InvalidModel)?;
-    let key = binding.api_key.as_deref();
+    if let Some(api_base) = request.api_base {
+        super::provider_key_for(binding, api_base)?;
+    }
     let provider = match request.provider {
         Some(provider) => provider.to_owned(),
         None => {
@@ -70,7 +72,7 @@ pub async fn resolve_target(
                 .api_base
                 .as_deref()
                 .ok_or(StageError::UnsupportedProvider)?;
-            fingerprint(host, base, key)
+            fingerprint(host, base, super::provider_key_for(binding, base)?)
                 .await
                 .ok_or(StageError::UnsupportedProvider)?
                 .to_owned()
@@ -82,6 +84,7 @@ pub async fn resolve_target(
                 .api_base
                 .or(binding.api_base.as_deref())
                 .ok_or(StageError::Unavailable)?;
+            let key = super::provider_key_for(binding, api_base)?;
             let served = served_model_ids(host, api_base, key).await?;
             let model = select_served_model(request.model, &served)?;
             let vector = embed(host, api_base, &model, key, "dim pre-flight").await?;
@@ -92,6 +95,7 @@ pub async fn resolve_target(
         }
         "lmstudio" => {
             let api_base = request.api_base.unwrap_or(LMSTUDIO_DEFAULT_BASE);
+            let key = super::provider_key_for(binding, api_base)?;
             let model = match request.model {
                 Some(model) => model.to_owned(),
                 None => loaded_embedding_model(host, api_base).await?,
@@ -107,6 +111,9 @@ pub async fn resolve_target(
             let model = catalog::catalog_model_for_provider(request.catalog_key, &provider)
                 .ok_or(StageError::InvalidModel)?;
             let api_base = (provider == "ollama").then(|| OLLAMA_DEFAULT_BASE.to_owned());
+            if let Some(api_base) = api_base.as_deref() {
+                super::provider_key_for(binding, api_base)?;
+            }
             (model.to_owned(), api_base, spec.dim)
         }
         _ => return Err(StageError::UnsupportedProvider),
@@ -209,6 +216,11 @@ async fn staged(
 ) -> Result<SwitchJournal, Halt> {
     checkpoint(control)?;
     let target_api_base = journal.target_api_base.clone();
+    let key = target_api_base
+        .as_deref()
+        .map(|base| super::provider_key_for(binding, base))
+        .transpose()?
+        .flatten();
     if let Some(api_base) = target_api_base.as_deref() {
         match journal.provider.as_str() {
             "lmstudio" => setup_lmstudio(&journal, api_base, host, control).await?,
@@ -222,7 +234,6 @@ async fn staged(
     let Some(api_base) = target_api_base else {
         return Err(StageError::DimensionMismatch.into());
     };
-    let key = binding.api_key.as_deref();
     let model = journal.target_model.clone();
     let text = document_text(&model, "x");
     let probe = embed(host, &api_base, &model, key, &text).await;
@@ -458,7 +469,7 @@ async fn setup_ollama(
 /// Python's `fingerprint_embedding_server`: LM Studio's native route first, then Ollama's tags,
 /// then `/v1/models`, where an `owned_by: "vllm"` entry names vLLM.
 async fn fingerprint(host: &dyn AiHost, api_base: &str, key: Option<&str>) -> Option<&'static str> {
-    let origin = origin(api_base)?;
+    let origin = super::provider_origin(api_base)?.ascii_serialization();
     for (path, provider) in [("/api/v1/models", "lmstudio"), ("/api/tags", "ollama")] {
         let response = send(
             host,
@@ -573,8 +584,7 @@ async fn loaded_embedding_model(host: &dyn AiHost, api_base: &str) -> Result<Str
         .collect();
     match loaded.as_slice() {
         [one] => Ok((*one).to_owned()),
-        [] => Err(StageError::NoLoadedModel),
-        _ => Err(StageError::MultipleLoadedModels),
+        _ => Err(StageError::LmStudioLoadedModelCount(loaded.len())),
     }
 }
 
@@ -678,12 +688,6 @@ fn provider_root(api_base: &str) -> String {
 }
 
 /// `scheme://netloc` of `api_base`, as `urlparse` in `fingerprint_embedding_server`.
-fn origin(api_base: &str) -> Option<String> {
-    let (scheme, rest) = api_base.trim().split_once("://")?;
-    let netloc = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    (!scheme.is_empty() && !netloc.is_empty()).then(|| format!("{scheme}://{netloc}"))
-}
-
 fn is_nomic(model: &str) -> bool {
     model.to_lowercase().contains("nomic")
 }

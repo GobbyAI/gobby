@@ -20,8 +20,9 @@ use std::sync::Arc;
 use gobby_core::postgres_pool::Pool;
 use tokio::sync::watch;
 
-pub use families::{AI, AI_EMBEDDING_SWITCH, AiFamily, DormantFamily};
+pub use families::{AI, AiFamily, DormantFamily};
 pub use providers::{PROVIDERS, ProvidersFamily};
+pub use switch::AI_EMBEDDING_SWITCH;
 
 use config::{AiConfigSnapshot, SecretSource};
 use host::AiHost;

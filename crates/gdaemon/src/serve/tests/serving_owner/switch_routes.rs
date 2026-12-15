@@ -102,7 +102,11 @@ fn configured_switch_status_is_served_at_the_front_door() {
         );
         state.client = client_for(StartForm::NoWorker);
         state.context = Arc::new(composed_context(pool, home.path(), extensions).await);
-        let routes = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
+        let selected = BTreeMap::from([(
+            "ai-embedding-switch".to_owned(),
+            gobby_core::bootstrap::RouteBackend::Native,
+        )]);
+        let routes = RouteTable::new(FAMILIES, &selected, &state);
         let door = FrontDoor::new(state, routes);
         let request = Request::get("/api/embeddings/switch/status")
             .header("host", "127.0.0.1:60887")
