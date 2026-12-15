@@ -21,7 +21,7 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::native_driver::CheckoutRoots;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookEvent, SessionSource};
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use gobby_workflows::seams::{
     NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
 };
@@ -715,4 +715,54 @@ async fn worktree_root_read_leaves_the_async_worker_free() {
     let cwds = [cwd.as_str()];
     let (seen, ()) = tokio::join!(deliver_through_one_driver(node, &cwds), sibling);
     assert_eq!(seen, vec![resolved("/synthetic/node/repo")]);
+}
+
+/// A node whose every read times out, counting the reads it is asked.
+#[derive(Clone)]
+struct TimedOutNode(Arc<AtomicUsize>);
+
+impl NodeCheckoutBackend for TimedOutNode {
+    fn read(&mut self, _machine: Uuid, _request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(NodeReadError::TimedOut)
+    }
+}
+
+/// A transport failure on the worktree-root read latches the delivery
+/// (checkout_reads.py:256-308): the event's later node reads refuse without asking the node.
+#[tokio::test]
+async fn failed_worktree_root_read_latches_the_delivery() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "repo");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let node = TimedOutNode(Arc::clone(&reads));
+    let probe = Arc::new(Probe::default());
+    let driver = subject_with_store(
+        Vec::new(),
+        Arc::clone(&probe),
+        Arc::new(ObserveNote::standard(probe)),
+        RowStore(Arc::new(Rows::default())),
+    )
+    .with_node_checkout(move || Box::new(node.clone()));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook: HookEvent = event(SessionSource::Claude);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.cwd = Some(cwd);
+    hook.data = Map::from_iter([
+        ("tool_name".to_owned(), json!("Bash")),
+        (
+            "tool_input".to_owned(),
+            json!({"command": "git -C /synthetic/node/checkout merge --ff-only fixture"}),
+        ),
+    ]);
+    let mut admission = Admission(0);
+    let result = driver
+        .evaluate(DriverInput {
+            project: PassProject::Project(PROJECT),
+            checkout_origin: EpochScope::Remote(NODE),
+            ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+        })
+        .await;
+    assert_eq!(result.err(), Some(DriverError::InputUnavailable));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }

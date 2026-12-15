@@ -46,6 +46,7 @@ mod ownership;
 mod project;
 mod project_path;
 mod release_bounds;
+mod root_cache;
 
 pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
 
@@ -272,6 +273,7 @@ pub struct NativeRuleDriver<S, T> {
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
     rule_config: ReadRuleConfig,
+    roots: Mutex<root_cache::RootCache>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     counts: Mutex<OutcomeSnapshot>,
 }
@@ -294,6 +296,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             lifecycle,
             open_node_checkout: None,
             rule_config: Box::new(RuleConfig::default),
+            roots: Mutex::default(),
             sessions: Mutex::default(),
             counts: Mutex::default(),
         }
@@ -372,26 +375,30 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         }
         let can_rewrite_input = event.source == SessionSource::Claude;
         let is_spawned_agent = python_truthy(snapshot.get("is_spawned_agent"));
+        let config = (self.rule_config)();
         let local_checkout = LocalCheckout::default();
         let mut node_checkout = DeliveryNode(match checkout_origin {
             EpochScope::Local => None,
             EpochScope::Remote(_) => self.open_node_checkout.as_ref().map(|open| open()),
         });
+        let root = project_path::worktree_root(
+            &self.roots,
+            config.checkout_root_cache_max_entries,
+            &mut node_checkout,
+            checkout_origin,
+            event,
+            deadline,
+        )
+        .await;
         let mut checkout = CheckoutReads::new(
             checkout_origin,
             event.cwd.as_deref().unwrap_or_default(),
             &local_checkout,
             &mut node_checkout,
         );
-        let resolved_path = project_path::resolve(
-            &self.store,
-            &mut checkout,
-            checkout_origin,
-            project,
-            event,
-            deadline,
-        )
-        .await?;
+        let resolved_path =
+            project_path::resolve(&self.store, &mut checkout, checkout_origin, project, root)
+                .await?;
         let prepared = prepare_event(
             &mut checkout,
             event,
@@ -427,7 +434,6 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             .await
             .is_some();
         }
-        let config = (self.rule_config)();
         let context = LifecycleContext {
             event: &prepared,
             session_id,
