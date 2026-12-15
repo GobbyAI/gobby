@@ -20,7 +20,7 @@
   "manifest.json": "23b945de760b3f236e30c959da933bd5a54a0bf1e190b9e4e9c273ee59ecbfb3",
   "mask_vector.json": "c7e89b8a8b83a1f3fe2fd37a3833317bd873bcaa69e14e1f31d2d8bce955afc1",
   "rules_list_missing_auth.json": "5da6eb995812597416c190a0624ff552062e49f8f5f6bb40ff07b6610f2c3c13",
-  "runtime_handshake.json": "3ae82fe82da2789d6b456e1fd2232ce22622ea5b5c8be985f16e5bc5a7336e01",
+  "runtime_handshake.json": "b1872a0e14935e2cca223ca2fe58c1f89b3696909f1d33f707c246ba13267420",
   "runtime_handshake_challenge.json": "983733d35dcb6a1ee1add9b557bd7951674d678bb05db67e30fddfd2d05d3b8f",
   "runtime_signed_backend_down.json": "eed3a96383ad8df1244825352459d92954396039f2d82ca749d8be6000529e7c",
   "sessions_list_missing_auth.json": "da8ca5a8acc3d912b062dbee5ab9d71299bfa22e1fc2aef413322487a6e850a5",
