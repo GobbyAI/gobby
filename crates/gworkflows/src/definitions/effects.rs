@@ -4,7 +4,7 @@
 //! per-type required fields, the proxy_hook and run_command constraints and the
 //! `validate_skill_script_path` traversal guard (:68-77). Irrelevant-field warnings
 //! (`model_post_init`, :393-477) are advisory in Python and change no outcome, so they are not
-//! ported; the one refusal in that hook (recovery_when on a non-block effect) is.
+//! ported. The recovery_when and scope field refusals are.
 
 use serde_json::{Map, Value};
 
@@ -29,9 +29,10 @@ pub enum EffectType {
     LoadSkill,
     RunCommand,
     ProxyHook,
+    SetToolScope,
 }
 
-const EFFECT_TYPES: [(EffectType, &str); 15] = {
+const EFFECT_TYPES: [(EffectType, &str); 16] = {
     use EffectType::*;
     [
         (Block, "block"),
@@ -49,6 +50,7 @@ const EFFECT_TYPES: [(EffectType, &str); 15] = {
         (LoadSkill, "load_skill"),
         (RunCommand, "run_command"),
         (ProxyHook, "proxy_hook"),
+        (SetToolScope, "set_tool_scope"),
     ]
 };
 
@@ -92,6 +94,17 @@ const ELICITATION_ACTIONS: [(ElicitationAction, &str); 3] = [
     (ElicitationAction::Accept, "accept"),
     (ElicitationAction::Decline, "decline"),
     (ElicitationAction::Cancel, "cancel"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolScope {
+    Restrict,
+    VisibleGlobal,
+}
+
+const TOOL_SCOPES: [(ToolScope, &str); 2] = [
+    (ToolScope::Restrict, "restrict"),
+    (ToolScope::VisibleGlobal, "visible_global"),
 ];
 
 fn literal_name<T: Copy + PartialEq>(table: &[(T, &'static str)], item: T) -> &'static str {
@@ -145,6 +158,7 @@ pub struct RuleEffect {
     pub script: Option<String>,
     pub timeout_seconds: Option<f64>,
     pub handler: Option<String>,
+    pub scope: Option<ToolScope>,
 }
 
 const EFFECT_FIELDS: &[&str] = &[
@@ -188,6 +202,7 @@ const EFFECT_FIELDS: &[&str] = &[
     "script",
     "timeout_seconds",
     "handler",
+    "scope",
 ];
 
 /// The fields an effect of each type writes a session variable through
@@ -291,6 +306,7 @@ impl RuleEffect {
             script: s("script")?,
             timeout_seconds: fields::opt_float(obj, "timeout_seconds", path)?,
             handler: s("handler")?,
+            scope: fields::opt_choice(obj, "scope", &TOOL_SCOPES, path)?,
         };
         effect.validate(obj, path)?;
         Ok(effect)
@@ -300,6 +316,10 @@ impl RuleEffect {
     fn validate(&self, obj: &Obj, path: &str) -> Result<()> {
         let invalid = |message| Err(BodyValidationError::new(path, ErrorKind::Invalid(message)));
         let ty = self.effect_type;
+        if ty != EffectType::SetToolScope && obj.contains_key("scope") {
+            return invalid("scope is only valid on set_tool_scope effects");
+        }
+
         if self.recovery_when.is_some() && ty != EffectType::Block {
             return invalid("recovery_when is only valid on block effects");
         }
@@ -315,6 +335,7 @@ impl RuleEffect {
             EffectType::LoadSkill => &["skill"],
             EffectType::RunCommand => &["command"],
             EffectType::ProxyHook => &["handler"],
+            EffectType::SetToolScope => &["scope"],
             _ => &[],
         };
         if let Some(missing) = required
@@ -492,6 +513,9 @@ impl RuleEffect {
             self.timeout_seconds.map_or(Value::Null, Value::from),
         );
         put("handler", s(&self.handler));
+        if let Some(scope) = self.scope {
+            put("scope", Value::from(literal_name(&TOOL_SCOPES, scope)));
+        }
         Value::Object(out)
     }
 }
