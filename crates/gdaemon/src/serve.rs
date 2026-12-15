@@ -432,12 +432,13 @@ where
         if let Some(port) = composer_release.clone() {
             extensions.insert(port);
         }
-        let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
+        let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
             composer_release,
             worker_ops: supervisor.worker_ops(),
-        })?;
+        };
+        let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
         let policy = mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch()));
         let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
