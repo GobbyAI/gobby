@@ -28,13 +28,17 @@ pub struct PageCursor {
     pub id: Uuid,
 }
 
-/// One session of a pending page: what the cycle needs before it reads the row again.
+/// One session of a pending page: what the cycle needs before it reads the row again, and the
+/// binding (machine, project, source, external id, transcript path) the page observed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     pub id: Uuid,
     pub external_id: String,
     pub transcript_path: Option<String>,
     pub created_at: DateTime<Utc>,
+    pub machine_id: Uuid,
+    pub project_id: Uuid,
+    pub source: String,
 }
 
 impl Pending {

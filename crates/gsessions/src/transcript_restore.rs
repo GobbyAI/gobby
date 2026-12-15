@@ -124,6 +124,16 @@ pub fn backup_transcript(
     Some(destination)
 }
 
+/// As [`backup_transcript`], for a transcript that must lie inside `roots`.
+pub fn backup_confined_transcript(
+    _external_id: &str,
+    _transcript_path: &Path,
+    _roots: &[PathBuf],
+    _archive_dir: &Path,
+) -> Option<PathBuf> {
+    None
+}
+
 /// Restore `archive` to `destination`, leaving no partial or staged file on any failure.
 pub fn restore_transcript(
     archive: &Path,

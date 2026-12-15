@@ -2787,6 +2787,30 @@ fn processing_services(
     )
 }
 
+/// A transcript of three exchanges. The cycle rebuilds stats before it reads the row again,
+/// and one assistant text is one turn, so a session that asks a model needs three.
+fn write_turns_transcript(path: &Path) -> Result<()> {
+    let text: String = (0..3)
+        .flat_map(|turn| {
+            [
+                claude_line(
+                    2 * turn,
+                    "user",
+                    "Record a summary from the same session route.",
+                ),
+                claude_line(
+                    2 * turn + 1,
+                    "assistant",
+                    "Reviewed a synthetic transcript and recorded its outcome.",
+                ),
+            ]
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(path, text)?;
+    Ok(())
+}
+
 /// An expired session of `source` on this machine, with `turns` turns.
 async fn seed_expired(
     pool: &Pool,
@@ -2963,7 +2987,7 @@ fn processing_without_a_model_pins_both_outcomes() -> Result<()> {
     with_session("active", async |pool| {
         let pool = Arc::new(pool);
         let human_path = home.transcript("process-human.jsonl");
-        write_transcript(&human_path)?;
+        write_turns_transcript(&human_path)?;
         let human = seed_expired(
             &pool,
             PROCESS_HUMAN_SESSION,
@@ -3045,7 +3069,7 @@ fn processing_cycle_marks_with_real_collaborators() -> Result<()> {
     with_session("active", async |pool| {
         let pool = Arc::new(pool);
         let path = home.transcript("process-cycle.jsonl");
-        write_transcript(&path)?;
+        write_turns_transcript(&path)?;
         let valid =
             seed_expired(&pool, PROCESS_VALID_SESSION, 88, "claude", Some(&path), 5).await?;
         let model = open_model(&markdown);
@@ -3067,6 +3091,72 @@ fn processing_cycle_marks_with_real_collaborators() -> Result<()> {
                 .await?
                 .is_empty(),
             "a processed transcript leaves the page"
+        );
+        Ok(())
+    })
+}
+
+const PROCESS_MOVED_MACHINE_SESSION: &str = "58100000-0000-4000-9000-000000000108";
+const PROCESS_MOVED_PROJECT_SESSION: &str = "58100000-0000-4000-9000-000000000109";
+const PROCESS_BOUND_SESSION: &str = "58100000-0000-4000-9000-000000000110";
+
+/// The stats step writes only while the row keeps the page's binding: a row moved to another
+/// machine or project after the page keeps its stats, and the unmoved control takes them.
+#[test]
+fn processing_stats_keep_the_page_binding() -> Result<()> {
+    let home = RouteHome::new()?;
+    with_session("active", async |pool| {
+        let pool = Arc::new(pool);
+        seed_elsewhere(&pool).await?;
+        let mut seeded = Vec::new();
+        for (seq, id) in [
+            (91, PROCESS_MOVED_MACHINE_SESSION),
+            (92, PROCESS_MOVED_PROJECT_SESSION),
+            (93, PROCESS_BOUND_SESSION),
+        ] {
+            let path = home.transcript(&format!("process-bound-{seq}.jsonl"));
+            write_transcript(&path)?;
+            seeded.push(seed_expired(&pool, id, seq, "claude", Some(&path), 5).await?);
+        }
+        let services = processing_services(&pool, &home, None);
+        let page = services
+            .pending(None, 10)
+            .await
+            .map_err(|_| anyhow::anyhow!("the page read fails"))?;
+        assert_eq!(page.len(), 3, "the three sessions are paged");
+
+        let client = pool.get().await?;
+        client
+            .execute(
+                "UPDATE sessions SET machine_id = $2 WHERE id = $1",
+                &[&seeded[0].id, &HOOK_MACHINE],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET project_id = $2 WHERE id = $1",
+                &[&seeded[1].id, &HOOK_PROJECT],
+            )
+            .await?;
+        drop(client);
+        for pending in &page {
+            let _ = services.persist_stats(pending).await;
+        }
+
+        for row in &seeded[..2] {
+            let stored = stored_row(&pool, row.id).await?;
+            assert_eq!(
+                (stored.message_count, stored.last_assistant_content),
+                (row.message_count, row.last_assistant_content.clone()),
+                "{} moved after the page and keeps its stats",
+                row.id
+            );
+        }
+        let bound = stored_row(&pool, seeded[2].id).await?;
+        assert_eq!(
+            bound.message_count,
+            Some(2),
+            "the unmoved control takes its stats"
         );
         Ok(())
     })

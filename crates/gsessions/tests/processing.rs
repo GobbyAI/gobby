@@ -147,12 +147,21 @@ impl Recorded {
         &self.sessions[self.index(name)].1
     }
 
+    /// The page's binding: this machine and project, and the source the session had when paged.
     fn pending_row(&self, name: &str) -> Pending {
+        let spec = self.spec(name);
+        let source = spec["page_source"]
+            .as_str()
+            .or_else(|| spec["current"]["source"].as_str())
+            .unwrap_or("claude");
         Pending {
             id: self.id(name),
             external_id: name.to_owned(),
             transcript_path: Some(format!("<home>/transcripts/{name}.jsonl")),
             created_at: self.created_at(name),
+            machine_id: MACHINE,
+            project_id: PROJECT,
+            source: source.to_owned(),
         }
     }
 
@@ -195,9 +204,24 @@ impl ProcessingHost for Recorded {
         self.call(json!(["get", name]));
         let current = &self.spec(&name)["current"];
         let row = (!current.is_null()).then(|| {
+            // The reread row keeps the page's binding unless the case moves it.
             let mut row = session_row::row(MACHINE, None, &name);
             row.id = id;
             row.project_id = PROJECT;
+            if current["machine"] == "remote" {
+                row.machine_id = REMOTE;
+            }
+            if current["project"] == "elsewhere" {
+                row.project_id = ELSEWHERE;
+            }
+            if let Some(external_id) = current["external_id"].as_str() {
+                row.external_id = external_id.to_owned();
+            }
+            row.transcript_path = Some(
+                current["transcript_path"]
+                    .as_str()
+                    .map_or_else(|| format!("<home>/transcripts/{name}.jsonl"), str::to_owned),
+            );
             row.status = current["status"].as_str().map(str::to_owned);
             row.source = current["source"].as_str().unwrap_or("claude").to_owned();
             row.agent_depth = current["agent_depth"].as_i64().map(|depth| depth as i32);
@@ -477,6 +501,78 @@ fn processing_cycle_follows_python_for_each_outcome() -> Result<()> {
         host.calls(),
         vec![json!(["pending", "synthetic-proc-child", 10])]
     );
+    Ok(())
+}
+
+/// A row whose machine, project, source, external id or transcript path changed between the
+/// page and the reread gets no summary, mark, failure or backup; the cursor still passes it.
+#[test]
+fn processing_cycle_refuses_a_row_moved_after_the_page() -> Result<()> {
+    // Each moved row changes one bound field after the page; the last row is the control.
+    let changes = [
+        ("moved-machine", "machine", "remote"),
+        ("moved-project", "project", "elsewhere"),
+        ("moved-source", "source", "codex"),
+        ("moved-external", "external_id", "other"),
+        (
+            "moved-path",
+            "transcript_path",
+            "<home>/transcripts/other.jsonl",
+        ),
+        ("unmoved", "status", "expired"),
+    ];
+    let sessions: Vec<Value> = changes
+        .iter()
+        .map(|(name, key, value)| {
+            let mut current = json!({"status": "expired", "turn_count": 5});
+            current[*key] = json!(value);
+            let artifacts = json!({"success": true, "source_context_hash": "moved-hash"});
+            json!({"name": name, "current": current, "artifacts": artifacts})
+        })
+        .collect();
+    let mut request = json!({ "sessions": sessions });
+    // The page saw the source the reread row no longer has.
+    request["sessions"][2]["page_source"] = json!("claude");
+    for (name, _, _) in &changes[..5] {
+        let name = *name;
+        let host = Recorded::new(&request, vec![page(&[name])])?;
+        let mut cursor = None;
+        let marked = block_on(run_processing_cycle(&host, &mut cursor, 10))
+            .map_err(|_| anyhow!("{name}: the cycle failed"))?;
+        assert_eq!(
+            host.calls(),
+            vec![
+                json!(["pending", null, 10]),
+                json!(["stats", name]),
+                json!(["get", name])
+            ],
+            "{name}"
+        );
+        assert_eq!(marked, 0, "{name}");
+        assert_eq!(
+            cursor.map(|cursor| host.name(cursor.id)),
+            Some(name.to_owned()),
+            "{name}"
+        );
+    }
+
+    // The control keeps its binding and is processed in full.
+    let host = Recorded::new(&request, vec![page(&["unmoved"])])?;
+    let mut cursor = None;
+    let marked = block_on(run_processing_cycle(&host, &mut cursor, 10))
+        .map_err(|_| anyhow!("unmoved: the cycle failed"))?;
+    assert_eq!(
+        host.calls(),
+        vec![
+            json!(["pending", null, 10]),
+            json!(["stats", "unmoved"]),
+            json!(["get", "unmoved"]),
+            json!(["artifacts", "unmoved", true]),
+            json!(["mark", "unmoved", "moved-hash"]),
+            json!(["backup", "unmoved"])
+        ]
+    );
+    assert_eq!(marked, 1);
     Ok(())
 }
 
