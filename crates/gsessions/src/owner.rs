@@ -1,9 +1,12 @@
 //! Owner capabilities for session read projections.
 
 use std::fmt::Display;
+use std::sync::Arc;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::route_family::BoxFut;
+use serde_json::Value;
+use uuid::Uuid;
 
 use crate::model::SessionRow;
 use crate::ports::{
@@ -40,4 +43,77 @@ pub struct DetailOwners<'a> {
 pub(crate) fn internal(action: &'static str, error: impl Display) -> DomainError {
     tracing::error!(%error, "{action} failed");
     DomainError::new(DomainErrorClass::Internal, "Internal server error")
+}
+
+/// The machine that owns a remote session, reached from the hub (Decision 2, Debt B9).
+/// Where Python refuses a session another machine owns, the native service sends the
+/// request to that machine and answers with the owner's reply; it reads and writes
+/// nothing of its own. An offline or unknown owner is `OwnerUnavailable`, answered
+/// explicitly and never served from this machine's files. Dormant: the daemon binds no
+/// channel until the node commands carry these requests, so every remote owner meets the
+/// explicit owner-unavailable answer.
+pub trait OwnerChannel: Send + Sync {
+    /// `get_session_commits` on the owner: its tool result object.
+    fn session_commits(&self, request: OwnerCommits)
+    -> BoxFut<'_, Result<Value, OwnerUnavailable>>;
+
+    /// `GET /api/sessions/{session_id}/messages` on the owner.
+    fn session_messages(
+        &self,
+        request: OwnerMessages,
+    ) -> BoxFut<'_, Result<OwnerReply, OwnerUnavailable>>;
+
+    /// `POST /api/sessions/{session_id}/generate-summary` on the owner.
+    fn generate_summary(
+        &self,
+        request: OwnerSummary,
+    ) -> BoxFut<'_, Result<OwnerReply, OwnerUnavailable>>;
+}
+
+/// The family's owner channel, read from the family context's extensions.
+#[derive(Clone)]
+pub struct OwnerChannelPort(pub Arc<dyn OwnerChannel>);
+
+/// A commits read for the owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerCommits {
+    pub machine_id: Uuid,
+    pub session_id: Uuid,
+    pub max_commits: i64,
+}
+
+/// A rendered-messages read for the owner, with the caller's query string as sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerMessages {
+    pub machine_id: Uuid,
+    pub session_id: Uuid,
+    /// The raw query, without its `?`; empty when there is none.
+    pub query: String,
+}
+
+/// A summary generation for the owner, with the caller's body exactly as sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerSummary {
+    pub machine_id: Uuid,
+    pub session_id: Uuid,
+    /// Empty for a request without a body.
+    pub body: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+/// The owner's HTTP answer, relayed as it came.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerReply {
+    pub status: u16,
+    pub body: Value,
+}
+
+/// The owner cannot be reached: offline, unknown, or on a contract that lacks the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerUnavailable;
+
+/// The explicit answer for an owner the hub cannot reach: an HTTP route's 503 `detail`, and
+/// a tool's `error`.
+pub fn owner_unavailable_message(session_id: Uuid, machine_id: Uuid) -> String {
+    format!("Session {session_id} is owned by machine {machine_id}, which is unavailable")
 }

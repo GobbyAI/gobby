@@ -7,7 +7,7 @@ use std::io::{BufWriter, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
 use axum::Router;
@@ -25,6 +25,10 @@ use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::mcp::{SERVER, SessionsTools};
 use gobby_sessions::model::TaskRefs;
+use gobby_sessions::owner::{
+    OwnerChannel, OwnerChannelPort, OwnerCommits, OwnerMessages, OwnerReply, OwnerSummary,
+    OwnerUnavailable, owner_unavailable_message,
+};
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost};
@@ -482,13 +486,6 @@ struct DeclaredDivergence {
     candidate: &'static str,
 }
 
-/// B9: Python answers a remote-owned session with 500; the native route names the owner.
-const REMOTE_OWNER: DeclaredDivergence = DeclaredDivergence {
-    case: "messages.remote_owner",
-    python_status: 500,
-    candidate: "candidate_response",
-};
-
 /// B9 with no local machine identity.
 const UNAVAILABLE_LOCAL: DeclaredDivergence = DeclaredDivergence {
     case: "messages.unavailable_local_machine",
@@ -614,13 +611,15 @@ async fn tool(registry: &ToolRegistry, name: &str, args: Value) -> Value {
     }
 }
 
+/// With no local machine identity no owner can be told apart, so the read is refused
+/// before reader I/O. A known remote owner is served instead (B9): see
+/// `messages_serve_a_remote_owner`.
 #[test]
-fn messages_remote_owner_returns_explicit_403() -> Result<()> {
+fn messages_without_local_identity_refuse_before_reader_io() -> Result<()> {
     // sessions.machine_id is NOT NULL, so Python's `unassigned` owner cannot be seeded here.
     let corpus: Value = serde_json::from_str(CORPUS)?;
-    let remote = declared(&corpus, &REMOTE_OWNER)?;
     let unavailable = declared(&corpus, &UNAVAILABLE_LOCAL)?;
-    let (owned, missing_local, control) = with_session("active", async |pool| {
+    let (missing_local, control) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let probe = unreadable(&home, "remote.jsonl")?;
         seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
@@ -635,20 +634,15 @@ fn messages_remote_owner_returns_explicit_403() -> Result<()> {
         .await?;
         let pool = Arc::new(pool);
         let served = router(services(Arc::clone(&pool), &home));
-        let owned = rendered_as(&served, OWNER_ID, api_key()).await?;
-        // Control: the local owner's read meets the probe, so the 403 above came first.
+        // Control: the local owner's read meets the probe, so a refusal below comes first.
         let control = rendered_as(&served, HTTP_ID, api_key()).await?;
         // A second daemon home with no machine identity file.
         let bare = FixtureHome::new()?;
         fs::remove_file(bare.0.join("machine_id"))?;
         let bare_router = router(services(Arc::clone(&pool), &bare));
         let missing_local = rendered_as(&bare_router, OWNER_ID, api_key()).await?;
-        Ok((owned, missing_local, control))
+        Ok((missing_local, control))
     })?;
-    assert_eq!(
-        owned, remote,
-        "remote owner: explicit 403 before reader I/O"
-    );
     assert_eq!(
         missing_local, unavailable,
         "no local machine identity: explicit 403 naming `unavailable`"
@@ -963,4 +957,266 @@ fn message_reads_take_live_transcripts_only_from_their_folders() -> Result<()> {
         )
     );
     Ok(())
+}
+
+/// A doubled owner channel: it records each forwarded read and answers it with the scripted
+/// reply, or `OwnerUnavailable` when there is none.
+#[derive(Default)]
+struct OwnerDouble {
+    messages: Mutex<Vec<OwnerMessages>>,
+    commits: Mutex<Vec<OwnerCommits>>,
+    message_reply: Option<OwnerReply>,
+    commits_reply: Option<Value>,
+}
+
+impl OwnerDouble {
+    fn messages(&self) -> Vec<OwnerMessages> {
+        self.messages.lock().expect("forwarded reads").clone()
+    }
+
+    fn commits(&self) -> Vec<OwnerCommits> {
+        self.commits.lock().expect("forwarded reads").clone()
+    }
+}
+
+impl OwnerChannel for OwnerDouble {
+    fn session_commits(
+        &self,
+        request: OwnerCommits,
+    ) -> BoxFut<'_, Result<Value, OwnerUnavailable>> {
+        self.commits.lock().expect("forwarded reads").push(request);
+        let reply = self.commits_reply.clone().ok_or(OwnerUnavailable);
+        Box::pin(async move { reply })
+    }
+
+    fn session_messages(
+        &self,
+        request: OwnerMessages,
+    ) -> BoxFut<'_, Result<OwnerReply, OwnerUnavailable>> {
+        self.messages.lock().expect("forwarded reads").push(request);
+        let reply = self.message_reply.clone().ok_or(OwnerUnavailable);
+        Box::pin(async move { reply })
+    }
+
+    fn generate_summary(
+        &self,
+        _request: OwnerSummary,
+    ) -> BoxFut<'_, Result<OwnerReply, OwnerUnavailable>> {
+        Box::pin(async { Err(OwnerUnavailable) })
+    }
+}
+
+/// `services_on` with the fixture's transcript host and an owner channel when one is given.
+fn owner_services(pool: Arc<Pool>, home: &FixtureHome, channel: Option<Arc<OwnerDouble>>) -> Host {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(home.host(&pool));
+    if let Some(channel) = channel {
+        extensions.insert(OwnerChannelPort(channel));
+    }
+    let context = FamilyContext::new(ContextParts {
+        publisher: Arc::new(SilentPublisher),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(pool),
+        config,
+        home: home.0.clone(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    Host(SessionServices::from_context(&context))
+}
+
+fn owner_tools(pool: Arc<Pool>, channel: Option<Arc<OwnerDouble>>) -> Result<ToolRegistry> {
+    let mut tools = SessionsTools::new(pool, Arc::new(NoTaskReads), Arc::new(NoCheckouts), || {
+        Ok(MACHINE.to_string())
+    });
+    if let Some(channel) = channel {
+        tools = tools.with_owner_channel(OwnerChannelPort(channel));
+    }
+    Ok(ToolRegistry::new(vec![Box::new(tools)])?)
+}
+
+fn remote_unavailable(session: &str) -> Result<String> {
+    Ok(owner_unavailable_message(
+        Uuid::parse_str(session)?,
+        Uuid::parse_str(REMOTE)?,
+    ))
+}
+
+/// Debt B9 (waiver `sessions.http-messages.remote-owner-served`): where Python answers a
+/// session another machine owns with 500, the route forwards the read, query included, to
+/// the owning machine and relays its status and body. The local transcript is unreadable,
+/// so a local read would fail: this machine reads nothing.
+#[test]
+fn messages_serve_a_remote_owner() -> Result<()> {
+    with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let probe = unreadable(&home, "remote.jsonl")?;
+        seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
+        let pool = Arc::new(pool);
+        let owner_body = json!({"messages": [{"id": "owner-1", "content": "Owner reply."}],
+            "total_count": 1, "returned_count": 1, "format": "rendered"});
+        let channel = Arc::new(OwnerDouble {
+            message_reply: Some(OwnerReply {
+                status: 200,
+                body: owner_body.clone(),
+            }),
+            ..OwnerDouble::default()
+        });
+        let served = router(owner_services(
+            Arc::clone(&pool),
+            &home,
+            Some(Arc::clone(&channel)),
+        ));
+        assert_eq!(
+            rendered(&served, OWNER_ID, "?limit=2&offset=1").await?,
+            (200, owner_body),
+            "the owner's answer is relayed"
+        );
+        assert_eq!(
+            rendered_as(&served, OWNER_ID, api_key()).await?.0,
+            200,
+            "a read without a query is forwarded too"
+        );
+        let (machine_id, session_id) = (Uuid::parse_str(REMOTE)?, Uuid::parse_str(OWNER_ID)?);
+        assert_eq!(
+            channel.messages(),
+            vec![
+                OwnerMessages {
+                    machine_id,
+                    session_id,
+                    query: "limit=2&offset=1".into(),
+                },
+                OwnerMessages {
+                    machine_id,
+                    session_id,
+                    query: String::new(),
+                },
+            ]
+        );
+        // The owner's refusal is relayed as it came.
+        let refusing = Arc::new(OwnerDouble {
+            message_reply: Some(OwnerReply {
+                status: 404,
+                body: json!({"detail": "Session not found"}),
+            }),
+            ..OwnerDouble::default()
+        });
+        let served = router(owner_services(Arc::clone(&pool), &home, Some(refusing)));
+        assert_eq!(
+            rendered_as(&served, OWNER_ID, api_key()).await?,
+            (404, json!({"detail": "Session not found"}))
+        );
+        Ok(())
+    })
+}
+
+/// An owner the hub cannot reach, or no owner channel, fails explicitly with 503 before any
+/// reader I/O.
+#[test]
+fn messages_refuse_an_unreachable_owner() -> Result<()> {
+    with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let probe = unreadable(&home, "remote.jsonl")?;
+        seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
+        let pool = Arc::new(pool);
+        let unavailable = (503, json!({"detail": remote_unavailable(OWNER_ID)?}));
+        let offline = Arc::new(OwnerDouble::default());
+        let served = router(owner_services(
+            Arc::clone(&pool),
+            &home,
+            Some(Arc::clone(&offline)),
+        ));
+        assert_eq!(
+            rendered_as(&served, OWNER_ID, api_key()).await?,
+            unavailable,
+            "an offline owner fails explicitly"
+        );
+        assert_eq!(offline.messages().len(), 1, "the owner was asked");
+        let unbound = router(owner_services(Arc::clone(&pool), &home, None));
+        assert_eq!(
+            rendered_as(&unbound, OWNER_ID, api_key()).await?,
+            unavailable,
+            "no owner channel fails explicitly"
+        );
+        Ok(())
+    })
+}
+
+/// Debt B9 (waiver `sessions.mcp-get_session_commits.remote-owner-served`): where Python
+/// answers a session another machine owns with an error envelope, the tool forwards the
+/// read to the owning machine and answers with the owner's result. No local checkout is
+/// read: the fixture has none.
+#[test]
+fn session_commits_serve_a_remote_owner() -> Result<()> {
+    with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let probe = unreadable(&home, "remote.jsonl")?;
+        seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
+        let pool = Arc::new(pool);
+        let owner_result = json!({"success": true, "session_id": OWNER_ID,
+            "commits": [{"hash": "0123456789abcdef0123456789abcdef01234567",
+                "message": "Owner commit", "timestamp": TIMESTAMP}],
+            "count": 1});
+        let channel = Arc::new(OwnerDouble {
+            commits_reply: Some(owner_result.clone()),
+            ..OwnerDouble::default()
+        });
+        let registry = owner_tools(Arc::clone(&pool), Some(Arc::clone(&channel)))?;
+        let args = json!({"session_id": OWNER_ID, "max_commits": 5});
+        assert_eq!(
+            tool(&registry, "get_session_commits", args).await,
+            owner_result,
+            "the owner's result is relayed"
+        );
+        assert_eq!(
+            channel.commits(),
+            vec![OwnerCommits {
+                machine_id: Uuid::parse_str(REMOTE)?,
+                session_id: Uuid::parse_str(OWNER_ID)?,
+                max_commits: 5,
+            }]
+        );
+        Ok(())
+    })
+}
+
+/// An owner the hub cannot reach, or no owner channel, is the tool's explicit failure.
+#[test]
+fn session_commits_refuse_an_unreachable_owner() -> Result<()> {
+    with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let probe = unreadable(&home, "remote.jsonl")?;
+        seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
+        let pool = Arc::new(pool);
+        let unavailable = json!({"success": false, "error": remote_unavailable(OWNER_ID)?});
+        let offline = Arc::new(OwnerDouble::default());
+        let registry = owner_tools(Arc::clone(&pool), Some(Arc::clone(&offline)))?;
+        let args = json!({"session_id": OWNER_ID});
+        assert_eq!(
+            tool(&registry, "get_session_commits", args.clone()).await,
+            unavailable,
+            "an offline owner fails explicitly"
+        );
+        assert_eq!(
+            offline.commits(),
+            vec![OwnerCommits {
+                machine_id: Uuid::parse_str(REMOTE)?,
+                session_id: Uuid::parse_str(OWNER_ID)?,
+                max_commits: 20,
+            }],
+            "the owner was asked, with the tool's default page"
+        );
+        let unbound = owner_tools(Arc::clone(&pool), None)?;
+        assert_eq!(
+            tool(&unbound, "get_session_commits", args).await,
+            unavailable,
+            "no owner channel fails explicitly"
+        );
+        Ok(())
+    })
 }

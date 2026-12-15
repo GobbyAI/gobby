@@ -21,6 +21,7 @@ use crate::git_views::{self, CheckoutRead};
 use crate::list::{self, McpListFilters, list_mcp_sessions};
 use crate::lookup::find_current;
 use crate::model::McpSession;
+use crate::owner::OwnerChannelPort;
 use crate::ports::{ProjectScope, TaskRead};
 use crate::readonly_query::{self, DEFAULT_ROW_LIMIT};
 use crate::refs::{SessionReference, resolve_session_ref};
@@ -76,6 +77,7 @@ pub struct SessionsTools {
     flusher: Arc<TranscriptFlusher>,
     transcripts: Option<Arc<TranscriptHost>>,
     composer_release: Option<ComposerReleasePort>,
+    owner_channel: Option<OwnerChannelPort>,
 }
 
 impl SessionsTools {
@@ -93,7 +95,20 @@ impl SessionsTools {
             flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
             transcripts: None,
             composer_release: None,
+            owner_channel: None,
         }
+    }
+
+    /// Bind the channel to the machines that own remote sessions. Unbound, a remote owner
+    /// gets the explicit owner-unavailable answer.
+    pub fn with_owner_channel(mut self, port: OwnerChannelPort) -> Self {
+        self.owner_channel = Some(port);
+        self
+    }
+
+    /// The bound owner channel, if any.
+    pub fn owner_channel(&self) -> Option<&OwnerChannelPort> {
+        self.owner_channel.as_ref()
     }
 
     /// Bind the transcript service the HTTP routes share. Unbound, the tools use the
