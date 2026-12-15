@@ -295,7 +295,6 @@ fn repeating_sealed_barrier(
         directives,
         park: raise_at_classification(false),
         seed_commands,
-        ..Case::default()
     });
     let block = two_incomplete_generations(&daemon);
     let home = home_of(&daemon);
