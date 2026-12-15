@@ -9,7 +9,6 @@ use gobby_core::family::StartupRecorder;
 use gobby_core::write_fence::WriteFence;
 
 use crate::family_start::{self, Disposition, PrepareInputs, ProcessFamilies, disposition};
-use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::StartForm;
 use anyhow::Context;
 use gobby_core::schema::SchemaRunner;
@@ -25,11 +24,11 @@ use crate::startup::readiness::{
 /// The routed target of the start's records.
 const TARGET: &str = "gobby.daemon";
 
-/// The sticky refusal of a Rust start that cannot publish its break-glass credential.
+/// The sticky refusal of a start that cannot publish its break-glass credential.
 pub const BREAK_GLASS_UNAVAILABLE: &str = "break-glass credential unavailable";
 
-/// The hub's steps before bind: the no-worker form's hub step, and the Rust-mode worker form's
-/// read-only schema verify.
+/// The hub's steps before bind: the no-worker form's hub step, and the worker form's read-only
+/// schema verify.
 pub trait HubStep {
     fn run(
         &self,
@@ -139,7 +138,6 @@ pub struct AfterAdmissionStep(pub Arc<AfterAdmissionFn>);
 /// Everything [`before_bind`] runs over. `bootstrap_path` has no default: the caller passes the
 /// path it resolved.
 pub struct BeforeBind<'a, H, R, P, K> {
-    pub mode: RunnerMode,
     pub hub: &'a H,
     pub config: &'a R,
     pub probes: &'a P,
@@ -158,13 +156,12 @@ pub enum StartOutcome {
 
 /// Runs the start up to bind for `form`.
 ///
-/// Under the Rust runner mode either form first publishes the break-glass credential under the
-/// home; a start that cannot is a sticky refusal before anything else runs. Python mode writes
-/// none, because its worker writes its own.
+/// Either form first publishes the break-glass credential under the home; a start that cannot
+/// is a sticky refusal before anything else runs.
 ///
-/// The worker form, only in Rust mode, runs the read-only schema verify, then reads the
-/// configuration and runs readiness; a verify refusal is sticky and leaves every predecessor
-/// connected. It then runs the family start hooks. The no-worker form runs the hub step, the configuration read and
+/// The worker form runs the read-only schema verify, then reads the configuration and runs
+/// readiness; a verify refusal is sticky and leaves every predecessor connected. It then runs
+/// the family start hooks. The no-worker form runs the hub step, the configuration read and
 /// readiness, the content phase and the family start hooks, then finishes the progress state. A
 /// hub refusal ends it before anything else runs.
 pub async fn before_bind<H, R, P, K>(
@@ -178,7 +175,6 @@ where
     K: ContentPhase,
 {
     let BeforeBind {
-        mode,
         hub,
         config,
         probes,
@@ -187,34 +183,30 @@ where
         progress,
         bootstrap_path: _,
     } = inputs;
-    if mode == RunnerMode::Rust {
-        if let Err(error) = write_break_glass(prepare.home.clone()).await {
-            tracing::warn!(
-                target: TARGET,
-                "gdaemon serve: could not create the break-glass credential: {error:#}"
-            );
-            return Ok(StartOutcome::Refused(BREAK_GLASS_UNAVAILABLE.to_owned()));
-        }
-        if let Err(error) = create_signing_key(prepare.home.clone()).await {
-            tracing::warn!(
-                target: TARGET,
-                "gdaemon serve: could not create or check the capability signing key; agent tokens \
-                 are refused unless it can be read: {error:#}"
-            );
-        }
+    if let Err(error) = write_break_glass(prepare.home.clone()).await {
+        tracing::warn!(
+            target: TARGET,
+            "gdaemon serve: could not create the break-glass credential: {error:#}"
+        );
+        return Ok(StartOutcome::Refused(BREAK_GLASS_UNAVAILABLE.to_owned()));
+    }
+    if let Err(error) = create_signing_key(prepare.home.clone()).await {
+        tracing::warn!(
+            target: TARGET,
+            "gdaemon serve: could not create or check the capability signing key; agent tokens \
+             are refused unless it can be read: {error:#}"
+        );
     }
     match form {
         StartForm::Worker => {
-            if mode == RunnerMode::Rust {
-                match hub.verify().await {
-                    HubOutcome::Ready(()) => {}
-                    HubOutcome::Refused(refusal) => {
-                        return Ok(StartOutcome::Refused(refusal.public_reason()));
-                    }
-                    HubOutcome::Exit(error) => return Err(error),
+            match hub.verify().await {
+                HubOutcome::Ready(()) => {}
+                HubOutcome::Refused(refusal) => {
+                    return Ok(StartOutcome::Refused(refusal.public_reason()));
                 }
-                readiness(config, probes).await?;
+                HubOutcome::Exit(error) => return Err(error),
             }
+            readiness(config, probes).await?;
         }
         StartForm::NoWorker => {
             match hub.run(progress).await {

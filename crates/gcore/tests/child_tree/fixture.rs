@@ -17,6 +17,9 @@
 //!   and, in `exit` mode, exits 0; the first INT appends to `int.log`.
 //! - `--exit-holding <dir> <bytes>`: starts a grandchild (`--sleep`) that holds stdout, reports
 //!   `grandchild.pid`, writes `<bytes>` bytes to stdout and exits 0.
+//! - `--exit-pipeless <dir>`: starts a grandchild (`--term-log <dir> exit`) on null stdio,
+//!   reports `grandchild.pid`, waits for its `ready` and exits 0, so the run sees EOF while the
+//!   grandchild lives. The grandchild's own `leader.pid` report names the grandchild.
 //! - `--self-kill`: sends itself SIGKILL (Unix) or exits 9 (elsewhere).
 //! - `--overfill <bytes> <code>`: writes `<bytes>` pattern bytes to stdout and to stderr in
 //!   alternating chunks, then exits `<code>`.
@@ -61,6 +64,7 @@ fn main() -> ExitCode {
         (Some("--exit-holding"), Some(dir), Some(bytes)) => {
             exit_holding(Path::new(dir), count(bytes))
         }
+        (Some("--exit-pipeless"), Some(dir), None) => exit_pipeless(Path::new(dir)),
         (Some("--self-kill"), None, None) => self_kill(),
         (Some("--stdio-echo"), Some(code), None) => stdio_echo(code.parse().unwrap_or(1)),
         (Some("--overfill"), Some(bytes), Some(code)) => {
@@ -294,6 +298,28 @@ fn exit_holding(dir: &Path, bytes: usize) -> ExitCode {
     }
     write_bytes(&mut std::io::stdout().lock(), b'o', bytes);
     ExitCode::SUCCESS
+}
+
+fn exit_pipeless(dir: &Path) -> ExitCode {
+    let spawned = Command::new(me())
+        .arg("--term-log")
+        .arg(dir)
+        .arg("exit")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(child) = spawned else {
+        return ExitCode::FAILURE;
+    };
+    report(dir, "grandchild.pid", &child.id().to_string());
+    for _ in 0..1500 {
+        if dir.join("ready").exists() {
+            return ExitCode::SUCCESS;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ExitCode::FAILURE
 }
 
 fn stdio_echo(code: u8) -> ExitCode {

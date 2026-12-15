@@ -52,6 +52,7 @@ pub struct NodeServices {
     pub relay: HubRelay,
     /// Whether attachment requests take the Projects family's relay, read once at start.
     pub serves_attachments: bool,
+    pub serves_chat_history: bool,
     pub hook_ledger: crate::nodes::hooks::ledger::Ledger,
     pub agents: Arc<crate::nodes::agents::NodeAgents>,
     /// Command launches read this. Its installation is verified once at startup, so a node
@@ -146,6 +147,10 @@ impl NodeServices {
             relay,
             serves_attachments: crate::front_door::files_owner::serves_attachments(
                 &bootstrap.front_door.routes,
+            ),
+            serves_chat_history: matches!(
+                bootstrap.front_door.routes.get("chat"),
+                Some(gobby_core::bootstrap::RouteBackend::Native)
             ),
             hook_ledger: crate::nodes::hooks::ledger::Ledger::new(home.join("hooks/inbox")),
             agents: Arc::new(crate::nodes::agents::NodeAgents::open(home)?),

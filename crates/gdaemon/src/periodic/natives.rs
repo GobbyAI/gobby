@@ -8,9 +8,10 @@ use chrono::{TimeDelta, Utc};
 use gobby_chat::sweep::StaleUploads;
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 pub use gobby_core::periodic::NativeContext;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 
 use crate::periodic::agent_monitor;
+use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
 use crate::periodic::registry::{
     AttemptContext, CapturedCadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
     NativeStop, ReadyReceipt,
@@ -182,12 +183,14 @@ impl NativeStep for LoopProgressCleanup {
                         ok: true,
                         error: None,
                         next_delay: None,
+                        count: None,
                     }
                 }
                 Err(error) => NativeOutcome {
                     ok: false,
                     error: Some(error.to_string()),
                     next_delay: None,
+                    count: None,
                 },
             }
         })
@@ -220,30 +223,40 @@ fn definition_purge_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
 }
 
 fn definition_purge(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
-    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
-        .map_err(io::Error::other)?
-        .active;
     if context.fence.is_none() {
-        pool.revoke_fence();
+        return Err(io::Error::other(
+            "Templates retention requires a lease fence",
+        ));
     }
-    Ok(Arc::new(DefinitionPurge(Arc::new(pool))))
+    let pool = context
+        .family
+        .and_then(|family| family.serve_pool())
+        .ok_or_else(|| io::Error::other("Templates retention requires the shared serve pool"))?;
+    let capture = pool.capture_fence();
+    Ok(Arc::new(DefinitionPurge { pool, capture }))
 }
 
-struct DefinitionPurge(Arc<Pool>);
+struct DefinitionPurge {
+    pool: Arc<Pool>,
+    capture: FenceCapture,
+}
 
 impl NativeStep for DefinitionPurge {
     fn run(&self, _stop: NativeStop) -> NativeFuture {
-        let pool = Arc::clone(&self.0);
+        let pool = Arc::clone(&self.pool);
+        let capture = self.capture.clone();
         Box::pin(async move {
-            gobby_templates::retention::purge_expired(&pool, |kind, error| {
-                let error = anyhow::Error::from(error);
-                tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
-            })
-            .await;
+            capture
+                .scope(gobby_templates::retention::purge_expired(&pool, |kind, error| {
+                    let error = anyhow::Error::from(error);
+                    tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
+                }))
+                .await;
             NativeOutcome {
                 ok: true,
                 error: None,
                 next_delay: None,
+                count: None,
             }
         })
     }
@@ -317,12 +330,14 @@ impl NativeStep for ChatAttachmentSweep {
                         ok: true,
                         error: None,
                         next_delay,
+                        count: None,
                     }
                 }
                 Err(error) => NativeOutcome {
                     ok: false,
                     error: Some(error.to_string()),
                     next_delay,
+                    count: None,
                 },
             }
         })
@@ -347,6 +362,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         runtime_rotation::step,
     )
     .cut(runtime_rotation::ROTATION_CUT, runtime_rotation::cut_active),
+    NativeEntry::existing(
+        CLAIM_SWEEP_GROUP,
+        CLAIM_SWEEP_STEP,
+        Some("tasks"),
+        true,
+        claim_sweep::step,
+    )
+    .cut(CLAIM_SWEEP_CUT, claim_sweep::cut_active),
     NativeEntry::existing(
         LOOP_PROGRESS_CLEANUP,
         LOOP_PROGRESS_CLEANUP,

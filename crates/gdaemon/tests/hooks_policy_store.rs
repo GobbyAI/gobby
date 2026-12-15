@@ -44,7 +44,12 @@ fn rule_pass_reads_the_hub_checkout_row_spelling() -> Result<()> {
     )?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, unconfigured(), seams());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
 
     let glob = run(

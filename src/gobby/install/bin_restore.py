@@ -9,7 +9,9 @@ undone by restoring the generation it replaced.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess  # nosec B404 # git proves a restored source descends from the runner cut
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -37,6 +39,11 @@ from gobby.install.bin_release_identity import (
 from gobby.install.bin_set_coherence import BinarySetCoherenceError, promote_workspace_binary_set
 from gobby.install.version_probe import probe_native_bin_version
 from gobby.utils.native_bin import IDENTITY_STAMP_NAME, SET_MEMBERS, native_bin_name
+
+# Binaries built before this tag still launch the Python runner, which is retired.
+RUNNER_CUT_TAG = "refs/tags/port/CP-RUNNER-CUT"
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+_GIT_TIMEOUT_SECONDS = 10
 
 
 class RestoreError(RuntimeError):
@@ -89,6 +96,9 @@ def restore_refusal(
     schema = _schema_refusal(bin_dir, generation, members)
     if schema is not None:
         return schema
+    runner = _runner_cut_refusal(generation, members)
+    if runner is not None:
+        return runner
     return retention_refusal(bin_dir)
 
 
@@ -183,6 +193,75 @@ def _schema_refusal(bin_dir: Path, generation: Generation, members: Sequence[str
         f"generation {generation.id} was captured under another schema identity than the "
         f"installed set; restore with all members ({', '.join(SET_MEMBERS)}) together"
     )
+
+
+def _runner_cut_refusal(generation: Generation, members: Sequence[str]) -> str | None:
+    """Why the generation cannot be proven to follow the runner cut, or None.
+
+    A generation carrying gdaemon is classified by gdaemon's recorded commit alone, which must
+    be a full commit ID that git proves descends from the cut; a companion-only generation is
+    classified by its selected members the same way. A selected companion beside gdaemon may
+    record no commit, but a recorded one must name a commit the checkout knows. The cut and
+    every commit are resolved in Gobby's own source checkout, never the working directory.
+    """
+    recorded = generation.manifest["members"]
+    anchors = ["gdaemon"] if "gdaemon" in recorded else list(members)
+    companions = [name for name in members if name not in anchors]
+    crates = promotion._workspace_crates_root()
+    if crates is None:
+        return (
+            "Gobby's source checkout is unavailable, so generation "
+            f"{generation.id} cannot be proven to follow {RUNNER_CUT_TAG}"
+        )
+    checkout = crates.parent
+    cut = _git(checkout, "rev-parse", "--verify", "--quiet", f"{RUNNER_CUT_TAG}^{{commit}}")
+    if cut is None:
+        return f"{checkout} has no {RUNNER_CUT_TAG}, so generation {generation.id} is unproven"
+    for name in anchors:
+        record = recorded.get(name)
+        commit = record.get("source_commit") if isinstance(record, dict) else None
+        if not isinstance(commit, str) or _COMMIT_ID.fullmatch(commit) is None:
+            return f"generation {generation.id} records no full source commit for {name}"
+        if _git(checkout, "merge-base", "--is-ancestor", cut, commit) is None:
+            return (
+                f"{name} in generation {generation.id} was built from {commit}, which does not "
+                f"descend from {RUNNER_CUT_TAG} ({cut})"
+            )
+    for name in companions:
+        commit = recorded[name].get("source_commit")
+        if commit is None:
+            continue
+        if not isinstance(commit, str) or _COMMIT_ID.fullmatch(commit) is None:
+            return f"generation {generation.id} records a malformed source commit for {name}"
+        if _git(checkout, "cat-file", "-e", f"{commit}^{{commit}}") is None:
+            return (
+                f"{name} in generation {generation.id} records source commit {commit}, "
+                f"which {checkout} does not know"
+            )
+    return None
+
+
+def _git(checkout: Path, *args: str) -> str | None:
+    """A git command's output in checkout, or None when it fails; ambient GIT_* is ignored."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        result = subprocess.run(  # nosec B603 B607 # fixed git argv, validated operands
+            ["git", "-C", str(checkout), *args],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _source_commits(generation: Generation, names: Sequence[str]) -> dict[str, str | None]:
+    """Each named member's source commit as _runner_cut_refusal validated it; None if unrecorded."""
+    recorded = generation.manifest["members"]
+    return {name: recorded[name].get("source_commit") for name in names}
 
 
 def _copy_out(generation: Generation, members: Sequence[str]) -> Path:
@@ -320,6 +399,7 @@ def _promote(
                 {name: staging / native_bin_name(name) for name in set_members},
                 bin_dir=bin_dir,
                 source_identities=_source_identities(generation, set_members),
+                source_commits=_source_commits(generation, set_members),
                 settle=partial(_restore_sidecars, bin_dir, generation, staging),
                 # A ghook that predates --runtime-stamp has no document to capture, so nothing is
                 # written for it here. Its own --version writes the stamp beside the install, and
@@ -349,6 +429,7 @@ def _promote(
                 after_swap=partial(
                     _restore_single_member, bin_dir, generation, staging, name, replaced
                 ),
+                source_commit=_source_commits(generation, [name])[name],
             )
         except promotion.BinaryStampsNotSettledError as exc:
             raise RestoreError(f"stamps unsettled for: {name}; cause: {exc.__cause__}") from exc

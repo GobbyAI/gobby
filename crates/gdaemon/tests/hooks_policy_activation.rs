@@ -107,7 +107,7 @@ fn passes(
         unconfigured(),
         PolicySeams {
             activation: Arc::clone(activation) as Arc<dyn SessionActivation>,
-            ..seams()
+            ..seams(hub)
         },
     );
     let gateway = Arc::clone(&passes.gateway);

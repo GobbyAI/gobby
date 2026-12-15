@@ -591,6 +591,7 @@ fn wire_services(launch: &LaunchFixture) -> Result<Arc<NodeServices>> {
         bootstrap_path: launch.agents.home.join("bootstrap.yaml"),
         relay: HubRelay::new("http://127.0.0.1:9", None)?,
         serves_attachments: false,
+        serves_chat_history: false,
         hook_ledger: Ledger::new(launch.agents.home.join("hooks/inbox")),
         agents: Arc::clone(&launch.agents),
         launch: Arc::new(launch.context.clone()),

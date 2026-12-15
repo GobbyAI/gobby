@@ -2,6 +2,9 @@
 //! store and lifecycle over the run database, and the session status sink. The seams with no
 //! production owner yet are test fixtures here and nowhere else.
 
+#[path = "hooks_policy/observer_host.rs"]
+mod observer_host;
+
 use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -12,8 +15,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::Utc;
 use gobby_core::family::{
-    ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
-    FramePublisher, PublishRefused, config_channel,
+    ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices,
+    Extensions as ContextExtensions, FamilyContext, FramePublisher, PublishRefused, config_channel,
 };
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -22,6 +25,7 @@ use gobby_daemon::front_door::hook_execution::{
     CwdMarkerCheckouts, RulePass, UnboundCheckoutBackend, session_codex_observations,
 };
 use gobby_daemon::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
+use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
 use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
     PendingToolContexts, PolicySeams, UnboundActivation, adapter_execution, rule_pass, status_sink,
@@ -45,10 +49,6 @@ use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement::{RunTermination, ToolRegistrations};
 use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
-use gobby_workflows::engine::observers::{
-    ClaimRepair, ContextConfig, ObserverRead, ObserverReads, SessionRow, TaskLink, TaskRow,
-    VariableMutator,
-};
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::SessionSource;
@@ -100,7 +100,12 @@ fn rule_pass_is_composed_from_real_services() -> Result<()> {
     seed_rules(&hub)?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, unconfigured(), seams());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
     let context = context(&hub, &frames, &worker, passes.hook)?;
     let port = adapter_execution(context.clone());
 
@@ -282,7 +287,12 @@ fn one_compiled_owner_for_ingress_and_rule_pass() -> Result<()> {
             "reason": BLOCK_REASON,
         }]}),
     )?;
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, unconfigured(), seams());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
     let gateway = Arc::clone(&passes.gateway);
     let driver = Arc::clone(&passes.hook.driver);
     let worker = Arc::new(Mutex::new(Vec::new()));
@@ -388,7 +398,7 @@ fn rule_pass_reads_the_active_rule_config() -> Result<()> {
         }]}),
     )?;
     let (publisher, config) = config_channel(ConfigEpoch::unpublished());
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, config, seams());
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, config, seams(&hub));
     let gateway = Arc::clone(&passes.gateway);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -460,7 +470,7 @@ fn mixed_hook_gateway_fifo_all_cli() -> Result<()> {
         unconfigured(),
         PolicySeams {
             proxies: Arc::clone(&gate) as Arc<dyn ProxyHooks>,
-            ..seams()
+            ..seams(&hub)
         },
     );
     let gateway = Arc::clone(&passes.gateway);
@@ -595,7 +605,12 @@ fn rule_pass_reads_the_hub_active_step() -> Result<()> {
     }
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, unconfigured(), seams());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
 
     let after_tool = json!({
@@ -703,7 +718,12 @@ fn rule_pass_resolves_stored_agent_definitions() -> Result<()> {
     seed_rule(&hub, "fixture-policy-seat-ran", 10, ran)?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, unconfigured(), seams());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
     let glob = || Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
 
@@ -789,7 +809,12 @@ fn rule_pass_reads_session_helpers_from_the_hub() -> Result<()> {
     )?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, unconfigured(), seams());
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        unconfigured(),
+        seams(&hub),
+    );
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
     let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub));
 
@@ -861,7 +886,7 @@ fn native_proxy_hooks_rewrite_through_rtk() -> Result<()> {
     std::fs::set_permissions(&rtk, std::fs::Permissions::from_mode(0o755))?;
     let seams = PolicySeams {
         proxies: native_proxy_hooks(user_home.path().to_path_buf(), HashMap::new()),
-        ..seams()
+        ..seams(&hub)
     };
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::<(&'static str, Value)>::new()));
@@ -1020,6 +1045,22 @@ fn context(
     worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
     pass: RulePass,
 ) -> Result<FamilyContext> {
+    context_with_config(
+        hub,
+        frames,
+        worker,
+        pass,
+        config_channel(ConfigEpoch::unpublished()),
+    )
+}
+
+fn context_with_config(
+    hub: &Hub,
+    frames: &Arc<Frames>,
+    worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
+    (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
     assert_eq!(
         pass.tool_classes,
@@ -1036,7 +1077,6 @@ fn context(
             calls.push((op, params));
         }
     })));
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Ok(FamilyContext::new(ContextParts {
         publisher: Arc::clone(frames) as Arc<dyn FramePublisher>,
         backend: None,
@@ -1094,10 +1134,19 @@ fn unconfigured() -> watch::Receiver<ConfigEpoch> {
     config_channel(ConfigEpoch::unpublished()).1
 }
 
-fn seams() -> PolicySeams {
+fn seams(hub: &Hub) -> PolicySeams {
+    seams_with_config(hub, unconfigured())
+}
+
+fn seams_with_config(hub: &Hub, config: watch::Receiver<ConfigEpoch>) -> PolicySeams {
     PolicySeams {
         proxies: Arc::new(NoProxies),
-        observer_reads: Arc::new(NoObserverReads),
+        observer_host: ObserverHost {
+            user_home: hub.home.clone(),
+            archive_dir: hub.home.join("fixture-transcript-archive"),
+            transcript_permits: Arc::clone(hub.transcripts.permits()),
+            config,
+        },
         registrations: Arc::new(NoRegistrations),
         helpers: Arc::new(NoHelpers),
         runs: Arc::new(NoRuns),
@@ -1177,78 +1226,6 @@ impl ProxyHooks for NoProxies {
         _context: ProxyContext<'a>,
     ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
         Box::pin(async { Ok(ProxyResult::Unchanged) })
-    }
-}
-
-struct NoObserverReads;
-
-fn unread<'a, T: Send + 'a>() -> BoxFut<'a, ObserverRead<T>> {
-    Box::pin(async { ObserverRead::Unavailable })
-}
-
-impl ObserverReads for NoObserverReads {
-    fn session<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<SessionRow>> {
-        unread()
-    }
-    fn terminal_live<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<bool>> {
-        unread()
-    }
-    fn transcript<'a>(&'a self, _: &'a str, _: Option<u64>) -> BoxFut<'a, ObserverRead<String>> {
-        unread()
-    }
-    fn context_config(&self) -> Option<ContextConfig> {
-        None
-    }
-    fn tdd_skill(&self) -> Option<String> {
-        None
-    }
-    fn mutate_variables<'a>(
-        &'a self,
-        _: Uuid,
-        _: &'a [&'a str],
-        _: VariableMutator<'a>,
-    ) -> BoxFut<'a, ObserverRead<()>> {
-        unread()
-    }
-    fn variable_subset<'a>(
-        &'a self,
-        _: Uuid,
-        _: &'a [&'a str],
-    ) -> BoxFut<'a, ObserverRead<Map<String, Value>>> {
-        unread()
-    }
-    fn task<'a>(&'a self, _: &'a str) -> BoxFut<'a, ObserverRead<TaskRow>> {
-        unread()
-    }
-    fn task_by_ref<'a>(
-        &'a self,
-        _: Option<&'a str>,
-        _: &'a str,
-    ) -> BoxFut<'a, ObserverRead<TaskRow>> {
-        unread()
-    }
-    fn checkout_root<'a>(&'a self, _: &'a str) -> BoxFut<'a, ObserverRead<String>> {
-        unread()
-    }
-    fn claimed_tasks_of<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<Vec<TaskRow>>> {
-        unread()
-    }
-    fn session_task_links<'a>(&'a self, _: Uuid) -> BoxFut<'a, ObserverRead<Vec<TaskLink>>> {
-        unread()
-    }
-    fn is_ancestor<'a>(&'a self, _: Uuid, _: Uuid) -> BoxFut<'a, ObserverRead<bool>> {
-        unread()
-    }
-    fn claim_task<'a>(
-        &'a self,
-        _: &'a str,
-        _: Uuid,
-        _: Uuid,
-    ) -> BoxFut<'a, ObserverRead<ClaimRepair>> {
-        unread()
-    }
-    fn link_task<'a>(&'a self, _: Uuid, _: &'a str, _: &'a str) -> BoxFut<'a, ObserverRead<()>> {
-        unread()
     }
 }
 

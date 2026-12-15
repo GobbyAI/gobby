@@ -207,6 +207,7 @@ impl NativeStep for ProbeNative {
                     ok: true,
                     error: None,
                     next_delay: None,
+                    count: None,
                 }
             })
         }
@@ -772,53 +773,9 @@ async fn lease_loss_joins_the_drivers_within_five_seconds() {
 // The real supervisor over the fixture worker.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn python_mode_starts_neither_driver_binds_no_native_and_sends_no_periodic_frame() {
-    let python_home = tempfile::tempdir().expect("a temporary home");
+async fn rust_mode_builds_the_lease_registry_and_sends_the_periodic_schedule() {
     let probe = LeaseProbe::new(free_groups());
     let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
-    let mut python = fixture_supervisor(
-        python_home.path(),
-        &script,
-        RunnerMode::Python,
-        &probe,
-        Vec::new(),
-    );
-    let (clients, client_collector) = Clients::collect(&python);
-    let home = python_home.path().to_path_buf();
-    let (booted, any_op) = supervise(&mut python, async {
-        let booted = wait_until(SPAWN_WAIT, || !boots(&home).is_empty()).await;
-        let any_op = wait_until(QUIET, || !records(&home).is_empty()).await;
-        (booted, any_op)
-    })
-    .await;
-    client_collector.abort();
-    assert!(booted, "the Python-mode backend booted");
-    assert!(
-        !any_op,
-        "nothing was sent to the Python-mode backend while it ran"
-    );
-    assert_eq!(
-        boots(&home),
-        [false],
-        "a Python-mode backend serves no worker"
-    );
-    assert!(
-        records(&home).is_empty(),
-        "no op of any kind reached the backend"
-    );
-    assert_eq!(
-        probe.builds(),
-        0,
-        "Python mode builds no registry and binds no native"
-    );
-    assert_eq!(probe.runs(), 0, "Python mode starts no periodic driver");
-    assert!(
-        clients.published().is_empty(),
-        "Python mode creates no exchange driver: {:?}",
-        clients.list()
-    );
-
-    // The positive control: the same probe under a Rust-mode supervisor.
     let rust_home = tempfile::tempdir().expect("a temporary home");
     let mut rust = fixture_supervisor(
         rust_home.path(),
@@ -2684,7 +2641,9 @@ fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
 #[tokio::test]
 async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
     use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::write_fence::WriteFence;
 
+    const DATABASE_URL: &str = "postgresql://127.0.0.1:1/retention_test";
     let home = tempfile::tempdir().expect("a temporary bootstrap directory");
     for (mode, backend, expected) in [
         ("node", RouteBackend::Native, false),
@@ -2699,7 +2658,7 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
         };
         std::fs::write(
             home.path().join("bootstrap.yaml"),
-            format!("{mode_fields}\ndatabase_url: postgresql://127.0.0.1:1/retention_test\n"),
+            format!("{mode_fields}\ndatabase_url: {DATABASE_URL}\n"),
         )
         .expect("write the isolated bootstrap");
         let families = if backend == RouteBackend::Native {
@@ -2707,8 +2666,21 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
         } else {
             BTreeSet::new()
         };
-        let (registry, deps) =
-            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        let fence = expected.then(|| WriteFence::new("retention-fixture", 1));
+        let family = fence.as_ref().map(|fence| {
+            let pool = crate::native_pools::build_serve(DATABASE_URL)
+                .expect("construct a lazy shared pool")
+                .with_fence(fence.clone());
+            construct::family(home.path(), false, Some(Arc::new(pool)))
+        });
+        let (registry, deps) = super::daemon_lease(
+            home.path(),
+            NATIVE_STEPS,
+            &families,
+            fence.as_ref(),
+            family.as_ref(),
+            false,
+        );
         assert_eq!(deps.hub, mode == "hub", "read the bootstrap mode");
         assert_eq!(
             registry
@@ -3268,6 +3240,87 @@ fn python_cut_row() -> (Vec<String>, Vec<SegmentSpec>) {
             steps: vec![STAGED_SINGLE.to_owned()],
         }],
     )
+}
+
+#[test]
+fn claim_sweep_binds_only_for_native_tasks_on_hub() {
+    use crate::periodic::claim_sweep::{CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+    use gobby_core::bootstrap::RouteBackend;
+
+    static TASKS_FAMILY: NamedFamily = NamedFamily("tasks");
+    for (mode, backend, hub, bound) in [
+        (HUB_BOOTSTRAP, RouteBackend::Native, true, true),
+        (HUB_BOOTSTRAP, RouteBackend::Proxy, true, false),
+        (HUB_BOOTSTRAP, RouteBackend::Compare, true, false),
+        (NODE_BOOTSTRAP, RouteBackend::Native, false, false),
+    ] {
+        let home = lease_home(mode);
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &TASKS_FAMILY,
+            backend,
+        }]);
+        let (registry, deps) =
+            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        assert_eq!(deps.hub, hub);
+        assert_eq!(
+            registry
+                .bound_natives()
+                .iter()
+                .any(|name| name == CLAIM_SWEEP_STEP),
+            bound
+        );
+        let spec = registry
+            .groups()
+            .into_iter()
+            .find(|spec| spec.group == CLAIM_SWEEP_GROUP)
+            .expect("system automation group");
+        assert_eq!(
+            spec.native_error_rule(CLAIM_SWEEP_STEP),
+            bound.then_some((true, "tick"))
+        );
+        if !bound {
+            assert!(spec.segments.iter().any(|segment| {
+                matches!(segment, SegmentSpec::Python { steps } if steps.iter().any(|step| step == CLAIM_SWEEP_STEP))
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn lease_captures_the_current_config_epoch_per_attempt() {
+    use gobby_core::family::ConfigEpoch;
+
+    let home = lease_home(HUB_BOOTSTRAP);
+    let family = FamilyContext::unconfigured();
+    let (registry, _) = super::daemon_lease(
+        home.path(),
+        &[],
+        &BTreeSet::new(),
+        None,
+        Some(&family),
+        false,
+    );
+    let before = registry.capture_attempt().expect("first lease capture");
+    let epoch = ConfigEpoch {
+        revision: 42,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "synthetic.flag".to_owned(),
+            json!(false),
+        )])),
+    };
+    family
+        .config_publisher()
+        .reload(|| async { Ok::<_, std::convert::Infallible>(epoch.clone()) })
+        .await
+        .expect("publish the new epoch");
+    assert_ne!(before.epoch, epoch);
+    assert_eq!(
+        registry
+            .capture_attempt()
+            .expect("next lease capture")
+            .epoch,
+        epoch
+    );
 }
 
 #[test]
