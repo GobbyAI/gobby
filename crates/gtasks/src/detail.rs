@@ -796,6 +796,14 @@ pub async fn get_session_tasks(
     Ok(json!({"session_id": session, "tasks": tasks}))
 }
 
+pub async fn get_worked_on_task(
+    _client: &Client,
+    _session_id: &str,
+    _task_id: Option<&str>,
+) -> Result<Option<Map<String, Value>>, Error> {
+    Ok(None)
+}
+
 /// Return one page of a task's comments in creation order as `{"comments", "count", "total"}`.
 /// Every comment row counts, including receipt and attestation rows, as in Python.
 pub async fn task_comments(
