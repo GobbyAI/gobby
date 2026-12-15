@@ -106,6 +106,9 @@ mod validation;
 #[path = "validation_preview.rs"]
 mod validation_preview;
 
+#[path = "values_patch.rs"]
+mod values_patch;
+
 #[path = "verify.rs"]
 mod verify;
 
