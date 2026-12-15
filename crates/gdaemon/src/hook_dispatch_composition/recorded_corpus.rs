@@ -80,6 +80,7 @@ struct ReplayPorts {
     passes: AtomicUsize,
     stall_receipt_settlement: AtomicBool,
     rule_error: Mutex<Option<DriverError>>,
+    webhook_response: Mutex<Option<HookResponse>>,
     steps: Mutex<Vec<ReplayStep>>,
 }
 
@@ -92,6 +93,7 @@ enum ReplayStep {
     EventHandler(HookEventType),
     EndHandler(HookEventType),
     Broadcast(HookEventType),
+    WebhookDispatch(HookDecision, Option<String>),
 }
 
 impl DriverLifecycle for ReplayPorts {
@@ -134,7 +136,8 @@ impl DriverLifecycle for ReplayPorts {
                     PassMode::Full,
                 )
                 .await?;
-            if kind != HookEventType::BeforeTool {
+            if kind != HookEventType::BeforeTool || self.webhook_response.lock().unwrap().is_some()
+            {
                 self.steps.lock().unwrap().push(ReplayStep::Pass(kind));
             }
             Ok(DriverOutcome {
@@ -386,20 +389,27 @@ impl Webhooks for ReplayPorts {
         event: &'a HookEvent,
         _: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        if self.rule_error.lock().unwrap().is_some() {
+        let response = self.webhook_response.lock().unwrap().clone();
+        if response.is_some() || self.rule_error.lock().unwrap().is_some() {
             self.steps
                 .lock()
                 .unwrap()
                 .push(ReplayStep::BlockingWebhook(event.event_type));
         }
-        Box::pin(async { Ok(None) })
+        Box::pin(async move { Ok(response) })
     }
 
     fn dispatch<'a>(
         &'a self,
         _: &'a HookEvent,
-        _: &'a HookResponse,
+        response: &'a HookResponse,
     ) -> BoxFut<'a, Result<(), DispatchError>> {
+        if self.webhook_response.lock().unwrap().is_some() {
+            self.steps.lock().unwrap().push(ReplayStep::WebhookDispatch(
+                response.decision,
+                response.reason.clone(),
+            ));
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -658,6 +668,75 @@ fn dormant_dispatch_replays_the_recorded_rule_block() -> Result<()> {
         ));
         assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
         assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn dormant_dispatch_replays_the_recorded_blocking_webhook_deny() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/pipeline/cases/edge.json"
+    )))?;
+    let row = recorded_case(&corpus, "claude-blocking-webhook-denies-tool")?;
+    let reply = &row["webhook"]["reply"]["json"];
+    let decision = reply["decision"]
+        .as_str()
+        .and_then(HookDecision::from_wire)
+        .context("recorded webhook decision")?;
+    let reason = reply["reason"]
+        .as_str()
+        .context("recorded webhook reason")?;
+    with_replay(row, async |composition, fixture, checkout| {
+        let mut manager = HookManager::default();
+        let kind = HookEventType::BeforeTool;
+        *fixture.webhook_response.lock().unwrap() = Some(HookResponse {
+            decision,
+            reason: Some(reason.to_owned()),
+            ..Default::default()
+        });
+        let mut blocked = normalized_event(row, row["payload"].clone(), LOCAL_SESSION, checkout)?;
+        let response = dispatch(composition, &mut manager, &mut blocked).await?;
+        assert_eq!(response.decision, HookDecision::Block);
+        assert_eq!(response.reason.as_deref(), Some(reason));
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            std::mem::take(&mut *fixture.steps.lock().unwrap()),
+            [
+                ReplayStep::ReceiptSettlement,
+                ReplayStep::Pass(kind),
+                ReplayStep::BlockingWebhook(kind),
+                ReplayStep::Broadcast(kind),
+                ReplayStep::WebhookDispatch(HookDecision::Block, Some(reason.to_owned())),
+            ],
+        );
+
+        let root = checkout.to_str().context("UTF-8 temporary checkout")?;
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root, &local, &mut backend);
+        let hook = row["hook_type"].as_str().context("recorded hook type")?;
+        let output = ClaudeAdapter::new(hook, EpochScope::Local, &mut reads)
+            .translate_from_hook_response(response)
+            .map_err(|error| anyhow::anyhow!("render recorded webhook denial: {error}"))?;
+        assert_eq!(Value::Object(output), row["expect"]["native_output"]);
+
+        *fixture.webhook_response.lock().unwrap() = None;
+        let mut payload = row["payload"].clone();
+        payload["tool_use_id"] = json!("toolu_webhook_allow_control");
+        let mut allowed = normalized_event(row, payload, LOCAL_SESSION, checkout)?;
+        assert_eq!(
+            dispatch(composition, &mut manager, &mut allowed)
+                .await?
+                .decision,
+            HookDecision::Allow
+        );
+        assert_eq!(fixture.passes.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.handlers.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *fixture.steps.lock().unwrap(),
+            [ReplayStep::ReceiptSettlement, ReplayStep::Broadcast(kind)],
+        );
         Ok(())
     })
 }
