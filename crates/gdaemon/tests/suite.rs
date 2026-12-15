@@ -441,6 +441,9 @@ mod ui_lifecycle;
 mod voice_registration;
 
 #[cfg(unix)]
+mod voice_vocab;
+
+#[cfg(unix)]
 mod webui_replay;
 
 #[path = "waivers.rs"]
