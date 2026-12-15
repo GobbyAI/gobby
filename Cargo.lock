@@ -3314,6 +3314,8 @@ dependencies = [
  "gobby-runtime",
  "regex",
  "reqwest",
+ "schemars",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
