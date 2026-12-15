@@ -1,0 +1,688 @@
+//! A hand-off recipient adopts its pre-claim edits (`adopt_unclaimed_edits`,
+//! src/gobby/workflows/task_claim_state.py:824-870 at fa7fa2a83f). Fingerprints come from the
+//! injected probe before any lock; a refusal leaves every row unchanged.
+
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
+use gobby_tasks::write::WriteError;
+use gobby_tasks::write::claim_transfer::{
+    ActingAuthority, CheckoutProbe, CheckoutState, ClaimHandOff, ClaimRelease, ClaimScope,
+    Fingerprint, FingerprintRead, TransferError, TransferRefusal, Transferred, hand_off_claim,
+    release_claim,
+};
+use serde_json::{Value, json};
+use tokio_postgres::Client;
+
+use support::{CHILD, PROJECT, ROOT, with_database_url};
+
+const MACHINE: &str = "30000000-0000-4000-8000-000000000001";
+const FIRST: &str = "40000000-0000-4000-8000-000000000001";
+const SECOND: &str = "40000000-0000-4000-8000-000000000002";
+const ACTOR: &str = "40000000-0000-4000-8000-000000000004";
+const FENCE: &str = "task-claim-adoption-test";
+const REASON: &str = "synthetic reason";
+const CHECKOUT: &str = "/synthetic/checkout";
+
+fn with_hand_offs(test: impl AsyncFnOnce(Arc<Client>, Pool) -> Result<()>) -> Result<()> {
+    with_database_url(async move |client, url| {
+        client
+            .execute(
+                "INSERT INTO deployment_runtime(deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture')",
+                &[&FENCE],
+            )
+            .await?;
+        client
+            .batch_execute(&format!(
+                "WITH owner AS (
+                    INSERT INTO users (id, email, name, password_hash)
+                    VALUES (gen_random_uuid(), 'claim-adoption@example.invalid', 'claim adoption', 'unused')
+                    RETURNING id
+                 )
+                 INSERT INTO machines (id, owner_user_id) SELECT '{MACHINE}'::uuid, id FROM owner;
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 VALUES ('{FIRST}', 'first', '{MACHINE}', 'claude', '{PROJECT}', 1, 'active'),
+                        ('{SECOND}', 'second', '{MACHINE}', 'claude', '{PROJECT}', 2, 'active'),
+                        ('{ACTOR}', 'actor', '{MACHINE}', 'claude', '{PROJECT}', 4, 'active');
+                 UPDATE tasks SET claimed_by_session_id = '{FIRST}' WHERE id = '{ROOT}';
+                 INSERT INTO session_tasks (session_id, task_id, action)
+                 VALUES ('{FIRST}', '{ROOT}', 'claimed');"
+            ))
+            .await?;
+        let pool = Pool::build(
+            &url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-claim-adoption-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(WriteFence::new(FENCE, 1));
+        test(Arc::new(client), pool).await
+    })
+}
+
+/// A clean holder checkout whose recipient read is left to the default: the seam is unbound.
+struct Unbound;
+
+impl CheckoutProbe for Unbound {
+    fn holder_checkout<'a>(
+        &'a self,
+        _holder: &'a str,
+        _task_id: &'a str,
+    ) -> BoxFut<'a, CheckoutState> {
+        Box::pin(async { CheckoutState::Clean })
+    }
+}
+
+/// One write to the recipient's variables while the probe answers: `jsonb_set` at `path`.
+struct Drift {
+    client: Arc<Client>,
+    path: Vec<String>,
+    value: Value,
+}
+
+/// A clean holder checkout and a scripted recipient read that records every question. A root
+/// in `unavailable` gets no observation. With `drift`, it writes to the recipient while it
+/// answers and keeps the database snapshot taken right after.
+struct Scripted {
+    answers: BTreeMap<String, Fingerprint>,
+    unavailable: Vec<String>,
+    drift: Option<Drift>,
+    asked: Mutex<Vec<(String, Vec<String>)>>,
+    after_drift: Mutex<Option<Value>>,
+}
+
+fn scripted(answers: &[(&str, Fingerprint)]) -> Scripted {
+    Scripted {
+        answers: answers
+            .iter()
+            .map(|(path, answer)| ((*path).to_owned(), answer.clone()))
+            .collect(),
+        unavailable: Vec::new(),
+        drift: None,
+        asked: Mutex::new(Vec::new()),
+        after_drift: Mutex::new(None),
+    }
+}
+
+impl Scripted {
+    fn asked(&self) -> Vec<(String, Vec<String>)> {
+        self.asked
+            .lock()
+            .map(|asked| asked.clone())
+            .unwrap_or_default()
+    }
+
+    fn after_drift(&self) -> Option<Value> {
+        self.after_drift.lock().ok().and_then(|after| after.clone())
+    }
+}
+
+impl CheckoutProbe for Scripted {
+    fn holder_checkout<'a>(
+        &'a self,
+        _holder: &'a str,
+        _task_id: &'a str,
+    ) -> BoxFut<'a, CheckoutState> {
+        Box::pin(async { CheckoutState::Clean })
+    }
+
+    fn recipient_fingerprints<'a>(
+        &'a self,
+        root: &'a str,
+        paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, FingerprintRead> {
+        Box::pin(async move {
+            if let Ok(mut asked) = self.asked.lock() {
+                asked.push((root.to_owned(), paths.iter().cloned().collect()));
+            }
+            if let Some(drift) = &self.drift {
+                let written = write_drift(drift).await;
+                assert!(
+                    matches!(written, Ok(1)),
+                    "drift update did not apply within the lock timeout: the read ran under a lock"
+                );
+                let after = snapshot(&drift.client).await.ok();
+                if let Ok(mut slot) = self.after_drift.lock() {
+                    *slot = after;
+                }
+            }
+            if self
+                .unavailable
+                .iter()
+                .any(|unavailable| unavailable == root)
+            {
+                return FingerprintRead::Unavailable;
+            }
+            FingerprintRead::Observed(
+                paths
+                    .iter()
+                    .filter_map(|path| {
+                        self.answers
+                            .get(path)
+                            .map(|answer| (path.clone(), answer.clone()))
+                    })
+                    .collect(),
+            )
+        })
+    }
+}
+
+async fn write_drift(drift: &Drift) -> Result<u64> {
+    drift
+        .client
+        .batch_execute("SET lock_timeout = '2s'")
+        .await?;
+    Ok(drift
+        .client
+        .execute(
+            "UPDATE session_variables SET variables = jsonb_set(variables, $2::text[], $3::jsonb)
+             WHERE session_id = $1::text::uuid",
+            &[&SECOND, &drift.path, &drift.value],
+        )
+        .await?)
+}
+
+async fn seed_recipient(client: &Client, variables: Value) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO session_variables(session_id, variables) VALUES ($1::text::uuid, $2)",
+            &[&SECOND, &variables],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn snapshot(client: &Client) -> Result<Value> {
+    Ok(client.query_one(
+        "SELECT jsonb_build_object(
+          'tasks', (SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY id), '[]'::jsonb) FROM tasks t),
+          'links', (SELECT COALESCE(jsonb_agg(to_jsonb(s) ORDER BY session_id, task_id, action), '[]'::jsonb) FROM session_tasks s),
+          'variables', (SELECT COALESCE(jsonb_agg(to_jsonb(v) ORDER BY session_id), '[]'::jsonb) FROM session_variables v),
+          'events', (SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY id), '[]'::jsonb) FROM task_lifecycle_events e))",
+        &[],
+    ).await?.get(0))
+}
+
+async fn variables(client: &Client, session: &str) -> Result<Value> {
+    Ok(client
+        .query_opt(
+            "SELECT variables FROM session_variables WHERE session_id=$1::text::uuid",
+            &[&session],
+        )
+        .await?
+        .map_or(Value::Null, |row| row.get(0)))
+}
+
+async fn owner(client: &Client) -> Result<Option<String>> {
+    Ok(client
+        .query_one(
+            "SELECT claimed_by_session_id::text FROM tasks WHERE id=$1::text::uuid",
+            &[&ROOT],
+        )
+        .await?
+        .get(0))
+}
+
+async fn hand_off(pool: &Pool, probe: &dyn CheckoutProbe) -> Result<Transferred, TransferError> {
+    let scope = ClaimScope::default();
+    let acting = ActingAuthority {
+        session_id: ACTOR,
+        local_machine_id: MACHINE,
+        manage_task_claims: true,
+        release_own_claim: false,
+        scope: &scope,
+    };
+    let request = ClaimHandOff {
+        task_id: ROOT,
+        holder: FIRST,
+        recipient: SECOND,
+        reason: REASON,
+    };
+    hand_off_claim(pool, &acting, &request, Some(probe)).await
+}
+
+/// The recipient now holds ROOT as its active claim and its pending ledger is settled.
+async fn assert_handed(
+    client: &Client,
+    result: &Result<Transferred, TransferError>,
+) -> Result<Value> {
+    ensure!(result.is_ok(), "hand-off refused: {result:?}");
+    assert_eq!(owner(client).await?.as_deref(), Some(SECOND));
+    let recipient = variables(client, SECOND).await?;
+    assert_eq!(recipient["active_task_id"], ROOT);
+    ensure!(
+        recipient["claimed_tasks"].get(ROOT).is_some(),
+        "recipient projection lacks the handed task: {}",
+        recipient["claimed_tasks"]
+    );
+    assert_eq!(recipient["session_unclaimed_edits"], Value::Null);
+    Ok(recipient)
+}
+
+fn record(digest: Option<&str>, edited_at: f64) -> Value {
+    json!({"digest": digest, "edited_at": edited_at})
+}
+
+#[test]
+fn hand_off_adopts_a_deletion_record_whose_path_is_still_absent() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {CHECKOUT: {"gone.rs": record(None, 7.5)}},
+                "session_dirty_file_checkouts": {CHECKOUT: ["gone.rs"]},
+            }),
+        )
+        .await?;
+        let probe = scripted(&[("gone.rs", Fingerprint::Absent)]);
+        let result = hand_off(&pool, &probe).await;
+        let recipient = assert_handed(&client, &result).await?;
+        assert_eq!(
+            probe.asked(),
+            vec![(CHECKOUT.to_owned(), vec!["gone.rs".to_owned()])]
+        );
+        assert_eq!(recipient["task_edited_files"], json!({ROOT: ["gone.rs"]}));
+        assert_eq!(
+            recipient["task_edited_file_times"],
+            json!({ROOT: {"gone.rs": 7.5}})
+        );
+        assert_eq!(
+            recipient["task_edited_checkout_times"],
+            json!({ROOT: {CHECKOUT: {"gone.rs": 7.5}}})
+        );
+        assert_eq!(
+            recipient["task_edited_checkout_hashes"],
+            json!({ROOT: {CHECKOUT: {"gone.rs": null}}})
+        );
+        assert_eq!(
+            recipient["task_live_edit_starts"],
+            json!({ROOT: {CHECKOUT: {"gone.rs": 7.5}}})
+        );
+        assert_eq!(
+            recipient["task_edited_file_checkouts"],
+            json!({ROOT: {CHECKOUT: ["gone.rs"]}})
+        );
+        assert_eq!(
+            recipient["task_edited_file_checkouts_history"],
+            json!({ROOT: {CHECKOUT: ["gone.rs"]}})
+        );
+        ensure!(
+            recipient["task_edited_file_checkouts_history_started_at"].is_number(),
+            "history start not recorded: {}",
+            recipient["task_edited_file_checkouts_history_started_at"]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn hand_off_adopts_unchanged_content_and_drops_changed_content() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {CHECKOUT: {
+                    "a.rs": record(Some("aa"), 3.0),
+                    "b.rs": record(Some("bb"), 9.0),
+                }},
+                "session_dirty_file_checkouts": {CHECKOUT: ["a.rs", "b.rs"]},
+                "task_edited_file_checkouts": {CHILD: {CHECKOUT: ["b.rs", "keep.rs"]}},
+                "task_live_edit_starts": {CHILD: {"/synthetic/other": {"x.rs": 1.0}}},
+            }),
+        )
+        .await?;
+        let probe = scripted(&[
+            ("a.rs", Fingerprint::Present("ab".into())),
+            ("b.rs", Fingerprint::Present("bb".into())),
+        ]);
+        let result = hand_off(&pool, &probe).await;
+        let recipient = assert_handed(&client, &result).await?;
+        assert_eq!(
+            probe.asked(),
+            vec![(
+                CHECKOUT.to_owned(),
+                vec!["a.rs".to_owned(), "b.rs".to_owned()]
+            )]
+        );
+        assert_eq!(recipient["task_edited_files"], json!({ROOT: ["b.rs"]}));
+        assert_eq!(
+            recipient["task_edited_file_times"],
+            json!({ROOT: {"b.rs": 9.0}})
+        );
+        assert_eq!(
+            recipient["task_edited_checkout_hashes"],
+            json!({ROOT: {CHECKOUT: {"b.rs": "bb"}}})
+        );
+        // The adopted path leaves the other task's live checkout ledger; history is untouched.
+        assert_eq!(
+            recipient["task_edited_file_checkouts"],
+            json!({CHILD: {CHECKOUT: ["keep.rs"]}, ROOT: {CHECKOUT: ["b.rs"]}})
+        );
+        assert_eq!(
+            recipient["task_edited_file_checkouts_history"],
+            json!({ROOT: {CHECKOUT: ["b.rs"]}})
+        );
+        assert_eq!(
+            recipient["task_live_edit_starts"],
+            json!({
+                CHILD: {"/synthetic/other": {"x.rs": 1.0}},
+                ROOT: {CHECKOUT: {"b.rs": 9.0}},
+            })
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn an_unreadable_path_is_omitted_as_python_omits_it() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {CHECKOUT: {
+                    "n.rs": record(None, 2.0),
+                    "h.rs": record(Some("cc"), 4.0),
+                    "m.rs": record(None, 3.0),
+                }},
+                "session_dirty_file_checkouts": {CHECKOUT: ["n.rs", "h.rs", "m.rs"]},
+            }),
+        )
+        .await?;
+        // m.rs gets no answer at all, which Python's omitted path also means.
+        let probe = scripted(&[
+            ("n.rs", Fingerprint::Unreadable),
+            ("h.rs", Fingerprint::Unreadable),
+        ]);
+        let result = hand_off(&pool, &probe).await;
+        let recipient = assert_handed(&client, &result).await?;
+        assert_eq!(
+            recipient["task_edited_files"],
+            json!({ROOT: ["m.rs", "n.rs"]})
+        );
+        assert_eq!(
+            recipient["task_edited_checkout_hashes"],
+            json!({ROOT: {CHECKOUT: {"m.rs": null, "n.rs": null}}})
+        );
+        assert_eq!(
+            recipient["task_edited_file_times"],
+            json!({ROOT: {"m.rs": 3.0, "n.rs": 3.0}})
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_path_held_by_another_tasks_live_attribution_is_not_a_candidate() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {CHECKOUT: {
+                    "held.rs": record(None, 6.0),
+                    "mine.rs": record(None, 4.0),
+                    "clean.rs": record(None, 8.0),
+                }},
+                "session_dirty_file_checkouts": {CHECKOUT: ["held.rs", "mine.rs"]},
+                "task_live_edit_starts": {
+                    CHILD: {CHECKOUT: {"held.rs": 5.0}},
+                    ROOT: {CHECKOUT: {"mine.rs": 2.0}},
+                },
+            }),
+        )
+        .await?;
+        let probe = scripted(&[("mine.rs", Fingerprint::Absent)]);
+        let result = hand_off(&pool, &probe).await;
+        let recipient = assert_handed(&client, &result).await?;
+        // held.rs is another task's live path and clean.rs is no longer dirty.
+        assert_eq!(
+            probe.asked(),
+            vec![(CHECKOUT.to_owned(), vec!["mine.rs".to_owned()])]
+        );
+        assert_eq!(recipient["task_edited_files"], json!({ROOT: ["mine.rs"]}));
+        assert_eq!(
+            recipient["task_live_edit_starts"],
+            json!({
+                CHILD: {CHECKOUT: {"held.rs": 5.0}},
+                ROOT: {CHECKOUT: {"mine.rs": 2.0}},
+            })
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn records_with_no_candidate_settle_without_asking_the_probe() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {CHECKOUT: {"clean.rs": record(None, 8.0)}},
+                "session_dirty_file_checkouts": {CHECKOUT: []},
+            }),
+        )
+        .await?;
+        let result = hand_off(&pool, &Unbound).await;
+        let recipient = assert_handed(&client, &result).await?;
+        assert_eq!(recipient.get("task_edited_files"), None);
+        Ok(())
+    })
+}
+
+/// The recipient's candidate inputs change while the probe answers: a typed conflict, and
+/// the database stays exactly as the drift left it.
+async fn refused_after_drift(
+    client: Arc<Client>,
+    pool: &Pool,
+    path: &[&str],
+    value: Value,
+) -> Result<()> {
+    seed_recipient(
+        &client,
+        json!({
+            "session_unclaimed_edits": {CHECKOUT: {"a.rs": record(None, 1.0)}},
+            "session_dirty_file_checkouts": {CHECKOUT: ["a.rs"]},
+        }),
+    )
+    .await?;
+    let mut probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+    probe.drift = Some(Drift {
+        client: client.clone(),
+        path: path.iter().map(|part| (*part).to_owned()).collect(),
+        value,
+    });
+    let result = hand_off(pool, &probe).await;
+    ensure!(
+        matches!(
+            result,
+            Err(TransferError::Refused(
+                TransferRefusal::RecipientEditsChanged
+            ))
+        ),
+        "expected a recipient-edits conflict: {result:?}"
+    );
+    let after = probe
+        .after_drift()
+        .context("the probe never saw the drift applied")?;
+    assert_eq!(snapshot(&client).await?, after);
+    assert_eq!(owner(&client).await?.as_deref(), Some(FIRST));
+    Ok(())
+}
+
+#[test]
+fn a_ledger_changed_during_the_fingerprint_read_refuses_without_writes() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let late = record(None, 11.0);
+        refused_after_drift(
+            client.clone(),
+            &pool,
+            &["session_unclaimed_edits", CHECKOUT, "late.rs"],
+            late.clone(),
+        )
+        .await?;
+        assert_eq!(
+            variables(&client, SECOND).await?["session_unclaimed_edits"][CHECKOUT]["late.rs"],
+            late
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_path_cleaned_during_the_fingerprint_read_refuses_without_writes() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        refused_after_drift(
+            client,
+            &pool,
+            &["session_dirty_file_checkouts", CHECKOUT],
+            json!([]),
+        )
+        .await
+    })
+}
+
+#[test]
+fn a_path_taken_live_during_the_fingerprint_read_refuses_without_writes() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        refused_after_drift(
+            client,
+            &pool,
+            &["task_live_edit_starts"],
+            json!({CHILD: {CHECKOUT: {"a.rs": 0.5}}}),
+        )
+        .await
+    })
+}
+
+#[test]
+fn one_unobserved_root_settles_no_root() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        const OTHER: &str = "/synthetic/other";
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {
+                    CHECKOUT: {"a.rs": record(None, 1.0)},
+                    OTHER: {"b.rs": record(None, 2.0)},
+                },
+                "session_dirty_file_checkouts": {CHECKOUT: ["a.rs"], OTHER: ["b.rs"]},
+            }),
+        )
+        .await?;
+        let before = snapshot(&client).await?;
+        let mut probe = scripted(&[("a.rs", Fingerprint::Absent), ("b.rs", Fingerprint::Absent)]);
+        probe.unavailable = vec![OTHER.to_owned()];
+        let result = hand_off(&pool, &probe).await;
+        ensure!(
+            matches!(
+                &result,
+                Err(TransferError::Write(WriteError::UnadoptedEdits { session_id })) if session_id == SECOND
+            ),
+            "expected the unadopted-edits refusal: {result:?}"
+        );
+        assert_eq!(snapshot(&client).await?, before);
+        Ok(())
+    })
+}
+
+/// No observation for a pending candidate: the existing unadopted-edits refusal, no write.
+async fn refused_unobserved(client: &Client, pool: &Pool, probe: &dyn CheckoutProbe) -> Result<()> {
+    seed_recipient(
+        client,
+        json!({
+            "session_unclaimed_edits": {CHECKOUT: {"a.rs": record(None, 1.0)}},
+            "session_dirty_file_checkouts": {CHECKOUT: ["a.rs"]},
+        }),
+    )
+    .await?;
+    let before = snapshot(client).await?;
+    let result = hand_off(pool, probe).await;
+    ensure!(
+        matches!(
+            &result,
+            Err(TransferError::Write(WriteError::UnadoptedEdits { session_id })) if session_id == SECOND
+        ),
+        "expected the unadopted-edits refusal: {result:?}"
+    );
+    assert_eq!(snapshot(client).await?, before);
+    Ok(())
+}
+
+#[test]
+fn an_unbound_fingerprint_seam_refuses_pending_candidates_without_settling() -> Result<()> {
+    with_hand_offs(async |client, pool| refused_unobserved(&client, &pool, &Unbound).await)
+}
+
+#[test]
+fn an_unavailable_read_refuses_pending_candidates_without_settling() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let mut probe = scripted(&[]);
+        probe.unavailable = vec![CHECKOUT.to_owned()];
+        refused_unobserved(&client, &pool, &probe).await?;
+        assert_eq!(
+            probe.asked(),
+            vec![(CHECKOUT.to_owned(), vec!["a.rs".to_owned()])]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_recipient_with_no_pending_record_needs_no_observation() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        seed_recipient(&client, json!({"session_unclaimed_edits": {}})).await?;
+        let result = hand_off(&pool, &Unbound).await;
+        assert_handed(&client, &result).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn release_never_adopts_the_holders_pending_edits() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let pending = json!({CHECKOUT: {"a.rs": record(None, 1.0)}});
+        client
+            .execute(
+                "INSERT INTO session_variables(session_id, variables) VALUES ($1::text::uuid, $2)",
+                &[
+                    &FIRST,
+                    &json!({
+                        "session_unclaimed_edits": pending,
+                        "session_dirty_file_checkouts": {CHECKOUT: ["a.rs"]},
+                    }),
+                ],
+            )
+            .await?;
+        let scope = ClaimScope::default();
+        let acting = ActingAuthority {
+            session_id: ACTOR,
+            local_machine_id: MACHINE,
+            manage_task_claims: true,
+            release_own_claim: false,
+            scope: &scope,
+        };
+        let request = ClaimRelease {
+            task_id: ROOT,
+            holder: FIRST,
+            reason: REASON,
+        };
+        let probe = scripted(&[("a.rs", Fingerprint::Absent)]);
+        let result = release_claim(&pool, &acting, &request, Some(&probe)).await;
+        ensure!(result.is_ok(), "release refused: {result:?}");
+        assert_eq!(owner(&client).await?, None);
+        let holder = variables(&client, FIRST).await?;
+        assert_eq!(holder["session_unclaimed_edits"], pending);
+        assert_eq!(holder.get("task_edited_files"), None);
+        assert_eq!(probe.asked(), Vec::<(String, Vec<String>)>::new());
+        Ok(())
+    })
+}

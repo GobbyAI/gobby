@@ -8,8 +8,11 @@
 //!
 //! The probe runs after the authority checks and before the task row lock, so the move
 //! rechecks the named holder under the lock. A hand-off writes the recipient's claim
-//! through the shared locked claim body without the ordinary team-lineage gate. A recipient
-//! with unadopted edits still refuses there; adopting them is not ported yet.
+//! through the shared locked claim body without the ordinary team-lineage gate. Before that
+//! body, the recipient adopts its pre-claim edits ([`edit_adoption`]): the probe's
+//! [`CheckoutProbe::recipient_fingerprints`] runs before any lock, and the ledger it read is
+//! rechecked under the transfer lock. A recipient whose pending edits could not be observed
+//! keeps them, and the shared body refuses it as an ordinary claim would.
 //!
 //! The final authorization is one point in time inside the write transaction. Its locks
 //! come in this order: the recipient's claim lock (hand-off), the task row, the
@@ -26,6 +29,10 @@
 //! (`team_teardown.py:174-194`), a check-to-effect race this module does not close. The
 //! route stays dormant until the live teardown/claim policy resolves the overlap.
 
+mod edit_adoption;
+
+use std::collections::BTreeSet;
+
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableTransfer;
@@ -36,6 +43,8 @@ use super::claims::{
     AgentTaskClaimMutation, Claim, ClaimMode, ClaimPath, claim_locked, release_locked,
 };
 use super::{WriteError, column, task_json};
+
+pub use edit_adoption::{Fingerprint, FingerprintRead};
 
 /// The declared task scope of the acting session's definition (`AgentTaskScope`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,13 +78,25 @@ pub enum CheckoutState {
     Unresolved,
 }
 
-/// Inspects a holder's checkout for a task's uncommitted attributed files.
+/// Inspects a holder's checkout for a task's uncommitted attributed files, and a hand-off
+/// recipient's checkout for the content of its pending pre-claim edits.
 pub trait CheckoutProbe: Send + Sync {
     fn holder_checkout<'a>(
         &'a self,
         holder: &'a str,
         task_id: &'a str,
     ) -> BoxFut<'a, CheckoutState>;
+
+    /// Each of `paths` under the checkout `root` as it is now
+    /// (`path_fingerprints`, src/gobby/workflows/checkout_fingerprint.py:35-43). Unbound by
+    /// default: no observation.
+    fn recipient_fingerprints<'a>(
+        &'a self,
+        _root: &'a str,
+        _paths: &'a BTreeSet<String>,
+    ) -> BoxFut<'a, FingerprintRead> {
+        Box::pin(async { FingerprintRead::Unavailable })
+    }
 }
 
 /// Release `holder`'s claim on `task_id`.
@@ -110,6 +131,8 @@ pub enum TransferRefusal {
     SameSeat,
     CheckoutUnresolved,
     Uncommitted(Vec<String>),
+    /// The recipient's pending edits changed between the fingerprint read and the lock.
+    RecipientEditsChanged,
 }
 
 #[derive(Debug)]
@@ -248,6 +271,7 @@ pub async fn hand_off_claim(
     })
     .await?;
     inspect(probe, hand_off.holder, hand_off.task_id).await?;
+    let observed = edit_adoption::observe(pool, recipient_id, hand_off.task_id, probe).await?;
     let recipient_lock = AgentTaskClaimMutation(hand_off.recipient);
     let lock: &dyn LockTarget = &recipient_lock;
     pool.transaction(Some(lock), async |tx| {
@@ -264,6 +288,7 @@ pub async fn hand_off_claim(
         if holder.id == recipient.id {
             return Err(TransferRefusal::SameSeat.into());
         }
+        edit_adoption::adopt(tx, recipient.id, hand_off.task_id, &observed).await?;
         let claim = Claim {
             task_id: hand_off.task_id,
             session_id: hand_off.recipient,
