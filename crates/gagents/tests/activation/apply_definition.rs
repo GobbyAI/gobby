@@ -434,6 +434,58 @@ fn recovery_failure_keeps_success_with_step_pending() -> Result<()> {
     })
 }
 
+async fn stored_definition_binding(pool: &Pool) -> Result<Option<(Uuid, Option<Uuid>, Uuid)>> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT session_id, session_project_id, definition_id
+             FROM session_agent_definition_bindings WHERE session_id = $1",
+            &[&SESSION],
+        )
+        .await?;
+    Ok(row.map(|row| (row.get(0), row.get(1), row.get(2))))
+}
+
+#[test]
+fn explicit_apply_no_step_definition_records_session_binding() -> Result<()> {
+    with_db(async |pool| {
+        let definition_id = seed_definition(&pool, AGENT, true, &body()).await?;
+        let workspace_binding = FixtureDefinitionWorkspaceBinding::new([Ok(workspace(FOLDER))]);
+        let result = apply(&pool, &workspace_binding, input(AGENT)).await?;
+        assert_eq!(result.answer["success"], true);
+        assert_eq!(result.answer["status"], "applied");
+        assert_eq!(
+            stored_definition_binding(&pool).await?,
+            Some((SESSION, Some(PROJECT), definition_id)),
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn verified_same_pin_apply_records_missing_session_binding() -> Result<()> {
+    with_db(async |pool| {
+        let definition_id = seed_definition(&pool, AGENT, true, &body()).await?;
+        let hash = pin(&pool, "codex").await?;
+        put_variables(
+            &pool,
+            &json!({"_agent_type": AGENT, "_agent_definition_hash": hash}),
+        )
+        .await?;
+        let workspace_binding = FixtureDefinitionWorkspaceBinding::new([Ok(workspace(FOLDER))]);
+        assert_eq!(
+            apply(&pool, &workspace_binding, input(AGENT)).await?.answer,
+            unchanged(),
+        );
+        assert_eq!(
+            stored_definition_binding(&pool).await?,
+            Some((SESSION, Some(PROJECT), definition_id)),
+        );
+        Ok(())
+    })
+}
+
 #[test]
 fn unchanged_bind_writes_only_on_change() -> Result<()> {
     with_db(async |pool| {
