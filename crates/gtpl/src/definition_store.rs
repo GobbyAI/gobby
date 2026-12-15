@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 use crate::agent_identity::AgentDefinitionIdentity;
 use crate::agent_model::{AgentDefinitionBody, InputMode, format_deleted_at};
-use crate::agent_store::{StoreError, decode_tags, stored_parent, write_child};
+use crate::agent_store::{
+    StoreError, decode_tags, lock_agent_definition_names, stored_parent, write_child,
+};
 use crate::sync::python_value::value_repr;
 use crate::sync::revisions::touch_revision_in_pool;
 use crate::sync::rule_store::{PublishError, RegexExtractor, validate_regex_cap};
@@ -466,10 +468,7 @@ pub(crate) async fn create_only(
         if widening {
             return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
         }
-        // Share Python's transaction guard before looking up or locking the live row.
-        let key = format!("agent_definitions:name:{name}");
-        txn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
-            .await?;
+        lock_agent_definition_names(txn, [name.as_str()]).await?;
         // `_find_live` (`agents.py:164-175`).
         let existing = txn
             .query_opt(
@@ -559,6 +558,8 @@ pub(crate) async fn delete(pool: &Pool, id: &str) -> Result<bool, WriteFailed> {
 /// `network`, then revive the deleted row unless a live row holds its name in its scope.
 pub(crate) async fn restore(pool: &Pool, id: &str) -> Result<StoredRow, WriteFailed> {
     pool.transaction(None, async |txn| {
+        let guarded = name_for_id(txn, id).await?;
+        lock_agent_definition_names(txn, guarded.as_deref()).await?;
         refuse_locked_network(txn, id).await?;
         let Some(current) = txn
             .query_opt(
@@ -573,6 +574,11 @@ pub(crate) async fn restore(pool: &Pool, id: &str) -> Result<StoredRow, WriteFai
             )));
         };
         let name: String = current.try_get(0)?;
+        if guarded.as_deref() != Some(name.as_str()) {
+            return Err(WriteFailed::Conflict(format!(
+                "{WHAT} {id} was renamed while this restore waited"
+            )));
+        }
         let project_id: Option<String> = current.try_get(1)?;
         refuse_taken_name(txn, &name, project_id.as_deref(), id).await?;
         txn.execute(
@@ -606,7 +612,6 @@ impl LockTarget for DefinitionMutation<'_> {
 pub(crate) struct Edit {
     /// The whole new body, the step workflow included. Only a sent body meets the regex cap.
     pub body: Option<Map<String, Value>>,
-    pub name: Option<String>,
     pub description: Option<Option<String>>,
     /// A null fails the column's NOT NULL, as in Python.
     pub enabled: Option<Option<bool>>,
@@ -623,6 +628,7 @@ pub(crate) struct Edit {
 pub(crate) async fn edit<T: Send>(
     pool: &Pool,
     id: &str,
+    new_name: Option<&str>,
     extract: RegexExtractor,
     change: impl FnOnce(&StoredRow) -> Result<(Edit, T), WriteFailed> + Send,
 ) -> Result<(StoredRow, T), WriteFailed> {
@@ -631,6 +637,12 @@ pub(crate) async fn edit<T: Send>(
         return Err(not_found());
     }
     pool.transaction(Some(&DefinitionMutation(id)), async move |txn| {
+        let mut guarded = None;
+        if let Some(new_name) = new_name {
+            guarded = name_for_id(txn, id).await?;
+            lock_agent_definition_names(txn, guarded.as_deref().into_iter().chain([new_name]))
+                .await?;
+        }
         let sql = format!(
             "{SELECT_HYDRATED} WHERE a.id = $1::text::uuid AND a.deleted_at IS NULL \
              FOR UPDATE OF a"
@@ -639,11 +651,19 @@ pub(crate) async fn edit<T: Send>(
             return Err(not_found());
         };
         let current = StoredRow::from_row(&row)?;
+        if let Some(new_name) = new_name
+            && current.name != new_name
+            && guarded.as_deref() != Some(current.name.as_str())
+        {
+            return Err(WriteFailed::Conflict(format!(
+                "{WHAT} {id} was renamed while this rename waited"
+            )));
+        }
         let (edit, answer) = change(&current)?;
         if let Some(step_workflow) = &edit.step_workflow {
             write_step_workflow(txn, id, &current.name, step_workflow, extract).await?;
         }
-        let name = edit.name.as_ref().unwrap_or(&current.name);
+        let name = new_name.unwrap_or(&current.name);
         let whole = match edit.body {
             Some(body) => {
                 let whole = Value::Object(body);
@@ -663,7 +683,7 @@ pub(crate) async fn edit<T: Send>(
         if widened(&parent) || stored.as_deref().is_some_and(locked) {
             return Err(WriteFailed::Invalid(SYNC_OWNED.to_owned()));
         }
-        if edit.name.is_some() {
+        if new_name.is_some() {
             refuse_taken_name(txn, name, current.project_id.as_deref(), id).await?;
         }
         let enabled = edit.enabled.unwrap_or(Some(current.enabled));
@@ -684,7 +704,7 @@ pub(crate) async fn edit<T: Send>(
              WHERE id = $1::text::uuid",
             &[
                 &id,
-                name,
+                &name,
                 &description,
                 &enabled,
                 &pinned,
@@ -768,6 +788,16 @@ async fn refuse_taken_name(
 }
 
 /// `DefinitionNameConflictError`, as `_shared.py:197-198` words it.
+async fn name_for_id(txn: &Transaction<'_>, id: &str) -> Result<Option<String>, WriteFailed> {
+    let row = txn
+        .query_opt(
+            "SELECT name FROM agent_definitions WHERE id = $1::text::uuid",
+            &[&id],
+        )
+        .await?;
+    Ok(row.map(|row| row.try_get(0)).transpose()?)
+}
+
 fn name_conflict(name: &str, project_id: Option<&str>) -> WriteFailed {
     let scope = match project_id {
         None => "global".to_owned(),
