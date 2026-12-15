@@ -24,6 +24,7 @@ use crate::events::StatusEffects;
 use crate::model::{SessionRow, terminal_context};
 use crate::mutate::{StatusSink, dispatch_after_commit};
 use crate::ports::{SummaryJoinPort, SummaryModel, SummaryModelFailure, SummaryModelRequest};
+use crate::processing::FailureCause;
 use crate::summary_context::{
     SummaryInput, build_summary_context, first_user_goal, source_context_hash,
 };
@@ -52,6 +53,8 @@ const FEATURE_PREFIX: &str = "session_summary.";
 /// Python's answer for a summary that is not valid.
 pub(crate) const INVALID_SUMMARY: &str = "Unable to generate a valid session summary";
 pub(crate) const SESSION_CHANGED: &str = "Session changed during summary generation";
+/// The prefix of a model answer that failed validation.
+const GENERATED_INVALID: &str = "Generated session summary was invalid:";
 /// The reason appended when the model produced nothing (declared divergence: Python's
 /// detail carries no reason).
 const PROVIDER_ERROR: &str = "provider error";
@@ -126,12 +129,24 @@ pub(crate) struct SummaryDeps {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CoreFailure;
 
+/// The typed reason a generation produced no valid summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoreCause {
+    /// A failure Python's `_deterministic_summary_failure` counts against the retry budget.
+    Spent(FailureCause),
+    /// The model answered that it is unavailable, as the absent model always does.
+    ModelUnavailable,
+}
+
 /// Python's `_SummaryCoreResult`: the result object and the markdown a valid run produced,
 /// empty otherwise.
 #[derive(Clone)]
 pub(crate) struct CoreResult {
     pub(crate) result: Map<String, Value>,
     pub(crate) markdown: String,
+    /// Why no valid summary came out, typed for the processing cycle, which cannot read it
+    /// from the masked error text. `None` for a valid summary and for a transient failure.
+    pub(crate) cause: Option<CoreCause>,
     /// The row this generation's markdown follows: the exact expected row its guarded write
     /// applied against, carrying the `summary_generated_at` that write stored, or the row it
     /// read when it wrote nothing. A joined request guards its own write of the generated
@@ -243,8 +258,11 @@ fn record_persisted(generated: &mut Generated, persisted: Persisted) {
 }
 
 enum SourceError {
-    /// The transcript could not be read or parsed: the request's error, not the route's.
-    Unavailable,
+    /// The transcript holds a record that cannot be parsed: the request's error, not the
+    /// route's.
+    Corrupt,
+    /// No parser serves the session's source: the request's error, not the route's.
+    Unsupported,
     /// Anything else, answered as a masked 500.
     Internal,
 }
@@ -262,19 +280,28 @@ async fn run_core(deps: &SummaryDeps, session: &SessionRow) -> Result<CoreResult
                     "error": "Transcript file not found",
                     "session_id": session.id.to_string(),
                 });
-                return Ok(failed(result, session));
+                return Ok(failed(result, session, FailureCause::MissingSource));
             }
-            Err(SourceError::Unavailable) => {
+            Err(error @ (SourceError::Corrupt | SourceError::Unsupported)) => {
                 let result = json!({
                     "success": false,
                     "error": format!("{INVALID_SUMMARY}: {TRANSCRIPT_UNAVAILABLE}"),
                 });
-                return Ok(failed(result, session));
+                let cause = match error {
+                    SourceError::Unsupported => FailureCause::UnsupportedSource,
+                    _ => FailureCause::CorruptSource,
+                };
+                return Ok(failed(result, session, cause));
             }
             Err(SourceError::Internal) => return Err(CoreFailure),
         },
     };
     let valid = is_summary_markdown_valid(&generated.markdown);
+    let cause = if valid {
+        None
+    } else {
+        invalid_cause(&generated)
+    };
     if valid && deps.persist {
         reset_processing_failures(&deps.pool, session)
             .await
@@ -310,11 +337,26 @@ async fn run_core(deps: &SummaryDeps, session: &SessionRow) -> Result<CoreResult
     Ok(CoreResult {
         result,
         markdown,
+        cause,
         snapshot,
     })
 }
 
-fn failed(result: Value, session: &SessionRow) -> CoreResult {
+/// Python's `_deterministic_summary_failure` over an invalid generation: an invalid model
+/// answer, or nothing valid with no error at all, spends an attempt; an unavailable model is
+/// told apart for the cycle to judge; any other error is transient.
+fn invalid_cause(generated: &Generated) -> Option<CoreCause> {
+    match (generated.generation_error.as_deref(), generated.reason) {
+        (None, None) => Some(CoreCause::Spent(FailureCause::InvalidSummary)),
+        (Some(error), _) if error.starts_with(GENERATED_INVALID) => {
+            Some(CoreCause::Spent(FailureCause::InvalidSummary))
+        }
+        (Some(_), Some(PROVIDER_ERROR)) => Some(CoreCause::ModelUnavailable),
+        _ => None,
+    }
+}
+
+fn failed(result: Value, session: &SessionRow, cause: FailureCause) -> CoreResult {
     let result = match result {
         Value::Object(result) => result,
         _ => Map::new(),
@@ -322,6 +364,7 @@ fn failed(result: Value, session: &SessionRow) -> CoreResult {
     CoreResult {
         result,
         markdown: String::new(),
+        cause: Some(CoreCause::Spent(cause)),
         snapshot: session.clone(),
     }
 }
@@ -464,7 +507,7 @@ async fn transcript_source(
         return Ok(None);
     };
     if !PARSED_SOURCES.contains(&session.source.as_str()) {
-        return Err(SourceError::Unavailable);
+        return Err(SourceError::Unsupported);
     }
     Ok(Some(source))
 }
@@ -548,7 +591,7 @@ fn absent(error: TranscriptReferenceError) -> Result<(), SourceError> {
 /// A record that does not decode is the transcript's failure; any other read error is not.
 fn read_error(error: io::Error) -> SourceError {
     match error.kind() {
-        io::ErrorKind::InvalidData => SourceError::Unavailable,
+        io::ErrorKind::InvalidData => SourceError::Corrupt,
         _ => SourceError::Internal,
     }
 }
@@ -649,11 +692,7 @@ async fn generate_full_summary(
     match deps.model.generate(request).await {
         Ok(markdown) => match summary_markdown_validation_error(&markdown) {
             None => (Some(markdown), None, None),
-            Some(error) => (
-                None,
-                Some(format!("Generated session summary was invalid: {error}")),
-                None,
-            ),
+            Some(error) => (None, Some(format!("{GENERATED_INVALID} {error}")), None),
         },
         Err(SummaryModelFailure::Unavailable(capability)) => {
             (None, Some(capability), Some(PROVIDER_ERROR))

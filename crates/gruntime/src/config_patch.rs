@@ -2,21 +2,26 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, FromRequest, Request as HttpRequest, State};
 use axum::http::{Response, StatusCode, header::CONTENT_TYPE};
 use axum::response::IntoResponse;
 use gobby_core::admission::{Admission, Caller, json_media_type};
-use gobby_core::config::{ValuePolicy, public_policy};
+use gobby_core::config::{ValuePolicy, decode_dynamic_segment, public_policy};
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http};
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::grant::deployment_token;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::route_family::ProxiedCheck;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::time::{sleep, timeout};
 
 use crate::config::{active_state, json_response};
-use crate::config_write::{self, Committed, ConfigWrite, ConfigWriteError};
+use crate::config_documents::dynamic_segment_follows;
+use crate::config_write::{self, Committed, ConfigWrite, ConfigWriteError, MAX_REVISION};
 use crate::json::Json;
 use crate::secrets::SecretStore;
 use crate::validation::candidate::ConfigPatch;
@@ -103,12 +108,24 @@ pub(crate) async fn patch(
         }
     };
 
-    let mut values = BTreeMap::new();
-    if let Err(response) = flatten_values(&mut values, "", request.values) {
-        return *response;
+    let mut values = FlatValues::new();
+    let entries = request
+        .values
+        .into_iter()
+        .map(|(key, value)| (key, Json::from(&value)))
+        .collect();
+    if flatten_values(&mut values, &mut Vec::new(), entries).is_err() {
+        return failure(
+            DomainErrorClass::Validation,
+            "validation_error",
+            "Unknown or ambiguous configuration key",
+        );
     }
     let patch = ConfigPatch {
-        values: values.into_iter().collect(),
+        values: values
+            .into_iter()
+            .map(|(key, (value, _))| (key, value))
+            .collect(),
         unset: request.unset,
         secrets: Vec::new(),
     };
@@ -173,34 +190,260 @@ pub(crate) async fn patch(
     }
 }
 
+type FlatValues = BTreeMap<String, (Json, Vec<String>)>;
+
+enum FlattenError {
+    Unknown(Vec<String>),
+    Ambiguous,
+}
+
 fn flatten_values(
-    flat: &mut BTreeMap<String, Json>,
-    prefix: &str,
-    values: Map<String, Value>,
-) -> Result<(), Box<Response<Body>>> {
+    flat: &mut FlatValues,
+    path: &mut Vec<String>,
+    values: Vec<(String, Json)>,
+) -> Result<(), FlattenError> {
     for (segment, value) in values {
-        let key = if prefix.is_empty() {
-            segment
-        } else {
-            format!("{prefix}.{segment}")
-        };
+        path.push(segment);
+        let key = path.join(".");
         match (carrier().resolve(&key), value) {
             (Ok(_), value) => {
-                flat.insert(key, Json::from(&value));
+                flat.insert(key, (value, path.clone()));
             }
-            (Err(ValueError::UnknownKey(_)), Value::Object(children)) => {
-                flatten_values(flat, &key, children)?
+            (Err(ValueError::UnknownKey(_)), Json::Object(children)) => {
+                flatten_values(flat, path, children)?;
             }
-            (Err(_), _) => {
-                return Err(Box::new(failure(
-                    DomainErrorClass::Validation,
-                    "validation_error",
-                    "Unknown or ambiguous configuration key",
-                )));
+            (Err(ValueError::UnknownKey(_)), _) => {
+                return Err(FlattenError::Unknown(path.clone()));
             }
+            (Err(_), _) => return Err(FlattenError::Ambiguous),
         }
+        path.pop();
     }
     Ok(())
+}
+
+pub(crate) async fn check_proxied(
+    state: &RuntimeState,
+    request_bytes: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    if !matches!(status, StatusCode::OK | StatusCode::UNPROCESSABLE_ENTITY) {
+        return ProxiedCheck::Skipped;
+    }
+    let Ok(request) = serde_json::from_slice::<Request>(request_bytes) else {
+        // FastAPI owns the request-model error response, including its input details.
+        return ProxiedCheck::Skipped;
+    };
+    if !(0..=MAX_REVISION).contains(&request.expected_revision) {
+        return ProxiedCheck::Skipped;
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(response) else {
+        return ProxiedCheck::Mismatch("/".into());
+    };
+    let revision = if status == StatusCode::OK {
+        let Some(revision) = body["revision"].as_i64() else {
+            return ProxiedCheck::Mismatch("/revision".into());
+        };
+        revision
+    } else {
+        request.expected_revision
+    };
+
+    // The worker walks the original mapping order when selecting its first diagnostic.
+    let Ok(Json::Object(fields)) = crate::json::parse(request_bytes) else {
+        return ProxiedCheck::Skipped;
+    };
+    let entries = fields
+        .into_iter()
+        .find_map(|(name, value)| match value {
+            Json::Object(entries) if name == "values" => Some(entries),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let Ok(pool) = state.hub() else {
+        return ProxiedCheck::Skipped;
+    };
+    let store = SecretStore::new(Arc::clone(pool), state.home.clone());
+    let result: Result<ProxiedCheck, ConfigWriteError> = pool
+        .read_snapshot(async |tx| {
+            let snapshot = config_write::compare_snapshot(tx, &store).await?;
+            if snapshot.revision != revision {
+                return Ok(ProxiedCheck::Skipped);
+            }
+            let mut values = FlatValues::new();
+            match flatten_values(&mut values, &mut Vec::new(), entries) {
+                Ok(()) => {}
+                Err(FlattenError::Ambiguous) => return Ok(ProxiedCheck::Skipped),
+                Err(FlattenError::Unknown(path)) => {
+                    if path.iter().enumerate().any(|(index, segment)| {
+                        dynamic_segment_follows(&path[..index].join("."))
+                            && decode_dynamic_segment(segment).is_err()
+                    }) {
+                        return Ok(ProxiedCheck::Skipped);
+                    }
+                    return Ok(compare_refusal(
+                        status,
+                        &body,
+                        "validation_error",
+                        "Unknown configuration key",
+                        value_path(path),
+                    ));
+                }
+            }
+            for key in values.keys().chain(&request.unset) {
+                if key.starts_with("ai.generation.endpoints.")
+                    || !matches!(public_policy(key), Some(ValuePolicy::Plain))
+                    || carrier()
+                        .resolve(key)
+                        .is_ok_and(|(spec, _)| spec.activation() == "managed")
+                {
+                    return Ok(ProxiedCheck::Skipped);
+                }
+            }
+            let (values, paths) = values
+                .into_iter()
+                .map(|(key, (value, path))| ((key.clone(), value), (key, path)))
+                .unzip::<_, _, Vec<_>, BTreeMap<_, _>>();
+            let patch = ConfigPatch {
+                values,
+                unset: request.unset,
+                secrets: Vec::new(),
+            };
+            match config_write::compare_patch(tx, &store, &patch, &snapshot).await {
+                Ok(changed) if status == StatusCode::OK => {
+                    if !changed.is_empty() {
+                        return Ok(ProxiedCheck::Mismatch("/changed_keys".into()));
+                    }
+                    compare_receipt(tx, &body, &patch, request.expected_revision, revision).await
+                }
+                Ok(changed) if revision == MAX_REVISION && !changed.is_empty() => {
+                    Ok(compare_refusal(
+                        status,
+                        &body,
+                        "revision_exhausted",
+                        "Configuration revision cannot be advanced",
+                        vec!["expected_revision".into()],
+                    ))
+                }
+                Ok(_) => Ok(ProxiedCheck::Mismatch("/status".into())),
+                Err(ConfigWriteError::Invalid { message, key }) => {
+                    let path = key.map_or_else(Vec::new, |key| {
+                        paths
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| key.split('.').map(str::to_owned).collect())
+                    });
+                    Ok(compare_refusal(
+                        status,
+                        &body,
+                        "validation_error",
+                        &message,
+                        value_path(path),
+                    ))
+                }
+                Err(_) => Ok(ProxiedCheck::Skipped),
+            }
+        })
+        .await;
+    result.unwrap_or(ProxiedCheck::Skipped)
+}
+
+fn value_path(path: Vec<String>) -> Vec<String> {
+    std::iter::once("values".into()).chain(path).collect()
+}
+
+fn compare_refusal(
+    status: StatusCode,
+    body: &Value,
+    code: &str,
+    message: &str,
+    path: Vec<String>,
+) -> ProxiedCheck {
+    if status != StatusCode::UNPROCESSABLE_ENTITY {
+        return ProxiedCheck::Mismatch("/status".into());
+    }
+    let expected =
+        json!({"error": {"code": code, "message": message, "path": path, "retryable": false}});
+    for (field, pointer) in [
+        ("code", "/error/code"),
+        ("message", "/error/message"),
+        ("path", "/error/path"),
+        ("retryable", "/error/retryable"),
+    ] {
+        if body["error"][field] != expected["error"][field] {
+            return ProxiedCheck::Mismatch(pointer.into());
+        }
+    }
+    if body == &expected {
+        ProxiedCheck::Verified
+    } else {
+        ProxiedCheck::Mismatch("/error".into())
+    }
+}
+
+async fn compare_receipt(
+    tx: &Transaction<'_>,
+    body: &Value,
+    patch: &ConfigPatch,
+    expected_revision: i64,
+    revision: i64,
+) -> Result<ProxiedCheck, ConfigWriteError> {
+    let mismatch = || ProxiedCheck::Mismatch("/changed_keys".into());
+    if body["committed"] != true {
+        return Ok(ProxiedCheck::Mismatch("/committed".into()));
+    }
+    let Some(changed) = body["changed_keys"].as_array() else {
+        return Ok(mismatch());
+    };
+    let Some(keys) = changed
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<BTreeSet<_>>>()
+    else {
+        return Ok(mismatch());
+    };
+    let requested: BTreeSet<&str> = patch.keys().map(String::as_str).collect();
+    if keys.len() != changed.len() || !keys.is_subset(&requested) {
+        return Ok(mismatch());
+    }
+    if revision > MAX_REVISION || revision != expected_revision + i64::from(!keys.is_empty()) {
+        return Ok(ProxiedCheck::Mismatch("/revision".into()));
+    }
+    if keys.is_empty() {
+        return Ok(ProxiedCheck::Verified);
+    }
+    let rows = tx
+        .query(
+            "SELECT key FROM config_store WHERE revision = $1",
+            &[&revision],
+        )
+        .await?;
+    let written = rows
+        .iter()
+        .map(|row| row.try_get::<_, &str>(0))
+        .collect::<Result<BTreeSet<_>, _>>()
+        .map_err(TransactionError::from)?;
+    if !written.is_subset(&keys)
+        || keys
+            .difference(&written)
+            .any(|key| !patch.unset.contains(*key))
+    {
+        return Ok(mismatch());
+    }
+    // A missing override cannot establish the revision that removed it.
+    Ok(if written == keys {
+        ProxiedCheck::Verified
+    } else {
+        ProxiedCheck::Skipped
+    })
+}
+
+const CONFIG_WRITE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+enum PublicationReadError {
+    Pending,
+    Unavailable,
 }
 
 pub(crate) async fn committed_response(
@@ -216,41 +459,49 @@ pub(crate) async fn committed_response(
         let publisher = context.config_publisher();
         let token = deployment_token(&state.home);
         let revision = committed.revision;
-        let pending_keys = &mut pending;
-        let failed_keys = &mut failed;
-        let result: Result<_, Box<dyn std::error::Error + Send + Sync>> = publisher
-            .reload(move || async move {
-                let active = active_state(pool, &token)
-                    .await?
-                    .filter(|active| active.revision >= revision)
-                    .ok_or_else(|| {
-                        std::io::Error::other("committed configuration is not published")
-                    })?;
-                *pending_keys = active
-                    .document
-                    .pending_restart_keys
-                    .into_iter()
-                    .filter(|key| includes_key(key))
-                    .collect();
-                *failed_keys = active
-                    .document
-                    .failed_live_keys
-                    .into_iter()
-                    .filter(|(key, _)| includes_key(key))
-                    .map(|(key, failure)| {
-                        (
-                            key,
-                            json!({"revision": failure.revision, "subscriber": failure.subscriber}),
-                        )
+        let result = timeout(state.config_write_wait, async {
+            loop {
+                let result = publisher
+                    .reload(|| async {
+                        let active = active_state(pool, &token)
+                            .await
+                            .map_err(|_| PublicationReadError::Unavailable)?
+                            .filter(|active| active.revision >= revision)
+                            .ok_or(PublicationReadError::Pending)?;
+                        pending = active
+                            .document
+                            .pending_restart_keys
+                            .into_iter()
+                            .filter(|key| includes_key(key))
+                            .collect();
+                        failed = active
+                            .document
+                            .failed_live_keys
+                            .into_iter()
+                            .filter(|(key, _)| includes_key(key))
+                            .map(|(key, failure)| {
+                                (
+                                    key,
+                                    json!({"revision": failure.revision, "subscriber": failure.subscriber}),
+                                )
+                            })
+                            .collect();
+                        Ok(ConfigEpoch {
+                            revision: active.revision,
+                            active_values: Arc::new(active.document.active_values),
+                        })
                     })
-                    .collect();
-                Ok(ConfigEpoch {
-                    revision: active.revision,
-                    active_values: Arc::new(active.document.active_values),
-                })
-            })
-            .await;
-        if result.is_ok() {
+                    .await;
+                // Each reload takes a fresh read under the publisher's lock.
+                // Release it between attempts so other readers can publish.
+                match result {
+                    Err(PublicationReadError::Pending) => sleep(CONFIG_WRITE_POLL_INTERVAL).await,
+                    result => return result,
+                }
+            }
+        })
+        .await;
+        if matches!(result, Ok(Ok(_))) {
             status = if !failed.is_empty() {
                 "failed_live"
             } else if !pending.is_empty() {

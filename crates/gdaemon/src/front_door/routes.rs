@@ -207,8 +207,9 @@ impl RouteTable {
         // the decoded path; a forward from either sends the raw target. A confined caller
         // the family's browser scope does not serve on this route is refused like any
         // other refused admission.
-        let config_patch = entry.backend == RouteBackend::Native
-            && entry.family.name() == "runtime"
+        let native_runtime =
+            entry.backend == RouteBackend::Native && entry.family.name() == "runtime";
+        let config_patch = native_runtime
             && request.method() == Method::PATCH
             && request.uri().path() == gobby_runtime::PUBLIC_CONFIG_VALUES_PATH;
         let mut request = request_path::for_native(request);
@@ -227,7 +228,13 @@ impl RouteTable {
             refusal => refusal,
         };
         let (parts, body) = request.into_parts();
-        let claimed = entry.family.claims(&parts);
+        // Compare can claim an admitted operator after decoding the path. Native PATCH
+        // requires the exact raw route, so an alias keeps its existing fallback.
+        let native_patch_alias = native_runtime
+            && !config_patch
+            && parts.method == Method::PATCH
+            && parts.uri.path() == gobby_runtime::PUBLIC_CONFIG_VALUES_PATH;
+        let claimed = !native_patch_alias && entry.family.claims(&parts);
         let request = Request::from_parts(parts, body);
         match (entry.backend, claimed, refusal) {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),

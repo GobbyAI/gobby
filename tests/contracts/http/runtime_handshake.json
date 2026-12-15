@@ -34,9 +34,9 @@
           "runner_protocol": 1,
           "baseline_version": 420,
           "baseline_checksum": "e5b08e67d3f5df97cfac96b9b12aac1f4f936a9465220f27b95d6e067e207e3a",
-          "latest_version": 506,
-          "latest_checksum": "7b32fbb4f242ceb9fc73ea51272aab83171cb6ddbd2ecb7bf71d867d9ead06b2",
-          "assets_root_hash": "3319aedd069ad740795e5e5a8069de190f4bd34a2f24de8502b7a47bc444b8fc"
+          "latest_version": 507,
+          "latest_checksum": "80095e4115eb07cc221c019eb6de670e2dda6820ab5457e8c5ab41451e11e246",
+          "assets_root_hash": "c2a34567afdffa292a703aa97a2fcf436d421eaa3464ce58c87d77d9742ae598"
         },
         "principal": {
           "kind": "interactive",

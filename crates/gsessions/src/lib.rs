@@ -38,6 +38,8 @@ pub mod open_tool_errors;
 mod operator;
 pub mod owner;
 pub mod ports;
+pub mod processing;
+pub mod processing_host;
 pub mod processor;
 mod processor_effects;
 mod processor_transcripts;

@@ -8,5 +8,5 @@ pub mod wake;
 #[path = "../../tests/mailbox_support/mod.rs"]
 mod mailbox_support;
 
-pub use admission::acknowledge_in;
+pub use admission::{acknowledge_in, lock_represented_messages_in};
 pub use mailbox::{Mailbox, Message, WakeDispatcher, WakeOutcome};
