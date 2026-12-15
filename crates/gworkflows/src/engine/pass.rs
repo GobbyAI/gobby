@@ -17,7 +17,7 @@ use crate::condition::regex_specs::NativeCompiler;
 use crate::condition::rule_queries::{QueryFuture, TaskQueries};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
-use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
+use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
 use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
@@ -225,6 +225,7 @@ pub struct PassOutcome {
     pub proxy_hooks: Vec<DeferredProxyHook>,
     /// The rendered denials with their delivery metadata, in gate order.
     pub gates: Vec<BlockGate>,
+    pub tool_scope: Option<ToolScope>,
 }
 
 pub(super) struct AllowEvaluation {
@@ -457,6 +458,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             eager_changes: self.eager_changes,
             proxy_hooks: self.proxy_hooks,
             gates,
+            tool_scope: None,
         }
     }
 

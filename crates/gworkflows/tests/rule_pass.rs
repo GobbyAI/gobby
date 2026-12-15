@@ -806,3 +806,25 @@ async fn later_inline_gate_carries_no_delivery_metadata() {
         ]
     );
 }
+
+#[tokio::test]
+async fn configured_tool_scope_reaches_the_typed_pass_result() {
+    let rule = row(
+        1,
+        "fixture-scope-restriction",
+        10,
+        None,
+        json!({"event": "before_tool", "effects": [
+            {"type": "set_tool_scope", "scope": "restrict", "tools": ["fixture-tool"]}
+        ]}),
+    );
+    let mut repo = Repository::new(vec![rule]);
+    let input = PassInput {
+        data: Map::from_iter([("tool_name".into(), json!("fixture-tool"))]),
+        ..PassInput::default()
+    };
+
+    let result = subject().evaluate(&mut repo, &input).await.unwrap();
+
+    assert_eq!(result.tool_scope, Some(ToolScope::Restrict));
+}

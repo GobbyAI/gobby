@@ -129,7 +129,8 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             | EffectType::McpCall
             | EffectType::Observe
             | EffectType::LoadSkill
-            | EffectType::RunCommand => Ok(false),
+            | EffectType::RunCommand
+            | EffectType::SetToolScope => Ok(false),
         }
     }
 
