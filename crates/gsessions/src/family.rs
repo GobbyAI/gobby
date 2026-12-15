@@ -97,10 +97,7 @@ impl SessionServices {
 
     /// This machine's identity; a nil or unreadable one reads as unknown.
     pub(crate) fn local_machine(&self) -> Option<Uuid> {
-        read_machine_id_from_home(&self.home)
-            .ok()
-            .and_then(|machine| python_uuid(machine.trim()))
-            .filter(|machine| !machine.is_nil())
+        local_machine_at(&self.home)
     }
 
     /// The summary text model, `None` until the daemon inserts one.
@@ -195,7 +192,15 @@ fn publish_session_event(publisher: &dyn FramePublisher, effects: &StatusEffects
     publish_frame(publisher, &message);
 }
 
-fn publish_frame(publisher: &dyn FramePublisher, message: &Value) {
+/// The machine identity stored in `home`, as Python reads it; `None` when it is unset.
+pub(crate) fn local_machine_at(home: &Path) -> Option<Uuid> {
+    read_machine_id_from_home(home)
+        .ok()
+        .and_then(|machine| python_uuid(machine.trim()))
+        .filter(|machine| !machine.is_nil())
+}
+
+pub(crate) fn publish_frame(publisher: &dyn FramePublisher, message: &Value) {
     let _ = publisher.publish_frames(message, vec![message.to_string()]);
 }
 

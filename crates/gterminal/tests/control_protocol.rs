@@ -783,6 +783,121 @@ fn attach_input_frames(
 }
 
 #[test]
+fn default_host_admits_more_than_128_frame_attachments() {
+    let mut host = embed_support::spawn_host(&[]);
+    let mut control = embed_support::control(&host);
+    let mut frames = Vec::new();
+    for index in 1..=17 {
+        let pane = committed_pane(
+            &mut host,
+            &mut control,
+            index,
+            &format!("attachment-pool-{index}"),
+            "exec sleep 60",
+        );
+        for _ in 0..8 {
+            frames.push(attach_input_frames(&host, &pane.host_terminal_id).0);
+        }
+    }
+    let ping = rpc(&mut control, "ping", json!({}));
+    assert_eq!(ping["attachment_counts"]["total"], 136);
+    drop(frames);
+    shutdown_host(&mut host, &mut control);
+}
+
+#[test]
+fn default_host_admits_32_views_of_one_pane() {
+    let mut host = embed_support::spawn_host(&[]);
+    let mut control = embed_support::control(&host);
+    let pane = committed_pane(&mut host, &mut control, 1, "viewer-fanout", "exec sleep 60");
+    let frames: Vec<_> = (0..32)
+        .map(|_| attach_input_frames(&host, &pane.host_terminal_id).0)
+        .collect();
+    let ping = rpc(&mut control, "ping", json!({}));
+    assert_eq!(ping["attachment_counts"]["total"], 32);
+    drop(frames);
+    shutdown_host(&mut host, &mut control);
+}
+
+#[test]
+fn native_reservations_do_not_consume_the_attachment_ceiling() {
+    let mut host = embed_support::spawn_host(&["--max-attachments-total", "5"]);
+    let mut control = embed_support::control(&host);
+    for index in 0..200 {
+        let terminal = format!("entitlement-{index}");
+        let reserved = rpc(
+            &mut control,
+            "reserve_observer",
+            json!({"terminal_id": terminal, "reserve_key": terminal}),
+        );
+        assert_eq!(reserved["ok"], true, "reservation {index}: {reserved}");
+    }
+    let ping = rpc(&mut control, "ping", json!({}));
+    assert_eq!(ping["attachment_counts"]["total"], 0);
+    shutdown_host(&mut host, &mut control);
+}
+
+#[test]
+fn configured_ceiling_keeps_four_lifecycle_slots() {
+    use gobby_terminal::protocol::{ClientMessage, ServerMessage};
+
+    let mut host = embed_support::spawn_host(&[
+        "--max-attachments-total",
+        "132",
+        "--max-attachments-per-terminal",
+        "64",
+    ]);
+    let mut control = embed_support::control(&host);
+    let panes: Vec<_> = (1..=4)
+        .map(|index| {
+            committed_pane(
+                &mut host,
+                &mut control,
+                index,
+                &format!("reserve-{index}"),
+                "exec sleep 60",
+            )
+        })
+        .collect();
+    let observers: Vec<_> = panes
+        .iter()
+        .enumerate()
+        .map(|(index, pane)| {
+            attach_native_frames(
+                &host,
+                &pane.host_terminal_id,
+                pane.reservation_id.clone(),
+                index,
+            )
+        })
+        .collect();
+    let mut viewers = Vec::new();
+    for pane in &panes[..2] {
+        for _ in 0..64 {
+            viewers.push(attach_input_frames(&host, &pane.host_terminal_id).0);
+        }
+    }
+    let ping = rpc(&mut control, "ping", json!({}));
+    assert_eq!(
+        ping["attachment_counts"],
+        json!({"total": 132, "direct": 128, "proxy": 0, "observer": 4})
+    );
+    let mut extra = connect_ansi_frames(&host);
+    embed_support::write_msg(
+        &mut extra,
+        &ClientMessage::AttachTerminal {
+            host_terminal_id: panes[2].host_terminal_id.clone(),
+            reservation_id: None,
+        },
+    );
+    assert!(
+        matches!(frame_reply(&mut extra), ServerMessage::Error { code, .. } if code == "capacity")
+    );
+    drop((viewers, observers, extra));
+    shutdown_host(&mut host, &mut control);
+}
+
+#[test]
 fn second_attach_on_the_same_frame_socket_retires_the_previous_id() {
     use gobby_terminal::protocol::{
         ClientMessage, ServerMessage, DEFAULT_MAX_ATTACHMENTS_PER_TERMINAL,
@@ -1803,9 +1918,8 @@ fn snapshot_text_mode_answers_plainly_when_history_holds_only_styling() {
     shutdown_after_snapshot(&mut stream, &mut child, &host_terminal_id);
 }
 
-/// Native terminals admissible at once: `max_attachments_total` (128) less the
-/// four slots reserved for host health, `list`, and lifecycle work.
-const NATIVE_LIST_CEILING: usize = 124;
+/// Exercise a machine running 200 native agents through the `list` envelope.
+const NATIVE_LIST_POPULATION: usize = 200;
 /// `TITLE_MAX_BYTES`: the widest title the host registry will store.
 const LIST_TITLE_BYTES: usize = 1024;
 /// The pane OSC layer keeps at most 256 code points of an OSC 0/2 payload, so a
@@ -1820,10 +1934,9 @@ const NATIVE_BIND_GROUP: usize = 8;
 /// Populating and titling the full native roster can outlast ordinary helper bounds.
 const LIST_SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Plan 7.2.3: the `list` envelope at the shipped admission ceilings.
+/// Plan 7.2.3: the `list` envelope for a 200-agent host.
 ///
-/// The population is the whole admissible registry: 124 native terminals,
-/// every row carrying a title at `TITLE_MAX_BYTES` and its widest identity
+/// Every row carries a title at `TITLE_MAX_BYTES` and its widest identity
 /// fields. Those numbers are the
 /// population of this one scenario, never a number of tests.
 #[test]
@@ -1838,7 +1951,7 @@ fn list_envelope_fits_under_line_cap() {
 
     embed_support::wait_until_host(host.socket_dir(), LIST_SETTLE_TIMEOUT, || {
         let rows = list_rows(&host);
-        rows.len() == NATIVE_LIST_CEILING
+        rows.len() == NATIVE_LIST_POPULATION
             && rows
                 .iter()
                 .all(|row| title_bytes(row) == Some(LIST_TITLE_BYTES))
@@ -1849,7 +1962,7 @@ fn list_envelope_fits_under_line_cap() {
     let rows = envelope["terminals"].as_array().expect("list rows");
     assert_eq!(
         rows.len(),
-        NATIVE_LIST_CEILING,
+        NATIVE_LIST_POPULATION,
         "list must hold the whole admissible population"
     );
     for row in rows {
@@ -1883,25 +1996,12 @@ fn list_envelope_fits_under_line_cap() {
         line.len(),
         line.len() + widest_reason
     );
-
-    // The next native reservation exceeds the admission ceiling.
-    embed_support::send_json(
-        &mut control,
-        &json!({
-            "method": "reserve_observer",
-            "terminal_id": "term-over-ceiling",
-            "reserve_key": "rk-over-ceiling",
-        }),
-    );
-    let refused = embed_support::recv_json(&mut control);
-    assert_eq!(refused["ok"], false, "{refused}");
-    assert_eq!(refused["error"], "capacity", "{refused}");
 }
 
-/// Fill the native entitlement ceiling with committed, titled terminals.
+/// Populate the registry with committed, titled terminals.
 ///
 /// Each group binds its frame observers, waits for the host to publish their
-/// titles, then releases them; the rows stay `entitled`, so the ceiling stays
+/// titles, then releases them; the rows stay `entitled`, so the roster stays
 /// full while no observer is left for the host to encode frames for.
 fn admit_native_population(
     host: &host_support::HostProc,
@@ -1911,8 +2011,8 @@ fn admit_native_population(
     let cwd = host.socket_dir().to_string_lossy().into_owned();
     // `cat` ends on PTY EOF, so no child outlives the host that spawned it.
     let script = format!("printf '\\033]0;{title}\\007'; exec cat");
-    for group in (0..NATIVE_LIST_CEILING).step_by(NATIVE_BIND_GROUP) {
-        let end = (group + NATIVE_BIND_GROUP).min(NATIVE_LIST_CEILING);
+    for group in (0..NATIVE_LIST_POPULATION).step_by(NATIVE_BIND_GROUP) {
+        let end = (group + NATIVE_BIND_GROUP).min(NATIVE_LIST_POPULATION);
         let mut bound = Vec::with_capacity(end - group);
         for index in group..end {
             // Daemon-shaped identities: a terminal UUID and a hex spawn key.

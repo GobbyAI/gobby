@@ -276,18 +276,34 @@ pub async fn read_named_agent_definition(
     name: &str,
     project_id: Option<&str>,
 ) -> Result<Option<EffectiveAgentDefinition>, ReadFailed> {
-    Ok(get_by_name(pool, name, project_id)
+    Ok(get_by_name(pool, name, project_id).await?.map(effective))
+}
+
+/// `read_named_agent_definition` in the caller's transaction. The project is bound from a
+/// typed UUID, so its spelling cannot fail the query and abort the transaction.
+pub async fn read_named_agent_definition_in(
+    txn: &Transaction<'_>,
+    name: &str,
+    project_id: Option<Uuid>,
+) -> Result<Option<EffectiveAgentDefinition>, ReadFailed> {
+    Ok(resolved(txn, Some(name), project_id)
         .await?
-        .map(|row| EffectiveAgentDefinition {
-            identity: AgentDefinitionIdentity {
-                id: row.id,
-                name: row.name,
-                project_id: row.project_id,
-                step_workflow_id: row.step_workflow_id,
-            },
-            enabled: row.enabled,
-            body: row.body,
-        }))
+        .into_iter()
+        .next()
+        .map(effective))
+}
+
+fn effective(row: StoredRow) -> EffectiveAgentDefinition {
+    EffectiveAgentDefinition {
+        identity: AgentDefinitionIdentity {
+            id: row.id,
+            name: row.name,
+            project_id: row.project_id,
+            step_workflow_id: row.step_workflow_id,
+        },
+        enabled: row.enabled,
+        body: row.body,
+    }
 }
 
 /// Why the live, enabled row of a name yields no definition.

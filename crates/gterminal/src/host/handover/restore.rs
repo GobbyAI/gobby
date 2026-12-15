@@ -81,8 +81,8 @@ pub(crate) fn stage(
     let events = HostEvents::restore(
         state.host_epoch.clone(),
         event_queue_bytes,
-        state.events.cursor,
-        state.events.ring,
+        state.generation,
+        state.events,
     )?;
     Ok(Staged {
         host: CarriedHost {

@@ -123,6 +123,7 @@ fn state_round_trips_host_and_pane_fields() {
     pane.entitled = true;
     let mut spec = HelperSpec::new(dir.path(), vec![pane]);
     spec.events = CarriedEvents {
+        composer_history: None,
         cursor: 5,
         ring: vec![json!({
             "event": "terminal_exited",
@@ -284,6 +285,7 @@ fn exit_and_output_during_window_survive() {
     let mut spec = HelperSpec::new(dir.path(), vec![recorded, frozen, later]);
     // ht-a exited and was delivered before capture: only its event remains.
     spec.events = CarriedEvents {
+        composer_history: None,
         cursor: 1,
         ring: vec![json!({
             "event": "terminal_exited",
@@ -1124,6 +1126,9 @@ fn upgrade_keeps_pids_epoch_and_panes() {
         assert_eq!(after["generation"], generation, "{after}");
         assert_eq!(after["host_pid"], host.id(), "{after}");
         assert_eq!(after["host_epoch"], before["host_epoch"], "{after}");
+        let mut events = connect_control(&dir, UPGRADE_TOKEN);
+        let ack = rpc(&mut events, "subscribe_events", json!({"since": 0}));
+        assert_eq!(ack["composer_floor"], 0, "{attempt_id}: {ack}");
         assert!(
             host.try_wait().expect("host status").is_none(),
             "{attempt_id}: the host process never exited"

@@ -4,7 +4,7 @@ use gobby_ai::{
     AiState,
     llm::{
         GenerationError, TextGenerationRequest, TextGenerationService,
-        generation::{JsonGenerationOutcome, JsonReplyKind},
+        generation::{JsonExhaustionKind, JsonGenerationOutcome, JsonReplyKind},
     },
 };
 use serde_json::{Map, Value, json};
@@ -68,6 +68,8 @@ pub(super) enum ExtractionError {
     Unavailable,
     #[error("Knowledge graph generation failed")]
     Generation,
+    #[error("Knowledge graph generation failed")]
+    Exhausted(JsonExhaustionKind),
     #[error("Knowledge graph generation request was rejected")]
     Rejected,
     #[error(
@@ -83,7 +85,10 @@ pub(super) enum ExtractionError {
 
 impl ExtractionError {
     pub(super) fn transient(&self) -> bool {
-        matches!(self, Self::Unavailable | Self::Generation)
+        matches!(
+            self,
+            Self::Unavailable | Self::Generation | Self::Exhausted(JsonExhaustionKind::Retryable)
+        )
     }
 }
 
@@ -127,9 +132,15 @@ impl Extractor {
             .prompts
             .entities
             .render(&context([("content", json_string(content))]))?;
-        let mut object = self
+        let mut object = match self
             .generate(prompt, "memory.kg.extract_entities", Some(ENTITY_SYSTEM))
-            .await?;
+            .await
+        {
+            Err(ExtractionError::Exhausted(JsonExhaustionKind::NonActionable)) => {
+                return Ok(Vec::new());
+            }
+            result => result?,
+        };
         let entities = take_array(&mut object, "entities");
         Ok(entities
             .iter()
@@ -225,7 +236,7 @@ impl Extractor {
                 caller,
                 kind: python_kind(kind),
             }),
-            Ok(JsonGenerationOutcome::Exhausted(_)) => Err(ExtractionError::Generation),
+            Ok(JsonGenerationOutcome::Exhausted(kind)) => Err(ExtractionError::Exhausted(kind)),
             Err(GenerationError::Rejected(_) | GenerationError::ReasoningRejected(_)) => {
                 Err(ExtractionError::Rejected)
             }

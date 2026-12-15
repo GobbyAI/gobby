@@ -280,6 +280,11 @@ fn chat_attachment_cadence(epoch: &ConfigEpoch) -> (Duration, Option<Duration>) 
     (gobby_chat::sweep::interval(epoch), None)
 }
 
+/// Each attempt's configured transcript-processing interval; a failed pass waits the same.
+fn transcript_processing_cadence(epoch: &ConfigEpoch) -> (Duration, Option<Duration>) {
+    (gobby_sessions::processing_host::interval(epoch), None)
+}
+
 fn chat_attachment_sweep(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     let family = context
         .family
@@ -391,6 +396,15 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         definition_purge,
     )
     .cut(DEFINITION_PURGE_CUT, definition_purge_cut_active),
+    NativeEntry::existing(
+        "session-process",
+        "transcript-processing",
+        Some("sessions"),
+        true,
+        sessions_jobs::transcript_processing,
+    )
+    .cadence(transcript_processing_cadence)
+    .cut(SESSIONS_CUT, sessions_cut_active),
     NativeEntry::existing(
         CHAT_ATTACHMENT_GROUP,
         CHAT_ATTACHMENT_SWEEP,

@@ -90,7 +90,7 @@ pub async fn run() -> io::Result<()> {
                     state.display(),
                     if *fallback { " as a fallback" } else { "" }
                 ),
-            ))
+            ));
         }
         None => None,
     };
@@ -230,7 +230,7 @@ pub async fn run() -> io::Result<()> {
     let frames_task = {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            while let Ok((stream, _)) = frames_listener.accept().await {
+            while let Ok(stream) = accept_connection(&frames_listener).await {
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     frames::handle_connection(stream, state).await;
@@ -242,7 +242,7 @@ pub async fn run() -> io::Result<()> {
     let control_accept = {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            while let Ok((stream, _)) = control_listener.accept().await {
+            while let Ok(stream) = accept_connection(&control_listener).await {
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     control::handle_connection(stream, state).await;
@@ -439,10 +439,11 @@ impl HostArgs {
                 }
                 "--max-attachments-per-terminal" => {
                     host_config.max_attachments_per_terminal =
-                        parse_u32(value_for(&arg, &mut args)?)
+                        parse_attachment_limit(&arg, &mut args)?;
                 }
                 "--max-attachments-total" => {
-                    host_config.max_attachments_total = parse_u32(value_for(&arg, &mut args)?)
+                    host_config.max_attachments_total =
+                        Some(parse_attachment_limit(&arg, &mut args)?);
                 }
                 "--max-attached-terminals"
                 | "--tmux-attach-history-lines"
@@ -539,6 +540,33 @@ fn value_for(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<Stri
 
 fn parse_u32(value: String) -> u32 {
     value.parse().unwrap_or(u32::MAX)
+}
+
+fn parse_attachment_limit(
+    arg: &str,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<usize, ArgError> {
+    let value = value_for(arg, args)?;
+    value
+        .parse()
+        .map_err(|_| ArgError::Invalid(format!("`{arg}` needs an attachment count, got `{value}`")))
+}
+
+async fn accept_connection(listener: &UnixListener) -> io::Result<tokio::net::UnixStream> {
+    let mut reported_exhaustion = false;
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return Ok(stream),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                if !reported_exhaustion {
+                    tracing::warn!(code = "descriptor_exhausted", %error, "terminal host cannot accept a socket");
+                    reported_exhaustion = true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn read_api_key() -> Option<String> {
