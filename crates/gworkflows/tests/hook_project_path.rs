@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use driver_cases::*;
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
@@ -19,7 +21,7 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::native_driver::CheckoutRoots;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookEvent, SessionSource};
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use gobby_workflows::seams::{
     NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
 };
@@ -559,4 +561,208 @@ async fn checkout_row_store_error_fails_the_pass() {
     let seen = deliver(delivery).await;
     assert_eq!(seen.result.err(), Some(DriverError::SeamUnavailable));
     assert_eq!(seen.path, None);
+}
+
+fn toplevel_read(request: &NodeRequest) -> bool {
+    matches!(request, NodeRequest::Git { args, .. } if args.iter().any(|arg| arg == "--show-toplevel"))
+}
+
+/// A node that counts the worktree-root reads it answers.
+#[derive(Clone)]
+struct CountingNode {
+    tree: NodeTree,
+    toplevel_reads: Arc<AtomicUsize>,
+}
+
+impl NodeCheckoutBackend for CountingNode {
+    fn read(&mut self, machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        if toplevel_read(&request) {
+            self.toplevel_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.tree.read(machine, request)
+    }
+}
+
+/// A node whose worktree-root read waits, up to a bound, for a signal that only another task
+/// on the test's single-threaded runtime sends. Unsignaled, the read times out.
+#[derive(Clone)]
+struct GatedNode {
+    tree: NodeTree,
+    started: Arc<AtomicBool>,
+    gate: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl NodeCheckoutBackend for GatedNode {
+    fn read(&mut self, machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        if toplevel_read(&request) {
+            self.started.store(true, Ordering::SeqCst);
+            let signaled = self
+                .gate
+                .lock()
+                .expect("fixture gate")
+                .recv_timeout(Duration::from_secs(2));
+            if signaled.is_err() {
+                return Ok(NodeReply::Git(NodeGitResult {
+                    exit_code: None,
+                    timed_out: true,
+                    stdout: Vec::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                }));
+            }
+        }
+        self.tree.read(machine, request)
+    }
+}
+
+/// Node deliveries from each cwd in turn through one driver, with no checkout row, so each
+/// worktree root stands. Returns the project path each delivery saw.
+async fn deliver_through_one_driver<N>(node: N, cwds: &[&str]) -> Vec<Option<SeenPath>>
+where
+    N: NodeCheckoutBackend + Clone + Send + Sync + 'static,
+{
+    let probe = Arc::new(Probe::default());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let lifecycle = RecordPath {
+        seen: Arc::clone(&seen),
+        note: ObserveNote::standard(Arc::clone(&probe)),
+    };
+    let driver = subject_with_store(
+        Vec::new(),
+        probe,
+        Arc::new(lifecycle),
+        RowStore(Arc::new(Rows::default())),
+    )
+    .with_node_checkout(move || Box::new(node.clone()));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    for cwd in cwds {
+        let mut hook: HookEvent = event(SessionSource::Codex);
+        hook.cwd = Some((*cwd).to_owned());
+        let mut admission = Admission(0);
+        let result = driver
+            .evaluate(DriverInput {
+                project: PassProject::Project(PROJECT),
+                checkout_origin: EpochScope::Remote(NODE),
+                ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+            })
+            .await;
+        assert_eq!(result.err(), None, "delivery from {cwd}");
+    }
+    let seen = seen.lock().expect("fixture seen");
+    seen.iter().cloned().map(Some).collect()
+}
+
+/// Row 13 (git_utils.py:366-370, :391-393 and :415-418, ruling A1): a candidate's worktree
+/// root is read once and then answered from the driver's cache, keyed by the delivering
+/// machine and the stripped path.
+#[tokio::test]
+async fn repeated_candidate_reads_its_worktree_root_once() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "repo/sub");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let node = CountingNode {
+        tree: NodeTree {
+            toplevels: HashMap::from([(cwd.clone(), "/synthetic/node/repo".into())]),
+            slow: Vec::new(),
+        },
+        toplevel_reads: Arc::clone(&reads),
+    };
+    let padded = format!("  {cwd}\n");
+    let seen = deliver_through_one_driver(node, &[&cwd, &padded]).await;
+    assert_eq!(seen, vec![resolved("/synthetic/node/repo"); 2]);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+/// Row 13: a candidate outside any worktree is not cached (git_utils.py:369), so each
+/// delivery reads it again.
+#[tokio::test]
+async fn candidate_outside_a_worktree_is_read_again() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "plain");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let node = CountingNode {
+        tree: NodeTree::default(),
+        toplevel_reads: Arc::clone(&reads),
+    };
+    let seen = deliver_through_one_driver(node, &[&cwd, &cwd]).await;
+    assert_eq!(seen, vec![unresolved(); 2]);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+/// Row 14 (ruling A1): the worktree-root read runs off the async worker, so another task on a
+/// single-threaded runtime runs while the read waits.
+#[tokio::test]
+async fn worktree_root_read_leaves_the_async_worker_free() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "repo");
+    let started = Arc::new(AtomicBool::new(false));
+    let (signal, gate) = mpsc::channel();
+    let node = GatedNode {
+        tree: NodeTree {
+            toplevels: HashMap::from([(cwd.clone(), "/synthetic/node/repo".into())]),
+            slow: Vec::new(),
+        },
+        started: Arc::clone(&started),
+        gate: Arc::new(Mutex::new(gate)),
+    };
+    let sibling = async {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !started.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            tokio::task::yield_now().await;
+        }
+        let _ = signal.send(());
+    };
+    let cwds = [cwd.as_str()];
+    let (seen, ()) = tokio::join!(deliver_through_one_driver(node, &cwds), sibling);
+    assert_eq!(seen, vec![resolved("/synthetic/node/repo")]);
+}
+
+/// A node whose every read times out, counting the reads it is asked.
+#[derive(Clone)]
+struct TimedOutNode(Arc<AtomicUsize>);
+
+impl NodeCheckoutBackend for TimedOutNode {
+    fn read(&mut self, _machine: Uuid, _request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(NodeReadError::TimedOut)
+    }
+}
+
+/// A transport failure on the worktree-root read latches the delivery
+/// (checkout_reads.py:256-308): the event's later node reads refuse without asking the node.
+#[tokio::test]
+async fn failed_worktree_root_read_latches_the_delivery() {
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let cwd = hub_dir(temp.path(), "repo");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let node = TimedOutNode(Arc::clone(&reads));
+    let probe = Arc::new(Probe::default());
+    let driver = subject_with_store(
+        Vec::new(),
+        Arc::clone(&probe),
+        Arc::new(ObserveNote::standard(probe)),
+        RowStore(Arc::new(Rows::default())),
+    )
+    .with_node_checkout(move || Box::new(node.clone()));
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook: HookEvent = event(SessionSource::Claude);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.cwd = Some(cwd);
+    hook.data = Map::from_iter([
+        ("tool_name".to_owned(), json!("Bash")),
+        (
+            "tool_input".to_owned(),
+            json!({"command": "git -C /synthetic/node/checkout merge --ff-only fixture"}),
+        ),
+    ]);
+    let mut admission = Admission(0);
+    let result = driver
+        .evaluate(DriverInput {
+            project: PassProject::Project(PROJECT),
+            checkout_origin: EpochScope::Remote(NODE),
+            ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+        })
+        .await;
+    assert_eq!(result.err(), Some(DriverError::InputUnavailable));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
