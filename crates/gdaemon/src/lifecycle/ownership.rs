@@ -210,6 +210,8 @@ impl OwnerSnapshot {
     }
 
     pub(super) fn cron_handlers_proven(&self, generation: u64, proof: Option<&OwnerProof>) -> bool {
+        // Cron reconciliation precedes schedule admission. Require the handler cohort's
+        // startup omissions here, while periodic admission checks the schedule separately.
         self.owners
             .iter()
             .filter(|(key, owner)| {
@@ -218,7 +220,14 @@ impl OwnerSnapshot {
                     (OwnerKey::CronHandler(_), OwnerSelection::Native(_))
                 )
             })
-            .all(|(&key, _)| proof.is_some_and(|proof| proof.proves(generation, key)))
+            .flat_map(|(_, owner)| owner.cohort.iter().copied())
+            .filter(|key| {
+                matches!(
+                    key,
+                    OwnerKey::Start(_) | OwnerKey::Lifespan(_) | OwnerKey::CronHandler(_)
+                )
+            })
+            .all(|key| proof.is_some_and(|proof| proof.proves(generation, key)))
     }
 }
 

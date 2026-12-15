@@ -16,7 +16,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{ADMIT_WAIT, NamedFamily, ambiguous_lend, claim, fixture_config, ready_ran};
-use super::{records, recovery_driver, supervise, wait_until};
+use super::{boots, records, recovery_driver, supervise, wait_until};
 use crate::cron_runtime::test_support as cron_fixture;
 use crate::cron_runtime::{CronBinding, CronSettings};
 use crate::lease::NamedLock;
@@ -152,6 +152,7 @@ async fn manual_case(hub: &Hub) -> Result<()> {
         &FamilyContext::unconfigured(),
     )?;
     let exchange = supervisor.exchange_watch();
+    let backend_status = supervisor.subscribe();
     let attached = |generation| {
         exchange
             .borrow()
@@ -159,7 +160,21 @@ async fn manual_case(hub: &Hub) -> Result<()> {
             .is_some_and(|worker| worker.generation() == generation)
     };
     let (first, parked, current, current_dispatch) = supervise(&mut supervisor, async {
-        assert!(ready_ran(home, 1).await && wait_until(ADMIT_WAIT, || attached(1)).await);
+        anyhow::ensure!(
+            ready_ran(home, 1).await,
+            "first worker never received recovery readiness: status={:?}, boots={:?}, trace={:?}",
+            *backend_status.borrow(),
+            boots(home),
+            records(home),
+        );
+        anyhow::ensure!(
+            wait_until(ADMIT_WAIT, || attached(1)).await,
+            "first worker received recovery readiness but did not attach: status={:?}, attached={:?}, boots={:?}, trace={:?}",
+            *backend_status.borrow(),
+            exchange.borrow().as_ref().map(|worker| worker.generation()),
+            boots(home),
+            records(home),
+        );
         let first = (manual.0)(project, jobs[0]).await;
         let client = exchange
             .borrow()
