@@ -786,6 +786,26 @@ async fn config_patch_compare_verifies_validation_refusal_without_writing() -> R
             assert_eq!(actual, verdict);
             assert_eq!(document_store(&pool).await?, before);
         }
+        let request = serde_json::to_vec(&json!({
+            "expected_revision": before.0,
+            "values": {"logging.backup_count": 8},
+            "unset": ["logging.backup_count"],
+        }))?;
+        let response = serde_json::to_vec(&json!({"error": {
+            "code": "validation_error",
+            "message": "Configuration patch operations overlap: ['logging.backup_count']",
+            "path": ["values"], "retryable": false,
+        }}))?;
+        let actual = <RuntimeFamily as RouteFamily<()>>::check_proxied(
+            &family,
+            &parts,
+            &request,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &response,
+        )
+        .await;
+        assert_eq!(actual, ProxiedCheck::Verified);
+        assert_eq!(document_store(&pool).await?, before);
         Ok(())
     })
     .await

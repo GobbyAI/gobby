@@ -217,20 +217,21 @@ fn claim_and_transfer_require_live_authority() -> Result<()> {
 #[test]
 fn observer_lineage_claim_compares_the_exact_owner() -> Result<()> {
     with_claims(async |client, pool| {
+        claim_task(&pool, &claim(ROOT, FIRST, ClaimMode::Guarded)).await?;
+
         client
             .execute(
                 "UPDATE sessions SET parent_session_id = $1::text::uuid WHERE id = $2::text::uuid",
-                &[&FIRST, &SECOND],
+                &[&PIPELINE, &SECOND],
             )
             .await?;
-        claim_task(&pool, &claim(ROOT, FIRST, ClaimMode::Guarded)).await?;
-
         let task_id = ROOT.parse()?;
         let prior = FIRST.parse()?;
         let successor = SECOND.parse()?;
+        let repaired = claim_lineage_task(&pool, task_id, successor, prior).await;
         assert!(
-            claim_lineage_task(&pool, task_id, successor, prior).await?,
-            "the observed owner still holds the task, so lineage repair transfers it"
+            matches!(repaired, Ok(true)),
+            "the observed owner still holds the task, so lineage repair transfers it: {repaired:?}"
         );
         assert_eq!(owner(&client, ROOT).await?.as_deref(), Some(SECOND));
         assert_eq!(
@@ -352,7 +353,7 @@ fn closed_task_claim_refuses_without_delta() -> Result<()> {
 }
 
 #[test]
-fn team_lineage_refuses_native_claim() -> Result<()> {
+fn pipeline_descendant_claim_still_requires_edit_adoption() -> Result<()> {
     with_claims(async |client, pool| {
         client
             .execute(
@@ -368,8 +369,8 @@ fn team_lineage_refuses_native_claim() -> Result<()> {
         let before = snapshot(&client).await?;
         let refused = claim_task(&pool, &claim(ROOT, FIRST, ClaimMode::Guarded)).await;
         assert!(
-            matches!(refused, Err(WriteError::TeamScopeUnported { ref session_id }) if session_id == FIRST),
-            "team session needs Python ownership: {refused:?}"
+            matches!(refused, Err(WriteError::UnadoptedEdits { ref session_id }) if session_id == FIRST),
+            "unadopted edits must stay intact for a pipeline descendant: {refused:?}"
         );
         assert_eq!(snapshot(&client).await?, before);
         Ok(())
