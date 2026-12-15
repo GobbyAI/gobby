@@ -3,11 +3,23 @@
 //! Definitions and rules reach this module only as stored data. What a definition grants and
 //! which closure rules it selects are decided by the trusted model behind `AdmissionPolicy`.
 
+use std::collections::BTreeMap;
+
+use gobby_core::json::{CANONICAL, COMPACT, Json, dumps};
+use gobby_core::session_variables::decode_default_value;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 
 use super::AppendError;
+use super::admission::{AuthorshipDeclaration, authorship_refusal, supersession_refusal};
+
+const AGENT_TYPE: &str = "_agent_type";
+/// Parent body keys the step workflow row replaces.
+const STEP_BODY_KEYS: [&str; 4] = ["steps", "step_variables", "exit_condition", "step_workflow"];
+const REGISTERED: &str = "attestation author must be a registered session in this project";
+const NO_DEFINITION: &str = "attestation author requires an enabled installed definition";
 
 /// One selected closure rule's split between the implementation kind and the maker kinds.
 pub(super) struct Declaration {
@@ -43,20 +55,148 @@ pub(super) async fn resolve_author(
     session_id: &str,
     policy: &dyn AdmissionPolicy,
 ) -> Result<Author, AppendError> {
-    let _ = (tx, project_id);
-    if session_id.is_empty() {
-        return Err(AppendError::Refused(
-            "attestation author must be a registered session in this project".to_owned(),
-        ));
+    let refused = |text: &str| AppendError::Refused(text.to_owned());
+    let session = match Uuid::parse_str(session_id.trim()) {
+        Ok(id) => tx
+            .query_opt(
+                "SELECT id FROM sessions WHERE id = $1 AND project_id = $2",
+                &[&id, &project_id],
+            )
+            .await?
+            .map(|row| row.try_get::<_, Uuid>(0))
+            .transpose()?,
+        Err(_) => None,
+    };
+    let session = session.ok_or_else(|| refused(REGISTERED))?;
+    let name = agent_type(tx, session)
+        .await?
+        .ok_or_else(|| refused(NO_DEFINITION))?;
+    let row = tx
+        .query_opt(
+            "SELECT a.name, a.enabled, a.definition_json::text, w.id IS NOT NULL,
+                    w.steps_json::text, w.variables_json::text, w.exit_condition
+             FROM agent_definitions a
+             LEFT JOIN agent_step_workflows w ON w.agent_definition_id = a.id
+             WHERE a.name = $1 AND (a.project_id = $2 OR a.project_id IS NULL)
+                AND a.deleted_at IS NULL
+             ORDER BY a.project_id IS NULL LIMIT 1",
+            &[&name, &project_id],
+        )
+        .await?;
+    let Some(row) = row.filter(|row| row.get::<_, bool>(1)) else {
+        return Err(refused(NO_DEFINITION));
+    };
+    let definition: String = row.try_get(0)?;
+    let parsed = |column: usize| -> Result<Option<Json>, tokio_postgres::Error> {
+        let text = row.try_get::<_, Option<String>>(column)?;
+        Ok(text.and_then(|text| Json::parse(&text).ok()))
+    };
+    // `AgentDefinitionRow.from_row`: the parent body less its step fields and an empty
+    // `skills` map, with its step workflow row attached when one exists.
+    let mut fields = match parsed(2)? {
+        Some(Json::Object(fields)) => fields,
+        _ => Vec::new(),
+    };
+    fields.retain(|(key, value)| {
+        !STEP_BODY_KEYS.contains(&key.as_str())
+            && !(key == "skills" && *value == Json::Object(Vec::new()))
+    });
+    if row.try_get::<_, bool>(3)? {
+        let variables = match parsed(5)? {
+            Some(Json::Object(variables)) => variables,
+            _ => Vec::new(),
+        };
+        let steps = match parsed(4)? {
+            Some(Json::Array(steps)) => steps,
+            _ => Vec::new(),
+        };
+        let exit = row.try_get::<_, Option<String>>(6)?;
+        let workflow = vec![
+            ("variables".to_owned(), Json::Object(variables)),
+            (
+                "exit_condition".to_owned(),
+                exit.map_or(Json::Null, Json::Str),
+            ),
+            ("steps".to_owned(), Json::Array(steps)),
+        ];
+        fields.push(("step_workflow".to_owned(), Json::Object(workflow)));
     }
-    let body = json!({});
+    let hydrated = Json::Object(fields);
+    // The digest covers the hydrated body as Python's `json.dumps(sort_keys=True)` writes it.
+    let digest = dumps(&hydrated, CANONICAL).ok();
+    let body = dumps(&hydrated, COMPACT)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok())
+        .map(|mut fields| {
+            fields.insert("name".to_owned(), json!(definition));
+            Value::Object(fields)
+        });
+    let (Some(digest), Some(body)) = (digest, body) else {
+        return Err(refused(NO_DEFINITION));
+    };
+    let capabilities = policy
+        .definition_capabilities(&body)
+        .ok_or_else(|| refused(NO_DEFINITION))?;
     Ok(Author {
-        session_id: session_id.to_owned(),
-        definition: "fixture-author".to_owned(),
-        definition_hash: "fixture-digest".to_owned(),
-        capabilities: policy.definition_capabilities(&body).unwrap_or_default(),
+        session_id: session.to_string(),
+        definition,
+        definition_hash: Sha256::digest(digest.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        capabilities,
         body,
     })
+}
+
+/// The session's `_agent_type`: its stored variables over its project's defaults, when that is
+/// a nonempty string.
+async fn agent_type(tx: &Transaction<'_>, session: Uuid) -> Result<Option<String>, AppendError> {
+    let stored = tx
+        .query_opt(
+            "SELECT variables::text FROM session_variables WHERE session_id = $1",
+            &[&session],
+        )
+        .await?
+        .map(|row| row.try_get::<_, Option<String>>(0))
+        .transpose()?
+        .flatten();
+    // `{**defaults, **stored}`: a stored key wins, even when its value is null.
+    let mut layered = defaults(tx, session).await?;
+    if let Some(text) = stored
+        && let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&text)
+    {
+        layered.extend(fields);
+    }
+    Ok(layered
+        .remove(AGENT_TYPE)
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .filter(|name| !name.is_empty()))
+}
+
+/// gcore's `load_defaults` on this transaction, which that function cannot take: enabled live
+/// defaults of the session's project and the global ones, globals first so a project one wins.
+async fn defaults(
+    tx: &Transaction<'_>,
+    session: Uuid,
+) -> Result<Map<String, Value>, tokio_postgres::Error> {
+    tx.query(
+        "SELECT name, default_value FROM session_variable_defaults \
+         WHERE deleted_at IS NULL AND enabled = TRUE AND (project_id IS NULL \
+         OR project_id = (SELECT project_id FROM sessions WHERE id = $1)) \
+         ORDER BY project_id IS NOT NULL, name",
+        &[&session],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        let value = row.try_get::<_, Option<Value>>(1)?;
+        Ok((
+            row.try_get(0)?,
+            value.map_or(Value::Null, decode_default_value),
+        ))
+    })
+    .collect()
 }
 
 /// Judge a fresh write against the locked history: authorship, then correction.
@@ -68,571 +208,84 @@ pub(super) async fn admit_fresh(
     history: &[Value],
     policy: &dyn AdmissionPolicy,
 ) -> Result<(), AppendError> {
-    let _ = (tx, project_id, submission, history);
-    let (_waived, declarations) = policy.authorship(&author.body, &[]);
-    for declaration in &declarations {
-        let _ = (
-            &declaration.rule,
-            &declaration.implementation_kind,
-            &declaration.maker_kinds,
-        );
+    let rules = effective_rules(tx, project_id).await?;
+    let (waived, declarations) = policy.authorship(&author.body, &rules);
+    let declarations: Vec<_> = declarations
+        .iter()
+        .map(|declaration| AuthorshipDeclaration {
+            rule: &declaration.rule,
+            implementation_kind: &declaration.implementation_kind,
+            maker_kinds: &declaration.maker_kinds,
+        })
+        .collect();
+    let text = |key: &str| submission.get(key).and_then(Value::as_str);
+    let kind = text("kind").unwrap_or_default();
+    let reference = submission
+        .get("reference")
+        .and_then(|reference| reference.get("value"))
+        .and_then(Value::as_str);
+    if let Some(refusal) = authorship_refusal(
+        kind,
+        &author.session_id,
+        history,
+        reference,
+        waived,
+        &declarations,
+    ) {
+        return Err(AppendError::Refused(refusal));
+    }
+    if let Some(refusal) =
+        supersession_refusal(text("supersedes_id"), kind, &author.session_id, history)
+    {
+        return Err(AppendError::Refused(refusal.to_owned()));
     }
     Ok(())
 }
 
-#[cfg(test)]
-pub(in crate::attestations) mod tests {
-    use std::sync::Mutex;
-
-    use anyhow::Result;
-    use serde_json::{Value, json};
-    use tokio_postgres::Client;
-    use uuid::Uuid;
-
-    use super::{AdmissionPolicy, Declaration};
-    use crate::attestations::append_attestation;
-    use crate::attestations::tests::{at, submission, task_updated_at};
-    use crate::commits::test_support::{FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
-
-    pub(in crate::attestations) const AUTHOR_SESSION: &str = "40000000-0000-4000-8000-000000000011";
-    pub(in crate::attestations) const OTHER_SESSION: &str = "40000000-0000-4000-8000-000000000012";
-    const UNREGISTERED_SESSION: &str = "40000000-0000-4000-8000-0000000000ee";
-    const MACHINE: &str = "30000000-0000-4000-8000-000000000011";
-    const REGISTERED: &str = "attestation author must be a registered session in this project";
-    const NO_DEFINITION: &str = "attestation author requires an enabled installed definition";
-    const AUTHORSHIP: &str = "synthetic-closure rule: this session already recorded review on \
-        this task, so it cannot record 'implementation-kind'. Route the implementation to a \
-        seat that did not review it.";
-    /// sha256 of Python's `json.dumps(sort_keys=True, separators=(",", ":"))` of `vector_body`.
-    const VECTOR_DIGEST: &str = "b20b5957c7903c4e5657e921b798d2b65a2301e41b45529ae44e8f871eb8212d";
-
-    /// A synthetic definition model: a definition is valid when `fixture_grants` is a string
-    /// list, which become its capabilities. Each authorship request is recorded.
-    #[derive(Default)]
-    pub(in crate::attestations) struct FixturePolicy {
-        pub(in crate::attestations) waived: bool,
-        pub(in crate::attestations) declares: bool,
-        pub(in crate::attestations) requests: Mutex<Vec<(Value, Vec<Value>)>>,
-    }
-
-    impl FixturePolicy {
-        pub(in crate::attestations) fn requested(&self) -> Vec<(Value, Vec<Value>)> {
-            self.requests.lock().expect("fixture requests").clone()
+/// `RuleDefinitionManager.list_effective`: live global and project rows, a project row
+/// displacing the global row of its name before any enabled filter, ordered by priority, name
+/// in code points, then id.
+async fn effective_rules(
+    tx: &Transaction<'_>,
+    project_id: Uuid,
+) -> Result<Vec<Value>, AppendError> {
+    let rows = tx
+        .query(
+            "SELECT id::text, project_id::text, name, source, enabled, priority, tags,
+                    definition_json
+             FROM rule_definitions
+             WHERE deleted_at IS NULL AND (project_id = $1 OR project_id IS NULL)",
+            &[&project_id],
+        )
+        .await?;
+    let mut by_name = BTreeMap::<String, (bool, (i32, String, String), Value)>::new();
+    for row in rows {
+        let id: String = row.try_get(0)?;
+        let project: Option<String> = row.try_get(1)?;
+        let name: String = row.try_get(2)?;
+        let priority: i32 = row.try_get(5)?;
+        let rule = json!({
+            "id": id,
+            "project_id": project,
+            "name": name,
+            "source": row.try_get::<_, String>(3)?,
+            "enabled": row.try_get::<_, bool>(4)?,
+            "priority": priority,
+            "tags": row.try_get::<_, Option<Value>>(6)?,
+            "definition": row.try_get::<_, Value>(7)?,
+        });
+        let scoped = project.is_some();
+        if scoped || !by_name.get(&name).is_some_and(|(held, _, _)| *held) {
+            by_name.insert(name.clone(), (scoped, (priority, name, id), rule));
         }
     }
-
-    impl AdmissionPolicy for FixturePolicy {
-        fn definition_capabilities(&self, definition: &Value) -> Option<Vec<String>> {
-            definition["fixture_grants"]
-                .as_array()?
-                .iter()
-                .map(|grant| grant.as_str().map(str::to_owned))
-                .collect()
-        }
-
-        fn authorship(&self, definition: &Value, rules: &[Value]) -> (bool, Vec<Declaration>) {
-            self.requests
-                .lock()
-                .expect("fixture requests")
-                .push((definition.clone(), rules.to_vec()));
-            let declarations = self.declares.then(|| Declaration {
-                rule: "synthetic-closure".to_owned(),
-                implementation_kind: "implementation-kind".to_owned(),
-                maker_kinds: vec!["maker-kind".to_owned()],
-            });
-            (self.waived, declarations.into_iter().collect())
-        }
-    }
-
-    /// Register both fixture sessions in the seed project under one enabled global definition.
-    async fn seed_authors(client: &Client) -> Result<()> {
-        client
-            .batch_execute(&format!(
-                "WITH owner AS (
-                    INSERT INTO users (id, email, name, password_hash)
-                    VALUES (gen_random_uuid(), 'attestation-author@example.invalid', 'author', 'unused')
-                    RETURNING id
-                 )
-                 INSERT INTO machines (id, owner_user_id) SELECT '{MACHINE}'::uuid, owner.id FROM owner;
-                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
-                 VALUES ('{AUTHOR_SESSION}', 'author', '{MACHINE}', 'claude', '{PROJECT}', 1, 'active'),
-                        ('{OTHER_SESSION}', 'other', '{MACHINE}', 'claude', '{PROJECT}', 2, 'active');
-                 INSERT INTO session_variables (session_id, variables)
-                 VALUES ('{AUTHOR_SESSION}', '{{\"_agent_type\": \"fixture-author\"}}'),
-                        ('{OTHER_SESSION}', '{{\"_agent_type\": \"fixture-author\"}}');
-                 INSERT INTO agent_definitions (id, name, definition_json)
-                 VALUES (gen_random_uuid(), 'fixture-author', '{{\"fixture_grants\": []}}');"
-            ))
-            .await?;
-        Ok(())
-    }
-
-    pub(in crate::attestations) fn with_authors(
-        test: impl AsyncFnOnce(Client) -> Result<()>,
-    ) -> Result<()> {
-        with_authors_url(async move |client, _url| test(client).await)
-    }
-
-    pub(in crate::attestations) fn with_authors_url(
-        test: impl AsyncFnOnce(Client, String) -> Result<()>,
-    ) -> Result<()> {
-        with_database_url(async move |client, url| {
-            seed_authors(&client).await?;
-            test(client, url).await
-        })
-    }
-
-    fn kinded(kind: &str, key: Option<&str>) -> Result<serde_json::Map<String, Value>> {
-        let mut fields = submission(json!({"checked": true}), key)?;
-        fields.insert("kind".to_owned(), json!(kind));
-        Ok(fields)
-    }
-
-    fn vector_body() -> Value {
-        json!({
-            "zeta": {"b": 2, "a": "caf\u{e9}"},
-            "alpha": [3, {"y": true, "x": null}],
-            "fixture_grants": ["grant-b", "grant-a"],
-            "capabilities": ["raw-capability"],
-            "name": "body-name",
-        })
-    }
-
-    #[test]
-    fn unregistered_and_foreign_authors_are_refused_before_replay() -> Result<()> {
-        with_authors(async |mut client| {
-            let task: Uuid = ROOT.parse()?;
-            let policy = FixturePolicy::default();
-            let keyed = || submission(json!({"checked": true}), Some("author-key"));
-            let tx = client.transaction().await?;
-            let (original, _) = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                keyed()?,
-                at("2026-02-01T12:00:00Z")?,
-                &policy,
-            )
-            .await?;
-            tx.commit().await?;
-            let before = task_updated_at(&client, task).await?;
-
-            let tx = client.transaction().await?;
-            let unregistered = append_attestation(
-                &tx,
-                task,
-                UNREGISTERED_SESSION,
-                keyed()?,
-                at("2026-02-01T13:00:00Z")?,
-                &policy,
-            )
-            .await;
-            tx.commit().await?;
-            assert_eq!(
-                unregistered.map_err(|error| error.to_string()),
-                Err(REGISTERED.to_owned())
-            );
-
-            client
-                .execute(
-                    "UPDATE sessions SET project_id = $1::text::uuid WHERE id = $2::text::uuid",
-                    &[&FOREIGN_PROJECT, &AUTHOR_SESSION],
-                )
-                .await?;
-            let tx = client.transaction().await?;
-            // The key would replay, but a session outside the task's project is no author.
-            let foreign = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                keyed()?,
-                at("2026-02-01T13:00:00Z")?,
-                &policy,
-            )
-            .await;
-            tx.commit().await?;
-            assert_eq!(
-                foreign.map_err(|error| error.to_string()),
-                Err(REGISTERED.to_owned())
-            );
-            assert_eq!(
-                crate::detail::attestations(&client, ROOT).await?,
-                vec![original]
-            );
-            assert_eq!(task_updated_at(&client, task).await?, before);
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authors_without_an_enabled_valid_definition_are_refused_before_replay() -> Result<()> {
-        with_authors(async |mut client| {
-            let task: Uuid = ROOT.parse()?;
-            let policy = FixturePolicy::default();
-            let keyed = || submission(json!({"checked": true}), Some("definition-key"));
-            let tx = client.transaction().await?;
-            let (original, _) = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                keyed()?,
-                at("2026-02-01T12:00:00Z")?,
-                &policy,
-            )
-            .await?;
-            tx.commit().await?;
-
-            let author = format!("'{AUTHOR_SESSION}'::uuid");
-            let cases = [
-                ("no session variables", format!("DELETE FROM session_variables WHERE session_id = {author}")),
-                (
-                    "a non-string definition name",
-                    format!("UPDATE session_variables SET variables = '{{\"_agent_type\": 7}}' WHERE session_id = {author}"),
-                ),
-                (
-                    "an empty definition name",
-                    format!("UPDATE session_variables SET variables = '{{\"_agent_type\": \"\"}}' WHERE session_id = {author}"),
-                ),
-                ("a disabled definition", "UPDATE agent_definitions SET enabled = false".to_owned()),
-                (
-                    "a disabled project row over an enabled global row",
-                    format!(
-                        "INSERT INTO agent_definitions (id, project_id, name, enabled, definition_json, source)
-                         VALUES (gen_random_uuid(), '{PROJECT}', 'fixture-author', false, '{{\"fixture_grants\": []}}', 'project')"
-                    ),
-                ),
-                (
-                    "a body the definition model rejects",
-                    "UPDATE agent_definitions SET definition_json = '{\"fixture_grants\": \"all\"}'".to_owned(),
-                ),
-            ];
-            for (case, setup) in cases {
-                let tx = client.transaction().await?;
-                tx.batch_execute(&setup).await?;
-                let refused = append_attestation(
-                    &tx,
-                    task,
-                    AUTHOR_SESSION,
-                    keyed()?,
-                    at("2026-02-01T13:00:00Z")?,
-                    &policy,
-                )
-                .await;
-                tx.rollback().await?;
-                assert_eq!(
-                    refused.map_err(|error| error.to_string()),
-                    Err(NO_DEFINITION.to_owned()),
-                    "{case}"
-                );
-            }
-            assert_eq!(
-                crate::detail::attestations(&client, ROOT).await?,
-                vec![original]
-            );
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn records_name_the_resolved_definition_its_stored_digest_and_model_capabilities() -> Result<()>
-    {
-        with_authors(async |mut client| {
-            let task: Uuid = ROOT.parse()?;
-            client
-                .execute(
-                    "UPDATE agent_definitions SET definition_json = $1",
-                    &[&vector_body()],
-                )
-                .await?;
-            // A deleted project row is no candidate, so the global row resolves.
-            client
-                .execute(
-                    "INSERT INTO agent_definitions
-                        (id, project_id, name, enabled, definition_json, source, deleted_at)
-                     VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-author', false,
-                        '{\"fixture_grants\": \"all\"}', 'project', now())",
-                    &[&PROJECT],
-                )
-                .await?;
-            let policy = FixturePolicy::default();
-            let tx = client.transaction().await?;
-            let (record, created) = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                submission(json!({"checked": true}), None)?,
-                at("2026-02-01T12:00:00Z")?,
-                &policy,
-            )
-            .await?;
-            tx.commit().await?;
-            assert!(created);
-            assert_eq!(
-                (
-                    &record["agent_definition"],
-                    &record["agent_definition_hash"],
-                    &record["agent_capabilities"],
-                ),
-                (
-                    &json!("fixture-author"),
-                    &json!(VECTOR_DIGEST),
-                    &json!(["grant-b", "grant-a"]),
-                )
-            );
-            let mut body = vector_body();
-            body["name"] = json!("fixture-author");
-            assert_eq!(
-                policy.requested().first().map(|(definition, _)| definition),
-                Some(&body),
-                "the model judges the stored body under its row name"
-            );
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn fresh_admission_reads_the_effective_rules_in_order() -> Result<()> {
-        with_authors(async |mut client| {
-            let task: Uuid = ROOT.parse()?;
-            let ids: Vec<String> = (1..=6)
-                .map(|n| format!("50000000-0000-4000-8000-00000000000{n}"))
-                .collect();
-            let rows = [
-                // id, project, name, source, enabled, priority, tags, deleted
-                (
-                    &ids[0],
-                    None,
-                    "rule-shadowed",
-                    "installed",
-                    true,
-                    10,
-                    Some(json!(["global"])),
-                    false,
-                ),
-                (
-                    &ids[1],
-                    Some(PROJECT),
-                    "rule-shadowed",
-                    "project",
-                    false,
-                    30,
-                    None,
-                    false,
-                ),
-                (&ids[2], None, "rule-a", "installed", true, 20, None, false),
-                (
-                    &ids[3],
-                    Some(PROJECT),
-                    "Rule-z",
-                    "custom",
-                    true,
-                    20,
-                    Some(json!([])),
-                    false,
-                ),
-                (
-                    &ids[4],
-                    None,
-                    "rule-deleted",
-                    "installed",
-                    true,
-                    1,
-                    None,
-                    true,
-                ),
-                (
-                    &ids[5],
-                    Some(FOREIGN_PROJECT),
-                    "rule-foreign",
-                    "project",
-                    true,
-                    1,
-                    None,
-                    false,
-                ),
-            ];
-            for (id, project, name, source, enabled, priority, tags, deleted) in &rows {
-                client
-                    .execute(
-                        "INSERT INTO rule_definitions
-                            (id, project_id, name, source, enabled, priority, tags,
-                             definition_json, deleted_at)
-                         VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8,
-                            CASE WHEN $9 THEN now() END)",
-                        &[
-                            id,
-                            project,
-                            name,
-                            source,
-                            enabled,
-                            priority,
-                            tags,
-                            &json!({"event": name}),
-                            deleted,
-                        ],
-                    )
-                    .await?;
-            }
-            let effective = |index: usize| {
-                let (id, project, name, source, enabled, priority, tags, _) = &rows[index];
-                json!({
-                    "id": id,
-                    "project_id": project,
-                    "name": name,
-                    "source": source,
-                    "enabled": enabled,
-                    "priority": priority,
-                    "tags": tags,
-                    "definition": {"event": name},
-                })
-            };
-            let policy = FixturePolicy::default();
-            let tx = client.transaction().await?;
-            append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                submission(json!({"checked": true}), None)?,
-                at("2026-02-01T12:00:00Z")?,
-                &policy,
-            )
-            .await?;
-            tx.commit().await?;
-            // The project row displaces the global one before any enabled filter; ties order
-            // by name in code points, where `R` precedes `r`.
-            assert_eq!(
-                policy
-                    .requested()
-                    .into_iter()
-                    .map(|(_, rules)| rules)
-                    .collect::<Vec<_>>(),
-                vec![vec![effective(3), effective(2), effective(1)]]
-            );
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn fresh_admission_refuses_authorship_before_correction() -> Result<()> {
-        with_authors(async |mut client| {
-            let task: Uuid = ROOT.parse()?;
-            let declaring = FixturePolicy {
-                declares: true,
-                ..FixturePolicy::default()
-            };
-            let waived = FixturePolicy {
-                declares: true,
-                waived: true,
-                ..FixturePolicy::default()
-            };
-            let tx = client.transaction().await?;
-            let (review, _) = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                kinded("review-kind", None)?,
-                at("2026-02-01T12:00:00Z")?,
-                &declaring,
-            )
-            .await?;
-            tx.commit().await?;
-
-            let mut correction = kinded("implementation-kind", None)?;
-            correction.insert("supersedes_id".to_owned(), json!(Uuid::nil().to_string()));
-            let mut refusals = Vec::new();
-            for policy in [&declaring, &waived] {
-                let tx = client.transaction().await?;
-                let refused = append_attestation(
-                    &tx,
-                    task,
-                    AUTHOR_SESSION,
-                    correction.clone(),
-                    at("2026-02-01T13:00:00Z")?,
-                    policy,
-                )
-                .await;
-                tx.commit().await?;
-                refusals.push(refused.map_err(|error| error.to_string()));
-            }
-            assert_eq!(
-                refusals,
-                vec![
-                    Err(AUTHORSHIP.to_owned()),
-                    Err("correction must name the same task and attestation kind".to_owned()),
-                ]
-            );
-            assert_eq!(
-                crate::detail::attestations(&client, ROOT).await?,
-                vec![review]
-            );
-
-            let tx = client.transaction().await?;
-            let (_, created) = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                kinded("implementation-kind", None)?,
-                at("2026-02-01T14:00:00Z")?,
-                &waived,
-            )
-            .await?;
-            tx.commit().await?;
-            assert!(
-                created,
-                "a waived definition records implementation after review"
-            );
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn keyed_replay_returns_the_original_without_requesting_rules() -> Result<()> {
-        with_authors(async |mut client| {
-            let task: Uuid = ROOT.parse()?;
-            let quiet = FixturePolicy::default();
-            let tx = client.transaction().await?;
-            let (review, _) = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                kinded("review-kind", Some("review-key"))?,
-                at("2026-02-01T12:00:00Z")?,
-                &quiet,
-            )
-            .await?;
-            append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                kinded("implementation-kind", None)?,
-                at("2026-02-01T12:00:01Z")?,
-                &quiet,
-            )
-            .await?;
-            tx.commit().await?;
-
-            // Judged fresh, this review would now be refused: its author implemented.
-            let declaring = FixturePolicy {
-                declares: true,
-                ..FixturePolicy::default()
-            };
-            let tx = client.transaction().await?;
-            let (replayed, created) = append_attestation(
-                &tx,
-                task,
-                AUTHOR_SESSION,
-                kinded("review-kind", Some("review-key"))?,
-                at("2026-02-01T13:00:00Z")?,
-                &declaring,
-            )
-            .await?;
-            tx.commit().await?;
-            assert_eq!((replayed, created), (review, false));
-            assert!(
-                declaring.requested().is_empty(),
-                "a replay requests no rules"
-            );
-            Ok(())
-        })
-    }
+    let mut effective: Vec<_> = by_name
+        .into_values()
+        .map(|(_, key, rule)| (key, rule))
+        .collect();
+    effective.sort_by(|(left, _), (right, _)| left.cmp(right));
+    Ok(effective.into_iter().map(|(_, rule)| rule).collect())
 }
+
+#[cfg(test)]
+pub(in crate::attestations) mod tests;
