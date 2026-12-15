@@ -232,3 +232,6 @@ async fn manual_case(hub: &Hub) -> Result<()> {
     );
     Ok(())
 }
+
+#[path = "cron_ownership/due_direct.rs"]
+mod due_direct;
