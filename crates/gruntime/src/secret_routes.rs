@@ -17,8 +17,9 @@ use std::sync::Arc;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Response, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, Response, StatusCode, Uri};
 use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::route_family::ProxiedCheck;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 
@@ -278,6 +279,54 @@ enum Deletion {
     Deleted,
     Referenced,
     Missing,
+}
+
+/// Whether the request is a `DELETE` of one secret.
+pub(crate) fn is_deletion(parts: &Parts) -> bool {
+    parts.method == Method::DELETE && parts.uri.path().starts_with(NAME_PREFIX)
+}
+
+/// Checks Python's `status` to a deletion against the state it left (5.2.4). A 200 needs no
+/// global row with the normalized name, a 409 needs the row and a reference to it, and a 404
+/// needs no row. Any other status, or a state that cannot be read, is not checked.
+pub(crate) async fn check_deleted(
+    state: &RuntimeState,
+    uri: &Uri,
+    status: StatusCode,
+) -> ProxiedCheck {
+    if ![StatusCode::OK, StatusCode::CONFLICT, StatusCode::NOT_FOUND].contains(&status) {
+        return ProxiedCheck::Skipped;
+    }
+    let name = normalize_secret_name(&addressed(uri));
+    let Ok(pool) = state.hub() else {
+        return ProxiedCheck::Skipped;
+    };
+    let observed = pool
+        .transaction(None, async |tx| {
+            let stored = tx
+                .query_opt(&format!("{SELECT_GLOBAL} AND name = $1"), &[&name])
+                .await?
+                .is_some();
+            let referenced = stored
+                && status == StatusCode::CONFLICT
+                && secret_write::find_persisted_secret_references(tx)
+                    .await?
+                    .contains(&name);
+            Ok::<_, ConfigWriteError>((stored, referenced))
+        })
+        .await;
+    let Ok((stored, referenced)) = observed else {
+        return ProxiedCheck::Skipped;
+    };
+    let consistent = match status {
+        StatusCode::OK | StatusCode::NOT_FOUND => !stored,
+        _ => stored && referenced,
+    };
+    match (consistent, status) {
+        (true, _) => ProxiedCheck::Verified,
+        (false, StatusCode::OK) => ProxiedCheck::Mismatch("/ok".into()),
+        (false, _) => ProxiedCheck::Mismatch("/detail".into()),
+    }
 }
 
 pub(crate) async fn delete(State(state): State<Arc<RuntimeState>>, uri: Uri) -> Response<Body> {

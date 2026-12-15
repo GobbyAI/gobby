@@ -1,5 +1,5 @@
 //! Compare a proxied handshake or managed challenge without issuing a second PostgreSQL
-//! credential.
+//! credential, and a proxied write against the state Python left.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -29,6 +29,7 @@ use crate::handshake::{
     GRANT_TTL_SECONDS, HandshakeRequest, ManagedIdentity, active_secrets, managed_identity,
 };
 use crate::managed::{CurrentBinding, current_binding};
+use crate::secret_routes;
 use crate::secrets::SecretStore;
 use crate::{HANDSHAKE_PATH, RuntimeState, claims_managed_challenge};
 
@@ -65,6 +66,8 @@ pub(crate) async fn check(
         check_challenge(state, parts, request, status, response).await
     } else if parts.method == Method::POST && parts.uri.path() == HANDSHAKE_PATH {
         check_handshake(state, parts, request, status, response).await
+    } else if secret_routes::is_deletion(parts) {
+        Ok(secret_routes::check_deleted(state, &parts.uri, status).await)
     } else {
         Ok(ProxiedCheck::Skipped)
     };
