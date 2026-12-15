@@ -92,16 +92,16 @@ impl HealthRow {
     }
 }
 
-/// The configured base as a public row shows it: userinfo, query and fragment removed, or
-/// `None` when it does not parse as a hosted URL.
+/// The HTTP(S) origin exposed on a public health row, or `None` for any other input.
 fn public_api_base(api_base: &str) -> Option<String> {
-    let mut url = Url::parse(api_base).ok()?;
+    let url = Url::parse(api_base).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
     url.host()?;
-    url.set_username("").ok()?;
-    url.set_password(None).ok()?;
-    url.set_query(None);
-    url.set_fragment(None);
-    Some(url.into())
+    // The origin carries scheme, host and any non-default port, never the configured path,
+    // userinfo, query or fragment.
+    Some(url.origin().ascii_serialization())
 }
 
 /// The owned loop and cached snapshot. [`EndpointHealth::stop`] joins the loop and its

@@ -82,7 +82,9 @@ fn recorded_epoch() -> Value {
 }
 
 fn with_stable_endpoint(local: &Value, healthy: bool) -> Value {
-    let mut stable = local[0].clone();
+    let mut primary = local[0].clone();
+    primary["api_base"] = json!("http://127.0.0.1:1");
+    let mut stable = primary.clone();
     stable["name"] = json!("another-local");
     stable["model"] = json!("fixture-stable");
     stable["healthy"] = json!(healthy);
@@ -97,7 +99,7 @@ fn with_stable_endpoint(local: &Value, healthy: bool) -> Value {
     } else {
         json!("probe pending")
     };
-    json!([local[0], stable])
+    json!([primary, stable])
 }
 
 async fn next_call(calls: &mut mpsc::UnboundedReceiver<ProbeCall>) -> ProbeCall {
@@ -216,6 +218,26 @@ fn healthy(name: &str, model_count: usize) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn endpoint_health_public_projection_omits_configured_path() {
+    let configured_base = "http://127.0.0.1:8003/provider-prefix/v1";
+    let (_changes, config_rx) = watch::channel(Some(vec![target("ordinary", configured_base)]));
+    let (probe, mut calls) = mpsc::unbounded_channel();
+    let health = EndpointHealth::start(config_rx, held_probe(probe));
+
+    let snapshot = health.snapshot();
+    let call = next_call(&mut calls).await;
+    health.stop().await;
+
+    assert_eq!(call.target.api_base.as_deref(), Some(configured_base));
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        json!(&snapshot[0])["api_base"],
+        json!("http://127.0.0.1:8003"),
+        "the public row publishes the origin only"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn endpoint_health_strips_url_and_uses_fixed_probe_reasons() {
     let targets = vec![
         target("credentialed", CREDENTIALED_BASE),
@@ -227,10 +249,10 @@ async fn endpoint_health_strips_url_and_uses_fixed_probe_reasons() {
     let (probe, mut calls) = mpsc::unbounded_channel();
     let health = EndpointHealth::start(config_rx, held_probe(probe));
     let public_bases = [
-        ("credentialed", Some("http://127.0.0.1:8001/v1")),
+        ("credentialed", Some("http://127.0.0.1:8001")),
         ("malformed", None),
-        ("ordinary", Some("http://127.0.0.1:8003/v1")),
-        ("hung", Some("http://127.0.0.1:8004/v1")),
+        ("ordinary", Some("http://127.0.0.1:8003")),
+        ("hung", Some("http://127.0.0.1:8004")),
     ];
     let rows = |statuses: [Value; 4]| {
         Value::Array(
@@ -341,17 +363,17 @@ async fn endpoint_health_publishes_fixed_reasons_for_refused_probes() {
         json!([
             public_row(
                 "auto-refused",
-                Some("http://127.0.0.1:8007/v1"),
+                Some("http://127.0.0.1:8007"),
                 unhealthy("vLLM auto selection requires exactly one served model"),
             ),
             public_row(
                 "absent",
-                Some("http://127.0.0.1:8008/v1"),
+                Some("http://127.0.0.1:8008"),
                 unhealthy("vLLM endpoint does not serve the configured model"),
             ),
             public_row(
                 "served",
-                Some("http://127.0.0.1:8009/v1"),
+                Some("http://127.0.0.1:8009"),
                 healthy("served", 1)
             ),
         ]),
