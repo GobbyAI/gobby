@@ -12,6 +12,7 @@ use gobby_sessions::transcripts::raw_read::{TranscriptReference, TranscriptRoots
 use gobby_sessions::variables::{effective_agent_role, effective_agent_role_in};
 use gobby_tasks::detail::{read_rule_task, read_rule_task_in};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference, resolve_task_reference_with};
+use gobby_templates::read_named_agent_definition_in;
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, InvalidDefinition, MessageRecord,
@@ -28,6 +29,8 @@ use gobby_workflows::evidence::{EvidenceReadUnavailable, SessionTranscript, Tran
 use gobby_workflows::seams::{CheckoutReads, NodeCheckoutBackend};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+
+use crate::hook_definition_reads::{NameSource, record};
 
 #[cfg(test)]
 mod tests;
@@ -417,7 +420,6 @@ async fn step_session(
 
 /// The reads behind the session and task helpers of a step handler's `when`. Each runs in the
 /// step check's own transaction, confined to its verified project, and takes no other connection.
-/// Agent definitions are unavailable to them until a project-scoped definition read exists.
 pub fn step_helper_reads() -> (SessionHelperReads, TaskHelperReads) {
     (Arc::new(step_sessions), Arc::new(step_tasks))
 }
@@ -523,22 +525,53 @@ impl SessionQueries for StepSessionQueries<'_, '_> {
     }
 }
 
-/// No definition read is confined to the project yet, so the helpers that need one cannot be
-/// evaluated: a block they guard holds, and a write they guard is skipped.
+/// The stored definition reads of `hook_definition_reads`, confined to the verified project: a
+/// session elsewhere has no definition, and another project's rows are never read.
 impl AgentDefinitions for StepSessionQueries<'_, '_> {
     fn session_definition<'a>(
         &'a mut self,
-        _: &'a str,
+        session_id: &'a str,
     ) -> QueryFuture<'a, Option<DefinitionRecord>> {
-        unavailable()
+        Box::pin(async move {
+            let Ok(session) = session_id.parse::<Uuid>() else {
+                return Ok(None);
+            };
+            let role = effective_agent_role_in(self.txn, session, Some(self.project))
+                .await
+                .map_err(|_| HelperError::Seam)?;
+            let Some(Some(Value::String(name))) = role else {
+                return Ok(None);
+            };
+            if name.is_empty() {
+                return Ok(None);
+            }
+            let row = read_named_agent_definition_in(self.txn, &name, Some(self.project))
+                .await
+                .map_err(|_| HelperError::Seam)?;
+            Ok(row
+                .filter(|row| row.enabled)
+                .and_then(|row| record(row, NameSource::Row).ok()))
+        })
     }
 
     fn named_definition<'a>(
         &'a mut self,
-        _: &'a str,
-        _: Option<&'a str>,
+        name: &'a str,
+        project_id: Option<&'a str>,
     ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>> {
-        unavailable()
+        Box::pin(async move {
+            let requested = project_id
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|_| HelperError::Exception)?;
+            if requested.is_some_and(|requested| requested != self.project) {
+                return Ok(None);
+            }
+            let row = read_named_agent_definition_in(self.txn, name, requested)
+                .await
+                .map_err(|_| HelperError::Seam)?;
+            Ok(row.map(|row| record(row, NameSource::Body)))
+        })
     }
 }
 
