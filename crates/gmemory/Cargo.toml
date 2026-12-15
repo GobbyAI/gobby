@@ -38,3 +38,7 @@ tower = { version = "0.5", features = ["util"] }
 [[test]]
 name = "records"
 path = "tests/records.rs"
+
+[[test]]
+name = "mem2_reads"
+path = "tests/mem2_reads.rs"

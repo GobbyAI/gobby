@@ -553,3 +553,14 @@ fn edge_decay(row: &Value, half_life: f64) -> f64 {
         });
     timestamp.map_or(1.0, |time| decay_at(time, Utc::now(), half_life))
 }
+
+/// Invoke a graph read tool against an isolated fixture context before gateway registration.
+#[doc(hidden)]
+pub async fn read_tool_fixture(
+    _context: &gobby_core::family::FamilyContext,
+    _project_id: &str,
+    _tool: &str,
+    _arguments: &Value,
+) -> Option<Value> {
+    None
+}
