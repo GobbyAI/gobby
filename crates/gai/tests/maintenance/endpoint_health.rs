@@ -216,6 +216,26 @@ fn healthy(name: &str, model_count: usize) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn endpoint_health_public_projection_omits_configured_path() {
+    let configured_base = "http://127.0.0.1:8003/provider-prefix/v1";
+    let (_changes, config_rx) = watch::channel(Some(vec![target("ordinary", configured_base)]));
+    let (probe, mut calls) = mpsc::unbounded_channel();
+    let health = EndpointHealth::start(config_rx, held_probe(probe));
+
+    let snapshot = health.snapshot();
+    let call = next_call(&mut calls).await;
+    health.stop().await;
+
+    assert_eq!(call.target.api_base.as_deref(), Some(configured_base));
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        json!(&snapshot[0])["api_base"],
+        json!("http://127.0.0.1:8003"),
+        "the public row publishes the origin only"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn endpoint_health_strips_url_and_uses_fixed_probe_reasons() {
     let targets = vec![
         target("credentialed", CREDENTIALED_BASE),
