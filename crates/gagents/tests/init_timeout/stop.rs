@@ -4,7 +4,9 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gobby_agents::capture::{CapturedOutput, EndedRun, RunTerminal, StopEffect, StopFailure};
+use gobby_agents::capture::{
+    CapturedOutput, EndedRun, Held, RunTerminal, StopEffect, StopFailure, TerminalIncarnation,
+};
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::init_timeout::{UninitializedRun, stop_uninitialized_run};
 use gobby_agents::runs::RunStatus;
@@ -21,6 +23,10 @@ struct Pane<'a> {
     stop_fails: bool,
     effects: Mutex<Vec<&'static str>>,
     meanwhile: Option<(&'static str, &'a Pool, String)>,
+    /// The attempt the host holds, or `None` to answer every binding as its own.
+    attempt: Option<i32>,
+    /// Every host call, with the attempt it was bound to.
+    calls: Mutex<Vec<(&'static str, Option<TerminalIncarnation>)>>,
 }
 
 impl<'a> Pane<'a> {
@@ -30,7 +36,29 @@ impl<'a> Pane<'a> {
             stop_fails: false,
             effects: Mutex::new(Vec::new()),
             meanwhile: None,
+            attempt: None,
+            calls: Mutex::new(Vec::new()),
         }
+    }
+
+    fn holding(attempt: i32) -> Self {
+        Self {
+            attempt: Some(attempt),
+            ..Self::live()
+        }
+    }
+
+    /// Records the call, and says whether the host holds an attempt other than the bound one.
+    fn other_attempt(&self, call: &'static str, bound: Option<&TerminalIncarnation>) -> bool {
+        self.calls
+            .lock()
+            .expect("call recorder")
+            .push((call, bound.cloned()));
+        matches!((bound, self.attempt), (Some(bound), Some(holding)) if bound.attempt_generation != holding)
+    }
+
+    fn calls(&self) -> Vec<(&'static str, Option<TerminalIncarnation>)> {
+        self.calls.lock().expect("call recorder").clone()
     }
 
     fn failing_to_stop() -> Self {
@@ -65,25 +93,47 @@ impl<'a> Pane<'a> {
 }
 
 impl RunTerminal for Pane<'_> {
-    fn present(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
-        Box::pin(async move { Ok(self.present.load(Ordering::SeqCst)) })
+    fn present<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
+        Box::pin(async move {
+            if self.other_attempt("present", bound) {
+                return Ok(Held::OtherAttempt);
+            }
+            Ok(Held::Attempt(self.present.load(Ordering::SeqCst)))
+        })
     }
 
-    fn capture(&self) -> BoxFut<'_, Result<Option<CapturedOutput>, EffectFailure>> {
+    fn capture<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>> {
         Box::pin(async move {
+            let other = self.other_attempt("capture", bound);
             self.begin("capture").await;
-            Ok(Some(CapturedOutput {
+            if other {
+                return Ok(Held::OtherAttempt);
+            }
+            Ok(Held::Attempt(Some(CapturedOutput {
                 text: OUTPUT.to_owned(),
                 truncated: false,
                 dropped_bytes: None,
                 total_bytes: None,
-            }))
+            })))
         })
     }
 
-    fn stop(&self) -> BoxFut<'_, Result<bool, EffectFailure>> {
+    fn stop<'a>(
+        &'a self,
+        bound: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
         Box::pin(async move {
+            let other = self.other_attempt("stop", bound);
             self.begin("stop").await;
+            if other {
+                return Ok(Held::OtherAttempt);
+            }
             if self.stop_fails {
                 return Err(EffectFailure {
                     code: "synthetic_host_failure".to_owned(),
@@ -91,7 +141,7 @@ impl RunTerminal for Pane<'_> {
                 });
             }
             self.present.store(false, Ordering::SeqCst);
-            Ok(true)
+            Ok(Held::Attempt(true))
         })
     }
 }
@@ -605,5 +655,59 @@ fn a_capture_conflict_on_the_same_run_is_reported_as_a_conflict_and_keeps_the_in
             (Some("fail".to_owned()), true)
         );
         assert_eq!(status(pool, run_id(1)).await, "running");
+    });
+}
+
+async fn set_attempt(pool: &Pool, terminal: Uuid, attempt: i32) {
+    let client = pool.get().await.expect("attempt connection");
+    client
+        .execute(
+            "UPDATE terminals SET attempt_generation = $1 WHERE id = $2",
+            &[&attempt, &terminal],
+        )
+        .await
+        .expect("set the terminal's attempt");
+}
+
+#[test]
+fn an_init_timeout_stop_binds_every_host_call_to_the_attempt_it_requalified() {
+    fixture(async |pool| {
+        let terminal = seed_with_terminal(pool, run_id(1), "live").await;
+        set_attempt(pool, terminal, 3).await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::holding(3);
+
+        let ended = stop(pool, &pane, &run).await;
+
+        let bound = Some(TerminalIncarnation {
+            terminal_id: terminal,
+            attempt_generation: 3,
+            host_epoch: Some("synthetic-epoch".to_owned()),
+        });
+        assert_eq!(
+            pane.calls(),
+            ["present", "capture", "present", "present", "stop"].map(|call| (call, bound.clone()))
+        );
+        assert!(
+            matches!(ended, Ok(Some(ended)) if ended == killed()),
+            "{ended:?}"
+        );
+    });
+}
+
+#[test]
+fn an_init_timeout_stop_that_finds_another_attempt_releases_its_intent() {
+    fixture(async |pool| {
+        let terminal = seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let pane = Pane::holding(2);
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        assert!(pane.effects().is_empty());
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+        assert_eq!(terminal_state(pool, terminal).await, "live");
     });
 }

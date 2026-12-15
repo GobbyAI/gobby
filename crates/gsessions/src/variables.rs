@@ -158,6 +158,18 @@ pub async fn stored_or_default(
     Ok(layered(txn, session_id).await?.remove(name))
 }
 
+const SELECT_EFFECTIVE_ROLE: &str = "SELECT stored.variables -> $3::text IS NULL AS from_default,
+            COALESCE(stored.variables -> $3::text, role_default.default_value) AS role
+     FROM sessions AS session_row
+     LEFT JOIN session_variables AS stored ON stored.session_id = session_row.id
+     LEFT JOIN LATERAL (
+         SELECT default_value FROM session_variable_defaults
+         WHERE name = $3 AND enabled AND deleted_at IS NULL
+           AND (project_id = session_row.project_id OR project_id IS NULL)
+         ORDER BY project_id IS NULL LIMIT 1
+     ) AS role_default ON stored.variables -> $3::text IS NULL
+     WHERE session_row.id = $1 AND ($2::uuid IS NULL OR session_row.project_id = $2)";
+
 /// Read the effective agent role and check session ownership in one snapshot.
 /// `None` means that no such session is in scope, `Some(None)` that it has no role.
 pub async fn effective_agent_role(
@@ -166,38 +178,43 @@ pub async fn effective_agent_role(
     project_id: Option<Uuid>,
 ) -> Result<Option<Option<Value>>, DomainError> {
     let client = pool.get().await.map_err(DomainError::internal)?;
-    let row = client
+    client
         .query_opt(
-            "SELECT stored.variables -> $3::text IS NULL AS from_default,
-                    COALESCE(stored.variables -> $3::text, role_default.default_value) AS role
-             FROM sessions AS session_row
-             LEFT JOIN session_variables AS stored ON stored.session_id = session_row.id
-             LEFT JOIN LATERAL (
-                 SELECT default_value FROM session_variable_defaults
-                 WHERE name = $3 AND enabled AND deleted_at IS NULL
-                   AND (project_id = session_row.project_id OR project_id IS NULL)
-                 ORDER BY project_id IS NULL LIMIT 1
-             ) AS role_default ON stored.variables -> $3::text IS NULL
-             WHERE session_row.id = $1 AND ($2::uuid IS NULL OR session_row.project_id = $2)",
+            SELECT_EFFECTIVE_ROLE,
             &[&session_id, &project_id, &AGENT_TYPE],
         )
         .await
-        .map_err(DomainError::internal)?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let from_default: bool = row.try_get("from_default").map_err(DomainError::internal)?;
-    let role: Option<Value> = row.try_get("role").map_err(DomainError::internal)?;
-    Ok(Some(
-        role.map(|value| {
+        .and_then(|row| row.as_ref().map(effective_role).transpose())
+        .map_err(DomainError::internal)
+}
+
+/// [`effective_agent_role`] inside the caller's transaction.
+pub async fn effective_agent_role_in(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<Option<Option<Value>>, TransactionError> {
+    let row = txn
+        .query_opt(
+            SELECT_EFFECTIVE_ROLE,
+            &[&session_id, &project_id, &AGENT_TYPE],
+        )
+        .await?;
+    Ok(row.as_ref().map(effective_role).transpose()?)
+}
+
+fn effective_role(row: &tokio_postgres::Row) -> Result<Option<Value>, tokio_postgres::Error> {
+    let from_default: bool = row.try_get("from_default")?;
+    let role: Option<Value> = row.try_get("role")?;
+    Ok(role
+        .map(|value| {
             if from_default {
                 decode_default_value(value)
             } else {
                 value
             }
         })
-        .filter(|value| !value.is_null()),
-    ))
+        .filter(|value| !value.is_null()))
 }
 
 /// The session's step variables over the defaults of its definition's current step workflow,

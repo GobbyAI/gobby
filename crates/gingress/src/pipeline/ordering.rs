@@ -459,6 +459,7 @@ async fn evaluate_rules(
         .rules
         .evaluate(DriverInput {
             event,
+            supports_model_context: false,
             session_id,
             project,
             checkout_origin,

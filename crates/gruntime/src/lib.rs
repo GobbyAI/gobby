@@ -7,6 +7,7 @@ pub mod capabilities;
 mod challenge;
 pub mod classifier;
 pub mod config;
+mod config_documents;
 mod config_patch;
 pub mod config_write;
 mod conninfo;
@@ -104,6 +105,30 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     },
     NativeRoute {
         method: Method::GET,
+        path: config_documents::TEMPLATE_PATH,
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::POST,
+        path: config_documents::EXPORT_PATH,
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::PUT,
+        path: config_documents::TEMPLATE_PATH,
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::POST,
+        path: config_documents::IMPORT_PATH,
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
         path: CONFIG_PATH,
         callers: &[CallerClass::ApiKey, CallerClass::Agent],
         gate: None,
@@ -168,7 +193,7 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     },
 ];
 
-/// The prompt, secret and preview rows serve the operator: an API key or an unconfined
+/// The document, prompt, secret and preview rows serve the operator: an API key or an unconfined
 /// browser session. Every other class, agents included, is forwarded to Python.
 const OPERATOR_CALLERS: &[CallerClass] = &[CallerClass::ApiKey, CallerClass::Browser];
 
@@ -278,6 +303,10 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         (&Method::GET, "/api/config/schema") => on(filter, config::schema),
         (&Method::GET, PUBLIC_CONFIG_VALUES_PATH) => on(filter, active_reads::values),
         (&Method::PATCH, PUBLIC_CONFIG_VALUES_PATH) => on(filter, config_patch::patch),
+        (&Method::GET, config_documents::TEMPLATE_PATH)
+        | (&Method::POST, config_documents::EXPORT_PATH) => on(filter, config_documents::export),
+        (&Method::PUT, config_documents::TEMPLATE_PATH)
+        | (&Method::POST, config_documents::IMPORT_PATH) => on(filter, config_documents::replace),
         (&Method::GET, "/api/config/ui-settings") => on(filter, active_reads::ui_settings),
         (&Method::GET, "/api/config/tool-approvals/global") => {
             on(filter, active_reads::global_approvals)
@@ -361,6 +390,30 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
         status: StatusCode,
         response: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = ProxiedCheck> + Send + 'a>> {
+        if admission::of(parts)
+            .class()
+            .is_some_and(|class| OPERATOR_CALLERS.contains(&class))
+        {
+            match (&parts.method, parts.uri.path()) {
+                (&Method::POST, config_documents::EXPORT_PATH) => {
+                    return Box::pin(config_documents::check_export(
+                        &self.state,
+                        status,
+                        response,
+                    ));
+                }
+                (&Method::PUT, config_documents::TEMPLATE_PATH)
+                | (&Method::POST, config_documents::IMPORT_PATH) => {
+                    return Box::pin(config_documents::check_replacement(
+                        &self.state,
+                        request,
+                        status,
+                        response,
+                    ));
+                }
+                _ => {}
+            }
+        }
         Box::pin(verify::check(&self.state, parts, request, status, response))
     }
 }

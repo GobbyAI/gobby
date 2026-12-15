@@ -20,11 +20,12 @@ use gobby_terminals::repository::get_for_update;
 use uuid::Uuid;
 
 use crate::capture::{
-    EndedRun, RunTerminal, RunTermination, StopFailure, end_admitted_run, stop_recorded,
+    EndedRun, RunTerminal, RunTermination, StopFailure, TerminalIncarnation, end_admitted_run,
+    stop_recorded,
 };
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, IntentOutcome, RunEnding, TerminationIntent, store_ending, store_intent,
+    Admitted, IntentOutcome, RunEnding, TerminationIntent, store_ending, store_intent, superseded,
 };
 
 /// How the caller can stop a run that never initialized.
@@ -201,7 +202,8 @@ pub async fn fail_uninitialized_run(
 /// fails the run with its timeout error, as `_terminate_terminal_run` in
 /// `src/gobby/agents/agent_health.py` does. `None` means the run was not stopped: its exit
 /// is not a terminal, it is no longer selected the same way, it already holds a terminal
-/// intent, or it became another instance before its terminal was stopped.
+/// intent, it became another instance before its terminal was stopped, or the host holds
+/// another attempt of the terminal, which releases the intent stored here.
 ///
 /// The fail intent is stored in the transaction that holds the run, terminal and child
 /// session locks and selects the run again with the same exit, start time and child
@@ -217,11 +219,12 @@ pub async fn fail_uninitialized_run(
 /// [`StopFailure::CaptureConflict`] and keeps the intent. Counters are zero, as the child
 /// shows them. `terminal` must be the host's handle for the terminal named in `run.exit`.
 ///
-/// Binding this to a live caller needs three things. No SQL guard covers the host capture
-/// or stop: the run can become another instance between them and the guarded writes, and
-/// a capture that stores nothing new skips the guarded write before the stop, so both host
-/// operations need binding to the admitted instance, or a lifecycle exclusion held across
-/// them. And the request time identifies this intent only while every writer that
+/// Every host call is bound to the terminal attempt read under the terminal row's lock,
+/// and a stop that stores no capture checks the admitted instance once more before it.
+/// Binding this to a live caller still needs two things. No SQL guard covers the host
+/// capture or stop, so the run can become another instance between the last check and the
+/// host stop; closing that needs a lifecycle exclusion held across them. And the request
+/// time identifies this intent only while every writer that
 /// overwrites an intent stamps a later request time. This crate's
 /// [`record_termination_intent`](crate::termination::record_termination_intent) does;
 /// Python's `record_termination_intent` keeps the first time, so it must not write runs
@@ -239,9 +242,10 @@ pub async fn stop_uninitialized_run(
         return Ok(None);
     };
     let admitted = Admitted {
-        started_at: run.started_at,
-        child_session: run.child_session,
-        terminal_id,
+        terminal_id: Some(terminal_id),
+        started_at: Some(run.started_at),
+        child_session: Some(Some(run.child_session)),
+        requested_at: None,
     };
     let intent = TerminationIntent {
         run_id: run.id,
@@ -251,10 +255,10 @@ pub async fn stop_uninitialized_run(
     };
     let admission = pool
         .fenced_transaction(None, async |tx| {
-            match requalify(tx, machine_id, init_timeout, run).await? {
-                Some(locked) if !locked.intent_pending => {}
+            let incarnation = match requalify(tx, machine_id, init_timeout, run).await? {
+                Some(locked) if !locked.intent_pending => locked.incarnation,
                 _ => return Ok(None),
-            }
+            };
             let outcome = store_intent(tx, &intent).await?;
             let requested_at: Option<SystemTime> = tx
                 .query_one(
@@ -263,24 +267,34 @@ pub async fn stop_uninitialized_run(
                 )
                 .await?
                 .get(0);
-            Ok::<_, RunReadError>(Some((outcome, requested_at)))
+            Ok::<_, RunReadError>(Some((outcome, requested_at, incarnation)))
         })
         .await
         .map_err(StopFailure::Storage)?;
-    let (state, requested_at) = match admission {
+    let (state, requested_at, incarnation) = match admission {
         None => return Ok(None),
-        Some((IntentOutcome::Recorded(state), Some(requested_at))) => (state, requested_at),
-        Some((IntentOutcome::NotActive { status }, _)) => {
+        Some((IntentOutcome::Recorded(state), Some(requested_at), incarnation)) => {
+            (state, requested_at, incarnation)
+        }
+        Some((IntentOutcome::NotActive { status }, ..)) => {
             return Err(StopFailure::NotActive { status });
         }
-        Some((IntentOutcome::Recorded(_) | IntentOutcome::NotFound, _)) => {
+        Some((IntentOutcome::Recorded(_) | IntentOutcome::NotFound, ..)) => {
             return Err(StopFailure::NotFound);
         }
     };
-    let release = || release_intent(pool, run, &admitted, requested_at);
-    let stopped = match stop_recorded(pool, terminal, &intent, state, Some(&admitted)).await {
+    let release =
+        |superseded_only| release_intent(pool, run, &admitted, requested_at, superseded_only);
+    let bound = incarnation.as_ref();
+    let stopped = match stop_recorded(pool, terminal, &intent, state, Some(&admitted), bound).await
+    {
+        // The host holds a newer attempt of the terminal, which this intent does not own.
+        Err(StopFailure::OtherAttempt) => {
+            release(false).await.map_err(StopFailure::Storage)?;
+            return Ok(None);
+        }
         Err(StopFailure::CaptureConflict) => {
-            return if release().await.map_err(StopFailure::Storage)?
+            return if release(true).await.map_err(StopFailure::Storage)?
                 || superseded(pool, run.id, &admitted)
                     .await
                     .map_err(StopFailure::Storage)?
@@ -303,19 +317,22 @@ pub async fn stop_uninitialized_run(
     let (ended, _) =
         end_admitted_run(pool, sessions, &request, &stopped, None, Some(&admitted)).await?;
     if !ended.ended_here && matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
-        release().await.map_err(StopFailure::Ending)?;
+        release(true).await.map_err(StopFailure::Ending)?;
     }
     Ok(Some(ended))
 }
 
-/// Clears the fail intent this driver stored once the run is another instance, and
-/// returns whether it did. The action, reason and request time must still be the ones
-/// stored, so an intent another writer stored or rewrote stays.
+/// Clears the fail intent this driver stored, and returns whether it did. With
+/// `superseded_only` it clears only once the run is another instance; without it, as when
+/// the host holds another attempt of the terminal, the unchanged run's intent clears too.
+/// The action, reason and request time must still be the ones stored, so an intent another
+/// writer stored or rewrote stays.
 async fn release_intent(
     pool: &Pool,
     run: &UninitializedRun,
     admitted: &Admitted,
     requested_at: SystemTime,
+    superseded_only: bool,
 ) -> Result<bool, RunReadError> {
     pool.fenced_transaction(None, async |tx| {
         let released = tx
@@ -330,7 +347,8 @@ async fn release_intent(
                    AND pending_terminal_action = 'fail'
                    AND pending_terminal_reason = $2
                    AND termination_requested_at = $3
-                   AND (started_at IS DISTINCT FROM $4
+                   AND (NOT $7
+                        OR started_at IS DISTINCT FROM $4
                         OR child_session_id IS DISTINCT FROM $5
                         OR terminal_id IS DISTINCT FROM $6)",
                 &[
@@ -340,33 +358,11 @@ async fn release_intent(
                     &admitted.started_at,
                     &admitted.child_session,
                     &admitted.terminal_id,
+                    &superseded_only,
                 ],
             )
             .await?;
         Ok::<_, RunReadError>(released == 1)
-    })
-    .await
-}
-
-/// Whether the run is no longer the admitted instance: gone, or holding another start
-/// time, child session or terminal.
-async fn superseded(pool: &Pool, run_id: Uuid, admitted: &Admitted) -> Result<bool, RunReadError> {
-    pool.fenced_transaction(None, async |tx| {
-        let row = tx
-            .query_opt(
-                "SELECT started_at IS DISTINCT FROM $2
-                        OR child_session_id IS DISTINCT FROM $3
-                        OR terminal_id IS DISTINCT FROM $4
-                 FROM agent_runs WHERE id = $1",
-                &[
-                    &run_id,
-                    &admitted.started_at,
-                    &admitted.child_session,
-                    &admitted.terminal_id,
-                ],
-            )
-            .await?;
-        Ok::<_, RunReadError>(row.is_none_or(|row| row.get(0)))
     })
     .await
 }
@@ -379,6 +375,8 @@ struct Locked {
     terminal_exited: bool,
     /// Whether any part of a terminal intent is stored.
     intent_pending: bool,
+    /// The terminal attempt read under the terminal row's lock.
+    incarnation: Option<TerminalIncarnation>,
 }
 
 /// Locks the run, its terminal and its child session, in Python's order, then selects the
@@ -406,8 +404,12 @@ async fn requalify(
     };
     let terminal_id: Option<Uuid> = row.get(1);
     let child: Option<Uuid> = row.get(2);
+    let mut incarnation = None;
     if let Some(terminal_id) = terminal_id {
-        get_for_update(tx, terminal_id).await?;
+        incarnation = get_for_update(tx, terminal_id)
+            .await?
+            .as_ref()
+            .map(TerminalIncarnation::from);
     }
     if let Some(child) = child {
         tx.execute("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE", &[&child])
@@ -429,5 +431,6 @@ async fn requalify(
         stored_counters: [row.get(3), row.get(4)],
         terminal_exited,
         intent_pending: row.get(5),
+        incarnation,
     }))
 }

@@ -10,10 +10,12 @@
 
 use std::sync::Arc;
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, Response, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, Method, Response, StatusCode};
 use gobby_core::grant::deployment_token;
+use gobby_core::route_family::ProxiedCheck;
 use serde_json::{Map, Value, json};
 
 use crate::RuntimeState;
@@ -23,7 +25,9 @@ use crate::json::dumps;
 use crate::prompt_variables::{BodyRefusal, Member, PyJson, loads_body};
 use crate::prompts::{declares_json, detail, internal, unhandled};
 use crate::validation::{ModelError, validate_model};
+use crate::verify::first_difference;
 
+pub(crate) const PATH: &str = "/api/config/validation-detection/preview";
 const MODEL: &str = "gobby.config.validation_detection.ValidationDetectionConfig";
 const KEY_PREFIX: &str = "validation_detection.";
 const ACTION: &str = "preview validation detection";
@@ -56,8 +60,70 @@ pub(crate) async fn preview(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    let parsed = if declares_json(&headers) {
-        parse(&body)
+    respond(&state, &headers, &body).await
+}
+
+pub(crate) fn is_preview(parts: &Parts) -> bool {
+    parts.method == Method::POST && parts.uri.path() == PATH
+}
+
+/// Checks Python's 200, 400 or 422 answer against native's answer to the same request. A
+/// native 503 or 500 cannot confirm or refute it, and no other status is checked. The
+/// reason is the first differing pointer; a member only Python answered is reported at its
+/// object, so no foreign key text enters the reason.
+pub(crate) async fn check_proxied(
+    state: &RuntimeState,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    if !matches!(
+        status,
+        StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return ProxiedCheck::Skipped;
+    }
+    let native = respond(state, &parts.headers, request).await;
+    let native_status = native.status();
+    if matches!(
+        native_status,
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR
+    ) {
+        return ProxiedCheck::Skipped;
+    }
+    let Ok(native) = to_bytes(native.into_body(), usize::MAX).await else {
+        return ProxiedCheck::Skipped;
+    };
+    let Ok(native) = serde_json::from_slice::<Value>(&native) else {
+        return ProxiedCheck::Skipped;
+    };
+    let Ok(python) = serde_json::from_slice::<Value>(response) else {
+        return ProxiedCheck::Mismatch(String::new());
+    };
+    match first_difference(&native, &python, String::new()) {
+        Some(pointer) => ProxiedCheck::Mismatch(native_pointer(&native, pointer)),
+        None if native_status != status => ProxiedCheck::Mismatch(String::new()),
+        None => ProxiedCheck::Verified,
+    }
+}
+
+/// `pointer`, or its object's pointer when the last member is not native's.
+fn native_pointer(native: &Value, pointer: String) -> String {
+    match pointer.rsplit_once('/') {
+        Some((object, _))
+            if native.pointer(&pointer).is_none()
+                && native.pointer(object).is_some_and(Value::is_object) =>
+        {
+            object.to_owned()
+        }
+        _ => pointer,
+    }
+}
+
+async fn respond(state: &RuntimeState, headers: &HeaderMap, body: &[u8]) -> Response<Body> {
+    let parsed = if declares_json(headers) {
+        parse(body)
     } else {
         Err(BodyRefusal::Malformed)
     };
@@ -75,7 +141,7 @@ pub(crate) async fn preview(
     };
     let config = match &request.config {
         Some(config) => supplied(config),
-        None => active(&state).await,
+        None => active(state).await,
     };
     match config {
         Ok(config) => json_response(StatusCode::OK, answer(&request.command, &config)),
