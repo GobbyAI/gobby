@@ -17,6 +17,7 @@ use gobby_daemon::front_door::hook_runtime::policy::{
 use gobby_daemon::hook_preparation::SessionStartTranscriptActivation;
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PreDispatch};
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
+use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
 };
@@ -68,6 +69,7 @@ impl SessionActivation for Recording {
         event: &'a HookEvent,
         session_id: Uuid,
         project: Option<Uuid>,
+        _hook_scope: Option<EpochScope>,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             if let Ok(mut calls) = self.calls.lock() {
@@ -501,6 +503,8 @@ fn session_start_transcript_fixture(delivery_project: &str, expect_repair: bool)
         PolicySeams {
             activation: Arc::new(SessionStartTranscriptActivation::new(
                 Arc::clone(&hub.pool),
+                Arc::new(|_| {}),
+                Arc::new(SessionCoordinator::default()),
                 uuid(HUB)?,
             )),
             ..seams(&hub)

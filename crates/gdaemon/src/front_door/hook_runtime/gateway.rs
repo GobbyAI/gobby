@@ -90,6 +90,7 @@ impl GatewayPolicy {
                 &event,
                 row.id,
                 Some(row.project_id),
+                None,
                 deadline,
             )
             .await;

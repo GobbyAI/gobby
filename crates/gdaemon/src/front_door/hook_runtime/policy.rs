@@ -4,6 +4,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use gobby_core::family::FamilyContext;
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
@@ -48,11 +49,13 @@ pub struct PolicySeams {
 /// error is logged and the pass runs as if it had not been called.
 pub trait SessionActivation: Send + Sync {
     /// Reconcile session `session_id` in `project` for `event`.
+    /// `hook_scope` is available only for a verified hook delivery.
     fn reconcile<'a>(
         &'a self,
         event: &'a HookEvent,
         session_id: Uuid,
         project: Option<Uuid>,
+        hook_scope: Option<EpochScope>,
     ) -> BoxFut<'a, Result<(), DriverError>>;
 }
 
@@ -65,6 +68,7 @@ impl SessionActivation for UnboundActivation {
         _event: &'a HookEvent,
         _session_id: Uuid,
         _project: Option<Uuid>,
+        _hook_scope: Option<EpochScope>,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async { Ok(()) })
     }
@@ -83,6 +87,7 @@ pub(crate) async fn reconcile_ahead(
     event: &HookEvent,
     session_id: Uuid,
     project: Option<Uuid>,
+    hook_scope: Option<EpochScope>,
     deadline: Instant,
 ) {
     if !matches!(
@@ -95,7 +100,12 @@ pub(crate) async fn reconcile_ahead(
     if budget.is_zero() {
         return;
     }
-    match tokio::time::timeout(budget, activation.reconcile(event, session_id, project)).await {
+    match tokio::time::timeout(
+        budget,
+        activation.reconcile(event, session_id, project, hook_scope),
+    )
+    .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(?error, "Session activation reconcile failed open"),
         Err(_) => tracing::warn!("Session activation reconcile overran its budget and failed open"),
