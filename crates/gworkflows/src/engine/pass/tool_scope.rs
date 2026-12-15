@@ -11,11 +11,20 @@ use super::{PassDriver, PassError};
 pub struct ScopeInput<'a> {
     pub project_id: Uuid,
     pub selection: &'a Selection<'a>,
+    pub audience: ScopeAudience<'a>,
     pub is_spawned_agent: bool,
     pub revision: RevisionVector,
     pub server: &'a str,
     pub tool: &'a str,
     pub arguments: &'a Map<String, Value>,
+}
+
+/// The audience fact from the same authority snapshot as the definition selection.
+pub enum ScopeAudience<'a> {
+    /// An explicit audience, or verified absence of an audience.
+    Verified(Option<&'a str>),
+    /// The authority snapshot could not establish the audience.
+    Unresolved,
 }
 
 /// The rule classification and registry proof captured by this evaluation.
@@ -57,7 +66,7 @@ mod tests {
     const PROJECT: Uuid = Uuid::from_u128(1);
     const RULE: Uuid = Uuid::from_u128(2);
 
-    struct Source;
+    struct Source(Option<&'static str>);
 
     impl CompiledRuleSource for Source {
         async fn revisions(&self) -> Result<RevisionVector, DefinitionsUnavailable> {
@@ -71,15 +80,19 @@ mod tests {
         ) -> Result<Vec<StoredRule>, DefinitionsUnavailable> {
             assert_eq!(triggers, [RuleTriggerEvent::BeforeTool]);
             assert_eq!(project_id, Some(PROJECT));
+            let mut definition = json!({
+                "event": "before_tool",
+                "effects": [{"type": "set_tool_scope", "scope": "restrict"}]
+            });
+            if let Some(audience) = self.0 {
+                definition["audience"] = json!(audience);
+            }
             Ok(vec![StoredRule {
                 id: RULE,
                 project_id,
                 name: "fixture-tool-scope".into(),
                 priority: 10,
-                definition: Some(json!({
-                    "event": "before_tool",
-                    "effects": [{"type": "set_tool_scope", "scope": "restrict"}]
-                })),
+                definition: Some(definition),
                 tags: Vec::new(),
                 source: "project".into(),
             }])
@@ -99,10 +112,11 @@ mod tests {
         };
         let decision = driver
             .evaluate_tool_scope(
-                &Source,
+                &Source(None),
                 ScopeInput {
                     project_id: PROJECT,
                     selection: &selection,
+                    audience: ScopeAudience::Verified(None),
                     is_spawned_agent: true,
                     revision: REVISION,
                     server: "fixture-server",
@@ -120,5 +134,62 @@ mod tests {
                 revision: REVISION,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn installed_scope_decision_honors_verified_audience() {
+        assert_eq!(
+            audience_qualified_decision(ScopeAudience::Verified(Some("fixture-audience"))).await,
+            Ok(Some(ScopeDecision {
+                scope: ToolScope::Restrict,
+                rule_id: RULE,
+                revision: REVISION,
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn installed_scope_decision_refuses_unresolved_audience() {
+        assert_eq!(
+            audience_qualified_decision(ScopeAudience::Unresolved).await,
+            Err(PassError::InputUnavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn installed_scope_decision_skips_verified_audience_mismatch() {
+        assert_eq!(
+            audience_qualified_decision(ScopeAudience::Verified(Some("different-audience"))).await,
+            Ok(None)
+        );
+    }
+
+    async fn audience_qualified_decision(
+        audience: ScopeAudience<'_>,
+    ) -> Result<Option<ScopeDecision>, PassError> {
+        let driver = PassDriver::new(CompiledRules::new(
+            Arc::new(rule_functions),
+            Arc::new(Templates::new()),
+        ));
+        let selection = Selection {
+            name: "fixture-agent",
+            explicit: vec!["fixture-tool-scope"],
+            ..Selection::default()
+        };
+        driver
+            .evaluate_tool_scope(
+                &Source(Some("fixture-audience")),
+                ScopeInput {
+                    project_id: PROJECT,
+                    selection: &selection,
+                    audience,
+                    is_spawned_agent: true,
+                    revision: REVISION,
+                    server: "fixture-server",
+                    tool: "fixture-echo",
+                    arguments: &Map::new(),
+                },
+            )
+            .await
     }
 }
