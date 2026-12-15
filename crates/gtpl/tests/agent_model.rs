@@ -375,6 +375,25 @@ fn stored_body_ignores_extras_and_generic_crud_refuses_them() {
 }
 
 #[test]
+fn removed_resumable_team_agents_field_is_not_declared() {
+    let raw = definition(json!({"resumable_team_agents": ["synthetic-seat"]}));
+    let body = AgentDefinitionBody::validate(raw.clone(), InputMode::IgnoreExtras)
+        .expect("stored bodies drop the removed field");
+    assert!(body.normalized().get("resumable_team_agents").is_none());
+    let bare = AgentDefinitionBody::validate(definition(json!({})), InputMode::IgnoreExtras)
+        .expect("bare body validates");
+    assert!(bare.normalized().get("resumable_team_agents").is_none());
+    assert_eq!(
+        AgentDefinitionBody::validate(raw, InputMode::RejectExtras)
+            .expect_err("generic CRUD must reject the removed field"),
+        [issue(
+            &["resumable_team_agents"],
+            "Extra inputs are not permitted"
+        )],
+    );
+}
+
+#[test]
 fn refuses_legacy_step_fields_before_dropping_extras() {
     let error = AgentDefinitionBody::validate(
         definition(json!({"exit_condition": "true", "step_variables": {}, "steps": []})),
