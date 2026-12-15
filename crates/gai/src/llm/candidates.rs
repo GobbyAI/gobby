@@ -291,7 +291,7 @@ fn normalize_endpoint_routing(
 }
 
 /// `parse_endpoint_model_selector` (ai/endpoints.py:85-105).
-fn parse_endpoint_model_selector(
+pub(crate) fn parse_endpoint_model_selector(
     value: &str,
 ) -> Result<Option<(String, Option<String>)>, GenerationError> {
     if strip(value).starts_with(REMOVED_LOCAL_PREFIX) {

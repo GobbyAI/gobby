@@ -16,7 +16,10 @@ use gobby_ai::providers::capabilities::{
     collectors::{
         CapabilityCollector, CapabilityModel, CollectorFailure, CollectorRegistry, SourceSpec,
     },
-    coverage::{AuditFailure, Candidate, CoverageAudit, CoverageAuditor, CoverageInput},
+    coverage::{
+        AuditFailure, Candidate, CoverageAudit, CoverageAuditor, CoverageInput, StoreCoverageAudit,
+        audit_store,
+    },
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
@@ -670,14 +673,18 @@ fn store_audit_config() -> AiConfigSnapshot {
     .unwrap()
 }
 
-// Test-local stand-in for the store-backed audit: it reads nothing and reports nothing.
 async fn store_coverage_audit(
-    _pool: &Pool,
-    _config: &AiConfigSnapshot,
-    _machine_id: &str,
-    _auditor: &CoverageAuditor,
+    pool: &Pool,
+    config: &AiConfigSnapshot,
+    machine_id: &str,
+    auditor: &CoverageAuditor,
 ) -> Vec<Value> {
-    Vec::new()
+    audit_store(pool, config, machine_id, auditor)
+        .await
+        .expect("the store audit reads its snapshot")
+        .iter()
+        .map(|notice| serde_json::to_value(notice).unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -699,6 +706,7 @@ async fn capability_coverage_audit_reads_published_store() {
                     ('codex', 'synthetic-alias-gap', 'Gap', '[]', NULL, 1, '{}'),
                     ('codex', 'synthetic-unaliased', 'Unaliased', '[]', NULL, 1, '{}'),
                     ('codex', 'synthetic-routed-model', 'Routed', '[]', NULL, 1, '{}'),
+                    ('codex', 'openai/Synthetic-Vendor', 'Vendor', '[]', NULL, 1, '{}'),
                     ('endpoint:fixture-local', 'synthetic-local-model', 'Local', '[]', NULL, 1, '{}'),
                     ('__local_context__:fixture', 'synthetic-namespace-model', 'Namespace', '[]', NULL, 1, '{}')",
             &[],
@@ -707,12 +715,15 @@ async fn capability_coverage_audit_reads_published_store() {
         .unwrap();
     insert_context_metadata(&pool, "synthetic-exact", 160000).await;
     insert_context_metadata(&pool, "synthetic-alias-target", 320000).await;
+    // Supplementary control: a known vendor prefix is stripped and the rest matches in case.
+    insert_context_metadata(&pool, "Synthetic-Vendor", 128000).await;
     let mut seeded = model_names(&pool, STORE_PROVIDER).await;
     seeded.sort();
     assert_eq!(
         seeded,
         [
             "Synthetic-Exact",
+            "openai/Synthetic-Vendor",
             "synthetic-alias-gap",
             "synthetic-alias-ok",
             "synthetic-matrix",
@@ -729,8 +740,8 @@ async fn capability_coverage_audit_reads_published_store() {
         model_names(&pool, "__local_context__:fixture").await,
         ["synthetic-namespace-model"]
     );
-    let config = store_audit_config();
-    let auditor = CoverageAuditor::default();
+    let config = Arc::new(store_audit_config());
+    let auditor = Arc::new(CoverageAuditor::default());
     assert_eq!(
         store_coverage_audit(&pool, &config, STORE_MACHINE, &auditor).await,
         vec![
@@ -756,6 +767,33 @@ async fn capability_coverage_audit_reads_published_store() {
             json!({"kind":"alias_targets_recovered"})
         ],
         "committed metadata repairs, the exact-case row included, are read on the next audit"
+    );
+    // Supplementary control: the trait-bound audit captures its config and shares the
+    // auditor's prior, so a regression it records is not reported again.
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "DELETE FROM model_metadata WHERE model = 'synthetic-unaliased'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let shared = StoreCoverageAudit::new(
+        pool.clone(),
+        {
+            let config = config.clone();
+            Arc::new(move || config.clone())
+        },
+        STORE_MACHINE.to_owned(),
+        auditor.clone(),
+    );
+    assert!(shared.audit().await.is_ok());
+    assert!(
+        store_coverage_audit(&pool, &config, STORE_MACHINE, &auditor)
+            .await
+            .is_empty(),
+        "the trait-bound audit recorded the regression in the shared prior"
     );
 }
 

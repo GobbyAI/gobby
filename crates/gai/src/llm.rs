@@ -1,7 +1,7 @@
 //! The local LLM: readiness of the embedding provider, the startup check and one-shot text
 //! generation (`POST /api/llm/generate`).
 
-mod candidates;
+pub(crate) mod candidates;
 pub(crate) mod embed;
 pub(crate) mod embed_cache;
 pub(crate) mod embed_transport;
