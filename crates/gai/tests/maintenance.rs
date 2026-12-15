@@ -635,7 +635,8 @@ async fn capability_coverage_audit_matches_python() {
     );
 }
 
-const STORE_PROVIDER: &str = "synthetic-provider";
+// The audit reads only supported providers' snapshots.
+const STORE_PROVIDER: &str = "codex";
 const STORE_MACHINE: &str = "40000000-0000-4000-8000-0000000000aa";
 
 fn store_audit_config() -> AiConfigSnapshot {
@@ -647,6 +648,8 @@ fn store_audit_config() -> AiConfigSnapshot {
         "ai.generation.endpoints.fixture-local.api_base": "http://127.0.0.1:9/v1",
         "ai.generation.endpoints.fixture-local.model": "synthetic-local-model",
         "ai.generation.endpoints.fixture-local.protocol": "openai-compatible",
+        // A CLI feature candidate routed through the local endpoint names the exact local tuple.
+        "session_summary.candidates": [format!("{STORE_PROVIDER}/endpoint:fixture-local/synthetic-routed-model")],
     });
     AiConfigSnapshot::from_active(
         ActiveState {
@@ -690,11 +693,12 @@ async fn capability_coverage_audit_reads_published_store() {
         .execute(
             "INSERT INTO provider_model_capabilities
              (provider, canonical_model, display_name, aliases, context_length, generation, provenance)
-             VALUES ('synthetic-provider', 'synthetic-matrix', 'Matrix', '[]', 200000, 1, '{}'),
-                    ('synthetic-provider', 'Synthetic-Exact', 'Exact', '[]', NULL, 1, '{}'),
-                    ('synthetic-provider', 'synthetic-alias-ok', 'Alias', '[]', NULL, 1, '{}'),
-                    ('synthetic-provider', 'synthetic-alias-gap', 'Gap', '[]', NULL, 1, '{}'),
-                    ('synthetic-provider', 'synthetic-unaliased', 'Unaliased', '[]', NULL, 1, '{}'),
+             VALUES ('codex', 'synthetic-matrix', 'Matrix', '[]', 200000, 1, '{}'),
+                    ('codex', 'Synthetic-Exact', 'Exact', '[]', NULL, 1, '{}'),
+                    ('codex', 'synthetic-alias-ok', 'Alias', '[]', NULL, 1, '{}'),
+                    ('codex', 'synthetic-alias-gap', 'Gap', '[]', NULL, 1, '{}'),
+                    ('codex', 'synthetic-unaliased', 'Unaliased', '[]', NULL, 1, '{}'),
+                    ('codex', 'synthetic-routed-model', 'Routed', '[]', NULL, 1, '{}'),
                     ('endpoint:fixture-local', 'synthetic-local-model', 'Local', '[]', NULL, 1, '{}'),
                     ('__local_context__:fixture', 'synthetic-namespace-model', 'Namespace', '[]', NULL, 1, '{}')",
             &[],
@@ -712,6 +716,7 @@ async fn capability_coverage_audit_reads_published_store() {
             "synthetic-alias-gap",
             "synthetic-alias-ok",
             "synthetic-matrix",
+            "synthetic-routed-model",
             "synthetic-unaliased"
         ],
         "the autocommitted seed is visible before the audit"
@@ -729,10 +734,11 @@ async fn capability_coverage_audit_reads_published_store() {
     assert_eq!(
         store_coverage_audit(&pool, &config, STORE_MACHINE, &auditor).await,
         vec![
-            json!({"kind":"unresolved","count":2,"sample":["synthetic-alias-gap","synthetic-unaliased"],"omitted":0}),
+            json!({"kind":"unresolved","count":3,"sample":["Synthetic-Exact","synthetic-alias-gap","synthetic-unaliased"],"omitted":0}),
             json!({"kind":"missing_targets","count":1,"sample":["synthetic-alias-gap -> synthetic-missing-target"],"omitted":0}),
         ],
-        "matrix, exact metadata, a resolved alias, the local exclusion and the local namespace are covered"
+        "matrix, a resolved alias and the routed local tuple are covered; metadata matches in exact \
+         case only; the unsupported endpoint provider and the local namespace are not audited"
     );
     assert!(
         store_coverage_audit(&pool, &config, STORE_MACHINE, &auditor)
@@ -742,13 +748,14 @@ async fn capability_coverage_audit_reads_published_store() {
     );
     insert_context_metadata(&pool, "synthetic-missing-target", 64000).await;
     insert_context_metadata(&pool, "synthetic-unaliased", 32000).await;
+    insert_context_metadata(&pool, "Synthetic-Exact", 96000).await;
     assert_eq!(
         store_coverage_audit(&pool, &config, STORE_MACHINE, &auditor).await,
         vec![
             json!({"kind":"coverage_recovered"}),
             json!({"kind":"alias_targets_recovered"})
         ],
-        "committed metadata repairs are read on the next audit"
+        "committed metadata repairs, the exact-case row included, are read on the next audit"
     );
 }
 
