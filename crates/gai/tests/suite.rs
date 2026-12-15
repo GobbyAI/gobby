@@ -1,3 +1,5 @@
+#[path = "composition_guards.rs"]
+mod composition_guards;
 #[path = "config.rs"]
 mod config;
 #[path = "embed.rs"]
