@@ -17,7 +17,7 @@ use gobby_core::family::{FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 
-use crate::http;
+use crate::{AssignmentNotifierPort, http};
 
 const PREFIX: &str = "/api/tasks";
 
@@ -26,6 +26,7 @@ const PREFIX: &str = "/api/tasks";
 pub struct TasksFamily {
     pool: Mutex<Option<Arc<Pool>>>,
     publisher: Mutex<Option<Arc<dyn FramePublisher>>>,
+    assignment: Mutex<Option<Arc<AssignmentNotifierPort>>>,
 }
 
 /// The one Tasks family the daemon registers.
@@ -42,11 +43,19 @@ impl TasksFamily {
         Self {
             pool: Mutex::new(None),
             publisher: Mutex::new(None),
+            assignment: Mutex::new(None),
         }
     }
 
     fn pool(&self) -> Option<Arc<Pool>> {
         self.pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn assignment(&self) -> Option<Arc<AssignmentNotifierPort>> {
+        self.assignment
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -123,12 +132,15 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
         http::router(http::Handles {
             pool: self.pool(),
             publisher,
+            assignment: self.assignment(),
         })
     }
 
     fn claims(&self, parts: &Parts) -> bool {
         let (method, path) = (&parts.method, parts.uri.path());
-        read(method, path).is_some() || write(method, path)
+        read(method, path).is_some()
+            || write(method, path)
+            || (http::claim::matches(method, path) && self.assignment().is_some())
     }
 
     fn preflight_owned(&self, method: &Method, path: &str) -> bool {
@@ -146,6 +158,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
                 .publisher
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(ctx.publisher());
+            *self
+                .assignment
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) =
+                ctx.extension::<AssignmentNotifierPort>();
             Ok(())
         })
     }

@@ -9,7 +9,7 @@ use gobby_runtime::classifier::classify_validation_command;
 
 pub(crate) use discovery::is_tool_unlocked;
 
-use super::{bind, instruction_requirements, paths};
+use super::{bind, instruction_requirements, paths, remote_fetch};
 use crate::condition::value::{Value, str_value};
 use crate::condition::{Args, HelperError};
 
@@ -37,6 +37,7 @@ fn argument_helper(name: &str) -> Option<ArgumentHelper> {
         "is_plan_file" => paths::is_plan_file,
         "is_validation_command" => is_validation_command,
         "normalize_path" => paths::normalize_path,
+        "remote_fetch_execution" => remote_fetch::evaluate,
         "schema_lease_key" => discovery::schema_lease_key,
         "skill_fetch_batch_directive" => instruction_requirements::batch_directive,
         "skill_fetch_directive" => instruction_requirements::single_directive,

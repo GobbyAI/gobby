@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:111448f841a839119e3f580813f090b64fb2d637"
+    "head:6bddcf08804876696c6ca84f616afde1755a99b3"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -1087,6 +1087,8 @@
           "stt_enabled": true,
           "transcription_timeout_seconds": 120.0,
           "tts_clause_max_chars": 180,
+          "tts_crane_reference_max_bytes": 16777216,
+          "tts_crane_reply_queue_capacity": 1,
           "tts_crane_url": "http://127.0.0.1:8080",
           "tts_device": "auto",
           "tts_enabled": true,
@@ -1156,6 +1158,8 @@
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
+          "ownership_release_lock_timeout_ms": 1000,
+          "ownership_release_statement_timeout_ms": 5000,
           "tdd_skill": "test-driven-development",
           "timeout": 24.0
         },
@@ -2247,6 +2251,8 @@
           "stt_enabled": true,
           "transcription_timeout_seconds": 120.0,
           "tts_clause_max_chars": 180,
+          "tts_crane_reference_max_bytes": 16777216,
+          "tts_crane_reply_queue_capacity": 1,
           "tts_crane_url": "http://127.0.0.1:8080",
           "tts_device": "auto",
           "tts_enabled": true,
@@ -2316,6 +2322,8 @@
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
+          "ownership_release_lock_timeout_ms": 1000,
+          "ownership_release_statement_timeout_ms": 5000,
           "tdd_skill": "test-driven-development",
           "timeout": 24.0
         },

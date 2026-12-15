@@ -5,6 +5,7 @@
 pub mod admin_lifecycle;
 pub mod agent_effects;
 mod agent_tools;
+pub use agent_tools::assignment_notifier;
 pub mod agent_workspaces;
 pub mod auth_family;
 mod casefold;
