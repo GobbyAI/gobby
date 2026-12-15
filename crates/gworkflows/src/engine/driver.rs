@@ -12,6 +12,7 @@ use super::FactReads;
 use super::pass::Outcome;
 use super::receipt_effects::StagedEffects;
 use super::tool_class::ToolClassPolicy;
+use crate::condition::helpers::sessions::HelperQueries;
 use crate::event::{HookEvent, HookResponse};
 
 /// Verified caller scope, never derived from event metadata.
@@ -39,6 +40,9 @@ pub struct DriverInput<'a> {
     /// The before-tool ownership reads of this delivery. Absent, neither ownership fact is
     /// computed.
     pub ownership: Option<DeliveryOwnership<'a>>,
+    /// The session reads this delivery's condition helpers answer from. Absent, each session
+    /// helper answers that its reader is unavailable.
+    pub session_queries: Option<&'a mut (dyn HelperQueries + Send)>,
 }
 
 /// Ownership reads the caller built for one delivery, only after the project's checkout row
