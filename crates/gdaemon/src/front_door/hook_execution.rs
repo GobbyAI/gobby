@@ -482,6 +482,7 @@ impl HookExecution {
                 event,
                 session_id,
                 Some(project),
+                Some(binding.scope),
                 binding.deadline,
             )
             .await;
