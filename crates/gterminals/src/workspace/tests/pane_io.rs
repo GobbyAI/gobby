@@ -1,0 +1,281 @@
+use std::collections::VecDeque;
+use std::future::Future;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use uuid::Uuid;
+
+use crate::repository::Terminal;
+use crate::workspace::pane_io::{
+    PaneCapture, PaneCaptureError, PaneIoError, PaneSnapshot, PaneWaitOptions, PaneWaitResult,
+    PaneWaitState, WorkspacePaneIo,
+};
+
+use super::{FIRST, LOCAL_MACHINE, PROJECT, fixture::Fixture};
+
+const TERMINAL: &str = "a3110000-0000-4000-8000-000000000016";
+const OTHER_PROJECT: &str = "a3110000-0000-4000-8000-00000000002b";
+const PRIVATE_CAPTURE_ERROR: &str = "private-capture-sentinel";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    text: &'static str,
+    truncated: bool,
+    dropped_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+}
+
+const WAITING: Snapshot = Snapshot {
+    text: "waiting",
+    truncated: false,
+    dropped_bytes: None,
+    total_bytes: None,
+};
+const READY: Snapshot = Snapshot {
+    text: "ready",
+    truncated: true,
+    dropped_bytes: Some(15),
+    total_bytes: Some(20),
+};
+
+type Capture = Result<Snapshot, &'static str>;
+
+impl From<Snapshot> for PaneSnapshot {
+    fn from(snapshot: Snapshot) -> Self {
+        Self {
+            text: snapshot.text.into(),
+            truncated: snapshot.truncated,
+            dropped_bytes: snapshot.dropped_bytes,
+            total_bytes: snapshot.total_bytes,
+        }
+    }
+}
+
+fn id(value: &str) -> Uuid {
+    value.parse().unwrap()
+}
+
+struct Script {
+    captures: Mutex<VecDeque<Capture>>,
+    calls: Mutex<Vec<(Uuid, i64)>>,
+    sleeps: Mutex<Vec<Duration>>,
+}
+
+impl Script {
+    fn new(captures: impl IntoIterator<Item = Capture>) -> Self {
+        Self {
+            captures: Mutex::new(captures.into_iter().collect()),
+            calls: Mutex::new(Vec::new()),
+            sleeps: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.sleeps.lock().unwrap().iter().copied().sum()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().unwrap().push(duration);
+    }
+
+    fn assert_calls(&self, lines: &[i64]) {
+        let expected: Vec<_> = lines.iter().map(|lines| (id(TERMINAL), *lines)).collect();
+        assert_eq!(*self.calls.lock().unwrap(), expected);
+    }
+}
+
+impl PaneCapture for Script {
+    async fn capture(&self, terminal: Uuid, lines: i64) -> Result<PaneSnapshot, PaneCaptureError> {
+        self.calls.lock().unwrap().push((terminal, lines));
+        self.captures
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected capture")
+            .map(PaneSnapshot::from)
+            .map_err(|detail| PaneCaptureError::Failed(detail.into()))
+    }
+}
+
+async fn bounded<T>(call: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("pane I/O operation did not complete within the test bound")
+}
+
+async fn run_read(
+    fixture: &Fixture,
+    script: &Script,
+    project: &str,
+    lines: Option<i64>,
+) -> Result<PaneSnapshot, PaneIoError> {
+    let io = WorkspacePaneIo {
+        pool: &fixture.pool,
+        local_machine: id(LOCAL_MACHINE),
+        capture: script,
+    };
+    bounded(io.read(FIRST, lines, async |terminal: &Terminal| {
+        terminal.project_id == id(project)
+    }))
+    .await
+}
+
+async fn run_wait(
+    fixture: &Fixture,
+    script: &Script,
+    pattern: &str,
+    timeout: f64,
+) -> Result<PaneWaitResult, PaneIoError> {
+    let io = WorkspacePaneIo {
+        pool: &fixture.pool,
+        local_machine: id(LOCAL_MACHINE),
+        capture: script,
+    };
+    bounded(io.wait_with_clock(
+        FIRST,
+        PaneWaitOptions {
+            pattern,
+            timeout_seconds: timeout,
+            poll_interval_seconds: 0.25,
+        },
+        async |terminal: &Terminal| terminal.project_id == id(PROJECT),
+        || script.elapsed(),
+        async |duration| script.sleep(duration),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn pane_read_uses_requested_lines_for_admitted_terminal() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let script = Script::new([Ok(READY), Ok(WAITING)]);
+    for (lines, expected) in [(Some(7), READY), (None, WAITING)] {
+        assert_eq!(
+            run_read(&fixture, &script, PROJECT, lines).await,
+            Ok(expected.into()),
+            "pane read with {lines:?} lines"
+        );
+    }
+    script.assert_calls(&[7, 50]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pane_read_refuses_invalid_lines_and_foreign_terminal_without_capture() -> anyhow::Result<()>
+{
+    let fixture = Fixture::new().await?;
+    let script = Script::new([]);
+    for (project, lines, code) in [
+        (PROJECT, Some(0), "invalid_op"),
+        (OTHER_PROJECT, None, "forbidden"),
+    ] {
+        let result = run_read(&fixture, &script, project, lines).await;
+        assert_eq!(
+            result.as_ref().err().map(|error| error.code),
+            Some(code),
+            "{result:?}"
+        );
+    }
+    script.assert_calls(&[]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pane_io_failure_bodies_omit_internal_sentinel() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let script = Script::new([Err(PRIVATE_CAPTURE_ERROR)]);
+    assert_eq!(
+        run_read(&fixture, &script, PROJECT, None).await,
+        Err(PaneIoError {
+            code: "terminal_failed",
+            reason: "Pane read failed".into()
+        })
+    );
+    script.assert_calls(&[50]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pane_wait_preserves_budgets_capture_and_terminal_loss() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let matching = Script::new([Ok(READY)]);
+    assert_eq!(
+        run_wait(&fixture, &matching, "^ready$", -1.0).await,
+        Ok(PaneWaitResult {
+            matched: true,
+            reason: PaneWaitState::Matched,
+            snapshot: Some(READY.into())
+        }),
+        "the initial capture can match even when the direct timeout is negative"
+    );
+    matching.assert_calls(&[200]);
+    assert_eq!(matching.elapsed(), Duration::ZERO);
+
+    let timeout = Script::new([Ok(WAITING), Ok(WAITING), Ok(WAITING)]);
+    assert_eq!(
+        run_wait(&fixture, &timeout, "^ready$", 0.375).await,
+        Ok(PaneWaitResult {
+            matched: false,
+            reason: PaneWaitState::Timeout,
+            snapshot: Some(WAITING.into())
+        })
+    );
+    timeout.assert_calls(&[200; 3]);
+    assert_eq!(
+        *timeout.sleeps.lock().unwrap(),
+        [Duration::from_millis(250), Duration::from_millis(125)]
+    );
+
+    let intermittent = Script::new([
+        Err(PRIVATE_CAPTURE_ERROR),
+        Err(PRIVATE_CAPTURE_ERROR),
+        Ok(WAITING),
+        Err(PRIVATE_CAPTURE_ERROR),
+        Err(PRIVATE_CAPTURE_ERROR),
+        Err(PRIVATE_CAPTURE_ERROR),
+    ]);
+    assert_eq!(
+        run_wait(&fixture, &intermittent, "^ready$", 5.0).await,
+        Err(PaneIoError {
+            code: "terminal_failed",
+            reason: "terminal capture failed three consecutive times".into()
+        })
+    );
+    intermittent.assert_calls(&[200; 6]);
+    assert_eq!(intermittent.elapsed(), Duration::from_millis(1250));
+
+    fixture
+        .seed(&format!(
+            "UPDATE terminals SET state = 'exited' WHERE id = '{TERMINAL}'"
+        ))
+        .await?;
+    let lost = Script::new([Ok(WAITING)]);
+    assert_eq!(
+        run_wait(&fixture, &lost, "^ready$", 5.0).await,
+        Ok(PaneWaitResult {
+            matched: false,
+            reason: PaneWaitState::PaneLost,
+            snapshot: Some(WAITING.into())
+        })
+    );
+    lost.assert_calls(&[200]);
+    assert_eq!(lost.elapsed(), Duration::ZERO);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pane_wait_rejects_invalid_inputs_without_capture() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let script = Script::new([]);
+    for (pattern, timeout) in [("(", 1.0), ("^ready$", f64::INFINITY)] {
+        let result = run_wait(&fixture, &script, pattern, timeout).await;
+        assert_eq!(
+            result.as_ref().err().map(|error| error.code),
+            Some("invalid_op"),
+            "{result:?}"
+        );
+    }
+    script.assert_calls(&[]);
+    assert_eq!(script.elapsed(), Duration::ZERO);
+    Ok(())
+}

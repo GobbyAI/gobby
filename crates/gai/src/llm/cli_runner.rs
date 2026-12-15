@@ -1,0 +1,374 @@
+//! One-shot CLI generation through the shared child launcher.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use gobby_core::child::{
+    self, CancelSignal, Capture, ChildSpec, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
+};
+use gobby_runtime::pystr::{format_g, lower, strip};
+use tokio::sync::watch;
+
+use super::adapters::claude::retry::{AttemptFailure, retry};
+use super::adapters::codex::{Endpoint, KEY_VARIABLE};
+use super::adapters::{self, Invocation};
+use super::generation::{
+    GenerationError, TextGenerationRequest, TextResult, budget, cancellation_error,
+    cancellation_requested,
+};
+use crate::AiState;
+
+pub(super) async fn generate(
+    state: &AiState,
+    provider: &str,
+    request: &TextGenerationRequest,
+    selection: (Option<&str>, Option<&str>),
+    timeout_seconds: f64,
+    signal: watch::Receiver<bool>,
+    endpoint: Option<Endpoint>,
+) -> Result<TextResult, GenerationError> {
+    let timeout_seconds = if provider == "droid" {
+        600.0
+    } else {
+        timeout_seconds
+    };
+    let limit = budget(timeout_seconds)
+        .and_then(|duration| Instant::now().checked_add(duration))
+        .ok_or_else(|| GenerationError::Failed("Invalid CLI generation timeout".into()))?;
+    if provider == "claude" {
+        return retry(
+            || async {
+                if *signal.borrow() {
+                    return Err(cancellation_error().into());
+                }
+                if Instant::now() >= limit {
+                    return Err(GenerationError::Failed(format!(
+                        "{provider} CLI timed out after {}s",
+                        format_g(timeout_seconds)
+                    ))
+                    .into());
+                }
+                generate_once(
+                    state,
+                    provider,
+                    request,
+                    selection,
+                    (timeout_seconds, limit),
+                    signal.clone(),
+                    None,
+                )
+                .await
+            },
+            |index| {
+                let signal = signal.clone();
+                async move {
+                    let delay = Duration::from_secs_f64(
+                        if index == 0 { 2.0 } else { 4.0 } + state.host().jitter(0.0, 1.0),
+                    );
+                    tokio::select! {
+                        _ = cancellation_requested(signal) => {},
+                        _ = tokio::time::sleep(delay.min(limit.saturating_duration_since(Instant::now()))) => {},
+                    }
+                }
+            },
+        )
+        .await
+        .map_err(AttemptFailure::into_error);
+    }
+    generate_once(
+        state,
+        provider,
+        request,
+        selection,
+        (timeout_seconds, limit),
+        signal,
+        endpoint,
+    )
+    .await
+    .map_err(AttemptFailure::into_error)
+}
+
+async fn generate_once(
+    state: &AiState,
+    provider: &str,
+    request: &TextGenerationRequest,
+    selection: (Option<&str>, Option<&str>),
+    (timeout_seconds, limit): (f64, Instant),
+    signal: watch::Receiver<bool>,
+    endpoint: Option<Endpoint>,
+) -> Result<TextResult, AttemptFailure> {
+    let prepared_images = if provider == "codex"
+        && let Some(images) = request.images.as_deref()
+    {
+        unless_cancelled(super::images::prepare_image_inputs(images), signal.clone()).await??
+    } else {
+        Vec::new()
+    };
+    // On a cancel the detached task keeps the workspace it made and removes it as it ends.
+    let making = tokio::task::spawn_blocking(move || {
+        let cwd = workspace()?;
+        let paths = adapters::codex_images::materialize(&prepared_images, cwd.path())?;
+        Ok::<_, GenerationError>((cwd, paths))
+    });
+    let (cwd, image_paths) = unless_cancelled(making, signal.clone())
+        .await?
+        .map_err(|_| GenerationError::Failed("Could not create generation workspace".into()))??;
+    let result: Result<TextResult, AttemptFailure> = async {
+        let Invocation {
+            args,
+            stdin,
+            stage,
+            output,
+        } = adapters::prepare(
+            provider,
+            request,
+            selection,
+            cwd.path(),
+            timeout_seconds,
+            endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.overrides.as_slice()),
+            &image_paths,
+        )?;
+        // The endpoint key reaches only this child's environment, never its arguments.
+        let extra = endpoint
+            .as_ref()
+            .map(|endpoint| {
+                ProviderEnvironment::from([(KEY_VARIABLE.into(), endpoint.key.clone().into())])
+            })
+            .unwrap_or_default();
+        let prepared = unless_cancelled(
+            prepare_child(state, provider, cwd.path(), args, extra),
+            signal.clone(),
+        )
+        .await??
+        .stop(child::StopLadder::graceful(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        ));
+        let spec = RunSpec {
+            child: prepared,
+            stdin,
+            stdout: Capture::Uncapped,
+            stderr: Capture::Uncapped,
+            leader_exit: LeaderExit::AwaitEof,
+        };
+        // A cancel that arrived during preparation launches no child.
+        if *signal.borrow() {
+            return Err(cancellation_error().into());
+        }
+        let cancel = CancelSignal::new();
+        let run_cancel = cancel.clone();
+        let call = async move {
+            match stage {
+                Some(stage) => child::run_staged(spec, stage, limit, run_cancel).await,
+                None => child::run(spec, limit, run_cancel).await,
+            }
+        };
+        tokio::pin!(call);
+        let outcome = tokio::select! {
+            outcome = &mut call => outcome,
+            _ = cancellation_requested(signal.clone()) => {
+                cancel.cancel();
+                let _ = call.await;
+                return Err(cancellation_error().into());
+            }
+        };
+        match outcome {
+            RunOutcome::Exited {
+                code: 0, capture, ..
+            } => {
+                if capture.io.is_some() {
+                    return Err(GenerationError::Failed(
+                        "CLI generation output could not be read".into(),
+                    )
+                    .into());
+                }
+                let finish = tokio::task::spawn_blocking(move || output.finish(&capture.stdout));
+                unless_cancelled(finish, signal.clone())
+                    .await?
+                    .map_err(|_| {
+                        GenerationError::Failed("Could not read generation result".into())
+                    })?
+                    .map_err(Into::into)
+            }
+            RunOutcome::Exited { code, capture, .. } => {
+                // Python's adapter names (_text_generation_adapters.py:351, :399, :501, :701);
+                // Claude does not share that runner and keeps its own text.
+                let label = match provider {
+                    "codex" => Some("Codex CLI"),
+                    "grok" => Some("Grok CLI"),
+                    "agy" => Some("Antigravity CLI"),
+                    "droid" => Some("Droid exec"),
+                    _ => None,
+                };
+                // The child's own output stays internal: it can carry any credential the child
+                // holds, so the caller sees the label, the exit code and, for Droid, the hint.
+                let text = match label {
+                    Some(label) => {
+                        if provider == "droid"
+                            && droid_auth_hint_due(
+                                &child_output(&capture.stderr, &capture.stdout),
+                                std::env::var_os("FACTORY_API_KEY").as_deref(),
+                            )
+                        {
+                            format!("{label} failed with exit code {code}. {DROID_AUTH_HINT}")
+                        } else {
+                            format!("{label} failed with exit code {code}")
+                        }
+                    }
+                    None => format!("{provider} CLI failed with exit code {code}"),
+                };
+                let mut failure = AttemptFailure::from(GenerationError::Failed(text));
+                if provider == "claude" {
+                    failure = failure
+                        .classify_text(&capture.stderr)
+                        .classify_text(&capture.stdout);
+                }
+                Err(failure)
+            }
+            RunOutcome::Signaled { signal, .. } => Err(GenerationError::Failed(format!(
+                "{provider} CLI terminated by signal {signal}"
+            ))
+            .into()),
+            RunOutcome::TimedOut { .. } => Err(GenerationError::Failed(format!(
+                "{provider} CLI timed out after {}s",
+                format_g(timeout_seconds)
+            ))
+            .into()),
+            RunOutcome::Cancelled { .. } => Err(cancellation_error().into()),
+            RunOutcome::StageUnmet { .. } => Err(GenerationError::Failed(format!(
+                "{provider} CLI input stage was not met"
+            ))
+            .into()),
+            RunOutcome::SpawnFailed(_) => {
+                Err(GenerationError::Failed(format!("Could not launch {provider} CLI")).into())
+            }
+        }
+    }
+    .await;
+    // Removing the workspace tree is file work too. TempDir's drop already ignores removal
+    // errors, and a join error (a panic or runtime shutdown) leaves only the tree behind, so the
+    // generation result stands either way. A cancel, set before or during the removal, detaches
+    // it rather than awaiting it; the detached task keeps owning the tree.
+    let removal = tokio::task::spawn_blocking(move || drop(cwd));
+    let _ = unless_cancelled(removal, signal).await;
+    result
+}
+
+/// Awaits pre-launch or result work unless the total deadline's cancellation comes first. On
+/// cancel the work's future is dropped: a blocking task is detached and keeps owning what it
+/// moved in, such as the workspace `TempDir`, so it removes that itself when it finishes. A
+/// cancel wins when both are ready, as a set cancel launches nothing.
+async fn unless_cancelled<F: Future>(
+    work: F,
+    signal: watch::Receiver<bool>,
+) -> Result<F::Output, GenerationError> {
+    tokio::select! {
+        biased;
+        _ = cancellation_requested(signal) => Err(cancellation_error()),
+        output = work => Ok(output),
+    }
+}
+
+/// The owner-only generation workspace. It runs on the blocking pool.
+fn workspace() -> Result<tempfile::TempDir, GenerationError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("gobby-textgen-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().map_err(|error| {
+        GenerationError::Failed(format!("Could not create generation workspace: {error}"))
+    })
+}
+
+/// Resolves the CLI, then runs the child preparation's file work (the Claude textgen directory,
+/// the Droid home and its seed) on the blocking pool.
+async fn prepare_child(
+    state: &AiState,
+    provider: &str,
+    cwd: &Path,
+    args: Vec<OsString>,
+    extra: ProviderEnvironment,
+) -> Result<ChildSpec<'static>, GenerationError> {
+    let program = state.host().which(provider).ok_or_else(|| {
+        GenerationError::Failed(format!("No {provider} CLI executable available"))
+    })?;
+    let owned_provider = provider.to_owned();
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || prepare_real(&owned_provider, &program, &cwd, args, extra))
+        .await
+        .map_err(|_| GenerationError::Failed(format!("Could not prepare the {provider} CLI")))?
+}
+
+/// Every CLI launch passes through the provider-specific protective preparation policy.
+fn prepare_real(
+    provider: &str,
+    program: &Path,
+    cwd: &Path,
+    args: Vec<OsString>,
+    extra: ProviderEnvironment,
+) -> Result<ChildSpec<'static>, GenerationError> {
+    adapters::env::prepare(provider, program, cwd, args, extra)
+}
+
+/// Python's `stderr.strip() or stdout.strip()`, each decoded with `errors="replace"`
+/// (_text_generation_adapters.py:221-226, :696-701). Python publishes it in the exit message;
+/// the port reads it only to choose the Droid hint, because a child can print any credential it
+/// holds (docs/port/record.md, debt:AI-1B).
+fn child_output(stderr: &[u8], stdout: &[u8]) -> String {
+    let decoded = |bytes: &[u8]| strip(&String::from_utf8_lossy(bytes)).to_owned();
+    let output = decoded(stderr);
+    if output.is_empty() {
+        decoded(stdout)
+    } else {
+        output
+    }
+}
+
+/// `_DROID_AUTH_ERROR_HINT` (_text_generation_adapters.py:71-74).
+const DROID_AUTH_HINT: &str = "Droid ran in an isolated temporary home; set FACTORY_API_KEY for \
+                               headless auth without reusing your real Droid session state.";
+
+/// Python's Droid exit (_text_generation_adapters.py:693-701): an auth-looking message gains
+/// the isolated-home hint when the daemon's FACTORY_API_KEY is absent or empty.
+#[cfg(test)]
+fn droid_auth_hint(message: String, factory_key: Option<&std::ffi::OsStr>) -> String {
+    if droid_auth_hint_due(&message, factory_key) {
+        format!("{message} {DROID_AUTH_HINT}")
+    } else {
+        message
+    }
+}
+
+/// Whether the Droid hint is due: the child's output looks like an auth failure and the
+/// daemon's FACTORY_API_KEY is absent or empty.
+fn droid_auth_hint_due(output: &str, factory_key: Option<&std::ffi::OsStr>) -> bool {
+    /// `_is_droid_auth_error` markers (:623-640), in Python's order.
+    const MARKERS: [&str; 11] = [
+        "api key",
+        "auth",
+        "credential",
+        "forbidden",
+        "log in",
+        "login",
+        "sign in",
+        "token",
+        "unauthorized",
+        "401",
+        "403",
+    ];
+    if factory_key.is_some_and(|key| !key.is_empty()) {
+        return false;
+    }
+    let normalized = lower(output).replace('-', " ");
+    MARKERS.iter().any(|marker| normalized.contains(marker))
+}
+
+#[cfg(test)]
+#[path = "cli_runner/tests.rs"]
+mod tests;

@@ -7,7 +7,7 @@ use anyhow::Result;
 
 use super::ServeExit;
 #[cfg(unix)]
-use super::{run_adopting, run_form_with_runner_and_mount};
+use super::run_adopting;
 use crate::lifecycle::pid_file::InheritedClaimInput;
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
@@ -27,6 +27,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         &[],
         crate::startup::readiness::ProductionProbes::new,
         inherited,
+        None,
     )
 }
 
@@ -52,6 +53,40 @@ where
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
     run_form_with_runner_and_mount(form, runner, GatewayMount::default(), probes)
+}
+
+/// `gdaemon serve` as [`run_form_with_runner`], with the `/mcp` gateway under `mount`.
+/// Production passes the compiled default; isolated harnesses select the native mount.
+#[cfg(unix)]
+pub fn run_form_with_runner_and_mount<P, F>(
+    form: StartForm,
+    runner: RunnerMode,
+    mount: GatewayMount,
+    probes: F,
+) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_adopting(form, runner, mount, &[], probes, None, None)
+}
+
+/// Runs the isolated no-worker example with its embedded publisher selected.
+#[cfg(unix)]
+pub fn run_template_fixture<P, F>(probes: F, published: fn() -> Result<()>) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_adopting(
+        StartForm::NoWorker,
+        RunnerMode::Rust,
+        GatewayMount::default(),
+        &[],
+        probes,
+        None,
+        Some(published),
+    )
 }
 
 /// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on

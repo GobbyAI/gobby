@@ -18,6 +18,8 @@ pub struct NativeOutcome {
     /// The step's explicit delay before its group's next start, counted from the iteration's
     /// finish. `None` leaves the group's cadence alone.
     pub next_delay: Option<Duration>,
+    /// The number of items processed, when the step reports a count.
+    pub count: Option<u64>,
 }
 
 /// The stop signal a native step run receives. It fires at drain and at lease loss, before

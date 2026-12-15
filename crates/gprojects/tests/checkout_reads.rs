@@ -26,14 +26,14 @@ const TREE: &str = "/api/files/tree";
 const READ: &str = "/api/files/read";
 const IMAGE: &str = "/api/files/image";
 const REMOTE_MACHINE: &str = "49220000-0000-4000-8000-000000000001";
-const REMOTE_PROJECT: &str = "49220000-0000-4000-8000-000000000002";
+pub(super) const REMOTE_PROJECT: &str = "49220000-0000-4000-8000-000000000002";
 const UNKNOWN_PROJECT: &str = "49220000-0000-4000-8000-000000000003";
 const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>void 0</script></svg>\n";
 
-struct Checkout {
-    family: ProjectsFamily,
+pub(super) struct Checkout {
+    pub(super) family: ProjectsFamily,
     pool: Arc<Pool>,
-    local: PathBuf,
+    pub(super) local: PathBuf,
     foreign: PathBuf,
     _home: Fixture,
     _root: TempDir,
@@ -41,7 +41,7 @@ struct Checkout {
 }
 
 impl Checkout {
-    async fn new() -> Option<Self> {
+    pub(super) async fn new() -> Option<Self> {
         let (database, pool) = database().await?;
         let root = tempfile::tempdir().unwrap();
         let base = root.path().canonicalize().unwrap();
@@ -86,16 +86,16 @@ impl Checkout {
         })
     }
 
-    async fn json(&self, uri: &str) -> (StatusCode, Value) {
+    pub(super) async fn json(&self, uri: &str) -> (StatusCode, Value) {
         json_response(serve(&self.family, get(uri, Caller::BreakGlass)).await).await
     }
 }
 
-fn get(uri: &str, caller: Caller) -> Request<Body> {
+pub(super) fn get(uri: &str, caller: Caller) -> Request<Body> {
     request(Method::GET, uri, Body::empty(), caller)
 }
 
-async fn serve(family: &ProjectsFamily, request: Request<Body>) -> Response<Body> {
+pub(super) async fn serve(family: &ProjectsFamily, request: Request<Body>) -> Response<Body> {
     let routes: &dyn RouteFamily<()> = family;
     let path = request.uri().path();
     assert!(
@@ -109,10 +109,10 @@ async fn serve(family: &ProjectsFamily, request: Request<Body>) -> Response<Body
     routes
         .serve_claim(&(), peer, request)
         .await
-        .expect_err("Projects must answer its claimed checkout read")
+        .expect_err("Projects must answer its claimed checkout request")
 }
 
-fn git(root: &Path, args: &[&str]) {
+pub(super) fn git(root: &Path, args: &[&str]) {
     let result = Command::new("git")
         .current_dir(root)
         .env_remove("GIT_DIR")

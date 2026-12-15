@@ -229,6 +229,9 @@ pub struct RuleConfig {
     pub enforcement_enabled: bool,
     pub aggregate_blocks: bool,
     pub survey: SurveyScope,
+    pub release_bounds: ReleaseBounds,
+    /// How many worktree roots the driver keeps (`workflow.checkout_root_cache_max_entries`).
+    pub checkout_root_cache_max_entries: usize,
 }
 
 impl Default for RuleConfig {
@@ -237,20 +240,57 @@ impl Default for RuleConfig {
             enforcement_enabled: true,
             aggregate_blocks: true,
             survey: SurveyScope::default(),
+            release_bounds: ReleaseBounds::default(),
+            checkout_root_cache_max_entries: 1024,
         }
     }
 }
 
 impl RuleConfig {
     /// Read the switches from the active config values. Only a literal `false` turns one off.
+    /// A release bound or the root cache bound that is not a positive integer keeps its default.
     pub fn from_values(values: &Map<String, Value>) -> Self {
         let on = |key: &str| values.get(key) != Some(&Value::Bool(false));
+        let positive = |key: &str| {
+            values
+                .get(key)
+                .and_then(Value::as_u64)
+                .filter(|value| *value > 0)
+        };
+        let defaults = Self::default();
+        let bounds = defaults.release_bounds;
         Self {
             enforcement_enabled: on("rules.enforcement_enabled"),
             aggregate_blocks: on("rules.aggregate_blocks"),
             survey: values
                 .get("session_feedback.survey")
                 .map_or_else(SurveyScope::default, SurveyScope::from_value),
+            release_bounds: ReleaseBounds {
+                lock_ms: positive("workflow.ownership_release_lock_timeout_ms")
+                    .unwrap_or(bounds.lock_ms),
+                statement_ms: positive("workflow.ownership_release_statement_timeout_ms")
+                    .unwrap_or(bounds.statement_ms),
+            },
+            checkout_root_cache_max_entries: positive("workflow.checkout_root_cache_max_entries")
+                .map_or(defaults.checkout_root_cache_max_entries, |entries| {
+                    usize::try_from(entries).unwrap_or(usize::MAX)
+                }),
+        }
+    }
+}
+
+/// The lock and statement timeouts of one clean-ledger release transaction, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseBounds {
+    pub lock_ms: u64,
+    pub statement_ms: u64,
+}
+
+impl Default for ReleaseBounds {
+    fn default() -> Self {
+        Self {
+            lock_ms: 1000,
+            statement_ms: 5000,
         }
     }
 }

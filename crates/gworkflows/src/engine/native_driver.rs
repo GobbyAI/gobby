@@ -19,7 +19,7 @@ use super::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
     RuleAuditRecord, RuleDriver, RuleResult,
 };
-use super::eval_context::{ProjectRecord, RuleConfig};
+use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
 pub use super::pass::PassMode;
 use super::pass::{
@@ -45,6 +45,8 @@ mod hub_store;
 mod ownership;
 mod project;
 mod project_path;
+mod release_bounds;
+mod root_cache;
 
 pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
 
@@ -85,7 +87,7 @@ pub struct OwnershipHost<'a> {
 pub enum ReleaseError {
     /// The release transaction failed in the database.
     Database,
-    /// The pool or the delivery deadline ran out before the release committed.
+    /// The pool, a release bound or the delivery deadline ran out before the release committed.
     TimedOut,
 }
 
@@ -212,11 +214,14 @@ pub trait DriverStore: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// Apply clean-ledger releases (commit_guard.py:731-754): every owner is tried, and the
-    /// first store error is answered after the last.
+    /// Apply clean-ledger releases (commit_guard.py:731-754): every owner is tried under
+    /// `bounds` cut to the time left before `deadline`, and the first store error is answered
+    /// after the last.
     fn release_clean_ledger<'a>(
         &'a self,
         _releases: &'a [CleanLedgerRelease],
+        _bounds: ReleaseBounds,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
         Box::pin(async { Ok(()) })
     }
@@ -268,6 +273,7 @@ pub struct NativeRuleDriver<S, T> {
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
     rule_config: ReadRuleConfig,
+    roots: Mutex<root_cache::RootCache>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     counts: Mutex<OutcomeSnapshot>,
 }
@@ -290,6 +296,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             lifecycle,
             open_node_checkout: None,
             rule_config: Box::new(RuleConfig::default),
+            roots: Mutex::default(),
             sessions: Mutex::default(),
             counts: Mutex::default(),
         }
@@ -368,26 +375,30 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         }
         let can_rewrite_input = event.source == SessionSource::Claude;
         let is_spawned_agent = python_truthy(snapshot.get("is_spawned_agent"));
+        let config = (self.rule_config)();
         let local_checkout = LocalCheckout::default();
         let mut node_checkout = DeliveryNode(match checkout_origin {
             EpochScope::Local => None,
             EpochScope::Remote(_) => self.open_node_checkout.as_ref().map(|open| open()),
         });
+        let root = project_path::worktree_root(
+            &self.roots,
+            config.checkout_root_cache_max_entries,
+            &mut node_checkout,
+            checkout_origin,
+            event,
+            deadline,
+        )
+        .await;
         let mut checkout = CheckoutReads::new(
             checkout_origin,
             event.cwd.as_deref().unwrap_or_default(),
             &local_checkout,
             &mut node_checkout,
         );
-        let resolved_path = project_path::resolve(
-            &self.store,
-            &mut checkout,
-            checkout_origin,
-            project,
-            event,
-            deadline,
-        )
-        .await?;
+        let resolved_path =
+            project_path::resolve(&self.store, &mut checkout, checkout_origin, project, root)
+                .await?;
         let prepared = prepare_event(
             &mut checkout,
             event,
@@ -423,7 +434,6 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             .await
             .is_some();
         }
-        let config = (self.rule_config)();
         let context = LifecycleContext {
             event: &prepared,
             session_id,
@@ -454,6 +464,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             audit_step: None,
             refused_rule: None,
             ownership,
+            release_bounds: config.release_bounds,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -596,6 +607,8 @@ struct Runner<'d, S, T> {
     refused_rule: Option<&'static str>,
     /// The delivery's ownership reads, when its caller supplied them.
     ownership: Option<ownership::LentOwnership<'d>>,
+    /// The configured release bounds, cut to the deadline before each owner's release.
+    release_bounds: ReleaseBounds,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
@@ -633,7 +646,9 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         &'a mut self,
         releases: &'a [CleanLedgerRelease],
     ) -> BoxFut<'a, Result<(), ReleaseError>> {
-        self.driver.store.release_clean_ledger(releases)
+        self.driver
+            .store
+            .release_clean_ledger(releases, self.release_bounds, self.deadline)
     }
 
     fn refused(
