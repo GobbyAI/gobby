@@ -102,6 +102,14 @@ async fn database() -> RunDatabase {
 }
 
 async fn fixture(db: &RunDatabase, vectors: Option<&Vectors>) -> (Router, FamilyContext) {
+    fixture_with_graph(db, vectors, None).await
+}
+
+async fn fixture_with_graph(
+    db: &RunDatabase,
+    vectors: Option<&Vectors>,
+    graph_port: Option<u16>,
+) -> (Router, FamilyContext) {
     let pool = Arc::new(
         Pool::build(
             db.url(),
@@ -168,6 +176,17 @@ async fn fixture(db: &RunDatabase, vectors: Option<&Vectors>) -> (Router, Family
         slot.publish_retarget(capture, binding, lease)
             .expect("publish fixture generation");
         extensions.insert(slot);
+    }
+    if let Some(port) = graph_port {
+        Arc::make_mut(&mut epoch.active_values).extend([
+            ("databases.falkordb.host".into(), json!("127.0.0.1")),
+            ("databases.falkordb.port".into(), json!(port)),
+            (
+                "databases.falkordb.password".into(),
+                json!("fixture-password"),
+            ),
+            ("databases.falkordb.graph_search".into(), json!(true)),
+        ]);
     }
     let (config_publisher, config) = config_channel(epoch);
     let context = FamilyContext::new(ContextParts {
@@ -473,17 +492,23 @@ async fn compare_mcp(
 #[tokio::test]
 async fn reconcile_and_reindex_match_python() {
     let db = Arc::new(database().await);
-    let (unconfigured, context) = fixture(&db, None).await;
+    let (unconfigured, _) = fixture(&db, None).await;
     let mut differences = Vec::new();
-    for case in [RECONCILE_DRY, RECONCILE_INVALID, REINDEX, REINDEX_ABSENT] {
+    for case in [RECONCILE_DRY, RECONCILE_INVALID, REINDEX_ABSENT] {
         compare(&unconfigured, case, &[], &mut differences).await;
     }
+    let empty_vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let (configured, context) = fixture(&db, Some(&empty_vectors)).await;
+    compare(&configured, REINDEX, &[], &mut differences).await;
     compare_mcp(&context, MCP_REINDEX, &[], &mut differences).await;
     assert!(
         differences.is_empty(),
         "Python reconcile and reindex parity:\n{}",
         differences.join("\n")
     );
+    drop(configured);
+    drop(context);
+    drop(empty_vectors);
     execute(&db, SEED).await;
     let vectors = Vectors::start(Arc::clone(&db), &[ORPHAN]).await;
     let (configured, _) = fixture(&db, Some(&vectors)).await;
@@ -694,4 +719,63 @@ async fn crossrefs_and_invalidate_report_progress() {
     })
     .await
     .expect("terminal rebuild releases the job slot");
+}
+
+#[tokio::test]
+async fn invalidate_requeue_failure_restores_previous_job() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind graph fixture");
+    let port = listener.local_addr().expect("graph fixture address").port();
+    let graph = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+        }
+    });
+    let (router, _) = fixture_with_graph(&db, Some(&vectors), Some(port)).await;
+    let path = "/api/memories/invalidate";
+    let report = successful_report(&router, path).await;
+    assert_eq!(
+        report["graph_cleared"],
+        json!({"memories_deleted": 0, "entities_deleted": 0})
+    );
+    let previous = timeout(BUDGET, async {
+        loop {
+            let (status, snapshot) = request(&router, Method::GET, JOB_STATUS).await;
+            assert_eq!(status, StatusCode::OK);
+            let snapshot = snapshot.expect("tracked rebuild snapshot");
+            if snapshot["status"] != "running" {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("previous rebuild reaches a terminal state");
+    assert_eq!(previous["status"], "completed");
+    let prior_mutations = vectors.state.lock().expect("mock state").mutations.len();
+
+    execute(
+        &db,
+        "
+        CREATE FUNCTION reject_graph_requeue() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'fixture requeue failure'; END; $$;
+        CREATE TRIGGER reject_graph_requeue BEFORE UPDATE OF graph_processed ON memories
+        FOR EACH STATEMENT EXECUTE FUNCTION reject_graph_requeue();
+    ",
+    )
+    .await;
+    let (status, body) = post(&router, path).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body, Some(json!({"detail": "Memory index clear failed"})));
+    let (status, snapshot) = request(&router, Method::GET, JOB_STATUS).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snapshot, Some(previous));
+    assert_eq!(
+        vectors.state.lock().expect("mock state").mutations.len(),
+        prior_mutations
+    );
+    graph.abort();
 }

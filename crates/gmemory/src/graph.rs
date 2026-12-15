@@ -1,4 +1,6 @@
 pub(crate) mod crossrefs;
+#[path = "maintenance.rs"]
+mod maintenance;
 pub(crate) mod reads;
 
 use std::{
@@ -560,18 +562,18 @@ fn edge_decay(row: &Value, half_life: f64) -> f64 {
 
 /// Build an isolated maintenance fixture without claiming production routes.
 #[doc(hidden)]
-pub fn maintenance_fixture(_context: &gobby_core::family::FamilyContext) -> axum::Router {
-    axum::Router::new()
+pub fn maintenance_fixture(context: &gobby_core::family::FamilyContext) -> axum::Router {
+    maintenance::fixture_router(context)
 }
 
 /// Invoke a maintenance tool before gateway registration.
 #[doc(hidden)]
 pub async fn maintenance_tool_fixture(
-    _context: &gobby_core::family::FamilyContext,
-    _tool: &str,
-    _arguments: &Value,
+    context: &gobby_core::family::FamilyContext,
+    tool: &str,
+    arguments: &Value,
 ) -> Option<Value> {
-    None
+    maintenance::fixture_tool(context, tool, arguments).await
 }
 
 /// Invoke a graph read tool against an isolated fixture context before gateway registration.
