@@ -10,9 +10,25 @@
 //! rechecks the named holder under the lock. A hand-off writes the recipient's claim
 //! through the shared locked claim body without the ordinary team-lineage gate. A recipient
 //! with unadopted edits still refuses there; adopting them is not ported yet.
+//!
+//! The final authorization is one point in time inside the write transaction. Its locks
+//! come in this order: the recipient's claim lock (hand-off), the task row, the
+//! session-variable transfer lock, and the participants' session rows FOR SHARE in id order.
+//! Then the acting session's newest active run is read and the effect follows. The task and
+//! the participants' identity stay locked through commit, so a revocation committed while
+//! the transfer waits refuses it. A run inserted, rebound or ended after that read orders
+//! after the transfer. Whole-operation serializability is not claimed. Python
+//! (`_claim_release.py`) reads these facts unlocked before its transfer lock and stays
+//! exposed. Recipient status is not checked (Python parity), so a recipient that expires
+//! concurrently can still receive the claim.
+//!
+//! Activation prerequisite: the run teardown's claim check reads claims and later ends runs
+//! (`team_teardown.py:174-194`), a check-to-effect race this module does not close. The
+//! route stays dormant until the live teardown/claim policy resolves the overlap.
 
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::SessionVariableTransfer;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -128,6 +144,7 @@ pub struct Transferred {
 }
 
 /// A session row's identity facts.
+#[derive(Clone)]
 struct Seat {
     id: Uuid,
     project: Option<String>,
@@ -150,11 +167,13 @@ struct TaskFacts {
     closed: bool,
 }
 
-/// The facts one authority check reads: the acting session, the named holder and the task.
+/// The facts one authority check reads: the acting session, the named holder, the task and,
+/// for an assigned-only scope, the task of the acting session's newest active run.
 struct Parties {
     caller: Seat,
     holder: Option<Seat>,
     task: TaskFacts,
+    assigned: Option<Uuid>,
 }
 
 /// Release a held claim for an authorized acting session.
@@ -169,18 +188,18 @@ pub async fn release_claim(
     let holder_id = Uuid::parse_str(release.holder).ok();
     let task_id = task_id(release.task_id)?;
     pool.transaction(None, async |tx| -> Result<(), TransferError> {
-        let parties = parties(tx, caller_id, holder_id, task_id).await?;
+        let parties = parties(tx, acting, caller_id, holder_id, task_id).await?;
         match &parties.holder {
-            Some(holder) if may_release(tx, acting, &parties, holder).await? => Ok(()),
+            Some(holder) if may_release(acting, &parties, holder) => Ok(()),
             _ => Err(TransferRefusal::CoordinatorRequired.into()),
         }
     })
     .await?;
     inspect(probe, release.holder, release.task_id).await?;
     pool.transaction(None, async |tx| {
-        let parties = locked_parties(tx, caller_id, holder_id, task_id).await?;
+        let (parties, _) = locked_parties(tx, acting, caller_id, holder_id, None, task_id).await?;
         let holder = match &parties.holder {
-            Some(holder) if may_release(tx, acting, &parties, holder).await? => holder,
+            Some(holder) if may_release(acting, &parties, holder) => holder,
             _ => return Err(TransferRefusal::ClaimAuthorityRequired.into()),
         };
         release_locked(tx, release.task_id, Some(holder.id)).await?;
@@ -213,8 +232,8 @@ pub async fn hand_off_claim(
     let recipient_id = Uuid::parse_str(hand_off.recipient).ok();
     let task_id = task_id(hand_off.task_id)?;
     pool.transaction(None, async |tx| -> Result<(), TransferError> {
-        let parties = parties(tx, caller_id, holder_id, task_id).await?;
-        if !may_manage(tx, acting, &parties).await? {
+        let parties = parties(tx, acting, caller_id, holder_id, task_id).await?;
+        if !may_manage(acting, &parties) {
             return Err(TransferRefusal::ClaimAuthorityRequired.into());
         }
         let recipient = seat(tx, recipient_id).await?;
@@ -232,12 +251,11 @@ pub async fn hand_off_claim(
     let recipient_lock = AgentTaskClaimMutation(hand_off.recipient);
     let lock: &dyn LockTarget = &recipient_lock;
     pool.transaction(Some(lock), async |tx| {
-        let parties = locked_parties(tx, caller_id, holder_id, task_id).await?;
-        let recipient = seat(tx, recipient_id).await?;
+        let (parties, recipient) =
+            locked_parties(tx, acting, caller_id, holder_id, recipient_id, task_id).await?;
         let (holder, recipient) = match (&parties.holder, &recipient) {
             (Some(holder), Some(recipient))
-                if recipient.beside(&parties.caller)
-                    && can_release(tx, acting, &parties, holder).await? =>
+                if recipient.beside(&parties.caller) && can_release(acting, &parties, holder) =>
             {
                 (holder, recipient)
             }
@@ -305,6 +323,7 @@ async fn inspect(
 /// Read the parties before any lock, refusing a missing caller or task.
 async fn parties(
     tx: &Transaction<'_>,
+    acting: &ActingAuthority<'_>,
     caller_id: Uuid,
     holder_id: Option<Uuid>,
     task_id: Uuid,
@@ -316,39 +335,107 @@ async fn parties(
         .await?
         .ok_or(TransferRefusal::TaskNotFound)?;
     let holder = seat(tx, holder_id).await?;
+    let assigned = assigned_task(tx, acting, caller_id).await?;
     Ok(Parties {
         caller,
         holder,
         task,
+        assigned,
     })
 }
 
-/// Lock the task row and read the parties again: a task outside the caller's project is
-/// not found, and a closed task or another owner is a stale holder.
+/// The final authorization's facts, read under the transfer's locks in order: the task row,
+/// the holder's and recipient's session-variable transfer lock, the participants' session
+/// rows FOR SHARE in id order, and last the acting session's newest active run. The task and
+/// every participant's identity stay locked through commit; the run is read at this point in
+/// time. A task outside the caller's project is not found, and a closed task or another
+/// owner is a stale holder. Returns the parties and the recipient's seat.
 async fn locked_parties(
     tx: &Transaction<'_>,
+    acting: &ActingAuthority<'_>,
     caller_id: Uuid,
     holder_id: Option<Uuid>,
+    recipient_id: Option<Uuid>,
     task_id: Uuid,
-) -> Result<Parties, TransferError> {
+) -> Result<(Parties, Option<Seat>), TransferError> {
     let task = task_facts(tx, task_id, true)
         .await?
         .ok_or(TransferRefusal::TaskNotFound)?;
-    let caller = seat(tx, Some(caller_id))
-        .await?
-        .ok_or(TransferRefusal::ClaimAuthorityRequired)?;
+    // The set claim_locked and release_locked take, so their own acquire is a no-op.
+    let transfer: Vec<Uuid> = holder_id.into_iter().chain(recipient_id).collect();
+    if !transfer.is_empty() {
+        tx.acquire_lock(&SessionVariableTransfer::new(transfer))
+            .await?;
+    }
+    let ids: Vec<Uuid> = [Some(caller_id), holder_id, recipient_id]
+        .into_iter()
+        .flatten()
+        .collect();
+    let seats = seats_for_share(tx, &ids).await?;
+    let pick =
+        |id: Option<Uuid>| id.and_then(|id| seats.iter().find(|seat| seat.id == id).cloned());
+    let caller = pick(Some(caller_id)).ok_or(TransferRefusal::ClaimAuthorityRequired)?;
     if task.project != caller.project {
         return Err(TransferRefusal::TaskNotFound.into());
     }
     if task.closed || holder_id.is_none() || task.owner != holder_id {
         return Err(TransferRefusal::StaleHolder.into());
     }
-    let holder = seat(tx, holder_id).await?;
-    Ok(Parties {
-        caller,
-        holder,
-        task,
+    let holder = pick(holder_id);
+    let recipient = pick(recipient_id);
+    let assigned = assigned_task(tx, acting, caller_id).await?;
+    Ok((
+        Parties {
+            caller,
+            holder,
+            task,
+            assigned,
+        },
+        recipient,
+    ))
+}
+
+/// The session rows of `ids`, held FOR SHARE (locked in id order) through commit.
+async fn seats_for_share(tx: &Transaction<'_>, ids: &[Uuid]) -> Result<Vec<Seat>, WriteError> {
+    tx.query(
+        "SELECT id, project_id::text, machine_id::text FROM sessions
+         WHERE id = ANY($1) ORDER BY id FOR SHARE",
+        &[&ids],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(Seat {
+            id: column(row, 0)?,
+            project: column(row, 1)?,
+            machine: column(row, 2)?,
+        })
     })
+    .collect()
+}
+
+/// `LocalAgentRunManager.get_by_session`: the task of the acting session's newest active
+/// run, read only for an assigned-only scope.
+async fn assigned_task(
+    tx: &Transaction<'_>,
+    acting: &ActingAuthority<'_>,
+    caller_id: Uuid,
+) -> Result<Option<Uuid>, WriteError> {
+    if !acting.scope.assigned_only {
+        return Ok(None);
+    }
+    let run = tx
+        .query_opt(
+            "SELECT task_id FROM agent_runs
+             WHERE child_session_id = $1 AND status IN ('queued', 'running', 'pending')
+             ORDER BY created_at DESC LIMIT 1",
+            &[&caller_id],
+        )
+        .await?;
+    match &run {
+        Some(row) => column(row, 0),
+        None => Ok(None),
+    }
 }
 
 async fn seat(tx: &Transaction<'_>, id: Option<Uuid>) -> Result<Option<Seat>, WriteError> {
@@ -400,44 +487,28 @@ async fn task_facts(
 }
 
 /// `_can_release` or `_may_release_own_claim` (_claim_release.py:31-55).
-async fn may_release(
-    tx: &Transaction<'_>,
-    acting: &ActingAuthority<'_>,
-    parties: &Parties,
-    holder: &Seat,
-) -> Result<bool, WriteError> {
-    if can_release(tx, acting, parties, holder).await? {
-        return Ok(true);
-    }
+fn may_release(acting: &ActingAuthority<'_>, parties: &Parties, holder: &Seat) -> bool {
     let caller = &parties.caller;
-    Ok(caller.id == holder.id
-        && local(acting, caller)
-        && parties.task.project == caller.project
-        && acting.release_own_claim
-        && in_scope(tx, acting.scope, caller, &parties.task).await?)
+    can_release(acting, parties, holder)
+        || (caller.id == holder.id
+            && local(acting, caller)
+            && parties.task.project == caller.project
+            && acting.release_own_claim
+            && in_scope(acting.scope, parties))
 }
 
 /// `_can_release` (_claim_release.py:31-35): a claim coordinator beside the holder.
-async fn can_release(
-    tx: &Transaction<'_>,
-    acting: &ActingAuthority<'_>,
-    parties: &Parties,
-    holder: &Seat,
-) -> Result<bool, WriteError> {
-    Ok(parties.caller.beside(holder) && may_manage(tx, acting, parties).await?)
+fn can_release(acting: &ActingAuthority<'_>, parties: &Parties, holder: &Seat) -> bool {
+    parties.caller.beside(holder) && may_manage(acting, parties)
 }
 
 /// `_may_manage_claim` (_claim_release.py:195-209).
-async fn may_manage(
-    tx: &Transaction<'_>,
-    acting: &ActingAuthority<'_>,
-    parties: &Parties,
-) -> Result<bool, WriteError> {
+fn may_manage(acting: &ActingAuthority<'_>, parties: &Parties) -> bool {
     let caller = &parties.caller;
-    Ok(acting.manage_task_claims
+    acting.manage_task_claims
         && local(acting, caller)
         && parties.task.project == caller.project
-        && in_scope(tx, acting.scope, caller, &parties.task).await?)
+        && in_scope(acting.scope, parties)
 }
 
 fn local(acting: &ActingAuthority<'_>, seat: &Seat) -> bool {
@@ -445,42 +516,17 @@ fn local(acting: &ActingAuthority<'_>, seat: &Seat) -> bool {
 }
 
 /// `task_scope_refusal` is None (src/gobby/tasks/lifecycle_access.py:41-57).
-async fn in_scope(
-    tx: &Transaction<'_>,
-    scope: &ClaimScope,
-    caller: &Seat,
-    task: &TaskFacts,
-) -> Result<bool, WriteError> {
+fn in_scope(scope: &ClaimScope, parties: &Parties) -> bool {
+    let task = &parties.task;
     let admits = |allowed: &Option<Vec<String>>, value: &Option<String>| {
         allowed
             .as_ref()
             .is_none_or(|allowed| value.as_ref().is_some_and(|value| allowed.contains(value)))
     };
-    if !admits(&scope.task_types, &task.task_type) || !admits(&scope.categories, &task.category) {
-        return Ok(false);
-    }
-    if scope.own_claim_only && task.owner != Some(caller.id) {
-        return Ok(false);
-    }
-    if scope.assigned_only {
-        // LocalAgentRunManager.get_by_session: the newest active run of the session.
-        let run = tx
-            .query_opt(
-                "SELECT task_id FROM agent_runs
-                 WHERE child_session_id = $1 AND status IN ('queued', 'running', 'pending')
-                 ORDER BY created_at DESC LIMIT 1",
-                &[&caller.id],
-            )
-            .await?;
-        let assigned: Option<Uuid> = match &run {
-            Some(row) => column(row, 0)?,
-            None => None,
-        };
-        if assigned != Some(task.id) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    admits(&scope.task_types, &task.task_type)
+        && admits(&scope.categories, &task.category)
+        && (!scope.own_claim_only || task.owner == Some(parties.caller.id))
+        && (!scope.assigned_only || parties.assigned == Some(task.id))
 }
 
 /// `record_lifecycle_event` from `claim:held` (_lifecycle_events.py:51-88).
