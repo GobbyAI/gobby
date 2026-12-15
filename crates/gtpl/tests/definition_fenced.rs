@@ -441,7 +441,8 @@ mod database {
                         .await
                         .expect("the insert runs")
                         .get(0);
-                    txn.query_one(INSERT_STEPS, &[&id, &"[]", &None::<String>])
+                    let steps = json!([{"name": "begin"}]).to_string();
+                    txn.query_one(INSERT_STEPS, &[&id, &steps, &"current_step == 'begin'"])
                         .await
                         .expect("the child insert runs");
                     answer = Some(

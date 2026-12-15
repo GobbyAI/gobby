@@ -16,12 +16,14 @@
 
 use std::fmt;
 
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Map, Value};
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
+use super::{StoredRow, resolved};
 use crate::agent_identity::AgentDefinitionIdentity;
-use crate::agent_model::AgentDefinitionBody;
+use crate::agent_model::{AgentDefinitionBody, InputMode};
 
 /// The live, enabled row a name resolves to.
 #[derive(Debug)]
@@ -60,9 +62,69 @@ impl std::error::Error for FencedReadError {}
 /// only a global row), held until the caller's transaction ends. `None` when no row answers or
 /// the row is disabled.
 pub async fn read_enabled_agent_definition_fenced(
-    _txn: &Transaction<'_>,
-    _name: &str,
-    _project_id: Option<Uuid>,
+    txn: &Transaction<'_>,
+    name: &str,
+    project_id: Option<Uuid>,
 ) -> Result<Option<FencedAgentDefinition>, FencedReadError> {
-    Err(FencedReadError::Failed)
+    let isolation: String = txn
+        .query_one("SELECT current_setting('transaction_isolation')", &[])
+        .await
+        .map_err(refused)?
+        .try_get(0)
+        .map_err(|_| FencedReadError::Failed)?;
+    if isolation != "read committed" {
+        return Err(FencedReadError::Failed);
+    }
+    for lock in [
+        "LOCK TABLE agent_definitions IN SHARE MODE NOWAIT",
+        "LOCK TABLE agent_step_workflows IN SHARE MODE NOWAIT",
+    ] {
+        txn.execute(lock, &[]).await.map_err(refused)?;
+    }
+    let Some(row) = resolved(txn, Some(name), project_id)
+        .await
+        .map_err(|_| FencedReadError::Failed)?
+        .pop()
+        .filter(|row| row.enabled)
+    else {
+        return Ok(None);
+    };
+    txn.query_opt(
+        "SELECT 1 FROM agent_definitions WHERE id = $1::text::uuid FOR KEY SHARE NOWAIT",
+        &[&row.id],
+    )
+    .await
+    .map_err(refused)?;
+    let StoredRow {
+        id,
+        project_id,
+        name,
+        body: hydrated,
+        step_workflow_id,
+        ..
+    } = row;
+    let mut named = hydrated.clone();
+    named.insert("name".to_owned(), Value::String(name.clone()));
+    let body = AgentDefinitionBody::validate(Value::Object(named), InputMode::IgnoreExtras)
+        .map_err(|_| FencedReadError::Invalid)?;
+    Ok(Some(FencedAgentDefinition {
+        identity: AgentDefinitionIdentity {
+            id,
+            name,
+            project_id,
+            step_workflow_id,
+        },
+        body,
+        hydrated,
+    }))
+}
+
+/// A lock not granted at once is Busy; any other failure is Failed.
+fn refused(error: TransactionError) -> FencedReadError {
+    match error {
+        TransactionError::Server(error) if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => {
+            FencedReadError::Busy
+        }
+        _ => FencedReadError::Failed,
+    }
 }
