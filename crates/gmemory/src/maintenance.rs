@@ -1,11 +1,15 @@
 #[path = "maintenance/graph.rs"]
 mod graph;
+#[path = "http/graph_jobs.rs"]
+mod graph_jobs;
 #[path = "http/maintenance.rs"]
 mod http;
 #[path = "jobs.rs"]
 mod jobs;
 #[path = "maintenance/qdrant.rs"]
 mod qdrant;
+#[path = "graph/rebuild.rs"]
+mod rebuild;
 #[path = "maintenance/reindex.rs"]
 mod reindex;
 
@@ -18,13 +22,29 @@ use uuid::Uuid;
 
 use self::{jobs::Jobs, qdrant::Vectors, reindex::Reindex};
 use crate::{
+    graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
     write::projection::{rebuild_links, reconcile_vector},
 };
 
+#[derive(Debug, thiserror::Error)]
+enum InvalidateError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Prompt(#[from] PromptError),
+}
+
+enum GraphClearMode {
+    Strict,
+    BestEffort,
+}
+
 struct Maintenance {
     store: MemoryStore,
+    context: FamilyContext,
     jobs: Arc<Jobs>,
+    graph_exclusion: Arc<tokio::sync::Mutex<()>>,
     reindex: Reindex,
 }
 
@@ -33,12 +53,14 @@ impl Maintenance {
         let store = MemoryStore::new(context.serve_pool()?, context.clone());
         Some(Arc::new(Self {
             store,
+            context: context.clone(),
             jobs: Arc::new(Jobs::default()),
+            graph_exclusion: Arc::default(),
             reindex: Reindex::default(),
         }))
     }
 
-    async fn reconcile(&self, dry_run: bool) -> Result<Value> {
+    async fn reconcile(self: &Arc<Self>, dry_run: bool) -> Result<Value> {
         let rows = self.rows(None).await?;
         let ids = row_ids(&rows);
         let intent_ids: BTreeSet<_> = rows
@@ -76,6 +98,15 @@ impl Maintenance {
         }
         self.reconcile_graph(&ids, dry_run, &mut report["falkordb"])
             .await;
+        if !dry_run && self.store.settings().graph_store().is_some() {
+            match self.reembed_entities().await {
+                Ok(count) => report["falkordb"]["entity_vectors_reembedded"] = json!(count),
+                Err(error) => {
+                    log::warn!("Graph entity vector repair failed: {error}");
+                    report["falkordb"]["error"] = json!("Graph entity vector repair failed");
+                }
+            }
+        }
         Ok(report)
     }
 
@@ -243,10 +274,25 @@ impl Maintenance {
         }
     }
 
-    async fn invalidate(self: &Arc<Self>, project: Option<Uuid>) -> Result<Value> {
+    async fn invalidate(
+        self: &Arc<Self>,
+        project: Option<Uuid>,
+    ) -> std::result::Result<Value, InvalidateError> {
+        let graph_run = if self.store.settings().graph_store().is_some()
+            && self.has_graph_memories(project).await?
+        {
+            self.prepare_graph().await?
+        } else {
+            None
+        };
         let reservation = self.jobs.reserve(project);
         let mut report = json!({"rebuild_status": "started"});
-        self.clear_graph(project, &mut report).await?;
+        let (cleared, _) = self
+            .clear_graph_exclusive(project, GraphClearMode::BestEffort)
+            .await?;
+        if !cleared.is_null() {
+            report["graph_cleared"] = cleared;
+        }
         match Vectors::capture(&self.store) {
             Ok(Some(vectors)) => match vectors.clear(&self.store, project).await {
                 Ok(()) => {
@@ -287,10 +333,24 @@ impl Maintenance {
             let embeddings = service.reindex(project).await;
             let project_id = project.map(|id| id.to_string());
             let links = service.rebuild_crossrefs(project_id.as_deref(), None).await;
+            let graph = match graph_run {
+                Some(run) => service
+                    .run_graph(run, project, reservation.as_ref())
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            };
             let result = match links {
-                Ok(links) if embeddings["success"] == true => {
-                    Some(json!({"embeddings": embeddings, "crossrefs": links}))
-                }
+                Ok(links) if embeddings["success"] == true => match graph {
+                    Ok(Some(graph)) => {
+                        Some(json!({"embeddings": embeddings, "crossrefs": links, "graph": graph}))
+                    }
+                    Ok(None) => Some(json!({"embeddings": embeddings, "crossrefs": links})),
+                    Err(error) => {
+                        log::warn!("Invalidated graph rebuild failed: {error}");
+                        None
+                    }
+                },
                 Ok(_) => None,
                 Err(error) => {
                     log::warn!("Background memory rebuild failed: {error}");
@@ -324,7 +384,26 @@ fn vector_error_into_clear(report: &mut Value, error: &StoreError) {
 }
 
 pub(super) fn fixture_router(context: &FamilyContext) -> Router {
-    Maintenance::new(context).map_or_else(Router::new, http::router)
+    fixture_with_queue(context).map_or_else(Router::new, |(router, _)| router)
+}
+
+pub(super) fn fixture_with_queue(context: &FamilyContext) -> Option<(Router, GraphQueue)> {
+    let service = Maintenance::new(context)?;
+    let router = http::router(Arc::clone(&service)).merge(graph_jobs::router(Arc::clone(&service)));
+    Some((router, GraphQueue(service)))
+}
+
+#[doc(hidden)]
+pub struct GraphQueue(Arc<Maintenance>);
+
+impl GraphQueue {
+    /// Run one graph queue pass. A clear or rebuild takes priority over the next item.
+    pub async fn run_once(&self) -> std::result::Result<usize, &'static str> {
+        self.0.run_queue().await.map_err(|error| {
+            log::warn!("Graph queue pass failed: {error}");
+            "Graph queue pass failed"
+        })
+    }
 }
 
 pub(super) async fn fixture_tool(
@@ -350,6 +429,7 @@ pub(super) async fn fixture_tool(
             })
         }
         "reindex_embeddings" => Some(service.reindex(None).await),
+        "densify_knowledge_graph_cooccurrence" => Some(service.densify_fixture(arguments).await),
         _ => None,
     }
 }

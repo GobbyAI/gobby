@@ -582,6 +582,12 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
             "../../assets/schema/migrations/506_code_overlay_retirement_pin_hashes.sql"
         ),
     },
+    EmbeddedMigration {
+        version: 507,
+        filename: "507_project_file_mutations.sql",
+        checksum: "80095e4115eb07cc221c019eb6de670e2dda6820ab5457e8c5ab41451e11e246",
+        sql: include_str!("../../assets/schema/migrations/507_project_file_mutations.sql"),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

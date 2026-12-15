@@ -21,6 +21,7 @@ use super::{StageError, StageOutcome, StageRequest, catalog, coordinator::Switch
 use crate::{
     config::EmbeddingBinding,
     host::{AiHost, HostRequest, HostResponse, HostTimeouts},
+    llm::embed::vector,
 };
 
 /// `fingerprint_embedding_server`'s per-request timeout (src/gobby/utils/deps.py:446-451).
@@ -612,7 +613,7 @@ async fn embed(
         Method::POST,
         format!("{}/embeddings", api_base.trim_end_matches('/')),
         key,
-        Some(&json!({"model": model, "input": input})),
+        Some(&json!({"model": model, "input": [input], "encoding_format": "base64"})),
         EMBEDDING_TIMEOUTS,
     )
     .await?;
@@ -622,11 +623,8 @@ async fn embed(
         .and_then(Value::as_array)
         .and_then(|data| data.first())
         .and_then(|item| item.get("embedding"))
-        .and_then(Value::as_array)
-        .ok_or(StageError::InvalidResponse)?
-        .iter()
-        .map(|value| value.as_f64().ok_or(StageError::InvalidResponse))
-        .collect()
+        .and_then(vector)
+        .ok_or(StageError::InvalidResponse)
 }
 
 async fn send(
