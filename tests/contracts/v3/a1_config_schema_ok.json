@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:7484bc7c21d135f3adb799b0b1df21241eed3356"
+    "head:111448f841a839119e3f580813f090b64fb2d637"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -2033,7 +2033,7 @@
           "visibility": "public",
           "activation": "live",
           "machineExport": false,
-          "default": 256000,
+          "default": 225000,
           "description": "Tool-block threshold for standard and unknown context windows"
         },
         "context_handoff.extended_block_tokens": {
@@ -4474,6 +4474,58 @@
           "default": 30,
           "description": "Minutes of inactivity before active sessions are marked idle"
         },
+        "session_lifecycle.agy_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of AGY transcripts; unset uses ~/.gemini/antigravity-cli/brain"
+        },
+        "session_lifecycle.claude_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Claude Code transcripts; unset uses ~/.claude/projects"
+        },
+        "session_lifecycle.codex_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Codex transcripts; unset uses ~/.codex/sessions"
+        },
+        "session_lifecycle.droid_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Droid transcripts; unset uses ~/.factory/sessions"
+        },
         "session_lifecycle.expire_check_interval_minutes": {
           "type": "integer",
           "namespace": "session_lifecycle",
@@ -4483,6 +4535,19 @@
           "machineExport": false,
           "default": 60,
           "description": "How often to check for stale sessions (minutes)"
+        },
+        "session_lifecycle.grok_transcript_dir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": null,
+          "description": "Directory of Grok transcripts; unset uses ~/.grok/sessions"
         },
         "session_lifecycle.stale_session_timeout_hours": {
           "type": "integer",
@@ -6438,6 +6503,19 @@
           "machineExport": false,
           "default": true,
           "description": "Enable workflow engine"
+        },
+        "workflow.tdd_skill": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": "test-driven-development",
+          "description": "Skill loaded for claimed tasks that require test-driven development"
         },
         "workflow.timeout": {
           "type": "number",

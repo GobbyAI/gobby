@@ -1,8 +1,7 @@
 //! A Rust-mode serve runs the worker start list over the genuine runner, and the front door's
 //! per-generation admission gates every write until the generation opens.
 //!
-//! The serve is `examples/rust_runner_serve_fixture` on the full-daemon harness, and
-//! `examples/python_runner_serve_fixture` for a Python leg. The backend script is
+//! The full-daemon harness serves with `examples/rust_runner_serve_fixture`. The backend script is
 //! `tests/e2e/service_lifecycle_bootstrap.py`, which steers and records the start ops and then
 //! runs `tests/e2e/recovery_park_bootstrap.py` and the genuine runner. Tests print the skip line
 //! and return when `DATABASE_URL` is unset.
@@ -15,7 +14,7 @@ use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_s
 use gobby_test_support::http_sender::{agent, post_json};
 use serde_json::{Value, json};
 
-use super::common::{python_serve, rust_serve};
+use super::common::rust_serve;
 use super::full_daemon::python_seed;
 
 mod auth;
@@ -82,9 +81,6 @@ struct Case {
     park: Value,
     /// Commands of the wake seed script, each run against the home before launch.
     seed_commands: Vec<Vec<&'static str>>,
-    /// The Python leg proxies the startup-progress row, whose default follows the compiled runner
-    /// and not the mode the leg serves in.
-    python_leg: bool,
 }
 
 /// Runs `tests/e2e/service_wake_seed.py <command> <home> <args...>` and parses its JSON line.
@@ -137,7 +133,7 @@ fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
             .arg("-c")
             .arg(ROUTE_OVERRIDE)
             .arg(context.home)
-            .arg(if case.python_leg { "proxy" } else { "native" })
+            .arg("native")
             .current_dir(context.repo_root)
             .env("GOBBY_HOME", context.home)
             .env("GOBBY_TEST_PROTECT", "1")

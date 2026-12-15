@@ -10,8 +10,14 @@ mod attachment_content_delete;
 #[path = "attachment_upload.rs"]
 mod attachment_upload;
 #[cfg(unix)]
+#[path = "checkout_git.rs"]
+mod checkout_git;
+#[cfg(unix)]
 #[path = "checkout_reads.rs"]
 mod checkout_reads;
+#[cfg(unix)]
+#[path = "checkout_write.rs"]
+mod checkout_write;
 #[cfg(unix)]
 #[path = "cwd_marker_checkout.rs"]
 mod cwd_marker_checkout;

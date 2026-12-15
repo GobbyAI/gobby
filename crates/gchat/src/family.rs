@@ -1,20 +1,24 @@
 //! The dormant `/api/chat` history route family.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
+use axum::extract::Request;
 use axum::http::Method;
 use axum::http::request::Parts;
 use axum::routing::any;
 use gobby_core::admission::{Admission, Caller};
-use gobby_core::bootstrap::read_files_home_view_at;
+use gobby_core::bootstrap::{DatastoreMode, read_files_home_view_at};
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_projects::attachments::namespace::AttachmentNamespace;
+use gobby_projects::files_owner::FilesOwner;
 
+use crate::admission::NodeHistoryDelete;
 use crate::routes::{self, HistoryPath};
 
 /// Who answers a project-confined browser caller on the history routes. Python keeps
@@ -32,9 +36,8 @@ pub(crate) struct Services {
     pub(crate) pool: Option<Arc<Pool>>,
     pub(crate) namespace: AttachmentNamespace,
     pub(crate) confined: ConfinedHistory,
-    /// True only when bootstrap.yaml reads as local datastore mode. A remote node's
-    /// DELETE goes to its files owner, which Python still does.
-    pub(crate) local_delete: bool,
+    pub(crate) datastore: Option<DatastoreMode>,
+    pub(crate) files_owner: Option<Arc<dyn FilesOwner>>,
     /// The attachment root bootstrap.yaml names. Without one a DELETE skips attachment
     /// cleanup, as Python's `get_files_home()` returning `None` does.
     pub(crate) files_home: Option<PathBuf>,
@@ -60,17 +63,26 @@ pub static CHAT: ChatFamily = ChatFamily {
 };
 
 impl ChatFamily {
+    /// Select the node's history route before the daemon verifies the caller's bearer.
+    pub fn node_history_delete<'a>(
+        &self,
+        peer: IpAddr,
+        request: &'a Request,
+    ) -> Option<NodeHistoryDelete<'a>> {
+        NodeHistoryDelete::candidate(peer, request)
+    }
+
     pub(crate) fn services(&self) -> Option<&Services> {
         self.services.get()
     }
 
-    /// The access the family grants this request; `Python` before the family starts and
-    /// for a DELETE outside local datastore mode, which goes to the files owner.
+    /// The access the family grants this request. DELETE stays with Python if the family
+    /// has yet to start or the datastore mode could not be determined.
     pub(crate) fn access(&self, parts: &Parts) -> Access {
         let Some(services) = self.services() else {
             return Access::Python;
         };
-        if parts.method == Method::DELETE && !services.local_delete {
+        if parts.method == Method::DELETE && services.datastore.is_none() {
             return Access::Python;
         }
         let Some(Admission::Admitted(caller)) = parts.extensions.get::<Admission>() else {
@@ -132,7 +144,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ChatFamily {
                 confined: ctx
                     .extension::<ConfinedHistory>()
                     .map_or_else(ConfinedHistory::default, |confined| *confined),
-                local_delete: local_datastore(ctx.home()),
+                datastore: datastore_mode(ctx.home()),
+                files_owner: ctx
+                    .extension::<Arc<dyn FilesOwner>>()
+                    .map(|owner| Arc::clone(owner.as_ref())),
                 files_home: read_files_home_view_at(&ctx.home().join("bootstrap.yaml"))
                     .ok()
                     .and_then(|view| view.files_home),
@@ -143,19 +158,17 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ChatFamily {
 }
 
 /// Python's `is_remote_files_mode` reads only `datastore_mode`. A file that cannot be read
-/// or parsed, or names another mode, is not proven local, so DELETE stays on Python.
-fn local_datastore(home: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(home.join("bootstrap.yaml")) else {
-        return false;
-    };
-    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&text) else {
-        return false;
-    };
-    let Some(map) = yaml.as_mapping() else {
-        return false;
-    };
-    match map.get("datastore_mode") {
-        None => true,
-        Some(mode) => mode.as_str() == Some("local"),
+/// or parsed, or names another mode, leaves DELETE on Python.
+fn datastore_mode(home: &Path) -> Option<DatastoreMode> {
+    let text = std::fs::read_to_string(home.join("bootstrap.yaml")).ok()?;
+    let yaml = serde_yaml::from_str::<serde_yaml::Value>(&text).ok()?;
+    // Read the mode even when a remote bootstrap lacks its owner origin.
+    match yaml.as_mapping()?.get("datastore_mode") {
+        None => Some(DatastoreMode::Local),
+        Some(mode) => match mode.as_str()? {
+            "local" => Some(DatastoreMode::Local),
+            "remote" => Some(DatastoreMode::Remote),
+            _ => None,
+        },
     }
 }
