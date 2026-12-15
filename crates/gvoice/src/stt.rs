@@ -1,5 +1,7 @@
 //! Speech-to-text engine contract for the Voice family.
 
+use std::path::{Path, PathBuf};
+
 use gobby_core::route_family::BoxFut;
 
 /// The operation an engine performs on the input speech.
@@ -76,4 +78,12 @@ pub trait SttEngine: Send + Sync {
         &'a self,
         request: TranscribeRequest<'a>,
     ) -> BoxFut<'a, Result<Transcription, SttError>>;
+}
+
+/// Construct the local Whisper engine from the daemon home and its startup PATH snapshot.
+pub fn whisper_engine(
+    _home: &Path,
+    _search_path: &[PathBuf],
+) -> Result<Box<dyn SttEngine>, SttError> {
+    Err(SttError::Unavailable)
 }

@@ -1,0 +1,42 @@
+//! Whisper readiness through the Voice engine contract.
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+#[cfg(unix)]
+use gobby_voice::stt::whisper_engine;
+
+#[cfg(unix)]
+#[test]
+fn probe_only_checks_runtime_dependency() {
+    let fixture = tempfile::tempdir().expect("Whisper fixture directory");
+    let home = fixture.path().join("gobby-home");
+    let bin = fixture.path().join("bin");
+    std::fs::create_dir(&bin).expect("fixture PATH directory");
+
+    let ffmpeg = bin.join("ffmpeg");
+    std::fs::write(&ffmpeg, "#!/bin/sh\nprintf started > \"$0.started\"\n")
+        .expect("fixture FFmpeg executable");
+    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o700))
+        .expect("mark fixture FFmpeg executable");
+
+    let engine = whisper_engine(&home, std::slice::from_ref(&bin));
+    assert!(
+        engine.is_ok(),
+        "construct Whisper with a startup PATH containing FFmpeg: {:?}",
+        engine.as_ref().err()
+    );
+    let engine = engine.expect("Whisper constructor succeeded");
+    assert!(engine.is_available(), "an executable FFmpeg is present");
+
+    let missing = whisper_engine(&home, &[]).expect("construct Whisper with an empty startup PATH");
+    assert!(
+        !missing.is_available(),
+        "an empty startup PATH has no FFmpeg"
+    );
+    assert!(
+        !bin.join("ffmpeg.started").exists(),
+        "readiness must not launch FFmpeg"
+    );
+    assert!(!home.exists(), "readiness must not create model state");
+}
