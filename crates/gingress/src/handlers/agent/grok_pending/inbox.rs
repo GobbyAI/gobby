@@ -6,7 +6,7 @@ use gobby_core::{
     postgres_pool::{Pool, TransactionError},
     session_variables::{SessionVariableError, mutate_in},
 };
-use gobby_sessions::variables::stored_or_default;
+use gobby_sessions::{hook_rows::HookMutationScope, variables::stored_or_default};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -21,6 +21,14 @@ const RETENTION_SECONDS: f64 = 3_600.0;
 pub enum PendingInboxDecision {
     Retain,
     Requeued,
+}
+
+/// The result of checking an inbox carrier for an admitted session scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScopedPendingInboxDecision {
+    ScopeChanged,
+    MissingCarrier,
+    Decision(PendingInboxDecision),
 }
 
 #[derive(Debug)]
@@ -86,6 +94,23 @@ pub async fn decide_pending_inbox_for_session(
         .map_err(PendingContextError::Codec)
     })
     .await
+}
+
+pub async fn decide_pending_inbox_for_session_in_scope(
+    pool: &Pool,
+    session_id: Uuid,
+    _scope: HookMutationScope,
+    envelope_id: &str,
+    age_seconds: f64,
+) -> Result<ScopedPendingInboxDecision, PendingContextError> {
+    Ok(
+        decide_pending_inbox_for_session(pool, session_id, envelope_id, age_seconds)
+            .await?
+            .map_or(
+                ScopedPendingInboxDecision::MissingCarrier,
+                ScopedPendingInboxDecision::Decision,
+            ),
+    )
 }
 
 fn classify_pending_delivery(
