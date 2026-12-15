@@ -6518,6 +6518,26 @@
           "default": true,
           "description": "Enable workflow engine"
         },
+        "workflow.ownership_release_lock_timeout_ms": {
+          "type": "integer",
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1000,
+          "description": "PostgreSQL lock timeout in milliseconds for releasing task ownership"
+        },
+        "workflow.ownership_release_statement_timeout_ms": {
+          "type": "integer",
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5000,
+          "description": "PostgreSQL statement timeout in milliseconds for releasing task ownership"
+        },
         "workflow.tdd_skill": {
           "type": [
             "string",

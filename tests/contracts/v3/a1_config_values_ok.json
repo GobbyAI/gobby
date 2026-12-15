@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:8d54d10f98428a99f78dc66c97f724f2aa2f28f2"
+    "head:6bddcf08804876696c6ca84f616afde1755a99b3"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -1157,6 +1157,8 @@
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
+          "ownership_release_lock_timeout_ms": 1000,
+          "ownership_release_statement_timeout_ms": 5000,
           "tdd_skill": "test-driven-development",
           "timeout": 24.0
         },
@@ -2319,6 +2321,8 @@
           "debug_echo_context": false,
           "definition_regex_max_length": 2048,
           "enabled": true,
+          "ownership_release_lock_timeout_ms": 1000,
+          "ownership_release_statement_timeout_ms": 5000,
           "tdd_skill": "test-driven-development",
           "timeout": 24.0
         },

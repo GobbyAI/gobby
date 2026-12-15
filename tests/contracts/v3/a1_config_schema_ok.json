@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:8d54d10f98428a99f78dc66c97f724f2aa2f28f2"
+    "head:6bddcf08804876696c6ca84f616afde1755a99b3"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -6523,6 +6523,26 @@
           "machineExport": false,
           "default": true,
           "description": "Enable workflow engine"
+        },
+        "workflow.ownership_release_lock_timeout_ms": {
+          "type": "integer",
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1000,
+          "description": "PostgreSQL lock timeout in milliseconds for releasing task ownership"
+        },
+        "workflow.ownership_release_statement_timeout_ms": {
+          "type": "integer",
+          "namespace": "workflow",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5000,
+          "description": "PostgreSQL statement timeout in milliseconds for releasing task ownership"
         },
         "workflow.tdd_skill": {
           "type": [
