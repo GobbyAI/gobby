@@ -939,6 +939,13 @@ enum Script {
         entered: Arc<Notify>,
         release: watch::Receiver<bool>,
     },
+    /// As `Answer`, with the markdown at the call's position in the call log, so each call's
+    /// answer is told apart.
+    AnswerEach {
+        markdowns: Vec<String>,
+        entered: Arc<Notify>,
+        release: watch::Receiver<bool>,
+    },
     /// Signal `entered`, wait until `release` reads true, then answer `Failed`.
     FailAfter {
         entered: Arc<Notify>,
@@ -970,7 +977,11 @@ impl SummaryModel for ModelDouble {
         &self,
         request: SummaryModelRequest,
     ) -> BoxFut<'_, Result<String, SummaryModelFailure>> {
-        self.calls.lock().expect("model call log").push(request);
+        let turn = {
+            let mut calls = self.calls.lock().expect("model call log");
+            calls.push(request);
+            calls.len() - 1
+        };
         Box::pin(async move {
             match &self.script {
                 Script::Fail => Err(SummaryModelFailure::Failed),
@@ -983,6 +994,19 @@ impl SummaryModel for ModelDouble {
                     let mut release = release.clone();
                     let _ = release.wait_for(|open| *open).await;
                     Ok(markdown.clone())
+                }
+                Script::AnswerEach {
+                    markdowns,
+                    entered,
+                    release,
+                } => {
+                    entered.notify_one();
+                    let mut release = release.clone();
+                    let _ = release.wait_for(|open| *open).await;
+                    markdowns
+                        .get(turn)
+                        .cloned()
+                        .ok_or(SummaryModelFailure::Failed)
                 }
                 Script::FailAfter { entered, release } => {
                     entered.notify_one();
@@ -2557,6 +2581,15 @@ fn hook_summary_stores_in_scope() -> Result<()> {
         assert_eq!(stored["has_generated_at"], json!(true));
         assert_eq!(failure_count(&pool, HOOK_STORED_SESSION).await?, 0);
 
+        // The row already holds the summary of its current source: Stored again, with no
+        // model call and no write.
+        let outcome = services
+            .generate_hook_summary(Uuid::parse_str(HOOK_STORED_SESSION)?, local_scope())
+            .await;
+        assert_eq!(outcome, HookSummaryOutcome::Stored, "already current");
+        assert_eq!(model.calls().len(), 1, "the current summary is reused");
+        assert_eq!(summary_state(&pool, HOOK_STORED_SESSION).await?, stored);
+
         let failing = ModelDouble::new(Script::Fail);
         let services = hook_services(route_services(
             &pool,
@@ -2633,7 +2666,13 @@ fn hook_summary_refuses_a_row_moved_mid_generation() -> Result<()> {
 /// runs its own and stores it, and the old-scope generation stores nothing.
 #[test]
 fn hook_summary_keeps_flights_apart_across_scopes() -> Result<()> {
-    let markdown = recorded_markdown()?;
+    let old_markdown = recorded_markdown()?;
+    // A distinct valid answer for the second call, so the stored summary names its flight.
+    let new_markdown = format!("{old_markdown}\n\nGenerated under the new scope.");
+    ensure!(
+        summary_markdown_validation_error(&new_markdown).is_none(),
+        "the new-scope answer is a valid summary"
+    );
     let home = RouteHome::new()?;
     with_session("active", async |pool| {
         let pool = Arc::new(pool);
@@ -2641,8 +2680,8 @@ fn hook_summary_keeps_flights_apart_across_scopes() -> Result<()> {
         seed_hook_session(&pool, &home, HOOK_SPLIT_SESSION, 77, MACHINE).await?;
         let entered = Arc::new(Notify::new());
         let (release, gate) = watch::channel(false);
-        let parked = ModelDouble::new(Script::Answer {
-            markdown: markdown.clone(),
+        let parked = ModelDouble::new(Script::AnswerEach {
+            markdowns: vec![old_markdown.clone(), new_markdown.clone()],
             entered: Arc::clone(&entered),
             release: gate,
         });
@@ -2688,7 +2727,8 @@ fn hook_summary_keeps_flights_apart_across_scopes() -> Result<()> {
         assert_eq!(parked.calls().len(), 2);
         assert_eq!(
             summary_state(&pool, HOOK_SPLIT_SESSION).await?["summary_markdown"],
-            json!(markdown)
+            json!(new_markdown),
+            "the stored summary is the new-scope flight's answer"
         );
         Ok(())
     })

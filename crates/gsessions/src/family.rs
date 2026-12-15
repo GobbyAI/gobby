@@ -8,6 +8,7 @@ use gobby_core::admission::BrowserScope;
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::family::{ConfigEpoch, FamilyContext, FramePublisher};
+use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ use crate::ports::{
     DefinitionCapabilities, NativeTerminalRepairPort, SummaryJoinPort, SummaryModel,
     SummaryModelPort,
 };
+use crate::refs::python_uuid;
 use crate::stop_ws::StopWebSocket;
 use crate::summaries::SummaryFlights;
 use crate::transcript_service::TranscriptHost;
@@ -91,6 +93,14 @@ impl SessionServices {
 
     pub(crate) fn pool_handle(&self) -> Arc<Pool> {
         Arc::clone(&self.pool)
+    }
+
+    /// This machine's identity; a nil or unreadable one reads as unknown.
+    pub(crate) fn local_machine(&self) -> Option<Uuid> {
+        read_machine_id_from_home(&self.home)
+            .ok()
+            .and_then(|machine| python_uuid(machine.trim()))
+            .filter(|machine| !machine.is_nil())
     }
 
     /// The summary text model, `None` until the daemon inserts one.
