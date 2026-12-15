@@ -238,7 +238,7 @@ fn resolve_root(requested: &str) -> Result<(PathBuf, File), CheckoutMutationErro
     Ok((root, directory))
 }
 
-fn open_checkout(root: &Path) -> io::Result<File> {
+pub(super) fn open_checkout(root: &Path) -> io::Result<File> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     open(root, flags, Mode::empty())
         .map(File::from)
@@ -246,13 +246,19 @@ fn open_checkout(root: &Path) -> io::Result<File> {
 }
 
 fn require_current_checkout(root: &Path, held: &File) -> Result<(), CheckoutMutationError> {
-    let current = open_checkout(root).map_err(|_| stale(root))?;
-    let current = current.metadata().map_err(io_error)?;
-    let held = held.metadata().map_err(io_error)?;
-    if (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+    if !checkout_is_current(root, held).map_err(io_error)? {
         return Err(stale(root));
     }
     Ok(())
+}
+
+pub(super) fn checkout_is_current(root: &Path, held: &File) -> io::Result<bool> {
+    let Ok(current) = open_checkout(root) else {
+        return Ok(false);
+    };
+    let current = current.metadata()?;
+    let held = held.metadata()?;
+    Ok((current.dev(), current.ino()) == (held.dev(), held.ino()))
 }
 
 fn select_checkout(
