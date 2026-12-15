@@ -365,28 +365,35 @@ fn a_child_that_appears_during_capture_stops_only_a_run_selected_without_one() {
     assert_eq!(recorded_effects, ["capture", "stop"]);
 }
 
-/// A lineage move leaves the old session's link to the run, so the run is selected again with
-/// its live successor as its child.
-#[test]
-fn a_run_reselected_through_a_stale_link_after_its_child_moved_is_not_retried() {
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", None);
-    fixture.seed_terminal(RUN, "live");
-    let session = session_for(RUN);
-    let successor = Uuid::from_u128(RUN.as_u128() + 3000);
+/// A run with a live child and an ended session that still names it, as a lineage move
+/// leaves the old session. Returns the child.
+fn link_stale(fixture: &Fixture, run_id: Uuid) -> Uuid {
+    fixture.seed_run(run_id, "running", None);
+    fixture.seed_terminal(run_id, "live");
+    let session = session_for(run_id);
+    let successor = Uuid::from_u128(run_id.as_u128() + 3000);
     fixture.change_binding(&format!(
         "UPDATE sessions SET status = 'expired' WHERE id = '{session}'"
     ));
     fixture.change_binding(&format!(
         "INSERT INTO sessions
            (id, external_id, machine_id, source, project_id, seq_num, status)
-         VALUES ('{successor}', 'successor-{RUN}', '60000000-0000-0000-0000-000000000001',
+         VALUES ('{successor}', 'successor-{run_id}', '60000000-0000-0000-0000-000000000001',
             'codex', '10000000-0000-0000-0000-000000000001', {}, 'active')",
         successor.as_u128()
     ));
     fixture.change_binding(&format!(
-        "UPDATE agent_runs SET child_session_id = '{successor}' WHERE id = '{RUN}'"
+        "UPDATE agent_runs SET child_session_id = '{successor}' WHERE id = '{run_id}'"
     ));
+    successor
+}
+
+/// The old session's link counts only while the run has no child, in selection and in
+/// admission alike.
+#[test]
+fn a_run_reachable_only_through_a_stale_link_is_neither_selected_nor_retried() {
+    let fixture = Fixture::new();
+    let successor = link_stale(&fixture, RUN);
     let listed = candidates(&fixture, 100);
     let candidate = TerminationCandidate {
         child_session_id: Some(successor),
@@ -397,9 +404,81 @@ fn a_run_reselected_through_a_stale_link_after_its_child_moved_is_not_retried() 
     let (outcome, deliveries) = retry(&fixture, &terminal, &candidate, [3, 4], false);
     let after = stored_run(&fixture, RUN);
     fixture.teardown();
-    assert_eq!(listed, [candidate]);
+    assert!(listed.is_empty(), "{listed:?}");
     assert!(matches!(outcome, Ok(None)), "{outcome:?}");
     assert!(terminal.effects().is_empty());
     assert!(deliveries.is_empty(), "{deliveries:?}");
     assert_eq!(after, before);
+}
+
+/// Runs reachable only through stale links do not fill a bounded pass ahead of a run whose
+/// session ended.
+#[test]
+fn stale_links_leave_an_eligible_run_inside_a_bounded_pass() {
+    let fixture = Fixture::new();
+    let stale = [RUN, Uuid::from_u128(RUN.as_u128() + 1)];
+    let eligible = Uuid::from_u128(RUN.as_u128() + 2);
+    for run_id in stale {
+        link_stale(&fixture, run_id);
+    }
+    fixture.seed_run(eligible, "running", None);
+    fixture.seed_terminal(eligible, "live");
+    fixture.change_binding(&format!(
+        "UPDATE sessions SET status = 'expired' WHERE id = '{}'",
+        session_for(eligible)
+    ));
+    for (seconds, run_id) in (1..).zip(stale.into_iter().chain([eligible])) {
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET updated_at = to_timestamp({seconds}) WHERE id = '{run_id}'"
+        ));
+    }
+    let listed = candidates(&fixture, 1);
+    fixture.teardown();
+    assert_eq!(listed, [interrupted(eligible, None, None)]);
+}
+
+/// A child session whose status is unset has not ended.
+#[test]
+fn a_run_whose_child_status_was_cleared_after_selection_is_not_retried() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    let session = session_for(RUN);
+    fixture.change_binding(&format!(
+        "UPDATE sessions SET status = 'expired' WHERE id = '{session}'"
+    ));
+    let listed = candidates(&fixture, 100);
+    let candidate = interrupted(RUN, None, None);
+    assert_not_retried_after(
+        fixture,
+        &candidate,
+        &format!("UPDATE sessions SET status = NULL WHERE id = '{session}'"),
+    );
+    assert_eq!(listed, std::slice::from_ref(&candidate));
+}
+
+/// A recorded intent is retried whatever its child session's status.
+#[test]
+fn a_recorded_intent_is_retried_when_its_child_status_is_unset() {
+    let fixture = Fixture::new();
+    let candidate = seed_intent(&fixture, RUN);
+    fixture.change_binding(&format!(
+        "UPDATE sessions SET status = NULL WHERE id = '{}'",
+        session_for(RUN)
+    ));
+    let terminal = FakeTerminal::live();
+    let (outcome, deliveries) = retry(&fixture, &terminal, &candidate, [3, 4], false);
+    fixture.teardown();
+    assert!(
+        matches!(
+            outcome,
+            Ok(Some(EndedRun {
+                ended_here: true,
+                ..
+            }))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(terminal.effects(), ["capture", "stop"]);
+    assert_eq!(deliveries, [existing_delivery(RUN, "error", "failed")]);
 }
