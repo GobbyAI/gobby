@@ -83,6 +83,17 @@ pub struct AttentionTransitionResult {
     pub current: Option<AttentionState>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttentionEpisodeResult {
+    Missing,
+    Stale {
+        attention_id: String,
+        fingerprint: Option<String>,
+    },
+    AlreadySeen,
+    Applied,
+}
+
 #[derive(Debug)]
 pub struct AttentionSnapshot {
     pub epoch: Uuid,
@@ -235,6 +246,23 @@ impl AttentionStore {
         tokio::spawn(async move { store.apply(cursor, request, payload).await })
             .await
             .map_err(DomainError::internal)?
+    }
+
+    pub async fn mark_episode_seen(
+        &self,
+        _entry_id: &str,
+        _attention_id: &str,
+    ) -> Result<AttentionEpisodeResult, DomainError> {
+        Ok(AttentionEpisodeResult::Missing)
+    }
+
+    pub async fn clear_episode(
+        &self,
+        _entry_id: &str,
+        _attention_id: &str,
+        _fingerprint: &str,
+    ) -> Result<AttentionEpisodeResult, DomainError> {
+        Ok(AttentionEpisodeResult::Missing)
     }
 
     pub async fn set_metadata(
