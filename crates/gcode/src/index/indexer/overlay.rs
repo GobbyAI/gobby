@@ -447,6 +447,7 @@ pub(super) fn index_overlay_files(
         overlay_project_id,
         machine_id,
         &outcome.indexed_file_paths,
+        None,
     )?;
     timings.phase("overlay.local_inheritance");
     let mut trigger_paths = outcome.indexed_file_paths.clone();

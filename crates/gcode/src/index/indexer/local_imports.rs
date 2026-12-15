@@ -18,6 +18,7 @@
 //! the caller or the callee file was indexed first.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
 
 use postgres::{Client, GenericClient};
 
@@ -43,6 +44,7 @@ pub(super) fn resolve_local_import_calls(
     project_id: &str,
     machine_id: &str,
     file_paths: &[String],
+    _deadline: Option<Instant>,
 ) -> anyhow::Result<usize> {
     let pending = db::read_local_import_calls(conn, project_id, file_paths)?;
     Ok(resolve_pending_local_import_calls(conn, project_id, machine_id, pending)?.resolved)

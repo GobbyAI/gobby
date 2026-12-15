@@ -290,7 +290,13 @@ pub(crate) fn apply_primary(
     let post_started = Instant::now();
     outcome.scanned_files = batch.scanned_files;
     outcome.set_unsupported_file_types(batch.unsupported_file_types.clone());
-    resolve_local_import_calls(conn, project_id, machine_id, &outcome.indexed_file_paths)?;
+    resolve_local_import_calls(
+        conn,
+        project_id,
+        machine_id,
+        &outcome.indexed_file_paths,
+        None,
+    )?;
     if full && scope.reconciles_project() {
         resolve_project_local_import_calls(conn, project_id, machine_id)?;
     }
